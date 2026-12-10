@@ -26,10 +26,12 @@ no-autoupdate: true
 ingress:
   - hostname: model.example.net
     path: ^/v1/(chat/completions|models)$
-    service: http://127.0.0.1:18090
+    service: http://127.0.0.1:18091
     originRequest:
       connectTimeout: 5s
       noHappyEyeballs: true
-      disableChunkedEncoding: false
+      # The service refuses Transfer-Encoding (it needs Content-Length): never
+      # send a chunked request body.
+      disableChunkedEncoding: true
   # Every other host or path.
   - service: http_status:404

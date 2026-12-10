@@ -1,7 +1,7 @@
 {
   "address": "127.0.0.1",
-  "port": 18090,
-  "tokenFile": "/run/credentials/ai-sdlc-local-maas.service/token",
+  "port": 18091,
+  "tokenFile": "/run/credentials/ai-sdlc-remote-maas.service/token",
   "binary": "/usr/local/bin/claude",
   "seconds": 240,
   "concurrency": 2,

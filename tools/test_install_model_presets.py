@@ -347,7 +347,7 @@ class RemoteBridgeTests(unittest.TestCase):
     def test_generate_with_the_operator_token(self):
         summary = presets.generate('remote-bridge', self.output, key=SERVICE_TOKEN, url=REMOTE_URL)
         credential, config_path = Path(summary['credential']), Path(summary['bridgeConfig'])
-        self.assertEqual(credential, self.output / 'model-credential')
+        self.assertEqual(credential, self.output / 'remote-model-service.token')
         for path in (credential, config_path):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(candidate_install.read_upstream_credential(credential), SERVICE_TOKEN)
@@ -357,7 +357,7 @@ class RemoteBridgeTests(unittest.TestCase):
         config = json.loads(config_path.read_text())
         # Loopback only, token only, rate limited, below the gateway budget.
         self.assertEqual(config['address'], '127.0.0.1')
-        self.assertEqual(config['port'], 18090)
+        self.assertEqual(config['port'], 18091)   # beside a kind bridge service on 18090
         self.assertNotIn('allowedClients', config)
         self.assertEqual(config['tokenFile'], str(credential.resolve()))
         self.assertEqual(config['rateLimitPerMinute'], 60)
@@ -366,6 +366,14 @@ class RemoteBridgeTests(unittest.TestCase):
                                                   '--model-credential-file', summary['credential']])
         self.assertNotIn(SERVICE_TOKEN, json.dumps(summary))
         self.assertNotIn(SERVICE_TOKEN, config_path.read_text() + Path(summary['upstream']).read_text())
+
+    def test_side_by_side_with_local_bridge_in_one_directory(self):
+        local = presets.generate('local-bridge', self.output, bridge_clients=['10.89.0.5'])
+        remote = presets.generate('remote-bridge', self.output, key=SERVICE_TOKEN, url=REMOTE_URL, force=True)
+        self.assertNotEqual(local['credential'], remote['credential'])
+        self.assertNotEqual(local['bridgeConfig'], remote['bridgeConfig'])
+        self.assertEqual(json.loads(Path(local['bridgeConfig']).read_text())['port'], 18090)
+        self.assertEqual(json.loads(Path(remote['bridgeConfig']).read_text())['port'], 18091)
 
     def test_generate_a_random_token_and_refuse_a_short_one(self):
         summary = presets.generate('remote-bridge', self.output, url=REMOTE_URL, service_port=18191)
@@ -386,11 +394,11 @@ class RemoteBridgeTests(unittest.TestCase):
                                  '--output-dir', str(self.output)])
         self.assertEqual(code, 0)
         report = json.loads(stdout.getvalue())
-        self.assertEqual(report['credential'], str(self.output / 'model-credential'))
-        self.assertEqual(report['bridgeConfig'], str(self.output / 'local-model-service.json'))
+        self.assertEqual(report['credential'], str(self.output / 'remote-model-service.token'))
+        self.assertEqual(report['bridgeConfig'], str(self.output / 'remote-model-service.json'))
         self.assertTrue(any('remote-model-bridge.md' in note for note in report['notes']))
         self.assertNotIn(SERVICE_TOKEN, stdout.getvalue() + stderr.getvalue())
-        self.assertEqual((self.output / 'model-credential').read_text(), SERVICE_TOKEN + '\n')
+        self.assertEqual((self.output / 'remote-model-service.token').read_text(), SERVICE_TOKEN + '\n')
         for argv in (['remote-bridge', '--url', REMOTE_URL, '--no-key'],
                      ['remote-bridge', '--url', REMOTE_URL, '--bridge-client', '10.0.0.5'],
                      ['remote-bridge', '--url', REMOTE_URL, '--cidr', '10.0.0.5/32'],
@@ -423,7 +431,7 @@ class RemoteBridgeTests(unittest.TestCase):
         self.assertEqual(install_quickstart.upstream_url(answers), REMOTE_URL)
         files = install_quickstart.materialize(dict(answers, images=str(self.token_file(name='i'))), self.root / 'work')
         self.assertEqual(files['modelUpstream'], self.root / 'work' / 'model' / 'model-upstream.json')
-        self.assertEqual(files['modelCredentialFile'], self.root / 'work' / 'model' / 'model-credential')
+        self.assertEqual(files['modelCredentialFile'], self.root / 'work' / 'model' / 'remote-model-service.token')
         options = install_quickstart.cli_options(answers, files, 'local')
         self.assertEqual(options[options.index('--model-credential-file') + 1], str(files['modelCredentialFile']))
         self.assertNotIn('--bridge-config', options)

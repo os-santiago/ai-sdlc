@@ -49,15 +49,24 @@ ai-sdlc (kind)  --OpenAI API (allowlist/token)-->  host service  -->  claude -p 
   proxy or tunnel on the host makes every internet caller arrive from
   `127.0.0.1`, so an address allowlist cannot tell them apart. A hot
   allowlist reload that would break the rule is refused
-  (`allowlist-reload-refused`).
+  (`allowlist-reload-refused`). A tokenless allowlist may still name this
+  host's own addresses (the kind bridge configuration lists its gateway); the
+  service then logs `tokenless-allowlist-includes-host` at start, because any
+  local process, or a local proxy or tunnel pointed at that private address,
+  is admitted without the token. Never point a proxy or tunnel at a tokenless
+  service.
 - Limits: `concurrency` completions at once (1-64, default 2; saturation is
-  429), `rateLimitPerMinute` completions per client address in any 60-second
-  window (1-6000, default 60; 429 with `Retry-After`; only authorized
-  requests count), and 128 KiB per request body. Behind a proxy all callers
-  share the proxy's address, so the rate limit applies to the whole service.
+  429 without `Retry-After`), `rateLimitPerMinute` completions per client
+  address in any 60-second window (1-6000; opt-in: without the key there is
+  no limit, and the `remote-bridge` preset writes 60; 429 with
+  `Retry-After`; only valid, authorized requests that got a slot count), and
+  128 KiB per request body. Behind a proxy all callers share the proxy's
+  address, so the rate limit applies to the whole service.
 - Logging: a refused request logs `request-refused` with the reason
-  (`unauthorized`, `rate-limited`) and the client address; a completion logs
-  sizes and shapes. Headers, the token and prompts are never logged.
+  (`unauthorized`, `rate-limited`) and the client address, at most 10 lines
+  per reason per minute (then one `request-refused-suppressed` count); a
+  completion logs sizes and shapes. Headers, the token and prompts are never
+  logged, and the `Server` header names no software version.
 
 Each call runs `claude -p` in a fresh empty directory with a minimal
 environment:
@@ -110,7 +119,7 @@ saturation 429.
 ```
 
 ```bash
-python3 tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
+python3 tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-remote-maas/config.json
 ```
 
 `structuredOutput` (boolean, default `true`) asks the CLI for the turn as
@@ -135,7 +144,8 @@ For a cluster that is not on this host (for example a disposable OpenShift
 cluster), run the service on `127.0.0.1` with `tokenFile` and publish it on a
 public DNS name with TLS on 443: `./install.sh model-upstream remote-bridge
 --url https://NAME/v1/chat/completions` writes the upstream, the token and
-this service's configuration. [`deploy/`](deploy/) holds a Caddyfile (ACME,
+this service's configuration (`127.0.0.1:18091`, its own unit and file
+names, so it runs beside the kind bridge service on 18090). [`deploy/`](deploy/) holds a Caddyfile (ACME,
 cluster egress allowlist, only the API paths), a Cloudflare Tunnel
 configuration and hardened systemd units. The step-by-step guide, with the
 router, firewall, CGNAT, token rotation and teardown steps, is
@@ -184,14 +194,14 @@ As a systemd service, order the service after the keeper and restart it on
 failure, so a bind that ran out of `bindWaitSeconds` is retried:
 
 ```ini
-# /etc/systemd/system/ai-sdlc-local-maas.service (example)
+# /etc/systemd/system/ai-sdlc-remote-maas.service (example)
 [Unit]
 Description=AI-SDLC local model service (development only)
 After=network-online.target podman.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 /path/to/ai-sdlc/tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
+ExecStart=/usr/bin/python3 /path/to/ai-sdlc/tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-remote-maas/config.json
 Restart=on-failure
 RestartSec=5
 

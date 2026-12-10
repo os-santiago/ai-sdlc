@@ -25,8 +25,10 @@ either by hand:
   (tools/local_model_service/deploy/, docs/operations/remote-model-bridge.md).
   The upstream is `https://NAME/v1/chat/completions` with a bearer token that
   is required: the operator's --token-file or a new random one. The preset
-  writes the gateway credential (0600) and the service configuration, which
-  listens on loopback only and uses the same file as its `tokenFile`.
+  writes the credential (`remote-model-service.token`, 0600) and the service
+  configuration (`remote-model-service.json`), which listens only on
+  127.0.0.1:18091 and uses the same file as its `tokenFile`. Its names and
+  port differ from local-bridge's, so both services can run side by side.
 
 Every document is validated with the installer's own validator, and every
 credential file is read back with the installer's own reader
@@ -77,6 +79,11 @@ BRIDGE_TOKEN_FILE = 'local-model-service.token'
 # remote-bridge: the service listens only on loopback, behind the TLS front
 # end, and admits callers by token only (the service's exposure rule).
 REMOTE_SERVICE_ADDRESS = '127.0.0.1'
+# Its own port and file names, distinct from the kind bridge service
+# (local-bridge, 18090), so both can run side by side and share a directory.
+REMOTE_PORT = 18091
+REMOTE_CONFIG_FILE = 'remote-model-service.json'
+REMOTE_TOKEN_FILE = 'remote-model-service.token'
 REMOTE_RATE_LIMIT = 60
 # The service refuses shorter tokens.
 MIN_SERVICE_TOKEN = 32
@@ -133,6 +140,16 @@ def _endpoint(url, cidr=None):
             raise ValueError('A plain HTTP model upstream URL must state its port')
         return url, cidr if cidr is not None else '%s/%d' % (host, host.max_prefixlen), port
     raise ValueError('Model upstream URL must use https or http')
+
+
+def credential_name(preset):
+    """The credential file name a preset writes under its output directory."""
+    return {'local-bridge': BRIDGE_TOKEN_FILE, 'remote-bridge': REMOTE_TOKEN_FILE}.get(preset, CREDENTIAL_FILE)
+
+
+def config_name(preset):
+    """The service configuration file name of a service preset."""
+    return REMOTE_CONFIG_FILE if preset == 'remote-bridge' else BRIDGE_CONFIG_FILE
 
 
 def _remote_endpoint(url):
@@ -317,7 +334,7 @@ def _check_bridge_config(path):
 
 
 def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, bridge_clients=(), binary='claude',
-             cli_model=BRIDGE_CLI_MODEL, environment=(), environment_values=None, service_port=BRIDGE_PORT, **settings):
+             cli_model=BRIDGE_CLI_MODEL, environment=(), environment_values=None, service_port=REMOTE_PORT, **settings):
     """Write the preset's files under output_dir and return a public summary:
 
         {'preset', 'upstream': path, 'credential': path | None,
@@ -335,7 +352,7 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
     # Refuse before writing anything, so a partial set of files never remains.
     names = [UPSTREAM_FILE] + {'anthropic': [CREDENTIAL_FILE], 'openai-compatible': [CREDENTIAL_FILE],
                                'local-bridge': [BRIDGE_TOKEN_FILE, BRIDGE_CONFIG_FILE],
-                               'remote-bridge': [CREDENTIAL_FILE, BRIDGE_CONFIG_FILE]}.get(preset, [])
+                               'remote-bridge': [REMOTE_TOKEN_FILE, REMOTE_CONFIG_FILE]}.get(preset, [])
     for name in names:
         _refuse_existing(output / name, force)
     if preset == 'local-bridge':
@@ -348,7 +365,7 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
             raise ValueError('The remote-bridge token must be at least %d characters (for example: python3 -c '
                              '"import secrets; print(secrets.token_urlsafe(32))")' % MIN_SERVICE_TOKEN)
     document = build_upstream(preset, credential=key is not None, **settings)
-    credential_path = output / (BRIDGE_TOKEN_FILE if preset == 'local-bridge' else CREDENTIAL_FILE)
+    credential_path = output / credential_name(preset)
     config = credential = bridge = None
     if preset == 'local-bridge':
         # Composed (and so refused) before any file is written.
@@ -369,7 +386,7 @@ def generate(preset, output_dir, key=None, force=False, *, bridge_token=True, br
         credential = write_credential(credential_path, key, force)
     upstream = write_document(output / UPSTREAM_FILE, document, force=force)
     if config is not None:
-        bridge = write_document(output / BRIDGE_CONFIG_FILE, config, mode=0o600, force=force)
+        bridge = write_document(output / config_name(preset), config, mode=0o600, force=force)
         _check_bridge_config(bridge)
     notes = preset_notes(preset, document, bridge, environment)
     args = ['--model-upstream', str(upstream)]
@@ -459,7 +476,7 @@ def _write_remote_preset(output, force=False, *, url=None, token_file=None, **se
                          'https://NAME/v1/chat/completions (see ' + REMOTE_GUIDE + ')')
     bridge_settings = {k: settings.pop(k) for k in ('binary', 'cli_model', 'environment', 'environment_values',
                                                      'service_port') if k in settings}
-    upstream, credential_path = output / UPSTREAM_FILE, output / CREDENTIAL_FILE
+    upstream, credential_path = output / UPSTREAM_FILE, output / REMOTE_TOKEN_FILE
     if credential_path.is_symlink():
         raise ValueError('Refusing to read a credential through a symbolic link: ' + str(credential_path))
     key = candidate_install.read_upstream_credential(token_file) if token_file is not None else None
@@ -474,7 +491,7 @@ def _write_remote_preset(output, force=False, *, url=None, token_file=None, **se
                              'remove them or choose another directory')
     if key is None and not force and credential_path.is_file():
         key = candidate_install.read_upstream_credential(credential_path)
-    resume = not force and any(p.exists() for p in (upstream, credential_path, output / BRIDGE_CONFIG_FILE))
+    resume = not force and any(p.exists() for p in (upstream, credential_path, output / REMOTE_CONFIG_FILE))
     summary = generate('remote-bridge', output, key=key, force=force or resume, url=url, **bridge_settings, **settings)
     return {'modelUpstream': Path(summary['upstream']), 'modelCredentialFile': Path(summary['credential']),
             'bridgeConfig': None, 'serviceConfig': Path(summary['bridgeConfig']), 'notes': summary['notes']}
@@ -553,8 +570,9 @@ def main(argv=None):
     parser.add_argument('--key-file', type=Path, help='File holding the key (one token)')
     parser.add_argument('--no-key', action='store_true', help='openai-compatible: the endpoint needs no key')
     parser.add_argument('--bridge-address', default=BRIDGE_ADDRESS)
-    parser.add_argument('--bridge-port', type=int, default=BRIDGE_PORT,
-                        help='local-bridge: the bridge port; remote-bridge: the service loopback port')
+    parser.add_argument('--bridge-port', type=int,
+                        help='local-bridge: the bridge port (default %d); remote-bridge: the service loopback port '
+                        '(default %d, beside a kind bridge service on %d)' % (BRIDGE_PORT, REMOTE_PORT, BRIDGE_PORT))
     parser.add_argument('--bridge-client', action='append', default=[],
                         help='local-bridge: also admit this client address (for example the kind node)')
     parser.add_argument('--no-bridge-token', action='store_true',
@@ -594,11 +612,12 @@ def main(argv=None):
         summary = generate(args.preset, args.output_dir, force=args.force, bridge_token=not args.no_bridge_token,
                            bridge_clients=args.bridge_client, binary=args.binary, cli_model=args.cli_model,
                            environment=args.pass_env, model=args.model, bridge_address=args.bridge_address,
-                           port=args.bridge_port, **windows)
+                           port=args.bridge_port if args.bridge_port is not None else BRIDGE_PORT, **windows)
     elif args.preset == 'remote-bridge':
         token = candidate_install.read_upstream_credential(args.token_file) if args.token_file is not None else None
         summary = generate(args.preset, args.output_dir, key=token, force=args.force, binary=args.binary,
-                           cli_model=args.cli_model, environment=args.pass_env, service_port=args.bridge_port,
+                           cli_model=args.cli_model, environment=args.pass_env,
+                           service_port=args.bridge_port if args.bridge_port is not None else REMOTE_PORT,
                            model=args.model, url=args.url, **windows)
     else:
         summary = generate(args.preset, args.output_dir, key=key, force=args.force, model=args.model, url=args.url,
@@ -636,12 +655,12 @@ def public_report(output_dir, preset):
     preset, read back from output_dir. No credential value is included."""
     output = Path(output_dir)
     upstream = output / UPSTREAM_FILE
-    credential = output / (BRIDGE_TOKEN_FILE if preset == 'local-bridge' else CREDENTIAL_FILE)
+    credential = output / credential_name(preset)
     document = _validator()(json.loads(upstream.read_text()))
     args = ['--model-upstream', str(upstream)]
     if document['credentialSecret']:
         args += ['--model-credential-file', str(credential)]
-    bridge = output / BRIDGE_CONFIG_FILE
+    bridge = output / config_name(preset)
     return {'preset': preset, 'upstream': str(upstream), 'document': document, 'installArgs': args,
             'credential': str(credential) if document['credentialSecret'] else None,
             'bridgeConfig': str(bridge) if preset in SERVICE_PRESETS else None,

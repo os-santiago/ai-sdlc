@@ -2,11 +2,11 @@
 # issue #1142). Guide: docs/operations/remote-model-bridge.md
 #
 # Install (as root, after reviewing every path):
-#   install -d -m 0755 /etc/ai-sdlc-model-caddy
-#   install -m 0644 Caddyfile /etc/ai-sdlc-model-caddy/Caddyfile
-#   install -m 0644 /dev/null /etc/ai-sdlc-model-caddy/caddy.env    # MODEL_HOST, ACME_EMAIL, CLUSTER_EGRESS
-#   install -m 0644 ai-sdlc-model-caddy.service /etc/systemd/system/
-#   systemctl daemon-reload && systemctl enable --now ai-sdlc-model-caddy.service
+#   install -d -m 0755 /etc/ai-sdlc-remote-caddy
+#   install -m 0644 Caddyfile /etc/ai-sdlc-remote-caddy/Caddyfile
+#   install -m 0644 /dev/null /etc/ai-sdlc-remote-caddy/caddy.env    # MODEL_HOST, ACME_EMAIL, CLUSTER_EGRESS
+#   install -m 0644 ai-sdlc-remote-caddy.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ai-sdlc-remote-caddy.service
 #
 # If the distribution's own caddy.service is enabled, disable it first: both
 # would listen on :443.
@@ -14,17 +14,17 @@
 [Unit]
 Description=AI-SDLC model service TLS front end (Caddy, development only)
 Documentation=https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/remote-model-bridge.md
-After=network-online.target ai-sdlc-local-maas.service
+After=network-online.target ai-sdlc-remote-maas.service
 Wants=network-online.target
 
 [Service]
 Type=notify
-EnvironmentFile=/etc/ai-sdlc-model-caddy/caddy.env
+EnvironmentFile=/etc/ai-sdlc-remote-caddy/caddy.env
 # Certificates and the ACME account live in the state directory.
-Environment=XDG_DATA_HOME=/var/lib/ai-sdlc-model-caddy XDG_CONFIG_HOME=/var/lib/ai-sdlc-model-caddy
-StateDirectory=ai-sdlc-model-caddy
-ExecStartPre=/usr/bin/caddy validate --config /etc/ai-sdlc-model-caddy/Caddyfile --adapter caddyfile
-ExecStart=/usr/bin/caddy run --config /etc/ai-sdlc-model-caddy/Caddyfile --adapter caddyfile
+Environment=XDG_DATA_HOME=/var/lib/ai-sdlc-remote-caddy XDG_CONFIG_HOME=/var/lib/ai-sdlc-remote-caddy
+StateDirectory=ai-sdlc-remote-caddy
+ExecStartPre=/usr/bin/caddy validate --config /etc/ai-sdlc-remote-caddy/Caddyfile --adapter caddyfile
+ExecStart=/usr/bin/caddy run --config /etc/ai-sdlc-remote-caddy/Caddyfile --adapter caddyfile
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5s

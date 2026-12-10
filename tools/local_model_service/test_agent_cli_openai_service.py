@@ -422,6 +422,92 @@ class RateLimitTests(unittest.TestCase):
         self.assertNotIn("wrong", log.getvalue())
 
 
+class AuditFollowUpTests(unittest.TestCase):
+    """Opt-in limiter counted only after validation and a free slot,
+    throttled refusal logs, host addresses in a tokenless allowlist, and no
+    server software in the Server header (#1142 audit)."""
+
+    def server(self, mode="ok", limiter=None, concurrency=2):
+        directory = tempfile.mkdtemp()
+        record = os.path.join(directory, "record.json")
+        binary = os.path.join(directory, "claude")
+        Path(binary).write_text(FAKE % {"record": record, "mode": mode, "tool": "read_file", "always": False})
+        os.chmod(binary, stat.S_IRWXU)
+        server = service.Server(("127.0.0.1", 0), service.ClaudeCLI(binary, {"PATH": "/usr/bin:/bin"}, 5), TOKEN,
+                                {"claude-sonnet": "sonnet"}, concurrency, limiter=limiter)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def post(self, server, body):
+        url = "http://127.0.0.1:%d/v1/chat/completions" % server.server_address[1]
+        request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                         headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, response.headers
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, error.headers
+
+    VALID = {"model": "claude-sonnet", "max_tokens": 512, "tools": TOOLS, "messages": [{"role": "user", "content": "x"}]}
+
+    def test_the_limiter_is_opt_in(self):
+        self.assertIsNone(service.limiter_for({"address": "10.89.0.1", "concurrency": 3}))
+        self.assertEqual(service.limiter_for({"rateLimitPerMinute": 7}).limit, 7)
+
+    def test_invalid_and_busy_requests_do_not_use_the_rate(self):
+        limiter = service.RateLimiter(1)
+        server = self.server(limiter=limiter)
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.post(server, {"model": "unknown"})[0], 400)
+            self.assertTrue(server.slots.acquire(blocking=False) and server.slots.acquire(blocking=False))
+            status, headers = self.post(server, self.VALID)
+            server.slots.release()
+            server.slots.release()
+            self.assertEqual((status, headers.get("Retry-After")), (429, None))   # busy, not rate-limited
+            self.assertEqual(self.post(server, self.VALID)[0], 200)               # the rate was still unused
+            status, headers = self.post(server, self.VALID)
+        self.assertEqual(status, 429)
+        self.assertIsNotNone(headers.get("Retry-After"))
+        # The rate-limited request gave its slot back.
+        self.assertTrue(server.slots.acquire(blocking=False))
+        server.slots.release()
+
+    def test_refusal_logs_are_throttled_with_a_suppressed_count(self):
+        now, events = [0.0], []
+        log = service.RefusalLog(lines=2, window=60, clock=lambda: now[0], log=events.append)
+        for _ in range(5):
+            log.record("unauthorized", "203.0.113.9")
+        log.record("rate-limited", "127.0.0.1")
+        self.assertEqual([e["event"] for e in events], ["request-refused"] * 3)
+        now[0] = 61
+        log.record("unauthorized", "203.0.113.9")
+        self.assertEqual(events[3], {"event": "request-refused-suppressed", "reason": "unauthorized", "count": 3})
+        self.assertEqual(events[4]["event"], "request-refused")
+        self.assertNotIn(TOKEN, json.dumps(events))
+
+    def test_host_addresses_in_a_tokenless_allowlist_are_reported(self):
+        present = lambda address: address in ("10.89.0.1", "192.168.1.20")
+        self.assertEqual(service.host_addresses_in("10.89.0.1", ["10.89.0.1", "10.89.0.5"], present), ["10.89.0.1"])
+        self.assertEqual(service.host_addresses_in("10.89.0.1", ["192.168.1.20", "10.89.0.5"], present), ["192.168.1.20"])
+        self.assertEqual(service.host_addresses_in("10.89.0.1", ["10.89.0.5"], present), [])
+        # Still accepted: the kind bridge configuration lists its gateway.
+        self.assertIsNone(service.exposure_error("10.89.0.1", None, ["10.89.0.1", "10.89.0.5"]))
+
+    def test_no_server_software_in_the_server_header(self):
+        server = self.server()
+        url = "http://127.0.0.1:%d/v1/models" % server.server_address[1]
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                urllib.request.urlopen(url, timeout=5)
+            except urllib.error.HTTPError as error:
+                with error:
+                    header = error.headers["Server"]
+        self.assertEqual(header, "local-model-service")
+
+
 class AddressTests(unittest.TestCase):
     def test_address_present(self):
         self.assertTrue(service.address_present("127.0.0.1"))

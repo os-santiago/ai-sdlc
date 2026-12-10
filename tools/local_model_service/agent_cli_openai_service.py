@@ -20,8 +20,8 @@ Contract:
                              clients: on loopback a reverse proxy or tunnel
                              may forward any caller (exposure_error).
   Limits: concurrent completions (concurrency), completions per client per
-                             minute (rateLimitPerMinute) and the request body
-                             size (MAX_REQUEST_BYTES).
+                             minute (rateLimitPerMinute, opt-in) and the
+                             request body size (MAX_REQUEST_BYTES).
 
 The CLI runs once per call in a fresh empty directory with a minimal
 environment, no native tools, no session, settings, hooks, MCP servers or
@@ -88,12 +88,16 @@ MODEL = re.compile(r"[A-Za-z0-9._:@/-]{1,128}\Z")
 BIND_WAIT_SECONDS = 120
 BIND_RETRY_SECONDS = 2
 ADDRESS_WATCH_SECONDS = 5
-# Completions one client address may start per minute (rateLimitPerMinute).
-# Behind a reverse proxy or tunnel every caller shares the proxy's address,
-# so the limit then bounds the whole service.
+# Completions one client address may start per minute (rateLimitPerMinute,
+# opt-in: without the key there is no limit). Behind a reverse proxy or
+# tunnel every caller shares the proxy's address, so the limit then bounds
+# the whole service. The remote-bridge preset writes this value.
 RATE_LIMIT_PER_MINUTE = 60
 RATE_LIMIT_BOUNDS = (1, 6000)
 RATE_WINDOW_SECONDS = 60.0
+# Refused-request log lines per reason per window; the rest are counted and
+# summarized once the window ends (request-refused-suppressed).
+REFUSAL_LOG_LINES = 10
 
 
 def render(messages, tools, tokens, marker):
@@ -415,6 +419,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def version_string(self):
+        # No server software or Python version in the Server header.
+        return "local-model-service"
+
     def reply(self, status, value, headers=()):
         body = json.dumps(value).encode()
         if status != 200:
@@ -460,8 +468,7 @@ class Handler(BaseHTTPRequestHandler):
     def refused(self, status, reason, message, headers=()):
         """A refusal, logged by reason and client address only: never a
         header, a token or the request body."""
-        print(json.dumps({"event": "request-refused", "reason": reason, "client": self.client_address[0]}),
-              file=sys.stderr, flush=True)
+        self.server.refusals.record(reason, self.client_address[0])
         self.reply(status, {"error": {"message": message}}, headers)
 
     def do_GET(self):
@@ -479,11 +486,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path != "/v1/chat/completions":
             self.reply(404, {"error": {"message": "unknown endpoint"}})
-            return
-        wait = self.server.limiter.admit(self.client_address[0]) if self.server.limiter is not None else 0
-        if wait:
-            self.refused(429, "rate-limited", "local model service rate limit exceeded",
-                         [("Retry-After", str(max(1, int(wait + 0.999))))])
             return
         try:
             length = self.headers.get("Content-Length", "")
@@ -508,6 +510,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.server.slots.acquire(blocking=False):
             self.reply(429, {"error": {"message": "local model service busy"}})
+            return
+        # Counted only for a valid request that got a slot: invalid and
+        # busy-refused requests never use up a client's rate.
+        wait = self.server.limiter.admit(self.client_address[0]) if self.server.limiter is not None else 0
+        if wait:
+            self.server.slots.release()
+            self.refused(429, "rate-limited", "local model service rate limit exceeded",
+                         [("Retry-After", str(max(1, int(wait + 0.999))))])
             return
         try:
             message, prompt_tokens, completion_tokens = self.server.backend.complete(
@@ -581,6 +591,37 @@ class RateLimiter:
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 
 
+class RefusalLog:
+    """Refused requests logged by reason and client address only (never a
+    header, a token or a body), at most `lines` per reason in any window;
+    the others are counted and reported as one request-refused-suppressed
+    line when the next refusal of that reason arrives after the window."""
+
+    def __init__(self, lines=REFUSAL_LOG_LINES, window=RATE_WINDOW_SECONDS, clock=time.monotonic, log=None):
+        self.lines, self.window, self.clock = lines, window, clock
+        self.log = log or (lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
+        self.state = {}
+        self.lock = threading.Lock()
+
+    def record(self, reason, client):
+        now = self.clock()
+        with self.lock:
+            start, logged, suppressed = self.state.get(reason, (now, 0, 0))
+            events = []
+            if now - start >= self.window:
+                if suppressed:
+                    events.append({"event": "request-refused-suppressed", "reason": reason, "count": suppressed})
+                start, logged, suppressed = now, 0, 0
+            if logged < self.lines:
+                logged += 1
+                events.append({"event": "request-refused", "reason": reason, "client": client})
+            else:
+                suppressed += 1
+            self.state[reason] = (start, logged, suppressed)
+        for event in events:
+            self.log(event)
+
+
 def _bridge_address(value):
     """One address inside PRIVATE_NETWORKS."""
     try:
@@ -607,6 +648,15 @@ def exposure_error(address, token, clients):
     if not all(_bridge_address(c) for c in clients):
         return "tokenFile is required when allowedClients holds a loopback, link-local or public address"
     return None
+
+
+def host_addresses_in(address, clients, present=None):
+    """The allowlisted addresses that belong to this host: the listen address
+    or any address a local interface holds. Without a token such an entry
+    admits every local process, and any local proxy or tunnel pointed at the
+    private address, which then bypasses the token rule."""
+    present = present or address_present
+    return [c for c in clients or () if c == address or (not _wildcard(c) and present(c))]
 
 
 class Allowlist:
@@ -668,7 +718,7 @@ class Server(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
     def __init__(self, address, backend, token, models, concurrency=2, allowed_clients=None, config_path=None,
-                 allowlist=None, slots=None, limiter=None):
+                 allowlist=None, slots=None, limiter=None, refusals=None):
         if token is None and not allowed_clients and allowlist is None:
             raise ValueError("a token or allowed client addresses are required")
         self.backend, self.token, self.models = backend, token, dict(models)
@@ -679,6 +729,7 @@ class Server(ThreadingMixIn, HTTPServer):
         # The per-client completion rate (None: unlimited); shared across
         # listeners like the slots.
         self.limiter = limiter
+        self.refusals = refusals or RefusalLog()
         super().__init__(address, Handler)
 
     def clients(self):
@@ -788,8 +839,8 @@ def load_config(path):
     to pass, how long to wait for the listen address at start
     (bindWaitSeconds, 0-3600, default 120), whether to listen again after
     the address disappears and returns (rebindOnAddressLoss, default on) and
-    the completions per client per minute (rateLimitPerMinute, 1-6000,
-    default 60). A token is required unless exposure_error accepts the
+    the completions per client per minute (rateLimitPerMinute, 1-6000;
+    unset: no limit). A token is required unless exposure_error accepts the
     listen address and allowlist."""
     config = json.loads(Path(path).read_text())
     token = Path(config["tokenFile"]).read_text().strip() if config.get("tokenFile") else None
@@ -797,7 +848,7 @@ def load_config(path):
     if clients is not None:
         clients = [str(ipaddress.ip_address(c)) for c in clients]
     wait = config.get("bindWaitSeconds", BIND_WAIT_SECONDS)
-    rate = config.get("rateLimitPerMinute", RATE_LIMIT_PER_MINUTE)
+    rate = config.get("rateLimitPerMinute", RATE_LIMIT_PER_MINUTE)  # only checked: unset means no limit
     concurrency = config.get("concurrency", 2)
     if ((token is not None and len(token) < 32) or (token is None and not clients)
             or type(rate) is not int or not RATE_LIMIT_BOUNDS[0] <= rate <= RATE_LIMIT_BOUNDS[1]
@@ -817,6 +868,13 @@ def load_config(path):
     return config, token, passthrough, clients
 
 
+def limiter_for(config):
+    """The rate limiter a configuration asks for: None without
+    rateLimitPerMinute (opt-in; existing bridge configurations keep no
+    limit)."""
+    return RateLimiter(config["rateLimitPerMinute"]) if "rateLimitPerMinute" in config else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", required=True)
@@ -828,9 +886,17 @@ def main():
     concurrency = int(config.get("concurrency", 2))
     allowlist = Allowlist(clients, token, args.config, address=address)
     slots = threading.BoundedSemaphore(concurrency)
-    limiter = RateLimiter(config.get("rateLimitPerMinute", RATE_LIMIT_PER_MINUTE))
+    limiter = limiter_for(config)
+    refusals = RefusalLog()
+    if token is None:
+        own = host_addresses_in(address, clients)
+        if own:
+            # Allowed (the kind bridge setup lists the gateway), but worth knowing.
+            print(json.dumps({"event": "tokenless-allowlist-includes-host", "addresses": own,
+                              "risk": "any local process or local proxy reaching this address is admitted without a token"}),
+                  file=sys.stderr, flush=True)
     serve(lambda: Server((address, int(config.get("port", 18090))), backend, token, config["models"],
-                         concurrency, clients, allowlist=allowlist, slots=slots, limiter=limiter),
+                         concurrency, clients, allowlist=allowlist, slots=slots, limiter=limiter, refusals=refusals),
           address, config.get("bindWaitSeconds", BIND_WAIT_SECONDS), config.get("rebindOnAddressLoss", True))
 
 

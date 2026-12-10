@@ -13,7 +13,7 @@ again.
 ```
 OpenShift cluster          internet          home router             workstation
 model gateways  --HTTPS 443 + token-->  public IP  --TCP 443-->  Caddy :443 (ACME, IP allowlist)
-(openai adapter)                       port forward              --> 127.0.0.1:18090 service --> claude -p --> provider
+(openai adapter)                       port forward              --> 127.0.0.1:18091 service --> claude -p --> provider
 ```
 
 The installer accepts this endpoint as is: an HTTPS upstream is one fully
@@ -36,10 +36,11 @@ bearer token travels in the installer-owned Secret
   token afterwards and follow [Teardown](#teardown).
 - **What protects the endpoint**, in order: the bearer token (required; 256
   random bits by default), the cluster egress allowlist in Caddy, the
-  service's limits (2 concurrent completions, 60 completions per minute,
+  service's limits (2 concurrent completions, 60 completions per minute in
+  the generated configuration,
   128 KiB per request), and the CLI's isolation (no native tools, no files,
   no session: a caller can obtain completions, never host access).
-- **Never** forward the service's own port (18090) on the router, bind the
+- **Never** forward the service's own port (18091) on the router, bind the
   service to `0.0.0.0`, or run it without a token. The service refuses to
   start without `tokenFile` on loopback or on any address that is not one
   private, non-loopback address: a reverse proxy or tunnel makes every
@@ -57,9 +58,29 @@ bearer token travels in the installer-owned Secret
   Tailscale for the tunnel alternative.
 - The cluster's egress addresses (step 7).
 
+### Beside the kind bridge service
+
+The remote deployment has its own names, so it never replaces the kind bridge
+service of [local evaluation](local-evaluation-automation.md) (the unit
+`ai-sdlc-local-maas.service`, `/etc/ai-sdlc-local-maas/config.json` and port
+18090, whose `allowedClients` the allowlist role updates). Both can run side
+by side:
+
+| | kind bridge (`local-bridge`) | remote cluster (`remote-bridge`) |
+|---|---|---|
+| Listen address | the kind bridge, for example `10.89.0.1:18090` | `127.0.0.1:18091` |
+| Access | token and/or node allowlist | token only |
+| Unit | `ai-sdlc-local-maas.service` | `ai-sdlc-remote-maas.service` (and `ai-sdlc-remote-caddy.service`) |
+| Configuration | `/etc/ai-sdlc-local-maas/` | `/etc/ai-sdlc-remote-maas/`, `/etc/ai-sdlc-remote-caddy/` |
+| Generated files | `local-model-service.json`, `local-model-service.token` | `remote-model-service.json`, `remote-model-service.token` |
+
+Never point the allowlist role or `--bridge-config` at the remote
+configuration, and never follow this guide's teardown with the kind bridge
+names.
+
 Templates live in [`tools/local_model_service/deploy/`](../../tools/local_model_service/deploy/):
-`Caddyfile`, `cloudflared.yml`, `ai-sdlc-local-maas.service`,
-`ai-sdlc-model-caddy.service` and `remote-service.example.json`. Nothing in
+`Caddyfile`, `cloudflared.yml`, `ai-sdlc-remote-maas.service`,
+`ai-sdlc-remote-caddy.service` and `remote-service.example.json`. Nothing in
 the repository changes your host; you install each file yourself.
 
 ## 1. Generate the upstream, the token and the service configuration
@@ -81,8 +102,8 @@ It writes, and prints the paths of (never the token):
 | File | Mode | Content |
 |---|---|---|
 | `model-upstream.json` | 0644 | `https://model.example.net/v1/chat/completions`, `cidr: ""`, port 443, the bridge windows, `credentialSecret: ai-sdlc-model-upstream-credential` |
-| `model-credential` | 0600 | the bearer token; `--model-credential-file` for the installer and `tokenFile` for the service |
-| `local-model-service.json` | 0600 | the service on `127.0.0.1:18090`, token only, `rateLimitPerMinute: 60` |
+| `remote-model-service.token` | 0600 | the bearer token; `--model-credential-file` for the installer and `tokenFile` for the service |
+| `remote-model-service.json` | 0600 | the service on `127.0.0.1:18091`, token only, `rateLimitPerMinute: 60` |
 
 `--bridge-port` changes the loopback port. A short `--token-file`, an `http://`
 URL, a port other than 443, an IP literal or a name without a dot are refused.
@@ -98,12 +119,12 @@ Foreground, to try it:
 
 ```bash
 python3 tools/local_model_service/agent_cli_openai_service.py \
-  --config ~/.config/ai-sdlc/remote-model/local-model-service.json
-ss -ltn 'sport = :18090'      # must show 127.0.0.1:18090, nothing else
+  --config ~/.config/ai-sdlc/remote-model/remote-model-service.json
+ss -ltn 'sport = :18091'      # must show 127.0.0.1:18091, nothing else
 ```
 
 As a hardened unit, see the header of
-[`ai-sdlc-local-maas.service`](../../tools/local_model_service/deploy/ai-sdlc-local-maas.service):
+[`ai-sdlc-remote-maas.service`](../../tools/local_model_service/deploy/ai-sdlc-remote-maas.service):
 a transient user (`DynamicUser`) without access to home directories, the token
 as a systemd credential, provider settings from a root-only environment file,
 `ProtectSystem=strict` and `NoNewPrivileges`. Start from
@@ -165,7 +186,7 @@ On the router's administration page:
      HTTP-01 as a fallback. Caddy validates with TLS-ALPN-01 on 443 by
      default, so 443 alone is enough; with DNS-01 you need neither for the
      certificate.
-3. Forward nothing else: never 18090, never a DMZ host, and turn off UPnP
+3. Forward nothing else: never 18091, never a DMZ host, and turn off UPnP
    for the workstation if the router offers it.
 
 Many routers do not support hairpin NAT: from inside your LAN the public
@@ -213,16 +234,17 @@ addresses (one per zone), which the cloud console also lists. OpenShift
 `EgressIP` can pin a namespace to known addresses. A recreated cluster usually
 gets new addresses: repeat this step.
 
-Write them to Caddy's environment; `CLUSTER_EGRESS` is required, so the front
-end never starts open by accident (set `0.0.0.0/0 ::/0` only to rely on the
-token alone):
+Write them to Caddy's environment. The Caddyfile has no default for
+`CLUSTER_EGRESS`: left empty, Caddy still starts but answers 403 to every
+client, so it never opens by accident. Set `0.0.0.0/0 ::/0` only to rely on
+the token alone:
 
 ```bash
-# /etc/ai-sdlc-model-caddy/caddy.env
+# /etc/ai-sdlc-remote-caddy/caddy.env
 MODEL_HOST=model.example.net
 ACME_EMAIL=you@example.net
 CLUSTER_EGRESS=203.0.113.10/32 203.0.113.11/32
-MODEL_SERVICE_PORT=18090
+MODEL_SERVICE_PORT=18091
 ```
 
 Add the address you test from (step 9) temporarily, then remove it.
@@ -244,15 +266,15 @@ on 443 with a certificate obtained and renewed automatically through ACME for
   so `Authorization` is never logged.
 
 Install it with the hardened unit
-[`ai-sdlc-model-caddy.service`](../../tools/local_model_service/deploy/ai-sdlc-model-caddy.service)
+[`ai-sdlc-remote-caddy.service`](../../tools/local_model_service/deploy/ai-sdlc-remote-caddy.service)
 (`DynamicUser`, only `CAP_NET_BIND_SERVICE`, `ProtectSystem=strict`,
-`NoNewPrivileges`; certificates in `/var/lib/ai-sdlc-model-caddy`). Disable
+`NoNewPrivileges`; certificates in `/var/lib/ai-sdlc-remote-caddy`). Disable
 the distribution's own `caddy.service` first if it is enabled. Then:
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now ai-sdlc-model-caddy.service
-journalctl -u ai-sdlc-model-caddy -f        # "certificate obtained successfully"
+sudo systemctl enable --now ai-sdlc-remote-caddy.service
+journalctl -u ai-sdlc-remote-caddy -f        # "certificate obtained successfully"
 ```
 
 ## 9. Test from outside
@@ -263,7 +285,7 @@ the request without appearing on a command line:
 
 ```bash
 URL=https://model.example.net
-TOKEN_FILE=~/.config/ai-sdlc/remote-model/model-credential
+TOKEN_FILE=~/.config/ai-sdlc/remote-model/remote-model-service.token
 auth() { printf 'Authorization: Bearer %s' "$(cat "$TOKEN_FILE")"; }
 
 curl -s -o /dev/null -w '%{http_code}\n' "$URL/v1/models"                   # 401: token required
@@ -289,7 +311,7 @@ Pass the generated files to the OpenShift installation
 ./install.sh local --platform openshift --kubeconfig ~/.kube/config --context admin \
   --cluster my-openshift ... \
   --model-upstream ~/.config/ai-sdlc/remote-model/model-upstream.json \
-  --model-credential-file ~/.config/ai-sdlc/remote-model/model-credential
+  --model-credential-file ~/.config/ai-sdlc/remote-model/remote-model-service.token
 ```
 
 The token is stored only in the installer-owned Secret
@@ -305,7 +327,7 @@ Quickstart can generate the same files into its working directory:
 ```
 
 Without `--model-credential-file` it generates a token once and reuses it on
-reruns; start the service with the `local-model-service.json` it writes beside
+reruns; start the service with the `remote-model-service.json` it writes beside
 it. With the file, every run re-reads it, so a rotated token is picked up.
 
 ## Token rotation
@@ -315,7 +337,7 @@ reusing the endpoint for another cluster:
 
 1. Write a new token: `umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > NEW`.
 2. Replace the service's `tokenFile` with it (for the unit:
-   `/etc/ai-sdlc-local-maas/token`) and restart the service; it reads the
+   `/etc/ai-sdlc-remote-maas/token`) and restart the service; it reads the
    token only at start. The old token stops working at once.
 3. Update the cluster: `./install.sh local ... --model-credential-file NEW
    --refresh-model-credential`, which replaces the Secret and rolls the
@@ -342,21 +364,22 @@ certificate) and works behind CGNAT. Enable Funnel for the node in the
 tailnet policy, then:
 
 ```bash
-tailscale funnel --bg 18090          # https://MACHINE.TAILNET.ts.net/ -> 127.0.0.1:18090
+tailscale funnel --bg 18091          # https://MACHINE.TAILNET.ts.net/ -> 127.0.0.1:18091
 tailscale funnel status
 ```
 
 Use `https://MACHINE.TAILNET.ts.net/v1/chat/completions` as `--url`. Funnel
 cannot restrict source addresses, so the token and the service limits are the
-only controls; the service already answers 404 to any other path. Option
+only controls. The service answers 401 to any caller without the token,
+whatever the path, and 404 to an authorized request for any other path. Option
 names vary between versions: check `tailscale funnel --help`.
 
 ## Teardown
 
-1. Stop the front end: `sudo systemctl disable --now ai-sdlc-model-caddy`
+1. Stop the front end: `sudo systemctl disable --now ai-sdlc-remote-caddy`
    (or stop `cloudflared` and delete the tunnel and its DNS route, or
    `tailscale funnel reset`).
-2. Stop the service: `sudo systemctl disable --now ai-sdlc-local-maas` (or
+2. Stop the service: `sudo systemctl disable --now ai-sdlc-remote-maas` (or
    Ctrl-C the foreground process).
 3. Remove the router's port forwards (443 and 80) and, if you no longer need
    it, the DHCP reservation.
@@ -364,14 +387,14 @@ names vary between versions: check `tailscale funnel --help`.
    --remove-service=http` (add `--permanent` too if you made them permanent),
    and remove any rich rule you added.
 5. Delete or point away the DNS record (or the DDNS name).
-6. Rotate or delete the token: remove `model-credential` and
-   `/etc/ai-sdlc-local-maas/token`; uninstall the cluster or rerun it with
+6. Rotate or delete the token: remove `remote-model-service.token` and
+   `/etc/ai-sdlc-remote-maas/token`; uninstall the cluster or rerun it with
    another upstream.
 7. Remove the units and state if you are done:
-   `/etc/systemd/system/ai-sdlc-{local-maas,model-caddy}.service`,
-   `/etc/ai-sdlc-local-maas`, `/etc/ai-sdlc-model-caddy`,
-   `/var/lib/ai-sdlc-model-caddy`, then `sudo systemctl daemon-reload`.
-8. Check: `ss -ltn` shows nothing on 443 or 18090, and the outside test of
+   `/etc/systemd/system/ai-sdlc-remote-{maas,caddy}.service`,
+   `/etc/ai-sdlc-remote-maas`, `/etc/ai-sdlc-remote-caddy`,
+   `/var/lib/ai-sdlc-remote-caddy`, then `sudo systemctl daemon-reload`.
+8. Check: `ss -ltn` shows nothing on 443 or 18091, and the outside test of
    step 9 no longer connects.
 
 ## Troubleshooting
@@ -384,6 +407,7 @@ names vary between versions: check `tailscale funnel --help`.
 | Works from outside, not from inside the LAN | The router has no hairpin NAT. Test from outside. |
 | 403 from Caddy | The caller is not in `CLUSTER_EGRESS`: recheck the cluster egress addresses (step 7). |
 | 401 | Missing or wrong token: the cluster's Secret and the service's `tokenFile` differ (see [Token rotation](#token-rotation)). |
-| 429 with `Retry-After` | The rate limit (`rateLimitPerMinute`) or both concurrency slots are in use. Behind Caddy all callers share one address, so the limit applies to the whole service. |
+| 429 with `Retry-After` | The rate limit (`rateLimitPerMinute`): the gateways made more completions in the last minute than allowed. Behind Caddy all callers share one address, so the limit applies to the whole service. |
+| 429 without `Retry-After` | Both concurrency slots are in use (`local model service busy`); retry when a completion finishes. |
 | 502 | The agent CLI failed or returned no valid turn; see the service journal. |
 | 524 through Cloudflare | The completion took longer than Cloudflare's origin timeout: use Caddy or Tailscale Funnel. |

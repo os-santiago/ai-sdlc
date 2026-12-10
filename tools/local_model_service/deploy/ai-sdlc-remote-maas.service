@@ -1,22 +1,24 @@
-# The local model service on loopback, behind the TLS front end
+# The local model service on loopback, behind the TLS front end, for a
+# remote cluster. Its own unit, directory and port (18091): it runs beside,
+# and never replaces, the kind bridge service of local evaluation.
 # (development only; issue #1142). Guide: docs/operations/remote-model-bridge.md
 #
 # Install (as root, after reviewing every path). The unit runs the service
 # from a world-readable checkout in /opt/ai-sdlc (it imports
 # runtime/k8s/tools from the same checkout):
-#   install -d -m 0755 /etc/ai-sdlc-local-maas
-#   install -m 0644 remote-service.example.json /etc/ai-sdlc-local-maas/config.json   # then edit
-#   install -m 0600 /path/to/model-credential /etc/ai-sdlc-local-maas/token
-#   install -m 0600 /dev/null /etc/ai-sdlc-local-maas/provider.env                     # then edit
-#   install -m 0644 ai-sdlc-local-maas.service /etc/systemd/system/
-#   systemctl daemon-reload && systemctl enable --now ai-sdlc-local-maas.service
+#   install -d -m 0755 /etc/ai-sdlc-remote-maas
+#   install -m 0644 remote-service.example.json /etc/ai-sdlc-remote-maas/config.json   # then edit
+#   install -m 0600 /path/to/remote-model-service.token /etc/ai-sdlc-remote-maas/token
+#   install -m 0600 /dev/null /etc/ai-sdlc-remote-maas/provider.env                     # then edit
+#   install -m 0644 ai-sdlc-remote-maas.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ai-sdlc-remote-maas.service
 #
 # The service runs as a transient user (DynamicUser) that cannot read any
 # home directory, so:
 # - the agent CLI binary must live outside /home and /root and be readable
 #   and executable by any user (for example /usr/local/bin/claude);
 # - the token reaches the service as a systemd credential (LoadCredential),
-#   copied from a root-only file into /run/credentials/ai-sdlc-local-maas.service;
+#   copied from a root-only file into /run/credentials/ai-sdlc-remote-maas.service;
 # - provider settings come from a root-only environment file read by
 #   systemd before it drops privileges; list the variable names in the
 #   configuration's "environment" (for example ANTHROPIC_API_KEY,
@@ -33,12 +35,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -I -B /opt/ai-sdlc/tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
+ExecStart=/usr/bin/python3 -I -B /opt/ai-sdlc/tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-remote-maas/config.json
 Restart=on-failure
 RestartSec=5
-EnvironmentFile=-/etc/ai-sdlc-local-maas/provider.env
-LoadCredential=token:/etc/ai-sdlc-local-maas/token
-#LoadCredential=adc:/etc/ai-sdlc-local-maas/application_default_credentials.json
+EnvironmentFile=-/etc/ai-sdlc-remote-maas/provider.env
+LoadCredential=token:/etc/ai-sdlc-remote-maas/token
+#LoadCredential=adc:/etc/ai-sdlc-remote-maas/application_default_credentials.json
 
 # Identity and privileges
 DynamicUser=yes
