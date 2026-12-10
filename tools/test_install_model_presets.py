@@ -304,6 +304,136 @@ class CommandTests(unittest.TestCase):
 
 
 
+REMOTE_URL = 'https://model.example.net/v1/chat/completions'
+SERVICE_TOKEN = 'fixture-service-token-not-real-0123456789abcdef'
+
+
+class RemoteBridgeTests(unittest.TestCase):
+    """remote-bridge (#1142): the local model service published on a public
+    DNS name through a TLS front end for a remote cluster (OpenShift beta)."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.output = self.root / 'model'
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def token_file(self, value=SERVICE_TOKEN, name='service.token'):
+        path = self.root / name
+        path.write_text(value + '\n')
+        os.chmod(path, 0o600)
+        return path
+
+    def test_document_is_https_on_443_with_a_required_credential(self):
+        document = presets.build_upstream('remote-bridge', url=REMOTE_URL, credential=True)
+        self.assertEqual(document, {
+            'adapter': 'openai', 'url': REMOTE_URL, 'model': 'claude-sonnet', 'cidr': '', 'port': 443,
+            'seconds': 250, 'callSeconds': 300, 'reviewCallSeconds': 170, 'directAnswers': True,
+            'credentialSecret': 'ai-sdlc-model-upstream-credential'})
+        with self.assertRaisesRegex(ValueError, 'needs a bearer token'):
+            presets.build_upstream('remote-bridge', url=REMOTE_URL)
+        for url in (None, '', 'http://model.example.net/v1/chat/completions',
+                    'http://192.168.1.20:18090/v1/chat/completions'):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, 'remote-bridge preset needs --url https'):
+                presets.build_upstream('remote-bridge', url=url, credential=True)
+        # The installer's own HTTPS rule decides the rest.
+        for url in ('https://model.example.net:8443/v1/chat/completions', 'https://203.0.113.7/v1/chat/completions',
+                    'https://localhost/v1/chat/completions', 'https://model.example.net/v1/other'):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                presets.build_upstream('remote-bridge', url=url, credential=True)
+
+    def test_generate_with_the_operator_token(self):
+        summary = presets.generate('remote-bridge', self.output, key=SERVICE_TOKEN, url=REMOTE_URL)
+        credential, config_path = Path(summary['credential']), Path(summary['bridgeConfig'])
+        self.assertEqual(credential, self.output / 'model-credential')
+        for path in (credential, config_path):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(candidate_install.read_upstream_credential(credential), SERVICE_TOKEN)
+        values = installer_accepts(summary['upstream'], credential=True)
+        self.assertEqual(values['modelGateway']['upstream']['url'], REMOTE_URL)
+        self.assertEqual(values['modelGateway']['upstream']['credentialSecret'], presets.CREDENTIAL_SECRET)
+        config = json.loads(config_path.read_text())
+        # Loopback only, token only, rate limited, below the gateway budget.
+        self.assertEqual(config['address'], '127.0.0.1')
+        self.assertEqual(config['port'], 18090)
+        self.assertNotIn('allowedClients', config)
+        self.assertEqual(config['tokenFile'], str(credential.resolve()))
+        self.assertEqual(config['rateLimitPerMinute'], 60)
+        self.assertLess(config['seconds'], summary['document']['seconds'])
+        self.assertEqual(summary['installArgs'], ['--model-upstream', summary['upstream'],
+                                                  '--model-credential-file', summary['credential']])
+        self.assertNotIn(SERVICE_TOKEN, json.dumps(summary))
+        self.assertNotIn(SERVICE_TOKEN, config_path.read_text() + Path(summary['upstream']).read_text())
+
+    def test_generate_a_random_token_and_refuse_a_short_one(self):
+        summary = presets.generate('remote-bridge', self.output, url=REMOTE_URL, service_port=18191)
+        token = candidate_install.read_upstream_credential(summary['credential'])
+        self.assertGreaterEqual(len(token), 32)
+        self.assertEqual(json.loads(Path(summary['bridgeConfig']).read_text())['port'], 18191)
+        other = self.root / 'other'
+        with self.assertRaisesRegex(ValueError, 'at least 32 characters') as refused:
+            presets.generate('remote-bridge', other, key='short-token', url=REMOTE_URL)
+        self.assertNotIn('short-token', str(refused.exception))
+        self.assertFalse(other.exists())
+
+    def test_command_writes_the_set_without_printing_the_token(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(presets.sys, 'stdin', io.StringIO()), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = presets.main(['remote-bridge', '--url', REMOTE_URL, '--token-file', str(self.token_file()),
+                                 '--output-dir', str(self.output)])
+        self.assertEqual(code, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report['credential'], str(self.output / 'model-credential'))
+        self.assertEqual(report['bridgeConfig'], str(self.output / 'local-model-service.json'))
+        self.assertTrue(any('remote-model-bridge.md' in note for note in report['notes']))
+        self.assertNotIn(SERVICE_TOKEN, stdout.getvalue() + stderr.getvalue())
+        self.assertEqual((self.output / 'model-credential').read_text(), SERVICE_TOKEN + '\n')
+        for argv in (['remote-bridge', '--url', REMOTE_URL, '--no-key'],
+                     ['remote-bridge', '--url', REMOTE_URL, '--bridge-client', '10.0.0.5'],
+                     ['remote-bridge', '--url', REMOTE_URL, '--cidr', '10.0.0.5/32'],
+                     ['openai-compatible', '--url', REMOTE_URL, '--model', 'm', '--token-file', 'x']):
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                presets.main(argv + ['--output-dir', str(self.root / 'refused')])
+
+    def test_quickstart_seam_reuses_the_token_and_picks_up_a_rotation(self):
+        first = presets.write_preset('remote-bridge', self.output, url=REMOTE_URL)
+        self.assertIsNone(first['bridgeConfig'])   # never handed to the installer's allowlist update
+        self.assertTrue(first['serviceConfig'].is_file())
+        generated = first['modelCredentialFile'].read_text()
+        again = presets.write_preset('remote-bridge', self.output, url=REMOTE_URL)
+        self.assertEqual(again['modelCredentialFile'].read_text(), generated)
+        # The operator's token file wins and is re-read on every run (rotation).
+        rotated = presets.write_preset('remote-bridge', self.output, url=REMOTE_URL, token_file=self.token_file())
+        self.assertEqual(rotated['modelCredentialFile'].read_text(), SERVICE_TOKEN + '\n')
+        with self.assertRaisesRegex(ValueError, 'another model selection'):
+            presets.write_preset('remote-bridge', self.output, url='https://other.example.net/v1/chat/completions')
+        with self.assertRaisesRegex(ValueError, '--model-url'):
+            presets.write_preset('remote-bridge', self.root / 'none')
+
+    def test_quickstart_materializes_the_preset(self):
+        import install_quickstart
+        answers = {'cluster': 'qs-eval', 'repository': 'example/service', 'profile': 'delivery',
+                   'modelPreset': 'remote-bridge', 'modelUrl': REMOTE_URL,
+                   'modelCredentialFile': str(self.token_file()), 'projectManifest': str(self.token_file(name='m'))}
+        install_quickstart.validate(dict(answers, apiVersion=install_quickstart.API_VERSION,
+                                         kind=install_quickstart.KIND))
+        self.assertEqual(install_quickstart.upstream_url(answers), REMOTE_URL)
+        files = install_quickstart.materialize(dict(answers, images=str(self.token_file(name='i'))), self.root / 'work')
+        self.assertEqual(files['modelUpstream'], self.root / 'work' / 'model' / 'model-upstream.json')
+        self.assertEqual(files['modelCredentialFile'], self.root / 'work' / 'model' / 'model-credential')
+        options = install_quickstart.cli_options(answers, files, 'local')
+        self.assertEqual(options[options.index('--model-credential-file') + 1], str(files['modelCredentialFile']))
+        self.assertNotIn('--bridge-config', options)
+        missing = install_quickstart.missing_inputs(dict(answers, modelUrl=None))
+        self.assertIn('model-url-missing', [item['reason'] for item in missing])
+        with self.assertRaisesRegex(ValueError, 'modelUrl applies only'):
+            install_quickstart.validate(dict(answers, modelPreset='anthropic', apiVersion=install_quickstart.API_VERSION,
+                                             kind=install_quickstart.KIND))
+
+
 class BridgeWarningTests(unittest.TestCase):
     def test_the_warning_uses_the_validated_url_also_for_ipv6(self):
         seen = []

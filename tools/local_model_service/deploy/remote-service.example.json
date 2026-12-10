@@ -1,0 +1,14 @@
+{
+  "address": "127.0.0.1",
+  "port": 18090,
+  "tokenFile": "/run/credentials/ai-sdlc-local-maas.service/token",
+  "binary": "/usr/local/bin/claude",
+  "seconds": 240,
+  "concurrency": 2,
+  "rateLimitPerMinute": 60,
+  "models": {"claude-sonnet": "sonnet"},
+  "structuredOutput": true,
+  "bindWaitSeconds": 0,
+  "rebindOnAddressLoss": false,
+  "environment": ["ANTHROPIC_API_KEY"]
+}

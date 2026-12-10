@@ -1,0 +1,35 @@
+# Alternative without inbound ports (CGNAT, no router access): a Cloudflare
+# Tunnel publishes the loopback service on MODEL_HOST with Cloudflare's
+# publicly trusted certificate on 443 (development only; issue #1142).
+# Guide: docs/operations/remote-model-bridge.md#cgnat-or-no-router-access-use-a-tunnel
+#
+#   cloudflared tunnel login
+#   cloudflared tunnel create ai-sdlc-model          # prints TUNNEL-ID, writes its credentials JSON
+#   cloudflared tunnel route dns ai-sdlc-model model.example.net
+#   cloudflared tunnel --config /etc/cloudflared/ai-sdlc-model.yml run
+#
+# Limits to know before choosing it:
+# - Cloudflare answers 524 when the origin sends no response within about
+#   100 seconds on most plans. The service answers a completion only when it
+#   is complete, so calls longer than that fail: use it for short models, or
+#   prefer the Caddy front end or Tailscale Funnel.
+# - Restrict callers in the Cloudflare dashboard (a WAF custom rule that
+#   blocks requests whose source IP is not a cluster egress address); the
+#   tunnel itself admits any client. The service still requires its token.
+
+tunnel: TUNNEL-ID
+credentials-file: /etc/cloudflared/TUNNEL-ID.json
+# Never log request headers or bodies.
+loglevel: info
+no-autoupdate: true
+
+ingress:
+  - hostname: model.example.net
+    path: ^/v1/(chat/completions|models)$
+    service: http://127.0.0.1:18090
+    originRequest:
+      connectTimeout: 5s
+      noHappyEyeballs: true
+      disableChunkedEncoding: false
+  # Every other host or path.
+  - service: http_status:404

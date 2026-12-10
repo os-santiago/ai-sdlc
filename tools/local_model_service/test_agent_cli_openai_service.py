@@ -1,4 +1,6 @@
 """Local agent-CLI model service: OpenAI contract, isolation, fail closed."""
+import contextlib
+import io
 import json
 import os
 import stat
@@ -178,7 +180,8 @@ class StructuredOutputTests(ServiceTests):
     def test_config_rejects_a_non_boolean_switch(self):
         path = os.path.join(tempfile.mkdtemp(), "config.json")
         for value, ok in ((True, True), (False, True), ("false", False), (0, False)):
-            Path(path).write_text(json.dumps({"allowedClients": ["127.0.0.1"], "models": {"m": "m"}, "structuredOutput": value}))
+            Path(path).write_text(json.dumps({"address": "10.89.0.1", "allowedClients": ["10.89.0.5"], "models": {"m": "m"},
+                                              "structuredOutput": value}))
             with self.subTest(value=value):
                 if ok:
                     self.assertEqual(service.load_config(path)[0]["structuredOutput"], value)
@@ -277,6 +280,141 @@ class ClientAllowlistTests(unittest.TestCase):
         self.assertEqual(self.get("http://127.0.0.1:%d/v1/models" % second.server_address[1]), 200)
         self.assertIs(first.slots, second.slots)
         self.assertIs(first.allowlist, second.allowlist)
+
+
+class ExposureTests(unittest.TestCase):
+    """Bind rules: a token is required wherever a proxy, a tunnel or a public
+    client could reach the service (remote clusters, issue #1142)."""
+
+    def config(self, document, token=None):
+        directory = tempfile.mkdtemp()
+        if token is not None:
+            token_file = Path(directory) / "token"
+            token_file.write_text(token + "\n")
+            os.chmod(token_file, 0o600)
+            document = dict(document, tokenFile=str(token_file))
+        path = Path(directory) / "config.json"
+        path.write_text(json.dumps(dict({"models": {"m": "m"}}, **document)))
+        return path
+
+    def test_tokenless_only_on_a_private_address_with_private_clients(self):
+        self.assertIsNone(service.exposure_error("10.89.0.1", None, ["10.89.0.5"]))
+        self.assertIsNone(service.exposure_error("192.168.1.20", None, ["192.168.1.9", "fd00::5"]))
+        for address, clients in (("127.0.0.1", ["127.0.0.1"]), ("127.0.0.1", ["10.89.0.5"]), ("::1", ["10.89.0.5"]),
+                                 ("0.0.0.0", ["10.89.0.5"]), ("", ["10.89.0.5"]), ("::", ["10.89.0.5"]),
+                                 ("203.0.113.7", ["10.89.0.5"]), ("100.101.102.103", ["10.89.0.5"]),
+                                 ("10.89.0.1", ["127.0.0.1"]), ("10.89.0.1", ["198.51.100.4"]),
+                                 ("10.89.0.1", ["169.254.1.1"]), ("10.89.0.1", []), ("10.89.0.1", None),
+                                 ("not-an-address", ["10.89.0.5"])):
+            with self.subTest(address=address, clients=clients):
+                self.assertIsNotNone(service.exposure_error(address, None, clients))
+                # A token always satisfies the rule.
+                self.assertIsNone(service.exposure_error(address, TOKEN, clients))
+
+    def test_load_config_requires_a_token_on_loopback_and_public_exposure(self):
+        for document in ({"address": "127.0.0.1", "allowedClients": ["127.0.0.1"]}, {"allowedClients": ["10.89.0.5"]},
+                         {"address": "0.0.0.0", "allowedClients": ["10.89.0.5"]},
+                         {"address": "10.89.0.1", "allowedClients": ["203.0.113.9"]}):
+            with self.subTest(document=document):
+                with self.assertRaises(RuntimeError) as refused:
+                    service.load_config(self.config(document))
+                self.assertIn("tokenFile is required", str(refused.exception))
+                config, token, _, _ = service.load_config(self.config(document, TOKEN))
+                self.assertEqual(token, TOKEN)
+        # The loopback form behind a TLS proxy or tunnel: token only.
+        _, token, _, clients = service.load_config(self.config({"address": "127.0.0.1", "port": 18090}, TOKEN))
+        self.assertEqual((token, clients), (TOKEN, None))
+
+    def test_the_refusal_never_echoes_the_token(self):
+        secret = "t" * 31  # too short: refused
+        with self.assertRaises(RuntimeError) as refused:
+            service.load_config(self.config({"address": "127.0.0.1"}, secret))
+        self.assertNotIn(secret, str(refused.exception))
+
+    def test_limits_are_validated(self):
+        for document in ({"rateLimitPerMinute": 0}, {"rateLimitPerMinute": 6001}, {"rateLimitPerMinute": "60"},
+                         {"rateLimitPerMinute": True}, {"concurrency": 0}, {"concurrency": "2"}, {"concurrency": 65}):
+            with self.subTest(document=document):
+                with self.assertRaises(RuntimeError):
+                    service.load_config(self.config(dict({"address": "127.0.0.1"}, **document), TOKEN))
+        config, _, _, _ = service.load_config(self.config({"address": "127.0.0.1", "rateLimitPerMinute": 30}, TOKEN))
+        self.assertEqual(config["rateLimitPerMinute"], 30)
+
+    def test_a_reload_cannot_open_a_tokenless_service_to_loopback_or_public_clients(self):
+        path = self.config({"address": "10.89.0.1", "allowedClients": ["10.89.0.5"]})
+        allowlist = service.Allowlist(["10.89.0.5"], None, path, address="10.89.0.1")
+        for clients in (["10.89.0.5", "127.0.0.1"], ["10.89.0.5", "203.0.113.9"]):
+            with self.subTest(clients=clients):
+                path.write_text(json.dumps({"models": {"m": "m"}, "allowedClients": clients}) + " " * len(clients[1]))
+                self.assertEqual(allowlist.get(), frozenset({"10.89.0.5"}))
+        path.write_text(json.dumps({"models": {"m": "m"}, "allowedClients": ["10.89.0.5", "10.89.0.6"]}))
+        self.assertEqual(allowlist.get(), frozenset({"10.89.0.5", "10.89.0.6"}))
+        # With a token the allowlist only narrows access, so any address is accepted.
+        tokened = service.Allowlist(["10.89.0.5"], TOKEN, path, address="127.0.0.1")
+        path.write_text(json.dumps({"models": {"m": "m"}, "allowedClients": ["127.0.0.1"]}) + "      ")
+        self.assertEqual(tokened.get(), frozenset({"127.0.0.1"}))
+
+
+class RateLimitTests(unittest.TestCase):
+    def test_sliding_window_per_client(self):
+        now = [1000.0]
+        limiter = service.RateLimiter(2, clock=lambda: now[0])
+        self.assertEqual((limiter.admit("a"), limiter.admit("a")), (0, 0))
+        self.assertAlmostEqual(limiter.admit("a"), 60.0)
+        self.assertEqual(limiter.admit("b"), 0)
+        now[0] += 30
+        self.assertAlmostEqual(limiter.admit("a"), 30.0)
+        now[0] += 30.5
+        self.assertEqual(limiter.admit("a"), 0)
+        # Idle clients are dropped from the table.
+        now[0] += 120
+        limiter.admit("c")
+        self.assertEqual(set(limiter.admitted), {"c"})
+
+    def test_bounds(self):
+        for limit in (0, 6001, "5", 1.5, True):
+            with self.subTest(limit=limit):
+                with self.assertRaises(ValueError):
+                    service.RateLimiter(limit)
+
+    def test_the_service_answers_429_with_retry_after_and_logs_no_token(self):
+        directory = tempfile.mkdtemp()
+        record = os.path.join(directory, "record.json")
+        binary = os.path.join(directory, "claude")
+        Path(binary).write_text(FAKE % {"record": record, "mode": "ok", "tool": "read_file", "always": False})
+        os.chmod(binary, stat.S_IRWXU)
+        backend = service.ClaudeCLI(binary, {"PATH": "/usr/bin:/bin"}, 5)
+        server = service.Server(("127.0.0.1", 0), backend, TOKEN, {"claude-sonnet": "sonnet"},
+                                limiter=service.RateLimiter(1))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:%d/v1/chat/completions" % server.server_address[1]
+        body = json.dumps({"model": "claude-sonnet", "max_tokens": 512, "tools": TOOLS,
+                           "messages": [{"role": "user", "content": "PROMPT-TEXT"}]}).encode()
+
+        def post(token):
+            request = urllib.request.Request(url, data=body, headers={"Authorization": "Bearer " + token,
+                                                                      "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    return response.status, response.headers
+            except urllib.error.HTTPError as error:
+                with error:
+                    return error.code, error.headers
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(post(TOKEN)[0], 200)
+            status, headers = post(TOKEN)
+            # Unauthorized calls are refused before the limiter and not counted.
+            self.assertEqual(post("wrong" * 10)[0], 401)
+        self.assertEqual(status, 429)
+        self.assertTrue(1 <= int(headers["Retry-After"]) <= 60)
+        events = [json.loads(line) for line in log.getvalue().splitlines() if line.startswith("{")]
+        self.assertEqual([e["reason"] for e in events if e.get("event") == "request-refused"], ["rate-limited", "unauthorized"])
+        self.assertNotIn(TOKEN, log.getvalue())
+        self.assertNotIn("PROMPT-TEXT", log.getvalue())
+        self.assertNotIn("wrong", log.getvalue())
 
 
 class AddressTests(unittest.TestCase):

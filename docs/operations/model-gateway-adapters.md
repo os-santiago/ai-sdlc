@@ -237,6 +237,10 @@ CGNAT ranges. A name that resolves to a private address (for example an internal
 gateway with a certificate from a public CA) needs that one address in `cidr`.
 A private CA is not supported: the gateway image trusts only the system CAs.
 
+To publish the local agent-CLI model service this way for a remote cluster
+(the `remote-bridge` preset, Caddy with ACME or a tunnel), see
+[Expose the local model service to a remote cluster](remote-model-bridge.md).
+
 ### Host relay alternative
 
 If the service cannot be reached over HTTPS from the cluster (a private CA, a

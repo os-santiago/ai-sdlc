@@ -1,0 +1,81 @@
+# The local model service on loopback, behind the TLS front end
+# (development only; issue #1142). Guide: docs/operations/remote-model-bridge.md
+#
+# Install (as root, after reviewing every path). The unit runs the service
+# from a world-readable checkout in /opt/ai-sdlc (it imports
+# runtime/k8s/tools from the same checkout):
+#   install -d -m 0755 /etc/ai-sdlc-local-maas
+#   install -m 0644 remote-service.example.json /etc/ai-sdlc-local-maas/config.json   # then edit
+#   install -m 0600 /path/to/model-credential /etc/ai-sdlc-local-maas/token
+#   install -m 0600 /dev/null /etc/ai-sdlc-local-maas/provider.env                     # then edit
+#   install -m 0644 ai-sdlc-local-maas.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ai-sdlc-local-maas.service
+#
+# The service runs as a transient user (DynamicUser) that cannot read any
+# home directory, so:
+# - the agent CLI binary must live outside /home and /root and be readable
+#   and executable by any user (for example /usr/local/bin/claude);
+# - the token reaches the service as a systemd credential (LoadCredential),
+#   copied from a root-only file into /run/credentials/ai-sdlc-local-maas.service;
+# - provider settings come from a root-only environment file read by
+#   systemd before it drops privileges; list the variable names in the
+#   configuration's "environment" (for example ANTHROPIC_API_KEY,
+#   CLAUDE_CODE_OAUTH_TOKEN, or CLAUDE_CODE_USE_VERTEX with
+#   ANTHROPIC_VERTEX_PROJECT_ID and CLOUD_ML_REGION);
+# - for Vertex, uncomment the adc credential and point
+#   GOOGLE_APPLICATION_CREDENTIALS at it in "environmentValues".
+
+[Unit]
+Description=AI-SDLC local model service on loopback (development only)
+Documentation=https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/remote-model-bridge.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -B /opt/ai-sdlc/tools/local_model_service/agent_cli_openai_service.py --config /etc/ai-sdlc-local-maas/config.json
+Restart=on-failure
+RestartSec=5
+EnvironmentFile=-/etc/ai-sdlc-local-maas/provider.env
+LoadCredential=token:/etc/ai-sdlc-local-maas/token
+#LoadCredential=adc:/etc/ai-sdlc-local-maas/application_default_credentials.json
+
+# Identity and privileges
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# File system
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+UMask=0077
+# Kernel and process
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# Refuse a filtered call with an error instead of killing the process.
+SystemCallErrorNumber=EPERM
+# The agent CLI runs a JIT-compiling JavaScript runtime: keep
+# MemoryDenyWriteExecute off.
+MemoryDenyWriteExecute=no
+# Network: loopback listener, outbound HTTPS to the model provider.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Bounds
+TasksMax=256
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target
