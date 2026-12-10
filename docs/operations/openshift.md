@@ -156,10 +156,14 @@ leaves out `platform`, which accepts only `kind` and `konflux`, and a
 conflicting `--runtime-class` is refused. It renders the chart with
 `openshift.enabled=true`.
 
-The model endpoint must be reachable from the cluster's pods at a literal
-private address. On OpenShift Local with user-mode networking, pods reach the
-host's addresses through the VM's network proxy, and the host sees the
-connection as coming from its own address.
+The model endpoint must be reachable from the cluster's pods, either at a
+literal private address or over HTTPS on a public DNS name on 443
+([two endpoint forms](model-gateway-adapters.md#two-endpoint-forms)). On
+OpenShift Local with user-mode networking, pods reach the host's addresses
+through the VM's network proxy, and the host sees the connection as coming
+from its own address. For a cluster on the internet that should use the
+agent-CLI model service on your workstation, see
+[Expose the local model service to a remote cluster](remote-model-bridge.md).
 
 ## Delivery registry
 

@@ -73,7 +73,7 @@ REQUIRED = ('apiVersion', 'kind', 'cluster', 'repository', 'profile')
 OPTIONAL = {'provider': str, 'githubAuth': str, 'images': str, 'release': str, 'modelUpstream': str,
             'modelCredentialFile': str, 'modelPreset': str, 'projectManifest': str, 'generateManifest': bool,
             'flowConsole': bool, 'workers': int, 'timeout': str, 'skipModelProbe': bool, 'recorded': dict,
-            'allowReleaseMismatch': bool, 'resolvedRevision': str, 'bridgeConfig': str}
+            'allowReleaseMismatch': bool, 'resolvedRevision': str, 'bridgeConfig': str, 'modelUrl': str}
 PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest', 'bridgeConfig')
 
 # Seams to the generators of the other epic items (#1113). Each is optional:
@@ -158,6 +158,10 @@ def missing_inputs(answers):
                                 'the delivery profile needs a model upstream',
                                 'pass --model-upstream FILE' + (' or --model-preset NAME' if seam('model') else '')
                                 + ' (docs/operations/model-gateway-adapters.md)'))
+        if answers.get('modelPreset') == 'remote-bridge' and not answers.get('modelUrl'):
+            checks.append(check('model-upstream', 'fail', 'model-url-missing',
+                                'the remote-bridge preset needs the public endpoint of the local model service',
+                                'pass --model-url https://NAME/v1/chat/completions (docs/operations/remote-model-bridge.md)'))
         if not (answers.get('projectManifest') or answers.get('generateManifest')):
             checks.append(check('project-manifest', 'fail', 'project-manifest-missing',
                                 'the delivery profile needs a project manifest',
@@ -213,6 +217,9 @@ def validate(answers, allow_missing=False):
         raise ValueError('bridgeConfig requires modelUpstream or modelPreset')
     if 'modelUpstream' in answers and 'modelPreset' in answers:
         raise ValueError('Choose either modelUpstream (a reviewed file) or modelPreset, not both')
+    # The public endpoint of the remote-bridge preset (docs/operations/remote-model-bridge.md).
+    if answers.get('modelUrl') and answers.get('modelPreset') != 'remote-bridge':
+        raise ValueError('modelUrl applies only to modelPreset remote-bridge')
     if 'projectManifest' in answers and answers.get('generateManifest'):
         raise ValueError('Choose either projectManifest or generateManifest, not both')
     recorded = answers.get('recorded')
@@ -231,7 +238,7 @@ def validate(answers, allow_missing=False):
         if answers.get('repository') and not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', answers['repository']):
             raise ValueError('repository must be OWNER/REPO')
         for key in ('modelUpstream', 'modelPreset', 'modelCredentialFile', 'projectManifest', 'generateManifest',
-                    'bridgeConfig'):
+                    'bridgeConfig', 'modelUrl'):
             if answers.get(key):
                 raise ValueError(key + ' requires the delivery profile')
     return answers
@@ -243,7 +250,7 @@ FLAGS = {'cluster': 'cluster', 'repository': 'repository', 'profile': 'profile',
          'model_preset': 'modelPreset', 'project_manifest': 'projectManifest',
          'generate_manifest': 'generateManifest', 'workers': 'workers', 'timeout': 'timeout',
          'skip_model_probe': 'skipModelProbe', 'flow_console': 'flowConsole',
-         'allow_release_mismatch': 'allowReleaseMismatch', 'bridge_config': 'bridgeConfig'}
+         'allow_release_mismatch': 'allowReleaseMismatch', 'bridge_config': 'bridgeConfig', 'model_url': 'modelUrl'}
 
 # The exit status of an intentional stop for review (not a failure).
 REVIEW_EXIT = 3
@@ -303,6 +310,8 @@ def collect(args, interactive, prompt=input):
                 answers['modelPreset'] = ask('Model preset (or a path to a reviewed upstream JSON)', prompt=prompt)
                 if Path(answers['modelPreset']).expanduser().is_file():
                     answers['modelUpstream'] = str(Path(answers.pop('modelPreset')).expanduser().resolve())
+                elif answers['modelPreset'] == 'remote-bridge' and not answers.get('modelUrl'):
+                    answers['modelUrl'] = ask('Public model endpoint https://NAME/v1/chat/completions', prompt=prompt)
             else:
                 answers['modelUpstream'] = str(Path(ask('Model upstream JSON file (docs/operations/model-gateway-adapters.md)',
                                                         prompt=prompt)).expanduser().resolve())
@@ -429,6 +438,8 @@ def upstream_url(answers):
             return json.loads(Path(answers['modelUpstream']).read_text()).get('url')
         except (OSError, ValueError, AttributeError):
             return None
+    if answers.get('modelPreset') == 'remote-bridge':
+        return answers.get('modelUrl')
     if answers.get('modelPreset') == 'local-bridge':
         import install_model_presets
         return 'http://%s:%d/v1/chat/completions' % (install_model_presets.BRIDGE_ADDRESS,
@@ -727,7 +738,14 @@ def materialize(answers, workdir):
         release_revision_check(lock, answers)
         files['images'] = lock
     if answers.get('modelPreset'):
-        generated = seam('model')(answers['modelPreset'], output_dir=workdir / 'model')
+        settings = {}
+        if answers['modelPreset'] == 'remote-bridge':
+            # The operator's service token (the --model-credential-file) is
+            # copied into the generated set; without one, a random token is
+            # generated once and reused on reruns.
+            settings = {'url': answers.get('modelUrl'),
+                        'token_file': Path(answers['modelCredentialFile']) if answers.get('modelCredentialFile') else None}
+        generated = seam('model')(answers['modelPreset'], output_dir=workdir / 'model', **settings)
         files['modelUpstream'] = Path(generated['modelUpstream'])
         if generated.get('modelCredentialFile'):
             files['modelCredentialFile'] = Path(generated['modelCredentialFile'])
@@ -1044,7 +1062,8 @@ def parser():
     result.add_argument('--model-upstream', type=Path, help='Reviewed model upstream JSON (docs/operations/model-gateway-adapters.md)')
     result.add_argument('--model-credential-file', type=Path, help='File with the model bearer token; only its path is recorded')
     result.add_argument('--bridge-config', type=Path, help='Local model service configuration the installer may update with the new kind node addresses (allowedClients) before the rollout; a file you own (docs/quickstart.md#local-model-bridge)')
-    result.add_argument('--model-preset', help='Generate the model upstream from a preset (when available)')
+    result.add_argument('--model-preset', help='Generate the model upstream from a preset (when available): anthropic, openai-compatible, local-bridge or remote-bridge')
+    result.add_argument('--model-url', help='remote-bridge: the public https://NAME/v1/chat/completions of the TLS front end (docs/operations/remote-model-bridge.md); --model-credential-file is then its service token')
     result.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest; quickstart installs a copy')
     result.add_argument('--generate-manifest', action='store_true', default=None, help='Propose a manifest from the repository (when available)')
     result.add_argument('--flow-console', action='store_true', default=None, help='Install the read-only flow console (default with delivery)')

@@ -41,6 +41,32 @@ ai-sdlc (kind)  --OpenAI API (allowlist/token)-->  host service  -->  claude -p 
   than NetworkPolicy enforcement. Where access must be limited to the
   gateway itself, use an independent credential (`tokenFile`) held only by
   the gateway.
+- Token rule: `tokenFile` is required unless the service listens on one
+  private, non-loopback address (RFC 1918 or IPv6 unique local, such as the
+  kind bridge or a LAN address) and every `allowedClients` entry is such an
+  address too. On loopback, on every interface (`0.0.0.0`, `::`) or on a
+  public address the service refuses to start without a token: a reverse
+  proxy or tunnel on the host makes every internet caller arrive from
+  `127.0.0.1`, so an address allowlist cannot tell them apart. A hot
+  allowlist reload that would break the rule is refused
+  (`allowlist-reload-refused`). A tokenless allowlist may still name this
+  host's own addresses (the kind bridge configuration lists its gateway); the
+  service then logs `tokenless-allowlist-includes-host` at start, because any
+  local process, or a local proxy or tunnel pointed at that private address,
+  is admitted without the token. Never point a proxy or tunnel at a tokenless
+  service.
+- Limits: `concurrency` completions at once (1-64, default 2; saturation is
+  429 without `Retry-After`), `rateLimitPerMinute` completions per client
+  address in any 60-second window (1-6000; opt-in: without the key there is
+  no limit, and the `remote-bridge` preset writes 60; 429 with
+  `Retry-After`; only valid, authorized requests that got a slot count), and
+  128 KiB per request body. Behind a proxy all callers share the proxy's
+  address, so the rate limit applies to the whole service.
+- Logging: a refused request logs `request-refused` with the reason
+  (`unauthorized`, `rate-limited`) and the client address, at most 10 lines
+  per reason per minute (then one `request-refused-suppressed` count); a
+  completion logs sizes and shapes. Headers, the token and prompts are never
+  logged, and the `Server` header names no software version.
 
 Each call runs `claude -p` in a fresh empty directory with a minimal
 environment:
@@ -111,6 +137,19 @@ call failed as `deadline` (issue #1054; see
 Bind only to the kind bridge address. In the installation, select the `openai`
 adapter with `url: http://10.89.0.1:18090/v1/chat/completions`, `cidr:
 10.89.0.1/32`, `port: 18090` and the model alias.
+
+### A remote cluster
+
+For a cluster that is not on this host (for example a disposable OpenShift
+cluster), run the service on `127.0.0.1` with `tokenFile` and publish it on a
+public DNS name with TLS on 443: `./install.sh model-upstream remote-bridge
+--url https://NAME/v1/chat/completions` writes the upstream, the token and
+this service's configuration (`127.0.0.1:18091`, its own unit and file
+names, so it runs beside the kind bridge service on 18090). [`deploy/`](deploy/) holds a Caddyfile (ACME,
+cluster egress allowlist, only the API paths), a Cloudflare Tunnel
+configuration and hardened systemd units. The step-by-step guide, with the
+router, firewall, CGNAT, token rotation and teardown steps, is
+[Expose the local model service to a remote cluster](../../docs/operations/remote-model-bridge.md).
 
 ### The bridge address and the allowlist over time
 

@@ -63,7 +63,13 @@ Or generate the document (and, when needed, the credential file, mode
 ./install.sh model-upstream local-bridge --output-dir ~/.config/ai-sdlc \
   --pass-env CLAUDE_CODE_USE_VERTEX --pass-env ANTHROPIC_VERTEX_PROJECT_ID \
   --pass-env CLOUD_ML_REGION --pass-env GOOGLE_APPLICATION_CREDENTIALS          # Claude CLI with Vertex on the host
+./install.sh model-upstream remote-bridge --url https://model.example.net/v1/chat/completions \
+  --output-dir ~/.config/ai-sdlc/remote-model                                    # that service, for a remote cluster
 ```
+
+`remote-bridge` serves a cluster that is not on this host: the service listens
+on loopback with a required token, and a TLS front end publishes it; see
+[Expose the local model service to a remote cluster](operations/remote-model-bridge.md).
 
 The local model service starts the CLI with a minimal environment, so name
 every variable the CLI needs with `--pass-env`. The values stay in the
