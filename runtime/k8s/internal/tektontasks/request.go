@@ -213,9 +213,7 @@ func (r Request) PipelineRun(runtimeClass string) (map[string]any, error) {
 	if r.Validate() != nil {
 		return nil, ErrRequest
 	}
-	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{
-		"runAsNonRoot": true, "runAsUser": int64(65532), "runAsGroup": int64(65532), "fsGroup": int64(65532),
-		"seccompProfile": map[string]any{"type": "RuntimeDefault"}}}
+	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": PodSecurityContext()}
 	params := []any{param("repository", r.Repository), param("revision", r.Revision)}
 	workspaces := []any{map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
 		"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "4Gi"}}}}}}

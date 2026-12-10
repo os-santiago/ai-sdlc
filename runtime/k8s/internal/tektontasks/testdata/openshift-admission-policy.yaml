@@ -1,0 +1,442 @@
+# Admission control for PipelineRuns in ai-sdlc-ci: only the catalog
+# pipelines, only the token-free runner account, no egress label (labels
+# propagate from the PipelineRun to its pods, where network-policy.yaml reads
+# them), and only the reviewed workspace bindings: a fresh source claim
+# without a data source, and a repository cache that is read-only except for
+# maven-dependencies (which an administrator may also bind to a deps-<key>
+# verifier cache work claim, docs/operations/dependency-cache.md). Writing a
+# cache (maven-dependencies and its browser variant) and pushing an image to
+# the delivery registry (maven-image) are limited to cluster administrators
+# and the delivery controller; that its revision is the current
+# base-branch head and its claim belongs to its repository is checked by the caller
+# (tools/tekton_ci_run.py, internal/tektontasks), because admission can
+# neither read GitHub nor compute the claim digest. Tekton accepts no inline
+# specifications (feature flag), so a run cannot bring its own tasks. Pod
+# templates and per-task overrides are allowlisted field by field (on a kind
+# cluster with workers Tekton's defaulting adds the installer's default pod
+# template, the CI-worker nodeSelector and sandbox toleration, to the run
+# template; only those exact values are admitted): env,
+# volumes, DNS or host aliases there would let a run reshape candidate pods
+# (for example fake the address the egress gate probes, or load a candidate
+# file with NODE_OPTIONS). RBAC must never grant create, update or patch on
+# TaskRuns, CustomRuns or Pods in ai-sdlc-ci: these policies cover
+# PipelineRuns (TaskRuns only for the maven step image, below), because the
+# Tekton controller creates the TaskRuns and Pods itself, and a label patched
+# onto a pod would change its egress at once.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-ci-pipelineruns
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [tekton.dev]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [pipelineruns]
+  validations:
+    - expression: >-
+        object.spec.all(k, k in ['pipelineRef', 'params', 'timeouts', 'taskRunTemplate', 'workspaces', 'taskRunSpecs'])
+      message: only reviewed PipelineRun fields may be set
+    - expression: >-
+        !has(object.spec.taskRunTemplate) || object.spec.taskRunTemplate.all(k, k in ['serviceAccountName', 'podTemplate'])
+      message: taskRunTemplate allows only serviceAccountName and podTemplate
+    - expression: >-
+        (!has(object.spec.taskRunTemplate) || !has(object.spec.taskRunTemplate.podTemplate) ||
+         (object.spec.taskRunTemplate.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName', 'nodeSelector', 'tolerations']) &&
+          (!has(object.spec.taskRunTemplate.podTemplate.nodeSelector) ||
+           object.spec.taskRunTemplate.podTemplate.nodeSelector.size() == 0) &&
+          (!has(object.spec.taskRunTemplate.podTemplate.tolerations) ||
+           object.spec.taskRunTemplate.podTemplate.tolerations.size() == 0) &&
+          (!has(object.spec.taskRunTemplate.podTemplate.runtimeClassName) ||
+           object.spec.taskRunTemplate.podTemplate.runtimeClassName in ['kata']) &&
+          !has(object.spec.taskRunTemplate.podTemplate.priorityClassName))) &&
+        (!has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
+          s.all(k, k in ['pipelineTaskName', 'serviceAccountName', 'podTemplate', 'stepSpecs', 'sidecarSpecs', 'computeResources', 'metadata']) &&
+          (!has(s.podTemplate) ||
+           (s.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName']) &&
+            (!has(s.podTemplate.runtimeClassName) || s.podTemplate.runtimeClassName in ['kata']) &&
+            (!has(s.podTemplate.priorityClassName) ||
+             (s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate' &&
+              object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-image'] &&
+              s.pipelineTaskName == 'build-test')))) &&
+          (!has(s.stepSpecs) || s.stepSpecs.all(x, x.all(k, k in ['name', 'computeResources']))) &&
+          (!has(s.sidecarSpecs) || s.sidecarSpecs.all(x, x.all(k, k in ['name', 'computeResources'])))))
+      message: pod templates allow only automountServiceAccountToken, securityContext, the kata runtime class, on build-test alone the candidate priority class, and in the run template no node placement; step and sidecar overrides only computeResources
+    - expression: >-
+        has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) &&
+        object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',
+                                         'ai-sdlc-maven-image', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-dependencies-browser',
+                                         'ai-sdlc-maven-dependency-overlay', 'ai-sdlc-maven-dependency-cache']
+      message: only the reviewed catalog pipelines may run
+    # The maven step's image is a Task parameter that only the reviewed
+    # Pipelines set (the -browser pipelines pin the Playwright image); a run
+    # cannot choose it. ai-sdlc-ci-taskrun-step-images below admits only the
+    # reviewed digests on the TaskRuns Tekton creates.
+    - expression: >-
+        !has(object.spec.params) || object.spec.params.all(p, !has(p.name) || p.name != 'step-image')
+      message: a run cannot set step-image; the reviewed pipelines pin the maven step image
+    - expression: >-
+        has(object.spec.taskRunTemplate) && has(object.spec.taskRunTemplate.serviceAccountName) &&
+        object.spec.taskRunTemplate.serviceAccountName == 'ai-sdlc-ci-runner' &&
+        (!has(object.spec.taskRunTemplate.podTemplate) ||
+         !has(object.spec.taskRunTemplate.podTemplate.automountServiceAccountToken) ||
+         object.spec.taskRunTemplate.podTemplate.automountServiceAccountToken == false)
+      message: runs use the token-free ai-sdlc-ci-runner account
+    # Two exceptions: the dependency overlay pipeline's prepare and seal
+    # tasks (Task dependency-overlay-claim, which mounts no workspace and
+    # runs no repository or Maven code) hand the overlay over as
+    # ai-sdlc-ci-overlay-sealer, and the dependency cache pipeline's prepare
+    # and seal tasks (the same Task, kind cache) hand a base cache over as
+    # ai-sdlc-ci-cache-sealer, each with its token; the chart grants each
+    # account its verbs and bounds them (templates/dependency-overlay.yaml,
+    # templates/dependency-cache.yaml). Neither account is admitted on a
+    # task that mounts a workspace or runs Maven.
+    - expression: >-
+        !has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
+          (object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay' && s.pipelineTaskName in ['prepare', 'seal'] &&
+           has(s.serviceAccountName) && s.serviceAccountName == 'ai-sdlc-ci-overlay-sealer') ||
+          (object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-cache' && s.pipelineTaskName in ['prepare', 'seal'] &&
+           has(s.serviceAccountName) && s.serviceAccountName == 'ai-sdlc-ci-cache-sealer') ||
+          ((!has(s.serviceAccountName) || s.serviceAccountName == 'ai-sdlc-ci-runner') &&
+           (!has(s.podTemplate) || !has(s.podTemplate.automountServiceAccountToken) ||
+            s.podTemplate.automountServiceAccountToken == false)))
+      message: per-task overrides keep the token-free runner account, except the overlay and cache pipelines' prepare and seal tasks, which run as ai-sdlc-ci-overlay-sealer and ai-sdlc-ci-cache-sealer
+    - expression: >-
+        (!has(object.metadata.labels) || !('ai-sdlc.io/ci-egress' in object.metadata.labels)) &&
+        (!has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
+          !has(s.metadata) || !has(s.metadata.labels) || !('ai-sdlc.io/ci-egress' in s.metadata.labels)))
+      message: egress labels come only from the reviewed Tasks
+    # Besides cluster administrators, the delivery controller may refresh its
+    # repository's cache after a merge that changed dependency key files, and
+    # only with a repository manager: the chart renders its
+    # ai-sdlc-delivery-controller-pipelineruns policy with these pipelines
+    # only under delivery.dependencyRefresh, and limits them to its own
+    # repository, cache claim, manifest modules and their reviewed services
+    # and Maven arguments, with no mirror URL
+    # (docs/operations/delivery-controller.md#dependency-refresh).
+    - expression: >-
+        !(object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
+        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins') ||
+        request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller'
+      message: only cluster administrators and the delivery controller may run maven-dependencies (and its browser variant), which writes a shared cache
+    # The dependency overlay pipeline (epic #1035 step 2) seals what it
+    # resolves into the verifier namespace. Besides cluster administrators,
+    # only the verifier may run it; the chart's
+    # ai-sdlc-verifier-dependency-overlay-runs policy pins the verifier's
+    # runs field by field. Its inputs are release coordinates, checked here
+    # for everyone with the grammar of project.ValidOverlayArtifactsParam,
+    # and its work claim is its own key's.
+    - expression: >-
+        object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-overlay' ||
+        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins') ||
+        request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller'
+      message: only cluster administrators and the verifier may run the dependency overlay pipeline
+    - expression: >-
+        object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-overlay' ||
+        (has(object.spec.params) &&
+         object.spec.params.exists_one(p, has(p.name) && p.name == 'overlay-key' && has(p.value) && type(p.value) == string &&
+           p.value.matches('^[0-9a-f]{64}$') &&
+           has(object.spec.workspaces) && object.spec.workspaces.exists_one(w, w.name == 'overlay') &&
+           object.spec.workspaces.exists(w, w.name == 'overlay' && has(w.persistentVolumeClaim) &&
+             w.persistentVolumeClaim.claimName == 'deps-overlay-' + p.value)) &&
+         object.spec.params.exists_one(p, has(p.name) && p.name == 'artifacts' && has(p.value) && type(p.value) == string &&
+           p.value.split('\n').size() <= 32 &&
+           p.value.split('\n').all(l, l.matches('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[0-9][0-9A-Za-z._+-]{0,63}:(jar|pom)$') &&
+             !l.split(':')[2].upperAscii().contains('SNAPSHOT') && !l.matches('-[0-9]{8}[.][0-9]{6}-[0-9]+:(jar|pom)$'))))
+      message: a dependency overlay run takes its key, its own key's work claim and 1-32 release coordinates
+    # The dependency cache pipeline (issue #1057) fills a base cache from a
+    # trusted revision with the repository manager's egress and seals it
+    # into the verifier namespace. Besides cluster administrators, only the
+    # verifier may run it; the chart's ai-sdlc-verifier-dependency-cache-runs
+    # policy pins the verifier's runs to its repository and the manifest's
+    # modules. For everyone: a full commit SHA, the key, and as the writable
+    # cache exactly that key's work claim deps-<key>. That the revision is
+    # the verification's pinned base-branch head is checked by the caller
+    # (admission cannot read GitHub), as for maven-dependencies.
+    - expression: >-
+        object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-cache' ||
+        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins') ||
+        request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller'
+      message: only cluster administrators and the verifier may run the dependency cache pipeline
+    - expression: >-
+        object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-cache' ||
+        (has(object.spec.params) &&
+         object.spec.params.exists_one(p, has(p.name) && p.name == 'revision' && has(p.value) && type(p.value) == string &&
+           p.value.matches('^[0-9a-f]{40}$')) &&
+         object.spec.params.exists_one(p, has(p.name) && p.name == 'cache-key' && has(p.value) && type(p.value) == string &&
+           p.value.matches('^[0-9a-f]{64}$') &&
+           has(object.spec.workspaces) && object.spec.workspaces.exists_one(w, w.name == 'maven-cache') &&
+           object.spec.workspaces.exists(w, w.name == 'maven-cache' && has(w.persistentVolumeClaim) &&
+             w.persistentVolumeClaim.claimName == 'deps-' + p.value)))
+      message: a dependency cache run takes a full commit SHA, its key and its own key's work claim deps-<key>
+    # Its image task mounts the registry push credential. Besides cluster
+    # administrators, only the delivery controller's service account may run
+    # it (docs/operations/delivery-controller.md); that account may run
+    # nothing else, and only for its own repository, modules and base image
+    # (the chart's ai-sdlc-delivery-controller-pipelineruns policy). It never
+    # holds the credential: the push task mounts it.
+    - expression: >-
+        object.spec.pipelineRef.name != 'ai-sdlc-maven-image' ||
+        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins') ||
+        request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller'
+      message: only cluster administrators and the delivery controller may run maven-image, which pushes to the delivery registry
+    - expression: >-
+        !(object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-image']) ||
+        (has(object.spec.taskRunSpecs) && object.spec.taskRunSpecs.filter(s, s.pipelineTaskName == 'build-test').size() == 1 &&
+         object.spec.taskRunSpecs.exists(s,
+          s.pipelineTaskName == 'build-test' && has(s.podTemplate) && has(s.podTemplate.runtimeClassName) &&
+          s.podTemplate.runtimeClassName == 'kata' && has(s.podTemplate.priorityClassName) &&
+          s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate'))
+      message: maven-build-test (and its browser variant) and maven-image run candidate code (build-test) only under the kata sandbox and the candidate pod quota, with exactly one build-test override
+    - expression: >-
+        !has(object.spec.workspaces) || object.spec.workspaces.all(w,
+          (w.name == 'source' && w.all(k, k in ['name', 'volumeClaimTemplate']) && has(w.volumeClaimTemplate.spec) &&
+           w.volumeClaimTemplate.spec.all(k, k in ['accessModes', 'resources'])) ||
+          (w.name == 'candidate' && w.all(k, k in ['name', 'configMap']) && w.configMap.all(k, k in ['name']) &&
+           w.configMap.name.startsWith('ai-sdlc-candidate-') &&
+           object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-build-test-browser']) ||
+          (w.name == 'maven-cache' && w.all(k, k in ['name', 'persistentVolumeClaim']) && has(w.persistentVolumeClaim) &&
+           ((w.persistentVolumeClaim.claimName.startsWith('ai-sdlc-ci-maven-cache-') &&
+             (object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'] ||
+              (has(w.persistentVolumeClaim.readOnly) && w.persistentVolumeClaim.readOnly == true))) ||
+            (w.persistentVolumeClaim.claimName.matches('^deps-[0-9a-f]{64}$') &&
+             object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'] &&
+             request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins')) ||
+            (w.persistentVolumeClaim.claimName.matches('^deps-[0-9a-f]{64}$') &&
+             w.persistentVolumeClaim.all(k, k in ['claimName']) &&
+             object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-cache'))) ||
+          (w.name == 'overlay' && w.all(k, k in ['name', 'persistentVolumeClaim']) && has(w.persistentVolumeClaim) &&
+           w.persistentVolumeClaim.all(k, k in ['claimName']) &&
+           w.persistentVolumeClaim.claimName.matches('^deps-overlay-[0-9a-f]{64}$') &&
+           object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay') ||
+          (w.name == 'maven-settings' && w.all(k, k in ['name', 'configMap']) && w.configMap.all(k, k in ['name']) &&
+           w.configMap.name == 'ai-sdlc-maven-settings' && object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-overlay'))
+      message: >-
+        workspaces are a fresh source claim, a candidate ConfigMap, a repository cache (read-only except for
+        maven-dependencies, which an administrator may also point at a deps-<key> verifier cache work claim, and the
+        dependency cache pipeline's deps-<key> work claim), and for the dependency overlay pipeline its work claim and
+        the repository manager settings
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-ci-pipelineruns
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  policyName: ai-sdlc-ci-pipelineruns
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci
+---
+# The maven-build-test and maven-dependencies Tasks run their maven step in
+# the step-image parameter's image. Only the reviewed Pipelines set it, but a
+# TaskRun carries the resolved value, so admission checks it there, whoever
+# created the TaskRun: the parameter, when present, must be one of the
+# reviewed images, pinned by digest. These are the Tasks' default Maven image
+# and the Playwright Java image the -browser pipelines pin (Chromium in
+# /ms-playwright for browser UI tests). To switch the browser image, change
+# it here and in both -browser pipelines together
+# (tools/tekton_ci_install.py refuses a pipeline or Task default outside this
+# list).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-ci-taskrun-step-images
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [tekton.dev]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [taskruns]
+  validations:
+    - expression: >-
+        !has(object.spec.params) || object.spec.params.all(p, !has(p.name) || p.name != 'step-image' ||
+          (has(p.value) && p.value in ['docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976',
+                                       'quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849']))
+      message: a TaskRun's step-image must be a reviewed image pinned by digest
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-ci-taskrun-step-images
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  policyName: ai-sdlc-ci-taskrun-step-images
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci
+---
+# Labels propagate from a PipelineRun to TaskRuns and pods created later, so
+# an update must not add, change or remove the egress label; other updates
+# (such as cancellation through spec.status) stay admitted.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-ci-pipelinerun-labels
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [tekton.dev]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [pipelineruns]
+  variables:
+    - name: egress
+      expression: >-
+        has(object.metadata.labels) && 'ai-sdlc.io/ci-egress' in object.metadata.labels ?
+        object.metadata.labels['ai-sdlc.io/ci-egress'] : ''
+    - name: oldEgress
+      expression: >-
+        has(oldObject.metadata.labels) && 'ai-sdlc.io/ci-egress' in oldObject.metadata.labels ?
+        oldObject.metadata.labels['ai-sdlc.io/ci-egress'] : ''
+  validations:
+    - expression: variables.egress == variables.oldEgress
+      message: the egress label of a PipelineRun cannot change
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-ci-pipelinerun-labels
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  policyName: ai-sdlc-ci-pipelinerun-labels
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci
+---
+# RBAC cannot restrict the names of created objects, so admission does: in
+# ai-sdlc-ci, a ConfigMap is only a generator tool's candidate (a digest-named,
+# immutable carrier of exactly a diff and its SHA-256, labelled as such). The
+# root CA bundle Kubernetes publishes into every namespace is exempt only for
+# its publisher (the root-ca-cert-publisher controller, which runs as its own
+# service account or, without service-account credentials, as the
+# kube-controller-manager), so no other identity can write it; cluster
+# administrators are exempt.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-ci-candidate-configmaps
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [configmaps]
+  matchConditions:
+    - name: not-openshift-ca-publisher
+      expression: >-
+        !(
+        (object.metadata.name == 'config-service-cabundle' && request.userInfo.username in ['system:serviceaccount:openshift-operators:openshift-pipelines-operator', 'system:serviceaccount:openshift-service-ca:service-ca']) ||
+        (object.metadata.name == 'config-trusted-cabundle' && request.userInfo.username in ['system:serviceaccount:openshift-operators:openshift-pipelines-operator', 'system:serviceaccount:openshift-network-operator:cluster-network-operator']) ||
+        (object.metadata.name == 'openshift-service-ca.crt' && request.userInfo.username in ['system:serviceaccount:kube-system:service-ca-cert-publisher', 'system:serviceaccount:openshift-service-ca:service-ca']))
+    - name: not-root-ca-publisher
+      expression: >-
+        !(object.metadata.name == 'kube-root-ca.crt' &&
+        request.userInfo.username in ['system:serviceaccount:kube-system:root-ca-cert-publisher', 'system:kube-controller-manager'])
+    - name: not-cluster-admin
+      expression: "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins', 'system:cluster-admins'])"
+  validations:
+    - expression: object.metadata.name.matches('^ai-sdlc-candidate-[0-9a-f]{16}-[0-9a-z]{6}$')
+      message: ConfigMaps in ai-sdlc-ci are generator candidates named ai-sdlc-candidate-<digest>-<suffix>
+    - expression: >-
+        has(object.immutable) && object.immutable == true && !has(object.binaryData) &&
+        has(object.data) && object.data.size() == 2 && 'candidate.diff' in object.data && 'candidate.sha256' in object.data &&
+        has(object.metadata.labels) && 'ai-sdlc.io/candidate' in object.metadata.labels &&
+        object.metadata.labels['ai-sdlc.io/candidate'] == 'true'
+      message: a candidate ConfigMap is immutable, labelled ai-sdlc.io/candidate=true and holds only candidate.diff and candidate.sha256
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-ci-candidate-configmaps
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  policyName: ai-sdlc-ci-candidate-configmaps
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci
+---
+# The execution controller may delete ConfigMaps in ai-sdlc-ci (its sweep of
+# unowned candidates, and cleanup when a run cannot own its candidate). RBAC
+# cannot restrict deletion to names it does not know in advance, so admission
+# does: a deletion removes only a generator candidate. The Kubernetes
+# controllers (garbage collection of a finished run's candidate, namespace
+# deletion), whether they run as kube-system service accounts or, without
+# service-account credentials, as the kube-controller-manager, and cluster
+# administrators are exempt.
+# Reads are not admitted: list stays namespace-wide, and the namespace holds
+# only candidates and the public root CA bundle.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-ci-candidate-configmap-deletes
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [DELETE]
+        resources: [configmaps]
+  matchConditions:
+    - name: not-openshift-ca-publisher
+      expression: >-
+        !(
+        (oldObject.metadata.name == 'config-service-cabundle' && request.userInfo.username in ['system:serviceaccount:openshift-operators:openshift-pipelines-operator', 'system:serviceaccount:openshift-service-ca:service-ca']) ||
+        (oldObject.metadata.name == 'config-trusted-cabundle' && request.userInfo.username in ['system:serviceaccount:openshift-operators:openshift-pipelines-operator', 'system:serviceaccount:openshift-network-operator:cluster-network-operator']) ||
+        (oldObject.metadata.name == 'openshift-service-ca.crt' && request.userInfo.username in ['system:serviceaccount:kube-system:service-ca-cert-publisher', 'system:serviceaccount:openshift-service-ca:service-ca']))
+    - name: not-kube-system-controller
+      expression: >-
+        !request.userInfo.username.startsWith('system:serviceaccount:kube-system:') &&
+        request.userInfo.username != 'system:kube-controller-manager'
+    - name: not-cluster-admin
+      expression: "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins', 'system:cluster-admins'])"
+  validations:
+    - expression: >-
+        oldObject.metadata.name.matches('^ai-sdlc-candidate-[0-9a-f]{16}-[0-9a-z]{6}$') &&
+        has(oldObject.metadata.labels) && 'ai-sdlc.io/candidate' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['ai-sdlc.io/candidate'] == 'true'
+      message: only generator candidate ConfigMaps may be deleted in ai-sdlc-ci
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-ci-candidate-configmap-deletes
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  policyName: ai-sdlc-ci-candidate-configmap-deletes
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci

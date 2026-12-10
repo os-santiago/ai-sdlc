@@ -32,6 +32,7 @@ func overlayClient(t *testing.T, handler http.HandlerFunc) (*Client, func()) {
 // pinned claim settings, the token-free runner for every task but the two
 // sealer tasks, the key's work claim and the repository manager settings.
 func TestDependencyOverlayRunShape(t *testing.T) {
+	withCatalogOpenShift(t, false)
 	r := overlayRequestFixture()
 	name := "deps-overlay-" + r.Key[:32] + "-0a1b2c"
 	got, _ := json.Marshal(DependencyOverlayRun(r, name))

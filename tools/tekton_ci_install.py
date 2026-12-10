@@ -10,6 +10,16 @@ is never adopted. Re-application is idempotent server-side apply under one
 field manager that never forces ownership conflicts. Omitting the option later
 does not uninstall anything: deleting Tekton's CRDs deletes every run, so
 removal is a deliberate operator step.
+
+On OpenShift (platform 'openshift', epic #1141) the OpenShift Pipelines
+operator provides Tekton: nothing upstream is downloaded or applied, and
+openshift_pipelines_preflight only reads that the operator's installation is
+present and hardened. The catalog is rendered for OpenShift by
+openshift_ci_files (cluster DNS, SCC-assigned identities, the sandbox
+RuntimeClass and placement the admission policy admits, OpenShift's
+administrator group and CA bundle publishers). The installer does not apply
+that rendering yet; `python3 tools/tekton_ci_install.py plan --platform
+openshift` reports it offline (docs/operations/openshift.md).
 """
 import hashlib
 import json
@@ -18,8 +28,11 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import sys
 import time
 import urllib.request
+
+import openshift_manifests
 
 ROOT = Path(__file__).resolve().parents[1]
 DESIRED = ROOT / 'runtime/k8s/deploy/tekton-ci'
@@ -158,11 +171,18 @@ def configuration():
     return config, digest(raw)
 
 
-def ci_manifests():
-    """Return the reviewed CI manifest bytes after checking every image is pinned."""
+def ci_manifests(platform='kind', **options):
+    """Return the reviewed CI manifest bytes after checking every image is
+    pinned. On kind these are the committed bytes; on OpenShift the
+    openshift_ci_files rendering of them (options are its keyword arguments)."""
     if sorted(p.name for p in CI_DIR.iterdir()) != sorted(CI_FILES):
         raise ValueError('Unexpected Tekton CI desired-state files')
     raw = {name: (CI_DIR / name).read_bytes() for name in CI_FILES}
+    if platform == 'openshift':
+        raw = {name: text.encode() for name, text in
+               openshift_ci_files({name: data.decode('utf-8') for name, data in raw.items()}, **options).items()}
+    elif platform != 'kind' or options:
+        raise ValueError('Tekton CI desired state renders for kind or openshift only')
     for name, data in raw.items():
         for image in IMAGE_LINE.findall(data.decode('utf-8')):
             if image == STEP_IMAGE_REFERENCE and name in STEP_IMAGE_TASKS:
@@ -475,13 +495,43 @@ def observe(run, kubectl, lock=None):
             'ready': all(deployments.values()) and hardened and present == sorted(PIPELINES) and present_tasks == sorted(TASKS)}
 
 
-def plan():
-    """Offline validation of the desired state; no download or cluster access."""
+def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_operator_user=None):
+    """Offline validation of the desired state; no download or cluster access.
+
+    On kind, the pinned upstream release and the committed catalog. On
+    OpenShift, the operator installation the cluster must already provide
+    (openshift_pipelines_preflight checks it) and the digest of the catalog
+    rendered for the platform next to the committed one."""
     lock, lock_digest = lockfile()
-    _, config_digest = configuration()
-    _, ci_digest = ci_manifests()
-    return {'release': lock['release'], 'lockSHA256': lock_digest, 'configurationSHA256': config_digest,
-            'ciSHA256': ci_digest, 'namespace': CI_NAMESPACE, 'pipelines': list(PIPELINES)}
+    config, config_digest = configuration()
+    if platform == 'kind':
+        if runtime_class not in (None, DEFAULT_RUNTIME_CLASS) or node_selector or pipelines_operator_user is not None:
+            raise ValueError('The kind catalog admits the ai-sdlc-offline class and the kind placement only; '
+                             'runtime class, placement and operator options select the openshift platform')
+        _, ci_digest = ci_manifests()
+        return {'release': lock['release'], 'lockSHA256': lock_digest, 'configurationSHA256': config_digest,
+                'ciSHA256': ci_digest, 'namespace': CI_NAMESPACE, 'pipelines': list(PIPELINES)}
+    if platform != 'openshift':
+        raise ValueError('Tekton CI plans the kind or openshift platform only')
+    # An explicit empty value is refused by openshift_ci_files, not defaulted.
+    options = {'runtime_class': DEFAULT_RUNTIME_CLASS if runtime_class is None else runtime_class,
+               'node_selector': {} if node_selector is None else node_selector,
+               'pipelines_operator_user': OPENSHIFT_PIPELINES_OPERATOR_USER if pipelines_operator_user is None
+               else pipelines_operator_user}
+    _, committed_digest = ci_manifests()
+    _, ci_digest = ci_manifests('openshift', **options)
+    return {'platform': 'openshift',
+            'tekton': {'provider': 'openshift-pipelines-operator', 'checkedBy': 'openshift_pipelines_preflight (not by this plan)',
+                       'controllerNamespace': OPENSHIFT_PIPELINES_NAMESPACE,
+                       'requiredDeployments': list(OPENSHIFT_PIPELINES_DEPLOYMENTS),
+                       'customResourceDefinitions': lock['customResourceDefinitions'],
+                       'configuration': openshift_configuration(config)},
+            'configurationSHA256': config_digest, 'committedCiSHA256': committed_digest, 'ciSHA256': ci_digest,
+            'namespace': CI_NAMESPACE, 'pipelines': list(PIPELINES),
+            'runtimeClass': options['runtime_class'], 'nodeSelector': options['node_selector'],
+            'dnsEgress': openshift_manifests.OPENSHIFT_DNS_NAMESPACE + ':' + str(openshift_manifests.OPENSHIFT_DNS_PORT),
+            'administratorGroups': list(OPENSHIFT_ADMIN_GROUPS), 'pipelinesOperatorUser': options['pipelines_operator_user'],
+            'installer': 'not wired: ./install.sh local --platform openshift refuses --tekton-ci until #1141 O9/O10'}
 
 
 CI_PLACEMENT = "nodeSelector == {'ai-sdlc.io/ci-node': 'true'}"
@@ -503,6 +553,190 @@ def shared_placement(items):
     if found != 1:
         raise ValueError('The CI admission policy must admit exactly one run-template placement')
     return items
+
+
+# OpenShift (epic #1141). The OpenShift Pipelines operator installs Tekton
+# into its controller namespace and owns its configuration (through the
+# TektonConfig resource); nothing here writes there.
+PLATFORMS = ('kind', 'openshift')
+# The fixed runAsUser/runAsGroup lines the committed catalog sets (and the
+# OpenShift rendering removes): adding or removing one is a reviewed change.
+FIXED_IDENTITY_LINES = 26
+DEFAULT_RUNTIME_CLASS = 'ai-sdlc-offline'
+OPENSHIFT_PIPELINES_NAMESPACE = 'openshift-pipelines'
+OPENSHIFT_PIPELINES_DEPLOYMENTS = ('openshift-pipelines/tekton-pipelines-controller',
+                                   'openshift-pipelines/tekton-pipelines-remote-resolvers',
+                                   'openshift-pipelines/tekton-pipelines-webhook')
+# CA bundle ConfigMaps OpenShift publishes into every namespace, each with
+# the identities that create or fill it. Each identity may write (and
+# delete) only its own bundle(s) in ai-sdlc-ci; every other ConfigMap rule is
+# unchanged. All identities are platform defaults, to confirm on the beta
+# cluster (#1141):
+# - openshift-service-ca.crt: created by the kube-controller-manager's
+#   service CA publisher, filled by the service CA operator;
+# - config-service-cabundle: created by the OpenShift Pipelines operator
+#   (annotated service.beta.openshift.io/inject-cabundle), filled by the
+#   service CA operator;
+# - config-trusted-cabundle: created by the OpenShift Pipelines operator
+#   (labelled config.openshift.io/inject-trusted-cabundle), filled by the
+#   Cluster Network Operator.
+# PIPELINES_OPERATOR stands for the configurable operator user.
+OPENSHIFT_PIPELINES_OPERATOR_USER = 'system:serviceaccount:openshift-operators:openshift-pipelines-operator'
+PIPELINES_OPERATOR = 'pipelines-operator'
+SERVICE_CA_PUBLISHER = 'system:serviceaccount:kube-system:service-ca-cert-publisher'
+SERVICE_CA_INJECTOR = 'system:serviceaccount:openshift-service-ca:service-ca'
+CLUSTER_NETWORK_OPERATOR = 'system:serviceaccount:openshift-network-operator:cluster-network-operator'
+OPENSHIFT_CA_BUNDLES = {'config-service-cabundle': (PIPELINES_OPERATOR, SERVICE_CA_INJECTOR),
+                        'config-trusted-cabundle': (PIPELINES_OPERATOR, CLUSTER_NETWORK_OPERATOR),
+                        'openshift-service-ca.crt': (SERVICE_CA_PUBLISHER, SERVICE_CA_INJECTOR)}
+KIND_ADMIN_GROUPS = ('system:masters', 'kubeadm:cluster-admins')
+# OpenShift's cluster administrators (kube:admin, system:admin) are members
+# of system:cluster-admins.
+OPENSHIFT_ADMIN_GROUPS = KIND_ADMIN_GROUPS + ('system:cluster-admins',)
+_LABEL_KEY = re.compile(r'(?:[a-z0-9]([-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?'
+                        r'[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?')
+_LABEL_VALUE = re.compile(r'(?:[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?')
+_RUNTIME_CLASS = re.compile(r'[a-z0-9]([-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')
+_SERVICE_ACCOUNT_USER = re.compile(r'system:serviceaccount:[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?:'
+                                   r'[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?')
+
+
+def _replace(text, old, new, expected, what):
+    if text.count(old) != expected:
+        raise ValueError('The CI admission policy does not hold the reviewed ' + what)
+    return text.replace(old, new)
+
+
+def _cel_strings(values):
+    return '[' + ', '.join("'" + v + "'" for v in values) + ']'
+
+
+def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector=None,
+                       pipelines_operator_user=OPENSHIFT_PIPELINES_OPERATOR_USER):
+    """Render the committed catalog (file name to text) for OpenShift.
+
+    - every fixed runAsUser and runAsGroup goes, so restricted-v2 assigns
+      the namespace's (openshift_manifests.without_fixed_identity);
+    - the fetch DNS rule targets openshift-dns on 5353;
+    - the PipelineRun policy admits runtime_class (the platform's sandbox
+      class, such as kata) instead of ai-sdlc-offline, wherever it admitted
+      or required that class;
+    - the run template admits exactly node_selector (a label map; empty by
+      default, as a sandbox class places its pods through its own
+      scheduling) and no tolerations, instead of kind's CI-worker placement;
+    - system:cluster-admins counts as a cluster administrator group;
+    - the ConfigMap policies let each of OpenShift's CA bundle publishers
+      (OPENSHIFT_CA_BUNDLES, with pipelines_operator_user as the operator)
+      write and delete only its own bundle(s).
+
+    Inputs are validated before they reach a CEL expression."""
+    node_selector = dict(node_selector or {})
+    if not isinstance(runtime_class, str) or len(runtime_class) > 253 or not _RUNTIME_CLASS.fullmatch(runtime_class):
+        raise ValueError('Invalid sandbox RuntimeClass name; use a DNS-1123 subdomain such as kata')
+    if len(node_selector) > 8 or not all(
+            isinstance(k, str) and isinstance(v, str) and len(k) <= 317 and _LABEL_KEY.fullmatch(k)
+            and _LABEL_VALUE.fullmatch(v) for k, v in node_selector.items()):
+        raise ValueError('The CI node selector takes up to 8 Kubernetes label key=value pairs')
+    if not isinstance(pipelines_operator_user, str) or not _SERVICE_ACCOUNT_USER.fullmatch(pipelines_operator_user):
+        raise ValueError('The OpenShift Pipelines operator user must be system:serviceaccount:NAMESPACE:NAME')
+    if set(files) != set(CI_FILES):
+        raise ValueError('Unexpected Tekton CI desired-state files')
+    rendered = openshift_manifests.without_fixed_identities(files, FIXED_IDENTITY_LINES)
+    rendered['network-policy.yaml'] = openshift_manifests.openshift_dns(rendered['network-policy.yaml'], 1)
+    policy = rendered['admission-policy.yaml']
+    # Two admitted lists, one required class and one message: nothing else.
+    if policy.count(DEFAULT_RUNTIME_CLASS) != 4:
+        raise ValueError('The CI admission policy does not hold the reviewed runtime class')
+    policy = _replace(policy, "runtimeClassName in ['ai-sdlc-offline']", "runtimeClassName in ['" + runtime_class + "']",
+                      2, 'runtime class')
+    policy = _replace(policy, "runtimeClassName == 'ai-sdlc-offline'", "runtimeClassName == '" + runtime_class + "'",
+                      1, 'runtime class')
+    policy = _replace(policy, 'the ai-sdlc-offline sandbox', 'the ' + runtime_class + ' sandbox', 1, 'runtime class message')
+    policy = _replace(policy, 'the offline runtime class', 'the ' + runtime_class + ' runtime class', 1, 'runtime class message')
+    selector = ('{' + ', '.join("'%s': '%s'" % item for item in sorted(node_selector.items())) + '}'
+                if node_selector else None)
+    template = 'object.spec.taskRunTemplate.podTemplate.'
+    policy = _replace(policy, template + 'nodeSelector == ' + CI_PLACEMENT.split(' == ', 1)[1],
+                      template + ('nodeSelector == ' + selector if selector else 'nodeSelector.size() == 0'), 1, 'placement')
+    policy = _replace(policy, template + "tolerations == [{'key': 'ai-sdlc.io/sandbox', 'operator': 'Equal', 'value': 'true', 'effect': 'NoSchedule'}]",
+                      template + 'tolerations.size() == 0', 1, 'toleration')
+    policy = _replace(policy, "in the run template the CI-worker placement that Tekton's default pod template adds on a cluster with workers",
+                      'in the run template ' + ('only the configured node selector' if selector else 'no node placement'),
+                      1, 'placement message')
+    policy = _replace(policy, "g == 'system:masters' || g == 'kubeadm:cluster-admins'",
+                      ' || '.join("g == '%s'" % g for g in OPENSHIFT_ADMIN_GROUPS), 5, 'administrator groups')
+    policy = _replace(policy, 'g in ' + _cel_strings(KIND_ADMIN_GROUPS), 'g in ' + _cel_strings(OPENSHIFT_ADMIN_GROUPS),
+                      2, 'administrator groups')
+    for subject, indent in (('object', '    '), ('oldObject', '    ')):
+        pairs = [indent + '    (' + subject + ".metadata.name == '" + name + "' && request.userInfo.username in "
+                 + _cel_strings(pipelines_operator_user if user == PIPELINES_OPERATOR else user for user in users) + ')'
+                 for name, users in sorted(OPENSHIFT_CA_BUNDLES.items())]
+        condition = (indent + '- name: not-openshift-ca-publisher\n'
+                     + indent + '  expression: >-\n'
+                     + indent + '    !(\n' + ' ||\n'.join(pairs) + ')\n')
+        anchor = ("    - name: not-root-ca-publisher\n" if subject == 'object'
+                  else "    - name: not-kube-system-controller\n")
+        policy = _replace(policy, anchor, condition + anchor, 1, 'ConfigMap publisher exemption')
+    rendered['admission-policy.yaml'] = policy
+    return rendered
+
+
+def openshift_configuration(config):
+    """The reviewed Tekton configuration as the operator's ConfigMaps in its
+    controller namespace hold it (set through the TektonConfig resource)."""
+    return {OPENSHIFT_PIPELINES_NAMESPACE + '/' + name.split('/', 1)[1]: dict(data)
+            for name, data in sorted(config['configMaps'].items())}
+
+
+# The Tekton API versions the catalog applies (Task, Pipeline) and its
+# callers create (PipelineRun, and Tekton's TaskRuns): the operator must
+# serve them. The other locked CRDs are only required to be established.
+SERVED_TEKTON_API = {'pipelineruns.tekton.dev': 'v1', 'pipelines.tekton.dev': 'v1', 'taskruns.tekton.dev': 'v1',
+                     'tasks.tekton.dev': 'v1'}
+
+
+def openshift_pipelines_preflight(run, kubectl, lock=None, config=None):
+    """Read-only: the OpenShift Pipelines operator provides the locked Tekton
+    CRDs (established, and serving tekton.dev/v1 for the kinds the catalog
+    uses), its controller, webhook and resolvers are ready, and its
+    configuration carries the reviewed hardening (inline specifications
+    refused, remote resolvers off, hardened injected containers). Never
+    installs or changes Tekton; raises with every gap named."""
+    lock = lock or lockfile()[0]
+    config = config or configuration()[0]
+    gaps = []
+    for crd in lock['customResourceDefinitions']:
+        result = run(kubectl + ['get', 'customresourcedefinition', crd, '--ignore-not-found', '-o', 'json'],
+                     capture_output=True, check=False)
+        item = json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else None
+        conditions = (item or {}).get('status', {}).get('conditions', [])
+        served = {v.get('name') for v in (item or {}).get('spec', {}).get('versions', []) if v.get('served') is True}
+        if not any(c.get('type') == 'Established' and c.get('status') == 'True' for c in conditions):
+            gaps.append('CRD ' + crd)
+        elif crd in SERVED_TEKTON_API and SERVED_TEKTON_API[crd] not in served:
+            gaps.append('CRD ' + crd + ' does not serve ' + SERVED_TEKTON_API[crd])
+    for name in OPENSHIFT_PIPELINES_DEPLOYMENTS:
+        namespace, deployment = name.split('/')
+        result = run(kubectl + ['get', 'deployment', deployment, '-n', namespace, '--ignore-not-found', '-o', 'json'],
+                     capture_output=True, check=False)
+        item = json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else None
+        desired = (item or {}).get('spec', {}).get('replicas', 0)
+        if not item or desired < 1 or item.get('status', {}).get('readyReplicas') != desired:
+            gaps.append('deployment ' + name)
+    for name, expected in openshift_configuration(config).items():
+        namespace, configmap = name.split('/')
+        result = run(kubectl + ['get', 'configmap', configmap, '-n', namespace, '--ignore-not-found', '-o', 'json'],
+                     capture_output=True, check=False)
+        data = (json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else {}).get('data') or {}
+        wrong = sorted(k for k, v in expected.items() if data.get(k) != v)
+        if wrong:
+            gaps.append('configuration ' + name + ' (' + ', '.join(wrong) + ')')
+    if gaps:
+        raise ValueError('OpenShift Pipelines is missing or not hardened; install the operator and set its '
+                         'TektonConfig (docs/operations/openshift.md#tekton-ci-and-the-vulnerability-intake-offline-rendering): ' + '; '.join(gaps))
+    return {'provider': 'openshift-pipelines-operator', 'controllerNamespace': OPENSHIFT_PIPELINES_NAMESPACE,
+            'deployments': list(OPENSHIFT_PIPELINES_DEPLOYMENTS), 'customResourceDefinitions': lock['customResourceDefinitions'],
+            'hardenedConfiguration': True}
 
 
 # The repository manager consumer contract (tools/repository_manager_install.py,
@@ -636,8 +870,12 @@ def validate_options(args):
         return
     if args.command not in ('plan', 'local', 'status'):
         raise ValueError('--tekton-ci requires plan, local or status')
+    if args.platform == 'openshift':
+        raise ValueError('--tekton-ci is not available on OpenShift yet: the OpenShift Pipelines operator provides Tekton and '
+                         'the catalog renders offline only (python3 tools/tekton_ci_install.py plan --platform openshift, '
+                         'docs/operations/openshift.md#tekton-ci-and-the-vulnerability-intake-offline-rendering)')
     if args.platform != 'kind':
-        raise ValueError('--tekton-ci supports the kind platform only; Konflux and OpenShift provide their own Tekton')
+        raise ValueError('--tekton-ci supports the kind platform only; Konflux provides its own Tekton')
     for repository in getattr(args, 'tekton_ci_repository', None) or []:
         cache_claim(repository)
     pod_quotas(getattr(args, 'tekton_ci_candidate_pods', None), getattr(args, 'tekton_ci_fetch_pods', None))
@@ -645,3 +883,42 @@ def validate_options(args):
 
 def cache_dir():
     return Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'ai-sdlc/tekton'
+
+
+def main(argv=None):
+    """Offline plan and rendering; installation goes through ./install.sh."""
+    import argparse
+    parser = argparse.ArgumentParser(description='Plan or render the reviewed Tekton CI catalog offline (no cluster access).')
+    parser.add_argument('command', choices=['plan', 'render'])
+    parser.add_argument('--platform', choices=PLATFORMS, default='kind')
+    parser.add_argument('--runtime-class', help='sandbox RuntimeClass the admission policy admits; openshift only (default ai-sdlc-offline)')
+    parser.add_argument('--node-selector', action='append', default=[], metavar='KEY=VALUE',
+                        help='node label the CI run template may select; openshift only (repeat; default none)')
+    parser.add_argument('--pipelines-operator-user', help='OpenShift Pipelines operator service account user; openshift only')
+    args = parser.parse_args(argv)
+    try:
+        selector = {}
+        for value in args.node_selector:
+            name, sep, item = value.partition('=')
+            if not sep or name in selector:
+                raise ValueError('--node-selector takes distinct KEY=VALUE pairs')
+            selector[name] = item
+        options = {'runtime_class': args.runtime_class, 'node_selector': selector,
+                   'pipelines_operator_user': args.pipelines_operator_user}
+        if args.command == 'plan':
+            sys.stdout.write(json.dumps(plan(args.platform, **options), indent=1, sort_keys=True) + '\n')
+            return 0
+        if args.platform == 'kind':
+            plan('kind', **options)  # refuses openshift-only options
+            raw, _ = ci_manifests()
+        else:
+            raw, _ = ci_manifests('openshift', **{k: v for k, v in options.items() if v is not None})
+        sys.stdout.write('---\n'.join(raw[name].decode('utf-8').strip() + '\n' for name in CI_FILES))
+        return 0
+    except ValueError as error:
+        print('error: ' + str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
