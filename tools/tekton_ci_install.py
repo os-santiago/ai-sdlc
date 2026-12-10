@@ -111,10 +111,15 @@ def cache_claim(repository):
     return CACHE_PREFIX + hashlib.sha256(repository.encode()).hexdigest()[:16]
 
 
-def cache_claims(repositories, storage_class=None):
+def cache_claims(repositories, storage_class=None, access_mode=None):
     """Node-local ReadWriteOnce claims by default; with a shared
-    (ReadWriteMany) class, claims every sandbox node can mount."""
-    spec = {'accessModes': ['ReadWriteMany' if storage_class else 'ReadWriteOnce'],
+    (ReadWriteMany) class, claims every sandbox node can mount. access_mode
+    ReadWriteOnce keeps a named class single-node (--storage-class without a
+    shared class, docs/operations/storage.md)."""
+    if access_mode not in (None, 'ReadWriteOnce', 'ReadWriteMany') or (access_mode and not storage_class):
+        raise ValueError('Tekton CI cache claims take ReadWriteOnce or ReadWriteMany with a StorageClass')
+    access_mode = access_mode or ('ReadWriteMany' if storage_class else 'ReadWriteOnce')
+    spec = {'accessModes': [access_mode],
             'resources': {'requests': {'storage': CACHE_SIZE}}}
     if storage_class:
         spec['storageClassName'] = storage_class
@@ -564,6 +569,42 @@ def shared_placement(items):
     return items
 
 
+# The source workspace rule of the committed policy: a run's claim template
+# may set access modes and resources only, so the cluster's default class.
+WORKSPACE_KEYS = "w.volumeClaimTemplate.spec.all(k, k in ['accessModes', 'resources'])"
+
+
+def workspace_rule(storage_class):
+    """The source workspace rule that admits one StorageClass, or none. The
+    Go CEL test (internal/tektontasks) evaluates it from
+    testdata/workspace-storage-class.json, which test_tekton_ci_install keeps
+    equal to this."""
+    import storage_options
+    storage_options.check_class(storage_class, '--storage-class')
+    return ("w.volumeClaimTemplate.spec.all(k, k in ['accessModes', 'resources', 'storageClassName']) && "
+            "(!has(w.volumeClaimTemplate.spec.storageClassName) || w.volumeClaimTemplate.spec.storageClassName == '%s')"
+            % storage_class)
+
+
+def workspace_storage_class(items, storage_class):
+    """With --storage-class the controllers set that class on the per-run
+    source claims (AI_SDLC_WORKSPACE_STORAGE_CLASS): rewrite the one source
+    workspace rule of the committed policy to admit storageClassName equal
+    to that class only, so the committed (default) policy keeps its bytes and
+    no run can choose another class."""
+    admitted = workspace_rule(storage_class)
+    found = 0
+    for item in items:
+        if item['kind'] == 'ValidatingAdmissionPolicy' and item['metadata']['name'] == 'ai-sdlc-ci-pipelineruns':
+            for validation in item['spec']['validations']:
+                if WORKSPACE_KEYS in validation['expression']:
+                    found += validation['expression'].count(WORKSPACE_KEYS)
+                    validation['expression'] = validation['expression'].replace(WORKSPACE_KEYS, admitted)
+    if found != 1:
+        raise ValueError('The CI admission policy must have exactly one source workspace rule')
+    return items
+
+
 # OpenShift (epic #1141). The OpenShift Pipelines operator installs Tekton
 # into its controller namespace and owns its configuration (through the
 # TektonConfig resource); nothing here writes there.
@@ -900,20 +941,25 @@ def delivery_catalog(items, selection, openshift):
 
 def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runtime_class=None, node_selector=None,
                       pipelines_operator_user=None, repository_manager=None, delivery_registry_selection=None,
-                      configure=False, kubeconfig=None, context=None):
+                      configure=False, kubeconfig=None, context=None, cache_storage_class=None, workspace_class=None):
     """The catalog on OpenShift, where the OpenShift Pipelines operator
     provides Tekton: nothing upstream is downloaded or applied, and nothing
     is written to the operator's namespace. With configure, the reviewed
     TektonConfig keys are set first (configure_openshift_pipelines); the
     read-only preflight must then pass. The catalog applied is the
     openshift_ci_files rendering (sandbox class, placement, operator user),
-    with the repository manager and delivery registry rewrites."""
+    with the repository manager and delivery registry rewrites.
+    cache_storage_class names a ReadWriteMany class for the Maven caches
+    (--shared-storage-class); workspace_class (--storage-class) is the class
+    of the per-run source claims, and of the caches without a shared class
+    (ReadWriteOnce). Placement stays the rendering's node selector."""
     quotas = quotas or pod_quotas()
     lock, _ = lockfile()
     config, config_digest = configuration()
     options = openshift_options(runtime_class, node_selector, pipelines_operator_user)
     ci_raw, ci_digest = ci_manifests('openshift', **options)
-    claims = cache_claims(repositories)
+    claims = (cache_claims(repositories, cache_storage_class) if cache_storage_class else
+              cache_claims(repositories, workspace_class, 'ReadWriteOnce') if workspace_class else cache_claims(repositories))
     configured = configure_openshift_pipelines(run, kubectl, lock, config) if configure else None
     tekton = openshift_pipelines_preflight(run, kubectl, lock, config, kubeconfig, context)
     ci = apply_pod_quotas(desired_ci(objects(run, kubectl, b'\n---\n'.join(ci_raw[name] for name in CI_FILES)) + claims,
@@ -924,6 +970,12 @@ def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runt
         task_digest = digest(json.dumps([i for i in ci if i['kind'] == 'Task' and i.get('metadata', {}).get('name') == 'maven-dependencies'],
                                         sort_keys=True, separators=(',', ':')).encode())
     ci, registry_digest = delivery_catalog(ci, delivery_registry_selection, openshift=True)
+    policy_digest = None
+    if workspace_class:
+        ci = workspace_storage_class(ci, workspace_class)
+        # The applied policy differs from the rendered bytes in ciSHA256.
+        policy_digest = digest(json.dumps([i for i in ci if i['kind'] == 'ValidatingAdmissionPolicy'],
+                                          sort_keys=True, separators=(',', ':')).encode())
     require_ownership(run, kubectl, ci, cluster_uid)
     apply(run, kubectl, [i for i in ci if i['kind'] == 'Namespace'])
     namespaced = [i for i in ci if i['kind'] != 'Namespace']
@@ -944,7 +996,18 @@ def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runt
                                    if repository_manager is not None else {'egress': 'fetch'}),
                 **({'deliveryRegistry': {'mode': delivery_registry_selection['mode'], 'appliedCatalogSHA256': registry_digest}}
                    if registry_digest else {}),
+                **storage_report(cache_storage_class, workspace_class, policy_digest),
                 cacheClaims={r: cache_claim(r) for r in sorted(set(repositories))})
+
+
+def storage_report(cache_storage_class, workspace_class, policy_digest):
+    """What the storage options changed; empty without them."""
+    report = {}
+    if cache_storage_class:
+        report['cacheStorageClass'] = cache_storage_class
+    if workspace_class:
+        report.update(workspaceStorageClass=workspace_class, appliedAdmissionPolicySHA256=policy_digest)
+    return report
 
 
 SANDBOXED_CONTAINERS_NAMESPACE = 'openshift-sandboxed-containers-operator'
@@ -1060,12 +1123,13 @@ def repository_manager_task(items, selection):
 
 
 def install(run, kubectl, cluster_uid, cache, timeout, repositories, quotas=None, pod_template=None, cache_storage_class=None,
-            repository_manager=None, delivery_registry_selection=None):
+            repository_manager=None, delivery_registry_selection=None, workspace_class=None):
     quotas = quotas or pod_quotas()
     lock, lock_digest = lockfile()
     config, config_digest = configuration()
     ci_raw, ci_digest = ci_manifests()
-    claims = cache_claims(repositories, cache_storage_class)
+    claims = (cache_claims(repositories, cache_storage_class) if cache_storage_class else
+              cache_claims(repositories, workspace_class, 'ReadWriteOnce') if workspace_class else cache_claims(repositories))
     raw = fetch_release(cache, lock)
     verify_release(raw, lock)
     tekton = desired_tekton(objects(run, kubectl, raw), lock, config, cluster_uid, pod_template)
@@ -1086,6 +1150,9 @@ def install(run, kubectl, cluster_uid, cache, timeout, repositories, quotas=None
     policy_digest = None
     if cache_storage_class:
         ci = shared_placement(ci)
+    if workspace_class:
+        ci = workspace_storage_class(ci, workspace_class)
+    if cache_storage_class or workspace_class:
         # The applied policy differs from the committed bytes in ciSHA256.
         policy_digest = digest(json.dumps([i for i in ci if i['kind'] == 'ValidatingAdmissionPolicy'],
                                           sort_keys=True, separators=(',', ':')).encode())
@@ -1109,6 +1176,8 @@ def install(run, kubectl, cluster_uid, cache, timeout, repositories, quotas=None
                 **({'cacheStorageClass': cache_storage_class, 'admittedPlacement': 'sandbox-workers',
                     'appliedAdmissionPolicySHA256': policy_digest}
                    if cache_storage_class else {}),
+                **({'workspaceStorageClass': workspace_class, 'appliedAdmissionPolicySHA256': policy_digest}
+                   if workspace_class else {}),
                 mavenDependencies=({'egress': REPOSITORY_MANAGER_EGRESS, 'settingsConfigMap': CI_NAMESPACE + '/' + MAVEN_SETTINGS_CONFIGMAP,
                                     'credential': repository_manager['credential'], 'appliedTaskSHA256': task_digest}
                                    if repository_manager is not None else {'egress': 'fetch'}),

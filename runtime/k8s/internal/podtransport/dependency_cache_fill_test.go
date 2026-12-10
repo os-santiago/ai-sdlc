@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
 func cacheRequestFixture() DependencyCacheRequest {
@@ -151,5 +153,18 @@ func TestDependencyCacheRunState(t *testing.T) {
 		if got != c.want {
 			t.Error(label, got)
 		}
+	}
+}
+
+func TestDependencyCacheRunSourceClaimUsesTheWorkspaceStorageClass(t *testing.T) {
+	withCatalogOpenShift(t, false)
+	previous := tektontasks.WorkspaceStorageClass
+	t.Cleanup(func() { tektontasks.WorkspaceStorageClass = previous })
+	tektontasks.WorkspaceStorageClass = "gp3-csi"
+	r := cacheRequestFixture()
+	run := DependencyCacheRun(r, "deps-cache-"+r.Key[:32]+"-0a1b2c")
+	source := run["spec"].(map[string]any)["workspaces"].([]any)[0].(map[string]any)
+	if source["name"] != "source" || !reflect.DeepEqual(source["volumeClaimTemplate"], tektontasks.WorkspaceClaimTemplateFor("4Gi", "gp3-csi")) {
+		t.Fatalf("source workspace: %v", source)
 	}
 }

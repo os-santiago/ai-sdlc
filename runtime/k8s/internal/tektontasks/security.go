@@ -30,3 +30,28 @@ func PodSecurityContextFor(openShift bool) map[string]any {
 	}
 	return security
 }
+
+// WorkspaceStorageClass is the StorageClass of the per-run source workspace
+// claims the controllers create (the chart's storage.storageClass, set as
+// AI_SDLC_WORKSPACE_STORAGE_CLASS). Empty, as by default, leaves the class to
+// the cluster's default, and the claim keeps its previous form.
+var WorkspaceStorageClass = os.Getenv("AI_SDLC_WORKSPACE_STORAGE_CLASS")
+
+// WorkspaceClaimTemplate is the volumeClaimTemplate of a run's source
+// workspace with the given size: one ReadWriteOnce claim per run, which only
+// that run's pods mount (Tekton's affinity assistant places them on the
+// claim's node). It returns a fresh map on every call.
+func WorkspaceClaimTemplate(size string) map[string]any {
+	return WorkspaceClaimTemplateFor(size, WorkspaceStorageClass)
+}
+
+// WorkspaceClaimTemplateFor returns the source workspace claim template for
+// a StorageClass; an empty class omits storageClassName. The CI admission
+// policy admits only accessModes, resources and storageClassName there.
+func WorkspaceClaimTemplateFor(size, storageClass string) map[string]any {
+	spec := map[string]any{"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": size}}}
+	if storageClass != "" {
+		spec["storageClassName"] = storageClass
+	}
+	return map[string]any{"spec": spec}
+}

@@ -125,7 +125,8 @@ backup:
   storage:
     existingClaim: ""      # or the name of a claim you created
     size: 5Gi
-    storageClass: ""       # empty uses the cluster default
+    storageClass: ""       # empty uses storage.storageClass, else the cluster default
+    accessMode: ReadWriteOnce  # see storage.md
 ```
 
 Other settings, with their defaults:

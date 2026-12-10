@@ -139,6 +139,19 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 overhead(bad)
 
+    def test_named_storage_classes_must_exist_and_replace_the_default(self):
+        named = json.dumps({'items': [{'metadata': {'name': 'gp3-csi'}}, {'metadata': {'name': 'cephfs'}}]})
+        base = {'api-versions': (0, 'security.openshift.io/v1')}
+        run = lambda classes: FakeRun(dict(base, **{'get storageclass': (0, classes)}))
+        with self.assertRaisesRegex(ValueError, 'default StorageClass'):
+            openshift_install.preflight(run(named), ['kubectl'], sandbox=False)
+        self.assertEqual(openshift_install.preflight(run(named), ['kubectl'], sandbox=False, storage_class='gp3-csi',
+                                                     shared_storage_class='cephfs'), '')
+        for kwargs in ({'storage_class': 'io2'}, {'storage_class': 'gp3-csi', 'shared_storage_class': 'efs'},
+                       {'shared_storage_class': 'cephfs'}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                openshift_install.preflight(run(named), ['kubectl'], sandbox=False, **kwargs)
+
     def test_no_sandbox_check_without_execution(self):
         run = FakeRun({'api-versions': (0, 'security.openshift.io/v1'), 'get storageclass': (0, self.storage)})
         self.assertEqual(openshift_install.preflight(run, ['kubectl'], sandbox=False), '')

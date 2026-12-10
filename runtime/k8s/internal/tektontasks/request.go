@@ -215,8 +215,7 @@ func (r Request) PipelineRun(runtimeClass string) (map[string]any, error) {
 	}
 	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": PodSecurityContext()}
 	params := []any{param("repository", r.Repository), param("revision", r.Revision)}
-	workspaces := []any{map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
-		"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": "4Gi"}}}}}}
+	workspaces := []any{map[string]any{"name": "source", "volumeClaimTemplate": WorkspaceClaimTemplate("4Gi")}}
 	switch r.Pipeline {
 	case project.TektonMavenBuildTest, project.TektonMavenDependencies:
 		params = append(params, param("module", r.Target), param("services", strings.Join(r.Services, ",")),

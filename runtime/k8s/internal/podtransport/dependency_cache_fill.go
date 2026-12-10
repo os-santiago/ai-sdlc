@@ -145,8 +145,7 @@ func DependencyCacheRun(r DependencyCacheRequest, name string) map[string]any {
 				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}},
 			"taskRunSpecs": []any{sealer("prepare"), sealer("seal")},
 			"workspaces": []any{
-				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
-					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": dependencyCacheSourceSize}}}}},
+				map[string]any{"name": "source", "volumeClaimTemplate": tektontasks.WorkspaceClaimTemplate(dependencyCacheSourceSize)},
 				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{"claimName": project.DependencyClaimName(r.Key)}},
 			},
 		},

@@ -38,7 +38,7 @@ It renders the chart's `dependencyProxy` values:
 | `npm.upstreamHost` | `registry.npmjs.org` | npm requests go to `https://<host>/` |
 | `npm.allowedPackages` | `[]` | Optional allowlist of package names and scopes (`react`, `@types/*`) |
 | `npm.audit` | `false` | Pass `npm audit` advisory requests (POST, never cached) upstream |
-| `storageSize`, `storageClass` | `20Gi`, default class | The proxy cache claim |
+| `storageSize`, `storageClass`, `accessMode` | `20Gi`, `storage.storageClass` or the default class, `ReadWriteOnce` | The proxy cache claim ([storage classes](storage.md)) |
 
 The chart creates:
 - the `ai-sdlc-dependencies` namespace (restricted Pod Security) with a

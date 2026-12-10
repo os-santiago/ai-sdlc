@@ -22,8 +22,8 @@ metadata:
     # Backups outlive the release: helm uninstall leaves this claim.
     helm.sh/resource-policy: keep
 spec:
-  accessModes: [ReadWriteOnce]
-  {{- with .Values.backup.storage.storageClass }}
+  accessModes: [{{ .Values.backup.storage.accessMode }}]
+  {{- with include "ai-sdlc-k8s-runtime.storageClass" (list . .Values.backup.storage.storageClass) }}
   storageClassName: {{ . | quote }}
   {{- end }}
   resources:

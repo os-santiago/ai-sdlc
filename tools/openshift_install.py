@@ -77,14 +77,21 @@ def connect(run, binaries, state, args):
     return kubeconfig, kubectl, cluster_uid, True
 
 
-def preflight(run, kubectl, sandbox, runtime_class='ai-sdlc-offline'):
-    """Fail before any change when the cluster lacks what the runtime needs."""
+def preflight(run, kubectl, sandbox, runtime_class='ai-sdlc-offline', storage_class=None, shared_storage_class=None):
+    """Fail before any change when the cluster lacks what the runtime needs.
+    Storage: a default StorageClass, or the --storage-class one; a
+    --shared-storage-class must exist too (docs/operations/storage.md)."""
     groups = run(kubectl + ['api-versions'], capture_output=True).stdout.split()
     if 'security.openshift.io/v1' not in groups:
         raise ValueError('The selected cluster is not OpenShift (no security.openshift.io/v1 API)')
     classes = json.loads(run(kubectl + ['get', 'storageclass', '-o', 'json'], capture_output=True).stdout).get('items', [])
-    if not any(c.get('metadata', {}).get('annotations', {}).get('storageclass.kubernetes.io/is-default-class') == 'true' for c in classes):
-        raise ValueError('OpenShift installation requires a default StorageClass')
+    names = {c.get('metadata', {}).get('name') for c in classes}
+    for option, name in (('--storage-class', storage_class), ('--shared-storage-class', shared_storage_class)):
+        if name is not None and name not in names:
+            raise ValueError('StorageClass %s (%s) does not exist in the cluster' % (name, option))
+    if storage_class is None and not any(
+            c.get('metadata', {}).get('annotations', {}).get('storageclass.kubernetes.io/is-default-class') == 'true' for c in classes):
+        raise ValueError('OpenShift installation requires a default StorageClass, or one named with --storage-class')
     if sandbox:
         result = run(kubectl + ['get', 'runtimeclass', runtime_class, '-o', 'json'], capture_output=True, check=False)
         if result.returncode != 0:

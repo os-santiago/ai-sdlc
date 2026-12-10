@@ -117,7 +117,9 @@ generations that way outside a disposable cluster.
 
 The administrator prepares the cluster:
 
-- a default StorageClass;
+- a default StorageClass, or the class named with `--storage-class`, and
+  optionally a ReadWriteMany class for the shared caches
+  (`--shared-storage-class`, see [Storage classes](storage.md));
 - the sandbox RuntimeClass (see above): its name is passed with
   `--runtime-class NAME`, and defaults to `ai-sdlc-offline`;
 - a kubeconfig context allowed to create namespaces, RBAC and workloads.
@@ -829,5 +831,6 @@ Not covered:
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
 | Tekton CI catalog and vulnerability intake | Applied by `./install.sh local --platform openshift --tekton-ci [--vulnerability-intake]` after the OpenShift Pipelines preflight (#1141 O9/O10). Covered by unit tests with a mocked `kubectl` only: preflight gaps, the TektonConfig patch, the applied catalog, and no upstream download. The rendered admission policy is checked with CEL. Not yet run against a cluster, and the OLM prerequisites and TektonConfig `options` patch are unverified there |
 | Production exposure by Route (`ai_sdlc_production_exposure: route`) | Rendered and tested against stub tools; not applied to a cluster. The rest of the production role is still kind-only |
+| Storage classes and access modes (`--storage-class`, `--shared-storage-class`, chart `storage.storageClass`) | Every platform-created claim can take a class, the shared caches can be ReadWriteMany, and the CI policy admits only the selected workspace class ([storage.md](storage.md), #1141 O8). Covered by chart renders, Python and Go unit tests (including CEL verdicts for the rewritten rule); kind defaults render byte-identically. The OpenShift preflight checks that the named classes exist (a named `--storage-class` replaces the default-class requirement). Not yet run on a cluster |
 | Flow console Route behind oauth-proxy (`console.route`) | Chart rendering and unit tests; `./install.sh console` prints the Route URL. Not run on a cluster; the installer does not set the values yet |
 | End-to-end delivery on OpenShift | One issue went from label to merged pull request in 6.5 minutes on OpenShift Local ([evidence](../evidence/2026-11-22-evaluation-batteries-2-3-openshift.md)) |

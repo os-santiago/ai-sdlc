@@ -80,3 +80,19 @@ func TestDeliveryRunsFollowThePlatformSecurity(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliveryRunsUseTheWorkspaceStorageClass(t *testing.T) {
+	previous := tektontasks.WorkspaceStorageClass
+	t.Cleanup(func() { tektontasks.WorkspaceStorageClass = previous })
+	for _, class := range []string{"", "gp3-csi"} {
+		tektontasks.WorkspaceStorageClass = class
+		for name, run := range deliveryRuns(t) {
+			source := run["spec"].(map[string]any)["workspaces"].([]any)[0].(map[string]any)
+			spec := source["volumeClaimTemplate"].(map[string]any)["spec"].(map[string]any)
+			got, set := spec["storageClassName"]
+			if source["name"] != "source" || set != (class != "") || (set && got != class) || len(spec) != 2+map[bool]int{true: 1}[set] {
+				t.Fatalf("%s run, class %q: source workspace %v", name, class, source)
+			}
+		}
+	}
+}

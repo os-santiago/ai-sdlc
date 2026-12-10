@@ -104,7 +104,7 @@ Values (`runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/values.yaml`):
 | `contentMaxAgeMinutes`, `metadataMaxAgeMinutes`, `negativeCacheMinutes` | `-1`, `60`, `10` | Cache ages |
 | `acceptTerms` | `false` | The operator's acceptance (above) |
 | `heapMiB`, `directMemoryMiB`, `memoryMiB` | `768`, `512`, `2048` | JVM heap, direct memory, and the container's memory request and limit |
-| `storageSize`, `storageClass` | `20Gi`, default class | The data claim |
+| `storageSize`, `storageClass`, `accessMode` | `20Gi`, `storage.storageClass` or the default class, `ReadWriteOnce` | The data claim ([storage classes](storage.md)) |
 
 ### Image approval
 

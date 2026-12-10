@@ -68,8 +68,8 @@ spec:
   volumeClaimTemplates:
     - metadata: {name: data}
       spec:
-        accessModes: [ReadWriteOnce]
-        {{- with .Values.postgres.local.storageClass }}
+        accessModes: [{{ .Values.postgres.local.accessMode }}]
+        {{- with include "ai-sdlc-k8s-runtime.storageClass" (list . .Values.postgres.local.storageClass) }}
         storageClassName: {{ . | quote }}
         {{- end }}
         resources:

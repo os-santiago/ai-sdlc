@@ -57,6 +57,9 @@ Start here:
   autonomous flow, derived from the journal, and its event contract.
 - [Database backup and restore](operations/backup-and-restore.md): the
   opt-in scheduled backup, checking a backup, and restoring it.
+- [Storage classes](operations/storage.md): every claim the platform creates,
+  selecting its class (`--storage-class`, `--shared-storage-class`), and the
+  scheduling consequences without ReadWriteMany storage.
 - [Large repositories](operations/large-repositories.md): the workspace size
   bounds, where a repository's size matters, and its memory and storage cost.
 - [Tekton CI](operations/tekton-ci.md): opt-in, pinned Tekton Pipelines and a

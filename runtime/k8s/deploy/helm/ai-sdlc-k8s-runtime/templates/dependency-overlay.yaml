@@ -30,7 +30,7 @@ ai-sdlc-runtime only. */}}
 {{- fail "dependencyOverlay.enabled requires candidate.apiServerCIDRs for the sealer's Kubernetes API egress" }}
 {{- end }}
 {{- $overlay := .Values.dependencyOverlay }}
-{{- $policies := .Files.Get "files/dependency-overlay-policies.yaml" | replace "__CLAIM_SIZE__" (squote $overlay.storageSize) | replace "__STORAGE_CLASS__" (squote $overlay.storageClass) | replace "__ACCESS_MODE__" (squote $overlay.accessMode) | fromYaml }}
+{{- $policies := .Files.Get "files/dependency-overlay-policies.yaml" | replace "__CLAIM_SIZE__" (squote $overlay.storageSize) | replace "__STORAGE_CLASS__" (squote (include "ai-sdlc-k8s-runtime.storageClass" (list . $overlay.storageClass))) | replace "__ACCESS_MODE__" (squote $overlay.accessMode) | fromYaml }}
 {{- $sealer := "ai-sdlc-ci-overlay-sealer" }}
 # Used only by the overlay pipeline's prepare and seal tasks (the catalog
 # admission policy admits it there alone, with a token). No other pod in

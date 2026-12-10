@@ -241,14 +241,17 @@
               "type": "string"
             },
             "storageClass": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
+            },
+            "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
           },
           "required": [
             "enabled",
             "image",
             "storageSize",
-            "storageClass"
+            "storageClass",
+            "accessMode"
           ]
         },
         "cloudNativePG": {
@@ -268,13 +271,18 @@
             },
             "storageSize": {
               "type": "string"
+            },
+            "storageClass": {
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
             }
           },
           "required": [
             "enabled",
             "clusterName",
             "instances",
-            "storageSize"
+            "storageSize",
+            "storageClass"
           ]
         },
         "databaseURLSecret": {
@@ -342,13 +350,16 @@
               "minLength": 1
             },
             "storageClass": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
+            },
+            "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
           },
           "required": [
             "existingClaim",
             "size",
-            "storageClass"
+            "storageClass",
+            "accessMode"
           ]
         },
         "startingDeadlineSeconds": {
@@ -1060,6 +1071,15 @@
         "route"
       ]
     },
+    "storage": {
+      "description": "StorageClass of every claim whose own storageClass is empty, including the per-run Tekton workspace claims; empty uses the cluster default. See docs/operations/storage.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["storageClass"],
+      "properties": {
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"}
+      }
+    },
     "authority": {
       "type": "object",
       "additionalProperties": false,
@@ -1697,7 +1717,7 @@
       "description": "Optional in-cluster Nexus Repository Community Edition. See docs/operations/repository-manager.md.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "image", "provisionerImage", "clientNamespace", "upstreamURL", "upstreamCIDRs", "contentMaxAgeMinutes", "metadataMaxAgeMinutes", "negativeCacheMinutes", "acceptTerms", "heapMiB", "directMemoryMiB", "memoryMiB", "storageSize", "storageClass"],
+      "required": ["enabled", "image", "provisionerImage", "clientNamespace", "upstreamURL", "upstreamCIDRs", "contentMaxAgeMinutes", "metadataMaxAgeMinutes", "negativeCacheMinutes", "acceptTerms", "heapMiB", "directMemoryMiB", "memoryMiB", "storageSize", "storageClass", "accessMode"],
       "properties": {
         "enabled": {"type": "boolean"},
         "image": {"type": "string", "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$"},
@@ -1713,14 +1733,15 @@
         "directMemoryMiB": {"type": "integer", "minimum": 256, "maximum": 2048},
         "memoryMiB": {"type": "integer", "minimum": 1280, "maximum": 8192},
         "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,3}Gi$"},
-        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"}
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
+        "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
       }
     },
     "dependencyProxy": {
       "description": "Optional in-cluster Maven and npm dependency proxy. See docs/operations/dependency-cache.md.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "image", "clientNamespace", "maven", "npm", "storageSize", "storageClass"],
+      "required": ["enabled", "image", "clientNamespace", "maven", "npm", "storageSize", "storageClass", "accessMode"],
       "properties": {
         "enabled": {"type": "boolean"},
         "image": {"type": "string", "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$"},
@@ -1747,7 +1768,8 @@
           }
         },
         "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,3}Gi$"},
-        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"}
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
+        "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
       }
     }
   },

@@ -1663,4 +1663,108 @@ class ProjectManifestChartTests(unittest.TestCase):
                 self.assertIn(message, refused.stderr)
 
 
+
+class StorageChartTests(unittest.TestCase):
+    """#1141 O8 (docs/operations/storage.md): storage.storageClass reaches
+    every claim whose own class is empty; default values render as before."""
+
+    def values(self, **extra):
+        manifest = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service',
+                    'verification': {'dependencies': {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml'], 'overlayPath': '/deps-overlay'}},
+                    'tekton': {'modules': {'rest-heroes': {'services': ['none']}}}}
+        values = {'runtime': {'mode': 'verification'}, 'verifier': {'digest': 'sha256:' + 'a' * 64},
+                  'candidate': {'apiServerCIDRs': ['172.18.0.2/32']},
+                  'project': {'manifestJSON': json.dumps(manifest, separators=(',', ':'))},
+                  'dependencyCacheAuto': {'enabled': True}, 'dependencyOverlay': {'enabled': True},
+                  'backup': {'enabled': True}, 'dependencyProxy': {'enabled': True},
+                  'repositoryManager': {'enabled': True, 'acceptTerms': True}}
+        for key, value in extra.items():
+            values.setdefault(key, {}).update(value)
+        return values
+
+    def render(self, values, *args):
+        with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
+            json.dump(values, file)
+            file.flush()
+            return ChartTests().render('-f', file.name, *args)
+
+    def claims(self, rendered):
+        docs = [d for d in yaml.safe_load_all(rendered.stdout) if d]
+        claims = {d['metadata']['name']: d['spec'] for d in docs if d['kind'] == 'PersistentVolumeClaim'}
+        for d in docs:
+            if d['kind'] == 'StatefulSet':
+                for template in d['spec'].get('volumeClaimTemplates', []):
+                    claims[d['metadata']['name'] + '/' + template['metadata']['name']] = template['spec']
+        config = next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'ai-sdlc-config')['data']
+        verifier = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-verifier')
+        env = {e['name']: e.get('value') for c in verifier['spec']['template']['spec']['containers'] for e in c.get('env', [])}
+        return docs, claims, config, env
+
+    def test_default_class_is_unchanged_and_one_value_reaches_every_claim(self):
+        default = self.render(self.values())
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(self.render(self.values(storage={'storageClass': ''})).stdout, default.stdout)
+        docs, claims, config, env = self.claims(default)
+        self.assertEqual(set(claims), {'ai-sdlc-backup', 'dependency-proxy-cache', 'repository-manager-data', 'ai-sdlc-postgres/data'})
+        for name, spec in claims.items():
+            self.assertEqual(spec['accessModes'], ['ReadWriteOnce'], name)
+            self.assertNotIn('storageClassName', spec, name)
+        self.assertNotIn('AI_SDLC_WORKSPACE_STORAGE_CLASS', config)
+        self.assertEqual((env['AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS'], env['AI_SDLC_DEPENDENCY_CACHE_AUTO_STORAGE_CLASS']), ('', ''))
+
+        named = self.render(self.values(storage={'storageClass': 'gp3-csi'}))
+        self.assertEqual(named.returncode, 0, named.stderr)
+        docs, claims, config, env = self.claims(named)
+        for name, spec in claims.items():
+            self.assertEqual((spec['storageClassName'], spec['accessModes']), ('gp3-csi', ['ReadWriteOnce']), name)
+        self.assertEqual(config['AI_SDLC_WORKSPACE_STORAGE_CLASS'], 'gp3-csi')
+        self.assertEqual((env['AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS'], env['AI_SDLC_DEPENDENCY_CACHE_AUTO_STORAGE_CLASS']),
+                         ('gp3-csi', 'gp3-csi'))
+        policies = json.dumps([d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy'])
+        self.assertEqual(policies.count("object.spec.storageClassName == 'gp3-csi'"), 4, 'cache and overlay claim rules')
+        # The class is part of the claims and the configuration only: the
+        # workload pod templates (checksums included) stay the same.
+        pods = lambda r: {d['metadata']['name']: d['spec']['template'] for d in yaml.safe_load_all(r.stdout)
+                          if d and d['kind'] in ('Deployment', 'StatefulSet') and d['metadata']['name'] in
+                          ('dependency-proxy', 'repository-manager')}
+        self.assertEqual(len(pods(default)), 2)
+        self.assertEqual(pods(named), pods(default))
+
+    def test_own_class_and_access_mode_win(self):
+        rendered = self.render(self.values(
+            storage={'storageClass': 'gp3-csi'},
+            dependencyOverlay={'storageClass': 'cephfs', 'accessMode': 'ReadWriteMany'},
+            backup={'storage': {'existingClaim': '', 'size': '5Gi', 'storageClass': 'backup-retain', 'accessMode': 'ReadWriteOncePod'}},
+            postgres={'local': {'enabled': True, 'image': 'docker.io/library/postgres:17-alpine@sha256:' + '0' * 64,
+                                'storageSize': '2Gi', 'storageClass': '', 'accessMode': 'ReadWriteOncePod'}}))
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        docs, claims, config, env = self.claims(rendered)
+        self.assertEqual((claims['ai-sdlc-backup']['storageClassName'], claims['ai-sdlc-backup']['accessModes']),
+                         ('backup-retain', ['ReadWriteOncePod']))
+        self.assertEqual((claims['ai-sdlc-postgres/data']['storageClassName'], claims['ai-sdlc-postgres/data']['accessModes']),
+                         ('gp3-csi', ['ReadWriteOncePod']))
+        self.assertEqual((env['AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS'], env['AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE']),
+                         ('cephfs', 'ReadWriteMany'))
+        self.assertEqual(env['AI_SDLC_DEPENDENCY_CACHE_AUTO_STORAGE_CLASS'], 'gp3-csi')
+
+    def test_cloudnativepg_cluster_class(self):
+        tests = ChartTests()
+        for args, want in ((['--set', 'postgres.local.enabled=false', '--set', 'postgres.cloudNativePG.enabled=true'], None),
+                           (['--set', 'postgres.local.enabled=false', '--set', 'postgres.cloudNativePG.enabled=true',
+                             '--set', 'storage.storageClass=gp3-csi'], 'gp3-csi'),
+                           (['--set', 'postgres.local.enabled=false', '--set', 'postgres.cloudNativePG.enabled=true',
+                             '--set', 'storage.storageClass=gp3-csi', '--set', 'postgres.cloudNativePG.storageClass=io2'], 'io2')):
+            rendered = tests.render(*args)
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            cluster = next(d for d in yaml.safe_load_all(rendered.stdout) if d and d['kind'] == 'Cluster')
+            self.assertEqual(cluster['spec']['storage'].get('storageClass'), want)
+
+    def test_invalid_class_and_access_mode_are_refused(self):
+        tests = ChartTests()
+        for args in (['--set', 'storage.storageClass=Bad_Class'], ['--set', 'backup.storage.accessMode=ReadOnlyMany'],
+                     ['--set', 'postgres.local.storageClass=a/b'], ['--set', 'dependencyProxy.accessMode=ReadWriteOncePod2']):
+            with self.subTest(args=args):
+                self.assertNotEqual(tests.render(*args).returncode, 0)
+
+
 if __name__ == '__main__': unittest.main()
