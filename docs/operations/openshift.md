@@ -37,10 +37,15 @@ refused.
 `up` runs these steps in order. Each step is idempotent: an object that already
 exists is never replaced or adopted, so a rerun creates only what is missing.
 
-1. **OpenShift Pipelines** (with `install.tektonCI`). If the operator already
-   provides Tekton, up subscribes to nothing. Otherwise it creates the
-   `openshift-pipelines-operator-rh` Subscription in `openshift-operators`
-   (`operators.pipelines.channel`, `latest` by default). It then waits, within
+1. **OpenShift Pipelines** (with `install.tektonCI`, or with
+   `operators.pipelines.install: true` even without Tekton CI). up subscribes
+   to nothing if it finds any trace of an existing installation: a
+   Subscription of the `openshift-pipelines-operator-rh` package under any
+   name in any namespace, TektonConfig `config`, an operator CSV, or a ready
+   Tekton. It then waits for that installation instead. Otherwise it creates
+   the Subscription in `openshift-operators` (`operators.pipelines.channel`,
+   `latest` by default) and records on it that no TektonConfig existed
+   before. It then waits, within
    `timeouts.operatorSeconds` (900 by default), for the CSV to reach
    `Succeeded`, for TektonConfig `config` to be `Ready`, and for the Tekton
    CRDs and deployments (`openshift_pipelines_gaps`). A Tekton older than the
@@ -48,7 +53,9 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    `operators.pipelines.install: false`, a missing operator is refused instead.
 2. **Sandbox runtime** (`operators.sandbox.mode`):
    - `kata`: the sandboxed containers Namespace, OperatorGroup, Subscription
-     and a KataConfig, then a wait for RuntimeClass `kata` within
+     and a KataConfig. If a Subscription of the `sandboxed-containers-operator`
+     package already exists under any name, up creates none of the first three
+     and only waits for that installation. Then up creates the KataConfig, then a wait for RuntimeClass `kata` within
      `timeouts.kataSeconds` (3600 by default; the MachineConfig rollout reboots
      the nodes). This mode requires `install.runtimeClass: kata`.
    - `crun`: the evaluation-only RuntimeClass with the `crun` handler, named
@@ -73,11 +80,24 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    configure it.
 
 Every object that up creates carries the label `ai-sdlc.io/openshift-up=owned`
-and the annotations `ai-sdlc.io/cluster-uid` (the cluster's kube-system UID)
-and `ai-sdlc.io/created-by=openshift-up`.
+and the annotations `ai-sdlc.io/cluster-uid` (the cluster's kube-system UID),
+`ai-sdlc.io/created-by=openshift-up` and `ai-sdlc.io/openshift-up-cluster`
+(the configuration's `cluster` name). `down --remove-operators` matches all
+of them, so one configuration never removes what another configuration
+created.
+
+Every kubectl request runs with `--request-timeout 30s`, and `helm list` has
+a 60-second limit, so each wait stays within its timeout. Only NotFound, or a
+resource type that the cluster does not serve yet (an operator's CRD before
+its operator is installed), counts as absent. Any other read error, such as
+forbidden, unreachable or timed out, stops the command. That way up never
+creates a duplicate, and down never mistakes a failed read for a completed
+deletion.
 
 `down` first checks that the live cluster is the one in the installer's
-ownership record (cluster UID and context). It then lists what it will delete
+ownership record (cluster UID and context). If the UID matches but the context
+name differs, it names the recorded context: set `context` back to that name.
+`--forget-state` is only for a cluster that no longer exists. It then lists what it will delete
 and asks you to type the cluster name, unless you pass `--yes`. `--plan` lists
 and stops. It deletes:
 
@@ -85,12 +105,28 @@ and stops. It deletes:
 - the namespaces and cluster-scoped objects (admission policies, priority
   classes, RBAC, RuntimeClasses) annotated with this cluster's UID, the
   namespaces Helm kept (`helm.sh/resource-policy: keep`), and
-  `ai-sdlc-runtime`;
-- with `--remove-operators` only, what up created, in this order: the
-  KataConfig, whose deletion it waits for while the nodes revert; TektonConfig
-  `config`, but only when up installed the Pipelines operator; the
-  Subscriptions and their CSVs; the OperatorGroup; the crun RuntimeClass; and
-  the operator Namespace;
+  `ai-sdlc-runtime`. **Deleting `ai-sdlc-runtime` destroys everything in it,
+  including the database backup PersistentVolumeClaim that Helm keeps:** the
+  installation's backups are lost. The plan and the prompt say so;
+- with `--remove-operators` only, what this configuration's up created, in
+  this order:
+  1. The KataConfig. **This reverts and reboots every worker node of the
+     selected pools**, one at a time; the plan and the prompt warn about it,
+     and down waits for it within `timeouts.kataSeconds`.
+  2. TektonConfig `config`, only when up created the Pipelines Subscription,
+     recorded that no TektonConfig existed before, and no other Subscription
+     of the package exists. down waits for the original object (its UID) to
+     go while the operator still runs, so the operator's finalizer removes
+     the Tekton components.
+  3. Each owned Subscription, then its CSV. The CSV is kept if another
+     Subscription of the same package exists.
+  4. A TektonConfig that the operator recreated before it was removed is
+     deleted again. If its finalizer holds it with no operator left, down
+     reports it under `leftovers`; remove that finalizer by hand.
+  5. The OperatorGroup, the crun RuntimeClass and the operator Namespace.
+
+  OLM leaves the operators' CRDs, and possibly the `openshift-pipelines`
+  namespace, in place;
 - finally, the local installer state of that cluster name.
 
 It never deletes:
@@ -105,9 +141,10 @@ For a cluster that is already destroyed, `down --forget-state` removes only the
 local state, so that `up` can record the new cluster.
 
 kubectl and helm always run with the file's kubeconfig and context.
-`tools/openshift_up.py` itself never reads a Secret: it lists the Helm release
-with `helm list` only. The installer that up runs handles its own Secrets as
-before.
+`tools/openshift_up.py` itself never gets a Secret: it lists the Helm release
+with `helm list` only. Helm still reads its release-storage Secrets internally
+for `list` and `uninstall`; nothing from them is printed. The installer that up
+runs handles its own Secrets as before.
 
 ## What OpenShift changes
 

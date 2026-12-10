@@ -17,8 +17,10 @@ examples/openshift-beta.json) describes the whole stack:
 - down: removes what the installer and up created on that cluster, and
   nothing else: the Helm release, the namespaces and cluster-scoped objects
   that carry this cluster's ownership annotation (ai-sdlc.io/cluster-uid),
-  and, only with --remove-operators, the OLM objects up created (labelled
-  ai-sdlc.io/openshift-up and annotated with the cluster UID). It confirms
+  and, only with --remove-operators, the OLM objects this configuration's up
+  created (labelled ai-sdlc.io/openshift-up, annotated with the cluster UID
+  and the configuration's cluster name), never an operator another
+  Subscription of the same package still uses. It confirms
   unless --yes, and verifies the live cluster's identity against the
   installer's ownership record first.
 - status: read-only, one entry per layer.
@@ -54,6 +56,12 @@ MAX_BYTES = 16384
 OWNER_ANNOTATION = 'ai-sdlc.io/cluster-uid'
 CREATED_BY_ANNOTATION = 'ai-sdlc.io/created-by'
 CREATED_BY = 'openshift-up'
+# The configuration's cluster name, so down --remove-operators of one
+# configuration never removes what another configuration's up created.
+UP_CLUSTER_ANNOTATION = 'ai-sdlc.io/openshift-up-cluster'
+# On the owned Pipelines Subscription: whether TektonConfig config existed
+# before up subscribed (down then never deletes it).
+TEKTON_CONFIG_PREEXISTED = 'ai-sdlc.io/tektonconfig-preexisted'
 UP_LABEL = 'ai-sdlc.io/openshift-up'
 UP_LABEL_VALUE = 'owned'
 
@@ -75,6 +83,13 @@ CLUSTER_SCOPED_KINDS = ('validatingadmissionpolicies.admissionregistration.k8s.i
                         'priorityclasses.scheduling.k8s.io', 'clusterroles.rbac.authorization.k8s.io',
                         'clusterrolebindings.rbac.authorization.k8s.io', 'runtimeclasses.node.k8s.io')
 POLL_SECONDS = 10
+# Every kubectl request is bounded, so each wait stays within its timeout.
+REQUEST_TIMEOUT = '30s'
+HELM_LIST_SECONDS = 60
+KATA_WARNING = ('Deleting the KataConfig removes the kata runtime from the worker nodes: the Machine Config Operator '
+                'reverts and reboots every node of the selected pools, one at a time.')
+BACKUP_WARNING = ('Deleting ai-sdlc-runtime destroys the database backup PersistentVolumeClaim that Helm keeps '
+                  '(helm.sh/resource-policy: keep): the installation\'s backups are lost with the namespace.')
 
 DEFAULT_TIMEOUTS = {'operatorSeconds': 900, 'kataSeconds': 3600, 'deleteSeconds': 900}
 QUICK_START = 'docs/operations/openshift.md#quick-start-one-command'
@@ -378,18 +393,22 @@ def installer_args(config, command='local'):
 
 # --- OLM objects ------------------------------------------------------------
 
-def _owned(item, cluster_uid):
+def _owned(item, cluster_uid, cluster_name):
     meta = item.setdefault('metadata', {})
     meta.setdefault('labels', {})[UP_LABEL] = UP_LABEL_VALUE
-    meta.setdefault('annotations', {}).update({OWNER_ANNOTATION: cluster_uid, CREATED_BY_ANNOTATION: CREATED_BY})
+    meta.setdefault('annotations', {}).update({OWNER_ANNOTATION: cluster_uid, CREATED_BY_ANNOTATION: CREATED_BY,
+                                               UP_CLUSTER_ANNOTATION: cluster_name})
     return item
 
 
-def is_up_owned(item, cluster_uid):
+def is_up_owned(item, cluster_uid, cluster_name):
+    """Created by up of this configuration (cluster name) on this cluster (UID)."""
     meta = (item or {}).get('metadata', {})
+    annotations = meta.get('annotations') or {}
     return ((meta.get('labels') or {}).get(UP_LABEL) == UP_LABEL_VALUE
-            and (meta.get('annotations') or {}).get(OWNER_ANNOTATION) == cluster_uid
-            and (meta.get('annotations') or {}).get(CREATED_BY_ANNOTATION) == CREATED_BY)
+            and annotations.get(OWNER_ANNOTATION) == cluster_uid
+            and annotations.get(CREATED_BY_ANNOTATION) == CREATED_BY
+            and annotations.get(UP_CLUSTER_ANNOTATION) == cluster_name)
 
 
 def prerequisite_objects(config, cluster_uid='CLUSTER_UID'):
@@ -399,25 +418,25 @@ def prerequisite_objects(config, cluster_uid='CLUSTER_UID'):
                                                           context=config['context'])
     operators = config.get('operators', {})
     pipelines, sandbox = operators.get('pipelines', {}), operators.get('sandbox', {'mode': 'existing'})
-    objects = {}
+    objects, name = {}, config['cluster']
     if config['install'].get('tektonCI') or pipelines.get('install') is True:
         if pipelines.get('install', True):
             subscription = copy.deepcopy(reference['pipelinesOperator']['subscription'])
             subscription['spec'].update(channel=pipelines.get('channel', subscription['spec']['channel']),
                                         source=pipelines.get('source', subscription['spec']['source']),
                                         installPlanApproval='Automatic')
-            objects['pipelinesSubscription'] = _owned(subscription, cluster_uid)
+            objects['pipelinesSubscription'] = _owned(subscription, cluster_uid, name)
     if sandbox['mode'] == 'kata':
         namespace, group, subscription, kata = copy.deepcopy(reference['sandbox']['kata']['objects'])
         subscription['spec'].update(channel=sandbox.get('channel', subscription['spec']['channel']),
                                     source=sandbox.get('source', subscription['spec']['source']),
                                     installPlanApproval='Automatic')
-        objects.update(sandboxNamespace=_owned(namespace, cluster_uid), sandboxOperatorGroup=_owned(group, cluster_uid),
-                       sandboxSubscription=_owned(subscription, cluster_uid), kataConfig=_owned(kata, cluster_uid))
+        objects.update(sandboxNamespace=_owned(namespace, cluster_uid, name), sandboxOperatorGroup=_owned(group, cluster_uid, name),
+                       sandboxSubscription=_owned(subscription, cluster_uid, name), kataConfig=_owned(kata, cluster_uid, name))
     elif sandbox['mode'] == 'crun':
         runtime = copy.deepcopy(reference['sandbox']['crunFallback']['object'])
         runtime['metadata']['name'] = runtime_class(config)
-        objects['crunRuntimeClass'] = _owned(runtime, cluster_uid)
+        objects['crunRuntimeClass'] = _owned(runtime, cluster_uid, name)
     return objects
 
 
@@ -430,7 +449,8 @@ def plan_up(config):
     objects = prerequisite_objects(config)
     if 'pipelinesSubscription' in objects:
         steps.append({'step': 'openshift-pipelines', 'createIfAbsent': [objects['pipelinesSubscription']],
-                      'skippedWhen': 'the operator already provides Tekton (no CRD or deployment gap)',
+                      'skippedWhen': 'any Subscription of the package exists (any name or namespace), or TektonConfig config, '
+                                     'an operator CSV or a ready Tekton is already there',
                       'waitFor': ['ClusterServiceVersion phase Succeeded', 'TektonConfig config Ready',
                                   'Tekton CRDs and deployments (openshift_pipelines_gaps)'],
                       'timeoutSeconds': limits['operatorSeconds']})
@@ -475,17 +495,27 @@ class Cluster:
 
     def __init__(self, config, binaries, runner=install.run, sleep=time.sleep, clock=time.monotonic):
         self.config, self.run, self.sleep, self.clock = config, runner, sleep, clock
-        self.kubectl = [binaries['kubectl'], '--kubeconfig', config['kubeconfig'], '--context', config['context']]
+        self.kubectl = [binaries['kubectl'], '--kubeconfig', config['kubeconfig'], '--context', config['context'],
+                        '--request-timeout', REQUEST_TIMEOUT]
         self.helm = [binaries.get('helm', 'helm'), '--kubeconfig', config['kubeconfig'], '--kube-context', config['context']]
 
     def get(self, resource, name=None, namespace=None, selector=None, all_namespaces=False):
-        """One object (None when absent or its type is not served) or, without
-        a name, the items of a list."""
+        """One object (None when absent) or, without a name, the items of a
+        list. Only NotFound, and a resource type the cluster does not serve
+        (an operator's CRD before the operator), count as absent: any other
+        error (forbidden, unreachable, timeout) raises, so up never creates a
+        duplicate and down never takes a failed read for a deletion."""
         command = self.kubectl + ['get', resource] + ([name] if name else []) + (['-n', namespace] if namespace else [])
         command += ['-A'] if all_namespaces else []
         command += (['-l', selector] if selector else []) + ['--ignore-not-found', '-o', 'json']
         result = self.run(command, capture_output=True, check=False)
-        if result.returncode != 0 or not (result.stdout or '').strip():
+        if result.returncode != 0:
+            error = (result.stderr or '').strip()
+            if "doesn't have a resource type" in error or 'no matches for kind' in error:
+                return None if name else []
+            raise ValueError('Cannot read ' + resource + (' ' + name if name else '') + ' (kubectl exit %d): %s'
+                             % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
+        if not (result.stdout or '').strip():
             return None if name else []
         document = json.loads(result.stdout)
         return document if name else document.get('items', [])
@@ -532,7 +562,8 @@ def ensure(cluster, resource, item, cluster_uid, existing=None):
     meta = item['metadata']
     current = existing if existing is not None else cluster.get(resource, meta['name'], meta.get('namespace'))
     if current:
-        return record(item, 'present' if is_up_owned(current, cluster_uid) else 'present-not-owned')
+        owned = is_up_owned(current, cluster_uid, meta['annotations'][UP_CLUSTER_ANNOTATION])
+        return record(item, 'present' if owned else 'present-not-owned')
     cluster.create(item)
     return record(item, 'created')
 
@@ -573,21 +604,53 @@ def operator_gaps(cluster):
             if g.startswith(('CRD ', 'deployment '))]
 
 
+def package_subscriptions(cluster, package):
+    """Every Subscription of an OLM package, in any namespace and under any name."""
+    return [item for item in cluster.get(SUBSCRIPTION, all_namespaces=True)
+            if (item.get('spec') or {}).get('name') == package]
+
+
+def package_csvs(cluster, package, namespace):
+    return [item for item in cluster.get(CSV, namespace=namespace) if _meta(item).get('name', '').startswith(package + '.')]
+
+
+def split_owned(items, cluster_uid, cluster_name):
+    ours = [i for i in items if is_up_owned(i, cluster_uid, cluster_name)]
+    return ours, [i for i in items if not is_up_owned(i, cluster_uid, cluster_name)]
+
+
+def as_subscription(item):
+    return {'kind': 'Subscription', 'metadata': _meta(item)}
+
+
 def ensure_pipelines(cluster, config, cluster_uid, objects):
+    """Subscribe only when no trace of an OpenShift Pipelines installation
+    exists: no Subscription of the package (any name, any namespace), no
+    TektonConfig config, no operator CSV and no ready Tekton."""
     limits = timeouts(config)
     subscription = objects.get('pipelinesSubscription')
-    current = cluster.get(SUBSCRIPTION, PIPELINES_PACKAGE, OPERATORS_NAMESPACE)
-    if current is None and not operator_gaps(cluster):
+    ours, others = split_owned(package_subscriptions(cluster, PIPELINES_PACKAGE), cluster_uid, config['cluster'])
+    target = None
+    if ours or others:
+        target = (ours or others)[0]
+        report = record(as_subscription(target), 'present' if ours else 'present-not-owned')
+    elif (cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME) is not None
+          or package_csvs(cluster, PIPELINES_PACKAGE, OPERATORS_NAMESPACE) or not operator_gaps(cluster)):
         report = {'action': 'preinstalled'}
-    elif current is None and subscription is None:
+    elif subscription is None:
         raise ValueError('OpenShift Pipelines is not installed and operators.pipelines.install is false; install the '
                          'operator or set operators.pipelines.install to true (' + QUICK_START + ')')
     else:
-        report = (ensure(cluster, SUBSCRIPTION, subscription, cluster_uid, existing=current) if subscription
-                  else record({'kind': 'Subscription', 'metadata': current['metadata']}, 'present-not-owned'))
-        report['csv'] = wait_csv(cluster, subscription or current, limits['operatorSeconds'])
+        # TektonConfig is absent here (checked above): down may remove the
+        # one the operator creates, but only because this records it.
+        subscription['metadata']['annotations'][TEKTON_CONFIG_PREEXISTED] = 'false'
+        cluster.create(subscription)
+        target, report = subscription, record(subscription, 'created')
+    if target is not None:
+        report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'])
         report['tektonConfig'] = cluster.wait('TektonConfig config to be Ready', limits['operatorSeconds'],
                                               lambda: tekton_config_ready(cluster))
+
     def ready():
         gaps = operator_gaps(cluster)
         return not gaps, '; '.join(gaps) or 'ready'
@@ -614,15 +677,24 @@ def ensure_sandbox(cluster, config, cluster_uid, objects):
         print('WARNING: RuntimeClass ' + name + ' uses the crun handler: no kernel sandbox, candidate code shares the '
               'node kernel. Evaluation on a disposable cluster only.', file=sys.stderr)
         return {'mode': mode, 'runtimeClass': ensure(cluster, 'runtimeclass', objects['crunRuntimeClass'], cluster_uid)}
-    report = {'mode': mode, 'namespace': ensure(cluster, 'namespace', objects['sandboxNamespace'], cluster_uid)}
-    groups = cluster.get(OPERATOR_GROUP, namespace=OSC_NAMESPACE)
-    report['operatorGroup'] = ensure(cluster, OPERATOR_GROUP, objects['sandboxOperatorGroup'], cluster_uid,
-                                     existing=groups[0] if groups else None)
-    report['subscription'] = ensure(cluster, SUBSCRIPTION, objects['sandboxSubscription'], cluster_uid)
-    report['csv'] = wait_csv(cluster, objects['sandboxSubscription'], limits['operatorSeconds'])
+    ours, others = split_owned(package_subscriptions(cluster, OSC_PACKAGE), cluster_uid, config['cluster'])
+    if others and not ours:
+        # Installed by someone else: use it, create none of its objects.
+        target = others[0]
+        report = {'mode': mode, 'subscription': record(as_subscription(target), 'present-not-owned')}
+    else:
+        report = {'mode': mode, 'namespace': ensure(cluster, 'namespace', objects['sandboxNamespace'], cluster_uid)}
+        groups = cluster.get(OPERATOR_GROUP, namespace=OSC_NAMESPACE)
+        report['operatorGroup'] = ensure(cluster, OPERATOR_GROUP, objects['sandboxOperatorGroup'], cluster_uid,
+                                         existing=groups[0] if groups else None)
+        target = ours[0] if ours else objects['sandboxSubscription']
+        report['subscription'] = (record(as_subscription(target), 'present') if ours
+                                  else ensure(cluster, SUBSCRIPTION, objects['sandboxSubscription'], cluster_uid))
+    report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'])
     configs = cluster.get(KATA_CONFIG)
     report['kataConfig'] = ensure(cluster, KATA_CONFIG, objects['kataConfig'], cluster_uid,
                                   existing=configs[0] if configs else None)
+
     def kata():
         present = cluster.get('runtimeclass', KATA_RUNTIME_CLASS) is not None
         return present, 'RuntimeClass kata ' + ('present' if present else 'absent')
@@ -671,9 +743,15 @@ def ownership_record(config):
 
 def check_recorded_identity(config, cluster_uid):
     recorded = ownership_record(config)
-    if recorded is not None and (recorded.get('clusterUID') != cluster_uid or recorded.get('context') != config['context']):
+    if recorded is not None and recorded.get('clusterUID') == cluster_uid and recorded.get('context') != config['context']:
+        raise ValueError('The installer state of cluster ' + config['cluster'] + ' records the same OpenShift cluster under '
+                         'context ' + json.dumps(recorded.get('context')) + ', not ' + json.dumps(config['context'])
+                         + ': set context to ' + json.dumps(recorded.get('context')) + ' in the configuration (or give '
+                         'that name back to the context in the kubeconfig). Do not use --forget-state for this: the '
+                         'installation still exists')
+    if recorded is not None and recorded.get('clusterUID') != cluster_uid:
         raise ValueError('The installer state of cluster ' + config['cluster'] + ' belongs to a different OpenShift cluster '
-                         'or context (recreated?). Remove that stale local state first with ./install.sh openshift down '
+                         '(recreated?). Remove that stale local state first with ./install.sh openshift down '
                          '--config FILE --forget-state, or choose another cluster name')
     return recorded
 
@@ -735,9 +813,11 @@ def installer_owned(item, cluster_uid):
 
 def helm_release(cluster):
     result = cluster.run(cluster.helm + ['list', '-n', RELEASE_NAMESPACE, '--filter', '^' + RELEASE + '$', '-o', 'json'],
-                         capture_output=True, check=False)
+                         capture_output=True, check=False, timeout=HELM_LIST_SECONDS)
     if result.returncode != 0:
-        return None
+        error = (result.stderr or '').strip()
+        raise ValueError('Cannot list the Helm release (helm exit %d): %s'
+                         % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
     releases = json.loads(result.stdout or '[]')
     return releases[0].get('status', 'unknown') if releases else None
 
@@ -764,28 +844,41 @@ def owned_cluster_objects(cluster, cluster_uid):
     return found
 
 
-def owned_operators(cluster, cluster_uid):
-    """Objects up created, in deletion order: KataConfig, the pipelines
-    TektonConfig (created by the operator up installed), Subscriptions and
-    their CSVs, OperatorGroup, crun RuntimeClass, operator Namespace."""
+def owned_operators(cluster, cluster_uid, cluster_name):
+    """Objects this configuration's up created, in deletion order:
+    1. the KataConfig (the nodes revert and reboot; waited for);
+    2. TektonConfig config, only when up created the Pipelines Subscription,
+       recorded that no TektonConfig existed before, and no other
+       Subscription of the package exists (waited for while the operator
+       still runs, so its finalizer removes the Tekton components);
+    3. each owned Subscription, then its CSV unless another Subscription of
+       the same package exists;
+    4. a TektonConfig the operator recreated before it was removed;
+    5. the OperatorGroup, the crun RuntimeClass and the operator Namespace."""
     selector = UP_LABEL + '=' + UP_LABEL_VALUE
     found = []
     for item in cluster.get(KATA_CONFIG, selector=selector):
-        if is_up_owned(item, cluster_uid):
-            found.append({'resource': KATA_CONFIG, 'name': _meta(item)['name']})
-    subscriptions = [s for s in cluster.get(SUBSCRIPTION, selector=selector, all_namespaces=True) if is_up_owned(s, cluster_uid)]
-    if any(_meta(s).get('name') == PIPELINES_PACKAGE for s in subscriptions):
-        if cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME) is not None:
-            found.append({'resource': tekton_ci_install.TEKTON_CONFIG, 'name': tekton_ci_install.TEKTON_CONFIG_NAME})
-    for item in subscriptions:
-        meta = _meta(item)
-        found.append({'resource': SUBSCRIPTION, 'name': meta['name'], 'namespace': meta['namespace']})
-        csv = (item.get('status') or {}).get('installedCSV')
-        if csv:
-            found.append({'resource': CSV, 'name': csv, 'namespace': meta['namespace']})
+        if is_up_owned(item, cluster_uid, cluster_name):
+            found.append({'resource': KATA_CONFIG, 'name': _meta(item)['name'], 'warning': KATA_WARNING})
+    tail = []
+    for package in (PIPELINES_PACKAGE, OSC_PACKAGE):
+        ours, others = split_owned(package_subscriptions(cluster, package), cluster_uid, cluster_name)
+        for item in ours:
+            meta = _meta(item)
+            if (package == PIPELINES_PACKAGE and not others
+                    and (meta.get('annotations') or {}).get(TEKTON_CONFIG_PREEXISTED) == 'false'
+                    and cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME) is not None):
+                found.append({'resource': tekton_ci_install.TEKTON_CONFIG, 'name': tekton_ci_install.TEKTON_CONFIG_NAME})
+                tail.append({'resource': tekton_ci_install.TEKTON_CONFIG, 'name': tekton_ci_install.TEKTON_CONFIG_NAME,
+                             'recreatedCheck': True})
+            found.append({'resource': SUBSCRIPTION, 'name': meta['name'], 'namespace': meta['namespace']})
+            csv = (item.get('status') or {}).get('installedCSV')
+            if csv and not others:
+                found.append({'resource': CSV, 'name': csv, 'namespace': meta['namespace']})
+    found += tail
     for resource, namespaced in ((OPERATOR_GROUP, True), ('runtimeclasses.node.k8s.io', False), ('namespaces', False)):
         for item in cluster.get(resource, selector=selector, **({'namespace': OSC_NAMESPACE} if namespaced else {})):
-            if is_up_owned(item, cluster_uid):
+            if is_up_owned(item, cluster_uid, cluster_name):
                 entry = {'resource': resource, 'name': _meta(item)['name']}
                 if namespaced:
                     entry['namespace'] = _meta(item)['namespace']
@@ -806,15 +899,25 @@ def plan_down(config, cluster, remove_operators=False):
     else:
         plan.update(helmRelease=None, namespaces=[], clusterScoped=[],
                     note='no installer ownership record for this cluster name: the installer created nothing here')
-    operators = owned_operators(cluster, cluster_uid)
+    operators = owned_operators(cluster, cluster_uid, config['cluster'])
     if remove_operators:
         plan['operators'] = operators
     else:
-        plan['operatorsKept'] = operators
+        plan['operatorsKept'] = [i for i in operators if not i.get('recreatedCheck')]
+    warnings = []
+    if RELEASE_NAMESPACE in plan['namespaces']:
+        warnings.append(BACKUP_WARNING)
+    if any(i['resource'] == KATA_CONFIG for i in plan.get('operators', [])):
+        warnings.append(KATA_WARNING)
+    plan['warnings'] = warnings
+    plan['destroyed'] = (['everything inside the listed namespaces, including the installation\'s Secrets, database '
+                          'volume and the Helm-kept database backup PersistentVolumeClaim in ' + RELEASE_NAMESPACE]
+                         if plan['namespaces'] else [])
     plan['kept'] = ['namespace ' + config['install'].get('environment', 'ai-sdlc-production') + ' (production)',
                     'the TektonConfig feature-flag patch (--configure-openshift-pipelines)',
                     'the image registry disableRedirect patch (configureImageRegistry)',
-                    'operators and objects up did not create', 'GitHub state (labels, issues, pull requests)']
+                    'operators and objects up did not create, and CRDs that OLM leaves after an operator is removed',
+                    'GitHub state (labels, issues, pull requests)']
     return plan
 
 
@@ -834,25 +937,40 @@ def down(config, cluster, plan, installer=None):
         remaining = lambda: sorted(set(namespaces) & {_meta(i).get('name') for i in cluster.get('namespaces')})
         cluster.wait('namespaces ' + ', '.join(namespaces) + ' to be deleted', limits['deleteSeconds'],
                      lambda: (not remaining(), 'remaining: ' + ', '.join(remaining())))
+    leftovers = []
     for item in plan.get('operators', []):
-        before = _meta(cluster.get(item['resource'], item['name'], item.get('namespace')) or {}).get('uid')
-        cluster.delete(item['resource'], item['name'], item.get('namespace'))
-        if item['resource'] in (KATA_CONFIG, tekton_ci_install.TEKTON_CONFIG):
-            # The KataConfig restores the nodes; TektonConfig removes the
-            # Tekton components; both finish before their operator goes. The
-            # running operator may recreate its TektonConfig: a new object
-            # (another UID) counts as the old one gone.
-            seconds = limits['kataSeconds'] if item['resource'] == KATA_CONFIG else limits['operatorSeconds']
+        resource, name, namespace = item['resource'], item['name'], item.get('namespace')
+        if item.get('recreatedCheck'):
+            # The operator may have recreated its TektonConfig before its CSV
+            # went; without the operator a finalizer can hold it.
+            if cluster.get(resource, name) is not None:
+                cluster.delete(resource, name)
+                try:
+                    cluster.wait('the recreated ' + resource + ' ' + name + ' to be deleted',
+                                 min(120, limits['operatorSeconds']),
+                                 lambda: (cluster.get(resource, name) is None, 'still present'))
+                except ValueError:
+                    leftovers.append(resource + ' ' + name + ' (recreated by the operator before it was removed and held '
+                                     'by its finalizer; remove the finalizer by hand)')
+            continue
+        before = _meta(cluster.get(resource, name, namespace) or {}).get('uid')
+        cluster.delete(resource, name, namespace)
+        if resource == KATA_CONFIG:
+            cluster.wait(resource + ' ' + name + ' to be deleted (the nodes revert and reboot)', limits['kataSeconds'],
+                         lambda: (cluster.get(resource, name) is None, 'still present'))
+        elif resource == tekton_ci_install.TEKTON_CONFIG:
+            # Wait for the original object only: its finalizer, run by the
+            # still-running operator, removes the Tekton components. A copy
+            # the operator recreates is handled after the operator is gone.
+            def original_gone(before=before):
+                current = cluster.get(resource, name)
+                return current is None or (before is not None and _meta(current).get('uid') != before), 'still present'
 
-            def gone(item=item, before=before):
-                current = cluster.get(item['resource'], item['name'])
-                return current is None or _meta(current).get('uid') != before, 'still present'
-
-            cluster.wait(item['resource'] + ' ' + item['name'] + ' to be deleted', seconds, gone)
+            cluster.wait(resource + ' ' + name + ' to be deleted', limits['operatorSeconds'], original_gone)
     if plan['installerRecord']:
         forget_state(config)
-    return {'deleted': {k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'operators') if plan.get(k)},
-            'namespaces': namespaces}
+    return dict({'deleted': {k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'operators') if plan.get(k)},
+                 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}))
 
 
 def forget_state(config):
@@ -869,10 +987,12 @@ def forget_state(config):
     return str(state)
 
 
-def confirm(config, prompt=input, interactive=None):
+def confirm(config, plan=None, prompt=input, interactive=None):
     interactive = sys.stdin.isatty() if interactive is None else interactive
     if not interactive:
         raise ValueError('Refusing to delete without confirmation: rerun with --yes')
+    for warning in (plan or {}).get('warnings', []):
+        print('WARNING: ' + warning, file=sys.stderr)
     answer = prompt('Type the cluster name (' + config['cluster'] + ') to delete what is listed above: ')
     if answer.strip() != config['cluster']:
         raise ValueError('Confirmation did not match; nothing was deleted')
@@ -880,15 +1000,19 @@ def confirm(config, prompt=input, interactive=None):
 
 # --- status -----------------------------------------------------------------
 
-def subscription_status(cluster, name, namespace, cluster_uid):
-    current = cluster.get(SUBSCRIPTION, name, namespace)
-    if current is None:
+def subscription_status(cluster, package, cluster_uid, cluster_name):
+    """The package's Subscription (any name or namespace; the one up created first)."""
+    ours, others = split_owned(package_subscriptions(cluster, package), cluster_uid, cluster_name)
+    if not ours and not others:
         return {'subscription': 'absent'}
+    current = (ours or others)[0]
+    namespace = _meta(current).get('namespace')
     status = current.get('status') or {}
     csv = status.get('installedCSV')
     phase = ((cluster.get(CSV, csv, namespace) or {}).get('status') or {}).get('phase') if csv else None
-    return {'subscription': status.get('state') or 'unknown', 'channel': (current.get('spec') or {}).get('channel'),
-            'installedCSV': csv, 'phase': phase, 'createdByUp': is_up_owned(current, cluster_uid)}
+    return {'subscription': status.get('state') or 'unknown', 'name': _meta(current).get('name'), 'namespace': namespace,
+            'channel': (current.get('spec') or {}).get('channel'), 'installedCSV': csv, 'phase': phase,
+            'createdByUp': bool(ours), 'otherSubscriptions': len(others) - (0 if ours else 1)}
 
 
 def status(config, cluster, installer=run_installer):
@@ -897,8 +1021,8 @@ def status(config, cluster, installer=run_installer):
     rc = runtime_class(config)
     runtime = cluster.get('runtimeclass', rc)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid,
-              'operators': {'openshiftPipelines': subscription_status(cluster, PIPELINES_PACKAGE, OPERATORS_NAMESPACE, cluster_uid),
-                            'sandboxedContainers': subscription_status(cluster, OSC_PACKAGE, OSC_NAMESPACE, cluster_uid)},
+              'operators': {'openshiftPipelines': subscription_status(cluster, PIPELINES_PACKAGE, cluster_uid, config['cluster']),
+                            'sandboxedContainers': subscription_status(cluster, OSC_PACKAGE, cluster_uid, config['cluster'])},
               'tektonGaps': tekton_ci_install.openshift_pipelines_gaps(cluster.run, cluster.kubectl),
               'runtimeClass': {'name': rc, 'present': runtime is not None,
                                **({'handler': runtime.get('handler')} if runtime else {})}}
@@ -960,7 +1084,7 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
         return 0
     if args.forget_state:
         if not args.yes:
-            confirm(config, prompt, interactive)
+            confirm(config, None, prompt, interactive)
         print(json.dumps({'forgotten': forget_state(config)}, indent=2))
         return 0
     if not Path(config['kubeconfig']).is_file():
@@ -980,7 +1104,10 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
     if not plan['installerRecord'] and not plan.get('operators'):
         return 0  # Nothing this installation created is listed.
     if not args.yes:
-        confirm(config, prompt, interactive)
+        confirm(config, plan, prompt, interactive)
+    else:
+        for warning in plan['warnings']:
+            print('WARNING: ' + warning, file=sys.stderr)
     print(json.dumps(down(config, cluster, plan), indent=2))
     return 0
 

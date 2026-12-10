@@ -35,6 +35,7 @@ class FakeCluster:
         self.uid, self.operators_install, self.kata_installs = uid, operators_install, kata_installs
         self.pipelines_ready, self.release = pipelines_ready, release
         self.objects, self.calls, self.mutations = {}, [], []
+        self.fail_reads, self.recreate_tekton_config = (), False
         self.now = 0.0
 
     # helpers
@@ -63,7 +64,7 @@ class FakeCluster:
                 item['status'] = {'state': 'AtLatestKnown', 'installedCSV': csv}
                 self.objects[(up.CSV, namespace, csv)] = {'kind': 'ClusterServiceVersion', 'metadata': {
                     'name': csv, 'namespace': namespace}, 'status': {'phase': 'Succeeded'}}
-                if name == up.PIPELINES_PACKAGE:
+                if (item.get('spec') or {}).get('name', name) == up.PIPELINES_PACKAGE:
                     self.pipelines_ready = True
                     self.objects[('tektonconfig.operator.tekton.dev', '', 'config')] = {
                         'kind': 'TektonConfig', 'metadata': {'name': 'config'},
@@ -78,6 +79,7 @@ class FakeCluster:
         if argv[0] == 'helm':
             verb = argv[5]
             if verb == 'list':
+                assert kwargs.get('timeout'), 'helm list is bounded'
                 return completed(json.dumps([{'name': 'ai-sdlc', 'status': self.release}] if self.release else []))
             if verb == 'uninstall':
                 self.mutations.append(('helm-uninstall',))
@@ -88,8 +90,10 @@ class FakeCluster:
                         del self.objects[key]
                 return completed()
             raise AssertionError(argv)
-        assert argv[:5] == ['kubectl', '--kubeconfig', argv[2], '--context', 'admin'], argv
-        args = argv[5:]
+        assert argv[:7] == ['kubectl', '--kubeconfig', argv[2], '--context', 'admin', '--request-timeout', '30s'], argv
+        args = argv[7:]
+        if self.fail_reads and args[0] == 'get' and args[1] in self.fail_reads:
+            return completed('', 1, 'Error from server (Forbidden): ' + args[1] + ' is forbidden')
         verb = args[0]
         if verb == 'api-versions':
             return completed('v1\nsecurity.openshift.io/v1\nroute.openshift.io/v1\n')
@@ -121,7 +125,16 @@ class FakeCluster:
             resource, name = ALIASES.get(args[1], args[1]), args[2]
             namespace = args[args.index('-n') + 1] if '-n' in args else ''
             self.mutations.append(('delete', resource, name))
-            self.objects.pop((resource, namespace, name), None)
+            removed = self.objects.pop((resource, namespace, name), None)
+            if (resource == 'tektonconfig.operator.tekton.dev' and self.recreate_tekton_config and removed
+                    and (removed['metadata'].get('uid') == 'original')):
+                # The running operator recreates its TektonConfig, which then
+                # keeps a finalizer nobody removes once the operator is gone.
+                self.objects[(resource, '', name)] = {'kind': 'TektonConfig', 'metadata': {'name': name, 'uid': 'recreated'}}
+                self.recreate_tekton_config = 'stuck'
+            if (resource, name) == ('tektonconfig.operator.tekton.dev', 'config') and self.recreate_tekton_config == 'stuck' \
+                    and removed and removed['metadata'].get('uid') == 'recreated':
+                self.objects[(resource, '', name)] = removed
             return completed()
         if verb == 'patch':
             self.mutations.append(('patch',) + tuple(args[1:3]))
@@ -346,7 +359,7 @@ class UpTests(Base):
         self.assertEqual([m[1] for m in created], ['Subscription', 'Namespace', 'OperatorGroup', 'Subscription', 'KataConfig'])
         for (resource, _, _), item in fake.objects.items():
             if resource in (up.SUBSCRIPTION, up.KATA_CONFIG, up.OPERATOR_GROUP):
-                self.assertTrue(up.is_up_owned(item, UID))
+                self.assertTrue(up.is_up_owned(item, UID, 'ai-sdlc-beta'))
         self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
         report = json.loads(out)
         self.assertEqual(report['sandbox']['runtimeClass'], 'RuntimeClass kata present')
@@ -372,7 +385,7 @@ class UpTests(Base):
                               install={'deliveryRegistry': {'mode': 'zot'}}))
         fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
         fake.add({'kind': 'Subscription', 'metadata': {'name': up.PIPELINES_PACKAGE, 'namespace': up.OPERATORS_NAMESPACE},
-                  'spec': {'channel': 'pipelines-1.18'}})
+                  'spec': {'name': up.PIPELINES_PACKAGE, 'channel': 'pipelines-1.18'}})
         code, out = self.main(['up', '--config', path], fake)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['openshiftPipelines']['action'], 'present-not-owned')
@@ -406,7 +419,7 @@ class UpTests(Base):
         self.main(['up', '--config', path], fake)
         runtime = fake.find('runtimeclasses.node.k8s.io', 'ai-sdlc-offline')
         self.assertEqual(runtime['handler'], 'crun')
-        self.assertTrue(up.is_up_owned(runtime, UID))
+        self.assertTrue(up.is_up_owned(runtime, UID, 'ai-sdlc-beta'))
         self.assertIn('no kernel sandbox', self.stderr)
         path = str(self.write(operators={'sandbox': {'mode': 'existing'}}, install={'runtimeClass': 'missing',
                                                                                   'deliveryRegistry': {'mode': 'zot'}}))
@@ -432,6 +445,60 @@ class UpTests(Base):
         self.assertIn(('patch', 'configs.imageregistry.operator.openshift.io', 'cluster'), fake.mutations)
         self.assertIn('cluster-wide', self.stderr)
 
+    def test_any_trace_of_an_existing_operator_prevents_a_duplicate_subscription(self):
+        path = str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))
+        # A differently named Subscription of the package, with Tekton not ready yet.
+        fake = FakeCluster()
+        fake.add({'kind': 'Subscription', 'metadata': {'name': 'pipelines', 'namespace': 'custom-ns'},
+                  'spec': {'name': up.PIPELINES_PACKAGE}})
+        fake.add({'kind': 'Subscription', 'metadata': {'name': 'osc', 'namespace': 'other-osc'},
+                  'spec': {'name': up.OSC_PACKAGE}})
+        code, out = self.main(['up', '--config', path], fake)
+        report = json.loads(out)
+        self.assertEqual(report['openshiftPipelines']['action'], 'present-not-owned')
+        self.assertEqual(report['sandbox']['subscription']['action'], 'present-not-owned')
+        # Only the KataConfig is new: no Subscription, Namespace or OperatorGroup.
+        self.assertEqual([m[1] for m in fake.mutations if m[0] == 'create'], ['KataConfig'])
+        # TektonConfig or an operator CSV without any Subscription: preinstalled.
+        for resource, item in (('tektonconfig.operator.tekton.dev', {'kind': 'TektonConfig', 'metadata': {'name': 'config'}}),
+                               (up.CSV, {'kind': 'ClusterServiceVersion', 'metadata': {
+                                   'name': up.PIPELINES_PACKAGE + '.v1.20.0', 'namespace': up.OPERATORS_NAMESPACE}})):
+            with self.subTest(resource):
+                fake = FakeCluster()
+                fake.add(item, resource=resource)
+                original = fake.gaps
+                calls = {'n': 0}
+
+                def gaps(run, kubectl, lock=None, config=None):
+                    calls['n'] += 1
+                    return original(run, kubectl) if calls['n'] < 2 else []
+
+                fake.gaps = gaps
+                code, out = self.main(['up', '--config', path], fake)
+                self.assertEqual(json.loads(out)['openshiftPipelines'], {'action': 'preinstalled'})
+                self.assertNotIn(('create', 'Subscription', up.PIPELINES_PACKAGE), fake.mutations)
+
+    def test_the_created_subscription_records_that_tektonconfig_did_not_exist(self):
+        fake = FakeCluster()
+        self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        stored = fake.find(up.SUBSCRIPTION, up.PIPELINES_PACKAGE, up.OPERATORS_NAMESPACE)
+        annotations = stored['metadata']['annotations']
+        self.assertEqual(annotations[up.TEKTON_CONFIG_PREEXISTED], 'false')
+        self.assertEqual(annotations[up.UP_CLUSTER_ANNOTATION], 'ai-sdlc-beta')
+
+    def test_a_failed_read_is_not_taken_for_absence(self):
+        fake = FakeCluster(pipelines_ready=True)
+        fake.fail_reads = (up.OPERATOR_GROUP,)
+        with self.assertRaisesRegex(ValueError, 'Cannot read operatorgroups.*Forbidden'):
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertNotIn('OperatorGroup', [m[1] for m in fake.mutations if m[0] == 'create'])
+
+    def test_same_cluster_under_another_context_name_gets_a_specific_message(self):
+        self.record(context='old-admin')
+        with self.assertRaisesRegex(ValueError, 'set context to "old-admin"') as caught:
+            self.main(['up', '--config', str(self.write())], FakeCluster())
+        self.assertNotIn('--forget-state --', str(caught.exception))
+
 
 def installed_cluster():
     """An installed beta: owned and foreign objects side by side."""
@@ -450,6 +517,7 @@ def installed_cluster():
     fake.add({'kind': 'ValidatingAdmissionPolicy', 'metadata': {'name': 'ai-sdlc-ci-runs', 'annotations': {up.OWNER_ANNOTATION: UID}}})
     fake.add({'kind': 'ValidatingAdmissionPolicy', 'metadata': {'name': 'foreign-policy', 'annotations': {}}})
     objects = up.prerequisite_objects(up.validate(json.loads(EXAMPLE.read_text())), UID)
+    objects['pipelinesSubscription']['metadata']['annotations'][up.TEKTON_CONFIG_PREEXISTED] = 'false'
     for key, item in objects.items():
         fake.add(item)
     for item in (objects['pipelinesSubscription'], objects['sandboxSubscription']):
@@ -457,7 +525,8 @@ def installed_cluster():
         stored['status'] = {'installedCSV': item['metadata']['name'] + '.v1'}
         fake.add({'kind': 'ClusterServiceVersion', 'metadata': {'name': item['metadata']['name'] + '.v1',
                                                                'namespace': item['metadata']['namespace']}}, resource=up.CSV)
-    fake.add({'kind': 'Subscription', 'metadata': {'name': 'cert-manager', 'namespace': 'openshift-operators'}})
+    fake.add({'kind': 'Subscription', 'metadata': {'name': 'cert-manager', 'namespace': 'openshift-operators'},
+              'spec': {'name': 'cert-manager'}})
     fake.add({'kind': 'TektonConfig', 'metadata': {'name': 'config'}}, resource='tektonconfig.operator.tekton.dev')
     return fake
 
@@ -491,6 +560,61 @@ class DownTests(Base):
         self.assertIsNotNone(fake.find(up.SUBSCRIPTION, 'cert-manager', 'openshift-operators'))
         self.assertIsNone(fake.find(up.SUBSCRIPTION, up.OSC_PACKAGE, up.OSC_NAMESPACE))
         self.assertIsNone(fake.find('namespaces', up.OSC_NAMESPACE))
+
+    def test_warnings_for_kataconfig_and_the_kept_backup_claim(self):
+        self.record()
+        fake = installed_cluster()
+        code, out = self.main(['down', '--config', str(self.write()), '--plan', '--remove-operators'], fake)
+        plan = json.loads(out)
+        self.assertEqual(plan['warnings'], [up.BACKUP_WARNING, up.KATA_WARNING])
+        self.assertIn('backup PersistentVolumeClaim', plan['destroyed'][0])
+        prompts = []
+        self.main(['down', '--config', str(self.write()), '--remove-operators'], fake, interactive=True,
+                  prompt=lambda text: prompts.append(text) or 'ai-sdlc-beta')
+        self.assertIn('reboots every node', self.stderr)
+        self.assertIn('backups are lost', self.stderr)
+
+    def test_a_shared_package_or_preexisting_tektonconfig_is_never_removed(self):
+        self.record()
+        fake = installed_cluster()
+        fake.add({'kind': 'Subscription', 'metadata': {'name': 'pipelines-too', 'namespace': 'elsewhere'},
+                  'spec': {'name': up.PIPELINES_PACKAGE}})
+        self.main(['down', '--config', str(self.write()), '--yes', '--remove-operators'], fake)
+        deleted = [m[1:] for m in fake.mutations if m[0] == 'delete']
+        self.assertIn((up.SUBSCRIPTION, up.PIPELINES_PACKAGE), deleted)
+        self.assertNotIn((up.CSV, up.PIPELINES_PACKAGE + '.v1'), deleted)
+        self.assertNotIn(('tektonconfig.operator.tekton.dev', 'config'), deleted)
+        self.assertIn((up.CSV, up.OSC_PACKAGE + '.v1'), deleted)
+        self.record()
+        fake = installed_cluster()
+        fake.find(up.SUBSCRIPTION, up.PIPELINES_PACKAGE, up.OPERATORS_NAMESPACE)['metadata']['annotations'][
+            up.TEKTON_CONFIG_PREEXISTED] = 'true'
+        self.main(['down', '--config', str(self.write()), '--yes', '--remove-operators'], fake)
+        self.assertNotIn(('delete', 'tektonconfig.operator.tekton.dev', 'config'), fake.mutations)
+        self.assertIn(('delete', up.CSV, up.PIPELINES_PACKAGE + '.v1'), fake.mutations)
+
+    def test_objects_of_another_configuration_are_kept(self):
+        self.record()
+        fake = installed_cluster()
+        kata = fake.find(up.KATA_CONFIG, 'cluster-kataconfig')
+        kata['metadata']['annotations'][up.UP_CLUSTER_ANNOTATION] = 'another-beta'
+        self.main(['down', '--config', str(self.write()), '--yes', '--remove-operators'], fake)
+        self.assertIsNotNone(fake.find(up.KATA_CONFIG, 'cluster-kataconfig'))
+
+    def test_a_recreated_tektonconfig_is_not_taken_for_the_original(self):
+        self.record()
+        fake = installed_cluster()
+        fake.find('tektonconfig.operator.tekton.dev', 'config')['metadata']['uid'] = 'original'
+        fake.recreate_tekton_config = True
+        code, out = self.main(['down', '--config', str(self.write()), '--yes', '--remove-operators'], fake)
+        deleted = [m[1:] for m in fake.mutations if m[0] == 'delete']
+        tekton = ('tektonconfig.operator.tekton.dev', 'config')
+        # The original first, then the operator, then the recreated copy.
+        self.assertEqual([d for d in deleted if d == tekton], [tekton, tekton])
+        self.assertLess(deleted.index(tekton), deleted.index((up.SUBSCRIPTION, up.PIPELINES_PACKAGE)))
+        self.assertGreater(len(deleted) - 1 - deleted[::-1].index(tekton), deleted.index((up.CSV, up.PIPELINES_PACKAGE + '.v1')))
+        result = json.loads(out[out.rindex('{\n  "deleted"'):])
+        self.assertIn('finalizer', result['leftovers'][0])
 
     def test_confirmation_is_required(self):
         self.record()
