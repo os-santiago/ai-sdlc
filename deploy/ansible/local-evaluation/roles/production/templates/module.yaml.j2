@@ -2,8 +2,10 @@
    <module>/deploy/k8s/java25-kubernetes.yml: no get-data init container (the
    %prod profile drops and recreates the schema and loads import.sql, so every
    rollout resets the demo data), OpenTelemetry off (no collector), images
-   pinned by digest, restricted Pod Security, the production node, a NodePort,
-   and a database reachable only from its application. #}
+   pinned by digest, restricted Pod Security, the production node, a NodePort
+   (or, with ai_sdlc_production_exposure route, a ClusterIP Service behind an
+   OpenShift Route with edge TLS), and a database reachable only from its
+   application. #}
 {% set m = ai_sdlc_production_module %}
 {% set db = m.database_service %}
 {% set ns = ai_sdlc_production_namespace %}
@@ -121,15 +123,50 @@ metadata:
     app.kubernetes.io/part-of: ai-sdlc
     system: quarkus-super-heroes
 spec:
+{% if ai_sdlc_production_exposure == 'route' %}
+  type: ClusterIP
+{% else %}
   type: NodePort
+{% endif %}
   selector:
     app.kubernetes.io/name: {{ m.name }}
   ports:
     - name: http
       port: {{ m.port }}
       targetPort: http
+{% if ai_sdlc_production_exposure != 'route' %}
       nodePort: {{ m.node_port }}
+{% endif %}
 ---
+{% if ai_sdlc_production_exposure == 'route' %}
+# OpenShift: the router terminates TLS with the ingress controller's default
+# certificate and forwards plain HTTP to the Service; plain HTTP requests are
+# redirected. Without a host the router assigns <name>-<namespace>.<apps domain>.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ m.name }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/name: {{ m.name }}
+    app.kubernetes.io/part-of: ai-sdlc
+    system: quarkus-super-heroes
+spec:
+{% if ai_sdlc_production_route_host %}
+  host: {{ ai_sdlc_production_route_host }}
+{% endif %}
+  to:
+    kind: Service
+    name: {{ m.name }}
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None
+---
+{% endif %}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -229,8 +266,14 @@ spec:
           emptyDir:
             sizeLimit: 256Mi
 ---
+{% if ai_sdlc_production_exposure == 'route' %}
+# The application answers on its port only to the OpenShift router (Route,
+# smoke checks from the host) and to the delivery controller (its in-cluster
+# smoke checks and soak), and may reach only cluster DNS and its own database.
+{% else %}
 # The application answers on its port from anywhere (NodePort, smoke
 # checks) and may reach only cluster DNS and its own database.
+{% endif %}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -244,9 +287,31 @@ spec:
       app.kubernetes.io/name: {{ m.name }}
   policyTypes: [Ingress, Egress]
   ingress:
+{% if ai_sdlc_production_exposure == 'route' %}
+    - from:
+        # The router's namespace: the policy-group label (OpenShift SDN and
+        # router pods on the pod network) and the OVN-Kubernetes ingress
+        # policy group (which also covers host-network routers).
+        - namespaceSelector:
+            matchLabels:
+              network.openshift.io/policy-group: ingress
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/ingress: ""
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ ai_sdlc_production_controller_namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: delivery-controller
+      ports:
+        - protocol: TCP
+          port: {{ m.port }}
+{% else %}
     - ports:
         - protocol: TCP
           port: {{ m.port }}
+{% endif %}
   egress:
     - to:
         - podSelector:
@@ -255,6 +320,21 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
+{% if ai_sdlc_production_exposure == 'route' %}
+    # OpenShift DNS pods listen on 5353 behind the dns-default Service.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-dns
+          podSelector:
+            matchLabels:
+              dns.operator.openshift.io/daemonset-dns: default
+      ports:
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+{% else %}
     - to:
         - namespaceSelector:
             matchLabels:
@@ -267,6 +347,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+{% endif %}
 ---
 # The database accepts only its application and reaches nothing (Egress
 # without rules).
