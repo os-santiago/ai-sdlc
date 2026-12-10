@@ -24,6 +24,7 @@
     "repository": "OWNER/REPO",
     "environment": "ai-sdlc-production",
     "profile": "verification",
+    "images": "auto",
     "runtimeClass": "kata",
     "independentReview": true,
     "publication": true,

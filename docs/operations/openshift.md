@@ -15,8 +15,22 @@ cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, reposito
 ./install.sh openshift up     --config ocp.json --plan   # offline: every step, nothing read or changed
 ./install.sh openshift up     --config ocp.json          # operators, sandbox, registry check, installer
 ./install.sh openshift status --config ocp.json          # read-only, per layer
-./install.sh openshift down   --config ocp.json [--remove-operators] [--yes]
+./install.sh openshift down   --config ocp.json          # lists, then asks for the cluster name
 ```
+
+`down` also takes `--remove-operators` to remove the operators that up
+created, `--yes` to skip the typed confirmation, `--plan` to list what it
+would delete and stop, and `--forget-state` for a cluster that is already gone.
+
+The example selects `install.images: auto`, the verified signed image lock of
+your checkout's commit ([automatic image lock](../installation.md#automatic-image-lock)).
+It needs a release tag's commit or a `main` commit whose signed `containers`
+run exists, and network access. It includes the console and delivery pins that
+`install.flowConsole` and `install.delivery` need; the committed lock alone
+lacks them. To use a reviewed lock instead, run
+`tools/install_images.py --include-console --include-delivery` and set
+`install.images` to the resulting `images.lock.json`. `console-images.json`
+and `delivery-images.json` must sit beside it.
 
 **State: unit-tested only.** `tools/test_openshift_up_install.py` covers it against a
 mocked cluster: a fresh up, an idempotent rerun, an operator timeout, down with
@@ -29,8 +43,11 @@ beta's nodes and the teardown of the operators are unverified.
 The file (`spec/openshift-beta.schema.json`) holds no secret. It names the
 kubeconfig, the model upstream document, the model credential file, the Codex
 authentication file and the project manifest by path only. Relative paths
-resolve against the file's directory. Every structural and cross-field error is
-refused before anything runs, and up then validates the derived flags with the
+resolve against the file's directory. `install.timeout` uses the installer's
+grammar, seconds or minutes (`20m`). A kubeconfig that references
+certificate, key or token files by relative path is refused: the installer
+copies the kubeconfig into its state directory, where those paths would not
+resolve. Every structural and cross-field error is refused before anything runs, and up then validates the derived flags with the
 installer's own offline `plan` before the first change. Unknown fields are
 refused.
 
@@ -94,6 +111,26 @@ forbidden, unreachable or timed out, stops the command. That way up never
 creates a duplicate, and down never mistakes a failed read for a completed
 deletion.
 
+One OpenShift cluster holds one installation (the namespaces are fixed). up and
+down refuse a configuration in these cases:
+- its `cluster` name has kind or Konflux state;
+- another local OpenShift record names the same cluster UID under another
+  cluster name;
+- for up, the cluster already has the `ai-sdlc` release or the
+  `ai-sdlc-runtime` namespace but this workstation has no installer record
+  for that cluster name.
+
+The release and namespaces therefore belong to the only record of that cluster.
+
+`status` is read-only, including the local state. It does not run the
+installer's `status`, which rewrites the saved kubeconfig. It reports `ready`
+only when the installer record matches, the RuntimeClass exists, every
+workload the configuration installs is present with all replicas ready
+(PostgreSQL, the components, plus the verifier, console and delivery
+controller as configured), and, with Tekton CI, the catalog is ready. A
+console Route is reported only when it targets the `ai-sdlc-flow-console`
+Service.
+
 `down` first checks that the live cluster is the one in the installer's
 ownership record (cluster UID and context). If the UID matches but the context
 name differs, it names the recorded context: set `context` back to that name.
@@ -119,11 +156,16 @@ and stops. It deletes:
      go while the operator still runs, so the operator's finalizer removes
      the Tekton components.
   3. Each owned Subscription, then its CSV. The CSV is kept if another
-     Subscription of the same package exists.
-  4. A TektonConfig that the operator recreated before it was removed is
-     deleted again. If its finalizer holds it with no operator left, down
+     Subscription of the same package exists. down records each CSV before it
+     deletes the Subscription, so a retry after an interruption still removes
+     the CSV. It then waits for the CSV to go, which stops the operator.
+  4. After the operator has stopped, down watches TektonConfig `config` for
+     60 seconds. A copy that the operator recreated before it stopped is
+     deleted. If its finalizer holds it with no operator left, down
      reports it under `leftovers`; remove that finalizer by hand.
   5. The OperatorGroup, the crun RuntimeClass and the operator Namespace.
+     The OperatorGroup and the Namespace are kept while another Subscription
+     or CSV in that namespace uses them (`keptInUse`).
 
   OLM leaves the operators' CRDs, and possibly the `openshift-pipelines`
   namespace, in place;

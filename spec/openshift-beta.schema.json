@@ -45,7 +45,7 @@
           "properties": {
             "install": {
               "type": "boolean",
-              "description": "Subscribe to OpenShift Pipelines when absent (default true)"
+              "description": "Subscribe to OpenShift Pipelines when no installation exists. Defaults to true only when install.tektonCI is set; without Tekton CI the Pipelines step runs only when this is explicitly true"
             },
             "channel": {
               "type": "string",
@@ -150,7 +150,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096,
-          "description": "Image lock path, or auto"
+          "description": "Image lock path, or auto: the verified signed lock of this checkout's commit, with the console and delivery pins that install.flowConsole and install.delivery need (docs/installation.md#automatic-image-lock)"
         },
         "runtimeClass": {
           "type": "string",
@@ -304,7 +304,8 @@
         },
         "timeout": {
           "type": "string",
-          "pattern": "^[1-9][0-9]{0,3}[smh]$"
+          "pattern": "^[1-9][0-9]{0,4}[sm]$",
+          "description": "The installer's --timeout: seconds or minutes, such as 20m"
         }
       }
     }
