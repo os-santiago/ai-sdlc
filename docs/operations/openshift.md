@@ -60,9 +60,9 @@ Set `openshift.enabled: true` in the chart values. Then:
   template and keep only `runAsNonRoot: true` and the `RuntimeDefault`
   seccomp profile. The `restricted-v2` SCC then assigns the UID and the
   fsGroup from the namespace range, so the run's volumes stay writable.
-  Catalog runs are still rejected on OpenShift until the catalog's OpenShift
-  rendering (#1145) drops the step-level UIDs (65532, and 999 for service
-  sidecars). Do not work around this by granting `nonroot-v2` or `anyuid` to
+  The catalog's OpenShift rendering (#1145) drops the step-level UIDs as
+  well (65532, and 999 for service sidecars); CI checks that none remains
+  ([What CI checks](#what-ci-checks)). Do not work around a fixed UID by granting `nonroot-v2` or `anyuid` to
   the `ai-sdlc-ci` service accounts: those SCCs assign no fsGroup, so the run's
   workspaces would not be writable.
 - The chart's DNS egress rules target the `dns-default` pods in
@@ -559,6 +559,52 @@ Its runs then set no fixed UID, GID or fsGroup, the build-test pod takes
 node checks are skipped. The controllers' Tekton runs omit the fixed
 identity under `AI_SDLC_PLATFORM=openshift` (#1143).
 
+## What CI checks
+
+kind has no SCCs, so the installer workflow's `helm-kind` job emulates
+OpenShift admission for the OpenShift renderings (#1141 O11), with
+`tools/openshift_admission.py` and `tools/test_openshift_restricted_render.py`:
+
+- **Static check.** The chart is rendered with `openshift.enabled=true` in
+  four feature combinations (a broad one with build, provenance, release,
+  dependency proxy, repository manager, backup, console, metrics and the
+  bundled PostgreSQL, and delivery with `zot`, `internal` and `external`).
+  The Tekton CI catalog (also with the `internal` and `external` push
+  rewrites), the vulnerability intake and the OpenShift PipelineRun templates
+  are rendered for `--platform openshift`. Every pod template (Tekton steps
+  merged with their `stepTemplate` and the pod security of their OpenShift
+  runs) must be `restricted-v2` compatible:
+  - no host namespaces, host ports, `hostPath` or other non-restricted volume
+    types, and no privileged container;
+  - `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` with no
+    added capability, `runAsNonRoot: true` and the `RuntimeDefault` seccomp
+    profile;
+  - no fixed `runAsUser`, `runAsGroup` or `fsGroup`, except the release
+    namespace workloads listed in `NONROOT_V2`, each with its exact values
+    and its reason. Their ServiceAccount must be bound to `nonroot-v2` in the
+    same rendering. They are the components (UID and GID 1000, `fsGroup`
+    1000) and the bundled PostgreSQL (UID 70, the image's `postgres` user).
+    An entry that no rendering uses fails the test.
+
+  NetworkPolicy DNS egress must target `openshift-dns` on 5353, never
+  kube-dns or port 53. A pod template in a kind of object the check does not
+  know is refused, and so is an inline `taskSpec`.
+- **Server-side dry run.** After the kind installation, the job creates a
+  namespace of its own with Pod Security `restricted` enforced, and a
+  ValidatingAdmissionPolicy that denies a fixed UID, GID or fsGroup unless
+  the pod is one of the allowlisted nonroot-v2 pods. It then submits every
+  pod template above as `kubectl create --dry-run=server`. The cluster
+  references that exist only on the target (ServiceAccount, RuntimeClass,
+  PriorityClass) are removed first. Two control pods, a fixed UID and an
+  escalating container, must be denied before any rendered pod is judged.
+  Nothing is persisted, and the namespace, policy and binding are deleted
+  afterwards. The step takes about 10 seconds.
+
+Not covered: the executor, verification, review and browser pods, which the
+controllers compile at runtime (the Go transport tests cover their OpenShift
+form), Tekton's own injected containers, and the SCC's runtime defaults
+(assigned UID range, MCS labels).
+
 ## Status
 
 | Item | State |
@@ -566,7 +612,7 @@ identity under `AI_SDLC_PLATFORM=openshift` (#1143).
 | Fixed UID 1000 under `nonroot-v2` | Validated on OpenShift Local |
 | Exact pod comparison with OpenShift admission (`openshift.enabled`) | Validated on OpenShift Local for executor, verification and review pods (the additions above, plus the memory-pressure toleration and CRI-O image identity) |
 | Sandbox runtime | gVisor under CRI-O fails. Kata cannot install on OpenShift Local (no RHCOS extensions). The validated run used `crun`, which gives no kernel sandbox. Kata needs a full OpenShift cluster |
-| Catalog PipelineRun pod templates without fixed identity | Unit tests and the catalog and chart admission policies (CEL); not yet run on a cluster |
+| Catalog PipelineRun pod templates without fixed identity | Unit tests, the catalog and chart admission policies (CEL), and the restricted-v2 emulation in kind CI ([What CI checks](#what-ci-checks)); not yet run on an OpenShift cluster |
 | Outer-loop console rollout (`console_rollout.go`) | Not covered: it compares the production pods without the profile |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
 | Tekton CI catalog and vulnerability intake | Applied by `./install.sh local --platform openshift --tekton-ci [--vulnerability-intake]` after the OpenShift Pipelines preflight (#1141 O9/O10). Covered by unit tests with a mocked `kubectl` only: preflight gaps, the TektonConfig patch, the applied catalog, and no upstream download. The rendered admission policy is checked with CEL. Not yet run against a cluster, and the OLM prerequisites and TektonConfig `options` patch are unverified there |
