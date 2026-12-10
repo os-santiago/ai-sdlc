@@ -717,7 +717,9 @@ class ChartTests(unittest.TestCase):
 
     CONSOLE_ROUTE = {'enabled': True, 'group': 'ai-sdlc-console',
                      'proxyImage': 'registry.redhat.io/openshift4/ose-oauth-proxy@sha256:' + 'd' * 64,
-                     'apiServerCIDRs': ['172.30.0.1/32'], 'oauthCIDRs': ['203.0.113.10/32']}
+                     # Endpoint addresses (policy is matched after DNAT), never the
+                     # kubernetes Service IP.
+                     'apiServerCIDRs': ['10.0.0.10/32'], 'oauthCIDRs': ['203.0.113.10/32']}
 
     def console_route(self, route=None, **console):
         values = dict(self.build_values(), openshift={'enabled': True},
@@ -755,19 +757,22 @@ class ChartTests(unittest.TestCase):
         for expected in ('--provider=openshift', '--https-address=:8443', '--upstream=http://127.0.0.1:8091',
                          '--openshift-service-account=ai-sdlc-flow-console', '--cookie-secure=true',
                          '--cookie-secret-file=/etc/proxy/cookie/session_secret', '--pass-access-token=false',
+                         '--cookie-samesite=lax', '--cookie-expire=8h0m0s',
                          '--tls-cert=/etc/tls/private/tls.crt'):
             self.assertIn(expected, args)
         sar = json.loads(next(a for a in args if a.startswith('--openshift-sar='))[len('--openshift-sar='):])
-        self.assertEqual(sar, {'namespace': 'ai-sdlc-runtime', 'resource': 'services', 'resourceName': 'ai-sdlc-flow-console', 'verb': 'get'})
+        self.assertEqual(sar, {'namespace': 'ai-sdlc-runtime', 'resourceAPIGroup': 'ai-sdlc.os-santiago.dev', 'resource': 'flowconsoles',
+                               'resourceName': 'ai-sdlc', 'verb': 'get'})
         self.assertFalse([a for a in args if 'skip-auth' in a or 'delegate' in a or 'htpasswd' in a])
         self.assertEqual(proxy['securityContext'], {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}, 'readOnlyRootFilesystem': True})
         self.assertEqual(proxy['readinessProbe']['httpGet'], {'path': '/oauth/healthz', 'port': 'https', 'scheme': 'HTTPS'})
         volumes = {v['name']: v for v in pod['volumes']}
         self.assertEqual(volumes['proxy-tls']['secret'], {'secretName': 'ai-sdlc-flow-console-tls'})
         self.assertEqual(volumes['proxy-cookie']['secret']['secretName'], 'ai-sdlc-flow-console-proxy')
-        self.assertEqual(volumes['proxy-api-access']['projected']['sources'][0], {'serviceAccountToken': {'path': 'token', 'expirationSeconds': 3600}})
+        self.assertEqual(volumes['proxy-api-access']['projected']['sources'][0], {'serviceAccountToken': {'path': 'token', 'expirationSeconds': 3607}})
         # The access review: get on the console Service, granted to the configured group only.
-        self.assertEqual(console['Role']['rules'], [{'apiGroups': [''], 'resources': ['services'], 'resourceNames': ['ai-sdlc-flow-console'], 'verbs': ['get']}])
+        # A virtual resource no built-in or aggregated role grants: only the group (and cluster-admin) passes.
+        self.assertEqual(console['Role']['rules'], [{'apiGroups': ['ai-sdlc.os-santiago.dev'], 'resources': ['flowconsoles'], 'resourceNames': ['ai-sdlc'], 'verbs': ['get']}])
         self.assertEqual(console['RoleBinding']['subjects'], [{'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'Group', 'name': 'ai-sdlc-console'}])
         self.assertEqual(json.loads(console['ServiceAccount']['metadata']['annotations']['serviceaccounts.openshift.io/oauth-redirectreference.primary'])['reference'],
                          {'kind': 'Route', 'name': 'ai-sdlc-flow-console'})
@@ -778,14 +783,15 @@ class ChartTests(unittest.TestCase):
                                                        {'namespaceSelector': {'matchLabels': {'policy-group.network.openshift.io/ingress': ''}}}],
                                               'ports': [{'protocol': 'TCP', 'port': 'https'}]}])
         egress = [(r['to'], sorted(p['port'] for p in r['ports'])) for r in policy['egress']]
-        self.assertIn(([{'ipBlock': {'cidr': '172.30.0.1/32'}}], [443, 6443]), egress)
+        self.assertIn(([{'ipBlock': {'cidr': '10.0.0.10/32'}}], [443, 6443]), egress)
         self.assertIn(([{'ipBlock': {'cidr': '203.0.113.10/32'}}], [443]), egress)
         # A configured host and accessFrom peers keep their own rules.
         peer = {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'operators'}}}
-        hosted = self.console_route({'host': 'console.apps.beta.example'}, accessFrom=[peer])
+        hosted = self.console_route({'host': 'console.apps.beta.example', 'cookieExpireHours': 2}, accessFrom=[peer])
         self.assertEqual(hosted.returncode, 0, hosted.stderr)
         hosted_docs = {d['kind']: d for d in yaml.safe_load_all(hosted.stdout) if d and d['metadata']['name'].startswith('ai-sdlc-flow-console')}
         self.assertEqual(hosted_docs['Route']['spec']['host'], 'console.apps.beta.example')
+        self.assertIn('--cookie-expire=2h0m0s', hosted_docs['Deployment']['spec']['template']['spec']['containers'][1]['args'])
         self.assertEqual(hosted_docs['NetworkPolicy']['spec']['ingress'][0], {'from': [peer], 'ports': [{'protocol': 'TCP', 'port': 'http'}]})
         self.assertEqual(len(hosted_docs['NetworkPolicy']['spec']['ingress']), 2)
 
@@ -799,7 +805,8 @@ class ChartTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
         for route in ({'proxyImage': 'registry.redhat.io/openshift4/ose-oauth-proxy:latest'}, {'apiServerCIDRs': ['0.0.0.0/0']},
                       {'oauthCIDRs': ['10.0.0.0/0']}, {'host': 'Console.Example'}, {'host': 'console.example/x'},
-                      {'group': 'a b'}, {'enabled': 'yes'}, {'other': 1}):
+                      {'group': 'a b'}, {'enabled': 'yes'}, {'other': 1}, {'cookieExpireHours': 0}, {'cookieExpireHours': 25},
+                      {'cookieExpireHours': '8h'}):
             with self.subTest(route=route):
                 self.assertNotEqual(self.console_route(route).returncode, 0)
         # Without an API egress (neither the route's nor candidate.apiServerCIDRs) the proxy could not log anyone in.

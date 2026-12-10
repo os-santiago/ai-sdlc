@@ -19,6 +19,12 @@ def completed(returncode=0, stdout=''):
     return subprocess.CompletedProcess([], returncode, stdout, '')
 
 
+def route(host, admitted='True'):
+    """kubectl get route -o json: the Route as a router admitted it (or not)."""
+    return completed(stdout=json.dumps({'kind': 'Route', 'spec': {'host': host}, 'status': {'ingress': [
+        {'host': host, 'routerName': 'default', 'conditions': [{'type': 'Admitted', 'status': admitted}]}]}}))
+
+
 class OpenShiftConsoleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -55,17 +61,17 @@ class OpenShiftConsoleTests(unittest.TestCase):
 
     def test_openshift_prints_the_route_url_and_starts_no_port_forward(self):
         state = self.record()
-        code, calls, out, err = self.main([completed(stdout='ai-sdlc-flow-console-ai-sdlc-runtime.apps.beta.example\n')])
+        code, calls, out, err = self.main([route('ai-sdlc-flow-console-ai-sdlc-runtime.apps.beta.example')])
         self.assertEqual(code, 0)
         # One read-only call, with the installation's kubeconfig and recorded context.
         self.assertEqual(calls, [['/cache/kubectl', '--kubeconfig', str(state / 'kubeconfig'), '--context', 'admin',
                                   '-n', install.NAMESPACE, 'get', 'route.route.openshift.io', install.CONSOLE_SERVICE,
-                                  '--ignore-not-found', '-o', 'jsonpath={.spec.host}']])
+                                  '--ignore-not-found', '-o', 'json']])
         self.assertEqual(out, 'https://ai-sdlc-flow-console-ai-sdlc-runtime.apps.beta.example/\n')
         self.assertIn('OpenShift login', err)
         self.assertNotIn('port-forward', ' '.join(calls[0]))
         # --print behaves the same: the Route is the access path.
-        code, calls, out, _ = self.main([completed(stdout='console.apps.beta.example')], '--print')
+        code, calls, out, _ = self.main([route('console.apps.beta.example')], '--print')
         self.assertEqual((code, out, len(calls)), (0, 'https://console.apps.beta.example/\n', 1))
 
     def test_openshift_without_a_console_route_keeps_the_port_forward(self):
@@ -83,7 +89,14 @@ class OpenShiftConsoleTests(unittest.TestCase):
             self.main([completed(returncode=1)])
         for host in ('evil.example/path', 'UPPER.example', 'host', 'a..b.example', 'x.example:443', 'h.example\nother'):
             with self.subTest(host=host), self.assertRaisesRegex(ValueError, 'invalid host'):
-                self.main([completed(stdout=host)])
+                self.main([route(host)])
+        # A Route no router admitted (for example a host already claimed) is not an access path.
+        with self.assertRaisesRegex(ValueError, 'No router has admitted'):
+            self.main([route('console.apps.beta.example', admitted='False')])
+        with self.assertRaisesRegex(ValueError, 'No router has admitted'):
+            self.main([completed(stdout=json.dumps({'kind': 'Route', 'spec': {'host': 'console.apps.beta.example'}}))])
+        with self.assertRaisesRegex(ValueError, 'unreadable'):
+            self.main([completed(stdout='not json')])
 
     def test_kind_never_reads_a_route(self):
         self.record(platform='kind')

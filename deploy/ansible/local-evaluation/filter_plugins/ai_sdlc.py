@@ -96,8 +96,28 @@ def battery_state(text):
     return 'finished' if isinstance(report.get('summary'), dict) else 'partial'
 
 
+ROUTE_HOST = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
+
+
+def admitted_route_host(document):
+    """The host an OpenShift router admitted for a Route (kubectl get -o json
+    text): the first status.ingress[] entry with an Admitted=True condition
+    and a DNS host; '' while no router has admitted it (or it is absent)."""
+    if not document or not str(document).strip():
+        return ''
+    route = json.loads(document) if isinstance(document, str) else document
+    for ingress in ((route or {}).get('status') or {}).get('ingress') or []:
+        conditions = ingress.get('conditions') or []
+        if any(c.get('type') == 'Admitted' and c.get('status') == 'True' for c in conditions):
+            host = ingress.get('host') or ''
+            if len(host) <= 253 and ROUTE_HOST.fullmatch(host):
+                return host
+    return ''
+
+
 class FilterModule:
     def filters(self):
         return {'ai_sdlc_install_argv': install_argv, 'ai_sdlc_cached_tools': cached_tools,
                 'ai_sdlc_mounts_under': mounts_under, 'ai_sdlc_seeded_issues': seeded_issues,
-                'ai_sdlc_seeded_args': seeded_args, 'ai_sdlc_battery_state': battery_state}
+                'ai_sdlc_seeded_args': seeded_args, 'ai_sdlc_battery_state': battery_state,
+                'ai_sdlc_admitted_route_host': admitted_route_host}

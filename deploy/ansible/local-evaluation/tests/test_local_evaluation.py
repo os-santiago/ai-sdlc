@@ -153,6 +153,22 @@ class CachedTools(unittest.TestCase):
         self.assertEqual(filters.cached_tools(lock, '/c'), {'kind': '/c/kind-0.33.0', 'kubectl': '/c/kubectl-1.35.8'})
 
 
+class AdmittedRouteHost(unittest.TestCase):
+    def route(self, *ingress):
+        return json.dumps({'kind': 'Route', 'spec': {'host': 'spec.apps.example'}, 'status': {'ingress': list(ingress)}})
+
+    def test_only_a_host_a_router_admitted(self):
+        admitted = {'host': 'm-ns.apps.example', 'conditions': [{'type': 'Admitted', 'status': 'True', 'lastTransitionTime': 'x'}]}
+        rejected = {'host': 'other.apps.example', 'conditions': [{'type': 'Admitted', 'status': 'False', 'reason': 'HostAlreadyClaimed'}]}
+        self.assertEqual(filters.admitted_route_host(self.route(rejected, admitted)), 'm-ns.apps.example')
+        # Not admitted, not yet seen by a router, absent, or an invalid host: none.
+        self.assertEqual(filters.admitted_route_host(self.route(rejected)), '')
+        self.assertEqual(filters.admitted_route_host(self.route()), '')
+        self.assertEqual(filters.admitted_route_host(json.dumps({'spec': {'host': 'spec.apps.example'}})), '')
+        self.assertEqual(filters.admitted_route_host(''), '')
+        self.assertEqual(filters.admitted_route_host(self.route(dict(admitted, host='Evil/x'))), '')
+
+
 class MountsUnder(unittest.TestCase):
     def test_finds_mounts_at_or_below_and_decodes_escapes(self):
         table = ('1 0 0:1 / / rw - ext4 a rw\n2 1 0:1 / /data/claim rw - ext4 a rw\n'

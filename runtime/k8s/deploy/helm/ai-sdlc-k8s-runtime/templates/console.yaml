@@ -148,9 +148,11 @@ spec:
             - --http-address=127.0.0.1:4180
             - --upstream=http://127.0.0.1:{{ $port }}
             - --openshift-service-account={{ $fullname }}-flow-console
-            # Only users for whom this review allows "get" on the console
-            # Service: the Role below grants it to console.route.group.
-            - '--openshift-sar={"namespace":"{{ $namespace }}","resource":"services","resourceName":"{{ $fullname }}-flow-console","verb":"get"}'
+            # Only users for whom this review allows "get" on a virtual
+            # resource no built-in or aggregated role grants: the Role below
+            # grants it to console.route.group (cluster-admin's wildcard also
+            # passes). Checked at login only (see cookie-expire).
+            - '--openshift-sar={"namespace":"{{ $namespace }}","resourceAPIGroup":"ai-sdlc.os-santiago.dev","resource":"flowconsoles","resourceName":"{{ $fullname }}","verb":"get"}'
             - --openshift-ca=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - --openshift-ca=/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
             - --tls-cert=/etc/tls/private/tls.crt
@@ -158,6 +160,10 @@ spec:
             - --cookie-secret-file=/etc/proxy/cookie/session_secret
             - --cookie-secure=true
             - --cookie-httponly=true
+            - --cookie-samesite=lax
+            # A session outlives the user's removal from the group until it
+            # expires: the access review runs only at login.
+            - --cookie-expire={{ int ($route.cookieExpireHours | default 8) }}h0m0s
             - --pass-access-token=false
             - --pass-user-bearer-token=false
             - --pass-basic-auth=false
@@ -191,7 +197,13 @@ spec:
         - name: proxy-api-access
           projected:
             sources:
-              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              # oauth-proxy reads this token once, at startup, as its OAuth
+              # client secret. 3607 seconds is the bound-token lifetime the
+              # API server extends (to a year by default), as in the
+              # kubelet's own kube-api-access volume; any other value would
+              # expire the client secret and break logins after an hour.
+              # (Not yet verified on a cluster.)
+              - serviceAccountToken: {path: token, expirationSeconds: 3607}
               - configMap:
                   name: kube-root-ca.crt
                   items: [{key: ca.crt, path: ca.crt}]
@@ -287,8 +299,10 @@ spec:
       ports: [{protocol: TCP, port: 5432}]
     {{- end }}
     {{- if $routed }}
-    # The proxy: token and access reviews on the Kubernetes API, and the
-    # OAuth server (login redirect target, token exchange) on its route.
+    # For the proxy (NetworkPolicy applies to the whole pod, so the tokenless
+    # console container gains the same egress): token and access reviews on
+    # the Kubernetes API, and the OAuth server (token exchange) on its route.
+    # Endpoint addresses, not Service IPs: the policy is matched after DNAT.
     {{- range $apiServerCIDRs }}
     - to: [{ipBlock: {cidr: {{ . | quote }}}}]
       ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]
@@ -314,9 +328,9 @@ metadata:
     serviceaccounts.openshift.io/oauth-redirectreference.primary: '{"kind":"OAuthRedirectReference","apiVersion":"v1","reference":{"kind":"Route","name":"{{ $fullname }}-flow-console"}}'
 automountServiceAccountToken: false
 ---
-# The proxy's access review: "get" on the console Service, granted only to
-# console.route.group (cluster administrators and namespace roles that read
-# Services pass it too).
+# The proxy's access review: "get" on the virtual resource
+# flowconsoles.ai-sdlc.os-santiago.dev, which no built-in or aggregated role
+# grants, so only console.route.group (and cluster-admin) passes it.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -326,9 +340,9 @@ metadata:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
     app.kubernetes.io/component: flow-console
 rules:
-  - apiGroups: [""]
-    resources: [services]
-    resourceNames: [{{ $fullname }}-flow-console]
+  - apiGroups: [ai-sdlc.os-santiago.dev]
+    resources: [flowconsoles]
+    resourceNames: [{{ $fullname }}]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

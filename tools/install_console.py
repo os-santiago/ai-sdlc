@@ -67,10 +67,9 @@ ROUTE_HOST = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9
 
 
 def route_command(kubectl, kubeconfig, context):
-    """Read-only: the host of the console's Route (empty when absent)."""
+    """Read-only: the console's Route as JSON (empty output when absent)."""
     return [kubectl, '--kubeconfig', str(kubeconfig), '--context', context, '-n', install.NAMESPACE,
-            'get', 'route.route.openshift.io', install.CONSOLE_SERVICE, '--ignore-not-found',
-            '-o', 'jsonpath={.spec.host}']
+            'get', 'route.route.openshift.io', install.CONSOLE_SERVICE, '--ignore-not-found', '-o', 'json']
 
 
 def route_url(kubectl, kubeconfig, context, run):
@@ -82,10 +81,22 @@ def route_url(kubectl, kubeconfig, context, run):
     if result.returncode != 0:
         raise ValueError('Cannot read the flow console Route (exit status %d): check ./install.sh doctor'
                          % result.returncode)
-    host = (result.stdout or '').strip()
-    if not host:
+    text = (result.stdout or '').strip()
+    if not text:
         return None
-    if len(host) > 253 or not ROUTE_HOST.fullmatch(host):
+    try:
+        route = json.loads(text)
+        ingresses = (route.get('status') or {}).get('ingress') or []
+        admitted = [i for i in ingresses if isinstance(i, dict) and any(
+            isinstance(c, dict) and c.get('type') == 'Admitted' and c.get('status') == 'True' for c in i.get('conditions') or [])]
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError('The flow console Route is unreadable') from None
+    # Only a host a router admitted serves the console.
+    if not admitted:
+        raise ValueError('No router has admitted the flow console Route (status.ingress Admitted); '
+                         'check oc describe route ' + install.CONSOLE_SERVICE + ' -n ' + install.NAMESPACE)
+    host = admitted[0].get('host')
+    if not isinstance(host, str) or len(host) > 253 or not ROUTE_HOST.fullmatch(host):
         raise ValueError('The flow console Route has an invalid host')
     return 'https://' + host + '/'
 

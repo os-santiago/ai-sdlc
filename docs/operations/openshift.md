@@ -394,7 +394,10 @@ With `ai_sdlc_production_exposure: route`:
   the ingress controller's default certificate) and redirects plain HTTP.
   Its host is `<module>-<production namespace>.<apps domain>` when
   `ai_sdlc_production_apps_domain` is set. Otherwise the router assigns the
-  host, and the role reads it back from the Route.
+  host. Either way, the role takes the host from the Route's
+  `status.ingress[]` entry with `Admitted=True`. It fails when no router
+  admits the Route within a minute, for example when the host is already
+  claimed.
 - The application's NetworkPolicy admits its port only from the router's
   namespace and from the delivery controller's pods
   (`ai_sdlc_production_controller_namespace`, default `ai-sdlc-runtime`),
@@ -460,8 +463,9 @@ console:
     group: ai-sdlc-console
     proxyImage: registry.redhat.io/openshift4/ose-oauth-proxy@sha256:<digest>
     # host: console.apps.beta.example.net   # empty: router-assigned
-    # apiServerCIDRs: []                     # empty: candidate.apiServerCIDRs
-    oauthCIDRs: [203.0.113.10/32]            # where the OAuth route host resolves
+    # apiServerCIDRs: [10.0.0.10/32]         # API endpoint IPs; empty: candidate.apiServerCIDRs
+    oauthCIDRs: [203.0.113.10/32]            # router addresses the OAuth route host reaches
+    # cookieExpireHours: 8                   # 1 to 24
 ```
 
 What the chart renders:
@@ -475,21 +479,50 @@ What the chart renders:
   It authenticates as the ServiceAccount `ai-sdlc-flow-console`, the OAuth
   client whose redirect reference is the Route. A user who logs in is
   admitted only when an access review (`--openshift-sar`) allows `get` on
-  the Service `ai-sdlc-flow-console` in the release namespace. The Role
-  `ai-sdlc-flow-console-viewer` grants exactly that to `console.route.group`.
-  Cluster administrators, and any identity whose namespace role reads
-  Services there, also pass. Cookies are `Secure` and `HttpOnly`. The
-  proxy forwards no token upstream and accepts no bearer tokens (no
-  delegate URLs).
+  the virtual resource `flowconsoles.ai-sdlc.os-santiago.dev`, name
+  `<release fullname>`, in the release namespace. No built-in or aggregated
+  role (view, edit, admin) grants that resource. The Role
+  `ai-sdlc-flow-console-viewer` grants it to `console.route.group`, so only
+  that group and cluster administrators (through their wildcard) pass. The
+  review uses the `resourceAPIGroup` field of OpenShift's
+  SubjectAccessReview, which has not been checked against a cluster yet.
+  The proxy forwards no token upstream and accepts no bearer tokens (it has
+  no delegate URLs).
+- **Sessions:** cookies are `Secure`, `HttpOnly` and `SameSite=Lax`, and
+  expire after `console.route.cookieExpireHours` (default 8, from 1 to 24).
+  The access review runs only at login. A user removed from the group keeps
+  access until the cookie expires. To revoke everyone at once, replace the
+  cookie Secret and restart the console pod.
 - **Tokens:** the pod keeps `automountServiceAccountToken: false`. Only the
-  proxy container mounts a projected, one-hour ServiceAccount token. The
-  console container still holds no Kubernetes credential.
+  proxy container mounts a projected ServiceAccount token. oauth-proxy reads
+  that token once, at startup, as its OAuth client secret. The token is
+  therefore requested with `expirationSeconds: 3607`, the lifetime that the
+  API server extends for bound tokens (the same value as the kubelet's
+  `kube-api-access` volume). A one-hour token would break logins after an
+  hour, until the pod restarted. This extension has not been verified on a
+  cluster yet. The console container still holds no Kubernetes credential.
 - **NetworkPolicy:** ingress to the proxy port only from the router's
   namespace (the two policy-group labels above). The console port keeps
   `console.accessFrom` (empty by default, so it admits no peer, and the
   port-forward still works). Egress adds the Kubernetes API
   (`apiServerCIDRs`, ports 443 and 6443) and the OAuth server
-  (`oauthCIDRs`, port 443) for the proxy only.
+  (`oauthCIDRs`, port 443). NetworkPolicy applies to the whole pod, so the
+  console container gets the same egress too. It holds no token or
+  credential for either endpoint.
+- **Egress addresses:** list endpoint addresses, not Service IPs.
+  OVN-Kubernetes applies the policy after DNAT, so the `kubernetes` Service
+  IP (for example `172.30.0.1`) never matches. Read the addresses with
+  read-only commands:
+  - **API server:** the `kubernetes` endpoints in `default`:
+    `oc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'`.
+  - **OAuth route host:** the router's addresses as the proxy reaches them.
+    On a cloud cluster, these are the ingress load balancer's IPs: resolve
+    the host from `oc get route oauth-openshift -n openshift-authentication
+    -o jsonpath='{.spec.host}'`. With host-network routers, they are the
+    router nodes' addresses.
+
+  Cloud load balancer IPs can change. Recheck them after cluster changes:
+  when they are wrong, logins fail, closed, at the token exchange.
 - **Refusals:** the chart refuses `console.route.enabled` without
   `openshift.enabled`, without a group, without a digest-pinned proxy image,
   without a cookie Secret name, without OAuth or API networks, with a `/0`
@@ -497,9 +530,11 @@ What the chart renders:
   component.
 
 `./install.sh console --cluster NAME` on an OpenShift installation reads the
-Route's host (read-only, with the installation's kubeconfig and context) and
-prints `https://<host>/` instead of starting a port-forward. Without a
-console Route it keeps the port-forward.
+Route (read-only, with the installation's kubeconfig and context). It
+prints `https://<host>/` for the `status.ingress[]` host that a router
+admitted (`Admitted=True`), instead of starting a port-forward. It fails
+when the Route exists but no router has admitted it. Without a console
+Route it keeps the port-forward.
 
 The installer does not set `console.route` values yet. Apply them with Helm
 ([flow-console.md](flow-console.md#manually-helm-only)) until the installer
@@ -513,6 +548,10 @@ unit tests (`tools/test_install_console.py`). It has not run on a live
 cluster. Confirm the following on the beta cluster:
 
 - the proxy's OAuth flow through the OAuth route (`oauthCIDRs`);
+- the access review with `resourceAPIGroup`, and the `--cookie-samesite`
+  flag in the cluster's oauth-proxy release;
+- the extended lifetime of the 3607-second token, which keeps logins
+  working past an hour;
 - the projected CA bundles for the OAuth server's certificate;
 - the router's reencrypt trust of the service CA;
 - the router namespace labels on the cluster's network plugin.

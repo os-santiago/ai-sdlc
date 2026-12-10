@@ -69,23 +69,24 @@
     - "{{ ai_sdlc_production_module.database_service }}"
     - "{{ ai_sdlc_production_module.name }}"
 
-# The host the router admitted (the configured one, or the one it assigned).
-- name: Read the Route host of {{ ai_sdlc_production_module.name }}
+# The host a router admitted (status.ingress[] with Admitted=True: the
+# configured one, or the one it assigned); a Route no router admits fails.
+- name: Read the admitted Route host of {{ ai_sdlc_production_module.name }}
   ansible.builtin.command:
     argv: >-
       {{ ai_sdlc_kubectl + ['get', 'route.route.openshift.io', ai_sdlc_production_module.name, '-n', ai_sdlc_production_namespace,
-                            '-o', 'jsonpath={.spec.host}'] }}
+                            '-o', 'json'] }}
   register: ai_sdlc_production_route
   changed_when: false
   retries: 12
   delay: 5
-  until: ai_sdlc_production_route.rc == 0 and ai_sdlc_production_route.stdout is match('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
+  until: ai_sdlc_production_route.rc == 0 and (ai_sdlc_production_route.stdout | ai_sdlc_admitted_route_host) != ''
   when: ai_sdlc_production_exposure == 'route'
 
 - name: Record the production URL of {{ ai_sdlc_production_module.name }}
   ansible.builtin.set_fact:
     ai_sdlc_production_url: >-
-      {{ 'https://' + ai_sdlc_production_route.stdout
+      {{ 'https://' + (ai_sdlc_production_route.stdout | ai_sdlc_admitted_route_host)
          if ai_sdlc_production_exposure == 'route'
          else 'http://' + ai_sdlc_production_node_ip + ':' + ai_sdlc_production_module.node_port | string }}
 
