@@ -165,6 +165,120 @@ from its own address. For a cluster on the internet that should use the
 agent-CLI model service on your workstation, see
 [Expose the local model service to a remote cluster](remote-model-bridge.md).
 
+## Delivery registry
+
+The delivery station pushes release images to a delivery registry, and
+production pulls them from it. One option selects that registry: the chart's
+`delivery.registryMode` value, or the installer's `--delivery-registry` flag.
+`tools/delivery_registry.py` holds the model.
+
+On OpenShift, `internal` and `external` are chart values only for now. The
+installer's `--delivery` needs `--tekton-ci`, which the installer refuses on
+OpenShift until it can plan the outer loop there (#1141, item O9). On kind,
+`plan` already renders `external`.
+
+| Mode | Images | Push | Pull | TLS |
+|---|---|---|---|---|
+| `zot` (default) | `registry.ai-sdlc-delivery.svc.cluster.local:5000/<module>` | the generated `ai-sdlc-registry-push` Secret ([production-delivery.md](production-delivery.md)) | anonymous | plain HTTP, as before |
+| `internal` | `image-registry.openshift-image-registry.svc:5000/<delivery namespace>/<module>` | the dedicated `ai-sdlc-delivery-pusher` ServiceAccount in `ai-sdlc-ci`, which the chart creates. RoleBinding `ai-sdlc-delivery-image-builder` grants it `system:image-builder` in the delivery namespace. Only the push step of the push Task mounts its token | RoleBinding `ai-sdlc-delivery-image-puller` grants `system:image-puller` to `system:serviceaccounts:<delivery namespace>` and to the delivery controller | verified against the namespace's `openshift-service-ca.crt` |
+| `external` | `<host[:port][/path]>/<module>` | a `kubernetes.io/dockerconfigjson` Secret that the operator creates in `ai-sdlc-ci`, named with `--delivery-registry-push-secret` | the operator's pull configuration in production | verified against the public roots, unless `--delivery-registry-insecure` is given (this requires an explicit port) |
+
+Chart values (with `openshift.enabled: true`). The project manifest's
+`delivery.registry` must equal `registry`:
+
+```yaml
+delivery:
+  enabled: true
+  # internal
+  registryMode: internal
+  registry: image-registry.openshift-image-registry.svc:5000/ai-sdlc-production
+---
+delivery:
+  enabled: true
+  # external
+  registryMode: external
+  registry: registry.example.net/delivery
+  registryPushSecret: delivery-push
+  registryEgressCIDRs: [203.0.113.0/24]
+```
+
+The installer equivalent of the external values is `--delivery-registry
+external --delivery-registry-host registry.example.net/delivery
+--delivery-registry-push-secret delivery-push --delivery-registry-egress-cidr
+203.0.113.0/24`, accepted by `plan` on kind.
+
+For `internal`, the operator creates the pusher's token Secret once. The
+cluster fills in the token, so nobody handles its value:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-sdlc-delivery-pusher-token
+  namespace: ai-sdlc-ci
+  annotations:
+    kubernetes.io/service-account.name: ai-sdlc-delivery-pusher
+type: kubernetes.io/service-account-token
+```
+
+Only the push step mounts the token. crane's docker config, which holds the
+token after login, lives on a memory-backed emptyDir that only the push step
+mounts, so the token never reaches the node's disk.
+
+To rotate the token, delete the Secret and apply the manifest again. The
+cluster issues a new token and invalidates the old one, and the next push
+mounts the new token. Push runs that are already in progress fail and are
+retried by the next delivery. A short-lived TokenRequest token, projected
+into the pod, would replace this long-lived Secret. That needs the push
+TaskRun to run as the pusher ServiceAccount, rather than as the runner, which
+is not the case today.
+
+- **Validation.**
+  - The project manifest's `delivery.registry` must equal the selected
+    registry. For `internal` and `external`, its `baseImage` must also be an
+    image of that registry. The installer and the chart both check this.
+  - Both refuse options that belong to another mode.
+  - `internal` requires `--platform openshift` (chart: `openshift.enabled`).
+  - `external` requires a host, a push Secret name and at least one egress
+    network (prefix 1 to 32; the installer also requires canonical form). The
+    port must be 1 to 65535. The host must not name the zot or the integrated
+    registry in any DNS form. A numeric host must be a routable IPv4 address.
+- **Credentials.**
+  - The installer and the chart reference push Secrets by name only. They
+    never read, create or print them.
+  - The CI runner gets no registry grant in any mode. It runs candidate
+    builds and tests, and with such a grant any CI step could overwrite
+    production images. For the same reason, Tekton's credential
+    initialization stays disabled (`disable-creds-init`).
+  - The delivery controller holds no push credential in any mode.
+- **What the chart renders.**
+  - The image prefix that the deployment admission policy enforces.
+  - The admitted `registry-address` parameter, which is the registry host
+    for `internal` and `external`.
+  - The controller's registry egress.
+  - For `internal`, the pusher ServiceAccount and the RoleBindings above.
+- **Prepared but not applied.** For the CI catalog, `delivery_registry.catalog()`
+  (with `push_task()` and `network_policy()`) builds the mode's
+  `oci-image-append` Task: registry prefix, the pusher token or the external
+  Secret mounted only into the push step, and TLS. It also builds the
+  `ai-sdlc-ci-registry` egress: DNS plus the integrated registry pods, or the
+  external networks. No installer step applies these objects yet.
+- **Default unchanged.** With `zot`, which is the default or can be given
+  explicitly, the installer adds no values, and the chart render and the CI
+  catalog are byte-identical to an installation without the option
+  (`tools/test_delivery_registry_install.py`).
+- **Not supported yet.**
+  - External registries signed by a private CA.
+  - Activation. `internal` and `external` render as chart values, and on
+    kind `plan` renders `external`. `local` refuses both, because the
+    delivery controller still resolves and reads only the zot registry.
+    Activation needs:
+    - installer planning of the outer loop on OpenShift (O9);
+    - controller support: a registry path prefix in the project validation,
+      a host-name `registry-address`, and authenticated TLS reads of image
+      facts;
+    - the Tekton install on OpenShift applying `catalog()`.
+
 ## Tekton CI and the vulnerability intake (offline rendering)
 
 The outer loop's Tekton CI catalog ([tekton-ci.md](tekton-ci.md)) and the

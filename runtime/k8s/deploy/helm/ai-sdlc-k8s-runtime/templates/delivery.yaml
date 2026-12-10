@@ -31,11 +31,76 @@ identity in ai-sdlc-runtime only. */}}
 {{- if lt (len $apiServerCIDRs) 1 }}
 {{- fail "delivery requires candidate.apiServerCIDRs (or delivery.apiServerCIDRs) for the controller's Kubernetes API egress" }}
 {{- end }}
+{{- /* The delivery registry (docs/operations/openshift.md#delivery-registry,
+tools/delivery_registry.py): zot renders exactly as before; internal and
+external add only their references, RoleBindings and egress. */}}
+{{- $registryMode := .Values.delivery.registryMode | default "zot" }}
+{{- $registryHost := first (splitList "/" .Values.delivery.registry) }}
+{{- $registryPort := 443 }}
+{{- if contains ":" $registryHost }}{{- $registryPort = (splitList ":" $registryHost) | last | int }}{{- end }}
+{{- $registryExtras := or .Values.delivery.registryPushSecret .Values.delivery.registryInsecure .Values.delivery.registryEgressCIDRs }}
+{{- if eq $registryMode "zot" }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?:[1-9][0-9]{0,4}$" .Values.delivery.registry) }}
 {{- fail "delivery.registry must be the pinned delivery registry as host:port" }}
 {{- end }}
+{{- if $registryExtras }}
+{{- fail "delivery.registryPushSecret, registryInsecure and registryEgressCIDRs require delivery.registryMode external" }}
+{{- end }}
+{{- else if eq $registryMode "internal" }}
+{{- if not .Values.openshift.enabled }}
+{{- fail "delivery.registryMode internal (the OpenShift integrated registry) requires openshift.enabled" }}
+{{- end }}
+{{- if ne .Values.delivery.registry (printf "image-registry.openshift-image-registry.svc:5000/%s" $namespace) }}
+{{- fail (printf "delivery.registryMode internal requires delivery.registry image-registry.openshift-image-registry.svc:5000/%s" $namespace) }}
+{{- end }}
+{{- if or $registryExtras .Values.delivery.registryAddress }}
+{{- fail "delivery.registryMode internal takes no registryAddress, registryPushSecret, registryInsecure or registryEgressCIDRs" }}
+{{- end }}
+{{- else if eq $registryMode "external" }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*(:[1-9][0-9]{0,4})?(/[a-z0-9]+([._-][a-z0-9]+)*)*$" .Values.delivery.registry) }}
+{{- fail "delivery.registryMode external requires delivery.registry as host[:port][/path]" }}
+{{- end }}
+{{- $registryName := first (splitList ":" $registryHost) }}
+{{- range list "registry.ai-sdlc-delivery" "image-registry.openshift-image-registry" }}
+{{- if or (eq $registryName .) (hasPrefix (printf "%s." .) $registryName) }}
+{{- fail "delivery.registryMode external must not name the zot or the OpenShift integrated registry" }}
+{{- end }}
+{{- end }}
+{{- /* A numeric last label is an address (project.ValidRegistry): a
+dotted-decimal IPv4 address, not loopback, unspecified, link-local or
+multicast. */}}
+{{- if regexMatch "^[0-9]+$" (last (splitList "." $registryName)) }}
+{{- if not (regexMatch "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$" $registryName) }}
+{{- fail "delivery.registryMode external: a numeric registry host must be an IPv4 address in dotted decimal" }}
+{{- end }}
+{{- $octets := splitList "." $registryName }}
+{{- if or (has (index $octets 0) (list "0" "127")) (and (eq (index $octets 0) "169") (eq (index $octets 1) "254")) (ge (atoi (index $octets 0)) 224) }}
+{{- fail "delivery.registryMode external: the registry address must be routable (not loopback, unspecified, link-local or multicast)" }}
+{{- end }}
+{{- end }}
+{{- if gt $registryPort 65535 }}
+{{- fail "delivery.registryMode external: the registry port must be 1 to 65535" }}
+{{- end }}
+{{- if and .Values.delivery.registryInsecure (not (contains ":" $registryHost)) }}
+{{- fail "delivery.registryInsecure requires an explicit port in delivery.registry" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" .Values.delivery.registryPushSecret) }}
+{{- fail "delivery.registryMode external requires delivery.registryPushSecret, the name of the operator's push Secret in ai-sdlc-ci" }}
+{{- end }}
+{{- if lt (len .Values.delivery.registryEgressCIDRs) 1 }}
+{{- fail "delivery.registryMode external requires delivery.registryEgressCIDRs" }}
+{{- end }}
+{{- if .Values.delivery.registryAddress }}
+{{- fail "delivery.registryMode external takes no registryAddress" }}
+{{- end }}
+{{- else }}
+{{- fail "delivery.registryMode must be zot, internal or external" }}
+{{- end }}
 {{- if ne (toString $delivery.registry) .Values.delivery.registry }}
 {{- fail "the project manifest's delivery.registry must equal the pinned delivery.registry" }}
+{{- end }}
+{{- if and (ne $registryMode "zot") (not (hasPrefix (printf "%s/" .Values.delivery.registry) (toString $delivery.baseImage))) }}
+{{- fail "the project manifest's delivery.baseImage must be an image of the selected delivery.registry" }}
 {{- end }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.delivery.databaseSecret) }}
 {{- fail "delivery.databaseSecret must name the Secret holding the delivery controller's database URL" }}
@@ -114,6 +179,46 @@ subjects:
   - {kind: ServiceAccount, name: {{ $sa }}, namespace: {{ $runtimeNamespace }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
 ---
+{{- if eq $registryMode "internal" }}
+# The OpenShift integrated registry authorizes pushes and pulls as
+# imagestream permissions of the production namespace. Only the dedicated
+# pusher builds images there: the push Task alone mounts its token (the
+# operator's ai-sdlc-delivery-pusher-token service-account-token Secret);
+# the CI runner, which runs candidate code, holds no registry grant. The
+# namespace's ServiceAccounts and the controller (image facts) pull them.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-sdlc-delivery-pusher
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-sdlc-delivery-image-builder
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: ai-sdlc-delivery-pusher, namespace: ai-sdlc-ci}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:image-builder"}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-sdlc-delivery-image-puller
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: {{ printf "system:serviceaccounts:%s" $namespace | quote }}}
+  - {kind: ServiceAccount, name: {{ $sa }}, namespace: {{ $runtimeNamespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:image-puller"}
+---
+{{- end }}
 # CI: create and read PipelineRuns only (no list, watch, update, patch, delete or cancel,
 # no TaskRuns or Pods), and with the dependency refresh a get of the
 # maven-dependencies Task. The admission policy below limits what it creates.
@@ -209,7 +314,9 @@ spec:
     - expression: >-
         variables.pipeline != 'ai-sdlc-maven-image' ||
         variables.params.exists(p, p.name == 'registry-address' &&
-        {{- if .Values.delivery.registryAddress }}
+        {{- if ne $registryMode "zot" }}
+          p.value == {{ $registryHost | quote }})
+        {{- else if .Values.delivery.registryAddress }}
           p.value == {{ .Values.delivery.registryAddress | quote }})
         {{- else }}
           string(p.value).matches({{ printf "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])([.](25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}:%s$" ((splitList ":" .Values.delivery.registry) | last) | squote }}))
@@ -320,6 +427,12 @@ spec:
           env:
             - {name: AI_SDLC_HTTP_ADDRESS, value: ":8092"}
             - {name: AI_SDLC_DELIVERY_REGISTRY, value: {{ .Values.delivery.registry | quote }}}
+            {{- if ne $registryMode "zot" }}
+            - {name: AI_SDLC_DELIVERY_REGISTRY_MODE, value: {{ $registryMode | quote }}}
+            {{- if .Values.delivery.registryInsecure }}
+            - {name: AI_SDLC_DELIVERY_REGISTRY_INSECURE, value: "true"}
+            {{- end }}
+            {{- end }}
             {{- with .Values.delivery.registryAddress }}
             - {name: AI_SDLC_DELIVERY_REGISTRY_ADDRESS, value: {{ . | quote }}}
             {{- end }}
@@ -410,12 +523,27 @@ spec:
     - to: [{ipBlock: {cidr: {{ . | quote }}}}]
       ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]
     {{- end }}
+    {{- if eq $registryMode "internal" }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: openshift-image-registry}
+          podSelector:
+            matchLabels: {docker-registry: default}
+      ports: [{protocol: TCP, port: {{ $registryPort }}}]
+    {{- else if eq $registryMode "external" }}
+    - to:
+        {{- range .Values.delivery.registryEgressCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports: [{protocol: TCP, port: {{ $registryPort }}}]
+    {{- else }}
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: {{ .Values.delivery.registryNamespace }}}
           podSelector:
             matchLabels: {app.kubernetes.io/component: delivery-registry}
       ports: [{protocol: TCP, port: {{ (splitList ":" .Values.delivery.registry) | last | int }}}]
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: {{ $namespace }}}

@@ -387,6 +387,23 @@ delivery:
   # resolves registry's host from the controller.
   registryAddress: ""
   registryNamespace: ai-sdlc-delivery
+  # Where release images are pushed and pulled (installer:
+  # --delivery-registry; docs/operations/openshift.md#delivery-registry):
+  # zot, the in-cluster registry above (plain HTTP; the default, rendered as
+  # before); internal, the OpenShift integrated registry, with registry set
+  # to image-registry.openshift-image-registry.svc:5000/<delivery namespace>
+  # (a dedicated ai-sdlc-delivery-pusher ServiceAccount in ai-sdlc-ci bound
+  # to system:image-builder, whose operator-created token Secret only the
+  # push Task mounts, and system:image-puller for the production namespace;
+  # requires openshift.enabled); or external, an operator registry
+  # (host[:port][/path]) reached on registryEgressCIDRs, pushed to with the
+  # operator's dockerconfigjson Secret registryPushSecret in ai-sdlc-ci (only
+  # its name is referenced). TLS is verified for internal and external
+  # unless registryInsecure is set (external only, with an explicit port).
+  registryMode: zot
+  registryPushSecret: ""
+  registryInsecure: false
+  registryEgressCIDRs: []
   runtimeClass: ai-sdlc-offline
   databaseSecret: ai-sdlc-delivery-database
   # Merges older than this are not delivered (for example on first enable).
