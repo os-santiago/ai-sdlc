@@ -505,7 +505,7 @@ def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_oper
     lock, lock_digest = lockfile()
     config, config_digest = configuration()
     if platform == 'kind':
-        if runtime_class not in (None, DEFAULT_RUNTIME_CLASS) or node_selector or pipelines_operator_user:
+        if runtime_class not in (None, DEFAULT_RUNTIME_CLASS) or node_selector or pipelines_operator_user is not None:
             raise ValueError('The kind catalog admits the ai-sdlc-offline class and the kind placement only; '
                              'runtime class, placement and operator options select the openshift platform')
         _, ci_digest = ci_manifests()
@@ -513,8 +513,11 @@ def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_oper
                 'ciSHA256': ci_digest, 'namespace': CI_NAMESPACE, 'pipelines': list(PIPELINES)}
     if platform != 'openshift':
         raise ValueError('Tekton CI plans the kind or openshift platform only')
-    options = {'runtime_class': runtime_class or DEFAULT_RUNTIME_CLASS, 'node_selector': node_selector or {},
-               'pipelines_operator_user': pipelines_operator_user or OPENSHIFT_PIPELINES_OPERATOR_USER}
+    # An explicit empty value is refused by openshift_ci_files, not defaulted.
+    options = {'runtime_class': DEFAULT_RUNTIME_CLASS if runtime_class is None else runtime_class,
+               'node_selector': {} if node_selector is None else node_selector,
+               'pipelines_operator_user': OPENSHIFT_PIPELINES_OPERATOR_USER if pipelines_operator_user is None
+               else pipelines_operator_user}
     _, committed_digest = ci_manifests()
     _, ci_digest = ci_manifests('openshift', **options)
     return {'platform': 'openshift',
@@ -556,20 +559,36 @@ def shared_placement(items):
 # into its controller namespace and owns its configuration (through the
 # TektonConfig resource); nothing here writes there.
 PLATFORMS = ('kind', 'openshift')
+# The fixed runAsUser/runAsGroup lines the committed catalog sets (and the
+# OpenShift rendering removes): adding or removing one is a reviewed change.
+FIXED_IDENTITY_LINES = 26
 DEFAULT_RUNTIME_CLASS = 'ai-sdlc-offline'
 OPENSHIFT_PIPELINES_NAMESPACE = 'openshift-pipelines'
 OPENSHIFT_PIPELINES_DEPLOYMENTS = ('openshift-pipelines/tekton-pipelines-controller',
                                    'openshift-pipelines/tekton-pipelines-remote-resolvers',
                                    'openshift-pipelines/tekton-pipelines-webhook')
-# The operator publishes CA bundle ConfigMaps into every namespace; on
-# OpenShift the kube-controller-manager also publishes the service CA
-# bundle, which the service CA operator fills. These identities may write
-# (and the publishers delete) exactly those names in ai-sdlc-ci; every other
-# ConfigMap rule is unchanged. To be confirmed on the beta cluster (#1141).
+# CA bundle ConfigMaps OpenShift publishes into every namespace, each with
+# the identities that create or fill it. Each identity may write (and
+# delete) only its own bundle(s) in ai-sdlc-ci; every other ConfigMap rule is
+# unchanged. All identities are platform defaults, to confirm on the beta
+# cluster (#1141):
+# - openshift-service-ca.crt: created by the kube-controller-manager's
+#   service CA publisher, filled by the service CA operator;
+# - config-service-cabundle: created by the OpenShift Pipelines operator
+#   (annotated service.beta.openshift.io/inject-cabundle), filled by the
+#   service CA operator;
+# - config-trusted-cabundle: created by the OpenShift Pipelines operator
+#   (labelled config.openshift.io/inject-trusted-cabundle), filled by the
+#   Cluster Network Operator.
+# PIPELINES_OPERATOR stands for the configurable operator user.
 OPENSHIFT_PIPELINES_OPERATOR_USER = 'system:serviceaccount:openshift-operators:openshift-pipelines-operator'
-OPENSHIFT_CA_CONFIGMAPS = ('config-service-cabundle', 'config-trusted-cabundle', 'openshift-service-ca.crt')
-OPENSHIFT_CA_PUBLISHERS = ('system:serviceaccount:kube-system:service-ca-cert-publisher',
-                           'system:serviceaccount:openshift-service-ca:service-ca')
+PIPELINES_OPERATOR = 'pipelines-operator'
+SERVICE_CA_PUBLISHER = 'system:serviceaccount:kube-system:service-ca-cert-publisher'
+SERVICE_CA_INJECTOR = 'system:serviceaccount:openshift-service-ca:service-ca'
+CLUSTER_NETWORK_OPERATOR = 'system:serviceaccount:openshift-network-operator:cluster-network-operator'
+OPENSHIFT_CA_BUNDLES = {'config-service-cabundle': (PIPELINES_OPERATOR, SERVICE_CA_INJECTOR),
+                        'config-trusted-cabundle': (PIPELINES_OPERATOR, CLUSTER_NETWORK_OPERATOR),
+                        'openshift-service-ca.crt': (SERVICE_CA_PUBLISHER, SERVICE_CA_INJECTOR)}
 KIND_ADMIN_GROUPS = ('system:masters', 'kubeadm:cluster-admins')
 # OpenShift's cluster administrators (kube:admin, system:admin) are members
 # of system:cluster-admins.
@@ -606,8 +625,9 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
       default, as a sandbox class places its pods through its own
       scheduling) and no tolerations, instead of kind's CI-worker placement;
     - system:cluster-admins counts as a cluster administrator group;
-    - the ConfigMap policies let OpenShift's CA bundle publishers and the
-      operator (pipelines_operator_user) write exactly their bundles.
+    - the ConfigMap policies let each of OpenShift's CA bundle publishers
+      (OPENSHIFT_CA_BUNDLES, with pipelines_operator_user as the operator)
+      write and delete only its own bundle(s).
 
     Inputs are validated before they reach a CEL expression."""
     node_selector = dict(node_selector or {})
@@ -621,12 +641,8 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
         raise ValueError('The OpenShift Pipelines operator user must be system:serviceaccount:NAMESPACE:NAME')
     if set(files) != set(CI_FILES):
         raise ValueError('Unexpected Tekton CI desired-state files')
-    rendered = {}
-    for name, text in files.items():
-        text, _ = openshift_manifests.without_fixed_identity(text)
-        if name == 'network-policy.yaml':
-            text = openshift_manifests.openshift_dns(text, 1)
-        rendered[name] = text
+    rendered = openshift_manifests.without_fixed_identities(files, FIXED_IDENTITY_LINES)
+    rendered['network-policy.yaml'] = openshift_manifests.openshift_dns(rendered['network-policy.yaml'], 1)
     policy = rendered['admission-policy.yaml']
     # Two admitted lists, one required class and one message: nothing else.
     if policy.count(DEFAULT_RUNTIME_CLASS) != 4:
@@ -651,12 +667,13 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
                       ' || '.join("g == '%s'" % g for g in OPENSHIFT_ADMIN_GROUPS), 5, 'administrator groups')
     policy = _replace(policy, 'g in ' + _cel_strings(KIND_ADMIN_GROUPS), 'g in ' + _cel_strings(OPENSHIFT_ADMIN_GROUPS),
                       2, 'administrator groups')
-    publishers = _cel_strings(OPENSHIFT_CA_PUBLISHERS + (pipelines_operator_user,))
     for subject, indent in (('object', '    '), ('oldObject', '    ')):
+        pairs = [indent + '    (' + subject + ".metadata.name == '" + name + "' && request.userInfo.username in "
+                 + _cel_strings(pipelines_operator_user if user == PIPELINES_OPERATOR else user for user in users) + ')'
+                 for name, users in sorted(OPENSHIFT_CA_BUNDLES.items())]
         condition = (indent + '- name: not-openshift-ca-publisher\n'
                      + indent + '  expression: >-\n'
-                     + indent + '    !(' + subject + '.metadata.name in ' + _cel_strings(OPENSHIFT_CA_CONFIGMAPS) + ' &&\n'
-                     + indent + '    request.userInfo.username in ' + publishers + ')\n')
+                     + indent + '    !(\n' + ' ||\n'.join(pairs) + ')\n')
         anchor = ("    - name: not-root-ca-publisher\n" if subject == 'object'
                   else "    - name: not-kube-system-controller\n")
         policy = _replace(policy, anchor, condition + anchor, 1, 'ConfigMap publisher exemption')
@@ -671,9 +688,17 @@ def openshift_configuration(config):
             for name, data in sorted(config['configMaps'].items())}
 
 
+# The Tekton API versions the catalog applies (Task, Pipeline) and its
+# callers create (PipelineRun, and Tekton's TaskRuns): the operator must
+# serve them. The other locked CRDs are only required to be established.
+SERVED_TEKTON_API = {'pipelineruns.tekton.dev': 'v1', 'pipelines.tekton.dev': 'v1', 'taskruns.tekton.dev': 'v1',
+                     'tasks.tekton.dev': 'v1'}
+
+
 def openshift_pipelines_preflight(run, kubectl, lock=None, config=None):
     """Read-only: the OpenShift Pipelines operator provides the locked Tekton
-    API, its controller, webhook and resolvers are ready, and its
+    CRDs (established, and serving tekton.dev/v1 for the kinds the catalog
+    uses), its controller, webhook and resolvers are ready, and its
     configuration carries the reviewed hardening (inline specifications
     refused, remote resolvers off, hardened injected containers). Never
     installs or changes Tekton; raises with every gap named."""
@@ -685,8 +710,11 @@ def openshift_pipelines_preflight(run, kubectl, lock=None, config=None):
                      capture_output=True, check=False)
         item = json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else None
         conditions = (item or {}).get('status', {}).get('conditions', [])
+        served = {v.get('name') for v in (item or {}).get('spec', {}).get('versions', []) if v.get('served') is True}
         if not any(c.get('type') == 'Established' and c.get('status') == 'True' for c in conditions):
             gaps.append('CRD ' + crd)
+        elif crd in SERVED_TEKTON_API and SERVED_TEKTON_API[crd] not in served:
+            gaps.append('CRD ' + crd + ' does not serve ' + SERVED_TEKTON_API[crd])
     for name in OPENSHIFT_PIPELINES_DEPLOYMENTS:
         namespace, deployment = name.split('/')
         result = run(kubectl + ['get', 'deployment', deployment, '-n', namespace, '--ignore-not-found', '-o', 'json'],
@@ -884,7 +912,7 @@ def main(argv=None):
             plan('kind', **options)  # refuses openshift-only options
             raw, _ = ci_manifests()
         else:
-            raw, _ = ci_manifests('openshift', **{k: v for k, v in options.items() if v})
+            raw, _ = ci_manifests('openshift', **{k: v for k, v in options.items() if v is not None})
         sys.stdout.write('---\n'.join(raw[name].decode('utf-8').strip() + '\n' for name in CI_FILES))
         return 0
     except ValueError as error:

@@ -602,16 +602,43 @@ class OpenShiftCatalogTests(unittest.TestCase):
             conditions = {c['name']: c['expression'] for c in self.policy(docs, name)['spec']['matchConditions']}
             self.assertIn("'system:cluster-admins'", conditions['not-cluster-admin'])
             exemption = conditions['not-openshift-ca-publisher']
-            self.assertTrue(exemption.startswith('!(' + subject + ".metadata.name in ['config-service-cabundle', "
-                                                 "'config-trusted-cabundle', 'openshift-service-ca.crt']"), exemption)
-            for user in tekton.OPENSHIFT_CA_PUBLISHERS + (tekton.OPENSHIFT_PIPELINES_OPERATOR_USER,):
-                self.assertIn("'" + user + "'", exemption)
+            # One clause per bundle, each naming only that bundle's publishers.
+            clauses = re.findall(r"\(" + subject + r"\.metadata\.name == '([^']+)' && request\.userInfo\.username in \[([^\]]*)\]\)",
+                                 exemption)
+            self.assertEqual({name: tuple(re.findall(r"'([^']*)'", users)) for name, users in clauses}, {
+                'config-service-cabundle': (tekton.OPENSHIFT_PIPELINES_OPERATOR_USER, tekton.SERVICE_CA_INJECTOR),
+                'config-trusted-cabundle': (tekton.OPENSHIFT_PIPELINES_OPERATOR_USER, tekton.CLUSTER_NETWORK_OPERATOR),
+                'openshift-service-ca.crt': (tekton.SERVICE_CA_PUBLISHER, tekton.SERVICE_CA_INJECTOR)})
+            self.assertIn('system:serviceaccount:openshift-network-operator:cluster-network-operator', exemption)
             # The validations themselves are the committed ones.
             committed = next(d for d in parsed(committed_texts())['admission-policy.yaml'] if d['metadata']['name'] == name)
             self.assertEqual(self.policy(docs, name)['spec']['validations'], committed['spec']['validations'])
         other = self.render(pipelines_operator_user='system:serviceaccount:openshift-pipelines:openshift-pipelines-operator')
         self.assertIn('system:serviceaccount:openshift-pipelines:openshift-pipelines-operator',
                       {c['name']: c['expression'] for c in self.policy(other, 'ai-sdlc-ci-candidate-configmaps')['spec']['matchConditions']}['not-openshift-ca-publisher'])
+
+    def test_explicit_empty_options_are_refused_not_defaulted(self):
+        for options in ({'runtime_class': ''}, {'pipelines_operator_user': ''}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                tekton.plan('openshift', **options)
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                tekton.plan('kind', **options)
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tekton.main(['plan', '--platform', 'openshift', '--runtime-class', '']), 1)
+            self.assertEqual(tekton.main(['render', '--platform', 'openshift', '--runtime-class', '']), 1)
+
+    def test_identity_rewrite_counts_and_spares_scripts(self):
+        texts = committed_texts()
+        texts['task-source-checkout.yaml'] += '\n---\n# extra\nsecurityContext:\n  runAsUser: 1000\n'
+        with self.assertRaisesRegex(ValueError, 'Expected 26 fixed identity'):
+            tekton.openshift_ci_files(texts)
+        script = 'steps:\n  - script: |\n      echo x\n      runAsUser: 5\n    securityContext:\n      runAsUser: 7\n'
+        rewritten, count = tekton.openshift_manifests.without_fixed_identity(script)
+        self.assertEqual(count, 1)
+        self.assertEqual(rewritten, 'steps:\n  - script: |\n      echo x\n      runAsUser: 5\n    securityContext:\n')
+        for bad in ('securityContext: {"runAsUser": 1}\n', "securityContext: {runAsUser: 1}\n", '  "fsGroup": 2\n'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'does not recognise'):
+                tekton.openshift_manifests.without_fixed_identity(bad)
 
     def test_inputs_cannot_reach_cel_unvalidated(self):
         for options in ({'runtime_class': "kata']) || true || (['"}, {'runtime_class': ''}, {'runtime_class': 'Kata'},
@@ -631,6 +658,14 @@ class OpenShiftCatalogTests(unittest.TestCase):
             texts[name] = change(texts[name])
             with self.subTest(name=name), self.assertRaises(ValueError):
                 tekton.openshift_ci_files(texts)
+
+    def test_go_cel_fixture_is_the_current_rendering(self):
+        # runtime/k8s/internal/tektontasks/openshift_admission_cel_test.go
+        # compiles and evaluates this fixture with the API server's CEL.
+        fixture = tekton.ROOT / 'runtime/k8s/internal/tektontasks/testdata/openshift-admission-policy.yaml'
+        self.assertEqual(fixture.read_text(),
+                         tekton.openshift_ci_files(committed_texts(), runtime_class='kata')['admission-policy.yaml'],
+                         'regenerate the fixture from openshift_ci_files(runtime_class="kata")')
 
     def test_rendered_catalog_keeps_the_reviewed_step_images(self):
         raw, digest = tekton.ci_manifests('openshift', runtime_class='kata')
@@ -667,7 +702,7 @@ class OpenShiftCatalogTests(unittest.TestCase):
 
 
 class OpenShiftPipelinesPreflightTests(unittest.TestCase):
-    def preflight(self, ready=1, established='True', flags=None, missing=()):
+    def preflight(self, ready=1, established='True', flags=None, missing=(), unserved=()):
         lock = {'customResourceDefinitions': ['pipelineruns.tekton.dev', 'tasks.tekton.dev']}
         config = tekton.configuration()[0]
 
@@ -677,7 +712,9 @@ class OpenShiftPipelinesPreflightTests(unittest.TestCase):
             if name in missing:
                 return completed('')
             if kind == 'customresourcedefinition':
-                return completed(json.dumps({'status': {'conditions': [{'type': 'Established', 'status': established}]}}))
+                return completed(json.dumps({'spec': {'versions': [{'name': 'v1beta1', 'served': True},
+                                                                   {'name': 'v1', 'served': name not in unserved}]},
+                                             'status': {'conditions': [{'type': 'Established', 'status': established}]}}))
             if kind == 'deployment':
                 return completed(json.dumps({'spec': {'replicas': 1}, 'status': {'readyReplicas': ready}}))
             data = dict(tekton.openshift_configuration(config)['openshift-pipelines/' + name])
@@ -693,9 +730,10 @@ class OpenShiftPipelinesPreflightTests(unittest.TestCase):
     def test_every_gap_is_named(self):
         cases = ({'ready': 0}, {'established': 'False'}, {'missing': ('tekton-pipelines-webhook',)},
                  {'missing': ('feature-flags',)}, {'flags': {'feature-flags': {'disable-inline-spec': 'pipeline'}}},
-                 {'flags': {'resolvers-feature-flags': {'enable-hub-resolver': 'true'}}})
+                 {'flags': {'resolvers-feature-flags': {'enable-hub-resolver': 'true'}}},
+                 {'unserved': ('tasks.tekton.dev',)})
         for case, expected in zip(cases, ('deployment', 'CRD', 'tekton-pipelines-webhook', 'feature-flags',
-                                          'disable-inline-spec', 'enable-hub-resolver')):
+                                          'disable-inline-spec', 'enable-hub-resolver', 'tasks.tekton.dev does not serve v1')):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, expected):
                 self.preflight(**case)
 
