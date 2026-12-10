@@ -54,6 +54,14 @@ Set `openshift.enabled: true` in the chart values. Then:
 
   Any other difference still fails closed, including a pod admitted under a
   privileged SCC.
+- The catalog PipelineRuns the controllers create in `ai-sdlc-ci` (tool,
+  delivery image and dependency refresh, dependency cache fill and overlay
+  runs) drop the fixed catalog UID, GID and fsGroup (65532) from their pod
+  template and keep only `runAsNonRoot: true` and the `RuntimeDefault`
+  seccomp profile. The `restricted-v2` SCC then assigns the UID and the
+  fsGroup from the namespace range, so the run's volumes stay writable. The
+  catalog tasks' own step identities belong to the catalog's OpenShift
+  variant.
 - The chart's DNS egress rules target the `dns-default` pods in
   `openshift-dns` on port 5353. Network policy matches the pod port behind the
   Service's port 53, so the Kubernetes rule (`kube-system`, port 53) would block
@@ -157,6 +165,7 @@ connection as coming from its own address.
 | Fixed UID 1000 under `nonroot-v2` | Validated on OpenShift Local |
 | Exact pod comparison with OpenShift admission (`openshift.enabled`) | Validated on OpenShift Local for executor, verification and review pods (the additions above, plus the memory-pressure toleration and CRI-O image identity) |
 | Sandbox runtime | gVisor under CRI-O fails. Kata cannot install on OpenShift Local (no RHCOS extensions). The validated run used `crun`, which gives no kernel sandbox. Kata needs a full OpenShift cluster |
+| Catalog PipelineRun pod templates without fixed identity | Unit tests and the catalog and chart admission policies (CEL); not yet run on a cluster |
 | Outer-loop console rollout (`console_rollout.go`) | Not covered: it compares the production pods without the profile |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
 | End-to-end delivery on OpenShift | One issue went from label to merged pull request in 6.5 minutes on OpenShift Local ([evidence](../evidence/2026-11-22-evaluation-batteries-2-3-openshift.md)) |

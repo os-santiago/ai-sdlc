@@ -86,9 +86,7 @@ func (r ImageRequest) PipelineRun() (map[string]any, error) {
 	if r.validate() != nil {
 		return nil, ErrPipeline
 	}
-	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{
-		"runAsNonRoot": true, "runAsUser": int64(65532), "runAsGroup": int64(65532), "fsGroup": int64(65532),
-		"seccompProfile": map[string]any{"type": "RuntimeDefault"}}}
+	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}
 	sandboxed := map[string]any{"runtimeClassName": r.RuntimeClass, "priorityClassName": tektontasks.CandidatePriorityClass}
 	for key, value := range pod {
 		sandboxed[key] = value
