@@ -85,13 +85,9 @@ CONFIGMAP = 'ai-sdlc-config'
 INSTALLED_KEY = 'AI_SDLC_WORKSPACE_STORAGE_CLASS'
 
 
-def require_unchanged(run, kubectl, namespace, explicit):
-    """A reinstall keeps the installed --storage-class. A claim's class cannot
-    change (neither a PersistentVolumeClaim's nor a StatefulSet's claim
-    template), so a different class, or omitting the option on an
-    installation that set one, is refused before any change instead of
-    failing in the middle of the chart upgrade. Read-only; nothing before the
-    first installation."""
+def installed_class(run, kubectl, namespace):
+    """The installed --storage-class: the class name, '' for the cluster
+    default, or None before the first installation. Read-only."""
     import json
     result = run(kubectl + ['--request-timeout=10s', 'get', 'configmap', CONFIGMAP, '-n', namespace,
                             '--ignore-not-found', '-o', 'json'], capture_output=True, timeout=15)
@@ -104,6 +100,52 @@ def require_unchanged(run, kubectl, namespace, explicit):
             raise ValueError()
     except (AttributeError, ValueError):
         raise ValueError('The installed runtime configuration is malformed; preserve it for review') from None
+    return installed
+
+
+def check_reinstall(run, kubectl, namespace, args, created):
+    """require_unchanged where an installation may exist. On OpenShift always:
+    a fresh local state directory (another workstation, a recreated
+    --cluster directory) says nothing about the cluster. On kind only for an
+    existing cluster, which a fresh one cannot hold."""
+    if args.command != 'local' or args.platform not in ('kind', 'openshift') or (args.platform == 'kind' and created):
+        return None
+    return require_unchanged(run, kubectl, namespace, getattr(args, 'storage_class', None))
+
+
+def require_classes(run, kubectl, names):
+    """Each named StorageClass exists (read-only); kind's counterpart of the
+    OpenShift preflight check."""
+    for option, name in names:
+        if name and run(kubectl + ['get', 'storageclass', name, '-o', 'name'], capture_output=True,
+                        check=False).returncode != 0:
+            raise ValueError('StorageClass %s (%s) does not exist in the cluster' % (name, option))
+
+
+def with_workspace_class(rendered, storage_class):
+    """A rendered run whose source workspace claim takes the installed
+    class, as the controllers' runs do (the CI policy admits only that
+    class); unchanged without one."""
+    if not storage_class:
+        return rendered
+    import copy
+    rendered = copy.deepcopy(rendered)
+    for workspace in rendered['spec'].get('workspaces', []):
+        if workspace.get('name') == 'source' and 'volumeClaimTemplate' in workspace:
+            workspace['volumeClaimTemplate']['spec']['storageClassName'] = check_class(storage_class, 'the installed storage class')
+    return rendered
+
+
+def require_unchanged(run, kubectl, namespace, explicit):
+    """A reinstall keeps the installed --storage-class. A claim's class cannot
+    change (neither a PersistentVolumeClaim's nor a StatefulSet's claim
+    template), so a different class, or omitting the option on an
+    installation that set one, is refused before any change instead of
+    failing in the middle of the chart upgrade. Read-only; nothing before the
+    first installation."""
+    installed = installed_class(run, kubectl, namespace)
+    if installed is None:
+        return None
     if (explicit or '') != installed:
         if installed and explicit is None:
             raise ValueError('The installation uses StorageClass %s; pass --storage-class %s to keep it '

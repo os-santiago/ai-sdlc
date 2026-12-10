@@ -568,6 +568,13 @@ def main(argv=None):
             # The scope limit must reach the pod limit, so the pod bound is what holds.
             pods = json.loads((ROOT / 'runtime/k8s/deploy/local/offline-runtime/kubelet-pods.json').read_text())
             sandbox_ready(args.cluster, pods['podPidsLimit'], kubectl=kubectl)
+    # The installation's --storage-class (docs/operations/storage.md): the
+    # source claims take it, as the controllers' runs do, so a cluster
+    # without a default StorageClass still binds them.
+    import install
+    import storage_options
+    runs = [storage_options.with_workspace_class(r, storage_options.installed_class(run, kubectl, install.NAMESPACE))
+            for r in runs]
     if len(runs) == 1:
         return create_and_report(kubectl, runs[0], args)
     observations = []

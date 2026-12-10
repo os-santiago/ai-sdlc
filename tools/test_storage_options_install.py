@@ -15,6 +15,7 @@ import storage_options  # noqa: E402
 import tekton_ci_install as tekton  # noqa: E402
 import vulnerability_intake as intake_cli  # noqa: E402
 import vulnerability_intake_install as intake  # noqa: E402
+import tekton_ci_run as runner  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'runtime/k8s/internal/tektontasks/testdata/workspace-storage-class.json'
@@ -89,6 +90,66 @@ class StorageOptionTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][:5], ['kubectl', '--request-timeout=10s', 'get', 'configmap', 'ai-sdlc-config'])
 
 
+class AuditFollowUpTests(unittest.TestCase):
+    def test_reinstall_check_runs_on_openshift_even_with_fresh_local_state(self):
+        installed = Mock(return_value=completed(json.dumps({'data': {'AI_SDLC_WORKSPACE_STORAGE_CLASS': 'gp3-csi'}})))
+        with self.assertRaisesRegex(ValueError, 'cannot change'):
+            storage_options.check_reinstall(installed, ['kubectl'], 'ai-sdlc-runtime', args(storage_class='other'), created=True)
+        with self.assertRaisesRegex(ValueError, 'pass --storage-class gp3-csi'):
+            storage_options.check_reinstall(installed, ['kubectl'], 'ai-sdlc-runtime', args(), created=True)
+        # kind: a cluster this run created holds no installation.
+        fresh = Mock(side_effect=AssertionError('no read on a new kind cluster'))
+        self.assertIsNone(storage_options.check_reinstall(fresh, ['kubectl'], 'ai-sdlc-runtime',
+                                                          args(platform='kind', storage_class='x'), created=True))
+        with self.assertRaisesRegex(ValueError, 'cannot change'):
+            storage_options.check_reinstall(installed, ['kubectl'], 'ai-sdlc-runtime', args(platform='kind', storage_class='x'),
+                                            created=False)
+        self.assertIsNone(storage_options.check_reinstall(fresh, ['kubectl'], 'ai-sdlc-runtime', args(command='plan'), created=False))
+
+    def test_kind_class_must_exist(self):
+        def run(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0 if command[-3] == 'standard' else 1, '', '')
+        storage_options.require_classes(run, ['kubectl'], [('--storage-class', 'standard')])
+        with self.assertRaisesRegex(ValueError, 'gp3-csi .--storage-class. does not exist'):
+            storage_options.require_classes(run, ['kubectl'], [('--storage-class', 'gp3-csi')])
+
+    def test_operator_ci_runs_take_the_installed_class(self):
+        rendered = runner.maven_build_test('os-santiago/quarkus-super-heroes', 'a' * 40, 'rest-villains', ['none'], [])
+        self.assertIs(storage_options.with_workspace_class(rendered, ''), rendered)
+        named = storage_options.with_workspace_class(rendered, 'gp3-csi')
+        self.assertEqual(named['spec']['workspaces'][0]['volumeClaimTemplate']['spec']['storageClassName'], 'gp3-csi')
+        self.assertNotIn('storageClassName', rendered['spec']['workspaces'][0]['volumeClaimTemplate']['spec'])
+        created = []
+
+        def fake_run(command, **kwargs):
+            if 'configmap' in command:
+                return completed(json.dumps({'data': {'AI_SDLC_WORKSPACE_STORAGE_CLASS': 'gp3-csi'}}))
+            created.append(json.loads(kwargs['input']))
+            return subprocess.CompletedProcess(command, 0, json.dumps({'metadata': {'name': 'run-1'}}), '')
+        with patch.object(runner, 'connect', return_value=['kubectl']), patch.object(runner, 'require_runtime_class'), \
+             patch.object(runner, 'run', side_effect=fake_run), patch('sys.stdout'), patch('sys.stderr'):
+            self.assertEqual(runner.main(['maven-build-test', '--cluster', 'c', '--platform', 'openshift', '--runtime-class', 'kata',
+                                          '--repository', 'os-santiago/quarkus-super-heroes', '--revision', 'a' * 40,
+                                          '--module', 'rest-villains']), 0)
+        self.assertEqual(created[0]['spec']['workspaces'][0]['volumeClaimTemplate']['spec']['storageClassName'], 'gp3-csi')
+
+    def test_cache_claim_class_and_mode_cannot_change_on_reinstall(self):
+        def cluster(spec):
+            def run(command, **kwargs):
+                return completed(json.dumps({'spec': spec}) if spec is not None and 'persistentvolumeclaim' in command else '')
+            return run
+        rwx = tekton.cache_claims(['a/b'], 'cephfs')
+        rwo = tekton.cache_claims(['a/b'])
+        tekton.require_cache_claims_unchanged(cluster(None), ['kubectl'], rwx)
+        tekton.require_cache_claims_unchanged(cluster({'accessModes': ['ReadWriteMany'], 'storageClassName': 'cephfs'}), ['kubectl'], rwx)
+        tekton.require_cache_claims_unchanged(cluster({'accessModes': ['ReadWriteOnce'], 'storageClassName': 'gp3-csi'}), ['kubectl'], rwo)
+        for spec, wanted in (({'accessModes': ['ReadWriteOnce'], 'storageClassName': 'gp3-csi'}, rwx),   # shared class added
+                             ({'accessModes': ['ReadWriteMany'], 'storageClassName': 'cephfs'}, rwo),    # shared class dropped
+                             ({'accessModes': ['ReadWriteMany'], 'storageClassName': 'efs'}, rwx)):      # shared class switched
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, 'delete the cache claims first'):
+                tekton.require_cache_claims_unchanged(cluster(spec), ['kubectl'], wanted)
+
+
 class TektonStorageTests(unittest.TestCase):
     def test_go_fixture_is_the_current_rule(self):
         self.assertEqual(json.loads(FIXTURE.read_text()),
@@ -130,10 +191,10 @@ class TektonStorageTests(unittest.TestCase):
              patch.object(tekton, 'wait_admission', return_value=1), \
              patch.object(tekton, 'release_stale_assistants', return_value=[]), \
              patch.object(tekton, 'observe_openshift', return_value={'ready': True}):
-            plain = tekton.install_openshift(Mock(), ['kubectl'], 'uid', ['a/b'])
+            plain = tekton.install_openshift(Mock(return_value=completed()), ['kubectl'], 'uid', ['a/b'])
             plain_items = list(applied)
             del applied[:]
-            report = tekton.install_openshift(Mock(), ['kubectl'], 'uid', ['a/b'], cache_storage_class='cephfs',
+            report = tekton.install_openshift(Mock(return_value=completed()), ['kubectl'], 'uid', ['a/b'], cache_storage_class='cephfs',
                                               workspace_class='gp3-csi')
         self.assertNotIn('workspaceStorageClass', plain)
         self.assertNotIn('appliedAdmissionPolicySHA256', plain)

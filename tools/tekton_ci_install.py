@@ -960,6 +960,7 @@ def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runt
     ci_raw, ci_digest = ci_manifests('openshift', **options)
     claims = (cache_claims(repositories, cache_storage_class) if cache_storage_class else
               cache_claims(repositories, workspace_class, 'ReadWriteOnce') if workspace_class else cache_claims(repositories))
+    require_cache_claims_unchanged(run, kubectl, claims)
     configured = configure_openshift_pipelines(run, kubectl, lock, config) if configure else None
     tekton = openshift_pipelines_preflight(run, kubectl, lock, config, kubeconfig, context)
     ci = apply_pod_quotas(desired_ci(objects(run, kubectl, b'\n---\n'.join(ci_raw[name] for name in CI_FILES)) + claims,
@@ -998,6 +999,29 @@ def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runt
                    if registry_digest else {}),
                 **storage_report(cache_storage_class, workspace_class, policy_digest),
                 cacheClaims={r: cache_claim(r) for r in sorted(set(repositories))})
+
+
+def require_cache_claims_unchanged(run, kubectl, claims):
+    """Before any change: an existing Maven cache claim keeps its access mode
+    and, when one is named, its StorageClass. Neither can change on a claim,
+    so adding, dropping or switching --shared-storage-class (or switching
+    --storage-class) is refused here, not halfway through the apply. A cache
+    holds only re-fillable dependencies: delete its claims to move it."""
+    for claim in claims:
+        name = claim['metadata']['name']
+        raw = run(kubectl + ['get', 'persistentvolumeclaim', name, '-n', CI_NAMESPACE, '--ignore-not-found', '-o', 'json'],
+                  capture_output=True).stdout
+        if not raw.strip():
+            continue
+        current, wanted = json.loads(raw).get('spec') or {}, claim['spec']
+        if current.get('accessModes') != wanted['accessModes'] or (
+                'storageClassName' in wanted and current.get('storageClassName') != wanted['storageClassName']):
+            raise ValueError('Tekton CI cache claim %s/%s is %s on %s; it cannot become %s on %s. Keep the installed '
+                             '--shared-storage-class/--storage-class, or delete the cache claims first (kubectl delete pvc -n %s %s; '
+                             'the next dependency run fills them again)'
+                             % (CI_NAMESPACE, name, ','.join(current.get('accessModes') or []),
+                                current.get('storageClassName') or 'the default class', ','.join(wanted['accessModes']),
+                                wanted.get('storageClassName') or 'the default class', CI_NAMESPACE, name))
 
 
 def storage_report(cache_storage_class, workspace_class, policy_digest):

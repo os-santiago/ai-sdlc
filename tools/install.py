@@ -1521,8 +1521,9 @@ def _main(argv, stack):
               + ', '.join(str(addresses[n]) + ' (' + n + ')' for n in sorted(addresses)), file=sys.stderr)
         return {'nodes': report, 'addresses': addresses}
     node_report = None
-    if args.command == 'local' and args.platform != 'konflux' and not created:
-        storage_options.require_unchanged(run, kubectl, NAMESPACE, args.storage_class)
+    storage_options.check_reinstall(run, kubectl, NAMESPACE, args, created)
+    if args.command == 'local' and not openshift and args.storage_class:
+        storage_options.require_classes(run, kubectl, [('--storage-class', args.storage_class)])
     if args.command == 'local' and execution_values is not None:
         candidate_install.require_runtime_class(kubectl, args.runtime_class)
         candidate_install.require_unchanged_tool_budget(kubectl, execution_values)

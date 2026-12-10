@@ -22,6 +22,7 @@ describes what changes when the cluster offers no ReadWriteMany class.
 | Per-run `source` workspaces (`volumeClaimTemplate`) | the controllers' Tekton runs: tool, image, refresh, dependency cache | the pods of that one run | ReadWriteOnce | `storage.storageClass`, which the chart passes to the controllers as `AI_SDLC_WORKSPACE_STORAGE_CLASS` |
 | `ai-sdlc-ci-maven-cache-*` Tekton CI caches | the installer (`--tekton-ci`) | the dependency runs (write) and every CI build of the repository (read-only) | ReadWriteOnce, or ReadWriteMany with a shared class | `--shared-storage-class`, else `--storage-class`, else the default class |
 | Vulnerability intake `data` workspace | the intake scheduler's runs | the pods of that one run | ReadWriteOnce | `--storage-class` |
+| Per-run `source` workspaces of operator runs (`tools/tekton_ci_run.py`) | the administrator's CI runs: build-test, dependencies, npm, audit, image | the pods of that one run | ReadWriteOnce | the installed `--storage-class`, read from `ai-sdlc-config` when the run is created |
 | `deps-<key>` claims from `tools/dependency_cache_install.py prepare` | the administrator | as above | `--access-mode` | `--storage-class` of that tool |
 
 Two things are outside this page: the kind-only `zot` delivery registry, which
@@ -46,8 +47,10 @@ slots, which are node-local PersistentVolumes by design.
   `--workers N --shared-storage` creates the ReadWriteMany class
   `ai-sdlc-shared` ([kind node resources](kind-node-resources.md)).
 
-On OpenShift the preflight checks, before any change, that the named classes
-exist; a named `--storage-class` replaces the default-class requirement.
+Before any change the installer checks that the named classes exist: on
+OpenShift in its preflight, where a named `--storage-class` replaces the
+default-class requirement, and on kind with a read-only
+`kubectl get storageclass`.
 `plan` reports both classes under `storage`. Without the options, the plan,
 the chart values and every applied object are unchanged.
 
@@ -109,9 +112,21 @@ install:
 - A reinstall must repeat `--storage-class`. Before any change, the installer
   reads the installed class from the runtime configuration
   (`ai-sdlc-config`). It refuses to drop the class, and to switch to another
-  class, instead of failing halfway through the chart upgrade.
+  class, instead of failing halfway through the chart upgrade. On OpenShift
+  it reads the cluster every time, so a fresh local state directory (another
+  workstation, a recreated `--cluster` directory) is checked too.
+- A reinstall must also keep `--shared-storage-class`. Before any change, the
+  Tekton CI installation compares each existing Maven cache claim with the
+  desired one, and refuses a different access mode or class. That covers
+  adding, dropping or switching the shared class. Its report records the
+  class as `cacheStorageClass`.
+- These up-front refusals are the installer's. With Helm directly, a changed
+  class or access mode is refused only by the API server, so the upgrade
+  fails on the immutable claims after other objects have changed.
 - Changing a class means migrating the data. For the database, take a
   backup ([backup and restore](backup-and-restore.md)), install into a fresh
   namespace or cluster with the new class, and restore there.
 - The Tekton CI caches and the dependency work claims are caches. To move
-  them to a new class, delete them and let the next run fill them again.
+  them to a new class, delete them
+  (`kubectl delete pvc -n ai-sdlc-ci <claim>`) and let the next run fill
+  them again.
