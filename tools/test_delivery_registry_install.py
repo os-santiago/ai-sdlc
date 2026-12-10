@@ -502,6 +502,14 @@ class ChartTests(unittest.TestCase):
             'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'openshift-image-registry'}},
                     'podSelector': {'matchLabels': {'docker-registry': 'default'}}}],
             'ports': [{'protocol': 'TCP', 'port': 5000}]})
+        # The controller verifies the registry against the namespace's service CA
+        # bundle (#1147) and holds no Secret: it reads with its projected token.
+        pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-delivery-controller')['spec']['template']['spec']
+        self.assertIn({'name': 'registry-ca', 'configMap': {'name': registry.OPENSHIFT_SERVICE_CA_CONFIGMAP,
+                       'items': [{'key': registry.OPENSHIFT_SERVICE_CA_KEY, 'path': 'ca.crt', 'mode': 0o444}]}}, pod['volumes'])
+        self.assertIn({'name': 'registry-ca', 'mountPath': registry.REGISTRY_CA_DIR, 'readOnly': True},
+                      pod['containers'][0]['volumeMounts'])
+        self.assertFalse([v for v in pod['volumes'] if 'secret' in v])
         bindings = [d for d in docs if d['kind'] == 'RoleBinding' and 'image' in d['metadata']['name']]
         pusher = [d for d in docs if d['kind'] == 'ServiceAccount' and d['metadata']['name'] == 'ai-sdlc-delivery-pusher']
         for doc in bindings + pusher:

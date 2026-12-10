@@ -23,8 +23,11 @@ import (
 type Delivery struct {
 	// Namespace is the production namespace the Deployments live in.
 	Namespace string `json:"namespace"`
-	// Registry is the delivery registry as host:port (a cluster DNS name or
-	// an IPv4 address), without a scheme, credentials or path.
+	// Registry is the delivery registry without a scheme or credentials:
+	// host:port (a cluster DNS name or an IPv4 address) for the zot
+	// registry, the integrated registry of Namespace on OpenShift, or an
+	// external host[:port][/path] (registry.go). The delivery controller
+	// refuses any registry but its pinned one.
 	Registry string `json:"registry"`
 	// BaseImage is the runtime base image in Registry, pinned by digest.
 	BaseImage      string `json:"baseImage"`
@@ -225,7 +228,9 @@ func validNamespace(namespace string) bool {
 }
 
 func (d Delivery) validate(m Manifest) error {
-	if !validNamespace(d.Namespace) || !ValidRegistry(d.Registry) ||
+	// The integrated registry's repositories are the delivery namespace's.
+	internalRegistry := strings.HasPrefix(d.Registry, OpenShiftRegistry+"/") && d.Registry != OpenShiftRegistry+"/"+d.Namespace
+	if !validNamespace(d.Namespace) || !validDeliveryRegistry(d.Registry) || internalRegistry ||
 		!pinnedImage.MatchString(d.BaseImage) || !strings.HasPrefix(d.BaseImage, d.Registry+"/") ||
 		!baseRepository.MatchString(strings.TrimPrefix(strings.SplitN(d.BaseImage, "@", 2)[0], d.Registry+"/")) ||
 		d.RolloutSeconds < MinDeliveryRolloutSeconds || d.RolloutSeconds > MaxDeliveryRolloutSeconds ||

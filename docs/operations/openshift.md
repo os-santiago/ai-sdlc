@@ -246,7 +246,20 @@ is not the case today.
     builds and tests, and with such a grant any CI step could overwrite
     production images. For the same reason, Tekton's credential
     initialization stays disabled (`disable-creds-init`).
-  - The delivery controller holds no push credential in any mode.
+  - The delivery controller holds no push credential in any mode. It reads
+    image facts (tag digest, revision label) from the selected registry
+    only, and refuses any other host or repository prefix:
+    - `zot`: plain HTTP, anonymous, as before.
+    - `internal`: TLS verified only against the runtime namespace's
+      `openshift-service-ca.crt` bundle (the chart mounts it as the
+      `registry-ca` volume), authenticated with the controller's own
+      projected ServiceAccount token, which `ai-sdlc-delivery-image-puller`
+      authorizes. The token is read on every inspection, and is sent only
+      over TLS and only to the registry host. Plain HTTP, a token realm on
+      another host and redirects elsewhere are refused.
+    - `external`: TLS verified against the system roots, anonymous (no
+      pull credential). Plain HTTP is never a fallback. Only an explicit
+      `registryInsecure` admits plain HTTP or an unverified certificate.
 - **What the chart renders.**
   - The image prefix that the deployment admission policy enforces.
   - The admitted `registry-address` parameter, which is the registry host
@@ -265,14 +278,16 @@ is not the case today.
   (`tools/test_delivery_registry_install.py`).
 - **Not supported yet.**
   - External registries signed by a private CA.
+  - External registries that require a credential to read: the controller
+    reads them anonymously, so such a delivery stops as
+    `registry-unavailable`.
   - Activation. `internal` and `external` render as chart values, and on
-    kind `plan` renders `external`. `local` refuses both, because the
-    delivery controller still resolves and reads only the zot registry.
-    Activation needs:
+    kind `plan` renders `external`. `local` refuses both. The delivery
+    controller supports both modes (#1147): the project validation admits
+    a registry path prefix (the integrated registry of the delivery
+    namespace only), `registry-address` is the registry host, and image
+    facts are read over TLS as above. Activation still needs:
     - installer planning of the outer loop on OpenShift (O9);
-    - controller support: a registry path prefix in the project validation,
-      a host-name `registry-address`, and authenticated TLS reads of image
-      facts;
     - the Tekton install on OpenShift applying `catalog()`.
 
 ## Tekton CI and the vulnerability intake (offline rendering)
