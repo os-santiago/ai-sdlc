@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
 // The automated refresh and seal of a base dependency cache (issue #1057,
@@ -141,9 +142,7 @@ func DependencyCacheRun(r DependencyCacheRequest, name string) map[string]any {
 			// sets it; the checkout and the fills run as the token-free
 			// runner.
 			"taskRunTemplate": map[string]any{"serviceAccountName": ciRunnerAccount,
-				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{
-					"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
-					"seccompProfile": map[string]any{"type": "RuntimeDefault"}}}},
+				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}},
 			"taskRunSpecs": []any{sealer("prepare"), sealer("seal")},
 			"workspaces": []any{
 				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{

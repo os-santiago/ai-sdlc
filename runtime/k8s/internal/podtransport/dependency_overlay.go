@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
 // The trusted resolution stage of a candidate's dependency overlay (epic
@@ -99,12 +100,10 @@ func DependencyOverlayRun(r DependencyOverlayRequest, name string) map[string]an
 			"timeouts": map[string]any{"pipeline": (time.Duration(DependencyOverlayRunSeconds) * time.Second).String()},
 			// The catalog's restricted pod security, as every catalog run
 			// sets it (fsGroup lets the non-root resolve step write the
-			// claim on any storage); Tekton merges it into the sealer
-			// tasks' templates.
+			// claim on any storage; on OpenShift the SCC assigns it);
+			// Tekton merges it into the sealer tasks' templates.
 			"taskRunTemplate": map[string]any{"serviceAccountName": ciRunnerAccount,
-				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{
-					"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
-					"seccompProfile": map[string]any{"type": "RuntimeDefault"}}}},
+				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}},
 			"taskRunSpecs": []any{sealer("prepare"), sealer("seal")},
 			"workspaces": []any{
 				map[string]any{"name": "overlay", "persistentVolumeClaim": map[string]any{"claimName": project.DependencyOverlayClaimName(r.Key)}},
