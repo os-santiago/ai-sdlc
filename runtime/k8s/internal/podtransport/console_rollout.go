@@ -122,7 +122,10 @@ func (c *ConsoleDeployment) ObserveRollout(ctx context.Context, expected Console
 	if len(pods.Items) != 1 {
 		return empty, false, nil
 	}
-	p := pods.Items[0]
+	// Under the OpenShift profile the pod is first stripped of exactly the
+	// admission additions the executor, verification and review transports
+	// accept (platformObserved); everything else is still compared exactly.
+	p := platformObserved(pods.Items[0], core.Pod{ObjectMeta: meta.ObjectMeta{Annotations: d.Spec.Template.Annotations}, Spec: d.Spec.Template.Spec})
 	if p.Namespace != consoleNS || !resourceUID.MatchString(string(p.UID)) || p.DeletionTimestamp != nil || !soleOwner(p.ObjectMeta, "ReplicaSet", selected.Name, string(selected.UID)) || p.Spec.NodeName == "" || !consolePodSpec(p.Spec, d.Spec.Template.Spec) {
 		return empty, false, ErrTransport
 	}
@@ -155,7 +158,7 @@ func (c *ConsoleDeployment) ObserveRollout(ctx context.Context, expected Console
 	}
 	imageID := cs.ImageID
 	separator := strings.LastIndex(imageID, "@")
-	if separator < 0 || imageID[separator+1:] != runtimeDigest {
+	if separator < 0 || imageID[separator+1:] != runtimeDigest && !consoleCRIOImage(cs.Image, imageID, expected.Image) {
 		return empty, false, ErrTransport
 	}
 	if !ready || cs.Name != "console" || cs.State.Running == nil || !cs.Ready || cs.ContainerID == "" || cs.RestartCount != 0 {
@@ -196,4 +199,11 @@ func (c *ConsoleDeployment) ObserveRollout(ctx context.Context, expected Console
 		return empty, false, nil
 	}
 	return ConsoleRollout{DeploymentUID: string(d.UID), Generation: d.Generation, ReplicaSetUID: string(selected.UID), PodUID: string(p.UID), PodIP: p.Status.PodIP, ImageID: imageID, Node: p.Spec.NodeName, ServiceUID: string(s.UID), ServiceIP: s.Spec.ClusterIP, EndpointSliceUID: string(ep.UID), TargetSHA256: c.target.Digest(), Image: expected.Image, ObservedAt: time.Now().UnixMilli()}, true, nil
+}
+
+// consoleCRIOImage is the CRI-O image identity accepted under the OpenShift
+// profile (see imageMatchesPin): CRI-O reports the exact pinned reference in
+// Image and the platform manifest it resolved in ImageID.
+func consoleCRIOImage(image, imageID, pin string) bool {
+	return platformOpenShift && strings.Contains(pin, "@sha256:") && image == pin && imageIDPattern.MatchString(imageID)
 }
