@@ -161,7 +161,8 @@ class ManifestTests(unittest.TestCase):
     def test_egress_label_cannot_change_on_update(self):
         policy = by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelinerun-labels']['spec']
         self.assertEqual(policy['matchConstraints']['resourceRules'][0]['operations'], ['UPDATE'])
-        self.assertEqual([v['expression'] for v in policy['validations']], ['variables.egress == variables.oldEgress'])
+        self.assertEqual([v['expression'] for v in policy['validations']],
+                         ['variables.egress == variables.oldEgress', 'variables.task == variables.oldTask'])
         binding = by_kind('ValidatingAdmissionPolicyBinding')['ai-sdlc-ci-pipelinerun-labels']['spec']
         self.assertEqual((binding['policyName'], binding['validationActions']), ('ai-sdlc-ci-pipelinerun-labels', ['Deny']))
 

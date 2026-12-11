@@ -332,7 +332,9 @@ spec:
         kubernetes.io/metadata.name: ai-sdlc-ci
 ---
 # Labels propagate from a PipelineRun to TaskRuns and pods created later, so
-# an update must not add, change or remove the egress label; other updates
+# an update must not add, change or remove the egress label, nor
+# tekton.dev/task (a TaskRun created afterwards would inherit it and pass
+# ai-sdlc-ci-taskrun-task-labels without its Task's labels); other updates
 # (such as cancellation through spec.status) stay admitted.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -357,9 +359,19 @@ spec:
       expression: >-
         has(oldObject.metadata.labels) && 'ai-sdlc.io/ci-egress' in oldObject.metadata.labels ?
         oldObject.metadata.labels['ai-sdlc.io/ci-egress'] : ''
+    - name: task
+      expression: >-
+        has(object.metadata.labels) && 'tekton.dev/task' in object.metadata.labels ?
+        object.metadata.labels['tekton.dev/task'] : ''
+    - name: oldTask
+      expression: >-
+        has(oldObject.metadata.labels) && 'tekton.dev/task' in oldObject.metadata.labels ?
+        oldObject.metadata.labels['tekton.dev/task'] : ''
   validations:
     - expression: variables.egress == variables.oldEgress
       message: the egress label of a PipelineRun cannot change
+    - expression: variables.task == variables.oldTask
+      message: the tekton.dev/task label of a PipelineRun cannot change
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

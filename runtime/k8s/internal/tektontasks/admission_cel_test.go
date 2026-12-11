@@ -318,6 +318,21 @@ func TestCIAdmissionPoliciesKeepTheEgressLabel(t *testing.T) {
 	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: changed, oldObject: run}); got != "deny" {
 		t.Fatal("egress label change admitted", got)
 	}
+	// tekton.dev/task added after creation would reach TaskRuns created
+	// later and satisfy ai-sdlc-ci-taskrun-task-labels without the Task's labels.
+	marked := plain(t, run)
+	marked["metadata"].(map[string]any)["labels"].(map[string]any)["tekton.dev/task"] = "source-checkout"
+	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: marked, oldObject: run}); got != "deny" {
+		t.Fatal("tekton.dev/task added on update admitted", got)
+	}
+	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: run, oldObject: marked}); got != "deny" {
+		t.Fatal("tekton.dev/task removed on update admitted", got)
+	}
+	cancelled := plain(t, run)
+	cancelled["spec"].(map[string]any)["status"] = "Cancelled"
+	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: cancelled, oldObject: run}); got != "admit" {
+		t.Fatal("cancellation refused", got)
+	}
 }
 
 // A PipelineRun cannot carry tekton.dev/task: it propagates to every TaskRun
