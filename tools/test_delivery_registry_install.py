@@ -374,6 +374,14 @@ class InstallerTests(unittest.TestCase):
             default, _, _ = self.plan('--delivery-registry', 'internal', manifest=manifest, platform=self.OPENSHIFT)
         self.assertEqual(values['delivery']['runtimeClass'], 'kata')
         self.assertNotIn('runtimeClass', default['delivery'])
+        # Any RuntimeClass name the installer accepts (a DNS-1123 subdomain,
+        # dotted or longer than a label) renders: the chart schema agrees.
+        for runtime_class in ('kata.local', 'a' * 63 + '.' + 'b' * 17):
+            with self.subTest(runtime_class=runtime_class), tempfile.TemporaryDirectory() as directory:
+                manifest = self.manifest(directory, INTERNAL)
+                long_values, _, _ = self.plan('--delivery-registry', 'internal', '--runtime-class', runtime_class,
+                                              manifest=manifest, platform=self.OPENSHIFT)
+                self.assertEqual(long_values['delivery']['runtimeClass'], runtime_class)
         if stdout is not None:
             docs = [d for d in yaml.safe_load_all(stdout) if d]
             env = [e for d in docs if d['kind'] == 'Deployment' for c in d['spec']['template']['spec']['containers']

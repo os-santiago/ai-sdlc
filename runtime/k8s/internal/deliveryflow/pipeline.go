@@ -9,6 +9,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
@@ -77,7 +78,7 @@ func PipelineRunName(runID string) string {
 func (r ImageRequest) validate() error {
 	if !dnsLabel.MatchString(r.Name) || len(r.Name) > 40 || !strings.HasPrefix(r.RunID, "delivery-") || !repoPattern.MatchString(r.Repository) ||
 		!sha40.MatchString(r.Revision) || !dnsLabel.MatchString(r.Module) || r.Registry == "" || !strings.HasPrefix(r.BaseImage, r.Registry+"/") ||
-		!strings.Contains(r.BaseImage, "@sha256:") || !r.validAddress() || !dnsLabel.MatchString(r.RuntimeClass) {
+		!strings.Contains(r.BaseImage, "@sha256:") || !r.validAddress() || !executor.ValidRuntimeClass(r.RuntimeClass) {
 		return ErrPipeline
 	}
 	return nil

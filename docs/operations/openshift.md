@@ -915,8 +915,12 @@ cache fill chain.
 The fetch and candidate pod quotas apply on OpenShift as on kind.
 `--tekton-ci-fetch-pods N` and `--tekton-ci-candidate-pods N` (1 to 32)
 raise them. The node pid budget check is kind-only and does not apply on
-OpenShift. Each fill of `dependency_cache_install.py refresh` is bounded by
-`--wait` (60 to 7200 seconds, default 3600).
+OpenShift. `dependency_cache_install.py refresh --wait SECONDS` (60 to 7200,
+default 3600) bounds how long it observes each fill: it polls the PipelineRun
+every 10 seconds, `SECONDS / 10` times. A fill that has not finished by then
+is cancelled and deleted with its pods. The cancellation, the deletion and the
+cleanup after a finished fill (each bounded by its own wait) come on top of
+`--wait`, so the total time of a fill can exceed it.
 
 ### Administrator group
 
