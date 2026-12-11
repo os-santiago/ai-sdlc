@@ -64,7 +64,9 @@ Three optional blocks complete the file:
   Each value is checked against the chart's schema.
 - `production` selects how the production role exposes each module
   ([production routes](#production-routes)): `exposure` is `route` (the
-  example) or `nodeport`, and `appsDomain` (route only) sets the hosts. The
+  example) or `nodeport`, and `appsDomain` (route only) sets the hosts. With
+  `bootstrap`, up also runs that role on OpenShift after the installer
+  ([production bootstrap](#production-bootstrap)). Otherwise the
   installer does not run that role, so up prints its variables
   (`ai_sdlc_production_exposure`, `ai_sdlc_production_apps_domain`,
   `ai_sdlc_production_namespace`) for `production.yml`. With `route` and
@@ -575,8 +577,13 @@ is not the case today.
     (`external`). The delivery controller supports both modes (#1147), and
     the Tekton CI install applies `catalog()`. None of this has been run on
     a cluster yet: it is covered by unit tests only.
-  - `tools/tekton_ci_run.py maven-image` still accepts only the zot base
-    image and an IPv4 `registry-address`.
+  - `tools/tekton_ci_run.py maven-image` accepts the zot base image and an
+    IPv4 `registry-address`, or, with `--platform openshift
+    --delivery-registry internal [--delivery-namespace NS]`, a base image
+    under `image-registry.openshift-image-registry.svc:5000/<NS>` and that
+    registry's host as `registry-address` (the default). The run then passes
+    only with the module's image in that registry. External registries are
+    not accepted there yet.
 
 ## OLM prerequisites
 
@@ -853,14 +860,132 @@ With `ai_sdlc_production_exposure: route`:
 The default, `nodeport`, renders the module manifests byte for byte as
 before.
 
-What this does not change yet: the rest of the role is still kind-only. It
+With the default platform, `kind`, the rest of the role is unchanged: it
 maps the zot registry on the production node's containerd, builds the base
 image with podman, and pins the database (UID 70) and application (UID 185)
-identities, which `restricted-v2` refuses. Running it on OpenShift also
-needs the registry selection ([delivery registry](#delivery-registry)) and
-the outer-loop planning of epic #1141 (O9). Route exposure is rendered and
-tested against stub tools (`tests/test_playbook_guards.py`), not yet applied
-to a cluster.
+identities, which `restricted-v2` refuses. On OpenShift, set
+`ai_sdlc_production_platform: openshift` instead
+([production bootstrap](#production-bootstrap)). Route exposure is rendered
+and tested against stub tools (`tests/test_playbook_guards.py`), not yet
+applied to a cluster.
+
+## Production bootstrap
+
+The delivery station deploys to a production namespace that already runs
+each module, built on a runtime base image that lives in the delivery
+registry. On kind, the production role creates all of that around the zot
+registry. On OpenShift, `ai_sdlc_production_platform: openshift` bootstraps
+the same baseline around the integrated registry
+([delivery registry](#delivery-registry), mode `internal`):
+
+```bash
+ansible-playbook production.yml -e ai_sdlc_cluster=ai-sdlc-beta \
+  -e ai_sdlc_production_platform=openshift -e ai_sdlc_production_exposure=route \
+  -e ai_sdlc_production_apps_domain=apps.beta.example.net \
+  -e ai_sdlc_production_runtime_class=kata \
+  -e ai_sdlc_production_project_manifest=$PWD/manifest.json
+```
+
+It needs an installation from `./install.sh local --platform openshift` (or
+`openshift up`) with `--tekton-ci`, `--delivery` and `--delivery-registry
+internal`. That installation provides the image pipeline and the
+`ai-sdlc-delivery-pusher` ServiceAccount with `system:image-builder` in the
+production namespace. The role checks, in order:
+
+- **Ownership.** The installer's `openshift-ownership.json` record of
+  `ai_sdlc_cluster` (cluster name, platform, context, cluster UID). kubectl
+  uses the saved kubeconfig with the recorded context, and the live
+  kube-system UID must match the record. The kind ownership marker is not
+  used.
+- **Prerequisites.** The `ai-sdlc-maven-image` pipeline and the delivery
+  pusher must exist. Exposure must be `route`.
+- **Base image.** The role renders the same `Containerfile.base.j2` as on
+  kind and uses the same tag (the hash of that file). It builds the image
+  once on this host with podman and pushes it into a local OCI layout. That
+  fixes the manifest digest. `skopeo copy --preserve-digests` then copies it
+  to `image-registry.openshift-image-registry.svc:5000/<production
+  namespace>/superheroes-jvm-base:<tag>`, and the role requires the registry
+  to serve exactly that digest. A rerun copies nothing while the registry
+  still serves the recorded digest (`<state>/production/base-image.json`).
+  - *Authentication.* The script requests a 10-minute token for the delivery
+    pusher (TokenRequest, `kubectl create token`) and passes it to `skopeo
+    login` on standard input. The auth file lives in a private temporary
+    directory that is removed on exit. The token is never printed, never
+    passed as an argument and never written anywhere else. No Secret is read.
+  - *Reaching the registry.* By default this is a `kubectl port-forward` to
+    `service/image-registry` in `openshift-image-registry` on the loopback
+    interface. That hop skips TLS verification, because the registry
+    certificate names the Service and not `127.0.0.1`. It runs inside the API
+    server's authenticated tunnel. This needs `pods/portforward` there, as
+    an administrator has. If the registry's default route is exposed, set
+    `ai_sdlc_production_image_registry_endpoint` to its host instead. TLS is
+    then verified against the host's trust store or
+    `ai_sdlc_production_route_ca_file`.
+- **Project manifest.** With `ai_sdlc_production_project_manifest`, the role
+  writes `<state>/production/project-manifest.openshift.json`
+  (`tools/openshift_production_manifest.py`). In it, `delivery.registry` is
+  the integrated registry of the production namespace, `delivery.baseImage`
+  is the seeded base by digest, and `modules[].nodePort` is dropped.
+  Everything else is unchanged. Install that file with
+  `--project-manifest` (`install.projectManifest`), so the delivery station
+  builds on the seeded base. Changing the manifest changes its digest, which
+  the policy binds, so this is a reinstall.
+- **Bootstrap images.** One `ai-sdlc-maven-image` run per module, with
+  `tools/tekton_ci_run.py maven-image --platform openshift
+  --delivery-registry internal`, the seeded base and
+  `ai_sdlc_production_runtime_class` (the installation's
+  `--runtime-class`). As on kind, a Deployment that already runs a registry
+  image keeps it.
+- **Modules.**
+  - No `nodeSelector`, and no `runAsUser`, `runAsGroup` or `fsGroup` on
+    either pod: `restricted-v2` assigns the namespace's UID range.
+    `runAsNonRoot`, the RuntimeDefault seccomp profile, the read-only root
+    filesystem and the dropped capabilities stay.
+  - The application image (UBI OpenJDK) runs as any UID. Its appended
+    layer is world-readable, and it writes only to its `/tmp` emptyDir.
+  - The database uses `ai_sdlc_production_openshift_postgres_image`, the
+    upstream Debian variant `docker.io/library/postgres:18-trixie`, pinned
+    by digest. Its entrypoint runs `initdb` as an arbitrary UID through
+    `nss_wrapper`, with the temporary passwd file in the `/tmp` emptyDir, so
+    no custom SCC is needed. The kind image (Alpine) has no `nss_wrapper`
+    and needs UID 70. The Debian image keeps the same environment, probes
+    and emptyDir mounts. `registry.redhat.io/rhel9/postgresql-16` would also
+    support arbitrary UIDs. It was not chosen because it needs a pull secret
+    and different variable names and data paths, and its read-only
+    root-filesystem behaviour is unverified.
+  - The Routes, NetworkPolicies and smoke checks through the Route are the
+    ones described in [production routes](#production-routes).
+- **Not used.** No zot registry, push credential, containerd mapping,
+  production node or `crictl` pull.
+
+`./install.sh openshift up` runs the role after the installer when the file
+sets `production.bootstrap` (an object, possibly empty). This requires
+`production.exposure: route`, `install.tektonCI`, `install.delivery` and
+`install.deliveryRegistry.mode: internal`. The optional fields are
+`imageRegistryEndpoint`, `routeCAFile` (a path, resolved against the file)
+and `revision` (the source commit). up passes the role the configuration's
+cluster, exposure, apps domain, namespace, runtime class and
+`install.projectManifest`. It needs `ansible-playbook` on PATH, from
+`deploy/ansible/local-evaluation/requirements.txt`. When the manifest
+variant differs from `install.projectManifest`, the summary says to point
+`install.projectManifest` at the variant and rerun up. On the first
+install, the manifest's `baseImage` must already name the integrated
+registry; any digest is accepted. `--plan` lists the role run after the
+installer.
+
+**State: unit-tested only.** The playbook guard tests
+(`tests/test_playbook_guards.py`) run the OpenShift mode against stub
+kubectl, podman and skopeo. They check the seeded digest, that the token is
+never printed, the rendered pods without fixed identities, the Route, the
+manifest variant, the idempotent rerun and the refusals before any change.
+They also check that the kind render is unchanged.
+`tools/test_openshift_production_manifest_install.py`,
+`tools/test_tekton_ci_pipeline.py` and `tools/test_openshift_up_install.py`
+cover the tools. Nothing here has run against a live OpenShift cluster. In
+particular, the postgres image under `restricted-v2` with a read-only root
+filesystem, the port-forward push to the integrated registry, the
+TokenRequest permission and the image pipeline's push on the beta cluster
+are unverified.
 
 ## Flow console route
 

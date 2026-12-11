@@ -40,7 +40,7 @@
          else '' }}
   vars:
     ai_sdlc_production_module_pattern: >-
-      ^{{ (ai_sdlc_production_registry_host + ':5000/' + ai_sdlc_production_module.name) | regex_escape }}@sha256:[0-9a-f]{64}$
+      ^{{ (ai_sdlc_production_image_registry + '/' + ai_sdlc_production_module.name) | regex_escape }}@sha256:[0-9a-f]{64}$
 
 - name: Build the bootstrap image of {{ ai_sdlc_production_module.name }}
   ansible.builtin.include_tasks: build.yml

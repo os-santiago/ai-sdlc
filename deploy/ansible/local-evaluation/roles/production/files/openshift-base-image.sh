@@ -1,0 +1,92 @@
+#!/bin/bash
+# Make the runtime base image present in the OpenShift integrated registry,
+# under the production namespace, and print its digest: "present sha256:..."
+# when the registry already serves the tag at the recorded digest, else
+# "pushed sha256:..." after a podman build, a podman push into a local OCI
+# layout (which fixes the manifest digest) and a skopeo copy that preserves
+# that digest; the registry must then serve exactly it.
+#
+# Usage: openshift-base-image.sh NAMESPACE REPOSITORY TAG RECORDED_DIGEST CONTEXT ENDPOINT CA_FILE -- KUBECTL...
+#
+# Authentication: a short-lived token (TokenRequest, 10 minutes) for the
+# delivery pusher ServiceAccount (ai-sdlc-ci/ai-sdlc-delivery-pusher, bound to
+# system:image-builder in the production namespace by the chart). It goes
+# from kubectl's standard output into a shell variable and from there to
+# skopeo login on standard input, whose auth file lives in a private
+# temporary directory removed on exit. It is never printed or written
+# elsewhere.
+#
+# ENDPOINT empty: a kubectl port-forward to service/image-registry in
+# openshift-image-registry on the loopback interface. That hop runs inside
+# the API server's authenticated tunnel and skips TLS verification, since the
+# registry certificate names the Service, not 127.0.0.1. Otherwise ENDPOINT is
+# the registry's exposed route host, verified against the system roots or
+# CA_FILE.
+set -euo pipefail
+[ "$#" -ge 9 ] && [ "$8" = -- ] || {
+  echo 'usage: openshift-base-image.sh NAMESPACE REPOSITORY TAG RECORDED CONTEXT ENDPOINT CA_FILE -- KUBECTL...' >&2
+  exit 2
+}
+namespace="$1" repository="$2" tag="$3" recorded="$4" context="$5" endpoint="$6" ca_file="$7"
+shift 8
+pusher=ai-sdlc-delivery-pusher
+
+work="$(mktemp -d)"
+forward=''
+cleanup() {
+  if [ -n "$forward" ]; then kill "$forward" 2>/dev/null || true; wait "$forward" 2>/dev/null || true; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+chmod 700 "$work"
+
+if [ -z "$endpoint" ]; then
+  "$@" port-forward --address 127.0.0.1 -n openshift-image-registry service/image-registry :5000 > "$work/forward.log" 2>&1 &
+  forward=$!
+  port=''
+  for _ in $(seq 1 60); do
+    port="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]\{1,5\}\) -> 5000$/\1/p' "$work/forward.log" | head -n1)"
+    [ -n "$port" ] && break
+    kill -0 "$forward" 2>/dev/null || { echo "port-forward to the integrated registry failed: $(tail -n1 "$work/forward.log")" >&2; exit 1; }
+    sleep 1
+  done
+  [ -n "$port" ] || { echo 'port-forward to the integrated registry did not start' >&2; exit 1; }
+  registry="127.0.0.1:$port"
+  read_tls=(--tls-verify=false)
+  dest_tls=(--dest-tls-verify=false)
+else
+  registry="$endpoint"
+  read_tls=(--tls-verify=true)
+  dest_tls=(--dest-tls-verify=true)
+  if [ -n "$ca_file" ]; then
+    mkdir "$work/certs"
+    cp -- "$ca_file" "$work/certs/ca.crt"
+    read_tls+=(--cert-dir "$work/certs")
+    dest_tls+=(--dest-cert-dir "$work/certs")
+  fi
+fi
+
+token="$("$@" create token "$pusher" -n ai-sdlc-ci --duration 600s)" \
+  || { echo "cannot request a token for ai-sdlc-ci/$pusher (install with --delivery --delivery-registry internal)" >&2; exit 1; }
+[ -n "$token" ] || { echo "empty token for ai-sdlc-ci/$pusher" >&2; exit 1; }
+printf '%s' "$token" | skopeo login --authfile "$work/auth.json" "${read_tls[@]}" --username "$pusher" --password-stdin "$registry" > /dev/null
+unset token
+
+target="$registry/$namespace/$repository:$tag"
+served() {
+  skopeo inspect --authfile "$work/auth.json" "${read_tls[@]}" --format '{{.Digest}}' "docker://$target" 2>/dev/null || true
+}
+
+if [ -n "$recorded" ] && [ "$(served)" = "$recorded" ]; then
+  echo "present $recorded"
+  exit 0
+fi
+
+podman build --quiet --pull=missing --tag "localhost/$repository:$tag" --file "$context/Containerfile" "$context" > /dev/null
+podman push --quiet --digestfile "$work/digest" "localhost/$repository:$tag" "oci:$work/layout:$tag"
+digest="$(cat "$work/digest")"
+printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'podman reported no digest' >&2; exit 1; }
+skopeo copy --quiet --preserve-digests --authfile "$work/auth.json" "${dest_tls[@]}" "oci:$work/layout:$tag" "docker://$target"
+observed="$(served)"
+[ "$observed" = "$digest" ] || { echo "the registry serves ${observed:-nothing} for $tag, not the copied $digest" >&2; exit 1; }
+echo "pushed $digest"

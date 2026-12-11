@@ -410,6 +410,30 @@
           "maxLength": 63,
           "pattern": "^[a-z0-9]+([._-][a-z0-9]+)*$",
           "description": "route only, with install.flowConsole: the module whose admitted Route the console links; required when several module Routes exist"
+        },
+        "bootstrap": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "route only, with install.tektonCI, install.delivery and install.deliveryRegistry.mode internal: up runs the production role on OpenShift after the installer. It seeds the base image into the integrated registry, writes the project manifest variant that names it, and deploys and smoke-checks each module through its Route (docs/operations/openshift.md#production-bootstrap)",
+          "properties": {
+            "imageRegistryEndpoint": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[1-9][0-9]{0,4})?$",
+              "description": "The integrated registry's exposed route host[:port] this host seeds through; default a kubectl port-forward to the registry Service"
+            },
+            "routeCAFile": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "A PEM bundle that verifies the router's certificate (smoke checks, registry route), by path; default the host's trust store"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The source commit to bootstrap from; default the base-branch head"
+            }
+          }
         }
       },
       "allOf": [
@@ -432,6 +456,11 @@
                 {
                   "required": [
                     "linkModule"
+                  ]
+                },
+                {
+                  "required": [
+                    "bootstrap"
                   ]
                 }
               ]

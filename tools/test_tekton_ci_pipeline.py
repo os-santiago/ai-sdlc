@@ -1,4 +1,5 @@
 """Render and validate the reviewed Tekton task catalog and its run tool."""
+import argparse
 import contextlib
 import copy
 import hashlib
@@ -2541,6 +2542,54 @@ class RunToolTests(unittest.TestCase):
             runner.main(cli + ['--revision', SHA, '--maven-arg=-DskipTests=false'])
         with self.assertRaisesRegex(ValueError, 'fixed arguments'):
             runner.main(cli + ['--revision', SHA, '--services', 'postgres'])
+
+    def test_image_run_on_the_internal_registry_takes_its_base_and_host_only_on_openshift(self):
+        selection = runner.image_selection('internal', 'ai-sdlc-production', 'openshift')
+        registry = 'image-registry.openshift-image-registry.svc:5000/ai-sdlc-production'
+        self.assertEqual(selection['registry'], registry)
+        base = registry + '/superheroes-jvm-base@sha256:' + 'b' * 64
+        run = runner.maven_image('a/b', SHA, 'rest-villains', base, 'image-registry.openshift-image-registry.svc:5000',
+                                 selection=selection)
+        self.assertEqual({p['name']: p['value'] for p in run['spec']['params'] if p['name'] in ('base-image', 'registry-address')},
+                         {'base-image': base, 'registry-address': 'image-registry.openshift-image-registry.svc:5000'})
+        for bad_base, bad_address in ((runner.DELIVERY_REGISTRY + '/superheroes-jvm-base@sha256:' + 'b' * 64,
+                                       'image-registry.openshift-image-registry.svc:5000'),
+                                      (registry.replace('ai-sdlc-production', 'other') + '/base@sha256:' + 'b' * 64,
+                                       'image-registry.openshift-image-registry.svc:5000'),
+                                      (registry + '/base:1', 'image-registry.openshift-image-registry.svc:5000'),
+                                      (base, '10.96.200.50:5000'), (base, '')):
+            with self.assertRaises(ValueError, msg=(bad_base, bad_address)):
+                runner.maven_image('a/b', SHA, 'rest-villains', bad_base, bad_address, selection=selection)
+        with self.assertRaisesRegex(ValueError, 'requires --platform openshift'):
+            runner.image_selection('internal', 'ai-sdlc-production', 'kind')
+        with self.assertRaises(ValueError):
+            runner.image_selection('external')
+        # The zot selection is the default, unchanged.
+        zot_base = runner.DELIVERY_REGISTRY + '/superheroes-jvm-base@sha256:' + 'b' * 64
+        self.assertEqual(runner.maven_image('a/b', SHA, 'rest-villains', zot_base, '10.96.200.50:5000'),
+                         runner.maven_image('a/b', SHA, 'rest-villains', zot_base, '10.96.200.50:5000',
+                                            selection=runner.image_selection()))
+        good = registry + '/rest-villains@sha256:' + 'c' * 64
+        observed = {'succeeded': True, 'commit': SHA, 'image': good, 'summary': {'module': 'rest-villains', 'mavenExitCode': 0}}
+        self.assertTrue(runner.passed(observed, SHA, registry))
+        self.assertFalse(runner.passed(observed, SHA), 'the zot run refuses an integrated registry image')
+        self.assertFalse(runner.passed(dict(observed, image=runner.DELIVERY_REGISTRY + '/rest-villains@sha256:' + 'c' * 64),
+                                       SHA, registry))
+        cli = ['maven-image', '--project', str(PROJECT), '--module', 'rest-villains', '--base-image', base, '--revision', SHA,
+               '--delivery-registry', 'internal', '--platform', 'openshift']
+        args = argparse.Namespace(pipeline='maven-image', delivery_registry='internal', delivery_namespace='ai-sdlc-production',
+                                  platform='openshift')
+        self.assertEqual(runner.image_registry(args), registry)
+        with patch.object(runner, 'connect', side_effect=ValueError('connect')) as connect:
+            with self.assertRaisesRegex(ValueError, 'connect'):
+                runner.main(cli)
+            connect.assert_called_once_with('ai-sdlc', 'openshift')
+        with self.assertRaisesRegex(ValueError, 'requires --platform openshift'):
+            runner.main(cli[:-2])
+        with self.assertRaisesRegex(ValueError, 'integrated registry host'):
+            runner.main(cli + ['--registry-address', '10.96.200.50:5000'])
+        with self.assertRaisesRegex(ValueError, 'maven-image only'):
+            runner.main(['maven-build-test', '--revision', SHA, '--delivery-registry', 'internal'])
 
     def test_audit_run_binds_its_pipeline_inputs_and_passes_when_complete(self):
         run = runner.dependency_audit('a/b', SHA, 'maven', 'rest-villains')

@@ -4,7 +4,10 @@
 # containerd mapping, the runtime base image, the bootstrap images and the
 # modules, then a smoke check from this host. Every step is idempotent: a
 # rerun keeps the credential, the base image and the images the Deployments
-# run (ai_sdlc_production_rebuild builds new ones).
+# run (ai_sdlc_production_rebuild builds new ones). On OpenShift
+# (ai_sdlc_production_platform), tasks/openshift.yml replaces the kind steps:
+# the installation record, the base image seeded into the integrated
+# registry and the project manifest for it.
 - name: Validate the production inputs
   ansible.builtin.assert:
     that:
@@ -31,10 +34,20 @@
       - ai_sdlc_production_apps_domain | length <= 200
       - ai_sdlc_production_route_ca_file == '' or ai_sdlc_production_route_ca_file is match('^/')
       - ai_sdlc_production_controller_namespace is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - ai_sdlc_production_platform in ['kind', 'openshift']
+      - ai_sdlc_production_platform == 'kind' or ai_sdlc_production_exposure == 'route'
+      - ai_sdlc_production_openshift_postgres_image is match('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$')
+      - >-
+        ai_sdlc_production_image_registry_endpoint == ''
+        or ai_sdlc_production_image_registry_endpoint is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[0-9]{1,5})?$')
+      - ai_sdlc_production_runtime_class == '' or ai_sdlc_production_runtime_class is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - ai_sdlc_production_project_manifest == '' or ai_sdlc_production_project_manifest is match('^/')
     fail_msg: >-
       Invalid production inputs: lowercase namespaces, the registry host registry.<namespace>.svc.cluster.local,
       an IPv4 cluster IP, images pinned by digest, owner/name, a full revision (or empty), distinct modules,
-      the exposure nodeport or route, a DNS apps domain (or empty) and an absolute CA file path (or empty).
+      the exposure nodeport or route, a DNS apps domain (or empty) and an absolute CA file path (or empty);
+      the platform kind or openshift (openshift: exposure route, a DNS registry endpoint, a RuntimeClass name
+      and an absolute project manifest path, each or empty).
     quiet: true
 
 - name: Validate the modules
@@ -65,56 +78,29 @@
   ansible.builtin.include_role:
     name: common
     tasks_from: ownership
+  when: ai_sdlc_production_platform == 'kind'
 
+# The image prefix every module image and the base carry: the zot Service
+# name on kind, the production namespace's integrated registry repositories
+# on OpenShift.
 - name: Derive the production paths and names
   ansible.builtin.set_fact:
     ai_sdlc_production_state_dir: "{{ ai_sdlc_state_dir }}/production"
     ai_sdlc_production_node_name: "{{ ai_sdlc_production_node or ai_sdlc_cluster + '-control-plane' }}"
-    ai_sdlc_production_registry_address: "{{ ai_sdlc_production_registry_cluster_ip }}:5000"
+    ai_sdlc_production_registry_address: >-
+      {{ ai_sdlc_production_registry_cluster_ip + ':5000' if ai_sdlc_production_platform == 'kind'
+         else 'image-registry.openshift-image-registry.svc:5000' }}
+    ai_sdlc_production_image_registry: >-
+      {{ ai_sdlc_production_registry_host + ':5000' if ai_sdlc_production_platform == 'kind'
+         else 'image-registry.openshift-image-registry.svc:5000/' + ai_sdlc_production_namespace }}
 
-- name: Read the production node
-  ansible.builtin.command:
-    argv: "{{ ai_sdlc_kubectl + ['get', 'node', ai_sdlc_production_node_name, '-o', 'json'] }}"
-  register: ai_sdlc_production_node_raw
-  changed_when: false
-  check_mode: false
+- name: Bootstrap on kind
+  ansible.builtin.include_tasks: kind.yml
+  when: ai_sdlc_production_platform == 'kind'
 
-- name: Record the production node address
-  ansible.builtin.set_fact:
-    ai_sdlc_production_node_ip: >-
-      {{ (ai_sdlc_production_node_raw.stdout | from_json).status.addresses
-         | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | first | default('') }}
-    ai_sdlc_production_node_taints: "{{ (ai_sdlc_production_node_raw.stdout | from_json).spec.taints | default([]) }}"
-
-- name: Require a schedulable production node with an address
-  ansible.builtin.assert:
-    that:
-      - ai_sdlc_production_node_ip is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
-      - ai_sdlc_production_node_taints | selectattr('effect', 'in', ['NoSchedule', 'NoExecute']) | list | length == 0
-    fail_msg: >-
-      {{ ai_sdlc_production_node_name }} has no IPv4 InternalIP or is tainted; the production workloads carry no
-      tolerations. Set ai_sdlc_production_node to an untainted node.
-    quiet: true
-
-- name: Require the image pipeline
-  ansible.builtin.command:
-    argv: "{{ ai_sdlc_kubectl + ['get', 'pipeline.tekton.dev', 'ai-sdlc-maven-image', '-n', 'ai-sdlc-ci', '-o', 'name', '--ignore-not-found'] }}"
-  register: ai_sdlc_production_pipeline
-  changed_when: false
-  check_mode: false
-  failed_when: ai_sdlc_production_pipeline.rc != 0 or ai_sdlc_production_pipeline.stdout == ''
-
-- name: Prepare the push credential
-  ansible.builtin.include_tasks: credential.yml
-
-- name: Reconcile the delivery registry
-  ansible.builtin.include_tasks: registry.yml
-
-- name: Map the registry name on the production node
-  ansible.builtin.include_tasks: node.yml
-
-- name: Make the runtime base image present
-  ansible.builtin.include_tasks: base.yml
+- name: Bootstrap on OpenShift
+  ansible.builtin.include_tasks: openshift.yml
+  when: ai_sdlc_production_platform == 'openshift'
 
 - name: Create the production namespace
   ansible.builtin.include_tasks: namespace.yml
