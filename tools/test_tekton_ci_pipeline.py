@@ -490,6 +490,38 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, (label, result.stderr))
                 self.assertIn('sidecar stopped', result.stderr, label)
 
+    def test_selected_sidecar_execs_its_service(self):
+        # The nop-image guard must not weaken a normal start: with the service
+        # binary on PATH, the selected branch execs it with the reviewed
+        # loopback arguments (the stub's own exit status comes back, not the
+        # guard's exit 0).
+        services = {'postgres': 'docker-entrypoint.sh', 'mongodb': 'mongod'}
+        sidecars = [(name, s) for name, task in by_kind('Task').items() for s in task['spec'].get('sidecars', [])]
+        self.assertEqual({s['name'] for _, s in sidecars}, set(services))
+        with tempfile.TemporaryDirectory() as directory:
+            stubs = Path(directory, 'bin')
+            stubs.mkdir()
+            record = Path(directory, 'args')
+            for binary in services.values():
+                stub = stubs / binary
+                stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" > "$RECORD"\nexit 7\n')
+                stub.chmod(0o755)
+            for task, sidecar in sidecars:
+                label = task + '/' + sidecar['name']
+                record.unlink(missing_ok=True)
+                result = execute(sidecar['script'], {'SERVICES': 'a,' + sidecar['name'] + ',b', 'RECORD': str(record)},
+                                 path_prefix=str(stubs) + ':')
+                self.assertEqual(result.returncode, 7, (label, result.stderr))
+                self.assertNotIn('sidecar stopped', result.stderr, label)
+                argv = record.read_text().splitlines()
+                self.assertEqual(Path(argv[0]).name, services[sidecar['name']], label)
+                self.assertTrue(any('127.0.0.1' in a for a in argv[1:]), (label, argv))
+                if sidecar['name'] == 'postgres':
+                    self.assertEqual(argv[1:3], ['postgres', '-c'], label)
+                    self.assertIn('listen_addresses=127.0.0.1', argv, label)
+                else:
+                    self.assertEqual(argv[1:3], ['--bind_ip', '127.0.0.1'], label)
+
 
 class ScriptTests(unittest.TestCase):
     """Run the reviewed scripts locally against input checks, stubs and synthetic reports."""

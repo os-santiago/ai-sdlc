@@ -85,9 +85,12 @@ class DesiredStateTests(unittest.TestCase):
         config = json.loads((tekton.DESIRED / 'configuration.json').read_text())
         for key, value in (('set-security-context', 'false'),
                            ('set-security-context-read-only-root-filesystem', 'false'),
-                           ('disable-inline-spec', 'pipelinerun')):
+                           ('disable-inline-spec', 'pipelinerun'),
+                           ('enable-kubernetes-sidecar', 'true'), ('enable-kubernetes-sidecar', None)):
             changed = copy.deepcopy(config)
             changed['configMaps']['tekton-pipelines/feature-flags'][key] = value
+            if value is None:
+                del changed['configMaps']['tekton-pipelines/feature-flags'][key]
             with tempfile.TemporaryDirectory() as directory, patch.object(tekton, 'DESIRED', Path(directory)):
                 (Path(directory) / 'configuration.json').write_text(json.dumps(changed))
                 with self.assertRaises(ValueError):
