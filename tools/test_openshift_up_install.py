@@ -58,6 +58,19 @@ def selects(selector, labels):
     return True
 
 
+def merge_patch(target, patch):
+    """RFC 7386 JSON merge patch, as the API server applies --type merge."""
+    if not isinstance(patch, dict):
+        return copy.deepcopy(patch)
+    result = copy.deepcopy(target) if isinstance(target, dict) else {}
+    for key, value in patch.items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = merge_patch(result.get(key), value)
+    return result
+
+
 def completed(stdout='', returncode=0, stderr=''):
     return SimpleNamespace(stdout=stdout, returncode=returncode, stderr=stderr)
 
@@ -258,14 +271,30 @@ class FakeCluster:
                 assert change['path'] == '/users'
                 item['users'] = change['value']
                 item['metadata']['resourceVersion'] = str(int(item['metadata']['resourceVersion']) + 1)
+            elif args[1] == up.KATA_CONFIG and getattr(self, 'fail_kata_patch', None):
+                return completed('', 1, self.fail_kata_patch)
             elif args[1] == up.KATA_CONFIG:
-                # A merge patch (null removes); the operator reconciles anew.
-                assert args[args.index('--type') + 1] == 'merge'
-                for key, value in patch_body['spec'].items():
-                    if value is None:
-                        item['spec'].pop(key, None)
-                    else:
-                        item['spec'][key] = value
+                # As the API server applies them; the operator reconciles anew.
+                kind = args[args.index('--type') + 1]
+                if kind == 'merge':
+                    merged = merge_patch(item, patch_body)
+                    item.clear()
+                    item.update(merged)
+                else:
+                    assert kind == 'json', kind
+                    for op in patch_body:
+                        *parents, last = op['path'].strip('/').split('/')
+                        target = item
+                        for part in parents:
+                            target = target[part]
+                        if op['op'] == 'remove':
+                            del target[last]
+                        elif op['op'] == 'replace':
+                            assert last in target, op
+                            target[last] = op['value']
+                        else:
+                            assert op['op'] == 'add', op
+                            target[last] = op['value']
                 item.pop('status', None)
             else:
                 item['spec'].update(patch_body['spec'])
@@ -566,7 +595,11 @@ class UpTests(Base):
                  ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'Exists', 'values': ['x']}]}},
                   'takes no values'),
                  ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'Gt'}]}}, 'must be In'),
-                 ({'mode': 'kata', 'poolSelector': {'matchLabels': {'bad key!': 'x'}}}, 'matchLabels'))
+                 ({'mode': 'kata', 'poolSelector': {'matchLabels': {'bad key!': 'x'}}}, 'matchLabels'),
+                 ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'Exists', 'values': False}]}},
+                  'values must be a list'),
+                 ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'DoesNotExist',
+                                                                          'values': ''}]}}, 'values must be a list'))
         for sandbox, message in cases:
             with self.subTest(message):
                 config = json.loads(self.write(operators={'sandbox': sandbox}).read_text())
@@ -574,6 +607,26 @@ class UpTests(Base):
                     config['install']['runtimeClass'] = 'ai-sdlc-offline'
                 with self.assertRaisesRegex(ValueError, message):
                     up.validate(config)
+
+    def test_pool_selector_schema_and_loader_agree(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        good = ({'matchLabels': {'example.com/kata': 'true'}},
+                {'matchExpressions': [{'key': 'a', 'operator': 'Exists', 'values': []}]},
+                {'matchLabels': {'a' * 253 + '/' + 'b' * 63: ''}})
+        bad = ({'matchLabels': {'bad key!': 'true'}}, {'matchLabels': {'a': 'bad value!'}},
+               {'matchExpressions': [{'key': 'a', 'operator': 'Exists', 'values': False}]},
+               {'matchExpressions': [{'key': 'bad key!', 'operator': 'Exists'}]})
+        for selector, accepted in [(g, True) for g in good] + [(b, False) for b in bad]:
+            with self.subTest(selector=selector):
+                config = json.loads(self.write(operators={'sandbox': {'mode': 'kata', 'poolSelector': selector}}).read_text())
+                schema_ok = jsonschema.Draft202012Validator(schema).is_valid(config)
+                try:
+                    up.validate(config)
+                    loader_ok = True
+                except ValueError:
+                    loader_ok = False
+                self.assertEqual((schema_ok, loader_ok), (accepted, accepted))
 
     def stuck_kata_config(self, owned):
         """A KataConfig created before #1178 (no pool selector): the
@@ -603,6 +656,24 @@ class UpTests(Base):
         self.assertEqual(report['kataConfig']['poolSelector'], {'from': None, 'to': up.kata_pool_selector({})})
         self.assertIn('reboots', self.stderr)
 
+    def test_a_stale_owned_selector_is_replaced_not_merged(self):
+        # A merge patch would keep matchLabels and AND it with the new
+        # expressions; the JSON patch replaces the whole selector.
+        fake = self.stuck_kata_config(owned=True)
+        fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec'] = {'kataConfigPoolSelector': {'matchLabels': {WORKER: ''}}}
+        code, _ = self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec']['kataConfigPoolSelector'],
+                         up.kata_pool_selector({}))
+        self.assertNotIn(KATA_LABEL, fake.find('nodes', 'master-0')['metadata']['labels'])
+
+    def test_a_failed_selector_patch_is_named(self):
+        fake = self.stuck_kata_config(owned=True)
+        fake.fail_kata_patch = 'Error from server (Forbidden): kataconfigs is forbidden'
+        with self.assertRaisesRegex(ValueError, 'Cannot change kataConfigPoolSelector of KataConfig cluster-kataconfig '
+                                                r'\(kubectl exit 1\): .*Forbidden'):
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+
     def test_an_owned_kataconfig_with_the_selector_and_stuck_nodes_is_refused(self):
         fake = self.stuck_kata_config(owned=True)
         kata = fake.find(up.KATA_CONFIG, 'cluster-kataconfig')
@@ -614,7 +685,7 @@ class UpTests(Base):
                                                 r'Nothing was changed'):
             self.main(['up', '--config', str(self.write())], fake, installer)
         self.assertEqual([c[0] for c in installer.calls], ['plan'])
-        self.assertFalse(any(m[0] in ('delete', 'patch') or m[1] == 'KataConfig' for m in fake.mutations))
+        self.assertEqual(fake.mutations, [])
 
     def test_the_six_node_beta_labels_only_workers(self):
         fake = FakeCluster(nodes=SIX_NODES)
@@ -644,14 +715,16 @@ class UpTests(Base):
                     'matchLabels': {'example.com/kata': 'true'}}}}))
                 with self.assertRaisesRegex(ValueError, 'matches no worker node.*operators.sandbox.poolSelector'):
                     self.main(['up', '--config', path], fake)
-                self.assertNotIn(('create', 'KataConfig', 'cluster-kataconfig'), fake.mutations)
+                self.assertEqual(fake.mutations, [])
 
     def test_a_foreign_kataconfig_with_stuck_nodes_is_refused_and_left_alone(self):
         fake, installer = self.stuck_kata_config(owned=False), Installer()
         with self.assertRaisesRegex(ValueError, r'up did not create it.*its owner sets spec.kataConfigPoolSelector'):
             self.main(['up', '--config', str(self.write())], fake, installer)
         self.assertEqual([c[0] for c in installer.calls], ['plan'])
-        self.assertFalse(any(m[1] == 'KataConfig' for m in fake.mutations if len(m) > 1))
+        # Refused before the Pipelines Subscription (absent here) or any
+        # other change: "Nothing was changed" holds.
+        self.assertEqual(fake.mutations, [])
 
     def test_a_rollout_in_progress_is_waited_for_not_refused(self):
         fake = self.stuck_kata_config(owned=True)

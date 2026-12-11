@@ -197,8 +197,12 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      checks creation only, and the operator adds or removes the `kata-oc`
      label on the next reconcile). So when a KataConfig up created has
      another selector (for example one created before the pool selector
-     existed), up changes it in place and warns: nodes that join or leave the
-     pool install or remove the runtime and reboot one at a time. A
+     existed), up replaces it in place with a JSON patch (a merge patch would
+     keep old `matchLabels` keys, which the API then ANDs with the new
+     selector) and warns: nodes that join or leave the pool install or remove
+     the runtime and reboot one at a time. The selector check and every
+     KataConfig refusal below run read-only before up creates any
+     Subscription, so a refusal changes nothing. A
      KataConfig up did not create is never changed: when it has nodes in
      `waitingToInstall` or `failedToInstall` and no rollout in progress, up
      refuses before changing anything, and its owner sets

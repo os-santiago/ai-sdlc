@@ -237,10 +237,13 @@ def _pool_selector(selector):
     for expression in expressions:
         _fields(expression, where + '.matchExpressions entry', ('key', 'operator'), ('values',))
         _string(expression['key'], where + '.matchExpressions key', _LABEL_KEY, 317)
-        operator, values = expression['operator'], expression.get('values')
+        operator, values = expression['operator'], expression.get('values', [])
+        # values, when present, is a list of label values (as the schema
+        # says), whatever the operator: false or a string never passes.
+        if not isinstance(values, list) or not all(isinstance(v, str) and _LABEL_VALUE.fullmatch(v) for v in values):
+            raise ValueError(where + '.matchExpressions values must be a list of label values')
         if operator in ('In', 'NotIn'):
-            if not isinstance(values, list) or not values or not all(
-                    isinstance(v, str) and _LABEL_VALUE.fullmatch(v) for v in values):
+            if not values:
                 raise ValueError(where + ': operator ' + operator + ' needs a non-empty values list of label values')
         elif operator in ('Exists', 'DoesNotExist'):
             if values:
@@ -1316,7 +1319,50 @@ def ensure_pipelines(cluster, config, cluster_uid, objects):
     return report
 
 
-def ensure_sandbox(cluster, config, cluster_uid, objects):
+def plan_kata(cluster, config, cluster_uid):
+    """Read-only, before any change (no Subscription is created first): the
+    KataConfig up creates or corrects, or a refusal. The selector is checked
+    against the nodes (desired_pool_selector); a present KataConfig with
+    stuck nodes whose selector up does not change is refused."""
+    selector, note = desired_pool_selector(cluster, config)
+    configs = cluster.get(KATA_CONFIG)
+    current = configs[0] if configs else None
+    owned = current is not None and is_up_owned(current, cluster_uid, config['cluster'])
+    current_selector = (current.get('spec') or {}).get('kataConfigPoolSelector') if current else None
+    action = 'create'
+    if current is not None:
+        action = 'patch' if owned and current_selector != selector else 'present'
+        if action == 'present':
+            refuse_stuck_kata_config(cluster, config, current, owned)
+    return {'selector': selector, 'note': note, 'current': current, 'owned': owned, 'currentSelector': current_selector,
+            'action': action}
+
+
+def patch_pool_selector(cluster, current, current_selector, selector):
+    """Replace (never merge: RFC 7386 would keep old matchLabels keys, which
+    the API then ANDs with the new ones) the KataConfig's selector with a
+    JSON patch."""
+    path = '/spec/kataConfigPoolSelector'
+    if selector is None:
+        operations = [{'op': 'remove', 'path': path}]
+    elif current_selector is None:
+        operations = [{'op': 'add', 'path': path, 'value': selector}]
+    else:
+        operations = [{'op': 'replace', 'path': path, 'value': selector}]
+    if not isinstance((current.get('spec')), dict):
+        operations = [{'op': 'add', 'path': '/spec', 'value': {} if selector is None
+                       else {'kataConfigPoolSelector': selector}}]
+    name = _meta(current)['name']
+    result = cluster.run(cluster.kubectl + ['patch', KATA_CONFIG, name, '--type', 'json', '-p',
+                                            json.dumps(operations, sort_keys=True)], capture_output=True, check=False)
+    if result.returncode != 0:
+        error = (result.stderr or '').strip().splitlines()
+        raise ValueError('Cannot change kataConfigPoolSelector of KataConfig ' + name + ' (kubectl exit %d): %s. Its nodes '
+                         'are unchanged; fix the cause and rerun up, or ./install.sh openshift down --config <file> '
+                         '--remove-operators and up again' % (result.returncode, error[-1] if error else 'no detail'))
+
+
+def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
     limits = timeouts(config)
     mode = config.get('operators', {}).get('sandbox', {'mode': 'existing'})['mode']
     name = runtime_class(config)
@@ -1343,8 +1389,11 @@ def ensure_sandbox(cluster, config, cluster_uid, objects):
         report['subscription'] = (record(as_subscription(target), 'present') if ours
                                   else ensure(cluster, SUBSCRIPTION, objects['sandboxSubscription'], cluster_uid))
     report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'])
-    configs = cluster.get(KATA_CONFIG)
-    selector, note = desired_pool_selector(cluster, config)
+    if kata_plan is None:
+        kata_plan = plan_kata(cluster, config, cluster_uid)
+    selector, note, current = kata_plan['selector'], kata_plan['note'], kata_plan['current']
+    owned, current_selector = kata_plan['owned'], kata_plan['currentSelector']
+    configs = [current] if current is not None else []
     if note:
         report['poolSelector'] = note
     kata_config = objects['kataConfig']
@@ -1352,9 +1401,7 @@ def ensure_sandbox(cluster, config, cluster_uid, objects):
         kata_config['spec'].pop('kataConfigPoolSelector', None)
     else:
         kata_config['spec']['kataConfigPoolSelector'] = selector
-    owned = bool(configs) and is_up_owned(configs[0], cluster_uid, config['cluster'])
-    current_selector = (configs[0].get('spec') or {}).get('kataConfigPoolSelector') if configs else None
-    if configs and owned and current_selector != selector:
+    if kata_plan['action'] == 'patch':
         # The 1.13 KataConfig accepts a changed selector (its webhook checks
         # creation only) and the operator relabels the workers on its next
         # reconcile, so up corrects the selector of the KataConfig it created.
@@ -1362,13 +1409,9 @@ def ensure_sandbox(cluster, config, cluster_uid, objects):
               + json.dumps(current_selector, sort_keys=True) + ' to ' + json.dumps(selector, sort_keys=True) + ': nodes '
               'that join or leave the kata pool install or remove the runtime, and the Machine Config Operator reboots '
               'them one at a time.', file=sys.stderr)
-        cluster.run(cluster.kubectl + ['patch', KATA_CONFIG, _meta(configs[0])['name'], '--type', 'merge', '-p',
-                                       json.dumps({'spec': {'kataConfigPoolSelector': selector}}, sort_keys=True)],
-                    capture_output=True)
+        patch_pool_selector(cluster, current, current_selector, selector)
         report['kataConfig'] = dict(record(kata_config, 'patched'), poolSelector={'from': current_selector, 'to': selector})
     else:
-        if configs:
-            refuse_stuck_kata_config(cluster, config, configs[0], owned)
         report['kataConfig'] = ensure(cluster, KATA_CONFIG, kata_config, cluster_uid,
                                       existing=configs[0] if configs else None)
         if configs and not owned and current_selector != selector:
@@ -1712,11 +1755,14 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
     planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
+    # Planned (and refused) before any Subscription, so a refusal changes nothing.
+    kata_plan = (plan_kata(cluster, config, cluster_uid)
+                 if config.get('operators', {}).get('sandbox', {}).get('mode') == 'kata' else None)
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
         report['openshiftPipelines'] = ensure_pipelines(cluster, config, cluster_uid, objects)
-    report['sandbox'] = ensure_sandbox(cluster, config, cluster_uid, objects)
+    report['sandbox'] = ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan)
     registry = ensure_image_registry(cluster, config)
     if registry is not None:
         report['imageRegistry'] = registry

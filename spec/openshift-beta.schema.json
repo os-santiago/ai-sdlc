@@ -100,9 +100,13 @@
               "properties": {
                 "matchLabels": {
                   "type": "object",
+                  "propertyNames": {
+                    "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+                    "maxLength": 317
+                  },
                   "additionalProperties": {
                     "type": "string",
-                    "maxLength": 63
+                    "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
                   }
                 },
                 "matchExpressions": {
@@ -117,7 +121,7 @@
                     "properties": {
                       "key": {
                         "type": "string",
-                        "minLength": 1,
+                        "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
                         "maxLength": 317
                       },
                       "operator": {
@@ -132,7 +136,7 @@
                         "type": "array",
                         "items": {
                           "type": "string",
-                          "maxLength": 63
+                          "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
                         }
                       }
                     }
