@@ -30,28 +30,20 @@
         fail_msg: Cannot read the head of {{ ai_sdlc_production_repository }} {{ ai_sdlc_production_base_branch }}.
         quiet: true
 
+# On OpenShift the run targets the installation's integrated registry
+# (--delivery-registry internal) and restricted-v2 pods.
 - name: Run ai-sdlc-maven-image for {{ ai_sdlc_production_module.name }}
   ansible.builtin.command:
-    argv:
-      - python3
-      - tools/tekton_ci_run.py
-      - maven-image
-      - --cluster
-      - "{{ ai_sdlc_cluster }}"
-      - --project
-      - "{{ ai_sdlc_production_project }}"
-      - --repository
-      - "{{ ai_sdlc_production_repository }}"
-      - --module
-      - "{{ ai_sdlc_production_module.name }}"
-      - --revision
-      - "{{ ai_sdlc_production_bootstrap_revision }}"
-      - --base-image
-      - "{{ ai_sdlc_production_base_image }}"
-      - --registry-address
-      - "{{ ai_sdlc_production_registry_address }}"
-      - --wait
-      - "{{ ai_sdlc_production_build_wait_seconds }}"
+    argv: >-
+      {{ ['python3', 'tools/tekton_ci_run.py', 'maven-image', '--cluster', ai_sdlc_cluster,
+          '--project', ai_sdlc_production_project, '--repository', ai_sdlc_production_repository,
+          '--module', ai_sdlc_production_module.name, '--revision', ai_sdlc_production_bootstrap_revision,
+          '--base-image', ai_sdlc_production_base_image, '--registry-address', ai_sdlc_production_registry_address,
+          '--wait', ai_sdlc_production_build_wait_seconds | string]
+         + (['--platform', 'openshift', '--delivery-registry', 'internal', '--delivery-namespace', ai_sdlc_production_namespace]
+            if ai_sdlc_production_platform == 'openshift' else [])
+         + (['--runtime-class', ai_sdlc_production_runtime_class]
+            if ai_sdlc_production_platform == 'openshift' and ai_sdlc_production_runtime_class != '' else []) }}
     chdir: "{{ ai_sdlc_run_dir }}"
   environment: "{{ ai_sdlc_environment }}"
   register: ai_sdlc_production_build
@@ -70,7 +62,7 @@
     quiet: true
   vars:
     ai_sdlc_production_module_pattern: >-
-      ^{{ (ai_sdlc_production_registry_host + ':5000/' + ai_sdlc_production_module.name) | regex_escape }}@sha256:[0-9a-f]{64}$
+      ^{{ (ai_sdlc_production_image_registry + '/' + ai_sdlc_production_module.name) | regex_escape }}@sha256:[0-9a-f]{64}$
 
 - name: Report the bootstrap image of {{ ai_sdlc_production_module.name }}
   ansible.builtin.debug:

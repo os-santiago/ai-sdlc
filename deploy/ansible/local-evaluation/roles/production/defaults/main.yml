@@ -93,3 +93,37 @@ ai_sdlc_production_route_ca_file: ""
 # route only: the namespace of the delivery controller, whose in-cluster
 # smoke checks and soak reach the application on its port.
 ai_sdlc_production_controller_namespace: ai-sdlc-runtime
+
+# Where the role runs (docs/operations/openshift.md#production-bootstrap):
+# - kind (default): everything above, unchanged;
+# - openshift: an installation of ./install.sh local --platform openshift
+#   with --delivery --delivery-registry internal (its openshift-ownership.json
+#   record and kubeconfig copy). Images live in the OpenShift integrated
+#   registry under the production namespace
+#   (image-registry.openshift-image-registry.svc:5000/<namespace>): no zot,
+#   push credential, containerd mapping or production node. Pods set no fixed
+#   UID, GID or fsGroup (restricted-v2 assigns the namespace's), the database
+#   image supports an arbitrary UID, and exposure must be route.
+ai_sdlc_production_platform: kind
+# openshift only: the PostgreSQL image, the upstream Debian variant, whose
+# entrypoint runs initdb as an arbitrary UID through nss_wrapper (the Alpine
+# variant has no nss_wrapper and needs UID 70). Same environment, probes and
+# mounts as the kind image.
+ai_sdlc_production_openshift_postgres_image: docker.io/library/postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+# openshift only: how this host reaches the integrated registry to seed the
+# base image. Empty: a kubectl port-forward to service/image-registry in
+# openshift-image-registry on the loopback interface (the hop inside the
+# API server tunnel skips TLS verification: the registry certificate names
+# the Service, not 127.0.0.1). Otherwise the registry's exposed route host
+# (oc get route default-route -n openshift-image-registry), verified against
+# the host's trust store or ai_sdlc_production_route_ca_file.
+ai_sdlc_production_image_registry_endpoint: ""
+# openshift only: the installation's --runtime-class for the image build's
+# sandboxed step (for example kata); empty: tools/tekton_ci_run.py's default.
+ai_sdlc_production_runtime_class: ""
+# openshift only: a project manifest (JSON) whose delivery section the role
+# rewrites for the integrated registry: delivery.registry and
+# delivery.baseImage point at the seeded base by digest and modules[].nodePort
+# is dropped (Routes, not node ports). Written to
+# <state>/production/project-manifest.openshift.json; empty: no manifest.
+ai_sdlc_production_project_manifest: ""

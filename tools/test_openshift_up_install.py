@@ -1415,5 +1415,153 @@ class DispatchTests(unittest.TestCase):
         run.assert_not_called()
 
 
+
+class ProductionBootstrapTests(Base):
+    """production.bootstrap: up runs the production role on OpenShift (#1165)."""
+
+    BOOTSTRAP = {'exposure': 'route', 'appsDomain': 'apps.example.net',
+                 'bootstrap': {'imageRegistryEndpoint': 'default-route-openshift-image-registry.apps.example.net',
+                               'routeCAFile': 'router-ca.pem', 'revision': 'a' * 40}}
+
+    def setUp(self):
+        super().setUp()
+        (self.dir / 'router-ca.pem').write_text('placeholder\n')
+        (self.dir / 'manifest.json').write_text(json.dumps({'version': 1, 'delivery': {'namespace': 'ai-sdlc-production'}}))
+
+    def test_schema_and_loader_agree_on_the_bootstrap(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        self.assertEqual(set(schema['properties']['production']['properties']['bootstrap']['properties']),
+                         set(up.PRODUCTION_BOOTSTRAP_FIELDS))
+        base = json.loads(EXAMPLE.read_text())
+        for production in (self.BOOTSTRAP, {'exposure': 'route', 'bootstrap': {}}):
+            config = dict(base, production=production)
+            jsonschema.validate(config, schema)
+            up.validate(config)
+        for name, production in {'nodeport': {'exposure': 'nodeport', 'bootstrap': {}},
+                                 'unknown field': {'exposure': 'route', 'bootstrap': {'token': 'x'}},
+                                 'endpoint scheme': {'exposure': 'route', 'bootstrap': {'imageRegistryEndpoint': 'https://r.example'}},
+                                 'short revision': {'exposure': 'route', 'bootstrap': {'revision': 'main'}}}.items():
+            with self.subTest(name):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(dict(base, production=production), schema)
+                with self.assertRaises(ValueError):
+                    up.validate(dict(base, production=production))
+        # The role needs the image pipeline and the delivery pusher of the internal registry.
+        # (install.delivery itself requires install.tektonCI.)
+        for change in ({'delivery': False, 'deliveryRegistry': None},
+                       {'deliveryRegistry': {'mode': 'zot'}}):
+            config = copy.deepcopy(dict(base, production=self.BOOTSTRAP))
+            config['install'].update(change)
+            config['install'] = {k: v for k, v in config['install'].items() if v is not None}
+            with self.subTest(change), self.assertRaisesRegex(ValueError, 'production.bootstrap requires install.tektonCI'):
+                up.validate(config)
+
+    def test_plan_names_the_role_run_after_the_installer(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write(production=self.BOOTSTRAP)), '--plan'], runner=None, installer=None)
+        plan = json.loads(out.getvalue())['production']
+        run = plan['bootstrap']['run']
+        self.assertEqual(run[:2], ['ansible-playbook', str(up.PRODUCTION_PLAYBOOK)])
+        values = json.loads(run[run.index('-e') + 1])
+        self.assertEqual(values, {
+            'ai_sdlc_cluster': 'ai-sdlc-beta', 'ai_sdlc_production_platform': 'openshift',
+            'ai_sdlc_production_exposure': 'route', 'ai_sdlc_production_namespace': 'ai-sdlc-production',
+            'ai_sdlc_production_apps_domain': 'apps.example.net', 'ai_sdlc_production_runtime_class': 'kata',
+            'ai_sdlc_production_project_manifest': str((self.dir / 'manifest.json').resolve()),
+            'ai_sdlc_production_image_registry_endpoint': 'default-route-openshift-image-registry.apps.example.net',
+            'ai_sdlc_production_route_ca_file': str((self.dir / 'router-ca.pem').resolve()),
+            'ai_sdlc_production_revision': 'a' * 40})
+        self.assertEqual(plan['bootstrap']['projectManifest'],
+                         str(install.state_dir('ai-sdlc-beta') / 'production/project-manifest.openshift.json'))
+        self.assertTrue(up.PRODUCTION_PLAYBOOK.is_file())
+
+    def bootstrap_up(self, returncode=0, variant=None):
+        calls = []
+
+        def bootstrapper(argv):
+            calls.append(argv)
+            if variant is not None:
+                path = install.state_dir('ai-sdlc-beta') / 'production/project-manifest.openshift.json'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(variant))
+            return completed(returncode=returncode)
+
+        fake, installer = registry_cluster(), Installer()
+        with patch.object(up, 'run_production_bootstrap', side_effect=bootstrapper):
+            code, out = self.main(['up', '--config', str(self.write(production=self.BOOTSTRAP))], fake, installer)
+        return code, out, calls, installer
+
+    def test_up_runs_the_role_after_the_installer_and_names_the_manifest_to_install(self):
+        seeded = {'version': 1, 'delivery': {'namespace': 'ai-sdlc-production', 'baseImage': 'x'}}
+        code, out, calls, installer = self.bootstrap_up(variant=seeded)
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ['ansible-playbook', str(up.PRODUCTION_PLAYBOOK)])
+        report = json.loads(out)['productionBootstrap']
+        self.assertIn('set install.projectManifest to ', report['next'])
+        # Once the installed manifest is the variant, nothing is left to do.
+        (self.dir / 'manifest.json').write_text(json.dumps(seeded))
+        code, out, calls, _ = self.bootstrap_up(variant=seeded)
+        self.assertEqual(code, 0)
+        self.assertNotIn('next', json.loads(out)['productionBootstrap'])
+
+    def test_following_the_next_step_converges(self):
+        """up -> set install.projectManifest to the variant -> up: the role
+        (here, the real manifest tool as the role calls it) reads and writes
+        the same file, and nothing is left to do; a new seeded digest asks
+        for one more up."""
+        import openshift_production_manifest
+        example = json.loads((install.ROOT / 'examples/quarkus-super-heroes-rest-villains.project.json').read_text())
+        (self.dir / 'manifest.json').write_text(json.dumps(example))
+        registry = 'image-registry.openshift-image-registry.svc:5000/ai-sdlc-production'
+        digests = ['a' * 64]
+
+        def role(argv):
+            values = json.loads(argv[argv.index('-e') + 1])
+            variant = install.state_dir('ai-sdlc-beta') / 'production/project-manifest.openshift.json'
+            variant.parent.mkdir(parents=True, exist_ok=True)
+            with redirect_stdout(io.StringIO()):
+                code = openshift_production_manifest.main(
+                    ['--manifest', values['ai_sdlc_production_project_manifest'], '--namespace', values['ai_sdlc_production_namespace'],
+                     '--base-image', registry + '/superheroes-jvm-base@sha256:' + digests[-1], '--output', str(variant)])
+            return completed(returncode=code)
+
+        def run(**install_changes):
+            production = dict(self.BOOTSTRAP)
+            with patch.object(up, 'run_production_bootstrap', side_effect=role):
+                code, out = self.main(['up', '--config', str(self.write(production=production, install=install_changes))],
+                                      registry_cluster(), Installer())
+            self.assertEqual(code, 0, self.stderr)
+            return json.loads(out)['productionBootstrap']
+
+        first = run()
+        variant = first['projectManifest']
+        self.assertIn('set install.projectManifest to ' + variant, first['next'])
+        self.assertNotIn('next', run(projectManifest=variant), 'the variant is installed and current')
+        self.assertNotIn('next', run(projectManifest=variant), 'idempotent')
+        digests.append('b' * 64)
+        changed = run(projectManifest=variant)
+        self.assertIn('rerun up', changed['next'])
+        self.assertNotIn('next', run(projectManifest=variant))
+        self.assertTrue(json.loads(Path(variant).read_text())['delivery']['baseImage'].endswith('b' * 64))
+
+    def test_a_failed_role_run_fails_up_after_the_installer(self):
+        with self.assertRaisesRegex(ValueError, 'production bootstrap .* failed .exit 2.'):
+            self.bootstrap_up(returncode=2)
+
+    def test_without_bootstrap_up_never_runs_the_role(self):
+        with patch.object(up, 'run_production_bootstrap') as run:
+            code, out = self.main(['up', '--config', str(self.write())], registry_cluster(), Installer())
+        self.assertEqual(code, 0)
+        run.assert_not_called()
+        self.assertNotIn('productionBootstrap', json.loads(out))
+
+    def test_a_missing_ansible_playbook_is_named(self):
+        with patch.object(up.shutil, 'which', return_value=None), self.assertRaisesRegex(ValueError, 'ansible-playbook on PATH'):
+            up.run_production_bootstrap(['ansible-playbook', 'production.yml'])
+
 if __name__ == '__main__':
     unittest.main()

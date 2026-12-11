@@ -5,8 +5,11 @@
    pinned by digest, restricted Pod Security, the production node, a NodePort
    (or, with ai_sdlc_production_exposure route, a ClusterIP Service behind an
    OpenShift Route with edge TLS), and a database reachable only from its
-   application. #}
+   application. With ai_sdlc_production_platform openshift: no production
+   node, no fixed UID, GID or fsGroup (restricted-v2 assigns the
+   namespace's) and a database image that runs as an arbitrary UID. #}
 {% set m = ai_sdlc_production_module %}
+{% set kind = ai_sdlc_production_platform == 'kind' %}
 {% set db = m.database_service %}
 {% set ns = ai_sdlc_production_namespace %}
 apiVersion: v1
@@ -53,18 +56,22 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+{% if kind %}
       nodeSelector:
         kubernetes.io/hostname: {{ ai_sdlc_production_node_name }}
+{% endif %}
       securityContext:
         runAsNonRoot: true
+{% if kind %}
         runAsUser: 70
         runAsGroup: 70
         fsGroup: 70
+{% endif %}
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: postgres
-          image: {{ ai_sdlc_production_postgres_image }}
+          image: {{ ai_sdlc_production_postgres_image if kind else ai_sdlc_production_openshift_postgres_image }}
           imagePullPolicy: IfNotPresent
           env:
             - name: POSTGRES_DB
@@ -192,11 +199,15 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 10
+{% if kind %}
       nodeSelector:
         kubernetes.io/hostname: {{ ai_sdlc_production_node_name }}
+{% endif %}
       securityContext:
         runAsNonRoot: true
+{% if kind %}
         runAsUser: 185
+{% endif %}
         seccompProfile:
           type: RuntimeDefault
       containers:

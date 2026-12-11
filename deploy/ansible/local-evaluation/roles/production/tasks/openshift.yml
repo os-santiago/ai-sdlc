@@ -1,0 +1,101 @@
+---
+# OpenShift: the installation that ./install.sh local --platform openshift
+# recorded (cluster name, context and cluster UID in
+# <state>/openshift-ownership.json, beside its kubeconfig copy), the image
+# pipeline and the delivery pusher of --delivery-registry internal, then the
+# runtime base image seeded into the integrated registry and, optionally, the
+# project manifest that names it. No zot, push credential, containerd
+# mapping or production node.
+- name: Read the OpenShift installation record
+  ansible.builtin.slurp:
+    src: "{{ ai_sdlc_state_dir }}/openshift-ownership.json"
+  register: ai_sdlc_production_openshift_record_raw
+  failed_when: false
+
+- name: Record the OpenShift installation
+  ansible.builtin.set_fact:
+    ai_sdlc_production_openshift_record: >-
+      {{ (ai_sdlc_production_openshift_record_raw.content | b64decode | from_json)
+         if ai_sdlc_production_openshift_record_raw.content is defined else {} }}
+
+- name: Require the OpenShift installation record of this cluster
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_production_openshift_record.cluster | default('') == ai_sdlc_cluster
+      - ai_sdlc_production_openshift_record.platform | default('') == 'openshift'
+      - ai_sdlc_production_openshift_record.context | default('') is match('^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,252}$')
+      - ai_sdlc_production_openshift_record.clusterUID | default('') != ''
+    fail_msg: >-
+      {{ ai_sdlc_state_dir }}/openshift-ownership.json is missing or is not the OpenShift installation of
+      {{ ai_sdlc_cluster }}; install it with ./install.sh local --platform openshift (or openshift up) first.
+    quiet: true
+
+# The context the installer recorded, never the kind default.
+- name: Bind kubectl to the recorded context
+  ansible.builtin.set_fact:
+    ai_sdlc_kube_context: "{{ ai_sdlc_production_openshift_record.context }}"
+    ai_sdlc_kubectl: >-
+      {{ [ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_production_openshift_record.context,
+          '--request-timeout=30s'] }}
+
+- name: Read the live cluster identity
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'] }}"
+  register: ai_sdlc_production_openshift_uid
+  changed_when: false
+  check_mode: false
+
+- name: Refuse a cluster other than the recorded one
+  ansible.builtin.assert:
+    that: ai_sdlc_production_openshift_uid.stdout == ai_sdlc_production_openshift_record.clusterUID
+    fail_msg: "{{ ai_sdlc_cluster }} is not the cluster its OpenShift installation record names; refusing to touch it."
+    quiet: true
+
+- name: Check the image pipeline
+  ansible.builtin.include_tasks: pipeline.yml
+
+# The chart creates it with --delivery-registry internal and binds it to
+# system:image-builder in the production namespace.
+- name: Require the delivery pusher
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['get', 'serviceaccount', 'ai-sdlc-delivery-pusher', '-n', 'ai-sdlc-ci', '-o', 'name',
+                            '--ignore-not-found'] }}
+  register: ai_sdlc_production_pusher
+  changed_when: false
+  check_mode: false
+  failed_when: ai_sdlc_production_pusher.rc != 0 or ai_sdlc_production_pusher.stdout == ''
+
+- name: Create the production state directory
+  ansible.builtin.file:
+    path: "{{ ai_sdlc_production_state_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Seed the runtime base image
+  ansible.builtin.include_tasks: openshift-base.yml
+
+- name: Write the project manifest for the integrated registry
+  ansible.builtin.command:
+    argv:
+      - python3
+      - tools/openshift_production_manifest.py
+      - --manifest
+      - "{{ ai_sdlc_production_project_manifest }}"
+      - --namespace
+      - "{{ ai_sdlc_production_namespace }}"
+      - --base-image
+      - "{{ ai_sdlc_production_base_image }}"
+      - --output
+      - "{{ ai_sdlc_production_state_dir }}/project-manifest.openshift.json"
+    chdir: "{{ ai_sdlc_run_dir }}"
+  register: ai_sdlc_production_manifest_written
+  changed_when: (ai_sdlc_production_manifest_written.stdout | from_json).changed
+  when: ai_sdlc_production_project_manifest != ''
+
+- name: Report the project manifest
+  ansible.builtin.debug:
+    msg: >-
+      {{ ai_sdlc_production_state_dir }}/project-manifest.openshift.json: install it with --project-manifest
+      (delivery.registry {{ ai_sdlc_production_image_registry }}, baseImage {{ ai_sdlc_production_base_image }})
+  when: ai_sdlc_production_project_manifest != ''

@@ -1,5 +1,5 @@
 """One stub for the host tools the playbooks call (podman, kind, kubectl,
-systemctl, gh, rm, python3, htpasswd), selected by its file name.
+systemctl, gh, rm, python3, htpasswd, skopeo), selected by its file name.
 
 The test copies this file under each tool name with an absolute interpreter
 line. STUB_SCENARIO names a JSON file describing the fake host; every call
@@ -8,8 +8,9 @@ rm and python3 pass through to the real tools after logging, except for
 python3 tools/dependency_cache_install.py and tools/tekton_ci_run.py, which the
 scenario answers. gh repo view finds the repositories listed in the scenario's
 repos. The production role's calls (kubectl diff/apply/create/rollout/
-port-forward, podman exec/build/login/push, htpasswd) record what they
-receive in the scenario, so a second run sees the first run's effects.
+port-forward, podman exec/build/login/push, htpasswd; on OpenShift kubectl
+create token and skopeo login/inspect/copy) record what they receive in the
+scenario, so a second run sees the first run's effects.
 """
 import json
 import os
@@ -111,6 +112,13 @@ def production_kubectl(s, rest):
         if key in s.get('secrets', {}):
             # The table view, with the credential revision label column (-L).
             print(rest[2] + '   Opaque   1   1m   ' + s.get('secretLabels', {}).get(key, ''))
+    elif rest[:2] == ['get', 'serviceaccount']:
+        print('serviceaccount/' + rest[2] if rest[2] in s.get('serviceAccounts', []) else '')
+    elif rest[:2] == ['create', 'token']:
+        # A TokenRequest: the token goes to standard output only.
+        if rest[2] not in s.get('serviceAccounts', []):
+            sys.exit(1)
+        print(s['token'])
     elif rest[:2] == ['get', 'deployment']:
         print(s.get('deployments', {}).get(rest[2], ''), end='')
     elif rest[:2] == ['get', 'route.route.openshift.io']:
@@ -146,6 +154,26 @@ def production_kubectl(s, rest):
     else:
         return False
     return True
+
+
+def skopeo(s):
+    """skopeo against the integrated registry: login reads the token on
+    standard input; copy makes the registry serve the copied digest (or the
+    scenario's copyDigest); inspect prints what it serves."""
+    if ARGS[:1] == ['login']:
+        log(sys.stdin.read())
+        return
+    log()
+    if ARGS[:1] == ['copy']:
+        s.setdefault('copies', []).append(ARGS)
+        s['servedBase'] = s.get('copyDigest', s['pushDigest'])
+        save(s)
+    elif ARGS[:1] == ['inspect']:
+        if not s.get('servedBase'):
+            sys.exit(1)
+        print(s['servedBase'])
+    else:
+        sys.exit(2)
 
 
 def kind(s):
@@ -252,8 +280,10 @@ def python3(s):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, 'w') as handle:
                     handle.write(content)
+        registry = ('image-registry.openshift-image-registry.svc:5000/' + option('--delivery-namespace')
+                    if option('--delivery-registry') == 'internal' else 'registry.ai-sdlc-delivery.svc.cluster.local:5000')
         print(json.dumps({'passed': s.get('buildPasses', True), 'commit': option('--revision'),
-                          'image': 'registry.ai-sdlc-delivery.svc.cluster.local:5000/' + s.get('imageModule', module) + '@' + digest}))
+                          'image': registry + '/' + s.get('imageModule', module) + '@' + digest}))
         sys.exit(s.get('buildExit', 0 if s.get('buildPasses', True) else 1))
         return
     if ARGS[:1] != ['tools/dependency_cache_install.py']:
@@ -273,11 +303,12 @@ def main():
         os.execv(sys.executable, [sys.executable] + ARGS)
     # Calls that read standard input log it themselves, once.
     reads_stdin = ((TOOL == 'kubectl' and '-' in ARGS)
-                   or (TOOL == 'podman' and (ARGS[:1] == ['login'] or (ARGS[:1] == ['exec'] and 'sh' in ARGS))))
+                   or (TOOL == 'podman' and (ARGS[:1] == ['login'] or (ARGS[:1] == ['exec'] and 'sh' in ARGS)))
+                   or TOOL == 'skopeo')
     if not reads_stdin and (TOOL != 'kubectl' or ARGS[:1] != ['exec'] or '-c' in ARGS):
         log()
     {'podman': podman, 'kind': kind, 'kubectl': kubectl, 'systemctl': systemctl, 'gh': gh,
-     'python3': python3, 'htpasswd': htpasswd}[TOOL](load())
+     'python3': python3, 'htpasswd': htpasswd, 'skopeo': skopeo}[TOOL](load())
 
 
 if __name__ == '__main__':

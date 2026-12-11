@@ -25,7 +25,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[2]
-TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3', 'htpasswd')
+TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3', 'htpasswd', 'skopeo')
 CLUSTER = 'stub-test'
 REPOSITORY = 'Example/App'
 TEKTON_CLAIM = 'ai-sdlc-ci-maven-cache-' + hashlib.sha256(REPOSITORY.lower().encode()).hexdigest()[:16]
@@ -1146,6 +1146,17 @@ class PlaybookGuards(unittest.TestCase):
             labels = objects[('Deployment', 'ai-sdlc-production', db)]['spec']['template']['metadata']['labels']
             self.assertEqual(labels['app.kubernetes.io/name'], db, 'the policy selects the database pods')
         self.assertEqual(len(policies), 7, sorted(policies))
+        # kind keeps the fixed identities and the production node (the OpenShift mode drops them).
+        for module, db in (('rest-villains', 'villains-db'), ('rest-heroes', 'heroes-db')):
+            database = objects[('Deployment', 'ai-sdlc-production', db)]['spec']['template']['spec']
+            self.assertEqual(database['securityContext'], {'runAsNonRoot': True, 'runAsUser': 70, 'runAsGroup': 70, 'fsGroup': 70,
+                                                           'seccompProfile': {'type': 'RuntimeDefault'}})
+            self.assertRegex(database['containers'][0]['image'], r'^docker\.io/library/postgres:18-alpine@sha256:')
+            application = objects[('Deployment', 'ai-sdlc-production', module)]['spec']['template']['spec']
+            self.assertEqual(application['securityContext'], {'runAsNonRoot': True, 'runAsUser': 185,
+                                                              'seccompProfile': {'type': 'RuntimeDefault'}})
+            for pod in (database, application):
+                self.assertEqual(pod['nodeSelector'], {'kubernetes.io/hostname': CLUSTER + '-control-plane'})
         for name in ('ai-sdlc-ci/ai-sdlc-registry-push', 'ai-sdlc-delivery/registry-htpasswd'):
             self.assertEqual(self.scenario['secretLabels'][name], credential['revision'], name)
         self.assertEqual(json.loads((self.state / 'production/base-image.json').read_text())['digest'], self.BASE_DIGEST)
@@ -1270,6 +1281,157 @@ class PlaybookGuards(unittest.TestCase):
         del values['ai_sdlc_production_modules'][0]['node_port']
         self.assertNotEqual(self.run_production(values), 0)
         self.assert_no_production_write()
+
+    # -- production on OpenShift ------------------------------------------
+
+    OPENSHIFT_REGISTRY = 'image-registry.openshift-image-registry.svc:5000/ai-sdlc-production'
+    TOKEN = 'stub-pusher-token-must-never-be-printed'
+
+    def openshift(self, **variables):
+        """An OpenShift installation record (and no kind marker), the delivery
+        pusher, the real manifest tool, and route exposure."""
+        (self.state / 'ownership.json').unlink()
+        (self.state / 'openshift-ownership.json').write_text(json.dumps(
+            {'cluster': CLUSTER, 'platform': 'openshift', 'context': 'admin', 'clusterUID': 'uid-1'}))
+        (self.source / 'tools').symlink_to(REPO / 'tools')
+        values = self.production(ai_sdlc_production_platform='openshift', ai_sdlc_production_exposure='route',
+                                 ai_sdlc_production_apps_domain='apps.example.test', ai_sdlc_production_runtime_class='kata',
+                                 ai_sdlc_production_project_manifest=str(REPO / 'examples/quarkus-super-heroes-rest-villains.project.json'))
+        values.update(variables)
+        if values['ai_sdlc_production_exposure'] == 'route':
+            for module in values['ai_sdlc_production_modules']:
+                del module['node_port']
+        del self.scenario['productionNode']
+        self.scenario.update({'serviceAccounts': ['ai-sdlc-delivery-pusher'], 'token': self.TOKEN,
+                              'routeHosts': {'rest-villains': 'rest-villains-ai-sdlc-production.apps.example.test'}})
+        return values
+
+    def assert_no_openshift_write(self):
+        self.assert_no_production_write()
+        self.assertEqual(self.scenario.get('copies', []), [])
+        self.assertEqual(self.called('kubectl', 'create'), [])
+
+    def test_production_openshift_seeds_the_base_and_renders_no_fixed_identity(self):
+        values = self.openshift()
+        objects = self.route_attempt(values)
+        # The token reaches only skopeo login, on standard input; never an argument or the output.
+        self.assertNotIn(self.TOKEN, self.output)
+        holders = [c for c in self.calls if c['stdin'] and self.TOKEN in c['stdin']]
+        self.assertEqual([(c['tool'], c['argv'][0]) for c in holders], [('skopeo', 'login')])
+        self.assertTrue(all(self.TOKEN not in ' '.join(c['argv']) for c in self.calls))
+        token = self.called('kubectl', '--kubeconfig')
+        token = [c for c in token if 'token' in c['argv']]
+        self.assertEqual(len(token), 1)
+        self.assertEqual(token[0]['argv'][token[0]['argv'].index('token'):],
+                         ['token', 'ai-sdlc-delivery-pusher', '-n', 'ai-sdlc-ci', '--duration', '600s'])
+        # Every kubectl call uses the recorded context, never kind-<cluster>.
+        contexts = {c['argv'][c['argv'].index('--context') + 1] for c in self.calls if c['tool'] == 'kubectl' and '--context' in c['argv']}
+        self.assertEqual(contexts, {'admin'})
+        # No kind step: no node mapping, zot, push credential or node pull.
+        self.assertEqual(self.called('podman', 'exec'), [])
+        self.assertEqual(self.called('htpasswd'), [])
+        self.assertEqual([c for c in self.calls if c['tool'] == 'kind' and c['argv'][:2] == ['get', 'clusters']], [])
+        self.assertFalse((self.state / 'production/registry-push.json').exists())
+        self.assertEqual(sorted(self.scenario['secrets']), ['ai-sdlc-production/rest-villains-database'])
+        applied = '\n'.join(self.kubectl_stdin('apply'))
+        self.assertNotIn('ai-sdlc-delivery', applied.replace('ai-sdlc-delivery-pusher', ''))
+        # The base: built once, written in Docker schema 2 to a local dir: copy (the integrated
+        # registry may refuse OCI manifests), copied with its digest preserved, then verified.
+        self.assertEqual(len(self.scenario['builds']), 1)
+        push = self.called('podman', 'push')[0]['argv']
+        self.assertIn('--format', push)
+        self.assertEqual(push[push.index('--format') + 1], 'v2s2')
+        self.assertRegex(push[-1], r'^dir:/.+/image$')
+        copies = self.scenario['copies']
+        self.assertEqual(len(copies), 1)
+        tag = push[-2].rsplit(':', 1)[1]
+        self.assertIn('--preserve-digests', copies[0])
+        self.assertIn('--dest-tls-verify=false', copies[0], 'the loopback port-forward hop')
+        self.assertEqual(copies[0][-2], push[-1])
+        self.assertEqual(copies[0][-1], 'docker://127.0.0.1:%d/ai-sdlc-production/superheroes-jvm-base:%s'
+                         % (self.scenario['registryPort'], tag))
+        forward = [c for c in self.calls if c['tool'] == 'kubectl' and 'port-forward' in c['argv']]
+        self.assertEqual(forward[0]['argv'][-3:], ['openshift-image-registry', 'service/image-registry', ':5000'])
+        base = self.OPENSHIFT_REGISTRY + '/superheroes-jvm-base@' + self.BASE_DIGEST
+        record = json.loads((self.state / 'production/base-image.json').read_text())
+        self.assertEqual((record['digest'], record['registry'], record['tag']), (self.BASE_DIGEST, self.OPENSHIFT_REGISTRY, tag))
+        # The bootstrap image run targets the integrated registry on restricted-v2.
+        build = self.scenario['imageBuilds'][0]
+        value = lambda flag: build[build.index(flag) + 1]
+        self.assertEqual((value('--base-image'), value('--registry-address'), value('--platform'), value('--delivery-registry'),
+                          value('--delivery-namespace'), value('--runtime-class')),
+                         (base, 'image-registry.openshift-image-registry.svc:5000', 'openshift', 'internal',
+                          'ai-sdlc-production', 'kata'))
+        # The project manifest names the integrated registry and the seeded base.
+        manifest = json.loads((self.state / 'production/project-manifest.openshift.json').read_text())
+        self.assertEqual((manifest['delivery']['registry'], manifest['delivery']['baseImage']), (self.OPENSHIFT_REGISTRY, base))
+        self.assertNotIn('nodePort', manifest['delivery']['modules'][0])
+        # The module: no fixed identity or node, the arbitrary-UID database image, the Route.
+        for name in ('rest-villains', 'villains-db'):
+            pod = objects[('Deployment', 'ai-sdlc-production', name)]['spec']['template']['spec']
+            self.assertEqual(pod['securityContext'], {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}}, name)
+            self.assertNotIn('nodeSelector', pod)
+            for container in pod['containers']:
+                self.assertEqual(container['securityContext'], {'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True,
+                                                                'capabilities': {'drop': ['ALL']}})
+        for word in ('runAsUser', 'runAsGroup', 'fsGroup', 'nodeSelector', 'NodePort', 'nodePort'):
+            self.assertNotIn(word, applied)
+        database = objects[('Deployment', 'ai-sdlc-production', 'villains-db')]['spec']['template']['spec']['containers'][0]
+        self.assertRegex(database['image'], r'^docker\.io/library/postgres:18-trixie@sha256:[0-9a-f]{64}$')
+        application = objects[('Deployment', 'ai-sdlc-production', 'rest-villains')]['spec']['template']['spec']['containers'][0]
+        self.assertEqual(application['image'], self.OPENSHIFT_REGISTRY + '/rest-villains@sha256:%064x' % 1)
+        self.assertEqual(objects[('Route', 'ai-sdlc-production', 'rest-villains')]['spec']['host'],
+                         'rest-villains-ai-sdlc-production.apps.example.test')
+        self.assertIn('https://rest-villains-ai-sdlc-production.apps.example.test/q/health/ready', self.output)
+
+        # A rerun keeps the base the registry still serves and the running image. It reads the
+        # variant itself as the source (install.projectManifest after up's next step) and
+        # leaves it unchanged.
+        variant = self.state / 'production/project-manifest.openshift.json'
+        written = variant.read_text()
+        values['ai_sdlc_production_project_manifest'] = str(variant)
+        self.scenario.update({'imageBuilds': [], 'builds': [], 'copies': [], 'deployments': {
+            'rest-villains': self.OPENSHIFT_REGISTRY + '/rest-villains@sha256:' + 'f' * 64}})
+        self.route_attempt(values)
+        self.assertEqual(variant.read_text(), written)
+        self.assertRegex(self.output, r'TASK \[production : Write the project manifest for the integrated registry\] \**\nok:')
+        self.assertEqual((self.scenario['builds'], self.scenario['copies'], self.scenario['imageBuilds']), ([], [], []))
+        self.assertEqual(len(self.called('skopeo', 'inspect')), 1, 'the served digest is checked')
+        self.assertNotIn(self.TOKEN, self.output)
+        self.assertIn('@sha256:' + 'f' * 64, self.kubectl_stdin('diff')[-1])
+
+    def test_production_openshift_refuses_a_base_the_registry_does_not_serve(self):
+        values = self.openshift()
+        self.scenario['copyDigest'] = 'sha256:' + '9' * 64
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('not the copied ' + self.BASE_DIGEST, self.output)
+        self.assertNotIn(self.TOKEN, self.output)
+        self.assertEqual(self.scenario.get('imageBuilds', []), [])
+        self.assertEqual(self.kubectl_stdin('apply') + self.kubectl_stdin('create'), [])
+
+    def test_production_openshift_refuses_before_any_change(self):
+        cases = (
+            (dict(ai_sdlc_production_exposure='nodeport'), None, 'Invalid production inputs'),
+            (dict(ai_sdlc_production_platform='crc'), None, 'Invalid production inputs'),
+            (dict(ai_sdlc_production_openshift_postgres_image='docker.io/library/postgres:18'), None, 'Invalid production inputs'),
+            (dict(ai_sdlc_production_image_registry_endpoint='https://registry.example'), None, 'Invalid production inputs'),
+            (dict(ai_sdlc_production_project_manifest='manifest.json'), None, 'Invalid production inputs'),
+            ({}, lambda: (self.state / 'openshift-ownership.json').unlink(), 'is not the OpenShift installation of'),
+            ({}, lambda: (self.state / 'openshift-ownership.json').write_text(json.dumps(
+                {'cluster': CLUSTER, 'platform': 'openshift', 'context': 'admin', 'clusterUID': 'uid-9'})),
+             'is not the cluster its OpenShift installation record names'),
+            ({}, lambda: self.scenario.update(serviceAccounts=[]), 'Require the delivery pusher'),
+            ({}, lambda: self.scenario.update(pipelines=[]), 'Require the image pipeline'),
+        )
+        for change, prepare, message in cases:
+            with self.subTest(change=change, message=message):
+                self.setUp()
+                values = self.openshift(**change)
+                if prepare:
+                    prepare()
+                self.assertNotEqual(self.run_production(values), 0)
+                self.assertIn(message, self.output)
+                self.assert_no_openshift_write()
 
     def test_production_refuses_check_mode(self):
         self.assertNotEqual(self.run_production(self.production(), check=True), 0)

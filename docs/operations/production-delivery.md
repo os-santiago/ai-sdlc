@@ -72,6 +72,10 @@ Adapted from each module's `deploy/k8s/java25-kubernetes.yml`:
   `ai_sdlc_production_exposure: route` renders a ClusterIP Service behind an
   edge-TLS Route per module instead, admitted only from the router and the
   delivery controller ([openshift.md](openshift.md#production-routes)).
+- **Platform.** kind by default. `ai_sdlc_production_platform: openshift`
+  replaces the zot registry, push credential, node mapping and fixed UIDs
+  with the integrated registry, a seeded base image and `restricted-v2`
+  identities ([openshift.md](openshift.md#production-bootstrap)).
 
 ### Bootstrap
 

@@ -429,7 +429,7 @@ def validate_production(config):
     if 'production' not in config:
         return
     production = config['production']
-    _fields(production, 'production', ('exposure',), ('appsDomain', 'linkModule'))
+    _fields(production, 'production', ('exposure',), ('appsDomain', 'linkModule', 'bootstrap'))
     if production['exposure'] not in PRODUCTION_EXPOSURES:
         raise ValueError('production.exposure must be route or nodeport')
     if 'appsDomain' in production:
@@ -442,6 +442,7 @@ def validate_production(config):
             raise ValueError('production.' + extra[0] + ' applies to exposure route only')
     if production.get('linkModule') and not config['install'].get('flowConsole'):
         raise ValueError('production.linkModule requires install.flowConsole')
+    validate_production_bootstrap(config)
 
 
 def validate_storage(config):
@@ -477,6 +478,119 @@ def production_role_vars(config):
     return values
 
 
+
+# --- production bootstrap (#1165) --------------------------------------------
+# production.bootstrap: up runs the production role on OpenShift
+# (deploy/ansible/local-evaluation/production.yml with
+# ai_sdlc_production_platform openshift) after the installer, which created
+# the delivery pusher and the image pipeline it needs. The role seeds the base
+# image into the integrated registry, writes the project manifest variant
+# that names it, and deploys and smoke-checks each module through its Route
+# (docs/operations/openshift.md#production-bootstrap).
+
+PRODUCTION_PLAYBOOK = install.ROOT / 'deploy/ansible/local-evaluation/production.yml'
+PRODUCTION_BOOTSTRAP_FIELDS = ('imageRegistryEndpoint', 'routeCAFile', 'revision')
+_REGISTRY_ENDPOINT = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[1-9][0-9]{0,4})?')
+_REVISION = re.compile(r'[0-9a-f]{40}')
+
+
+def validate_production_bootstrap(config):
+    bootstrap = config['production'].get('bootstrap')
+    if bootstrap is None:
+        return
+    _fields(bootstrap, 'production.bootstrap', (), PRODUCTION_BOOTSTRAP_FIELDS)
+    if 'imageRegistryEndpoint' in bootstrap:
+        _string(bootstrap['imageRegistryEndpoint'], 'production.bootstrap.imageRegistryEndpoint', _REGISTRY_ENDPOINT, 253)
+    if 'routeCAFile' in bootstrap:
+        _string(bootstrap['routeCAFile'], 'production.bootstrap.routeCAFile')
+    if 'revision' in bootstrap:
+        _string(bootstrap['revision'], 'production.bootstrap.revision', _REVISION, 40)
+    spec = config['install']
+    if config['production']['exposure'] != 'route':
+        raise ValueError('production.bootstrap requires production.exposure route')
+    if not (spec.get('tektonCI') and spec.get('delivery')) or (spec.get('deliveryRegistry') or {}).get('mode') != 'internal':
+        raise ValueError('production.bootstrap requires install.tektonCI, install.delivery and install.deliveryRegistry.mode '
+                         'internal (the image pipeline and the delivery pusher the role uses)')
+
+
+def production_manifest_variant(config):
+    return install.state_dir(config['cluster']) / 'production/project-manifest.openshift.json'
+
+
+def production_bootstrap_vars(config):
+    """The role's variables: the platform, the route exposure, the
+    installation's runtime class and the paths the file names."""
+    bootstrap = config['production']['bootstrap']
+    values = dict(production_role_vars(config), ai_sdlc_cluster=config['cluster'], ai_sdlc_production_platform='openshift',
+                  ai_sdlc_production_runtime_class=runtime_class(config))
+    if 'projectManifest' in config['install']:
+        values['ai_sdlc_production_project_manifest'] = config['install']['projectManifest']
+    for key, name in (('imageRegistryEndpoint', 'ai_sdlc_production_image_registry_endpoint'),
+                      ('routeCAFile', 'ai_sdlc_production_route_ca_file'), ('revision', 'ai_sdlc_production_revision')):
+        if key in bootstrap:
+            values[name] = bootstrap[key]
+    return values
+
+
+def production_bootstrap_argv(config):
+    return ['ansible-playbook', str(PRODUCTION_PLAYBOOK), '-e', json.dumps(production_bootstrap_vars(config), sort_keys=True)]
+
+
+def production_bootstrap_plan(config):
+    plan = {'bootstrap': {'after': 'installer', 'run': production_bootstrap_argv(config),
+                          'does': 'seeds the base image into the integrated registry, deploys each module and smoke-checks '
+                                  'it through its Route (docs/operations/openshift.md#production-bootstrap)'},
+            'note': 'up runs the production role after the installer (production.bootstrap)'}
+    if 'projectManifest' in config['install']:
+        plan['bootstrap']['projectManifest'] = str(production_manifest_variant(config))
+    return plan
+
+
+def run_production_bootstrap(argv):
+    """ansible-playbook from the playbook directory (its ansible.cfg); its
+    output streams through."""
+    if shutil.which(argv[0]) is None:
+        raise ValueError('production.bootstrap needs ansible-playbook on PATH: install the pinned Ansible '
+                         '(deploy/ansible/local-evaluation/requirements.txt)')
+    return subprocess.run(argv, cwd=str(PRODUCTION_PLAYBOOK.parent), text=True, check=False)
+
+
+def production_bootstrap(config, bootstrapper=None):
+    """Run the role; report the manifest variant and whether the installed
+    manifest already names the seeded base."""
+    bootstrap = config['production']['bootstrap']
+    if 'routeCAFile' in bootstrap and not Path(bootstrap['routeCAFile']).is_file():
+        raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
+    # What the installer just installed: the role may rewrite this very file
+    # (install.projectManifest naming the variant), so compare the variant
+    # with the content read before it runs.
+    installed = None
+    if 'projectManifest' in config['install']:
+        try:
+            installed = json.loads(Path(config['install']['projectManifest']).read_text())
+        except (OSError, ValueError):
+            raise ValueError('Cannot read install.projectManifest: ' + config['install']['projectManifest']) from None
+    result = (bootstrapper or run_production_bootstrap)(production_bootstrap_argv(config))
+    if result.returncode != 0:
+        raise ValueError('The production bootstrap (production.yml) failed (exit %d); the installation stays in place and '
+                         'up is idempotent: fix the cause above and rerun' % result.returncode)
+    report = {'roleVars': production_bootstrap_vars(config)}
+    if 'projectManifest' in config['install']:
+        variant = production_manifest_variant(config)
+        report['projectManifest'] = str(variant)
+        try:
+            seeded = json.loads(variant.read_text())
+        except (OSError, ValueError):
+            raise ValueError('Cannot read the project manifest variant the production role wrote: ' + str(variant)) from None
+        if installed != seeded and Path(config['install']['projectManifest']).resolve() == variant.resolve():
+            report['next'] = ('rerun up: the seeded base digest changed and ' + str(variant) + ' now names it, so the '
+                              'installation must install it')
+        elif installed != seeded:
+            report['next'] = ('set install.projectManifest to ' + str(variant) + ' and rerun up, so the delivery station '
+                              'builds on the seeded base image')
+    return report
+
+
 def load(path):
     """The validated configuration with every path resolved against the
     file's directory (and ~ expanded). Credential files are never opened."""
@@ -502,6 +616,8 @@ def load(path):
             resolved['install'][key] = str(resolve(config['install'][key]))
     if config['install'].get('images', 'auto') != 'auto':
         resolved['install']['images'] = str(resolve(config['install']['images']))
+    if 'routeCAFile' in config.get('production', {}).get('bootstrap', {}):
+        resolved['production']['bootstrap']['routeCAFile'] = str(resolve(config['production']['bootstrap']['routeCAFile']))
     return resolved
 
 
@@ -751,6 +867,8 @@ def production_plan(config):
     plan = {'exposure': production_exposure(config), 'roleVars': production_role_vars(config),
             'note': 'the installer does not run the production role: run deploy/ansible/local-evaluation/production.yml '
                     'with these variables (docs/operations/openshift.md#production-routes)'}
+    if 'bootstrap' in config['production']:
+        plan.update(production_bootstrap_plan(config))
     if production_exposure(config) == 'route' and config['install'].get('flowConsole'):
         plan['consoleLink'] = (config['install']['productionUrl'] + ' (install.productionUrl)' if 'productionUrl' in config['install']
                                else 'derived as --production-url from the admitted production Route '
@@ -1179,7 +1297,7 @@ def foreign_installation(cluster):
     return helm_release(cluster) is not None or cluster.get('namespace', RELEASE_NAMESPACE) is not None
 
 
-def up(config, cluster, installer=run_installer):
+def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
     require_files(config)
@@ -1209,6 +1327,8 @@ def up(config, cluster, installer=run_installer):
     if result.returncode != 0:
         raise ValueError('./install.sh local failed (exit %d); the prerequisites stay in place and up is idempotent: '
                          'fix the cause above and rerun' % result.returncode)
+    if 'bootstrap' in config.get('production', {}):
+        report['productionBootstrap'] = production_bootstrap(config, bootstrapper)
     report['console'] = console_report(cluster, config)
     if 'production' in config:
         found = production_routes(cluster, config) if production_exposure(config) == 'route' else ([], [], [])
