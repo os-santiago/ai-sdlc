@@ -1202,6 +1202,7 @@ def _main(argv, stack):
                                               **({'dependencyRefresh': True}
                                                  if repository_manager_install.refresh_allowed(repository_manager) else {}),
                                               **({'approval': delivery['approval']} if 'approval' in delivery else {}),
+                                              **({'runtimeClass': runtime_class} if runtime_class != 'ai-sdlc-offline' else {}),
                                               **delivery_registry.chart_values(registry_selection)}
                 # Local reads the API server addresses from the cluster
                 # (candidate.apiServerCIDRs); the preview needs a placeholder
@@ -1700,7 +1701,12 @@ def _main(argv, stack):
     if delivery:
         # Only with the option: default values, and so renders, are unchanged.
         # Values name the image only; the credential stays in its Secret.
-        public_values['delivery'] = {'enabled': True, 'digest': delivery_digest, **delivery_registry.chart_values(registry_selection)}
+        public_values['delivery'] = {'enabled': True, 'digest': delivery_digest, **delivery_registry.chart_values(registry_selection),
+                                     # The image pipeline's build-test runs in the
+                                     # class the CI admission policy admits: the
+                                     # installation's (#1172); kind keeps the
+                                     # chart default, so its renders are unchanged.
+                                     **({'runtimeClass': runtime_class} if runtime_class != 'ai-sdlc-offline' else {})}
         if repository_manager_install.refresh_allowed(repository_manager):
             # With a repository manager the controller refreshes the shared
             # Maven cache (maven-dependencies through the manager) before it

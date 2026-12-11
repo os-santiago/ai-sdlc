@@ -180,6 +180,11 @@ def configuration():
             raise ValueError('Tekton configuration must harden injected containers: ' + key)
     if set(flags.get('disable-inline-spec', '').split(',')) != {'pipeline', 'pipelinerun', 'taskrun'}:
         raise ValueError('Tekton configuration must refuse inline pipeline and task specifications')
+    # The catalog's service sidecars exit at once when not selected or when
+    # stopped (#1172); Tekton counts a terminated sidecar as ready only with
+    # classic sidecars. Native Kubernetes sidecars would restart them.
+    if flags.get('enable-kubernetes-sidecar') != 'false':
+        raise ValueError('Tekton configuration must keep classic sidecars: enable-kubernetes-sidecar')
     return config, digest(raw)
 
 

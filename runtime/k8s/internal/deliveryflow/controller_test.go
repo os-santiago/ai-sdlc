@@ -678,15 +678,33 @@ func TestImageRequestValidation(t *testing.T) {
 	if _, err := good.PipelineRun(); err != nil {
 		t.Fatal(err)
 	}
+	// A RuntimeClass name is a DNS-1123 subdomain, as the installer, the
+	// chart schema and the executor accept it (#1172): a dotted or long
+	// class must not pass the installer and fail the build.
+	for _, class := range []string{"kata", "kata.local", "kata-mshv-vm-isolation", strings.Repeat("a", 63) + "." + strings.Repeat("b", 17)} {
+		dotted := good
+		dotted.RuntimeClass = class
+		run, err := dotted.PipelineRun()
+		if err != nil {
+			t.Fatal("refused", class, err)
+		}
+		specs := run["spec"].(map[string]any)["taskRunSpecs"].([]any)
+		if specs[0].(map[string]any)["podTemplate"].(map[string]any)["runtimeClassName"] != class {
+			t.Fatal("runtime class not carried", class)
+		}
+	}
 	for name, change := range map[string]func(*ImageRequest){
-		"revision":     func(r *ImageRequest) { r.Revision = "main" },
-		"base":         func(r *ImageRequest) { r.BaseImage = "docker.io/base@sha256:" + strings.Repeat("e", 64) },
-		"unpinned":     func(r *ImageRequest) { r.BaseImage = testRegistry + "/base:latest" },
-		"address":      func(r *ImageRequest) { r.RegistryAddress = "registry:5000" },
-		"ipv6":         func(r *ImageRequest) { r.RegistryAddress = "[fd00::1]:5000" },
-		"module":       func(r *ImageRequest) { r.Module = "../x" },
-		"repository":   func(r *ImageRequest) { r.Repository = "x" },
-		"runtimeClass": func(r *ImageRequest) { r.RuntimeClass = "" },
+		"revision":           func(r *ImageRequest) { r.Revision = "main" },
+		"base":               func(r *ImageRequest) { r.BaseImage = "docker.io/base@sha256:" + strings.Repeat("e", 64) },
+		"unpinned":           func(r *ImageRequest) { r.BaseImage = testRegistry + "/base:latest" },
+		"address":            func(r *ImageRequest) { r.RegistryAddress = "registry:5000" },
+		"ipv6":               func(r *ImageRequest) { r.RegistryAddress = "[fd00::1]:5000" },
+		"module":             func(r *ImageRequest) { r.Module = "../x" },
+		"repository":         func(r *ImageRequest) { r.Repository = "x" },
+		"runtimeClass":       func(r *ImageRequest) { r.RuntimeClass = "" },
+		"runtimeClass upper": func(r *ImageRequest) { r.RuntimeClass = "Kata" },
+		"runtimeClass dots":  func(r *ImageRequest) { r.RuntimeClass = "kata..local" },
+		"runtimeClass long":  func(r *ImageRequest) { r.RuntimeClass = strings.Repeat("a", 254) },
 	} {
 		bad := good
 		change(&bad)

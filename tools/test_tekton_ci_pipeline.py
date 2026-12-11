@@ -453,9 +453,74 @@ class ManifestTests(unittest.TestCase):
     def test_sidecars_start_only_when_requested_and_bind_loopback(self):
         for sidecar in by_kind('Task')['maven-build-test']['spec']['sidecars']:
             self.assertIn('127.0.0.1', sidecar['script'], sidecar['name'])
-            self.assertIn('exec sleep', sidecar['script'], sidecar['name'])
             self.assertIn('readinessProbe', sidecar)
             self.assertFalse(any('PASSWORD' in e['name'] for e in sidecar.get('env', [])))
+
+    def test_sidecar_scripts_have_no_long_running_idle_branch(self):
+        # Issue #1172: Tekton stops a sidecar by swapping in its nop image; a
+        # nop image with a shell (OpenShift Pipelines) reruns the script, and an
+        # idle branch (sleep) then held the pod Running, and its CI pod quota,
+        # until activeDeadlineSeconds. Every sidecar of every catalog Task must
+        # exit at once when its service is not selected, and when its service
+        # is selected but the service binary is absent (the nop image).
+        sidecars = [(name, s) for name, task in by_kind('Task').items() for s in task['spec'].get('sidecars', [])]
+        self.assertTrue(sidecars)
+        with tempfile.TemporaryDirectory() as directory:
+            empty = str(Path(directory, 'empty-bin'))
+            os.mkdir(empty)
+            for task, sidecar in sidecars:
+                label = task + '/' + sidecar['name']
+                script = sidecar['script']
+                self.assertNotRegex(script, r'\bsleep\b|\bwhile\b|\buntil\b|\btail\s+-f\b|\bwait\b', label)
+                self.assertIn('SERVICES', script, label)
+                # A probe on a sidecar that does not run its service passes.
+                probe = sidecar['readinessProbe']['exec']['command']
+                for services in ('', 'other', sidecar['name'] + 'x'):
+                    env = {'SERVICES': services, 'HOME': directory}
+                    started = time.monotonic()
+                    result = execute(script, env)
+                    self.assertEqual(result.returncode, 0, (label, services, result.stderr))
+                    self.assertLess(time.monotonic() - started, 5, label)
+                    self.assertEqual(subprocess.run(probe, env=dict(env, PATH='/usr/bin:/bin'),
+                                                    capture_output=True, timeout=10).returncode, 0, label)
+                # Selected, but on a nop image without the service binary.
+                result = subprocess.run([shutil.which('sh'), '-c', script],
+                                        env={'SERVICES': 'a,' + sidecar['name'] + ',b', 'PATH': empty},
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, (label, result.stderr))
+                self.assertIn('sidecar stopped', result.stderr, label)
+
+    def test_selected_sidecar_execs_its_service(self):
+        # The nop-image guard must not weaken a normal start: with the service
+        # binary on PATH, the selected branch execs it with the reviewed
+        # loopback arguments (the stub's own exit status comes back, not the
+        # guard's exit 0).
+        services = {'postgres': 'docker-entrypoint.sh', 'mongodb': 'mongod'}
+        sidecars = [(name, s) for name, task in by_kind('Task').items() for s in task['spec'].get('sidecars', [])]
+        self.assertEqual({s['name'] for _, s in sidecars}, set(services))
+        with tempfile.TemporaryDirectory() as directory:
+            stubs = Path(directory, 'bin')
+            stubs.mkdir()
+            record = Path(directory, 'args')
+            for binary in services.values():
+                stub = stubs / binary
+                stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" > "$RECORD"\nexit 7\n')
+                stub.chmod(0o755)
+            for task, sidecar in sidecars:
+                label = task + '/' + sidecar['name']
+                record.unlink(missing_ok=True)
+                result = execute(sidecar['script'], {'SERVICES': 'a,' + sidecar['name'] + ',b', 'RECORD': str(record)},
+                                 path_prefix=str(stubs) + ':')
+                self.assertEqual(result.returncode, 7, (label, result.stderr))
+                self.assertNotIn('sidecar stopped', result.stderr, label)
+                argv = record.read_text().splitlines()
+                self.assertEqual(Path(argv[0]).name, services[sidecar['name']], label)
+                self.assertTrue(any('127.0.0.1' in a for a in argv[1:]), (label, argv))
+                if sidecar['name'] == 'postgres':
+                    self.assertEqual(argv[1:3], ['postgres', '-c'], label)
+                    self.assertIn('listen_addresses=127.0.0.1', argv, label)
+                else:
+                    self.assertEqual(argv[1:3], ['--bind_ip', '127.0.0.1'], label)
 
 
 class ScriptTests(unittest.TestCase):

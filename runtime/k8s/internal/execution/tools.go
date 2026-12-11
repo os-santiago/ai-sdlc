@@ -213,10 +213,6 @@ func toolPayload(text string, passed bool) []byte {
 	}
 }
 
-// CIRuntimeClass is the sandbox class the CI namespace's admission requires
-// for build-test, the only catalog task that runs candidate code.
-const CIRuntimeClass = "ai-sdlc-offline"
-
 // toolPoll is how often a running tool's PipelineRun is observed.
 const toolPoll = 10 * time.Second
 
@@ -238,8 +234,17 @@ func generatorTools(ctx context.Context, prepared Prepared, load LifecycleLoader
 	if !executor.ToolsEnabled(p, a.Tools) {
 		return nil, nil
 	}
-	inputs, _, err := load(ctx)
+	inputs, placement, err := load(ctx)
 	if err != nil {
+		return nil, ErrAuthority
+	}
+	// build-test, the only catalog task that runs candidate code, runs in the
+	// sandbox class the CI namespace's admission requires: the installation's
+	// configured class (ai-sdlc-offline on kind, the platform class such as
+	// kata on OpenShift), the same value the installer templates the CI
+	// admission policy with (#1172).
+	runtimeClass := placement.SandboxRuntimeClass()
+	if !executor.ValidRuntimeClass(runtimeClass) {
 		return nil, ErrAuthority
 	}
 	m, ok := project.BoundOrNone(a.Repository, inputs.Policy.ProjectSHA256)
@@ -264,7 +269,7 @@ func generatorTools(ctx context.Context, prepared Prepared, load LifecycleLoader
 		if err := authorizeToolCall(a.Tools, call); err != nil {
 			return tektontasks.ToolResult{}, err
 		}
-		return tektontasks.InvokeRebasedTool(ctx, c, journal, budget, m, call, rebase, a.SourceSHA, CIRuntimeClass, toolPoll)
+		return tektontasks.InvokeRebasedTool(ctx, c, journal, budget, m, call, rebase, a.SourceSHA, runtimeClass, toolPoll)
 	}}
 	return dispatch.poll, nil
 }

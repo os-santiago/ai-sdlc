@@ -153,13 +153,19 @@ spec:
             - 'case ",$SERVICES," in *,postgres,*) exec pg_isready -q -h 127.0.0.1 -U ci -d ci;; *) exit 0;; esac'
         periodSeconds: 2
         failureThreshold: 60
+      # A service the run did not select exits at once (Tekton counts an
+      # ended sidecar as ready). Tekton stops a sidecar by swapping in its nop
+      # image; a nop image with a shell (OpenShift Pipelines) reruns this
+      # script, which must end too instead of holding the pod and its quota.
       script: |
         #!/bin/sh
         case ",$SERVICES," in
           *,postgres,*)
+            command -v docker-entrypoint.sh >/dev/null 2>&1 \
+              || { echo 'postgres: no docker-entrypoint.sh (sidecar stopped)' >&2; exit 0; }
             exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 -c fsync=off \
               -c synchronous_commit=off -c full_page_writes=off;;
-          *) exec sleep 86400;;
+          *) exit 0;;
         esac
     - name: mongodb
       image: docker.io/library/mongo@sha256:747773029b84309981a3624a1af64ffc8c4d792283cc0834f26fe01fc6d28b34
@@ -196,11 +202,15 @@ spec:
             - 'case ",$SERVICES," in *,mongodb,*) exec mongosh --quiet --eval "db.runCommand({ping:1}).ok" mongodb://127.0.0.1:27017/test;; *) exit 0;; esac'
         periodSeconds: 2
         failureThreshold: 60
+      # Not selected, or stopped (the nop image has no mongod): exit at once.
       script: |
         #!/bin/sh
         case ",$SERVICES," in
-          *,mongodb,*) exec mongod --bind_ip 127.0.0.1 --port 27017 --dbpath /data/db --nounixsocket;;
-          *) exec sleep 86400;;
+          *,mongodb,*)
+            command -v mongod >/dev/null 2>&1 \
+              || { echo 'mongodb: no mongod (sidecar stopped)' >&2; exit 0; }
+            exec mongod --bind_ip 127.0.0.1 --port 27017 --dbpath /data/db --nounixsocket;;
+          *) exit 0;;
         esac
   steps:
     # The pinned kind network-policy agent was observed to leave a new pod

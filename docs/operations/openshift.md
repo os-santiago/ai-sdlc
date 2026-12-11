@@ -759,6 +759,7 @@ things in `openshift-pipelines`:
   | `disable-creds-init` | `true` |
   | `disable-inline-spec` | `pipeline,pipelinerun,taskrun` |
   | `enable-api-fields` | `stable` |
+  | `enable-kubernetes-sidecar` | `false` |
   | `send-cloudevents-for-runs` | `false` |
   | `set-security-context` | `true` |
   | `set-security-context-read-only-root-filesystem` | `true` |
@@ -875,6 +876,51 @@ Compared with kind, the OpenShift rendering changes only the following:
   on a cluster; confirm them on the beta cluster. A Go test compiles the rendered policy with the API
   server's CEL environment and checks its verdicts
   (`runtime/k8s/internal/tektontasks/openshift_admission_cel_test.go`).
+
+### Sandbox class and sidecars of CI runs
+
+The installation's `--runtime-class`, the class the CI admission policy is
+templated with, is used everywhere a sandbox class matters (issue #1172).
+Every CI run that executes candidate code uses it:
+
+- generator `build_test` tool PipelineRuns take it from the executor
+  placement (`Placement.SandboxRuntimeClass()`);
+- the delivery controller's image pipeline gets it through
+  `delivery.runtimeClass`, which the installer sets from `--runtime-class`
+  when it differs from `ai-sdlc-offline`.
+
+The dependency cache seal check uses it as well, although that check runs no
+code: `tools/dependency_cache_install.py seal|refresh --runtime-class kata`
+checks that the sealed volume's node can schedule the sandboxed verification
+pods of that class.
+
+On kind all three remain `ai-sdlc-offline`, and the kind renders are
+unchanged.
+
+Tekton stops a Task's service sidecars (postgres, mongodb) by replacing their
+image with its nop image. The upstream nop image has no shell, so the
+container exits. The OpenShift Pipelines nop image has a shell, so the
+kubelet reruns the sidecar's `script` in it. Each sidecar script therefore
+exits 0 when its service is not selected, and also when the service binary is
+absent (the nop image). Tekton v1 treats a terminated sidecar as ready
+(`SidecarsReady`, with classic sidecars: the reviewed configuration pins
+`enable-kubernetes-sidecar: false`, and the preflight requires it), so
+the readiness probes only gate a service that actually starts. A catalog test
+(`test_sidecar_scripts_have_no_long_running_idle_branch`) refuses any
+sidecar script with a long-running idle branch. Before this fix, an idle
+`sleep` kept every CI pod Running until `activeDeadlineSeconds`. With the
+default `ai-sdlc-ci-fetch-pods` quota of one pod, that stalled the dependency
+cache fill chain.
+
+The fetch and candidate pod quotas apply on OpenShift as on kind.
+`--tekton-ci-fetch-pods N` and `--tekton-ci-candidate-pods N` (1 to 32)
+raise them. The node pid budget check is kind-only and does not apply on
+OpenShift. `dependency_cache_install.py refresh --wait SECONDS` (60 to 7200,
+default 3600) bounds how long it observes each fill: it polls the PipelineRun
+every 10 seconds, `SECONDS / 10` times. A fill that has not finished by then
+is cancelled and deleted with its pods. The cancellation, the deletion and the
+cleanup after a finished fill (each bounded by its own wait) come on top of
+`--wait`, so the total time of a fill can exceed it.
 
 ### Administrator group
 

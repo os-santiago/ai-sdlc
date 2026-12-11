@@ -455,6 +455,21 @@ class SealTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'cannot check'):
             deps.volume_nodes({'spec': {'nodeAffinity': {'required': {'nodeSelectorTerms': [{'matchFields': [{}]}]}}}})
 
+    def test_seal_reads_the_configured_sandbox_runtime_class(self):
+        # Issue #1172: on OpenShift the verification pods run in the
+        # installation's class (kata); kind keeps ai-sdlc-offline.
+        for runtime_class in (None, 'kata'):
+            with self.subTest(runtime_class=runtime_class):
+                cluster = self.cluster()
+                deps.prepare(cluster, GO_VECTOR)
+                self.fake.calls.clear()
+                extra = {} if runtime_class is None else {'runtime_class': runtime_class}
+                self.assertEqual(deps.seal(cluster, GO_VECTOR, sleep=lambda _: None, **extra), 'deps-' + GO_VECTOR)
+                read = [c[2] for c in self.fake.calls if c[:2] == ['get', 'runtimeclass']]
+                self.assertEqual(read, [runtime_class or 'ai-sdlc-offline'])
+        with self.assertRaisesRegex(ValueError, 'Invalid --runtime-class'):
+            deps.main(['seal', '--project-manifest', '/dev/null', '--source', '.', '--runtime-class', 'Not_A_Class'])
+
     def test_an_original_retain_policy_is_kept(self):
         cluster = self.cluster('Retain')
         deps.prepare(cluster, GO_VECTOR)
