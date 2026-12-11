@@ -48,9 +48,12 @@ func ObservedRuntimeDigestFor(openShift bool, imageID, runtimeDigest string) str
 	return ""
 }
 
-// RuntimeDigestNamed reports whether a check's digest names the runtime of
-// the rollout whose container imageID is given: runtimeDigest itself, or,
-// under the OpenShift profile, the CRI-O digest ObservedRuntimeDigest accepts.
+// RuntimeDigestNamed reports whether a check's digest names the runtime the
+// rollout's container imageID actually reports, as ObservedRuntimeDigest
+// accepts it: the pin when the runtime reports the pin, or, under the
+// OpenShift profile, the CRI-O digest. A name that differs from the observed
+// digest is refused even when it equals the pin.
 func RuntimeDigestNamed(named, imageID, runtimeDigest string) bool {
-	return named == runtimeDigest || PlatformOpenShift && named != "" && ObservedRuntimeDigest(imageID, runtimeDigest) == named
+	observed := ObservedRuntimeDigest(imageID, runtimeDigest)
+	return observed != "" && named == observed
 }

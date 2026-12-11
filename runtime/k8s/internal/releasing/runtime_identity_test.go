@@ -41,8 +41,11 @@ func TestRuntimeDigestNamedFollowsTheRollout(t *testing.T) {
 	imageID := "registry.example/console@" + crio
 	for _, openShift := range []bool{false, true} {
 		PlatformOpenShift = openShift
-		if !RuntimeDigestNamed(pin, imageID, pin) {
-			t.Error("the pin itself is not accepted", openShift)
+		if !RuntimeDigestNamed(pin, "registry.example/console@"+pin, pin) {
+			t.Error("the pin reported by the runtime is not accepted", openShift)
+		}
+		if RuntimeDigestNamed(pin, imageID, pin) {
+			t.Error("the pin is accepted while the runtime reports another digest", openShift)
 		}
 		if RuntimeDigestNamed(crio, imageID, pin) != openShift {
 			t.Error("CRI-O digest named", openShift)

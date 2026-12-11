@@ -25,7 +25,7 @@ func TestBrowserRuntimeAcceptsTheCRIOIdentityOnlyUnderTheProfile(t *testing.T) {
 		}
 		// The request must name the digest the rollout reports, and the
 		// rollout must report a well-formed one.
-		if browserRuntime(pin, "registry.example/console@"+crio, pin) != openShift {
+		if browserRuntime(pin, "registry.example/console@"+crio, pin) {
 			t.Error("pin named for a CRI-O rollout", openShift)
 		}
 		if browserRuntime("sha256:"+strings.Repeat("e", 64), "registry.example/console@"+crio, pin) {
