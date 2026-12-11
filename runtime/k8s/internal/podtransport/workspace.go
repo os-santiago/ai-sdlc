@@ -33,8 +33,8 @@ func (c Candidate) WorkerExitCode() int32 { return c.exitCode }
 // tree digest, file count and named source commit, all untrusted.
 func (c Candidate) Summary() (workspacebundle.Summary, error) { return workspacebundle.Inspect(c.raw) }
 
-// exportFrames bounds the WebSocket messages of one export that carry no
-// bytes. Messages with data are bounded by MaxWireBytes itself, so no
+// exportFrames bounds the messages (WebSocket) or reads (SPDY) of one export
+// that carry no bytes. Messages with data are bounded by MaxWireBytes itself, so no
 // minimum chunk size is assumed for the API server's relay.
 const exportFrames = 8192
 
@@ -75,9 +75,10 @@ func (s *Session) WorkerFailure(ctx context.Context) (podUID, containerID string
 // ImportSource accepts only the exact source/tree bound by the assignment.
 // It does not renew execution authority or authorize a later start. An uncertain
 // import must be reconciled by a durable controller, never automatically retried.
+// A failure names its bounded step (ImportStep).
 func (s *Session) ImportSource(ctx context.Context, source []byte) error {
 	if s == nil || len(source) == 0 || len(source) > workspacebundle.MaxWireBytes {
-		return ErrTransport
+		return sourceFailure("input", ErrTransport)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
@@ -87,20 +88,20 @@ func (s *Session) ImportSource(ctx context.Context, source []byte) error {
 	digest := workspacebundle.Digest(source)
 	summary, err := workspacebundle.Inspect(source)
 	if err != nil || summary.SourceSHA != s.sourceSHA || summary.TreeDigest != s.treeSHA {
-		return ErrTransport
+		return sourceFailure("input", ErrTransport)
 	}
 	if _, err = s.observe(withReadReserve(ctx, 30*time.Second+readAttemptBound), false); err != nil {
-		return err
+		return sourceFailure("before", err)
 	}
 	raw, code, err := s.exchangeFixed(ctx, helperOperation{
 		command:    []string{"/workspace-transfer", "import", "--pod-uid", s.identity.PodUID, "--source-sha", s.sourceSHA, "--digest", digest},
 		inputLimit: workspacebundle.MaxWireBytes, outputLimit: 2048, frames: 1024, timeout: 30 * time.Second, stdin: true,
 	}, source)
 	if err != nil {
-		return err
+		return sourceFailure(helperStep(err), err)
 	}
 	if code != 0 {
-		return ErrTransport
+		return sourceFailure(helperExitStep(code), ErrTransport)
 	}
 	var receipt struct {
 		Imported     *bool   `json:"imported"`
@@ -109,11 +110,46 @@ func (s *Session) ImportSource(ctx context.Context, source []byte) error {
 		BundleSHA256 *string `json:"bundleSHA256"`
 	}
 	if authority.DecodeStrict(raw, &receipt) != nil || receipt.Imported == nil || !*receipt.Imported || receipt.Files == nil || *receipt.Files != summary.Files || receipt.SourceSHA == nil || *receipt.SourceSHA != s.sourceSHA || receipt.BundleSHA256 == nil || *receipt.BundleSHA256 != digest {
-		return ErrTransport
+		return sourceFailure("receipt", ErrTransport)
 	}
-	_, err = s.observe(ctx, false)
-	return err
+	if _, err = s.observe(ctx, false); err != nil {
+		return sourceFailure("after", err)
+	}
+	return nil
 }
+
+// importError names the bounded source import step that failed (see
+// importSteps), for example helper-upgrade when the cluster refused the exec
+// upgrade on both protocols (#1168), where the stop named only "source". It
+// unwraps to the original transport or permission error, so every caller
+// stops the same way.
+type importError struct {
+	step  string
+	cause error
+}
+
+func (e importError) Error() string { return "source import failed at " + e.step }
+func (e importError) Unwrap() error { return e.cause }
+
+func sourceFailure(step string, err error) error { return importError{step: step, cause: err} }
+
+var importSteps = regexp.MustCompile(`^(input|before|helper-upgrade|helper-transport|helper-exit(-([1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5]))?|receipt|after)$`)
+
+// ImportStep returns the named source import step, or "" for any other error.
+func ImportStep(err error) string {
+	var failed importError
+	if errors.As(err, &failed) {
+		return failed.step
+	}
+	return ""
+}
+
+// KnownImportStep reports whether step is one of the bounded import steps.
+func KnownImportStep(step string) bool { return importSteps.MatchString(step) }
+
+// ImportFailureForTest builds a named import failure for other packages'
+// tests; production code never calls it.
+func ImportFailureForTest(step string) error { return sourceFailure(step, ErrTransport) }
 
 // Start publishes the exclusive fixed marker. The launcher independently checks
 // source identity before executing SCC. Current signed authority and durable
@@ -192,7 +228,7 @@ func (s *Session) ExportCandidate(ctx context.Context) (Candidate, error) {
 		outputLimit: workspacebundle.MaxWireBytes, frames: exportFrames, timeout: 30 * time.Second,
 	}, nil)
 	if err != nil {
-		return Candidate{}, exportFailure("helper-transport", err)
+		return Candidate{}, exportFailure(helperStep(err), err)
 	}
 	if code != 0 {
 		return Candidate{}, exportFailure(helperExitStep(code), ErrTransport)
@@ -233,7 +269,7 @@ func helperExitStep(code int) string {
 	return "helper-exit"
 }
 
-var exportSteps = regexp.MustCompile(`^(before|before-running|helper-transport|helper-exit(-([1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5]))?|decode|after|after-identity)$`)
+var exportSteps = regexp.MustCompile(`^(before|before-running|helper-upgrade|helper-transport|helper-exit(-([1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5]))?|decode|after|after-identity)$`)
 
 // ExportFailureForTest builds a named export failure for other packages'
 // tests; production code never calls it.

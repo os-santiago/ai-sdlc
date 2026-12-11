@@ -40,6 +40,15 @@ func TestDiagnosticStageNeverLogsUnderlyingContent(t *testing.T) {
 		{ControllerError{"readiness-init-private"}, "unknown"},
 		{ControllerError{"sandbox-runtime-class"}, "sandbox-runtime-class"},
 		{ControllerError{"sandbox-runtime-class-timeout"}, "unknown"},
+		{ControllerError{"source"}, "source"},
+		{ControllerError{"source-helper-upgrade"}, "source-helper-upgrade"},
+		{ControllerError{"source-helper-transport"}, "source-helper-transport"},
+		{ControllerError{"source-helper-exit-1"}, "source-helper-exit-1"},
+		{ControllerError{"source-receipt"}, "source-receipt"},
+		{ControllerError{"source-helper-exit-256"}, "unknown"},
+		{ControllerError{"source-private detail"}, "unknown"},
+		{ControllerError{"export-helper-upgrade"}, "export-helper-upgrade"},
+		{ControllerError{"execution-read-helper-transport-upgrade"}, "execution-read-helper-transport-upgrade"},
 	} {
 		if got := DiagnosticStage(tc.err); got != tc.want {
 			t.Fatalf("unexpected category %q", got)

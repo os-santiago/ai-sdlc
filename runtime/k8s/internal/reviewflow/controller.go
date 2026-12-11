@@ -233,7 +233,15 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return proof, ControllerError{Stage: stage}
 	}
 	stage = "import"
-	if effect("import", func() (string, string, error) { return podUID, p.tree, session.ImportSource(ctx, p.source) }) != nil {
+	var importErr error
+	if effect("import", func() (string, string, error) {
+		importErr = session.ImportSource(ctx, p.source)
+		return podUID, p.tree, importErr
+	}) != nil {
+		// A failed import names its step, for example import-helper-upgrade.
+		if step := podtransport.ImportStep(importErr); podtransport.KnownImportStep(step) {
+			stage += "-" + step
+		}
 		return proof, ControllerError{Stage: stage}
 	}
 	stage = "start"

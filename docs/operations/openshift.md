@@ -313,6 +313,20 @@ under `nonroot-v2`:
 The pod transports compare each pod with its compiled template exactly, so
 these additions would stop every execution, verification and review.
 
+OpenShift 4.21 (Kubernetes 1.34) disables the API server's WebSocket stream
+translator (feature gate `TranslateStreamCloseWebsocketRequests`), so CRI-O
+refuses the WebSocket (`v5.channel.k8s.io`) pod execs the transports open
+first. The controller then makes one SPDY (`v4.channel.k8s.io`) attempt for
+that exchange, and its API client (one per controller cycle) uses SPDY
+directly afterwards, with the same byte limits, deadlines, exit codes and no
+retry (issue #1168,
+[helper exec protocols](executor-failure-diagnostics.md#helper-exec-protocols)).
+`./install.sh local --platform openshift` prints the protocol inferred from
+the FeatureGate configuration after its preflight (`{"execProtocol":
+{"protocol": "spdy-fallback" | "websocket" | "unknown", ...}}`; a bounded
+read, 15 s, and `unknown` when it fails or times out). It is not a probe
+exec, is informational and never stops the install.
+
 ## The profile
 
 Set `openshift.enabled: true` in the chart values. Then:

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/client-go/rest"
@@ -36,6 +37,10 @@ type Client struct {
 	base   string
 	config *rest.Config
 	http   *http.Client
+	// websocketRefused records that this cluster refused a helper's WebSocket
+	// upgrade without a Status and then opened the same exchange over SPDY
+	// (exchangeFixed): later exchanges through this Client use SPDY directly.
+	websocketRefused atomic.Bool
 }
 
 func NewClient(c Config) (*Client, error) {
