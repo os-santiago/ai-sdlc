@@ -88,6 +88,7 @@ each is omitted from the installer's argv when absent:
 "install": {
   "profile": "verification", "tektonCI": true, "projectManifest": "manifest.json",
   "independentReview": true, "publication": true, "merge": true, "githubAuth": "gh-cli",
+  "reviewRepair": true, "modelUpstream": "upstream.json", "modelCredentialFile": "model-token.txt",
   "repositoryManager": {"mode": "nexus", "acceptTerms": true},
   "dependencyProxy": "maven",
   "dependencyOverlay": true,
