@@ -107,7 +107,13 @@ func (s *Session) exchangeWebSocket(ctx context.Context, operation helperOperati
 		var failure *httpstream.UpgradeFailureError
 		if errors.As(err, &failure) {
 			var status apierrors.APIStatus
-			if !errors.As(failure.Cause, &status) && errors.Is(failure.Cause, websocket.ErrBadHandshake) {
+			if !errors.As(failure.Cause, &status) {
+				if !errors.Is(failure.Cause, websocket.ErrBadHandshake) {
+					// A 101 with an empty or unoffered subprotocol (client-go's
+					// "invalid protocol") or any other refusal without a
+					// Status: the helper may have started, so never fall back.
+					return nil, 0, false, ErrTransport
+				}
 				// OpenShift 4.21 (Kubernetes 1.34) disables the API server's
 				// stream translator (feature gate
 				// TranslateStreamCloseWebsocketRequests), so the WebSocket

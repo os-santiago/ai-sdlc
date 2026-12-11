@@ -58,6 +58,8 @@ type fallbackServer struct {
 	// websocketProtocol, when set, upgrades the WebSocket with this
 	// subprotocol instead of V5.
 	websocketProtocol string
+	// websocketNoSubprotocol upgrades the WebSocket without any subprotocol.
+	websocketNoSubprotocol bool
 	// skipStdin answers without reading stdin, as a helper that exits early.
 	skipStdin           bool
 	wsCalls, spdyCalls  atomic.Int32
@@ -111,7 +113,11 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 			if f.websocketProtocol != "" {
 				header.Set("Sec-WebSocket-Protocol", subprotocol)
 			}
-			conn, err := (&websocket.Upgrader{Subprotocols: []string{protocol.StreamProtocolV5Name}}).Upgrade(w, r, header)
+			upgrader := &websocket.Upgrader{Subprotocols: []string{protocol.StreamProtocolV5Name}}
+			if f.websocketNoSubprotocol {
+				upgrader = &websocket.Upgrader{}
+			}
+			conn, err := upgrader.Upgrade(w, r, header)
 			if err != nil {
 				t.Error(err)
 				return
@@ -569,6 +575,23 @@ func TestSPDYUpgradeAndStreamCreationKeepTheDeadline(t *testing.T) {
 func TestAWebSocketWithAnotherSubprotocolNeverFallsBack(t *testing.T) {
 	b, pod, _ := bindingFixture(t)
 	f := &fallbackServer{websocketProtocol: protocol.StreamProtocolV4Name, websocket: func(*http.Request, *websocket.Conn) { time.Sleep(50 * time.Millisecond) },
+		spdy: func(e *spdyExchange) { e.status.Write([]byte(kubeletSuccess)) }}
+	session := f.session(t, b, pod)
+	_, _, err := session.exchangeFixed(context.Background(), fixedHelper(true, 1024, 2*time.Second), []byte("not idempotent"))
+	if !errors.Is(err, ErrTransport) || helperStep(err) == "helper-upgrade" {
+		t.Fatalf("got %v", err)
+	}
+	if f.wsCalls.Load() != 1 || f.spdyCalls.Load() != 0 || session.client.websocketRefused.Load() {
+		t.Fatalf("websocket %d, spdy %d upgrades", f.wsCalls.Load(), f.spdyCalls.Load())
+	}
+}
+
+// A 101 without a subprotocol is client-go's "invalid protocol" upgrade
+// failure without a Status: it must stop as a transport fault, never panic
+// and never fall back, since the helper may have started.
+func TestAWebSocketWithoutSubprotocolNeverFallsBack(t *testing.T) {
+	b, pod, _ := bindingFixture(t)
+	f := &fallbackServer{websocketNoSubprotocol: true, websocket: func(*http.Request, *websocket.Conn) { time.Sleep(50 * time.Millisecond) },
 		spdy: func(e *spdyExchange) { e.status.Write([]byte(kubeletSuccess)) }}
 	session := f.session(t, b, pod)
 	_, _, err := session.exchangeFixed(context.Background(), fixedHelper(true, 1024, 2*time.Second), []byte("not idempotent"))
