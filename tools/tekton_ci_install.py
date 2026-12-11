@@ -1294,7 +1294,14 @@ def whoami(run, kubectl):
     return username, [g for g in groups if isinstance(g, str)]
 
 
-def require_admin_identity(run, kubectl, admin_groups=None):
+def oc_command(kubeconfig=None, context=None):
+    """The oc prefix of a remedy, bound to the installation's kubeconfig and
+    context (placeholders when unknown), so it targets the same cluster."""
+    return ' '.join(['oc', '--kubeconfig', shlex.quote(str(kubeconfig)) if kubeconfig else 'KUBECONFIG',
+                     '--context', shlex.quote(str(context)) if context else 'CONTEXT'])
+
+
+def require_admin_identity(run, kubectl, admin_groups=None, kubeconfig=None, context=None):
     """Read-only, before any change on OpenShift (#1170): the installing
     identity must be one the CI admission policies exempt as an
     administrator, or the installer's own writes into ai-sdlc-ci (such as
@@ -1306,11 +1313,12 @@ def require_admin_identity(run, kubectl, admin_groups=None):
     if not covered:
         extra = extra_admin_groups(admin_groups)
         group = extra[0] if extra else UP_ADMIN_GROUP
+        oc, user = oc_command(kubeconfig, context), shlex.quote(username)
         raise ValueError('The installing identity ' + json.dumps(username) + ' is in none of the administrator groups the '
                          'Tekton CI admission policies exempt (' + ', '.join(administrators) + '), so they would deny the '
                          "installer's own writes. Nothing was changed. Add the user to an administrator Group, for "
-                         'example: oc adm groups new ' + group + ' ' + username + ' (or oc adm groups add-users ' + group
-                         + ' ' + username + ') and select it with --admin-group ' + group + ', or run ./install.sh '
+                         'example: ' + oc + ' adm groups new ' + group + ' ' + user + ' (or ' + oc + ' adm groups add-users '
+                         + group + ' ' + user + ') and select it with --admin-group ' + group + ', or run ./install.sh '
                          'openshift up, which creates and selects its own Group (docs/operations/openshift.md#administrator-group)')
     return {'username': username, 'administratorGroups': covered}
 

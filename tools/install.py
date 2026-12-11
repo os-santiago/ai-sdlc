@@ -1599,7 +1599,8 @@ def _main(argv, stack):
             # ai-sdlc-ci pass the CI admission policies only as an
             # administrator they exempt.
             admin_identity = tekton_ci_install.require_admin_identity(
-                run, kubectl, tekton_ci_install.installer_openshift_options(args)['admin_groups'])
+                run, kubectl, tekton_ci_install.installer_openshift_options(args)['admin_groups'],
+                kubeconfig=args.kubeconfig, context=args.context)
             print(json.dumps({'administratorIdentity': admin_identity}), file=sys.stderr)
         if args.tekton_ci:
             # Before any change of the installation: the catalog's RuntimeClass

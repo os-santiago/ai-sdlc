@@ -50,6 +50,7 @@ import copy
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1040,11 +1041,14 @@ def plan_admin_group(cluster, config, cluster_uid):
     username, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
     built_in = sorted(set(groups) & set(tekton_ci_install.OPENSHIFT_ADMIN_GROUPS))
     member = _USER.fullmatch(username) is not None
-    if not member and not built_in:
+    # Already covered (a built-in group, or the configured Group as whoami
+    # reports it, as require_admin_identity accepts): a name up cannot list
+    # is then not needed in the Group.
+    if not member and not built_in and group not in groups:
         raise ValueError('The installing identity ' + json.dumps(username) + ' cannot be a Group member (its name holds '
                          'a ":" or "/") and is in none of the administrator groups (' + ', '.join(
-                             tekton_ci_install.OPENSHIFT_ADMIN_GROUPS) + '). Nothing was changed. Install as a cluster '
-                         'administrator of the identity provider')
+                             tekton_ci_install.OPENSHIFT_ADMIN_GROUPS + (group,)) + '). Nothing was changed. Install as a '
+                         'cluster administrator of the identity provider')
     desired = list(dict.fromkeys(([username] if member else []) + admins.get('users', [])))
     current = cluster.get(GROUP, group)
     report = {'group': group, 'username': username}
@@ -1062,7 +1066,8 @@ def plan_admin_group(cluster, config, cluster_uid):
         if not built_in and group not in groups and username not in members:
             raise ValueError('Group ' + group + ' (adopted, never changed by up) does not list ' + json.dumps(username)
                              + ', so the Tekton CI admission policies would deny the installer. Nothing was changed. '
-                             'Add the user (oc adm groups add-users ' + group + ' ' + username + ') or choose another '
+                             'Add the user (' + tekton_ci_install.oc_command(config['kubeconfig'], config['context'])
+                             + ' adm groups add-users ' + group + ' ' + shlex.quote(username) + ') or choose another '
                              'admins.group')
         report.update(action='adopted', adoptedMembers=members,
                       warning='Group ' + group + ' was not created by up and is used as it is: its members ('
@@ -1137,9 +1142,17 @@ def delete_admin_group(cluster, item, cluster_uid, cluster_name):
     if not is_up_owned(current, cluster_uid, cluster_name) or _meta(current).get('uid') != item.get('uid'):
         return 'kept (changed since the plan: not this configuration\'s Group any more)'
     options = {'kind': 'DeleteOptions', 'apiVersion': 'v1', 'preconditions': {'uid': item['uid']}}
-    cluster.run(cluster.kubectl + ['delete', '--raw', '/apis/user.openshift.io/v1/groups/' + item['name'], '-f', '-'],
-                input=json.dumps(options), capture_output=True)
-    return 'deleted'
+    result = cluster.run(cluster.kubectl + ['delete', '--raw', '/apis/user.openshift.io/v1/groups/' + item['name'], '-f', '-'],
+                         input=json.dumps(options), capture_output=True, check=False)
+    if result.returncode == 0:
+        return 'deleted'
+    error = (result.stderr or '').strip()
+    if 'NotFound' in error or '404' in error:
+        return 'absent'
+    if 'Conflict' in error or '409' in error or 'precondition' in error.lower():
+        return 'kept (its uid changed since the plan: the uid precondition refused the deletion)'
+    raise ValueError('Cannot delete Group ' + item['name'] + ' (kubectl exit %d): %s'
+                     % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
 
 
 def wait_csv(cluster, subscription, seconds):

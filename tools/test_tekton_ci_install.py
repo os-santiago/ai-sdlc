@@ -1196,7 +1196,9 @@ class PrerequisiteTests(unittest.TestCase):
         error, commands, order = self.local(['--configure-openshift-pipelines'], run_outputs={
             'auth whoami': self.whoami('alice', ('system:authenticated:oauth', 'system:authenticated'))})
         self.assertIn('"alice" is in none of the administrator groups', str(error))
-        self.assertIn('oc adm groups new ai-sdlc-admins alice', str(error))
+        self.assertIn('oc --kubeconfig /nonexistent --context admin adm groups new ai-sdlc-admins alice', str(error))
+        self.assertEqual(tekton.oc_command(), 'oc --kubeconfig KUBECONFIG --context CONTEXT')
+        self.assertEqual(tekton.oc_command('/a b/k', "c'x"), "oc --kubeconfig '/a b/k' --context 'c'\"'\"'x'")
         self.assertIn('--admin-group', str(error))
         self.assertEqual(order, ['openshift'], 'refused before the catalog preflight and the TektonConfig patch')
         self.assert_unchanged(commands)
@@ -1210,7 +1212,7 @@ class PrerequisiteTests(unittest.TestCase):
         self.assertIn('tekton-pipelines-webhook', str(error), 'the selected Group passes the identity preflight')
         error, commands, order = self.local(['--admin-group', 'platform-admins'], run_outputs=idp)
         self.assertIn('platform-admins', str(error))
-        self.assertIn('oc adm groups new platform-admins alice', str(error))
+        self.assertIn('oc --kubeconfig /nonexistent --context admin adm groups new platform-admins alice', str(error))
         error, commands, order = self.local(['--admin-group', 'platform-admins'], run_outputs={
             'auth whoami': self.whoami('alice', ('platform-admins', 'system:authenticated'))})
         self.assertIn('tekton-pipelines-webhook', str(error), 'the selected Group passes the identity preflight')

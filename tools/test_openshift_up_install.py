@@ -167,8 +167,10 @@ class FakeCluster:
             assert args[2] == '/apis/user.openshift.io/v1/groups/' + name and args[3:] == ['-f', '-'], args
             options = json.loads(kwargs['input'])
             current = self.find(up.GROUP, name)
-            if current is None or current['metadata'].get('uid') != options['preconditions']['uid']:
-                raise subprocess.CalledProcessError(1, argv, stderr='Conflict: precondition failed')
+            if current is None:
+                return completed('', 1, 'Error from server (NotFound): groups.user.openshift.io "%s" not found' % name)
+            if current['metadata'].get('uid') != options['preconditions']['uid']:
+                return completed('', 1, 'Error from server (Conflict): Precondition failed: UID in precondition')
             self.mutations.append(('delete', up.GROUP, name))
             del self.objects[(up.GROUP, '', name)]
             return completed()
@@ -1680,7 +1682,8 @@ class AdminGroupTests(Base):
         self.assertEqual([c[0] for c in installer.calls], ['plan'])
         # Adopted but without the installing user: still refused.
         fake.find(up.GROUP, 'ai-sdlc-admins')['users'] = ['someone']
-        with self.assertRaisesRegex(ValueError, 'adopted, never changed by up.*does not list "alice"'):
+        with self.assertRaisesRegex(ValueError, 'adopted, never changed by up.*does not list "alice".*oc --kubeconfig \\S+kubeconfig '
+                                                '--context admin adm groups add-users ai-sdlc-admins alice'):
             self.up(fake, admins={'adoptExisting': True})
         self.assertEqual(fake.mutations, [])
         fake.find(up.GROUP, 'ai-sdlc-admins')['users'].append('alice')
@@ -1740,6 +1743,19 @@ class AdminGroupTests(Base):
         with self.assertRaisesRegex(ValueError, 'cannot be a Group member.*Nothing was changed'):
             self.up(fake)
         self.assertEqual(fake.mutations, [])
+        # Already reported in the configured Group (an adopted one, or a
+        # token group): accepted as the installer's preflight accepts it.
+        fake = FakeCluster(pipelines_ready=True)
+        fake.username = 'oidc:alice'
+        fake.groups = ['ai-sdlc-admins', 'system:authenticated']
+        fake.add({'kind': 'Group', 'metadata': {'name': 'ai-sdlc-admins', 'uid': 'foreign'}, 'users': ['someone']})
+        _, _, report = self.up(fake, admins={'adoptExisting': True})
+        self.assertEqual(report['adminGroup']['administratorGroups'], ['ai-sdlc-admins'])
+        self.assertEqual(fake.mutations, [])
+        fake = FakeCluster(pipelines_ready=True)
+        fake.username, fake.groups = 'oidc:alice', ['ai-sdlc-admins']
+        _, _, report = self.up(fake)
+        self.assertEqual(fake.find(up.GROUP, 'ai-sdlc-admins')['users'], [], 'the name up cannot list is not added')
 
     def test_without_tekton_ci_there_is_no_group(self):
         fake, installer, report = self.up(tekton=False, admins=None)
@@ -1804,6 +1820,20 @@ class AdminGroupTests(Base):
         with patch.object(up.tekton_ci_install, 'observe_openshift', fake.observe), redirect_stderr(io.StringIO()):
             result = up.down(up.load(self.write()), cluster, plan)
         self.assertIn('kept', result['adminGroupResults']['ai-sdlc-admins'])
+        # Between the re-read and the delete: the uid precondition (409) and
+        # an already deleted Group (404) are reported, not raised; any other
+        # failure is a named error.
+        owned = up._owned({'kind': 'Group', 'metadata': {'name': 'g', 'uid': 'u1'}, 'users': []}, UID, 'ai-sdlc-beta')
+        item = {'resource': up.GROUP, 'name': 'g', 'uid': 'u1'}
+        for stderr, expected in (('Error from server (Conflict): Precondition failed: UID in precondition', 'kept'),
+                                 ('Error from server (NotFound): groups.user.openshift.io "g" not found', 'absent')):
+            stub = SimpleNamespace(get=lambda *a, **k: owned, kubectl=['kubectl'],
+                                   run=lambda *a, stderr=stderr, **k: completed('', 1, stderr))
+            self.assertTrue(up.delete_admin_group(stub, item, UID, 'ai-sdlc-beta').startswith(expected))
+        stub = SimpleNamespace(get=lambda *a, **k: owned, kubectl=['kubectl'],
+                               run=lambda *a, **k: completed('', 1, 'Error from server (Forbidden): no'))
+        with self.assertRaisesRegex(ValueError, 'Cannot delete Group g .*Forbidden'):
+            up.delete_admin_group(stub, item, UID, 'ai-sdlc-beta')
         self.assertIsNotNone(fake.find(up.GROUP, 'ai-sdlc-admins'))
         self.assertNotIn(('delete', up.GROUP, 'ai-sdlc-admins'), fake.mutations)
 

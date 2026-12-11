@@ -920,7 +920,9 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   one of the identity's groups is exempt:
 
   ```bash
-  oc adm groups new ai-sdlc-admins "$(oc whoami)"   # then: --admin-group ai-sdlc-admins
+  # the installation's --kubeconfig and --context, so the Group is created on the same cluster
+  oc --kubeconfig KUBECONFIG --context CONTEXT adm groups new ai-sdlc-admins \
+    "$(oc --kubeconfig KUBECONFIG --context CONTEXT whoami)"   # then: --admin-group ai-sdlc-admins
   ```
 
 - **`./install.sh openshift up`** handles the Group when `install.tektonCI`
@@ -963,7 +965,8 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
     narrow as cluster-admin. Up's report adds a note when the Group it
     created is empty.
   - **No built-in group.** Without one of these groups, such an identity
-    is refused before any change.
+    is refused before any change, unless `kubectl auth whoami` already
+    reports it in the configured `admins.group`.
 
   With external OIDC authentication (no OpenShift OAuth server), the API
   server does not consult Group objects. Up then times out and says so.
