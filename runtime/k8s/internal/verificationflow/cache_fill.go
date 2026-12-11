@@ -3,6 +3,7 @@ package verificationflow
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ type cacheAPI interface {
 	CheckDependencyCache(ctx context.Context, key string) error
 	RequestDependencyCache(ctx context.Context, r podtransport.DependencyCacheRequest) (string, error)
 	DependencyCacheRunState(ctx context.Context, name string) podtransport.DependencyOverlayRunState
+	DependencyCacheRunRetryable(ctx context.Context, name string) bool
 }
 
 // cacheRequest returns the base cache fill for a verification, or ok false
@@ -82,9 +84,10 @@ func cacheBudget(f *CacheFill, v project.Verification, expires, now time.Time) t
 }
 
 // Retries of the automated fill within one verification (issue #1178): a
-// fill run that fails (a transient checkout or repository manager failure)
-// is requested again after a growing pause, at most cacheFillAttempts runs
-// per verification and only while the wait's budget still covers the pause.
+// fill run whose task failed (a transient checkout or repository manager
+// failure; podtransport.Client.DependencyCacheRunRetryable) is requested
+// again after a growing pause, at most cacheFillAttempts runs per
+// verification and only while the wait's budget still covers the pause.
 const cacheFillAttempts = 3
 
 // cacheFillBackoff is the pause before attempt n+1 (a variable for tests):
@@ -93,6 +96,12 @@ var cacheFillBackoff = func(n int) time.Duration { return 30 * time.Second << (n
 
 // cacheFillRequestTimeout bounds the request made without a wait.
 const cacheFillRequestTimeout = 30 * time.Second
+
+// cacheFillLog is where the fill's decisions are logged (a variable for
+// tests): the key digest, run names, attempts and budgets only.
+var cacheFillLog = func() *slog.Logger {
+	return slog.Default().With("component", "verifier", "stage", "dependency-cache-fill")
+}
 
 // fillDependencyCache requests the automated fill of the base cache and
 // waits, at most budget, until its claim is sealed. It reports whether the
@@ -121,7 +130,8 @@ func fillDependencyCache(ctx context.Context, api cacheAPI, request podtransport
 	return awaitSealed(ctx, budget, fence, renew,
 		func(ctx context.Context) bool { return api.CheckDependencyCache(ctx, request.Key) == nil },
 		func(ctx context.Context) (string, error) { return api.RequestDependencyCache(ctx, request) },
-		api.DependencyCacheRunState, sealRetry{attempts: cacheFillAttempts, backoff: cacheFillBackoff, requestWithoutWait: true})
+		api.DependencyCacheRunState, sealRetry{attempts: cacheFillAttempts, backoff: cacheFillBackoff, requestWithoutWait: true,
+			retryable: api.DependencyCacheRunRetryable, log: cacheFillLog().With("key", request.Key)})
 }
 
 // sealRetry is how awaitSealed retries. The zero value requests one run and
@@ -134,6 +144,17 @@ type sealRetry struct {
 	// requestWithoutWait requests one run, not waited for, when the budget
 	// is too short to wait.
 	requestWithoutWait bool
+	// retryable reports whether a failed run may be requested again (nil:
+	// any failed run).
+	retryable func(ctx context.Context, name string) bool
+	// log records the decisions (nil: none).
+	log *slog.Logger
+}
+
+func (r sealRetry) info(msg string, args ...any) {
+	if r.log != nil {
+		r.log.Info(msg, args...)
+	}
 }
 
 // awaitSealed is the bounded request-and-wait both trusted stages share:
@@ -148,29 +169,41 @@ type sealRetry struct {
 func awaitSealed(ctx context.Context, budget time.Duration, fence, renew func() error, sealed func(context.Context) bool,
 	request func(context.Context) (string, error), state func(context.Context, string) podtransport.DependencyOverlayRunState, retry sealRetry) bool {
 	if budget < overlayPoll {
-		if !retry.requestWithoutWait || fence() != nil {
+		if !retry.requestWithoutWait {
 			return false
 		}
 		if sealed(ctx) {
 			return true
 		}
+		if fence() != nil {
+			retry.info("no time to wait for a fill; fence stopped the request", "budget", budget.String())
+			return false
+		}
 		ctx, cancel := context.WithTimeout(ctx, cacheFillRequestTimeout)
 		defer cancel()
-		_, _ = request(ctx)
+		if name, err := request(ctx); err != nil {
+			retry.info("no time to wait for a fill; the request was refused", "budget", budget.String(), "error", err.Error())
+		} else {
+			retry.info("no time to wait for a fill; requested, not awaited (it seals for the next verification)",
+				"budget", budget.String(), "run", name)
+		}
 		return false
 	}
 	if sealed(ctx) {
 		return true
 	}
 	if fence() != nil {
+		retry.info("fence stopped the fill request")
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	name, err := request(ctx)
 	if err != nil {
+		retry.info("fill request refused", "error", err.Error())
 		return false
 	}
+	retry.info("fill requested", "run", name, "attempt", 1, "budget", budget.String())
 	ticker := time.NewTicker(overlayPoll)
 	defer ticker.Stop()
 	finished, attempt := false, 1
@@ -178,6 +211,7 @@ func awaitSealed(ctx context.Context, budget time.Duration, fence, renew func() 
 	for {
 		select {
 		case <-ctx.Done():
+			retry.info("the wait for the fill ended", "run", name, "attempt", attempt)
 			return false
 		case <-ticker.C:
 		}
@@ -185,6 +219,7 @@ func awaitSealed(ctx context.Context, budget time.Duration, fence, renew func() 
 			return false
 		}
 		if sealed(ctx) {
+			retry.info("cache sealed", "run", name, "attempt", attempt)
 			return true
 		}
 		if !retryAt.IsZero() {
@@ -192,12 +227,15 @@ func awaitSealed(ctx context.Context, budget time.Duration, fence, renew func() 
 				continue
 			}
 			if fence() != nil {
+				retry.info("fence stopped the fill retry", "attempt", attempt+1)
 				return false
 			}
 			if name, err = request(ctx); err != nil {
+				retry.info("fill retry refused", "attempt", attempt+1, "error", err.Error())
 				return false
 			}
 			attempt, retryAt = attempt+1, time.Time{}
+			retry.info("fill requested", "run", name, "attempt", attempt)
 			continue
 		}
 		if finished {
@@ -206,12 +244,21 @@ func awaitSealed(ctx context.Context, budget time.Duration, fence, renew func() 
 		switch state(ctx, name) {
 		case podtransport.OverlayRunFailed:
 			if attempt >= max(retry.attempts, 1) || retry.backoff == nil {
+				if retry.attempts > 1 {
+					retry.info("fill failed; retries exhausted", "run", name, "attempts", attempt)
+				}
+				return false
+			}
+			if retry.retryable != nil && !retry.retryable(ctx, name) {
+				retry.info("fill failed for a cause a new run would repeat; not retried", "run", name, "attempt", attempt)
 				return false
 			}
 			pause := retry.backoff(attempt)
 			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= pause+overlayPoll {
+				retry.info("fill failed; no time left for a retry", "run", name, "attempt", attempt, "pause", pause.String())
 				return false
 			}
+			retry.info("fill failed; retrying after a pause", "run", name, "attempt", attempt, "pause", pause.String())
 			retryAt = time.Now().Add(pause)
 		case podtransport.OverlayRunSucceeded:
 			finished = true

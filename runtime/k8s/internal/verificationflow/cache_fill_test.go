@@ -1,8 +1,10 @@
 package verificationflow
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -92,8 +94,10 @@ type fakeCacheAPI struct {
 	requestErr  error
 	// requestErrAfter > 0 refuses every request after that many.
 	requestErrAfter int
-	states          []podtransport.DependencyOverlayRunState
-	polls           int
+	// deterministic: a failed run's cause would repeat (not retryable).
+	deterministic bool
+	states        []podtransport.DependencyOverlayRunState
+	polls         int
 }
 
 func (f *fakeCacheAPI) CheckDependencyCache(context.Context, string) error {
@@ -110,6 +114,10 @@ func (f *fakeCacheAPI) RequestDependencyCache(_ context.Context, r podtransport.
 		return "", podtransport.ErrPermission
 	}
 	return "deps-cache-" + r.Key[:32] + "-000000", f.requestErr
+}
+
+func (f *fakeCacheAPI) DependencyCacheRunRetryable(context.Context, string) bool {
+	return !f.deterministic
 }
 
 func (f *fakeCacheAPI) DependencyCacheRunState(context.Context, string) podtransport.DependencyOverlayRunState {
@@ -153,6 +161,7 @@ func TestFillDependencyCacheWaitsBoundedAndFailsSafe(t *testing.T) {
 		"retry seals":         {&fakeCacheAPI{sealedAfter: 6, states: []podtransport.DependencyOverlayRunState{failed, pending}}, time.Minute, ok, ok, true, 2},
 		"retry fenced":        {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{failed}}, time.Minute, fenceAfter(1), ok, false, 1},
 		"no time for a retry": {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{failed}}, 3 * time.Millisecond, ok, ok, false, 1},
+		"deterministic":       {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{failed}, deterministic: true}, time.Minute, ok, ok, false, 1},
 		"retry refused":       {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{failed}, requestErrAfter: 1}, time.Minute, ok, ok, false, 2},
 		// A run that yielded to an older run of the key succeeds without
 		// sealing: the wait goes on for the older run's seal.
@@ -191,6 +200,41 @@ func TestFillDependencyCacheWaitsBoundedAndFailsSafe(t *testing.T) {
 	bad.Revision = "main"
 	if fillDependencyCache(context.Background(), api, bad, time.Minute, ok, ok) || api.checks+len(api.requests) != 0 {
 		t.Fatal("invalid request used")
+	}
+}
+
+// Every decision is logged, so a stop tells "requested, not awaited" from
+// "refused", "fence stopped", "retries exhausted" and "no time for a retry".
+func TestFillDependencyCacheLogsItsDecisions(t *testing.T) {
+	defer func(poll time.Duration, backoff func(int) time.Duration, log func() *slog.Logger) {
+		overlayPoll, cacheFillBackoff, cacheFillLog = poll, backoff, log
+	}(overlayPoll, cacheFillBackoff, cacheFillLog)
+	overlayPoll = time.Millisecond
+	cacheFillBackoff = func(int) time.Duration { return time.Millisecond }
+	var out bytes.Buffer
+	cacheFillLog = func() *slog.Logger { return slog.New(slog.NewTextHandler(&out, nil)) }
+	request, _ := cacheRequest(cacheFillFixture(), cacheManifest(), dependencyVerification(), cacheBase(), "a/b", strings.Repeat("c", 40))
+	ok := func() error { return nil }
+	stopped := func() error { return errors.New("stopped") }
+	failed := []podtransport.DependencyOverlayRunState{podtransport.OverlayRunFailed}
+	for label, c := range map[string]struct {
+		api    *fakeCacheAPI
+		budget time.Duration
+		fence  func() error
+		want   string
+	}{
+		"not awaited": {&fakeCacheAPI{sealedAfter: -1}, -time.Minute, ok, "requested, not awaited"},
+		"refused":     {&fakeCacheAPI{sealedAfter: -1, requestErr: podtransport.ErrPermission}, 0, ok, "the request was refused"},
+		"fence":       {&fakeCacheAPI{sealedAfter: -1}, 0, stopped, "fence stopped the request"},
+		"exhausted":   {&fakeCacheAPI{sealedAfter: -1, states: failed}, time.Minute, ok, "retries exhausted"},
+		"no time":     {&fakeCacheAPI{sealedAfter: -1, states: failed}, 2 * time.Millisecond, ok, "no time left for a retry"},
+		"repeatable":  {&fakeCacheAPI{sealedAfter: -1, states: failed, deterministic: true}, time.Minute, ok, "not retried"},
+	} {
+		out.Reset()
+		fillDependencyCache(context.Background(), c.api, request, c.budget, c.fence, ok)
+		if !strings.Contains(out.String(), c.want) || !strings.Contains(out.String(), "key="+request.Key) {
+			t.Errorf("%s: %s", label, out.String())
+		}
 	}
 }
 

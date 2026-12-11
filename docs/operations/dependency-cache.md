@@ -603,14 +603,34 @@ verifier (ai-sdlc-runtime)               ai-sdlc-ci                             
 7. **Retry and recovery** (issue #1178). Nothing records a failed fill: no
    database row, ConfigMap or claim annotation blocks a later one, and every
    verification that finds the cache unsealed requests a fresh run. Within
-   one verification a failed run (a transient checkout or repository manager
-   failure) is requested again after 30 seconds, then 60 seconds, at most 3
-   runs, and only while the wait still covers the pause; each request passes
-   the verification fence first. When the command leaves no time to wait
-   (the execution stage used most of its validity), the verifier still
-   requests one run without waiting for it, so the next verification of the
-   key finds the cache sealed or in progress, instead of no fill being
-   requested at all.
+   one verification a run whose task failed (Tekton reason `Failed`: a
+   checkout, repository manager or Maven failure) is requested again after
+   30 seconds, then 60 seconds, at most 3 runs, and only while the wait
+   still covers the pause; each request passes the verification fence
+   first. The run's state cannot tell a transient task failure (DNS, an
+   unreachable manager) from a deterministic one (an unresolvable artifact),
+   so the attempt bound limits the latter. A run that Tekton refused before
+   any task (a missing pipeline or task, a validation, parameter or
+   workspace failure), timed out, was cancelled or no longer exists is not
+   retried, and a refused request (admission) ends the wait. When the
+   command leaves no time to wait (the execution stage used most of its
+   validity), the verifier still requests one run without waiting for it,
+   so the next verification of the key finds the cache sealed or in
+   progress, instead of no fill being requested at all. The verifier logs
+   each decision (stage `dependency-cache-fill`, with the key, the run, the
+   attempt and the budget): requested, requested but not awaited, refused,
+   stopped by the fence, retried, not retried, retries exhausted, no time
+   for a retry, sealed, wait ended.
+
+   Failed fill runs stay in `ai-sdlc-ci` until something removes them; their
+   checkout claims (`volumeClaimTemplate`) go with them, and the work claim
+   `deps-<key>` is reused by the next run. The next successful seal collects
+   finished cache runs older than an hour. On OpenShift, the OpenShift
+   Pipelines pruner also bounds them (TektonConfig `spec.pruner`, by default
+   the newest 100 PipelineRuns per namespace, daily). Upstream Tekton on kind
+   has no pruner: the next successful seal collects them, or remove a failed
+   run by name (`kubectl -n ai-sdlc-ci delete pipelinerun
+   deps-cache-<...>`).
 
 The verifier waits for the base cache before it resolves a candidate
 overlay; both waits share the command's remaining time.

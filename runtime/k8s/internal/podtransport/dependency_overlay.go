@@ -153,14 +153,21 @@ func (client *Client) DependencyOverlayRunState(ctx context.Context, name string
 // pipelineRunState reads the Succeeded condition of a CI PipelineRun the
 // caller named and validated.
 func (client *Client) pipelineRunState(ctx context.Context, name string) DependencyOverlayRunState {
+	state, _ := client.pipelineRunCondition(ctx, name)
+	return state
+}
+
+// pipelineRunCondition reads a run's state and its Succeeded condition's
+// reason ("" when absent, unreadable or the run no longer exists).
+func (client *Client) pipelineRunCondition(ctx context.Context, name string) (DependencyOverlayRunState, string) {
 	status, raw, err := client.ciRequest(ctx, http.MethodGet, name, nil)
 	switch {
 	case err != nil:
-		return OverlayRunPending
+		return OverlayRunPending, ""
 	case status == http.StatusNotFound:
-		return OverlayRunFailed
+		return OverlayRunFailed, ""
 	case status != http.StatusOK:
-		return OverlayRunPending
+		return OverlayRunPending, ""
 	}
 	var run struct {
 		Metadata struct {
@@ -170,11 +177,12 @@ func (client *Client) pipelineRunState(ctx context.Context, name string) Depende
 			Conditions []struct {
 				Type   string `json:"type"`
 				Status string `json:"status"`
+				Reason string `json:"reason"`
 			} `json:"conditions"`
 		} `json:"status"`
 	}
 	if json.Unmarshal(raw, &run) != nil || run.Metadata.Name != name {
-		return OverlayRunPending
+		return OverlayRunPending, ""
 	}
 	for _, c := range run.Status.Conditions {
 		if c.Type != "Succeeded" {
@@ -182,12 +190,12 @@ func (client *Client) pipelineRunState(ctx context.Context, name string) Depende
 		}
 		switch c.Status {
 		case "True":
-			return OverlayRunSucceeded
+			return OverlayRunSucceeded, c.Reason
 		case "False":
-			return OverlayRunFailed
+			return OverlayRunFailed, c.Reason
 		}
 	}
-	return OverlayRunPending
+	return OverlayRunPending, ""
 }
 
 // ciRequest is one bounded request for the CI namespace's PipelineRuns with
