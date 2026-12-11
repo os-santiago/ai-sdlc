@@ -501,7 +501,7 @@ def observe(run, kubectl, lock=None):
             'ready': all(deployments.values()) and hardened and present == sorted(PIPELINES) and present_tasks == sorted(TASKS)}
 
 
-def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_operator_user=None):
+def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_operator_user=None, admin_groups=None):
     """Offline validation of the desired state; no download or cluster access.
 
     On kind, the pinned upstream release and the committed catalog. On
@@ -511,15 +511,16 @@ def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_oper
     lock, lock_digest = lockfile()
     config, config_digest = configuration()
     if platform == 'kind':
-        if runtime_class not in (None, DEFAULT_RUNTIME_CLASS) or node_selector or pipelines_operator_user is not None:
+        if (runtime_class not in (None, DEFAULT_RUNTIME_CLASS) or node_selector or pipelines_operator_user is not None
+                or admin_groups is not None):
             raise ValueError('The kind catalog admits the ai-sdlc-offline class and the kind placement only; '
-                             'runtime class, placement and operator options select the openshift platform')
+                             'runtime class, placement, operator and administrator group options select the openshift platform')
         _, ci_digest = ci_manifests()
         return {'release': lock['release'], 'lockSHA256': lock_digest, 'configurationSHA256': config_digest,
                 'ciSHA256': ci_digest, 'namespace': CI_NAMESPACE, 'pipelines': list(PIPELINES)}
     if platform != 'openshift':
         raise ValueError('Tekton CI plans the kind or openshift platform only')
-    options = openshift_options(runtime_class, node_selector, pipelines_operator_user)
+    options = openshift_options(runtime_class, node_selector, pipelines_operator_user, admin_groups)
     _, committed_digest = ci_manifests()
     _, ci_digest = ci_manifests('openshift', **options)
     return {'platform': 'openshift',
@@ -532,20 +533,22 @@ def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_oper
             'namespace': CI_NAMESPACE, 'pipelines': list(PIPELINES),
             'runtimeClass': options['runtime_class'], 'nodeSelector': options['node_selector'],
             'dnsEgress': openshift_manifests.OPENSHIFT_DNS_NAMESPACE + ':' + str(openshift_manifests.OPENSHIFT_DNS_PORT),
-            'administratorGroups': list(OPENSHIFT_ADMIN_GROUPS), 'pipelinesOperatorUser': options['pipelines_operator_user'],
+            'administratorGroups': list(openshift_admin_groups(options['admin_groups'])),
+            'extraAdministratorGroups': list(extra_admin_groups(options['admin_groups'])), 'pipelinesOperatorUser': options['pipelines_operator_user'],
             'tektonConfigPatch': openshift_tekton_config_patch(config), 'tektonConfigWarning': TEKTON_CONFIG_WARNING,
             'installer': './install.sh local --platform openshift --tekton-ci applies this rendering after '
                          'openshift_pipelines_preflight passes; it never installs or reconfigures the operator unless '
                          '--configure-openshift-pipelines is given'}
 
 
-def openshift_options(runtime_class=None, node_selector=None, pipelines_operator_user=None):
+def openshift_options(runtime_class=None, node_selector=None, pipelines_operator_user=None, admin_groups=None):
     """openshift_ci_files keyword arguments with the defaults filled in. An
     explicit empty value is refused by openshift_ci_files, not defaulted."""
     return {'runtime_class': DEFAULT_RUNTIME_CLASS if runtime_class is None else runtime_class,
             'node_selector': {} if node_selector is None else node_selector,
             'pipelines_operator_user': OPENSHIFT_PIPELINES_OPERATOR_USER if pipelines_operator_user is None
-            else pipelines_operator_user}
+            else pipelines_operator_user,
+            'admin_groups': list(DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS) if admin_groups is None else admin_groups}
 
 
 CI_PLACEMENT = "nodeSelector == {'ai-sdlc.io/ci-node': 'true'}"
@@ -643,6 +646,16 @@ KIND_ADMIN_GROUPS = ('system:masters', 'kubeadm:cluster-admins')
 # OpenShift's cluster administrators (kube:admin, system:admin) are members
 # of system:cluster-admins.
 OPENSHIFT_ADMIN_GROUPS = KIND_ADMIN_GROUPS + ('system:cluster-admins',)
+# An identity-provider user who is cluster-admin through a ClusterRoleBinding
+# carries none of those groups (only system:authenticated[:oauth] and its
+# Group objects), and no Group can be named system:cluster-admins (#1170):
+# the OpenShift rendering also exempts these Group objects (--admin-group;
+# ./install.sh openshift up creates and fills the default one).
+DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS = ('ai-sdlc-admins',)
+MAX_EXTRA_ADMIN_GROUPS = 8
+# A conservative OpenShift Group name: no ':' (so never a system group), no
+# quote, backslash or space that could reach a CEL string.
+_ADMIN_GROUP = re.compile(r'[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?')
 _LABEL_KEY = re.compile(r'(?:[a-z0-9]([-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?'
                         r'[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?')
 _LABEL_VALUE = re.compile(r'(?:[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?')
@@ -661,8 +674,31 @@ def _cel_strings(values):
     return '[' + ', '.join("'" + v + "'" for v in values) + ']'
 
 
+def extra_admin_groups(groups=None):
+    """The validated extra administrator Group names of the OpenShift
+    rendering: DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS when groups is None, an
+    explicit (possibly empty) list otherwise. Refused before any CEL use."""
+    if groups is None:
+        return DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS
+    if isinstance(groups, str) or not isinstance(groups, (list, tuple)):
+        raise ValueError('The administrator groups must be a list of Group names')
+    groups = tuple(groups)
+    if len(groups) > MAX_EXTRA_ADMIN_GROUPS or len(set(groups)) != len(groups):
+        raise ValueError('Name up to %d distinct administrator groups' % MAX_EXTRA_ADMIN_GROUPS)
+    for group in groups:
+        if not isinstance(group, str) or not _ADMIN_GROUP.fullmatch(group):
+            raise ValueError('Invalid administrator group name ' + json.dumps(group) + ': use an OpenShift Group name of '
+                             'up to 63 letters, digits, "-", "_" or "." (no ":"), such as ai-sdlc-admins')
+    return groups
+
+
+def openshift_admin_groups(groups=None):
+    """Every group the OpenShift rendering exempts as an administrator."""
+    return OPENSHIFT_ADMIN_GROUPS + extra_admin_groups(groups)
+
+
 def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector=None,
-                       pipelines_operator_user=OPENSHIFT_PIPELINES_OPERATOR_USER):
+                       pipelines_operator_user=OPENSHIFT_PIPELINES_OPERATOR_USER, admin_groups=None):
     """Render the committed catalog (file name to text) for OpenShift.
 
     - every fixed runAsUser and runAsGroup goes, so restricted-v2 assigns
@@ -674,7 +710,8 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
     - the run template admits exactly node_selector (a label map; empty by
       default, as a sandbox class places its pods through its own
       scheduling) and no tolerations, instead of kind's CI-worker placement;
-    - system:cluster-admins counts as a cluster administrator group;
+    - system:cluster-admins counts as a cluster administrator group, and so
+      does each admin_groups Group (default ai-sdlc-admins, #1170);
     - the ConfigMap policies let each of OpenShift's CA bundle publishers
       (OPENSHIFT_CA_BUNDLES, with pipelines_operator_user as the operator)
       write and delete only its own bundle(s).
@@ -689,6 +726,7 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
         raise ValueError('The CI node selector takes up to 8 Kubernetes label key=value pairs')
     if not isinstance(pipelines_operator_user, str) or not _SERVICE_ACCOUNT_USER.fullmatch(pipelines_operator_user):
         raise ValueError('The OpenShift Pipelines operator user must be system:serviceaccount:NAMESPACE:NAME')
+    administrators = openshift_admin_groups(admin_groups)
     if set(files) != set(CI_FILES):
         raise ValueError('Unexpected Tekton CI desired-state files')
     rendered = openshift_manifests.without_fixed_identities(files, FIXED_IDENTITY_LINES)
@@ -714,8 +752,8 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
                       'in the run template ' + ('only the configured node selector' if selector else 'no node placement'),
                       1, 'placement message')
     policy = _replace(policy, "g == 'system:masters' || g == 'kubeadm:cluster-admins'",
-                      ' || '.join("g == '%s'" % g for g in OPENSHIFT_ADMIN_GROUPS), 5, 'administrator groups')
-    policy = _replace(policy, 'g in ' + _cel_strings(KIND_ADMIN_GROUPS), 'g in ' + _cel_strings(OPENSHIFT_ADMIN_GROUPS),
+                      ' || '.join("g == '%s'" % g for g in administrators), 5, 'administrator groups')
+    policy = _replace(policy, 'g in ' + _cel_strings(KIND_ADMIN_GROUPS), 'g in ' + _cel_strings(administrators),
                       2, 'administrator groups')
     for subject, indent in (('object', '    '), ('oldObject', '    ')):
         pairs = [indent + '    (' + subject + ".metadata.name == '" + name + "' && request.userInfo.username in "
@@ -941,7 +979,8 @@ def delivery_catalog(items, selection, openshift):
 
 def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runtime_class=None, node_selector=None,
                       pipelines_operator_user=None, repository_manager=None, delivery_registry_selection=None,
-                      configure=False, kubeconfig=None, context=None, cache_storage_class=None, workspace_class=None):
+                      configure=False, kubeconfig=None, context=None, cache_storage_class=None, workspace_class=None,
+                      admin_groups=None):
     """The catalog on OpenShift, where the OpenShift Pipelines operator
     provides Tekton: nothing upstream is downloaded or applied, and nothing
     is written to the operator's namespace. With configure, the reviewed
@@ -956,7 +995,7 @@ def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runt
     quotas = quotas or pod_quotas()
     lock, _ = lockfile()
     config, config_digest = configuration()
-    options = openshift_options(runtime_class, node_selector, pipelines_operator_user)
+    options = openshift_options(runtime_class, node_selector, pipelines_operator_user, admin_groups)
     ci_raw, ci_digest = ci_manifests('openshift', **options)
     claims = (cache_claims(repositories, cache_storage_class) if cache_storage_class else
               cache_claims(repositories, workspace_class, 'ReadWriteOnce') if workspace_class else cache_claims(repositories))
@@ -991,6 +1030,7 @@ def install_openshift(run, kubectl, cluster_uid, repositories, quotas=None, runt
                 configurationSHA256=config_digest, ciSHA256=ci_digest,
                 runtimeClass=options['runtime_class'], nodeSelector=options['node_selector'],
                 pipelinesOperatorUser=options['pipelines_operator_user'],
+                administratorGroups=list(openshift_admin_groups(options['admin_groups'])),
                 admissionAttempts=attempts, releasedAssistants=released, podQuotas=quotas,
                 mavenDependencies=({'egress': REPOSITORY_MANAGER_EGRESS, 'settingsConfigMap': CI_NAMESPACE + '/' + MAVEN_SETTINGS_CONFIGMAP,
                                     'credential': repository_manager['credential'], 'appliedTaskSHA256': task_digest}
@@ -1225,15 +1265,53 @@ def installer_openshift_options(args):
     """The installer's OpenShift catalog options (openshift_options)."""
     return openshift_options(getattr(args, 'runtime_class', None),
                              parse_node_selector(getattr(args, 'tekton_ci_node_selector', None)),
-                             getattr(args, 'tekton_ci_pipelines_operator_user', None))
+                             getattr(args, 'tekton_ci_pipelines_operator_user', None),
+                             getattr(args, 'admin_group', None))
+
+
+def whoami(run, kubectl):
+    """The installing identity's user name and groups (kubectl auth whoami,
+    a SelfSubjectReview). Nothing else of the review is kept."""
+    result = run(kubectl + ['auth', 'whoami', '-o', 'json'], capture_output=True, check=False)
+    try:
+        info = (json.loads(result.stdout or '') if result.returncode == 0 else {}).get('status', {}).get('userInfo') or {}
+    except ValueError:
+        info = {}
+    username, groups = info.get('username'), info.get('groups') or []
+    if not isinstance(username, str) or not username or not isinstance(groups, list):
+        raise ValueError('Cannot read the installing identity with kubectl auth whoami (SelfSubjectReview); '
+                         'nothing was changed')
+    return username, [g for g in groups if isinstance(g, str)]
+
+
+def require_admin_identity(run, kubectl, admin_groups=None):
+    """Read-only, before any change on OpenShift (#1170): the installing
+    identity must be one the CI admission policies exempt as an
+    administrator, or the installer's own writes into ai-sdlc-ci (such as
+    its Maven settings ConfigMap) are denied halfway through. Returns the
+    identity and the administrator group(s) that cover it."""
+    administrators = openshift_admin_groups(admin_groups)
+    username, groups = whoami(run, kubectl)
+    covered = sorted(set(groups) & set(administrators))
+    if not covered:
+        extra = extra_admin_groups(admin_groups)
+        group = extra[0] if extra else DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS[0]
+        raise ValueError('The installing identity ' + json.dumps(username) + ' is in none of the administrator groups the '
+                         'Tekton CI admission policies exempt (' + ', '.join(administrators) + '), so they would deny the '
+                         "installer's own writes. Nothing was changed. Add the user to an administrator Group, for "
+                         'example: oc adm groups new ' + group + ' ' + username + ' (or oc adm groups add-users ' + group
+                         + ' ' + username + '), select an existing Group with --admin-group, or run ./install.sh '
+                         'openshift up, which creates the Group (docs/operations/openshift.md#administrator-group)')
+    return {'username': username, 'administratorGroups': covered}
 
 
 def validate_options(args):
     openshift_only = (getattr(args, 'tekton_ci_node_selector', None) or getattr(args, 'tekton_ci_pipelines_operator_user', None)
-                      is not None or getattr(args, 'configure_openshift_pipelines', None))
+                      is not None or getattr(args, 'configure_openshift_pipelines', None)
+                      or getattr(args, 'admin_group', None) is not None)
     if openshift_only and (not getattr(args, 'tekton_ci', None) or getattr(args, 'platform', None) != 'openshift'):
-        raise ValueError('--tekton-ci-node-selector, --tekton-ci-pipelines-operator-user and --configure-openshift-pipelines '
-                         'require --tekton-ci on --platform openshift')
+        raise ValueError('--tekton-ci-node-selector, --tekton-ci-pipelines-operator-user, --admin-group and '
+                         '--configure-openshift-pipelines require --tekton-ci on --platform openshift')
     if not getattr(args, 'tekton_ci', None):
         if getattr(args, 'tekton_ci_repository', None):
             raise ValueError('--tekton-ci-repository requires --tekton-ci')
@@ -1268,11 +1346,13 @@ def main(argv=None):
     parser.add_argument('--node-selector', action='append', default=[], metavar='KEY=VALUE',
                         help='node label the CI run template may select; openshift only (repeat; default none)')
     parser.add_argument('--pipelines-operator-user', help='OpenShift Pipelines operator service account user; openshift only')
+    parser.add_argument('--admin-group', action='append', metavar='NAME',
+                        help='extra OpenShift Group exempted as administrator; openshift only (repeat; default ai-sdlc-admins)')
     args = parser.parse_args(argv)
     try:
         selector = parse_node_selector(args.node_selector)
         options = {'runtime_class': args.runtime_class, 'node_selector': selector,
-                   'pipelines_operator_user': args.pipelines_operator_user}
+                   'pipelines_operator_user': args.pipelines_operator_user, 'admin_groups': args.admin_group}
         if args.command == 'plan':
             sys.stdout.write(json.dumps(plan(args.platform, **options), indent=1, sort_keys=True) + '\n')
             return 0

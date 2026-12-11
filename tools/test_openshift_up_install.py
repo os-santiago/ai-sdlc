@@ -20,7 +20,7 @@ UID = 'kube-system-uid-1'
 ALIASES = {'runtimeclass': 'runtimeclasses.node.k8s.io', 'namespace': 'namespaces', 'route': 'routes.route.openshift.io'}
 KIND_RESOURCE = {'Subscription': up.SUBSCRIPTION, 'Namespace': 'namespaces', 'OperatorGroup': up.OPERATOR_GROUP,
                  'KataConfig': up.KATA_CONFIG, 'RuntimeClass': 'runtimeclasses.node.k8s.io',
-                 'ValidatingAdmissionPolicy': 'validatingadmissionpolicies.admissionregistration.k8s.io'}
+                 'ValidatingAdmissionPolicy': 'validatingadmissionpolicies.admissionregistration.k8s.io', 'Group': up.GROUP}
 
 
 CRD = 'customresourcedefinitions.apiextensions.k8s.io'
@@ -53,6 +53,11 @@ class FakeCluster:
         self.objects, self.calls, self.mutations = {}, [], []
         self.fail_reads, self.recreate_tekton_config, self.catalog_ready = (), False, True
         self.fail_deletes = set()
+        # kubectl auth whoami: an identity-provider cluster-admin, whose
+        # groups are its Group objects (group_cache: membership the API
+        # server does not report yet, polls before it does).
+        self.username, self.groups, self.group_lag = 'alice', ['system:authenticated:oauth', 'system:authenticated'], 0
+        self.groups_from_objects = True
         if pipelines_ready:
             self.add({'kind': 'CustomResourceDefinition', 'metadata': {'name': 'pipelines.tekton.dev'}}, resource=CRD)
         self.now = 0.0
@@ -118,6 +123,15 @@ class FakeCluster:
         if self.fail_reads and args[0] == 'get' and args[1] in self.fail_reads:
             return completed('', 1, 'Error from server (Forbidden): ' + args[1] + ' is forbidden')
         verb = args[0]
+        if args[:2] == ['auth', 'whoami']:
+            groups = list(self.groups)
+            if self.groups_from_objects:
+                if self.group_lag:
+                    self.group_lag -= 1
+                else:
+                    groups += [n for (r, _, n), i in sorted(self.objects.items()) if r == up.GROUP and self.username in (i.get('users') or [])]
+            return completed(json.dumps({'kind': 'SelfSubjectReview', 'status': {'userInfo': {
+                'username': self.username, 'groups': groups, 'extra': {'scopes.authorization.openshift.io': ['x']}}}}))
         if verb == 'api-versions':
             return completed('v1\nsecurity.openshift.io/v1\nroute.openshift.io/v1\n')
         if verb == 'get' and args[1:3] == ['namespace', 'kube-system']:
@@ -166,7 +180,11 @@ class FakeCluster:
         if verb == 'patch':
             self.mutations.append(('patch',) + tuple(args[1:3]))
             item = self.find(args[1], args[2])
-            item['spec'].update(json.loads(args[args.index('-p') + 1])['spec'])
+            patch_body = json.loads(args[args.index('-p') + 1])
+            if args[1] == up.GROUP:
+                item.update(patch_body)
+            else:
+                item['spec'].update(patch_body['spec'])
             return completed()
         raise AssertionError(argv)
 
@@ -402,7 +420,8 @@ class PlanTests(Base):
         plan = json.loads(out.getvalue())
         self.assertTrue(plan['offline'])
         steps = [s['step'] for s in plan['steps']]
-        self.assertEqual(steps, ['openshift-pipelines', 'sandboxed-containers', 'kataconfig', 'image-registry', 'installer'])
+        self.assertEqual(steps, ['openshift-pipelines', 'sandboxed-containers', 'kataconfig', 'image-registry', 'admin-group',
+                                 'installer'])
         subscription = plan['steps'][0]['createIfAbsent'][0]
         self.assertEqual(subscription['metadata']['labels'], {up.UP_LABEL: 'owned'})
         self.assertEqual(subscription['spec']['name'], up.PIPELINES_PACKAGE)
@@ -419,9 +438,10 @@ class UpTests(Base):
         code, out = self.main(['up', '--config', str(self.write())], fake, installer)
         self.assertEqual(code, 0)
         created = [m for m in fake.mutations if m[0] == 'create']
-        self.assertEqual([m[1] for m in created], ['Subscription', 'Namespace', 'OperatorGroup', 'Subscription', 'KataConfig'])
+        self.assertEqual([m[1] for m in created], ['Subscription', 'Namespace', 'OperatorGroup', 'Subscription', 'KataConfig',
+                                                   'Group'])
         for (resource, _, _), item in fake.objects.items():
-            if resource in (up.SUBSCRIPTION, up.KATA_CONFIG, up.OPERATOR_GROUP):
+            if resource in (up.SUBSCRIPTION, up.KATA_CONFIG, up.OPERATOR_GROUP, up.GROUP):
                 self.assertTrue(up.is_up_owned(item, UID, 'ai-sdlc-beta'))
         self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
         report = json.loads(out)
@@ -452,7 +472,7 @@ class UpTests(Base):
         code, out = self.main(['up', '--config', path], fake)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['openshiftPipelines']['action'], 'present-not-owned')
-        self.assertFalse([m for m in fake.mutations if m[0] == 'create'])
+        self.assertEqual([m for m in fake.mutations if m[0] == 'create'], [('create', 'Group', 'ai-sdlc-admins')])
 
     def test_operator_timeout_stops_before_the_installer(self):
         fake, installer = FakeCluster(operators_install=False), Installer()
@@ -520,8 +540,9 @@ class UpTests(Base):
         report = json.loads(out)
         self.assertEqual(report['openshiftPipelines']['action'], 'present-not-owned')
         self.assertEqual(report['sandbox']['subscription']['action'], 'present-not-owned')
-        # Only the KataConfig is new: no Subscription, Namespace or OperatorGroup.
-        self.assertEqual([m[1] for m in fake.mutations if m[0] == 'create'], ['KataConfig'])
+        # Only the KataConfig (and the administrator Group) is new: no
+        # Subscription, Namespace or OperatorGroup.
+        self.assertEqual([m[1] for m in fake.mutations if m[0] == 'create'], ['KataConfig', 'Group'])
         # TektonConfig or an operator CSV without any Subscription: preinstalled.
         for resource, item in (('tektonconfig.operator.tekton.dev', {'kind': 'TektonConfig', 'metadata': {'name': 'config'}}),
                                (up.CSV, {'kind': 'ClusterServiceVersion', 'metadata': {
@@ -1562,6 +1583,146 @@ class ProductionBootstrapTests(Base):
     def test_a_missing_ansible_playbook_is_named(self):
         with patch.object(up.shutil, 'which', return_value=None), self.assertRaisesRegex(ValueError, 'ansible-playbook on PATH'):
             up.run_production_bootstrap(['ansible-playbook', 'production.yml'])
+
+
+class AdminGroupTests(Base):
+    """#1170: the Group the Tekton CI admission policies exempt as
+    administrator, for an identity-provider cluster-admin."""
+
+    NO_TEKTON = ('tektonCI', 'configureOpenShiftPipelines', 'delivery', 'deliveryRegistry')
+
+    def write_without_tekton(self, **changes):
+        path = self.write(**changes)
+        config = json.loads(path.read_text())
+        for key in self.NO_TEKTON:
+            config['install'].pop(key, None)
+        path.write_text(json.dumps(config))
+        return path
+
+    def up(self, fake=None, installer=None, tekton=True, **changes):
+        fake, installer = fake or FakeCluster(pipelines_ready=True), installer or Installer()
+        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+        changes.setdefault('operators', {'pipelines': {'install': False}, 'sandbox': {'mode': 'existing'}})
+        changes['install'] = dict({'deliveryRegistry': {'mode': 'zot'}}, **changes.get('install', {}))
+        path = self.write(**changes) if tekton else self.write_without_tekton(**changes)
+        code, out = self.main(['up', '--config', str(path)], fake, installer)
+        return fake, installer, json.loads(out)
+
+    def test_up_creates_an_owned_group_with_the_installing_identity_before_the_installer(self):
+        fake, installer, report = self.up(admins={'users': ['bob@example.com']})
+        group = fake.find(up.GROUP, 'ai-sdlc-admins')
+        self.assertEqual(group['apiVersion'], 'user.openshift.io/v1')
+        self.assertEqual(group['users'], ['alice', 'bob@example.com'])
+        self.assertTrue(up.is_up_owned(group, UID, 'ai-sdlc-beta'))
+        self.assertEqual(report['adminGroup'], {'group': 'ai-sdlc-admins', 'username': 'alice', 'action': 'created',
+                                                'users': ['alice', 'bob@example.com'], 'administratorGroups': ['ai-sdlc-admins']})
+        self.assertEqual(fake.mutations, [('create', 'Group', 'ai-sdlc-admins')])
+        local = installer.calls[-1]
+        self.assertEqual(local[0], 'local')
+        self.assertEqual(local[local.index('--admin-group') + 1], 'ai-sdlc-admins')
+        plan = installer.calls[0]
+        self.assertEqual(plan[plan.index('--admin-group') + 1], 'ai-sdlc-admins', 'the installer validates it offline first')
+        self.assertNotIn('scopes', json.dumps(report), 'only the user name and groups of the review are kept')
+
+    def test_up_waits_for_the_membership_and_names_external_oidc_on_timeout(self):
+        fake = FakeCluster(pipelines_ready=True)
+        fake.group_lag = 3
+        _, installer, report = self.up(fake)
+        self.assertEqual(report['adminGroup']['administratorGroups'], ['ai-sdlc-admins'])
+        fake = FakeCluster(pipelines_ready=True)
+        fake.groups_from_objects = False  # external OIDC: Group objects are not consulted
+        installer = Installer()
+        with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*external OIDC.*--admin-group'):
+            self.up(fake, installer)
+        self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
+
+    def test_a_selected_group_rerun_and_added_members(self):
+        fake, installer, _ = self.up(admins={'group': 'platform-admins'})
+        self.assertIsNone(fake.find(up.GROUP, 'ai-sdlc-admins'))
+        self.assertEqual(fake.find(up.GROUP, 'platform-admins')['users'], ['alice'])
+        local = installer.calls[-1]
+        self.assertEqual(local[local.index('--admin-group') + 1], 'platform-admins')
+        before = list(fake.mutations)
+        _, _, report = self.up(fake, admins={'group': 'platform-admins'})
+        self.assertEqual(fake.mutations, before, 'an idempotent rerun changes nothing')
+        self.assertEqual(report['adminGroup']['action'], 'present')
+        _, _, report = self.up(fake, admins={'group': 'platform-admins', 'users': ['carol']})
+        self.assertEqual(fake.mutations[-1], ('patch', up.GROUP, 'platform-admins'))
+        self.assertEqual(fake.find(up.GROUP, 'platform-admins')['users'], ['alice', 'carol'])
+        self.assertEqual(report['adminGroup']['action'], 'members-added')
+
+    def test_a_group_up_did_not_create_is_never_changed(self):
+        fake = FakeCluster(pipelines_ready=True)
+        fake.add({'kind': 'Group', 'metadata': {'name': 'ai-sdlc-admins'}, 'users': ['someone']})
+        installer = Installer()
+        with self.assertRaisesRegex(ValueError, 'up did not create it and "alice" is not a member.*Nothing was changed'):
+            self.up(fake, installer)
+        self.assertEqual(fake.mutations, [])
+        self.assertEqual([c[0] for c in installer.calls], ['plan'])
+        fake.find(up.GROUP, 'ai-sdlc-admins')['users'].append('alice')
+        _, _, report = self.up(fake)
+        self.assertEqual(report['adminGroup']['present'], 'not created by up: never changed')
+        self.assertEqual(fake.mutations, [])
+        self.assertEqual(fake.find(up.GROUP, 'ai-sdlc-admins')['users'], ['someone', 'alice'])
+
+    def test_built_in_administrators_and_identities_that_cannot_be_members(self):
+        fake = FakeCluster(pipelines_ready=True)
+        fake.username, fake.groups = 'kube:admin', ['system:cluster-admins', 'system:authenticated']
+        _, _, report = self.up(fake)
+        self.assertEqual(fake.find(up.GROUP, 'ai-sdlc-admins')['users'], [], 'kube:admin cannot be a Group member')
+        self.assertEqual(report['adminGroup']['administratorGroups'], ['system:cluster-admins'])
+        fake = FakeCluster(pipelines_ready=True)
+        fake.username = 'system:serviceaccount:ops:installer'
+        with self.assertRaisesRegex(ValueError, 'cannot be a Group member.*Nothing was changed'):
+            self.up(fake)
+        self.assertEqual(fake.mutations, [])
+
+    def test_without_tekton_ci_there_is_no_group(self):
+        fake, installer, report = self.up(tekton=False, admins=None)
+        self.assertNotIn('adminGroup', report)
+        self.assertNotIn('--admin-group', installer.calls[-1])
+        self.assertFalse([c for c in fake.calls if 'whoami' in c])
+
+    def test_configuration_rules(self):
+        cases = (({'admins': {'group': 'system:cluster-admins'}}, 'admins.group'),
+                 ({'admins': {'group': "x' || true"}}, 'admins.group'),
+                 ({'admins': {'users': ['a:b']}}, 'admins.users'),
+                 ({'admins': {'users': ['a', 'a']}}, 'must not repeat'),
+                 ({'admins': {'other': 1}}, 'admins'))
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    up.load(self.write(**changes))
+        with self.assertRaisesRegex(ValueError, 'admins requires install.tektonCI'):
+            up.load(self.write_without_tekton(admins={}))
+        for changes, _ in cases:
+            with self.subTest(schema=changes), self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(dict(json.loads(EXAMPLE.read_text()), **changes), schema)
+        self.assertEqual(set(schema['properties']['admins']['properties']), {'group', 'users'})
+
+    def test_up_plan_shows_the_group_step(self):
+        code, out = self.main(['up', '--plan', '--config', str(self.write(admins={'users': ['bob']}))], FakeCluster())
+        self.assertEqual(code, 0)
+        step = next(s for s in json.loads(out)['steps'] if s['step'] == 'admin-group')
+        self.assertEqual(step['createIfAbsent'][0]['users'], ['INSTALLING_USER', 'bob'])
+        self.assertEqual(step['administratorGroups'][-1], 'ai-sdlc-admins')
+        installer = next(s for s in json.loads(out)['steps'] if s['step'] == 'installer')
+        self.assertIn('--admin-group', installer['run'])
+
+    def test_down_removes_the_owned_group_last_and_never_another(self):
+        fake, _, _ = self.up()
+        fake.add({'kind': 'Group', 'metadata': {'name': 'other-admins', 'labels': {up.UP_LABEL: up.UP_LABEL_VALUE},
+                                                'annotations': {up.OWNER_ANNOTATION: 'other-cluster'}}, 'users': ['x']})
+        code, out = self.main(['down', '--config', str(self.write()), '--plan'], fake)
+        self.assertEqual(json.loads(out)['adminGroups'], [{'resource': up.GROUP, 'name': 'ai-sdlc-admins'}])
+        code, _ = self.main(['down', '--config', str(self.write()), '--yes'], fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.mutations[-1], ('delete', up.GROUP, 'ai-sdlc-admins'))
+        self.assertIsNone(fake.find(up.GROUP, 'ai-sdlc-admins'))
+        self.assertIsNotNone(fake.find(up.GROUP, 'other-admins'))
+
 
 if __name__ == '__main__':
     unittest.main()

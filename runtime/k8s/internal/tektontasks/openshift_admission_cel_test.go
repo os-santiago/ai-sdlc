@@ -92,3 +92,39 @@ func TestOpenShiftCIAdmissionPoliciesExemptEachCABundlePublisherForItsOwnBundle(
 		t.Fatal("an OpenShift administrator is not exempt", got)
 	}
 }
+
+// An identity-provider cluster-admin carries only system:authenticated and
+// its Group objects (#1170): the default administrator Group ai-sdlc-admins
+// is exempt wherever the built-in administrator groups are, and nobody else.
+func TestOpenShiftCIAdmissionPoliciesExemptTheAdministratorGroup(t *testing.T) {
+	policies := loadPolicyFile(t, openshiftPolicies)
+	idp := []string{"ai-sdlc-admins", "system:authenticated:oauth", "system:authenticated"}
+	other := []string{"developers", "system:authenticated:oauth", "system:authenticated"}
+	settings := plain(t, map[string]any{"metadata": map[string]any{"name": "ai-sdlc-maven-settings"}, "data": map[string]any{"settings.xml": "x"}})
+	writes, deletes := policies["ai-sdlc-ci-candidate-configmaps"], policies["ai-sdlc-ci-candidate-configmap-deletes"]
+	for _, c := range []struct {
+		groups []string
+		want   string
+	}{
+		{[]string{"system:cluster-admins"}, "skip"},
+		{idp, "skip"},
+		{other, "deny"},
+		{[]string{"ai-sdlc-admins-x", "system:authenticated"}, "deny"},
+	} {
+		if got := verdict(t, writes, admission{operation: "CREATE", resource: "configmaps", username: "alice", groups: c.groups, namespace: "ai-sdlc-ci", object: settings}); got != c.want {
+			t.Fatal("ConfigMap write", c.groups, got, "want", c.want)
+		}
+		if got := verdict(t, deletes, admission{operation: "DELETE", resource: "configmaps", username: "alice", groups: c.groups, namespace: "ai-sdlc-ci", oldObject: settings}); got != c.want {
+			t.Fatal("ConfigMap delete", c.groups, got, "want", c.want)
+		}
+	}
+	runs := policies["ai-sdlc-ci-pipelineruns"]
+	run := imageRun(t)
+	run["spec"].(map[string]any)["taskRunSpecs"].([]any)[0].(map[string]any)["podTemplate"].(map[string]any)["runtimeClassName"] = "kata"
+	if got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: "alice", groups: idp, object: run}); got != "admit" {
+		t.Fatal("the kata image run is refused for an ai-sdlc-admins member", got)
+	}
+	if got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: "bob", groups: other, object: run}); got != "deny" {
+		t.Fatal("the image run is admitted for a non-administrator", got)
+	}
+}

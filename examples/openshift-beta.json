@@ -20,6 +20,10 @@
     "kataSeconds": 3600,
     "deleteSeconds": 900
   },
+  "admins": {
+    "group": "ai-sdlc-admins",
+    "users": []
+  },
   "install": {
     "repository": "OWNER/REPO",
     "environment": "ai-sdlc-production",

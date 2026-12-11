@@ -29,6 +29,13 @@ examples/openshift-beta.json) describes the whole stack:
   installer's ownership record first.
 - status: read-only, one entry per layer.
 
+With install.tektonCI, up also creates (owned, never adopted) the OpenShift
+Group the CI admission policies exempt as administrator (admins.group,
+default ai-sdlc-admins, #1170), holding the installing identity (kubectl auth
+whoami) and admins.users, right before the installer (whether the identity
+can be covered is checked before any change); down removes it when up
+created it.
+
 --plan prints what up or down would do. For up it is offline: it reads no
 cluster and runs no tool. Every cluster call goes through kubectl or helm with
 the file's kubeconfig and context; no Secret is ever read, and credential
@@ -101,6 +108,14 @@ BACKUP_WARNING = ('Deleting ai-sdlc-runtime destroys the database backup Persist
                   '(helm.sh/resource-policy: keep): the installation\'s backups are lost with the namespace.')
 
 DEFAULT_TIMEOUTS = {'operatorSeconds': 900, 'kataSeconds': 3600, 'deleteSeconds': 900}
+# The administrator Group (#1170): its name, its members and how long up waits
+# for the API server to report the new membership.
+GROUP = 'groups.user.openshift.io'
+ADMIN_GROUP_SECONDS = 120
+MAX_ADMIN_USERS = 32
+# An OpenShift user name a Group may list: no ':' or '/' (kube:admin and
+# system:admin are covered by system:cluster-admins and system:masters).
+_USER = re.compile(r'[A-Za-z0-9](?:[-A-Za-z0-9@._+]{0,251}[A-Za-z0-9])?')
 QUICK_START = 'docs/operations/openshift.md#quick-start-one-command'
 
 
@@ -199,7 +214,7 @@ def validate(config):
     """Every structural and cross-field rule, before anything runs. The
     installer's offline plan then checks the derived flags (up only)."""
     _fields(config, 'The configuration', ('apiVersion', 'kind', 'cluster', 'kubeconfig', 'context', 'install'),
-            ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage'))
+            ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage', 'admins'))
     if config['apiVersion'] != API_VERSION or config['kind'] != KIND:
         raise ValueError('Unsupported configuration: apiVersion must be ' + API_VERSION + ' and kind ' + KIND)
     _string(config['cluster'], 'cluster', install.CLUSTER_NAME)
@@ -319,10 +334,43 @@ def validate(config):
     if config.get('configureImageRegistry') and (registry or {}).get('mode') != 'internal':
         raise ValueError('configureImageRegistry applies to install.deliveryRegistry mode internal only')
     validate_dependencies_and_repairs(spec, tekton)
+    validate_admins(config)
     validate_console(config)
     validate_production(config)
     validate_storage(config)
     return config
+
+
+def validate_admins(config):
+    """admins: the administrator Group up creates for the Tekton CI admission
+    policies (group, default ai-sdlc-admins) and its extra members (users)."""
+    if 'admins' not in config:
+        return
+    admins = config['admins']
+    _fields(admins, 'admins', (), ('group', 'users'))
+    if config['install'].get('tektonCI') is not True:
+        raise ValueError('admins requires install.tektonCI (the Group is the CI admission policies\' administrator exemption)')
+    if 'group' in admins:
+        try:
+            tekton_ci_install.extra_admin_groups([admins['group']])
+        except ValueError as error:
+            raise ValueError('admins.group: ' + str(error)) from None
+    if 'users' in admins:
+        _string_list(admins['users'], 'admins.users', _USER, 0, MAX_ADMIN_USERS, 253)
+        if len(set(admins['users'])) != len(admins['users']):
+            raise ValueError('admins.users must not repeat a user')
+
+
+def admin_group(config):
+    """The administrator Group name, or None without install.tektonCI."""
+    if not config['install'].get('tektonCI'):
+        return None
+    return config.get('admins', {}).get('group', tekton_ci_install.DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS[0])
+
+
+def admin_group_object(config, users, cluster_uid='CLUSTER_UID'):
+    return _owned({'apiVersion': 'user.openshift.io/v1', 'kind': 'Group', 'metadata': {'name': admin_group(config)},
+                   'users': list(users)}, cluster_uid, config['cluster'])
 
 
 def _string_list(value, where, pattern, low, high, maximum):
@@ -739,6 +787,8 @@ def installer_args(config, command='local'):
             argv += [flag, str(spec[key])]
     for label, value in sorted(spec.get('tektonCINodeSelector', {}).items()):
         argv += ['--tekton-ci-node-selector', label + '=' + value]
+    if admin_group(config):
+        argv += ['--admin-group', admin_group(config)]
     if spec.get('configureOpenShiftPipelines') and 'configureOpenShiftPipelines' not in skip:
         argv.append('--configure-openshift-pipelines')
     registry = spec.get('deliveryRegistry')
@@ -843,6 +893,15 @@ def plan_up(config):
             step['patchIfNeeded'] = {'resource': delivery_registry.IMAGE_REGISTRY_CONFIG + '/cluster',
                                      'patch': {'spec': {'disableRedirect': True}}, 'warning': IMAGE_REGISTRY_WARNING}
         steps.append(step)
+    if admin_group(config):
+        steps.append({'step': 'admin-group',
+                      'createIfAbsent': [admin_group_object(config, ['INSTALLING_USER'] + config.get('admins', {}).get('users', []))],
+                      'note': 'INSTALLING_USER is the kubectl auth whoami user name (left out when it cannot be a Group member, '
+                              'such as kube:admin, which system:cluster-admins already covers); an owned Group gains missing '
+                              'members, a Group up did not create is never changed. up then waits for the identity to carry '
+                              'an administrator group, as ./install.sh local requires before any change',
+                      'administratorGroups': list(tekton_ci_install.openshift_admin_groups([admin_group(config)])),
+                      'timeoutSeconds': ADMIN_GROUP_SECONDS})
     installer_step = {'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(config, 'plan'),
                       'run': ['./install.sh'] + installer_args(config, 'local')}
     if 'repositoryManager' in config['install']:
@@ -964,6 +1023,78 @@ def ensure(cluster, resource, item, cluster_uid, existing=None):
         return record(item, 'present' if owned else 'present-not-owned')
     cluster.create(item)
     return record(item, 'created')
+
+
+def plan_admin_group(cluster, config, cluster_uid):
+    """Read-only, before any change: the report and the Group change up
+    makes (None for none). Refuses when no Group change can make the identity an
+    administrator the CI admission policies exempt."""
+    group = admin_group(config)
+    username, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
+    built_in = sorted(set(groups) & set(tekton_ci_install.OPENSHIFT_ADMIN_GROUPS))
+    member = _USER.fullmatch(username) is not None
+    if not member and not built_in:
+        raise ValueError('The installing identity ' + json.dumps(username) + ' cannot be a Group member (its name holds '
+                         'a ":" or "/") and is in none of the administrator groups (' + ', '.join(
+                             tekton_ci_install.OPENSHIFT_ADMIN_GROUPS) + '). Nothing was changed. Install as a cluster '
+                         'administrator of the identity provider')
+    desired = list(dict.fromkeys(([username] if member else []) + config.get('admins', {}).get('users', [])))
+    current = cluster.get(GROUP, group)
+    report = {'group': group, 'username': username}
+    if current is None:
+        change = ('create', admin_group_object(config, desired, cluster_uid))
+    elif is_up_owned(current, cluster_uid, config['cluster']):
+        users = current.get('users') or []
+        missing = [u for u in desired if u not in users]
+        change = ('add', users + missing) if missing else None
+    else:
+        report['present'] = 'not created by up: never changed'
+        change = None
+        if not built_in and group not in groups and username not in (current.get('users') or []):
+            raise ValueError('Group ' + group + ' exists but up did not create it and ' + json.dumps(username) + ' is not '
+                             'a member, so the Tekton CI admission policies would deny the installer. Nothing was changed. '
+                             'Add the user (oc adm groups add-users ' + group + ' ' + username + ') or choose another '
+                             'admins.group')
+    return report, change
+
+
+def ensure_admin_group(cluster, config, cluster_uid, planned):
+    """Apply the planned Group change, then wait (bounded) until the API
+    server reports the identity in an administrator group."""
+    report, change = planned
+    group = report['group']
+    if change is not None and change[0] == 'create':
+        cluster.create(change[1])
+        report['action'] = 'created'
+        report['users'] = change[1]['users']
+    elif change is not None:
+        cluster.run(cluster.kubectl + ['patch', GROUP, group, '--type', 'merge', '-p', json.dumps({'users': change[1]})],
+                    capture_output=True)
+        report['action'] = 'members-added'
+        report['users'] = change[1]
+    else:
+        report.setdefault('action', 'present')
+    administrators = set(tekton_ci_install.openshift_admin_groups([group]))
+
+    def covered():
+        _, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
+        found = sorted(set(groups) & administrators)
+        return bool(found), found or 'groups ' + ', '.join(groups)
+
+    try:
+        report['administratorGroups'] = cluster.wait('the installing identity to carry an administrator group',
+                                                     ADMIN_GROUP_SECONDS, covered)
+    except ValueError as error:
+        raise ValueError(str(error) + '. The cluster may authenticate this identity without OpenShift Group objects '
+                         '(external OIDC): add its token group with --admin-group (admins.group). Group ' + group
+                         + ' stays in place and up is idempotent') from None
+    return report
+
+
+def owned_admin_groups(cluster, cluster_uid, cluster_name):
+    return [{'resource': GROUP, 'name': _meta(item)['name']}
+            for item in cluster.get(GROUP, selector=UP_LABEL + '=' + UP_LABEL_VALUE)
+            if is_up_owned(item, cluster_uid, cluster_name)]
 
 
 def wait_csv(cluster, subscription, seconds):
@@ -1310,6 +1441,7 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
+    planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
@@ -1318,6 +1450,10 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     registry = ensure_image_registry(cluster, config)
     if registry is not None:
         report['imageRegistry'] = registry
+    if planned is not None:
+        # Planned (and refused when impossible) before any change; applied
+        # last, so a failed prerequisite leaves no Group behind.
+        report['adminGroup'] = ensure_admin_group(cluster, config, cluster_uid, planned)
     print(json.dumps({'prerequisites': report}, indent=2), file=sys.stderr, flush=True)
     argv = installer_args(config, 'local')
     production_url, link = derived_production_url(cluster, config)
@@ -1503,6 +1639,7 @@ def plan_down(config, cluster, remove_operators=False):
     else:
         plan.update(helmRelease=None, namespaces=[], clusterScoped=[],
                     note='no installer ownership record for this cluster name: the installer created nothing here')
+    plan['adminGroups'] = owned_admin_groups(cluster, cluster_uid, config['cluster'])
     operators = owned_operators(cluster, cluster_uid, config['cluster'])
     if remove_operators:
         plan['operators'] = operators
@@ -1576,10 +1713,14 @@ def down(config, cluster, plan, installer=None):
     if csvs:
         record_pending(config['cluster'], [p for p in pending_csvs(config['cluster'])
                                            if (p['namespace'], p['name']) not in done])
+    # Last: until the policies are gone the Group is the administrator
+    # exemption of whoever runs down.
+    for item in plan.get('adminGroups', []):
+        cluster.delete(item['resource'], item['name'])
     kept = [i['resource'] + ' ' + i['name'] + ' (' + i['kept'] + ')' for i in plan.get('operators', []) if i.get('kept')]
     if plan['installerRecord']:
         forget_state(config)
-    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped') if plan.get(k)},
+    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups') if plan.get(k)},
                    **({'operators': operators} if operators else {}))
     return dict({'deleted': removed, 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}),
                 **({'keptInUse': kept} if kept else {}))
@@ -1780,7 +1921,7 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
     print(json.dumps(plan, indent=2))
     if args.plan:
         return 0
-    if not plan['installerRecord'] and not plan.get('operators'):
+    if not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups'):
         return 0  # Nothing this installation created is listed.
     if not args.yes:
         confirm(config, plan, prompt, interactive)
