@@ -39,7 +39,7 @@ type Client struct {
 	http   *http.Client
 	// websocketRefused records that this cluster refused a helper's WebSocket
 	// upgrade without a Status and then opened the same exchange over SPDY
-	// (exchangeFixed): later exchanges use SPDY directly.
+	// (exchangeFixed): later exchanges through this Client use SPDY directly.
 	websocketRefused atomic.Bool
 }
 

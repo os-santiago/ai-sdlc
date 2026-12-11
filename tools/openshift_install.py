@@ -110,11 +110,20 @@ def exec_protocol(run, kubectl):
     controller then falls back to SPDY once per process), 'unknown' when the
     cluster FeatureGate cannot be read. Either way the runtime works."""
     result = run(kubectl + ['get', 'featuregate', 'cluster', '-o', 'json'], capture_output=True, check=False)
-    try:
-        gates = json.loads(result.stdout).get('status', {}).get('featureGates', []) if result.returncode == 0 else []
-    except ValueError:
-        gates = []
-    named = lambda entry, key: any(g.get('name') == WEBSOCKET_EXEC_GATE for g in entry.get(key) or [])
+    gates = []
+    if result.returncode == 0:
+        try:
+            document = json.loads(result.stdout)
+        except ValueError:
+            document = None
+        status = document.get('status') if isinstance(document, dict) else None
+        listed = status.get('featureGates') if isinstance(status, dict) else None
+        if isinstance(listed, list) and all(isinstance(entry, dict) for entry in listed):
+            gates = listed
+
+    def named(entry, key):
+        values = entry.get(key)
+        return isinstance(values, list) and any(isinstance(g, dict) and g.get('name') == WEBSOCKET_EXEC_GATE for g in values)
     if any(named(entry, 'disabled') for entry in gates):
         protocol = 'spdy-fallback'
     elif gates and all(named(entry, 'enabled') for entry in gates):

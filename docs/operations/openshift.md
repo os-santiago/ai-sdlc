@@ -315,8 +315,9 @@ OpenShift 4.21 (Kubernetes 1.34) disables the API server's WebSocket stream
 translator (feature gate `TranslateStreamCloseWebsocketRequests`), so CRI-O
 refuses the WebSocket (`v5.channel.k8s.io`) pod execs the transports open
 first. The controller then makes one SPDY (`v4.channel.k8s.io`) attempt for
-that exchange and uses SPDY for the rest of the process, with the same byte
-limits, deadlines, exit codes and no retry (issue #1168,
+that exchange, and its API client (one per controller cycle) uses SPDY
+directly afterwards, with the same byte limits, deadlines, exit codes and no
+retry (issue #1168,
 [helper exec protocols](executor-failure-diagnostics.md#helper-exec-protocols)).
 `./install.sh local --platform openshift` prints the observed protocol after
 its preflight (`{"execProtocol": {"protocol": "spdy-fallback" | "websocket" |

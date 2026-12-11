@@ -136,7 +136,9 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(openshift_install.exec_protocol(gates({'version': '4.22.0', 'enabled': [gate, other]}), ['kubectl'])['protocol'], 'websocket')
         self.assertEqual(openshift_install.exec_protocol(gates({'version': '4.22.0', 'enabled': [other]}), ['kubectl'])['protocol'], 'unknown')
         self.assertEqual(openshift_install.exec_protocol(gates(), ['kubectl'])['protocol'], 'unknown')
-        for answer in ((1, ''), (0, 'not json')):
+        for answer in ((1, ''), (0, 'not json'), (0, '[]'), (0, '"text"'), (0, 'null'), (0, '{"status": []}'),
+                       (0, '{"status": {"featureGates": {}}}'), (0, '{"status": {"featureGates": ["x"]}}'),
+                       (0, '{"status": {"featureGates": [{"enabled": "x", "disabled": [1]}]}}')):
             run = FakeRun({'get featuregate cluster': answer})
             self.assertEqual(openshift_install.exec_protocol(run, ['kubectl'])['protocol'], 'unknown')
             self.assertEqual(run.calls, [['kubectl', 'get', 'featuregate', 'cluster', '-o', 'json']])

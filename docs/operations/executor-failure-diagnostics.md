@@ -835,23 +835,39 @@ That needs the API server's stream translator (feature gate
 OpenShift 4.21 (Kubernetes 1.34) disables the gate, so the WebSocket reaches
 the container runtime, which refuses V5 with a plain `403` (issue #1168;
 CRI-O logs `unable to upgrade websocket connection`). When the WebSocket
-upgrade is refused without a Kubernetes `Status` body, nothing ran, so the
-same exchange makes exactly one SPDY attempt (`v4.channel.k8s.io`), within
-the same deadline, as kubectl does. Once SPDY has opened a stream after such
-a refusal, the controller process uses SPDY directly for every later helper.
+upgrade is refused before a `101` (a bad handshake) without a Kubernetes
+`Status` body, nothing ran, so the same exchange makes exactly one SPDY
+attempt (`v4.channel.k8s.io`), within the same deadline, as kubectl does. A
+`101` with another subprotocol never falls back: the helper may already have
+started. Once SPDY has opened a stream after such a refusal, the controller's
+API client (one per controller cycle, shared by its sessions) uses SPDY
+directly for every later helper; a new client tries WebSocket first again.
 
 The SPDY exchange keeps the WebSocket guarantees: the same per-channel byte
 limits (output over its bound, stderr or status over 8 KiB fails the
-exchange), stdin delivered and then closed, an explicit, strictly decoded
-status (the kubelet writes one on success too), the helper's exit code, and
-`Forbidden` mapped to a permission refusal. It is never a retry: a refusal
-answered with a `Status` body (a permission refusal, a vanished pod, a
-throttled or unavailable API server) makes no SPDY attempt, and a failure
-after either stream opened is not repeated, because the helpers are not
-idempotent. One difference: over SPDY, a stream that ends without a status
-(for example a dropped connection) is a protocol violation, not
-`helper-transport-exec`, because a reset SPDY stream cannot be told apart
-from a clean end.
+exchange), the exchange's deadline over the whole upgrade and stream (the
+connection takes the deadline and is closed when it ends, so a stalled
+upgrade answer cannot outlive it), stdin delivered and then closed, an
+explicit, strictly decoded status (the kubelet writes one on success too),
+the helper's exit code, and `Forbidden` mapped to a permission refusal. It is
+never a retry: a refusal answered with a `Status` body (a permission refusal,
+a vanished pod, a throttled or unavailable API server) makes no SPDY
+attempt, and a failure after either stream opened is not repeated, because
+the helpers are not idempotent.
+
+Differences from the WebSocket path:
+
+- A connection that ends before any status is the transient `exec` cause
+  (`helper-transport-exec` for reads), as an abnormal WebSocket closure is.
+  A status-less end while the connection stays open is a protocol violation.
+- A single SPDY stream reset by the peer reads as a clean end of that stream
+  (client-go's SPDY library does not expose the reset to the reader). The
+  explicit status still has to arrive and decode, and every helper's output
+  is validated by its consumer (strict receipts, envelope validation, the
+  export's bundle decode and source binding), so a truncated output fails
+  there instead.
+- A helper that exits nonzero before reading all of its stdin is named by
+  its exit code; over WebSocket that case stays an interrupted exchange.
 
 When both upgrades are refused, the stop names it: `source-helper-upgrade`,
 `export-helper-upgrade`, `execution-read-helper-transport-upgrade`,

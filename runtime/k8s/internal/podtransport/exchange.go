@@ -57,8 +57,8 @@ type helperOperation struct {
 // WebSocket V5 is the first choice. Only when its upgrade is refused without
 // a Kubernetes Status (nothing ran) does the same exchange make exactly one
 // SPDY V4 attempt, within the same deadline, as kubectl's fallback does; once
-// SPDY has opened a stream after such a refusal, the client goes straight to
-// SPDY. A failure after a stream opened is never repeated on either
+// SPDY has opened a stream after such a refusal, this Client (and every
+// session bound through it) goes straight to SPDY. A failure after a stream opened is never repeated on either
 // protocol: the helpers are not idempotent.
 func (s *Session) exchangeFixed(ctx context.Context, operation helperOperation, input []byte) ([]byte, int, error) {
 	if len(input) > operation.inputLimit || (!operation.stdin && len(input) != 0) {
@@ -90,9 +90,8 @@ func (s *Session) exchangeFixed(ctx context.Context, operation helperOperation, 
 
 // exchangeWebSocket runs one helper over WebSocket V5. refused reports that
 // the upgrade itself was refused without a Kubernetes Status body (a status
-// other than 101 from the kubelet or container runtime, or another
-// subprotocol): nothing ran, so exchangeFixed may make its single SPDY
-// attempt. A Status refusal is the API server's own protocol-independent
+// other than 101, a bad handshake, from the kubelet or container runtime):
+// nothing ran, so exchangeFixed may make its single SPDY attempt. A Status refusal is the API server's own protocol-independent
 // decision (permission, a vanished Pod, throttling) and is never retried.
 func (s *Session) exchangeWebSocket(ctx context.Context, operation helperOperation, target string, input []byte) (_ []byte, _ int, refused bool, _ error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -108,12 +107,14 @@ func (s *Session) exchangeWebSocket(ctx context.Context, operation helperOperati
 		var failure *httpstream.UpgradeFailureError
 		if errors.As(err, &failure) {
 			var status apierrors.APIStatus
-			if !errors.As(failure.Cause, &status) {
+			if !errors.As(failure.Cause, &status) && errors.Is(failure.Cause, websocket.ErrBadHandshake) {
 				// OpenShift 4.21 (Kubernetes 1.34) disables the API server's
 				// stream translator (feature gate
 				// TranslateStreamCloseWebsocketRequests), so the WebSocket
 				// reaches the container runtime, which refuses V5 with a plain
-				// 403: a bad handshake without a Status (#1168).
+				// 403: a bad handshake without a Status (#1168). Only such a
+				// refusal (no 101) may fall back; a 101 with another
+				// subprotocol may already have started the helper.
 				return nil, 0, true, nil
 			}
 			if apierrors.IsForbidden(failure.Cause) {

@@ -1,12 +1,14 @@
 package podtransport
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -26,7 +28,10 @@ import (
 // spdyExchange is one helper exec served over SPDY V4: the helper's stdin
 // (after its EOF) and the streams it answers on.
 type spdyExchange struct {
-	r                      *http.Request
+	r    *http.Request
+	conn httpstream.Connection
+	// netConn is the hijacked connection under conn, to drop it abruptly.
+	netConn                net.Conn
 	stdin                  []byte
 	stdout, stderr, status httpstream.Stream
 }
@@ -47,7 +52,14 @@ type fallbackServer struct {
 	websocket func(*http.Request, *websocket.Conn)
 	spdy      func(*spdyExchange)
 	// spdyStatus, when set, answers the SPDY upgrade with this Status.
-	spdyStatus          func(http.ResponseWriter)
+	spdyStatus func(http.ResponseWriter)
+	// spdyRaw, when set, handles the SPDY request itself.
+	spdyRaw func(http.ResponseWriter, *http.Request)
+	// websocketProtocol, when set, upgrades the WebSocket with this
+	// subprotocol instead of V5.
+	websocketProtocol string
+	// skipStdin answers without reading stdin, as a helper that exits early.
+	skipStdin           bool
 	wsCalls, spdyCalls  atomic.Int32
 	observe             func(*core.Pod, int32)
 	gets                atomic.Int32
@@ -91,7 +103,15 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 				runtimeRefusal(w)
 				return
 			}
-			conn, err := (&websocket.Upgrader{Subprotocols: []string{protocol.StreamProtocolV5Name}}).Upgrade(w, r, nil)
+			subprotocol := protocol.StreamProtocolV5Name
+			if f.websocketProtocol != "" {
+				subprotocol = f.websocketProtocol
+			}
+			header := http.Header{}
+			if f.websocketProtocol != "" {
+				header.Set("Sec-WebSocket-Protocol", subprotocol)
+			}
+			conn, err := (&websocket.Upgrader{Subprotocols: []string{protocol.StreamProtocolV5Name}}).Upgrade(w, r, header)
 			if err != nil {
 				t.Error(err)
 				return
@@ -101,6 +121,10 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 			return
 		}
 		f.spdyCalls.Add(1)
+		if f.spdyRaw != nil {
+			f.spdyRaw(w, r)
+			return
+		}
 		if f.spdyStatus != nil {
 			f.spdyStatus(w)
 			return
@@ -109,7 +133,7 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 			runtimeRefusal(w)
 			return
 		}
-		serveSPDY(t, w, r, f.spdy)
+		serveSPDY(t, w, r, f.spdy, f.skipStdin)
 	}))
 	t.Cleanup(server.Close)
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
@@ -127,13 +151,14 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 // serveSPDY plays the kubelet's V4 exec server: it accepts the streams the
 // query asks for, reads stdin to EOF, lets answer write the outputs and then
 // closes every stream and the connection.
-func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func(*spdyExchange)) {
+func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func(*spdyExchange), skipStdin bool) {
 	if _, err := httpstream.Handshake(r, w, []string{protocol.StreamProtocolV4Name}); err != nil {
 		t.Errorf("protocol: %v", err)
 		return
 	}
 	streams := make(chan httpstream.Stream, 4)
-	conn := spdyserver.NewResponseUpgrader().UpgradeResponse(w, r, func(s httpstream.Stream, _ <-chan struct{}) error {
+	capture := &hijackCapture{ResponseWriter: w}
+	conn := spdyserver.NewResponseUpgrader().UpgradeResponse(capture, r, func(s httpstream.Stream, _ <-chan struct{}) error {
 		streams <- s
 		return nil
 	})
@@ -146,7 +171,7 @@ func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func
 	if r.URL.Query().Get("stdin") == "true" {
 		want = 4
 	}
-	exchange := &spdyExchange{r: r}
+	exchange := &spdyExchange{r: r, conn: conn, netConn: capture.conn}
 	var stdin httpstream.Stream
 	for range want {
 		select {
@@ -169,7 +194,7 @@ func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func
 			return
 		}
 	}
-	if stdin != nil {
+	if stdin != nil && !skipStdin {
 		raw, err := io.ReadAll(io.LimitReader(stdin, workspacebundle.MaxWireBytes+1))
 		if err != nil {
 			t.Errorf("stdin: %v", err)
@@ -184,6 +209,18 @@ func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func
 	// Give the client the closing frames before the connection ends, as the
 	// kubelet's own handler returns only after its streams are done.
 	time.Sleep(20 * time.Millisecond)
+}
+
+// hijackCapture keeps the connection the SPDY upgrader hijacks.
+type hijackCapture struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (h *hijackCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, buffered, err := h.ResponseWriter.(http.Hijacker).Hijack()
+	h.conn = conn
+	return conn, buffered, err
 }
 
 func TestImportFallsBackToSPDYWhenTheWebSocketUpgradeIsRefused(t *testing.T) {
@@ -485,4 +522,91 @@ func TestImportStepsAreBounded(t *testing.T) {
 			t.Errorf("%s known", step)
 		}
 	}
+}
+
+// The exchange's deadline bounds the SPDY upgrade itself and the stream
+// creation, not only the dial: client-go would otherwise wait for the
+// upgrade answer and each stream reply without a bound.
+func TestSPDYUpgradeAndStreamCreationKeepTheDeadline(t *testing.T) {
+	stall := func(answer101 bool) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			conn, buffered, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			if answer101 {
+				buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: " + protocol.StreamProtocolV4Name + "\r\n\r\n")
+				buffered.Flush()
+			}
+			time.Sleep(3 * time.Second)
+		}
+	}
+	for kind, raw := range map[string]func(http.ResponseWriter, *http.Request){"upgrade": stall(false), "streams": stall(true)} {
+		t.Run(kind, func(t *testing.T) {
+			b, pod, _ := bindingFixture(t)
+			f := &fallbackServer{spdyRaw: raw}
+			session := f.session(t, b, pod)
+			start := time.Now()
+			_, _, err := session.exchangeFixed(context.Background(), fixedHelper(false, 1024, 300*time.Millisecond), nil)
+			var failed transportError
+			if !errors.As(err, &failed) || failed.cause != "deadline" {
+				t.Fatalf("got %v, want the exchange's deadline", err)
+			}
+			if elapsed := time.Since(start); elapsed > 1300*time.Millisecond {
+				t.Fatalf("stalled %s returned after %v", kind, elapsed)
+			}
+			if f.wsCalls.Load() != 1 || f.spdyCalls.Load() != 1 {
+				t.Fatalf("websocket %d, spdy %d upgrades", f.wsCalls.Load(), f.spdyCalls.Load())
+			}
+		})
+	}
+}
+
+// A 101 with another subprotocol is not a refused upgrade: the helper may
+// already run, so no SPDY attempt follows.
+func TestAWebSocketWithAnotherSubprotocolNeverFallsBack(t *testing.T) {
+	b, pod, _ := bindingFixture(t)
+	f := &fallbackServer{websocketProtocol: protocol.StreamProtocolV4Name, websocket: func(*http.Request, *websocket.Conn) { time.Sleep(50 * time.Millisecond) },
+		spdy: func(e *spdyExchange) { e.status.Write([]byte(kubeletSuccess)) }}
+	session := f.session(t, b, pod)
+	_, _, err := session.exchangeFixed(context.Background(), fixedHelper(true, 1024, 2*time.Second), []byte("not idempotent"))
+	if !errors.Is(err, ErrTransport) || helperStep(err) == "helper-upgrade" {
+		t.Fatalf("got %v", err)
+	}
+	if f.wsCalls.Load() != 1 || f.spdyCalls.Load() != 0 || session.client.websocketRefused.Load() {
+		t.Fatalf("websocket %d, spdy %d upgrades", f.wsCalls.Load(), f.spdyCalls.Load())
+	}
+}
+
+func TestSPDYConnectionLossAndEarlyHelperExit(t *testing.T) {
+	t.Run("connection-lost-before-status", func(t *testing.T) {
+		session, f := spdyOnly(t, func(e *spdyExchange) {
+			e.stdout.Write([]byte("partial"))
+			e.netConn.Close()
+		})
+		_, _, err := session.exchangeFixed(context.Background(), fixedHelper(false, 1024, 2*time.Second), nil)
+		var failed transportError
+		if !errors.As(err, &failed) || failed.cause != "exec" {
+			t.Fatalf("got %v, want the transient exec cause", err)
+		}
+		if f.spdyCalls.Load() != 1 {
+			t.Fatal("repeated")
+		}
+	})
+	t.Run("exit-before-reading-stdin", func(t *testing.T) {
+		b, pod, _ := bindingFixture(t)
+		f := &fallbackServer{skipStdin: true, spdy: func(e *spdyExchange) {
+			e.status.Write([]byte(kubeletExit("1")))
+		}}
+		session := f.session(t, b, pod)
+		raw, code, err := session.exchangeFixed(context.Background(), fixedHelper(true, 1024, 2*time.Second), bytes.Repeat([]byte("x"), 1<<20))
+		if err != nil || code != 1 || raw != nil {
+			t.Fatalf("got %q, %d, %v; want the helper's exit 1", raw, code, err)
+		}
+		if f.spdyCalls.Load() != 1 {
+			t.Fatal("repeated")
+		}
+	})
 }
