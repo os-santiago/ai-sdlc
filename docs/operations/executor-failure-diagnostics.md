@@ -873,8 +873,8 @@ When both upgrades are refused, the stop names it: `source-helper-upgrade`,
 `export-helper-upgrade`, `execution-read-helper-transport-upgrade`,
 `import-helper-upgrade` (independent review) or `*-import-transfer-upgrade`
 (verification). `./install.sh local --platform openshift` prints whether
-the cluster translates WebSocket exec (`execProtocol`, read from the cluster
-FeatureGate after its preflight); either answer works.
+the cluster translates WebSocket exec (`execProtocol`, inferred from the
+cluster FeatureGate configuration after its preflight); either answer works.
 
 ## Source import stops
 

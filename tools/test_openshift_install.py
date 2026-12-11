@@ -141,7 +141,20 @@ class PreflightTests(unittest.TestCase):
                        (0, '{"status": {"featureGates": [{"enabled": "x", "disabled": [1]}]}}')):
             run = FakeRun({'get featuregate cluster': answer})
             self.assertEqual(openshift_install.exec_protocol(run, ['kubectl'])['protocol'], 'unknown')
-            self.assertEqual(run.calls, [['kubectl', 'get', 'featuregate', 'cluster', '-o', 'json']])
+            self.assertEqual(run.calls, [['kubectl', 'get', 'featuregate', 'cluster', '-o', 'json', '--request-timeout=15s']])
+
+    def test_exec_protocol_read_is_bounded_and_a_timeout_is_unknown(self):
+        seen = {}
+
+        def stalled(command, **kwargs):
+            seen.update(kwargs)
+            raise subprocess.TimeoutExpired(command, kwargs.get('timeout'))
+        self.assertEqual(openshift_install.exec_protocol(stalled, ['kubectl'])['protocol'], 'unknown')
+        self.assertEqual(seen.get('timeout'), openshift_install.EXEC_PROTOCOL_COMMAND_TIMEOUT)
+
+        def missing(command, **kwargs):
+            raise FileNotFoundError(command[0])
+        self.assertEqual(openshift_install.exec_protocol(missing, ['kubectl'])['protocol'], 'unknown')
 
     def test_pod_overhead_becomes_rounded_up_quota_headroom(self):
         def overhead(fixed):

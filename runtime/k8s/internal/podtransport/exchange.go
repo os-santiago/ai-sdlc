@@ -25,10 +25,12 @@ import (
 
 // exchange implements only the channels needed by fixed helper modes, over
 // WebSocket V5 first and SPDY V4 when the WebSocket upgrade is refused (see
-// exchangeFixed). client-go owns verified upgrade/authentication; its generic
-// remotecommand executors are intentionally not used because their status
-// channel is unbounded, they accept clean EOF without an explicit status and
-// they discard an output writer's overflow error. Apart from that one SPDY
+// exchangeFixed). client-go owns authentication, and gorilla (WebSocket) and
+// client-go's SPDY round tripper own the verified upgrades; the WebSocket
+// round tripper is client-go's plus the handshake status (websocketUpgrade).
+// client-go's generic remotecommand executors are intentionally not used
+// because their status channel is unbounded, they accept clean EOF without an
+// explicit status and they discard an output writer's overflow error. Apart from that one SPDY
 // attempt after a refused WebSocket upgrade, no fallback or retry exists here;
 // only ReadRequest repeats a failed read exchange (see readExchange).
 func (s *Session) exchange(ctx context.Context, mode string, input []byte) ([]byte, int, error) {
@@ -98,7 +100,7 @@ func (s *Session) exchangeWebSocket(ctx context.Context, operation helperOperati
 	if err != nil {
 		return nil, 0, false, ErrTransport
 	}
-	roundTripper, holder, err := upgrade.RoundTripperFor(s.client.config)
+	roundTripper, holder, err := websocketRoundTripper(s.client.config)
 	if err != nil {
 		return nil, 0, false, ErrTransport
 	}
@@ -108,9 +110,10 @@ func (s *Session) exchangeWebSocket(ctx context.Context, operation helperOperati
 		if errors.As(err, &failure) {
 			var status apierrors.APIStatus
 			if !errors.As(failure.Cause, &status) {
-				if !errors.Is(failure.Cause, websocket.ErrBadHandshake) {
-					// A 101 with an empty or unoffered subprotocol (client-go's
-					// "invalid protocol") or any other refusal without a
+				if !errors.Is(failure.Cause, websocket.ErrBadHandshake) || !holder.refusedBeforeSwitching() {
+					// A 101 with an empty or unoffered subprotocol ("invalid
+					// protocol"), a 101 with wrong upgrade headers (also a bad
+					// handshake to gorilla) or any other failure without a
 					// Status: the helper may have started, so never fall back.
 					return nil, 0, false, ErrTransport
 				}

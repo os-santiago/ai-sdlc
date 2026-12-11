@@ -65,6 +65,11 @@ func (s *Session) exchangeSPDY(ctx context.Context, operation helperOperation, t
 			}
 			return nil, 0, ErrTransport
 		}
+		// A refusal whose body did not arrive before the exchange's deadline
+		// (or a cancelled ctx) was cut by that bound, not refused.
+		if deadline, bounded := ctx.Deadline(); ctx.Err() != nil || bounded && !time.Now().Before(deadline) {
+			return nil, 0, s.interrupted(ctx)
+		}
 		// Refused without a Status on both protocols: the cluster cannot
 		// open an exec stream to the helper at all.
 		return nil, 0, transportError{"upgrade"}

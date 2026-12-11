@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import subprocess
 from pathlib import Path
 
 MARKER = 'openshift-ownership.json'
@@ -101,17 +102,25 @@ def preflight(run, kubectl, sandbox, runtime_class='ai-sdlc-offline', storage_cl
 
 
 WEBSOCKET_EXEC_GATE = 'TranslateStreamCloseWebsocketRequests'
+EXEC_PROTOCOL_REQUEST_TIMEOUT = '15s'
+EXEC_PROTOCOL_COMMAND_TIMEOUT = 30
 
 
 def exec_protocol(run, kubectl):
     """Informational: how the runtime's pod execs reach the helpers (#1168).
     'websocket' when the API server translates WebSocket exec (the feature
     gate is enabled), 'spdy-fallback' when it is disabled (OpenShift 4.21: the
-    controller then falls back to SPDY once per process), 'unknown' when the
-    cluster FeatureGate cannot be read. Either way the runtime works."""
-    result = run(kubectl + ['get', 'featuregate', 'cluster', '-o', 'json'], capture_output=True, check=False)
+    controller's API client then falls back to SPDY), 'unknown' when the
+    cluster FeatureGate cannot be read within its bound. The protocol is
+    inferred from the FeatureGate configuration, not probed. Either way the
+    runtime works, so the read never stops the install."""
+    try:
+        result = run(kubectl + ['get', 'featuregate', 'cluster', '-o', 'json', '--request-timeout=' + EXEC_PROTOCOL_REQUEST_TIMEOUT],
+                     capture_output=True, check=False, timeout=EXEC_PROTOCOL_COMMAND_TIMEOUT)
+    except (subprocess.SubprocessError, OSError):
+        result = None
     gates = []
-    if result.returncode == 0:
+    if result is not None and result.returncode == 0:
         try:
             document = json.loads(result.stdout)
         except ValueError:

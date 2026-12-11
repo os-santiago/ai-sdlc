@@ -53,6 +53,8 @@ type fallbackServer struct {
 	spdy      func(*spdyExchange)
 	// spdyStatus, when set, answers the SPDY upgrade with this Status.
 	spdyStatus func(http.ResponseWriter)
+	// websocketRaw, when set, handles the WebSocket request itself.
+	websocketRaw func(http.ResponseWriter, *http.Request)
 	// spdyRaw, when set, handles the SPDY request itself.
 	spdyRaw func(http.ResponseWriter, *http.Request)
 	// websocketProtocol, when set, upgrades the WebSocket with this
@@ -97,6 +99,10 @@ func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session
 		}
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			f.wsCalls.Add(1)
+			if f.websocketRaw != nil {
+				f.websocketRaw(w, r)
+				return
+			}
 			if f.websocketStatusCode != 0 {
 				unavailableExec(w, f.websocketStatusCode, http.StatusText(f.websocketStatusCode))
 				return
@@ -632,4 +638,55 @@ func TestSPDYConnectionLossAndEarlyHelperExit(t *testing.T) {
 			t.Fatal("repeated")
 		}
 	})
+}
+
+// rawAnswer hijacks the request, writes answer verbatim and then holds the
+// connection open for hold.
+func rawAnswer(t *testing.T, answer string, hold time.Duration) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		conn, buffered, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		buffered.WriteString(answer)
+		buffered.Flush()
+		time.Sleep(hold)
+	}
+}
+
+// gorilla reports a 101 with a wrong Sec-WebSocket-Accept as a bad
+// handshake too; it is not a refusal, so it never falls back.
+func TestABadHandshakeAfter101NeverFallsBack(t *testing.T) {
+	b, pod, _ := bindingFixture(t)
+	f := &fallbackServer{
+		websocketRaw: rawAnswer(t, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\nSec-WebSocket-Protocol: "+protocol.StreamProtocolV5Name+"\r\n\r\n", 100*time.Millisecond),
+		spdy:         func(e *spdyExchange) { e.status.Write([]byte(kubeletSuccess)) },
+	}
+	session := f.session(t, b, pod)
+	_, _, err := session.exchangeFixed(context.Background(), fixedHelper(true, 1024, 2*time.Second), []byte("not idempotent"))
+	if !errors.Is(err, ErrTransport) || helperStep(err) == "helper-upgrade" {
+		t.Fatalf("got %v", err)
+	}
+	if f.wsCalls.Load() != 1 || f.spdyCalls.Load() != 0 || session.client.websocketRefused.Load() {
+		t.Fatalf("websocket %d, spdy %d upgrades", f.wsCalls.Load(), f.spdyCalls.Load())
+	}
+}
+
+// A refusal without a Status whose body stalls until the exchange's
+// deadline was cut by the deadline, not refused.
+func TestASPDYRefusalCutByTheDeadlineIsNamedDeadline(t *testing.T) {
+	b, pod, _ := bindingFixture(t)
+	f := &fallbackServer{spdyRaw: rawAnswer(t, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\npartial", 3*time.Second)}
+	session := f.session(t, b, pod)
+	start := time.Now()
+	_, _, err := session.exchangeFixed(context.Background(), fixedHelper(false, 1024, 300*time.Millisecond), nil)
+	var failed transportError
+	if !errors.As(err, &failed) || failed.cause != "deadline" {
+		t.Fatalf("got %v, want the exchange's deadline", err)
+	}
+	if time.Since(start) > 1300*time.Millisecond {
+		t.Fatalf("returned after %v", time.Since(start))
+	}
 }
