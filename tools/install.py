@@ -1590,6 +1590,9 @@ def _main(argv, stack):
         openshift_install.preflight(run, kubectl, sandbox=args.profile in ('candidate', 'verification'), runtime_class=runtime_class,
                                     **{k: v for k, v in (('storage_class', args.storage_class),
                                                          ('shared_storage_class', args.shared_storage_class)) if v})
+        # Informational (#1168): either answer works, the controller falls
+        # back to SPDY when the API server cannot translate WebSocket exec.
+        print(json.dumps({'execProtocol': openshift_install.exec_protocol(run, kubectl)}), file=sys.stderr)
         if args.tekton_ci:
             # Before any change of the installation: the catalog's RuntimeClass
             # and placement, then the OpenShift Pipelines operator's Tekton

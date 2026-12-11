@@ -100,6 +100,30 @@ def preflight(run, kubectl, sandbox, runtime_class='ai-sdlc-offline', storage_cl
     return ''
 
 
+WEBSOCKET_EXEC_GATE = 'TranslateStreamCloseWebsocketRequests'
+
+
+def exec_protocol(run, kubectl):
+    """Informational: how the runtime's pod execs reach the helpers (#1168).
+    'websocket' when the API server translates WebSocket exec (the feature
+    gate is enabled), 'spdy-fallback' when it is disabled (OpenShift 4.21: the
+    controller then falls back to SPDY once per process), 'unknown' when the
+    cluster FeatureGate cannot be read. Either way the runtime works."""
+    result = run(kubectl + ['get', 'featuregate', 'cluster', '-o', 'json'], capture_output=True, check=False)
+    try:
+        gates = json.loads(result.stdout).get('status', {}).get('featureGates', []) if result.returncode == 0 else []
+    except ValueError:
+        gates = []
+    named = lambda entry, key: any(g.get('name') == WEBSOCKET_EXEC_GATE for g in entry.get(key) or [])
+    if any(named(entry, 'disabled') for entry in gates):
+        protocol = 'spdy-fallback'
+    elif gates and all(named(entry, 'enabled') for entry in gates):
+        protocol = 'websocket'
+    else:
+        protocol = 'unknown'
+    return {'protocol': protocol, 'featureGate': WEBSOCKET_EXEC_GATE}
+
+
 _QUANTITY = re.compile(r'([0-9]+(?:\.[0-9]+)?)(m|Ki|Mi|Gi|Ti|k|M|G|T)?')
 _FACTOR = {None: 1, 'm': 0.001, 'k': 10**3, 'M': 10**6, 'G': 10**9, 'T': 10**12,
            'Ki': 2**10, 'Mi': 2**20, 'Gi': 2**30, 'Ti': 2**40}

@@ -666,7 +666,8 @@ read names one bounded step:
 | `helper-transport-relay` | The API server accepted the upgrade, but its own hop to the kubelet failed: from Kubernetes 1.30 its stream translator answers `101`, then sends an `InternalError` status with code 500 on the error channel (for example "error dialing backend") and closes normally |
 | `helper-transport-deadline` | The exchange's own 5-second deadline, or the caller's deadline, ended before a complete answer. A hung helper also ends here, not as `helper-exit-124`: the exchange's deadline fires before the helper's own 5-second limit can report its exit |
 | `helper-transport-expired` | The assignment expired during the read |
-| `helper-transport` | Any other exchange failure: a permission refusal; another refused upgrade, for example a vanished pod or a 5xx answer without a `Status` body (a proxy's plain-text page cannot be told apart from a misrouted answer); a certificate or TLS verification failure; a protocol violation (unknown channel, text frame, oversized output, missing, malformed or other failure status, unexpected stderr); or a cancelled controller |
+| `helper-transport-upgrade` | The exec upgrade was refused without a Kubernetes `Status` body on both protocols: WebSocket first, then the single SPDY attempt (see [helper exec protocols](#helper-exec-protocols)). Not repeated |
+| `helper-transport` | Any other exchange failure: a permission refusal; another refused upgrade answered with a `Status` body, for example a vanished pod; a certificate or TLS verification failure; a protocol violation (unknown channel, text frame, oversized output, missing, malformed or other failure status, unexpected stderr); or a cancelled controller |
 | `helper-exit-N` | The helper exited with code N (1 to 255) |
 | `envelope` | The request envelope was invalid or bound to another attempt |
 
@@ -824,6 +825,61 @@ A waiting status with a container ID and any reason (for example
 is every other rule above. The repository-tests observation of the verifier
 accepts the same created state as waiting.
 
+## Helper exec protocols
+
+Every fixed helper (mailbox read and respond, source import, start, stop,
+export, trace, review and repository-tests transfers) runs through one pod
+exec. The controller opens it over WebSocket (`v5.channel.k8s.io`) first.
+That needs the API server's stream translator (feature gate
+`TranslateStreamCloseWebsocketRequests`, on by default from Kubernetes 1.30).
+OpenShift 4.21 (Kubernetes 1.34) disables the gate, so the WebSocket reaches
+the container runtime, which refuses V5 with a plain `403` (issue #1168;
+CRI-O logs `unable to upgrade websocket connection`). When the WebSocket
+upgrade is refused without a Kubernetes `Status` body, nothing ran, so the
+same exchange makes exactly one SPDY attempt (`v4.channel.k8s.io`), within
+the same deadline, as kubectl does. Once SPDY has opened a stream after such
+a refusal, the controller process uses SPDY directly for every later helper.
+
+The SPDY exchange keeps the WebSocket guarantees: the same per-channel byte
+limits (output over its bound, stderr or status over 8 KiB fails the
+exchange), stdin delivered and then closed, an explicit, strictly decoded
+status (the kubelet writes one on success too), the helper's exit code, and
+`Forbidden` mapped to a permission refusal. It is never a retry: a refusal
+answered with a `Status` body (a permission refusal, a vanished pod, a
+throttled or unavailable API server) makes no SPDY attempt, and a failure
+after either stream opened is not repeated, because the helpers are not
+idempotent. One difference: over SPDY, a stream that ends without a status
+(for example a dropped connection) is a protocol violation, not
+`helper-transport-exec`, because a reset SPDY stream cannot be told apart
+from a clean end.
+
+When both upgrades are refused, the stop names it: `source-helper-upgrade`,
+`export-helper-upgrade`, `execution-read-helper-transport-upgrade`,
+`import-helper-upgrade` (independent review) or `*-import-transfer-upgrade`
+(verification). `./install.sh local --platform openshift` prints whether
+the cluster translates WebSocket exec (`execProtocol`, read from the cluster
+FeatureGate after its preflight); either answer works.
+
+## Source import stops
+
+Before the generator starts, the controller imports the pinned source into
+the executor pod. A failed import used to stop as a bare `source` (the
+OpenShift 4.21 beta, issue #1168). It now names the step; the independent
+review's import names the same steps as `import-<step>`:
+
+| Stop | Meaning |
+|---|---|
+| `source-input` | The source was empty, over the wire bound, or not the assignment's source and tree (a programming guard; nothing was sent). |
+| `source-before` | The observation before the import failed. |
+| `source-helper-upgrade` | The exec upgrade was refused on both protocols (see [helper exec protocols](#helper-exec-protocols)). |
+| `source-helper-transport` | The import helper exchange failed otherwise (a dropped stream, its deadline, a permission refusal, a protocol violation). |
+| `source-helper-exit-N` | The import helper exited with code N (1 to 255). |
+| `source-receipt` | The import receipt did not match the source. |
+| `source-after` | The observation after the import failed. |
+
+A bare `source` remains when the lifecycle refused the effect before or after
+the import itself (authority or storage).
+
 ## Candidate export stops
 
 After the generator's worker exits (exit 0, the step-budget, time-budget, livelock or unbuilt-final-edit exit, or the model-failure exit after the controller's own stop), the
@@ -834,7 +890,8 @@ controller exports its workspace. A failed export used to stop as a bare
 |---|---|
 | `export-before` | The observation before the export failed (a transport or permission error). |
 | `export-before-running` | The worker was not terminated when the export began. |
-| `export-helper-transport` | The export helper exchange failed. |
+| `export-helper-upgrade` | The exec upgrade was refused on both protocols (see [helper exec protocols](#helper-exec-protocols)). |
+| `export-helper-transport` | The export helper exchange failed otherwise. |
 | `export-helper-exit-N` | The export helper exited with code N (1 to 255). For a refused workspace, N names the rule: 3 a path outside the bundle rules, 4 a link, hard link, special node or setuid/setgid/sticky file, 5 one file over the size limit (for example a compiled test binary left in the workspace), 6 the total content over its limit, 7 too many entries or files. Any other failure is 1, and 124 is the helper's own time limit. |
 | `export-decode` | The exported bundle was invalid or bound to another source. |
 | `export-after` | The observation after the export failed. |
@@ -927,7 +984,7 @@ step, for example `candidate-import-transfer-timeout`:
 | `observe-template`, `observe-phase`, `observe-container`, `observe-progress` | The pod differs from its template, failed, has a refused container state, or ended without a completed tests container |
 | `observe-service` | A `verification.services` sidecar terminated before the tests container finished, was OOM-killed, or exited other than as a kubelet stop (0, 137, 143). Its failure could have made the tests fail, so the run counts as no result |
 | `import-before-*`, `import-after-*`, `ready-after-*` | The same observation steps around the import and the ready marker; `-state` means the observed containers changed |
-| `import-transfer-*`, `ready-transfer-*` | The helper exchange through the API server failed: `-request`, `-permission` or `-timeout` |
+| `import-transfer-*`, `ready-transfer-*` | The helper exchange through the API server failed: `-request`, `-permission`, `-timeout`, or `-upgrade` when the exec upgrade was refused on both protocols (see [helper exec protocols](#helper-exec-protocols)) |
 | `import-exit`, `ready-exit` | A helper exited nonzero |
 | `import-receipt` | The import receipt did not match the source |
 | `import-repeat` | A second import was refused |

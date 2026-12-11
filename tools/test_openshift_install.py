@@ -127,6 +127,20 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'RuntimeClass kata'):
             openshift_install.preflight(FakeRun(dict(ok, **{'get runtimeclass kata ': (1, '')})), ['kubectl'], sandbox=True, runtime_class='kata')
 
+    def test_exec_protocol_reports_the_websocket_translation_gate(self):
+        def gates(*entries):
+            return FakeRun({'get featuregate cluster': (0, json.dumps({'status': {'featureGates': list(entries)}}))})
+        gate = {'name': openshift_install.WEBSOCKET_EXEC_GATE}
+        other = {'name': 'Other'}
+        self.assertEqual(openshift_install.exec_protocol(gates({'version': '4.21.45', 'enabled': [other], 'disabled': [gate]}), ['kubectl'])['protocol'], 'spdy-fallback')
+        self.assertEqual(openshift_install.exec_protocol(gates({'version': '4.22.0', 'enabled': [gate, other]}), ['kubectl'])['protocol'], 'websocket')
+        self.assertEqual(openshift_install.exec_protocol(gates({'version': '4.22.0', 'enabled': [other]}), ['kubectl'])['protocol'], 'unknown')
+        self.assertEqual(openshift_install.exec_protocol(gates(), ['kubectl'])['protocol'], 'unknown')
+        for answer in ((1, ''), (0, 'not json')):
+            run = FakeRun({'get featuregate cluster': answer})
+            self.assertEqual(openshift_install.exec_protocol(run, ['kubectl'])['protocol'], 'unknown')
+            self.assertEqual(run.calls, [['kubectl', 'get', 'featuregate', 'cluster', '-o', 'json']])
+
     def test_pod_overhead_becomes_rounded_up_quota_headroom(self):
         def overhead(fixed):
             body = {'handler': 'kata'} if fixed is None else {'handler': 'kata', 'overhead': {'podFixed': fixed}}

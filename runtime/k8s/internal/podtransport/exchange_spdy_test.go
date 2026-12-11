@@ -1,0 +1,488 @@
+package podtransport
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
+	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/httpstream"
+	spdyserver "k8s.io/apimachinery/pkg/util/httpstream/spdy"
+	protocol "k8s.io/apimachinery/pkg/util/remotecommand"
+)
+
+// spdyExchange is one helper exec served over SPDY V4: the helper's stdin
+// (after its EOF) and the streams it answers on.
+type spdyExchange struct {
+	r                      *http.Request
+	stdin                  []byte
+	stdout, stderr, status httpstream.Stream
+}
+
+// kubeletSuccess is the status the kubelet writes on the V4 error stream
+// when the command exits 0.
+const kubeletSuccess = `{"metadata":{},"status":"Success"}`
+
+func kubeletExit(code string) string {
+	return `{"metadata":{},"status":"Failure","message":"command terminated with non-zero exit code","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"` + code + `"}]}}`
+}
+
+// fallbackServer is an API server whose exec endpoint behaves like
+// OpenShift 4.21 without the WebSocket stream translator (#1168): websocket
+// decides each WebSocket upgrade (nil refuses it with the container
+// runtime's plain 403) and spdy each SPDY one (nil refuses it the same way).
+type fallbackServer struct {
+	websocket func(*http.Request, *websocket.Conn)
+	spdy      func(*spdyExchange)
+	// spdyStatus, when set, answers the SPDY upgrade with this Status.
+	spdyStatus          func(http.ResponseWriter)
+	wsCalls, spdyCalls  atomic.Int32
+	observe             func(*core.Pod, int32)
+	gets                atomic.Int32
+	websocketStatusCode int
+}
+
+func runtimeRefusal(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	w.Write([]byte("requested protocol(s) are not supported"))
+}
+
+func (f *fallbackServer) session(t *testing.T, b Binding, pod core.Pod) *Session {
+	t.Helper()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("x", 32) {
+			t.Error("credential binding changed")
+			w.WriteHeader(401)
+			return
+		}
+		if !strings.HasSuffix(r.URL.Path, "/exec") {
+			p := pod.DeepCopy()
+			if f.observe != nil {
+				f.observe(p, f.gets.Add(1))
+			}
+			json.NewEncoder(w).Encode(p)
+			return
+		}
+		if r.Method != "GET" || r.URL.Query().Get("container") != "mailbox" || r.URL.Query().Get("tty") != "false" {
+			t.Error("arbitrary helper transport")
+			w.WriteHeader(400)
+			return
+		}
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			f.wsCalls.Add(1)
+			if f.websocketStatusCode != 0 {
+				unavailableExec(w, f.websocketStatusCode, http.StatusText(f.websocketStatusCode))
+				return
+			}
+			if f.websocket == nil {
+				runtimeRefusal(w)
+				return
+			}
+			conn, err := (&websocket.Upgrader{Subprotocols: []string{protocol.StreamProtocolV5Name}}).Upgrade(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			f.websocket(r, conn)
+			return
+		}
+		f.spdyCalls.Add(1)
+		if f.spdyStatus != nil {
+			f.spdyStatus(w)
+			return
+		}
+		if f.spdy == nil {
+			runtimeRefusal(w)
+			return
+		}
+		serveSPDY(t, w, r, f.spdy)
+	}))
+	t.Cleanup(server.Close)
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	client, err := NewClient(Config{APIServer: server.URL, CA: ca, BearerToken: strings.Repeat("x", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := Bind(context.Background(), client, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+// serveSPDY plays the kubelet's V4 exec server: it accepts the streams the
+// query asks for, reads stdin to EOF, lets answer write the outputs and then
+// closes every stream and the connection.
+func serveSPDY(t *testing.T, w http.ResponseWriter, r *http.Request, answer func(*spdyExchange)) {
+	if _, err := httpstream.Handshake(r, w, []string{protocol.StreamProtocolV4Name}); err != nil {
+		t.Errorf("protocol: %v", err)
+		return
+	}
+	streams := make(chan httpstream.Stream, 4)
+	conn := spdyserver.NewResponseUpgrader().UpgradeResponse(w, r, func(s httpstream.Stream, _ <-chan struct{}) error {
+		streams <- s
+		return nil
+	})
+	if conn == nil {
+		t.Error("upgrade failed")
+		return
+	}
+	defer conn.Close()
+	want := 3
+	if r.URL.Query().Get("stdin") == "true" {
+		want = 4
+	}
+	exchange := &spdyExchange{r: r}
+	var stdin httpstream.Stream
+	for range want {
+		select {
+		case s := <-streams:
+			switch s.Headers().Get(core.StreamType) {
+			case core.StreamTypeError:
+				exchange.status = s
+			case core.StreamTypeStdout:
+				exchange.stdout = s
+			case core.StreamTypeStderr:
+				exchange.stderr = s
+			case core.StreamTypeStdin:
+				stdin = s
+			default:
+				t.Error("unexpected stream")
+				return
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("streams not created")
+			return
+		}
+	}
+	if stdin != nil {
+		raw, err := io.ReadAll(io.LimitReader(stdin, workspacebundle.MaxWireBytes+1))
+		if err != nil {
+			t.Errorf("stdin: %v", err)
+			return
+		}
+		exchange.stdin = raw
+	}
+	answer(exchange)
+	exchange.stdout.Close()
+	exchange.stderr.Close()
+	exchange.status.Close()
+	// Give the client the closing frames before the connection ends, as the
+	// kubelet's own handler returns only after its streams are done.
+	time.Sleep(20 * time.Millisecond)
+}
+
+func TestImportFallsBackToSPDYWhenTheWebSocketUpgradeIsRefused(t *testing.T) {
+	b, pod, source := workspaceBinding(t)
+	f := &fallbackServer{}
+	f.spdy = func(e *spdyExchange) {
+		q := e.r.URL.Query()
+		if q.Get("command") == "/executor-control" {
+			e.status.Write([]byte(kubeletSuccess))
+			return
+		}
+		expected := []string{"/workspace-transfer", "import", "--pod-uid", b.PodUID, "--source-sha", strings.Repeat("a", 40), "--digest", workspacebundle.Digest(source)}
+		if !reflect.DeepEqual(q["command"], expected) || q.Get("stdin") != "true" {
+			t.Error("unbound source import")
+		}
+		if !bytes.Equal(e.stdin, source) {
+			t.Error("source changed in transport")
+		}
+		receipt, _ := json.Marshal(map[string]any{"imported": true, "files": 1, "sourceSHA": strings.Repeat("a", 40), "bundleSHA256": workspacebundle.Digest(source)})
+		// Fragments are legal; their cumulative bound applies.
+		e.stdout.Write(receipt[:len(receipt)/2])
+		e.stdout.Write(receipt[len(receipt)/2:])
+		e.status.Write([]byte(kubeletSuccess))
+	}
+	session := f.session(t, b, pod)
+	if err := session.ImportSource(context.Background(), source); err != nil {
+		t.Fatalf("import through the SPDY fallback: %v (step %q)", err, ImportStep(err))
+	}
+	if f.wsCalls.Load() != 1 || f.spdyCalls.Load() != 1 {
+		t.Fatalf("websocket %d, spdy %d upgrades; want one each", f.wsCalls.Load(), f.spdyCalls.Load())
+	}
+	// The refusal is remembered: the next helper goes straight to SPDY.
+	if err := session.Start(context.Background()); err != nil {
+		t.Fatalf("start over SPDY: %v", err)
+	}
+	if f.wsCalls.Load() != 1 || f.spdyCalls.Load() != 2 {
+		t.Fatalf("websocket %d, spdy %d upgrades after start", f.wsCalls.Load(), f.spdyCalls.Load())
+	}
+}
+
+func TestExportFallsBackToSPDYWithLargeOutput(t *testing.T) {
+	b, pod, _ := workspaceBinding(t)
+	// A multi-megabyte bundle crosses many SPDY frames and frame chunks.
+	large := make([]byte, 3<<20)
+	for i := range large {
+		large[i] = byte('a' + i%26)
+	}
+	bundle := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{{Path: "large.txt", Mode: 0644, Data: large}}}
+	out, err := workspacebundle.Encode(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fallbackServer{observe: func(p *core.Pod, n int32) {
+		if n >= 2 {
+			p.Status.ContainerStatuses[0].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}}
+		}
+	}}
+	f.spdy = func(e *spdyExchange) {
+		for rest := out; len(rest) > 0; {
+			n := min(len(rest), 100_000)
+			e.stdout.Write(rest[:n])
+			rest = rest[n:]
+		}
+		e.status.Write([]byte(kubeletSuccess))
+	}
+	candidate, err := f.session(t, b, pod).ExportCandidate(context.Background())
+	if err != nil {
+		t.Fatalf("export through the SPDY fallback: %v (step %q)", err, ExportStep(err))
+	}
+	if !bytes.Equal(candidate.Bytes(), out) {
+		t.Fatal("export changed in transport")
+	}
+}
+
+// spdyOnly is a session whose cluster refuses every WebSocket exec upgrade.
+func spdyOnly(t *testing.T, answer func(*spdyExchange)) (*Session, *fallbackServer) {
+	b, pod, _ := bindingFixture(t)
+	f := &fallbackServer{spdy: answer}
+	return f.session(t, b, pod), f
+}
+
+func fixedHelper(stdin bool, outputLimit int, timeout time.Duration) helperOperation {
+	return helperOperation{command: []string{"/model-mailbox", "read"}, inputLimit: 1 << 20, outputLimit: outputLimit, frames: 1024, timeout: timeout, stdin: stdin}
+}
+
+func TestSPDYExchangeKeepsTheWebSocketGuarantees(t *testing.T) {
+	const limit = 64 * 1024
+	cases := map[string]struct {
+		answer  func(*spdyExchange)
+		stdin   []byte
+		timeout time.Duration
+		check   func(t *testing.T, raw []byte, code int, err error)
+	}{
+		"stdin-and-exit-code": {
+			stdin: bytes.Repeat([]byte("input"), 10_000),
+			answer: func(e *spdyExchange) {
+				if !bytes.Equal(e.stdin, bytes.Repeat([]byte("input"), 10_000)) {
+					e.status.Write([]byte(kubeletExit("1")))
+					return
+				}
+				e.stdout.Write([]byte("partial"))
+				e.status.Write([]byte(kubeletExit("7")))
+			},
+			check: func(t *testing.T, raw []byte, code int, err error) {
+				if err != nil || code != 7 || string(raw) != "partial" {
+					t.Fatalf("got %q, %d, %v; want the helper's exit 7 and output", raw, code, err)
+				}
+			},
+		},
+		"output-at-limit": {
+			answer: func(e *spdyExchange) {
+				e.stdout.Write(bytes.Repeat([]byte("x"), limit))
+				e.status.Write([]byte(kubeletSuccess))
+			},
+			check: func(t *testing.T, raw []byte, code int, err error) {
+				if err != nil || code != 0 || len(raw) != limit {
+					t.Fatalf("got %d bytes, %d, %v", len(raw), code, err)
+				}
+			},
+		},
+		"oversized-stdout": {
+			answer: func(e *spdyExchange) {
+				e.stdout.Write(bytes.Repeat([]byte("x"), limit+1))
+				e.status.Write([]byte(kubeletSuccess))
+			},
+			check: protocolViolation,
+		},
+		"oversized-stderr": {
+			answer: func(e *spdyExchange) {
+				e.stderr.Write(bytes.Repeat([]byte("x"), 8193))
+				e.status.Write([]byte(kubeletSuccess))
+			},
+			check: protocolViolation,
+		},
+		"stderr-on-success": {
+			answer: func(e *spdyExchange) {
+				e.stderr.Write([]byte("warning"))
+				e.status.Write([]byte(kubeletSuccess))
+			},
+			check: protocolViolation,
+		},
+		"oversized-status": {
+			answer: func(e *spdyExchange) { e.status.Write(bytes.Repeat([]byte("x"), 8193)) },
+			check:  protocolViolation,
+		},
+		"no-status": {
+			answer: func(e *spdyExchange) { e.stdout.Write([]byte("output")) },
+			check:  protocolViolation,
+		},
+		"truncated-status": {
+			answer: func(e *spdyExchange) { e.status.Write([]byte(`{"status":`)) },
+			check:  protocolViolation,
+		},
+		"deadline": {
+			timeout: 300 * time.Millisecond,
+			answer:  func(e *spdyExchange) { time.Sleep(1500 * time.Millisecond) },
+			check: func(t *testing.T, raw []byte, code int, err error) {
+				var failed transportError
+				if !errors.As(err, &failed) || failed.cause != "deadline" {
+					t.Fatalf("got %v, want the exchange's deadline", err)
+				}
+			},
+		},
+	}
+	for kind, c := range cases {
+		t.Run(kind, func(t *testing.T) {
+			session, f := spdyOnly(t, c.answer)
+			timeout := c.timeout
+			if timeout == 0 {
+				timeout = 5 * time.Second
+			}
+			start := time.Now()
+			raw, code, err := session.exchangeFixed(context.Background(), fixedHelper(c.stdin != nil, limit, timeout), c.stdin)
+			c.check(t, raw, code, err)
+			if time.Since(start) > timeout+time.Second {
+				t.Fatalf("exchange took %v", time.Since(start))
+			}
+			if f.wsCalls.Load() != 1 || f.spdyCalls.Load() != 1 {
+				t.Fatalf("websocket %d, spdy %d upgrades; want one each", f.wsCalls.Load(), f.spdyCalls.Load())
+			}
+		})
+	}
+}
+
+func protocolViolation(t *testing.T, raw []byte, code int, err error) {
+	t.Helper()
+	var failed transportError
+	if err != ErrTransport || errors.As(err, &failed) || raw != nil || code != 0 {
+		t.Fatalf("got %q, %d, %v; want a plain protocol violation", raw, code, err)
+	}
+}
+
+// Only a WebSocket upgrade refused without a Status may make the single SPDY
+// attempt. A Status refusal, a stream that failed after the upgrade and a
+// failed SPDY attempt are never repeated: the helpers are not idempotent.
+func TestSPDYFallbackHappensOnlyOnceAndOnlyForARefusedUpgrade(t *testing.T) {
+	statusExit := func(e *spdyExchange) { e.status.Write([]byte(kubeletSuccess)) }
+	cases := map[string]struct {
+		server          *fallbackServer
+		ws, spdy        int32
+		permission      bool
+		upgradeRefusal  bool
+		refusedRecorded bool
+	}{
+		"websocket-capable": {server: &fallbackServer{
+			websocket: func(_ *http.Request, conn *websocket.Conn) {
+				conn.SetReadDeadline(time.Now().Add(time.Second))
+				for {
+					if _, frame, err := conn.ReadMessage(); err != nil || bytes.Equal(frame, []byte{protocol.StreamClose, protocol.StreamStdIn}) {
+						break
+					}
+				}
+				conn.WriteMessage(websocket.BinaryMessage, append([]byte{protocol.StreamErr}, kubeletSuccess...))
+				conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+			},
+			spdy: statusExit,
+		}, ws: 1},
+		"websocket-dropped-after-upgrade": {server: &fallbackServer{
+			websocket: func(_ *http.Request, conn *websocket.Conn) { conn.NetConn().Close() },
+			spdy:      statusExit,
+		}, ws: 1},
+		"websocket-forbidden-status": {server: &fallbackServer{websocketStatusCode: 403, spdy: statusExit}, ws: 1, permission: true},
+		"websocket-not-found-status": {server: &fallbackServer{websocketStatusCode: 404, spdy: statusExit}, ws: 1},
+		"websocket-unavailable":      {server: &fallbackServer{websocketStatusCode: 503, spdy: statusExit}, ws: 1},
+		"spdy-dropped-after-upgrade": {server: &fallbackServer{spdy: func(e *spdyExchange) {
+			e.stdout.Write([]byte("partial"))
+			e.stdout.Reset()
+		}}, ws: 1, spdy: 1, refusedRecorded: true},
+		"spdy-refused":   {server: &fallbackServer{}, ws: 1, spdy: 1, upgradeRefusal: true},
+		"spdy-forbidden": {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) { unavailableExec(w, 403, "Forbidden") }}, ws: 1, spdy: 1, permission: true},
+	}
+	for kind, c := range cases {
+		t.Run(kind, func(t *testing.T) {
+			b, pod, _ := bindingFixture(t)
+			f := c.server
+			session := f.session(t, b, pod)
+			_, _, err := session.exchangeFixed(context.Background(), fixedHelper(true, 1024, 2*time.Second), []byte("not idempotent"))
+			if kind == "websocket-capable" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, ErrTransport) && !errors.Is(err, ErrPermission) {
+				t.Fatalf("got %v", err)
+			}
+			if c.permission != errors.Is(err, ErrPermission) {
+				t.Fatalf("permission refusal %v", err)
+			}
+			if c.upgradeRefusal != (helperStep(err) == "helper-upgrade") {
+				t.Fatalf("got %v, step %q", err, helperStep(err))
+			}
+			if f.wsCalls.Load() != c.ws || f.spdyCalls.Load() != c.spdy {
+				t.Fatalf("websocket %d, spdy %d upgrades; want %d, %d", f.wsCalls.Load(), f.spdyCalls.Load(), c.ws, c.spdy)
+			}
+			if session.client.websocketRefused.Load() != c.refusedRecorded {
+				t.Fatal("websocket refusal recorded wrongly")
+			}
+		})
+	}
+}
+
+// A cluster that refuses the exec upgrade on both protocols names it:
+// source-helper-upgrade, export-helper-upgrade and the read's
+// helper-transport-upgrade, instead of a bare source or helper-transport.
+func TestARefusedUpgradeOnBothProtocolsIsNamed(t *testing.T) {
+	b, pod, source := workspaceBinding(t)
+	imports := &fallbackServer{}
+	err := imports.session(t, b, pod).ImportSource(context.Background(), source)
+	if ImportStep(err) != "helper-upgrade" || !KnownImportStep(ImportStep(err)) || !errors.Is(err, ErrTransport) || errors.Is(err, ErrPermission) {
+		t.Fatalf("import got %v (step %q)", err, ImportStep(err))
+	}
+	reads := &fallbackServer{}
+	if _, err = reads.session(t, b, pod).ReadRequest(context.Background()); ReadStep(err) != "helper-transport-upgrade" || TransientRead(err) {
+		t.Fatalf("read got %v (step %q)", err, ReadStep(err))
+	}
+	exports := &fallbackServer{observe: func(p *core.Pod, n int32) {
+		if n >= 2 {
+			p.Status.ContainerStatuses[0].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}}
+		}
+	}}
+	if _, err = exports.session(t, b, pod).ExportCandidate(context.Background()); ExportStep(err) != "helper-upgrade" || !KnownExportStep(ExportStep(err)) {
+		t.Fatalf("export got %v (step %q)", err, ExportStep(err))
+	}
+	// Each exchange made one WebSocket and one SPDY attempt; none repeated.
+	for _, f := range []*fallbackServer{imports, reads, exports} {
+		if f.wsCalls.Load() != 1 || f.spdyCalls.Load() != 1 {
+			t.Fatalf("websocket %d, spdy %d upgrades", f.wsCalls.Load(), f.spdyCalls.Load())
+		}
+	}
+}
+
+func TestImportStepsAreBounded(t *testing.T) {
+	for _, step := range []string{"input", "before", "helper-upgrade", "helper-transport", "helper-exit", "helper-exit-1", "helper-exit-255", "receipt", "after"} {
+		if !KnownImportStep(step) {
+			t.Errorf("%s not known", step)
+		}
+	}
+	for _, step := range []string{"", "helper", "helper-exit-0", "helper-exit-256", "unavailable", "rate-limited", "preflight-authority", "helper-upgrade-x"} {
+		if KnownImportStep(step) {
+			t.Errorf("%s known", step)
+		}
+	}
+}
