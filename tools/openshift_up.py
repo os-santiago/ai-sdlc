@@ -47,11 +47,14 @@ import subprocess
 import sys
 import time
 
+import candidate_install
 import console_route_options
 import delivery_registry
+import dependency_proxy_install
 import install
 import install_console
 import openshift_install
+import repository_manager_install
 import tekton_ci_install
 
 API_VERSION = 'ai-sdlc.io/openshift-beta/v1'
@@ -116,11 +119,23 @@ BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', 
                  ('reviewRepair', '--review-repair'), ('reviewVerdictReask', '--review-verdict-reask'),
                  ('verificationRepair', '--verification-repair'), ('admissionFeedback', '--admission-feedback'),
                  ('skipModelProbe', '--skip-model-probe'), ('tektonCI', '--tekton-ci'), ('delivery', '--delivery'),
-                 ('deliveryApproval', '--delivery-approval'), ('flowConsole', '--flow-console'))
+                 ('deliveryApproval', '--delivery-approval'), ('flowConsole', '--flow-console'),
+                 ('dependencyOverlay', '--dependency-overlay'), ('dependencyCacheAuto', '--dependency-cache-auto'),
+                 ('verificationDependencyMaintenance', '--verification-dependency-maintenance'))
 INTEGER_FLAGS = (('generationSeconds', '--generation-seconds'), ('generationSteps', '--generation-steps'),
-                 ('generationAnswerTokens', '--generation-answer-tokens'))
+                 ('generationAnswerTokens', '--generation-answer-tokens'),
+                 ('generationToolCalls', '--generation-tool-calls'), ('generationToolSeconds', '--generation-tool-seconds'))
+# Integer fields whose installer range is narrower than 1-100000.
+INTEGER_BOUNDS = {'generationToolCalls': (candidate_install.MIN_TOOL_CALLS, candidate_install.MAX_TOOL_CALLS),
+                  'generationToolSeconds': (candidate_install.MIN_TOOL_SECONDS, candidate_install.MAX_TOOL_SECONDS)}
+# install.dependencyProxy: the installer's --dependency-proxy values.
+DEPENDENCY_PROXY = tuple(','.join(e) for e in (('maven',), ('npm',), dependency_proxy_install.ECOSYSTEMS))
+REPOSITORY_MANAGER_MODES = ('nexus',)
+MAX_REPOSITORY_MANAGER_CIDRS = 32
+MAX_EXTERNAL_REVIEW_ACTORS = 8
 INSTALL_FIELDS = ({'repository', 'environment', 'profile', 'images', 'runtimeClass', 'githubAuth', 'tektonCINodeSelector',
-                   'configureOpenShiftPipelines', 'deliveryRegistry', 'vulnerabilityIntake', 'productionUrl', 'timeout'}
+                   'configureOpenShiftPipelines', 'deliveryRegistry', 'vulnerabilityIntake', 'productionUrl', 'timeout',
+                   'repositoryManager', 'dependencyProxy', 'externalReviewRepair'}
                   | set(PATH_FIELDS) | {k for k, _ in BOOLEAN_FLAGS} | {k for k, _ in INTEGER_FLAGS})
 # Flags `./install.sh plan` refuses: credentials and cluster changes belong to local.
 LOCAL_ONLY = ('codexAuthFile', 'modelCredentialFile', 'configureOpenShiftPipelines', 'timeout')
@@ -240,7 +255,7 @@ def validate(config):
     _bool(spec.get('configureOpenShiftPipelines', False), 'install.configureOpenShiftPipelines')
     for key, _ in INTEGER_FLAGS:
         if key in spec:
-            _integer(spec[key], 'install.' + key, 1, 100000)
+            _integer(spec[key], 'install.' + key, *INTEGER_BOUNDS.get(key, (1, 100000)))
     selector = spec.get('tektonCINodeSelector', {})
     if not isinstance(selector, dict) or not all(isinstance(k, str) and isinstance(v, str) and k and '=' not in k
                                                  for k, v in selector.items()):
@@ -303,10 +318,75 @@ def validate(config):
         raise ValueError('install.productionUrl requires install.flowConsole')
     if config.get('configureImageRegistry') and (registry or {}).get('mode') != 'internal':
         raise ValueError('configureImageRegistry applies to install.deliveryRegistry mode internal only')
+    validate_dependencies_and_repairs(spec, tekton)
     validate_console(config)
     validate_production(config)
     validate_storage(config)
     return config
+
+
+def _string_list(value, where, pattern, low, high, maximum):
+    if not isinstance(value, list) or not low <= len(value) <= high:
+        raise ValueError(where + ' must list %d to %d entries' % (low, high))
+    for item in value:
+        _string(item, where + ' entry', pattern, maximum)
+    if len(set(value)) != len(value):
+        raise ValueError(where + ' must not repeat an entry')
+    return value
+
+
+def validate_dependencies_and_repairs(spec, tekton):
+    """install.repositoryManager, dependencyProxy, dependencyOverlay,
+    dependencyCacheAuto, externalReviewRepair, generationTool*,
+    verificationDependencyMaintenance (#1164): the installer's own rules,
+    checked before any operator is installed. The installer's offline plan
+    then checks what needs the project manifest's content."""
+    manager = spec.get('repositoryManager')
+    if 'repositoryManager' in spec:
+        _fields(manager, 'install.repositoryManager', ('mode', 'acceptTerms'), ('egressCIDRs',))
+        if manager['mode'] not in REPOSITORY_MANAGER_MODES:
+            raise ValueError('install.repositoryManager.mode must be nexus')
+        if manager['acceptTerms'] is not True:
+            raise ValueError('install.repositoryManager mode nexus runs Sonatype Nexus Repository Community Edition, whose '
+                             'EULA and mandatory usage telemetry provisioning would accept: review them and set '
+                             'install.repositoryManager.acceptTerms to true')
+        if 'egressCIDRs' in manager:
+            _string_list(manager['egressCIDRs'], 'install.repositoryManager.egressCIDRs', _CIDR, 1,
+                         MAX_REPOSITORY_MANAGER_CIDRS, 18)
+            try:
+                repository_manager_install.egress_cidrs(manager['egressCIDRs'])
+            except ValueError:
+                raise ValueError('install.repositoryManager.egressCIDRs must be distinct public IPv4 networks '
+                                 '(the upstream\'s addresses), never private, loopback or link-local') from None
+    if 'dependencyProxy' in spec and spec['dependencyProxy'] not in DEPENDENCY_PROXY:
+        raise ValueError('install.dependencyProxy must be one of ' + ', '.join(DEPENDENCY_PROXY))
+    review = spec.get('externalReviewRepair')
+    if 'externalReviewRepair' in spec:
+        _fields(review, 'install.externalReviewRepair', ('actors',), ('resolveNotApplicable',))
+        _string_list(review['actors'], 'install.externalReviewRepair.actors', install.EXTERNAL_REVIEW_LOGIN, 1,
+                     MAX_EXTERNAL_REVIEW_ACTORS, 50)
+        _bool(review.get('resolveNotApplicable', False), 'install.externalReviewRepair.resolveNotApplicable')
+        if not (spec.get('publication') and spec.get('merge') and spec.get('independentReview')):
+            raise ValueError('install.externalReviewRepair requires install.publication, install.merge and '
+                             'install.independentReview')
+    verification = spec['profile'] == 'verification'
+    for key in ('dependencyOverlay', 'dependencyCacheAuto'):
+        if spec.get(key) and not (verification and tekton and spec.get('projectManifest') and manager):
+            raise ValueError('install.' + key + ' requires install.profile verification, install.tektonCI, '
+                             'install.projectManifest and install.repositoryManager')
+    # The installer's rules for the review and verification repairs.
+    for key in ('reviewRepair', 'reviewVerdictReask'):
+        if spec.get(key) and not spec.get('independentReview'):
+            raise ValueError('install.' + key + ' requires install.independentReview')
+    if spec.get('verificationRepair') and not (verification and spec.get('reviewRepair')):
+        raise ValueError('install.verificationRepair requires install.profile verification and install.reviewRepair')
+    if spec.get('verificationDependencyMaintenance') and not (verification and spec.get('independentReview')):
+        raise ValueError('install.verificationDependencyMaintenance requires install.profile verification and '
+                         'install.independentReview')
+    if 'generationToolCalls' in spec and not (tekton and spec.get('projectManifest')):
+        raise ValueError('install.generationToolCalls requires install.tektonCI and install.projectManifest')
+    if 'generationToolSeconds' in spec and 'generationToolCalls' not in spec:
+        raise ValueError('install.generationToolSeconds requires install.generationToolCalls')
 
 
 def _chart_check(rule, value, where, maximum):
@@ -597,6 +677,28 @@ def storage_args(config):
     return [item for key, flag in STORAGE_FLAGS if key in storage for item in (flag, storage[key])]
 
 
+def dependency_and_repair_args(spec):
+    """--repository-manager, --dependency-proxy and --external-review-repair
+    with their options; the boolean and integer fields are in BOOLEAN_FLAGS and
+    INTEGER_FLAGS."""
+    argv = []
+    manager = spec.get('repositoryManager')
+    if manager is not None:
+        argv += ['--repository-manager', manager['mode'], '--repository-manager-accept-terms']
+        for cidr in manager.get('egressCIDRs', []):
+            argv += ['--repository-manager-egress-cidr', cidr]
+    if 'dependencyProxy' in spec:
+        argv += ['--dependency-proxy', spec['dependencyProxy']]
+    review = spec.get('externalReviewRepair')
+    if review is not None:
+        argv.append('--external-review-repair')
+        for actor in review['actors']:
+            argv += ['--external-review-actor', actor]
+        if review.get('resolveNotApplicable'):
+            argv.append('--external-review-resolve-not-applicable')
+    return argv
+
+
 def installer_args(config, command='local'):
     """The ./install.sh argv the configuration derives (command local, plan
     or status). plan leaves out what only local accepts."""
@@ -638,6 +740,7 @@ def installer_args(config, command='local'):
                 argv.append('--delivery-registry-insecure')
     if 'vulnerabilityIntake' in spec:
         argv += ['--vulnerability-intake', '--vulnerability-intake-login', spec['vulnerabilityIntake']['login']]
+    argv += dependency_and_repair_args(spec)
     if 'productionUrl' in spec:
         argv += ['--production-url', spec['productionUrl']]
     if 'timeout' in spec and 'timeout' not in skip:
@@ -728,8 +831,11 @@ def plan_up(config):
             step['patchIfNeeded'] = {'resource': delivery_registry.IMAGE_REGISTRY_CONFIG + '/cluster',
                                      'patch': {'spec': {'disableRedirect': True}}, 'warning': IMAGE_REGISTRY_WARNING}
         steps.append(step)
-    steps.append({'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(config, 'plan'),
-                  'run': ['./install.sh'] + installer_args(config, 'local')})
+    installer_step = {'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(config, 'plan'),
+                      'run': ['./install.sh'] + installer_args(config, 'local')}
+    if 'repositoryManager' in config['install']:
+        installer_step['notice'] = REPOSITORY_MANAGER_NOTICE
+    steps.append(installer_step)
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
             'offline': True, 'files': local_files(config), 'steps': steps,
             'console': console_plan(config), **({'production': production_plan(config)} if 'production' in config else {}),
@@ -760,6 +866,9 @@ def production_plan(config):
     return plan
 
 
+REPOSITORY_MANAGER_NOTICE = ('install.repositoryManager.acceptTerms: the installer accepts the Sonatype Nexus Repository '
+                             'Community Edition EULA and its mandatory usage telemetry on the operator\'s behalf '
+                             '(docs/operations/repository-manager.md)')
 IMAGE_REGISTRY_WARNING = ('The image registry patch is cluster-wide: every image the integrated registry serves is then '
                           'streamed through the registry pods instead of redirected to object storage. down does not '
                           'revert it.')

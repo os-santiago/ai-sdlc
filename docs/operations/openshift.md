@@ -81,6 +81,56 @@ Three optional blocks complete the file:
   ([storage.md](storage.md)). Set them at the first install: claims cannot
   change class.
 
+The installer options of the documented demo (the kind evaluation's
+repository manager, dependency overlay and cache, generator tools and
+repairs) are typed `install` fields. Each maps to one installer flag, and
+each is omitted from the installer's argv when absent:
+
+```json
+"install": {
+  "profile": "verification", "tektonCI": true, "projectManifest": "manifest.json",
+  "independentReview": true, "publication": true, "merge": true, "githubAuth": "gh-cli",
+  "reviewRepair": true, "modelUpstream": "upstream.json", "modelCredentialFile": "model-token.txt",
+  "repositoryManager": {"mode": "nexus", "acceptTerms": true},
+  "dependencyProxy": "maven",
+  "dependencyOverlay": true,
+  "dependencyCacheAuto": true,
+  "generationSeconds": 1800, "generationSteps": 64, "generationAnswerTokens": 8192,
+  "generationToolCalls": 4, "generationToolSeconds": 240,
+  "externalReviewRepair": {"actors": ["coderabbitai"]},
+  "reviewVerdictReask": true,
+  "verificationRepair": true,
+  "verificationDependencyMaintenance": true
+}
+```
+
+- `repositoryManager` passes `--repository-manager nexus` and
+  `--repository-manager-accept-terms` ([repository-manager.md](repository-manager.md)).
+  `acceptTerms` must be `true`. It accepts the Sonatype Nexus Repository
+  Community Edition EULA and its mandatory usage telemetry on your behalf,
+  and the plan repeats that. The optional `egressCIDRs` passes
+  `--repository-manager-egress-cidr` (public networks only). An external
+  manager (`--repository-manager-url`) is not part of the file yet.
+- `dependencyProxy` (`maven`, `npm` or `maven,npm`), `dependencyOverlay` and
+  `dependencyCacheAuto` pass the flags of the same names
+  ([dependency-cache.md](dependency-cache.md)). The overlay and the automated
+  cache require the verification profile, `tektonCI`, `projectManifest` and
+  `repositoryManager`; the installer's plan then checks the manifest's
+  `verification.dependencies` (and `overlayPath`) and `tekton.modules`.
+- `generationToolCalls` (1-8) and `generationToolSeconds` (120-900) pass the
+  generator tool budget ([candidate-runtime.md](candidate-runtime.md#generator-tools)).
+  They require `tektonCI` and a manifest with `tekton.tools`.
+- `externalReviewRepair` passes `--external-review-repair` with one
+  `--external-review-actor` per entry of `actors` (1-8), and
+  `resolveNotApplicable: true` passes
+  `--external-review-resolve-not-applicable`
+  ([external-review-repair.md](external-review-repair.md)). It requires
+  `publication`, `merge` and `independentReview`.
+- `verificationDependencyMaintenance` requires the verification profile and
+  `independentReview`.
+- The kind evaluation's `--workers` has no field: OpenShift brings its own
+  nodes, and the installer refuses `--workers` outside kind.
+
 The file (`spec/openshift-beta.schema.json`) holds no secret. It names the
 kubeconfig, the model upstream document, the model credential file, the Codex
 authentication file and the project manifest by path only. Relative paths
@@ -130,8 +180,10 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    the file derives (profile, runtime class, review, publication, merge,
    `--github-auth`, model and manifest paths, `--tekton-ci`,
    `--configure-openshift-pipelines`, delivery and delivery registry,
-   vulnerability intake, flow console, storage classes, console Route,
-   timeout, and the derived `--production-url`). Its preflights and
+   vulnerability intake, flow console, repository manager, dependency proxy,
+   overlay and cache, generator limits and tools, the review and verification
+   repairs, storage classes, console Route, timeout, and the derived
+   `--production-url`). Its preflights and
    guardrails all apply unchanged.
 5. **Summary**: the console's `https://` URL from the Route that a router
    admitted for its current host (the same check as `./install.sh console`).

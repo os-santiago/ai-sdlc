@@ -222,6 +222,18 @@
           "minimum": 1,
           "maximum": 100000
         },
+        "generationToolCalls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "--generation-tool-calls; requires tektonCI and projectManifest with tekton.tools"
+        },
+        "generationToolSeconds": {
+          "type": "integer",
+          "minimum": 120,
+          "maximum": 900,
+          "description": "--generation-tool-seconds; requires generationToolCalls"
+        },
         "tektonCI": {
           "type": "boolean"
         },
@@ -291,6 +303,82 @@
             "login": {
               "type": "string",
               "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\\[bot\\])?$"
+            }
+          }
+        },
+        "repositoryManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "acceptTerms"
+          ],
+          "description": "The in-cluster repository manager (--repository-manager nexus, docs/operations/repository-manager.md): the single controlled egress to Maven Central",
+          "properties": {
+            "mode": {
+              "enum": [
+                "nexus"
+              ]
+            },
+            "acceptTerms": {
+              "const": true,
+              "description": "--repository-manager-accept-terms: accept the Sonatype Nexus Repository Community Edition EULA and its mandatory usage telemetry on the operator's behalf"
+            },
+            "egressCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+              },
+              "description": "--repository-manager-egress-cidr: the upstream's public networks on TCP 443; default any public address"
+            }
+          }
+        },
+        "dependencyProxy": {
+          "enum": [
+            "maven",
+            "npm",
+            "maven,npm"
+          ],
+          "description": "--dependency-proxy (docs/operations/dependency-cache.md)"
+        },
+        "dependencyOverlay": {
+          "type": "boolean",
+          "description": "--dependency-overlay; requires profile verification, tektonCI, projectManifest (with verification.dependencies.overlayPath) and repositoryManager"
+        },
+        "dependencyCacheAuto": {
+          "type": "boolean",
+          "description": "--dependency-cache-auto; requires profile verification, tektonCI, projectManifest (with verification.dependencies and 1-8 tekton.modules) and repositoryManager"
+        },
+        "verificationDependencyMaintenance": {
+          "type": "boolean",
+          "description": "--verification-dependency-maintenance; requires profile verification and independentReview"
+        },
+        "externalReviewRepair": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "actors"
+          ],
+          "description": "--external-review-repair (docs/operations/external-review-repair.md); requires publication, merge and independentReview",
+          "properties": {
+            "actors": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\\[bot\\])?$"
+              },
+              "description": "--external-review-actor: reviewer logins whose threads repair may address, for example coderabbitai"
+            },
+            "resolveNotApplicable": {
+              "type": "boolean",
+              "description": "--external-review-resolve-not-applicable"
             }
           }
         },

@@ -1169,6 +1169,242 @@ class LowItemTests(Base):
         self.assertTrue((state / 'other.json').exists())
 
 
+# The documented demo's installer options (#1164), as the kind evaluation's
+# Ansible variables set them; --workers has no OpenShift field.
+DEMO = {'repositoryManager': {'mode': 'nexus', 'acceptTerms': True}, 'dependencyProxy': 'maven',
+        'dependencyOverlay': True, 'dependencyCacheAuto': True, 'generationSeconds': 1800, 'generationSteps': 64,
+        'generationAnswerTokens': 8192, 'externalReviewRepair': {'actors': ['coderabbitai']},
+        'generationToolCalls': 4, 'generationToolSeconds': 240, 'reviewVerdictReask': True,
+        'reviewRepair': True, 'verificationRepair': True, 'verificationDependencyMaintenance': True}
+DEMO_FLAGS = ['--repository-manager', 'nexus', '--repository-manager-accept-terms', '--dependency-proxy', 'maven',
+              '--external-review-repair', '--external-review-actor', 'coderabbitai']
+DEMO_SWITCHES = ('--dependency-overlay', '--dependency-cache-auto', '--review-repair', '--review-verdict-reask', '--verification-repair',
+                 '--verification-dependency-maintenance')
+NEW_FLAGS = ('--repository-manager', '--repository-manager-accept-terms', '--repository-manager-egress-cidr',
+             '--dependency-proxy', '--dependency-overlay', '--dependency-cache-auto', '--external-review-repair',
+             '--external-review-actor', '--external-review-resolve-not-applicable', '--generation-tool-calls',
+             '--generation-tool-seconds', '--verification-dependency-maintenance')
+
+
+class DemoOptionsTests(Base):
+    """install.repositoryManager, dependencyProxy, dependencyOverlay,
+    dependencyCacheAuto, generationTool*, externalReviewRepair and
+    verificationDependencyMaintenance (#1164)."""
+
+    def demo(self, **changes):
+        config = json.loads(EXAMPLE.read_text())
+        config['install'].update(DEMO, **changes)
+        return config
+
+    def test_schema_and_loader_agree_on_the_nested_fields(self):
+        install_schema = json.loads(up.SCHEMA.read_text())['properties']['install']['properties']
+        manager = install_schema['repositoryManager']
+        self.assertEqual(set(manager['properties']), {'mode', 'acceptTerms', 'egressCIDRs'})
+        self.assertEqual(set(manager['required']), {'mode', 'acceptTerms'})
+        self.assertEqual(tuple(manager['properties']['mode']['enum']), up.REPOSITORY_MANAGER_MODES)
+        self.assertEqual(manager['properties']['egressCIDRs']['maxItems'], up.MAX_REPOSITORY_MANAGER_CIDRS)
+        self.assertEqual(tuple(install_schema['dependencyProxy']['enum']), up.DEPENDENCY_PROXY)
+        review = install_schema['externalReviewRepair']
+        self.assertEqual(set(review['properties']), {'actors', 'resolveNotApplicable'})
+        self.assertEqual(review['properties']['actors']['maxItems'], up.MAX_EXTERNAL_REVIEW_ACTORS)
+        # The installer's own actor grammar.
+        self.assertEqual(review['properties']['actors']['items']['pattern'],
+                         '^' + install.EXTERNAL_REVIEW_LOGIN.pattern + '$')
+        for key, (low, high) in up.INTEGER_BOUNDS.items():
+            self.assertEqual((install_schema[key]['minimum'], install_schema[key]['maximum']), (low, high), key)
+        # Each value the schema allows is one the installer parses.
+        for value in up.DEPENDENCY_PROXY:
+            up.dependency_proxy_install.parse(value)
+
+    def test_the_demo_passes_both_and_derives_its_flags(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        config = self.demo()
+        jsonschema.validate(config, schema)
+        up.validate(config)
+        config = up.load(self.write(install=DEMO))
+        for command in ('local', 'plan'):
+            argv = up.installer_args(config, command)
+            with self.subTest(command):
+                tail = argv[argv.index('--repository-manager'):argv.index('--repository-manager') + len(DEMO_FLAGS)]
+                self.assertEqual(tail, DEMO_FLAGS)
+                for flag in DEMO_SWITCHES:
+                    self.assertIn(flag, argv)
+                for flag, value in (('--generation-seconds', '1800'), ('--generation-steps', '64'),
+                                    ('--generation-answer-tokens', '8192'), ('--generation-tool-calls', '4'),
+                                    ('--generation-tool-seconds', '240')):
+                    self.assertEqual(argv[argv.index(flag) + 1], value)
+                self.assertNotIn('--workers', argv)
+        egress = up.load(self.write(install=dict(DEMO, repositoryManager={'mode': 'nexus', 'acceptTerms': True,
+                                                                           'egressCIDRs': ['151.101.0.0/16', '199.232.0.0/16']},
+                                                 externalReviewRepair={'actors': ['coderabbitai', 'reviewbot[bot]'],
+                                                                       'resolveNotApplicable': True},
+                                                 dependencyProxy='maven,npm')))
+        argv = up.installer_args(egress)
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == '--repository-manager-egress-cidr'],
+                         ['151.101.0.0/16', '199.232.0.0/16'])
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == '--external-review-actor'],
+                         ['coderabbitai', 'reviewbot[bot]'])
+        self.assertIn('--external-review-resolve-not-applicable', argv)
+        self.assertEqual(argv[argv.index('--dependency-proxy') + 1], 'maven,npm')
+
+    def test_absent_fields_leave_the_derived_flags_unchanged(self):
+        argv = up.installer_args(up.load(self.write()))
+        for flag in NEW_FLAGS:
+            self.assertNotIn(flag, argv)
+        # False booleans derive nothing either.
+        argv = up.installer_args(up.load(self.write(install={'dependencyOverlay': False, 'dependencyCacheAuto': False,
+                                                              'verificationDependencyMaintenance': False})))
+        for flag in NEW_FLAGS:
+            self.assertNotIn(flag, argv)
+
+    def test_invalid_values_are_refused_by_both(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        nexus = DEMO['repositoryManager']
+        cases = {
+            'terms not accepted': {'repositoryManager': dict(nexus, acceptTerms=False)},
+            'terms missing': {'repositoryManager': {'mode': 'nexus'}},
+            'manager mode': {'repositoryManager': dict(nexus, mode='artifactory')},
+            'manager unknown field': {'repositoryManager': dict(nexus, url='https://nexus.example.com/repository/m/')},
+            'manager null': {'repositoryManager': None},
+            'egress not a network': {'repositoryManager': dict(nexus, egressCIDRs=['151.101.0.0'])},
+            'egress empty': {'repositoryManager': dict(nexus, egressCIDRs=[])},
+            'egress repeated': {'repositoryManager': dict(nexus, egressCIDRs=['151.101.0.0/16', '151.101.0.0/16'])},
+            'proxy ecosystem': {'dependencyProxy': 'gradle'},
+            'proxy list': {'dependencyProxy': ['maven']},
+            'overlay string': {'dependencyOverlay': 'yes'},
+            'tool calls high': {'generationToolCalls': 9},
+            'tool calls zero': {'generationToolCalls': 0},
+            'tool seconds low': {'generationToolSeconds': 60},
+            'tool seconds high': {'generationToolSeconds': 901},
+            'no actors': {'externalReviewRepair': {'actors': []}},
+            'actors missing': {'externalReviewRepair': {}},
+            'bad actor': {'externalReviewRepair': {'actors': ['coder rabbit']}},
+            'repeated actor': {'externalReviewRepair': {'actors': ['coderabbitai', 'coderabbitai']}},
+            'nine actors': {'externalReviewRepair': {'actors': ['bot%d' % i for i in range(9)]}},
+            'review unknown field': {'externalReviewRepair': {'actors': ['coderabbitai'], 'maxRounds': 2}},
+            'resolve string': {'externalReviewRepair': {'actors': ['coderabbitai'], 'resolveNotApplicable': 'yes'}},
+        }
+        for name, changes in cases.items():
+            config = self.demo(**changes)
+            with self.subTest(name):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(config, schema)
+                with self.assertRaises(ValueError):
+                    up.validate(config)
+
+    def test_cross_field_rules_are_refused_before_any_change(self):
+        nexus = DEMO['repositoryManager']
+        # Without independent review: no publication chain and no review-dependent option.
+        NO_REVIEW = {'independentReview': False, 'publication': False, 'merge': False, 'delivery': False,
+                     'deliveryRegistry': None, 'externalReviewRepair': None, 'reviewRepair': False,
+                     'reviewVerdictReask': False, 'verificationRepair': False, 'verificationDependencyMaintenance': False}
+        cases = [
+            ({'repositoryManager': dict(nexus, egressCIDRs=['10.0.0.0/8'])}, 'public IPv4 networks'),
+            ({'repositoryManager': None}, 'dependencyOverlay requires'),
+            ({'dependencyOverlay': False, 'repositoryManager': None}, 'dependencyCacheAuto requires'),
+            ({'tektonCI': False, 'configureOpenShiftPipelines': None, 'delivery': False, 'deliveryRegistry': None},
+             'requires install.profile verification'),
+            ({'projectManifest': None, 'delivery': False, 'deliveryRegistry': None}, 'requires install.profile verification'),
+            ({'merge': False, 'delivery': False, 'deliveryRegistry': None}, 'externalReviewRepair requires'),
+            ({**NO_REVIEW, 'verificationDependencyMaintenance': True}, 'verificationDependencyMaintenance requires'),
+            ({**NO_REVIEW, 'reviewRepair': True}, 'reviewRepair requires install.independentReview'),
+            ({**NO_REVIEW, 'reviewVerdictReask': True}, 'reviewVerdictReask requires install.independentReview'),
+            ({'generationToolCalls': None}, 'generationToolSeconds requires install.generationToolCalls'),
+            ({'reviewRepair': False}, 'verificationRepair requires install.profile verification and install.reviewRepair'),
+            ({'dependencyOverlay': False, 'dependencyCacheAuto': False, 'tektonCI': False,
+              'configureOpenShiftPipelines': None, 'delivery': False, 'deliveryRegistry': None},
+             'generationToolCalls requires install.tektonCI'),
+        ]
+        for changes, message in cases:
+            with self.subTest(message):
+                config = self.demo()
+                for key, value in changes.items():
+                    if value is None:
+                        config['install'].pop(key, None)
+                    else:
+                        config['install'][key] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    up.validate(config)
+        config = self.demo()
+        config['install']['profile'] = 'candidate'
+        with self.assertRaisesRegex(ValueError, 'requires install.profile verification'):
+            up.validate(config)
+
+    def test_up_plan_and_up_pass_the_demo_flags_to_the_installer(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(up.main(['up', '--config', str(self.write(install=DEMO)), '--plan'], runner=None, installer=None), 0)
+        step = json.loads(out.getvalue())['steps'][-1]
+        for key in ('validateFirst', 'run'):
+            for flag in DEMO_FLAGS + list(DEMO_SWITCHES):
+                self.assertIn(flag, step[key])
+        self.assertIn('Sonatype Nexus Repository Community Edition EULA', step['notice'])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write()), '--plan'], runner=None, installer=None)
+        self.assertNotIn('notice', json.loads(out.getvalue())['steps'][-1])
+        fake, installer = registry_cluster(), Installer()
+        code, _ = self.main(['up', '--config', str(self.write(install=DEMO))], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
+        for call in installer.calls:
+            for flag in DEMO_FLAGS + list(DEMO_SWITCHES):
+                self.assertIn(flag, call)
+
+    def test_the_real_installer_plan_accepts_the_demo_flags(self):
+        """Offline ./install.sh plan --platform openshift with the argv the
+        demo block derives: the installer's own validation of every option
+        (the manifest's overlay path, modules and tools included), and the
+        chart render when the pinned helm is available."""
+        import shutil
+        helm = os.environ.get('AI_SDLC_TEST_HELM', 'helm')
+        manifest = json.loads((install.ROOT / 'runtime/k8s/internal/execution/testdata/generator-tools-project.json').read_text())
+        manifest['verification']['dependencies']['overlayPath'] = '/overlay'
+        (self.dir / 'demo-manifest.json').write_text(json.dumps(manifest))
+        # generationSteps 64 needs a model upstream (the bundled adapter keeps a 16-call ledger).
+        (self.dir / 'demo-upstream.json').write_text(json.dumps(
+            {'adapter': 'openai', 'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'local-model',
+             'cidr': '10.89.0.1/32', 'port': 18090, 'seconds': 300, 'directAnswers': True, 'callSeconds': 600,
+             'reviewCallSeconds': 170, 'credentialSecret': ''}))
+        demo = {'apiVersion': up.API_VERSION, 'kind': up.KIND, 'cluster': 'ai-sdlc-beta', 'kubeconfig': 'kubeconfig',
+                'context': 'admin', 'operators': {'sandbox': {'mode': 'existing'}},
+                'install': dict(DEMO, repository=manifest['repository'], profile='verification',
+                                images=str(install.LOCAL / 'images.lock.json'), tektonCI=True,
+                                projectManifest='demo-manifest.json', modelUpstream='demo-upstream.json',
+                                independentReview=True, publication=True,
+                                merge=True, githubAuth='gh-cli')}
+        path = self.dir / 'demo.json'
+        path.write_text(json.dumps(demo))
+        config = up.load(path)
+        rendered = []
+
+        def run(command, **kwargs):
+            if shutil.which(helm) and 'template' in command:
+                result = subprocess.run([str(c) for c in command], check=True, capture_output=True, text=True)
+                rendered.append(result.stdout)
+            return completed()
+
+        out = io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': helm}), patch.object(install, 'run', side_effect=run), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(install.main(up.installer_args(config, 'plan')), 0)
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan['platform'], 'openshift')
+        self.assertEqual(plan['repositoryManager']['mode'], 'nexus')
+        self.assertIn('dependencyOverlay', plan)
+        self.assertIn('dependencyCacheAuto', plan)
+        self.assertEqual(plan['externalReviewRepair'], {'enabled': True, 'actors': ['coderabbitai'],
+                                                         'resolveNotApplicable': False})
+        self.assertEqual((plan['generatorTools']['calls'], plan['generatorTools']['seconds']), (4, 240))
+        self.assertTrue(plan['verificationRepairEnabled'])
+        self.assertTrue(plan['verificationDependencyMaintenanceEnabled'])
+        if shutil.which(helm):
+            self.assertTrue(rendered, 'the pinned helm rendered the chart')
+            self.assertIn('ai-sdlc-dependencies', rendered[0])
+
+
 class DispatchTests(unittest.TestCase):
     def test_install_sh_openshift_dispatches_before_any_installer_step(self):
         with patch.object(up, 'main', return_value=0) as main, patch.object(install, 'tools') as tools, \
