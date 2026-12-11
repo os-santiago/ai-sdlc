@@ -10,7 +10,11 @@ examples/openshift-beta.json) describes the whole stack:
   (2) with an internal delivery registry, the integrated registry's
   read-only preflight, and the opt-in disableRedirect patch; (3) the existing
   installer, ./install.sh local --platform openshift, with the flags the file
-  derives; (4) a summary. Idempotent: an existing object is never replaced or
+  derives (storage classes and the console Route included, and, once the
+  production role has exposed it, --production-url from the admitted
+  production Route); (4) a
+  summary with the console and production URLs routers admitted.
+  Idempotent: an existing object is never replaced or
   adopted, so a rerun creates only what is missing. Every invalid file or
   option combination is refused before any change: the file is validated
   locally, then the installer's own offline plan validates the derived flags.
@@ -43,8 +47,10 @@ import subprocess
 import sys
 import time
 
+import console_route_options
 import delivery_registry
 import install
+import install_console
 import openshift_install
 import tekton_ci_install
 
@@ -118,6 +124,20 @@ INSTALL_FIELDS = ({'repository', 'environment', 'profile', 'images', 'runtimeCla
                   | set(PATH_FIELDS) | {k for k, _ in BOOLEAN_FLAGS} | {k for k, _ in INTEGER_FLAGS})
 # Flags `./install.sh plan` refuses: credentials and cluster changes belong to local.
 LOCAL_ONLY = ('codexAuthFile', 'modelCredentialFile', 'configureOpenShiftPipelines', 'timeout')
+# console.route fields -> the installer's --console-route-* flags
+# (tools/console_route_options.py); each is checked against the chart schema.
+CONSOLE_ROUTE_FIELDS = (('group', '--console-route-group', 'group'),
+                        ('proxyImage', '--console-route-proxy-image', 'proxyImage'),
+                        ('cookieSecret', '--console-route-cookie-secret', 'cookieSecret'),
+                        ('host', '--console-route-host', 'host'))
+CONSOLE_ROUTE_LISTS = (('oauthCIDRs', '--console-route-oauth-cidr'), ('apiServerCIDRs', '--console-route-api-cidr'))
+CONSOLE_ROUTE_REQUIRED = ('group', 'proxyImage', 'oauthCIDRs')
+CONSOLE_ROUTE_OPTIONAL = ('cookieSecret', 'host', 'apiServerCIDRs', 'cookieExpireHours')
+STORAGE_FLAGS = (('storageClass', '--storage-class'), ('sharedStorageClass', '--shared-storage-class'))
+PRODUCTION_EXPOSURES = ('nodeport', 'route')
+_DNS_SUBDOMAIN = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
+# The production role's module name grammar (roles/production/tasks/main.yml).
+_MODULE = re.compile(r'[a-z0-9]+([._-][a-z0-9]+)*')
 
 
 def _unique(pairs):
@@ -164,7 +184,7 @@ def validate(config):
     """Every structural and cross-field rule, before anything runs. The
     installer's offline plan then checks the derived flags (up only)."""
     _fields(config, 'The configuration', ('apiVersion', 'kind', 'cluster', 'kubeconfig', 'context', 'install'),
-            ('operators', 'configureImageRegistry', 'timeouts'))
+            ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage'))
     if config['apiVersion'] != API_VERSION or config['kind'] != KIND:
         raise ValueError('Unsupported configuration: apiVersion must be ' + API_VERSION + ' and kind ' + KIND)
     _string(config['cluster'], 'cluster', install.CLUSTER_NAME)
@@ -283,7 +303,98 @@ def validate(config):
         raise ValueError('install.productionUrl requires install.flowConsole')
     if config.get('configureImageRegistry') and (registry or {}).get('mode') != 'internal':
         raise ValueError('configureImageRegistry applies to install.deliveryRegistry mode internal only')
+    validate_console(config)
+    validate_production(config)
+    validate_storage(config)
     return config
+
+
+def _chart_check(rule, value, where, maximum):
+    if not isinstance(value, str) or not value or len(value) > rule.get('maxLength', maximum) \
+            or re.fullmatch(rule['pattern'], value) is None:
+        raise ValueError(where + ' is invalid: ' + json.dumps(value) if isinstance(value, str) else where + ' must be a string')
+
+
+def validate_console(config):
+    """console.route: the flow console's authenticated Route, with the
+    chart schema's own rules (the installer's --console-route-* flags)."""
+    if 'console' not in config:
+        return
+    _fields(config['console'], 'console', ('route',))
+    route = config['console']['route']
+    _fields(route, 'console.route', CONSOLE_ROUTE_REQUIRED, CONSOLE_ROUTE_OPTIONAL)
+    rules = console_route_options.chart_rules(install.ROOT)
+    for key, _, rule in CONSOLE_ROUTE_FIELDS:
+        if key in route:
+            _chart_check(rules[rule], route[key], 'console.route.' + key, 63 if key == 'cookieSecret' else 253)
+    for key, _ in CONSOLE_ROUTE_LISTS:
+        if key not in route:
+            continue
+        rule = rules[key]
+        networks = route[key]
+        if not isinstance(networks, list) or not 1 <= len(networks) <= rule['maxItems'] or len(set(map(str, networks))) != len(networks):
+            raise ValueError('console.route.%s must list 1 to %d distinct IPv4 networks' % (key, rule['maxItems']))
+        for cidr in networks:
+            _chart_check(rule['items'], cidr, 'console.route.' + key + ' entry', 18)
+    if 'cookieExpireHours' in route:
+        rule = rules['cookieExpireHours']
+        _integer(route['cookieExpireHours'], 'console.route.cookieExpireHours', rule['minimum'], rule['maximum'])
+    if not config['install'].get('flowConsole'):
+        raise ValueError('console.route requires install.flowConsole')
+
+
+def validate_production(config):
+    """production: how the production role exposes each module
+    (ai_sdlc_production_exposure, ai_sdlc_production_apps_domain)."""
+    if 'production' not in config:
+        return
+    production = config['production']
+    _fields(production, 'production', ('exposure',), ('appsDomain', 'linkModule'))
+    if production['exposure'] not in PRODUCTION_EXPOSURES:
+        raise ValueError('production.exposure must be route or nodeport')
+    if 'appsDomain' in production:
+        _string(production['appsDomain'], 'production.appsDomain', _DNS_SUBDOMAIN, 200)
+    if 'linkModule' in production:
+        _string(production['linkModule'], 'production.linkModule', _MODULE, 63)
+    if production['exposure'] != 'route':
+        extra = sorted({'appsDomain', 'linkModule'} & set(production))
+        if extra:
+            raise ValueError('production.' + extra[0] + ' applies to exposure route only')
+    if production.get('linkModule') and not config['install'].get('flowConsole'):
+        raise ValueError('production.linkModule requires install.flowConsole')
+
+
+def validate_storage(config):
+    """storage: the installer's --storage-class and --shared-storage-class."""
+    if 'storage' not in config:
+        return
+    _fields(config['storage'], 'storage', (), tuple(k for k, _ in STORAGE_FLAGS))
+    import storage_options
+    for key, flag in STORAGE_FLAGS:
+        if key in config['storage']:
+            try:
+                storage_options.check_class(config['storage'][key], flag)
+            except ValueError:
+                raise ValueError('storage.' + key + ' must be a StorageClass name (a DNS-1123 subdomain)') from None
+
+
+def production_exposure(config):
+    return config.get('production', {}).get('exposure', 'nodeport')
+
+
+def production_role_vars(config):
+    """The production role's variables this configuration selects
+    (deploy/ansible/local-evaluation/roles/production): its exposure and
+    apps domain, in the production namespace. The installer does not run
+    that role; the operator runs production.yml with these values."""
+    if 'production' not in config:
+        return None
+    production = config['production']
+    values = {'ai_sdlc_production_exposure': production['exposure'],
+              'ai_sdlc_production_namespace': config['install'].get('environment', 'ai-sdlc-production')}
+    if production['exposure'] == 'route':
+        values['ai_sdlc_production_apps_domain'] = production.get('appsDomain', '')
+    return values
 
 
 def load(path):
@@ -359,12 +470,27 @@ def runtime_class(config):
 
 
 def console_route_args(config):
-    """TODO: the chart renders the console Route (console.route, #1150,
-    docs/operations/openshift.md#flow-console-route), but ./install.sh local
-    has no flag for it yet. Derive that flag here once it exists; until then
-    up adds nothing, and reports a Route targeting the console Service when
-    one exists (./install.sh console prints its URL), else the port-forward."""
-    return []
+    """The installer's --console-route flags from console.route (the chart's
+    console.route values, docs/operations/openshift.md#flow-console-route).
+    The cookie Secret is named only; nothing reads it."""
+    route = config.get('console', {}).get('route')
+    if route is None:
+        return []
+    argv = ['--console-route']
+    for key, flag, _ in CONSOLE_ROUTE_FIELDS:
+        if key in route:
+            argv += [flag, route[key]]
+    for key, flag in CONSOLE_ROUTE_LISTS:
+        for cidr in route.get(key, []):
+            argv += [flag, cidr]
+    if 'cookieExpireHours' in route:
+        argv += ['--console-route-cookie-expire-hours', str(route['cookieExpireHours'])]
+    return argv
+
+
+def storage_args(config):
+    storage = config.get('storage', {})
+    return [item for key, flag in STORAGE_FLAGS if key in storage for item in (flag, storage[key])]
 
 
 def installer_args(config, command='local'):
@@ -412,7 +538,7 @@ def installer_args(config, command='local'):
         argv += ['--production-url', spec['productionUrl']]
     if 'timeout' in spec and 'timeout' not in skip:
         argv += ['--timeout', spec['timeout']]
-    return argv + console_route_args(config)
+    return argv + storage_args(config) + console_route_args(config)
 
 
 # --- OLM objects ------------------------------------------------------------
@@ -502,10 +628,30 @@ def plan_up(config):
                   'run': ['./install.sh'] + installer_args(config, 'local')})
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
             'offline': True, 'files': local_files(config), 'steps': steps,
-            'consoleRoute': 'not set by up yet (the installer has no console Route flag); reach the console with '
-                            './install.sh console --cluster '
-                            + config['cluster'],
+            'console': console_plan(config), **({'production': production_plan(config)} if 'production' in config else {}),
             'teardown': './install.sh openshift down --config FILE [--remove-operators]'}
+
+
+def console_plan(config):
+    if not config['install'].get('flowConsole'):
+        return {'enabled': False}
+    if 'route' in config.get('console', {}):
+        return {'route': 'the installer renders the authenticated Route (--console-route); up and status print the '
+                         'URL a router admitted', 'group': config['console']['route']['group']}
+    return {'access': './install.sh console --cluster ' + config['cluster'] + ' (port-forward; set console.route for a Route)'}
+
+
+def production_plan(config):
+    plan = {'exposure': production_exposure(config), 'roleVars': production_role_vars(config),
+            'note': 'the installer does not run the production role: run deploy/ansible/local-evaluation/production.yml '
+                    'with these variables (docs/operations/openshift.md#production-routes)'}
+    if production_exposure(config) == 'route' and config['install'].get('flowConsole'):
+        plan['consoleLink'] = (config['install']['productionUrl'] + ' (install.productionUrl)' if 'productionUrl' in config['install']
+                               else 'derived as --production-url from the admitted production Route '
+                                    + (config['production'].get('linkModule') or '(the only module Route; set production.linkModule when there are several)')
+                                    + ' in ' + config['install'].get('environment', 'ai-sdlc-production')
+                                    + ' when it exists at up time; otherwise rerun up after the production role')
+    return plan
 
 
 IMAGE_REGISTRY_WARNING = ('The image registry patch is cluster-wide: every image the integrated registry serves is then '
@@ -800,16 +946,122 @@ def check_recorded_identity(config, cluster_uid):
     return recorded
 
 
+def admitted_routes(cluster, namespace, select, shape=lambda route: None):
+    """(urls, pending, skipped) of the Routes in namespace that select(route)
+    picks: https://<host>/ for the host a router admitted for the current
+    spec.host (install_console.admitted_host), the names no router admitted
+    yet, and those skipped with a reason (shape(route) refused them, or
+    their host is unusable). A foreign or malformed Route never stops up or
+    status, and never becomes a URL. Every Route these commands report
+    terminates TLS (the console's reencrypt, production's edge), so the
+    scheme is https."""
+    urls, pending, skipped = [], [], []
+    for route in sorted(cluster.get('routes.route.openshift.io', namespace=namespace),
+                        key=lambda r: str(_meta(r).get('name', ''))):
+        if not isinstance(route, dict) or not select(route):
+            continue
+        name = str(_meta(route).get('name', ''))
+        reason = shape(route)
+        if reason is None:
+            try:
+                host = install_console.admitted_host(route, 'Route ' + namespace + '/' + name)
+            except ValueError as error:
+                reason = str(error)
+        if reason is not None:
+            skipped.append({'name': name, 'reason': reason})
+        elif host is None:
+            pending.append(name)
+        else:
+            urls.append({'name': name, 'url': 'https://' + host + '/'})
+    return urls, pending, skipped
+
+
+def _targets_console(route):
+    target = (route.get('spec') or {}).get('to') or {}
+    return target.get('kind', 'Service') == 'Service' and target.get('name') == install.CONSOLE_SERVICE
+
+
 def console_routes(cluster):
-    """URLs of the Routes that target the flow console Service; the scheme
-    follows the Route's TLS configuration."""
-    urls = []
-    for route in cluster.get('routes.route.openshift.io', namespace=RELEASE_NAMESPACE):
-        spec = route.get('spec') or {}
-        target = spec.get('to') or {}
-        if spec.get('host') and target.get('kind', 'Service') == 'Service' and target.get('name') == install.CONSOLE_SERVICE:
-            urls.append(('https://' if spec.get('tls') else 'http://') + spec['host'] + '/')
-    return sorted(urls)
+    """URLs of the admitted Routes that target the flow console Service, the
+    names of those no router admitted yet, and the skipped ones."""
+    urls, pending, skipped = admitted_routes(cluster, RELEASE_NAMESPACE, _targets_console)
+    return [u['url'] for u in urls], pending, skipped
+
+
+def production_route_shape(config):
+    """The production role's Route shape (roles/production/templates/
+    module.yaml.j2): named after its module, targeting the Service of the
+    same name, and, with an apps domain, on <module>-<namespace>.<domain>.
+    Anything else labelled part-of ai-sdlc in that namespace is skipped, so
+    an editor of that namespace cannot steer the console link elsewhere."""
+    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    domain = config.get('production', {}).get('appsDomain')
+
+    def shape(route):
+        name = _meta(route).get('name')
+        spec = route.get('spec') if isinstance(route.get('spec'), dict) else {}
+        target = spec.get('to') if isinstance(spec.get('to'), dict) else {}
+        if not isinstance(name, str) or not _MODULE.fullmatch(name):
+            return 'not named after a production module'
+        if target.get('kind', 'Service') != 'Service' or target.get('name') != name:
+            return 'does not target the Service ' + name + ' (the production role\'s shape)'
+        if domain and spec.get('host') != name + '-' + namespace + '.' + domain:
+            return 'host is not ' + name + '-' + namespace + '.' + domain + ' (production.appsDomain)'
+        return None
+    return shape
+
+
+def production_routes(cluster, config):
+    """The production role's module Routes (part-of ai-sdlc, the role's
+    shape) in the production namespace: (urls, pending, skipped)."""
+    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    return admitted_routes(cluster, namespace,
+                           lambda r: (_meta(r).get('labels') or {}).get('app.kubernetes.io/part-of') == 'ai-sdlc',
+                           production_route_shape(config))
+
+
+def production_report(urls, pending, skipped):
+    return dict({'routes': urls}, **({'notAdmitted': pending} if pending else {}),
+                **({'skipped': skipped} if skipped else {}))
+
+
+def derived_production_url(cluster, config):
+    """--production-url from the admitted production Route, when the console
+    links production, the role exposes it by Route and the file sets no
+    install.productionUrl: (url, report) or (None, report). With several
+    module Routes and no production.linkModule nothing is chosen."""
+    if not (config['install'].get('flowConsole') and production_exposure(config) == 'route'
+            and 'productionUrl' not in config['install']):
+        return None, None
+    urls, pending, skipped = production_routes(cluster, config)
+    extra = dict(**({'notAdmitted': pending} if pending else {}), **({'skipped': skipped} if skipped else {}))
+    wanted = config['production'].get('linkModule')
+    usable = [u for u in urls if install.valid_production_url(u['url'])]
+    if wanted:
+        chosen = [u for u in usable if u['name'] == wanted]
+    elif len(usable) > 1:
+        return None, dict({'source': 'none', 'reason': 'several production Routes (' + ', '.join(u['name'] for u in usable)
+                           + '): set production.linkModule to the one the console links'}, **extra)
+    else:
+        chosen = usable
+    if not chosen:
+        return None, dict({'source': 'none', 'reason': 'no admitted production Route' + (' ' + wanted if wanted else '')
+                           + ' yet; run the production role with production.exposure route, then rerun up to link it'},
+                          **extra)
+    return chosen[0]['url'], dict({'source': 'route', 'route': chosen[0]['name'], 'url': chosen[0]['url']}, **extra)
+
+
+def console_report(cluster, config):
+    if not config['install'].get('flowConsole'):
+        return {'enabled': False}
+    urls, pending, skipped = console_routes(cluster)
+    note = {'skipped': skipped} if skipped else {}
+    if urls:
+        return {'url': urls[0], **({'routes': urls} if len(urls) > 1 else {}), **note}
+    if pending:
+        return {'routeNotAdmitted': pending, 'hint': 'no router admitted the console Route yet: oc describe route '
+                + pending[0] + ' -n ' + RELEASE_NAMESPACE, **note}
+    return {'access': './install.sh console --cluster ' + config['cluster'], **note}
 
 
 def foreign_installation(cluster):
@@ -840,14 +1092,19 @@ def up(config, cluster, installer=run_installer):
     if registry is not None:
         report['imageRegistry'] = registry
     print(json.dumps({'prerequisites': report}, indent=2), file=sys.stderr, flush=True)
-    result = installer(installer_args(config, 'local'))
+    argv = installer_args(config, 'local')
+    production_url, link = derived_production_url(cluster, config)
+    if production_url is not None:
+        argv += ['--production-url', production_url]
+    result = installer(argv)
     if result.returncode != 0:
         raise ValueError('./install.sh local failed (exit %d); the prerequisites stay in place and up is idempotent: '
                          'fix the cause above and rerun' % result.returncode)
-    routes = console_routes(cluster)
-    report['console'] = ({'routes': routes} if routes else
-                         {'access': './install.sh console --cluster ' + config['cluster']} if config['install'].get('flowConsole')
-                         else {'enabled': False})
+    report['console'] = console_report(cluster, config)
+    if 'production' in config:
+        found = production_routes(cluster, config) if production_exposure(config) == 'route' else ([], [], [])
+        report['production'] = dict({'exposure': production_exposure(config), 'roleVars': production_role_vars(config)},
+                                    **production_report(*found), **({'consoleLink': link} if link else {}))
     report['next'] = ['./install.sh openshift status --config FILE',
                       './install.sh openshift down --config FILE']
     return report
@@ -1093,8 +1350,9 @@ def down(config, cluster, plan, installer=None):
     kept = [i['resource'] + ' ' + i['name'] + ' (' + i['kept'] + ')' for i in plan.get('operators', []) if i.get('kept')]
     if plan['installerRecord']:
         forget_state(config)
-    return dict({'deleted': {k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'operators') if plan.get(k)},
-                 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}),
+    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped') if plan.get(k)},
+                   **({'operators': operators} if operators else {}))
+    return dict({'deleted': removed, 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}),
                 **({'keptInUse': kept} if kept else {}))
 
 
@@ -1131,6 +1389,13 @@ def forget_state(config):
     if state.is_symlink() or state.resolve().parent != state.parent.resolve():
         raise ValueError('The state directory of cluster ' + config['cluster'] + ' is not a plain directory; refusing')
     if not (state / openshift_install.MARKER).exists():
+        # An interrupted operators-only down (no installer record) leaves only
+        # its pending CSV record: that alone is safe to forget.
+        entries = list(state.iterdir())
+        if entries and all(e.name == PENDING and e.is_file() and not e.is_symlink() for e in entries):
+            (state / PENDING).unlink()
+            state.rmdir()
+            return str(state)
         raise ValueError('The state of cluster ' + config['cluster'] + ' is not an OpenShift installation; refusing')
     shutil.rmtree(state)
     return str(state)
@@ -1192,7 +1457,10 @@ def status(config, cluster, installer=None):
         observation = tekton_ci_install.observe_openshift(cluster.run, cluster.kubectl)
         report['tektonCI'] = {'pipelines': len(observation['pipelines']), 'tasks': len(observation['tasks']),
                               'ready': observation['ready']}
-    report['consoleRoutes'] = console_routes(cluster)
+    report['consoleRoutes'] = console_routes(cluster)[0]
+    report['console'] = console_report(cluster, config)
+    if production_exposure(config) == 'route':
+        report['production'] = dict({'exposure': 'route'}, **production_report(*production_routes(cluster, config)))
     report['ready'] = bool(report['installer'].get('installed') and report['runtimeClass']['present']
                            and (report.get('tektonCI', {}).get('ready', True)))
     return report

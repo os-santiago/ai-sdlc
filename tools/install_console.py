@@ -86,22 +86,34 @@ def route_url(kubectl, kubeconfig, context, run):
         return None
     try:
         route = json.loads(text)
-        ingresses = (route.get('status') or {}).get('ingress') or []
-        spec_host = (route.get('spec') or {}).get('host')
-        # Admitted for the current spec.host: a status left from an earlier
-        # host (spec.host just changed) is not the console's address.
-        admitted = [i for i in ingresses if isinstance(i, dict) and (not spec_host or i.get('host') == spec_host) and any(
-            isinstance(c, dict) and c.get('type') == 'Admitted' and c.get('status') == 'True' for c in i.get('conditions') or [])]
-    except (ValueError, AttributeError, TypeError):
+    except ValueError:
         raise ValueError('The flow console Route is unreadable') from None
+    host = admitted_host(route, 'flow console Route')
     # Only a host a router admitted serves the console.
-    if not admitted:
+    if host is None:
         raise ValueError('No router has admitted the flow console Route (status.ingress Admitted); '
                          'check oc describe route ' + install.CONSOLE_SERVICE + ' -n ' + install.NAMESPACE)
+    return 'https://' + host + '/'
+
+
+def admitted_host(route, what='Route'):
+    """The host a router admitted (status.ingress[] with Admitted=True) for
+    the Route's current spec.host, or None when no router admitted it. A
+    status left from an earlier host (spec.host just changed) never counts.
+    Shared with ./install.sh openshift up and status."""
+    try:
+        ingresses = (route.get('status') or {}).get('ingress') or []
+        spec_host = (route.get('spec') or {}).get('host')
+        admitted = [i for i in ingresses if isinstance(i, dict) and (not spec_host or i.get('host') == spec_host) and any(
+            isinstance(c, dict) and c.get('type') == 'Admitted' and c.get('status') == 'True' for c in i.get('conditions') or [])]
+    except (AttributeError, TypeError):
+        raise ValueError('The ' + what + ' is unreadable') from None
+    if not admitted:
+        return None
     host = admitted[0].get('host')
     if not isinstance(host, str) or len(host) > 253 or not ROUTE_HOST.fullmatch(host):
-        raise ValueError('The flow console Route has an invalid host')
-    return 'https://' + host + '/'
+        raise ValueError('The ' + what + ' has an invalid host')
+    return host
 
 
 def openshift(cluster):
