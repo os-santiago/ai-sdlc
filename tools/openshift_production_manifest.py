@@ -13,8 +13,13 @@ manifest's delivery section to match:
 - delivery.modules[].nodePort: removed (production is reached by Route).
 
 Everything else is kept as is. delivery.namespace must already be the
-production namespace. The output is written atomically, mode 0644; a
-symbolic link there is refused. It prints {"output", "registry",
+production namespace. The output is written atomically, mode 0644, and only
+when its content changes; a symbolic link there is refused. The output may
+be the source itself only when the source is already a variant (its
+delivery.registry is the namespace's integrated registry), as when
+install.projectManifest names the variant this tool wrote: it is then
+rewritten only if the seeded digest changed, so repeated bootstraps
+converge. Any other source is never overwritten. It prints {"output", "registry",
 "baseImage", "changed"}. Nothing here reads a credential.
 
     python3 tools/openshift_production_manifest.py --manifest manifest.json \\
@@ -93,13 +98,13 @@ def main(argv=None):
     parser.add_argument('--base-image', required=True, help='The seeded base, <registry>/<repository>@sha256:<digest>')
     parser.add_argument('--output', required=True, type=Path, help='Where to write the variant')
     args = parser.parse_args(argv)
-    if args.output.resolve() == args.manifest.resolve():
-        raise ValueError('The output must not replace the source manifest')
     try:
         manifest = json.loads(args.manifest.read_text())
     except (OSError, ValueError):
         raise ValueError('Cannot read the project manifest ' + str(args.manifest)) from None
     result = variant(manifest, args.namespace, args.base_image)
+    if args.output.resolve() == args.manifest.resolve() and manifest['delivery'].get('registry') != result['delivery']['registry']:
+        raise ValueError('The output must not replace a source manifest that is not already the integrated registry variant')
     changed = write(args.output, render(result))
     print(json.dumps({'output': str(args.output), 'registry': result['delivery']['registry'],
                       'baseImage': result['delivery']['baseImage'], 'changed': changed}))

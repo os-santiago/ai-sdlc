@@ -561,6 +561,15 @@ def production_bootstrap(config, bootstrapper=None):
     bootstrap = config['production']['bootstrap']
     if 'routeCAFile' in bootstrap and not Path(bootstrap['routeCAFile']).is_file():
         raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
+    # What the installer just installed: the role may rewrite this very file
+    # (install.projectManifest naming the variant), so compare the variant
+    # with the content read before it runs.
+    installed = None
+    if 'projectManifest' in config['install']:
+        try:
+            installed = json.loads(Path(config['install']['projectManifest']).read_text())
+        except (OSError, ValueError):
+            raise ValueError('Cannot read install.projectManifest: ' + config['install']['projectManifest']) from None
     result = (bootstrapper or run_production_bootstrap)(production_bootstrap_argv(config))
     if result.returncode != 0:
         raise ValueError('The production bootstrap (production.yml) failed (exit %d); the installation stays in place and '
@@ -570,14 +579,17 @@ def production_bootstrap(config, bootstrapper=None):
         variant = production_manifest_variant(config)
         report['projectManifest'] = str(variant)
         try:
-            current = json.loads(Path(config['install']['projectManifest']).read_text())
             seeded = json.loads(variant.read_text())
         except (OSError, ValueError):
             raise ValueError('Cannot read the project manifest variant the production role wrote: ' + str(variant)) from None
-        if current != seeded:
+        if installed != seeded and Path(config['install']['projectManifest']).resolve() == variant.resolve():
+            report['next'] = ('rerun up: the seeded base digest changed and ' + str(variant) + ' now names it, so the '
+                              'installation must install it')
+        elif installed != seeded:
             report['next'] = ('set install.projectManifest to ' + str(variant) + ' and rerun up, so the delivery station '
                               'builds on the seeded base image')
     return report
+
 
 def load(path):
     """The validated configuration with every path resolved against the

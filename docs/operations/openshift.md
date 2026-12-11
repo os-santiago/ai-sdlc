@@ -953,8 +953,10 @@ production namespace. The role checks, in order:
   pusher must exist. Exposure must be `route`.
 - **Base image.** The role renders the same `Containerfile.base.j2` as on
   kind and uses the same tag (the hash of that file). It builds the image
-  once on this host with podman and pushes it into a local OCI layout. That
-  fixes the manifest digest. `skopeo copy --preserve-digests` then copies it
+  once on this host with podman and pushes it in Docker schema 2 (`--format
+  v2s2`) into a local `dir:` copy. That fixes the manifest digest, and the
+  integrated registry accepts that format on every version (it may refuse
+  OCI manifests). `skopeo copy --preserve-digests` then copies it
   to `image-registry.openshift-image-registry.svc:5000/<production
   namespace>/superheroes-jvm-base:<tag>`, and the role requires the registry
   to serve exactly that digest. A rerun copies nothing while the registry
@@ -964,6 +966,9 @@ production namespace. The role checks, in order:
     login` on standard input. The auth file lives in a private temporary
     directory that is removed on exit. The token is never printed, never
     passed as an argument and never written anywhere else. No Secret is read.
+    If the script is killed with SIGKILL, the cleanup does not run and that
+    directory stays under `$TMPDIR`, holding a token that expires within 10
+    minutes.
   - *Reaching the registry.* By default this is a `kubectl port-forward` to
     `service/image-registry` in `openshift-image-registry` on the loopback
     interface. That hop skips TLS verification, because the registry
@@ -981,7 +986,10 @@ production namespace. The role checks, in order:
   Everything else is unchanged. Install that file with
   `--project-manifest` (`install.projectManifest`), so the delivery station
   builds on the seeded base. Changing the manifest changes its digest, which
-  the policy binds, so this is a reinstall.
+  the policy binds, so this is a reinstall. The source may be that file
+  itself, as after following up's next step. The role then updates it in
+  place, and only when the seeded digest changed. A source that is not
+  already a variant (another `delivery.registry`) is never overwritten.
 - **Bootstrap images.** One `ai-sdlc-maven-image` run per module, with
   `tools/tekton_ci_run.py maven-image --platform openshift
   --delivery-registry internal`, the seeded base and

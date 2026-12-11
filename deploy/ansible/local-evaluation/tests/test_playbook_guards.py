@@ -1146,6 +1146,17 @@ class PlaybookGuards(unittest.TestCase):
             labels = objects[('Deployment', 'ai-sdlc-production', db)]['spec']['template']['metadata']['labels']
             self.assertEqual(labels['app.kubernetes.io/name'], db, 'the policy selects the database pods')
         self.assertEqual(len(policies), 7, sorted(policies))
+        # kind keeps the fixed identities and the production node (the OpenShift mode drops them).
+        for module, db in (('rest-villains', 'villains-db'), ('rest-heroes', 'heroes-db')):
+            database = objects[('Deployment', 'ai-sdlc-production', db)]['spec']['template']['spec']
+            self.assertEqual(database['securityContext'], {'runAsNonRoot': True, 'runAsUser': 70, 'runAsGroup': 70, 'fsGroup': 70,
+                                                           'seccompProfile': {'type': 'RuntimeDefault'}})
+            self.assertRegex(database['containers'][0]['image'], r'^docker\.io/library/postgres:18-alpine@sha256:')
+            application = objects[('Deployment', 'ai-sdlc-production', module)]['spec']['template']['spec']
+            self.assertEqual(application['securityContext'], {'runAsNonRoot': True, 'runAsUser': 185,
+                                                              'seccompProfile': {'type': 'RuntimeDefault'}})
+            for pod in (database, application):
+                self.assertEqual(pod['nodeSelector'], {'kubernetes.io/hostname': CLUSTER + '-control-plane'})
         for name in ('ai-sdlc-ci/ai-sdlc-registry-push', 'ai-sdlc-delivery/registry-htpasswd'):
             self.assertEqual(self.scenario['secretLabels'][name], credential['revision'], name)
         self.assertEqual(json.loads((self.state / 'production/base-image.json').read_text())['digest'], self.BASE_DIGEST)
@@ -1324,13 +1335,16 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(sorted(self.scenario['secrets']), ['ai-sdlc-production/rest-villains-database'])
         applied = '\n'.join(self.kubectl_stdin('apply'))
         self.assertNotIn('ai-sdlc-delivery', applied.replace('ai-sdlc-delivery-pusher', ''))
-        # The base: built once, written to an OCI layout, copied with its digest preserved, then verified.
+        # The base: built once, written in Docker schema 2 to a local dir: copy (the integrated
+        # registry may refuse OCI manifests), copied with its digest preserved, then verified.
         self.assertEqual(len(self.scenario['builds']), 1)
         push = self.called('podman', 'push')[0]['argv']
-        self.assertRegex(push[-1], r'^oci:/.+/layout:[0-9a-f]{16}$')
+        self.assertIn('--format', push)
+        self.assertEqual(push[push.index('--format') + 1], 'v2s2')
+        self.assertRegex(push[-1], r'^dir:/.+/image$')
         copies = self.scenario['copies']
         self.assertEqual(len(copies), 1)
-        tag = push[-1].rsplit(':', 1)[1]
+        tag = push[-2].rsplit(':', 1)[1]
         self.assertIn('--preserve-digests', copies[0])
         self.assertIn('--dest-tls-verify=false', copies[0], 'the loopback port-forward hop')
         self.assertEqual(copies[0][-2], push[-1])
@@ -1370,10 +1384,17 @@ class PlaybookGuards(unittest.TestCase):
                          'rest-villains-ai-sdlc-production.apps.example.test')
         self.assertIn('https://rest-villains-ai-sdlc-production.apps.example.test/q/health/ready', self.output)
 
-        # A rerun keeps the base the registry still serves and the running image.
+        # A rerun keeps the base the registry still serves and the running image. It reads the
+        # variant itself as the source (install.projectManifest after up's next step) and
+        # leaves it unchanged.
+        variant = self.state / 'production/project-manifest.openshift.json'
+        written = variant.read_text()
+        values['ai_sdlc_production_project_manifest'] = str(variant)
         self.scenario.update({'imageBuilds': [], 'builds': [], 'copies': [], 'deployments': {
             'rest-villains': self.OPENSHIFT_REGISTRY + '/rest-villains@sha256:' + 'f' * 64}})
         self.route_attempt(values)
+        self.assertEqual(variant.read_text(), written)
+        self.assertRegex(self.output, r'TASK \[production : Write the project manifest for the integrated registry\] \**\nok:')
         self.assertEqual((self.scenario['builds'], self.scenario['copies'], self.scenario['imageBuilds']), ([], [], []))
         self.assertEqual(len(self.called('skopeo', 'inspect')), 1, 'the served digest is checked')
         self.assertNotIn(self.TOKEN, self.output)

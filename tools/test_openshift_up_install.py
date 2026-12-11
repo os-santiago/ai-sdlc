@@ -1508,6 +1508,46 @@ class ProductionBootstrapTests(Base):
         self.assertEqual(code, 0)
         self.assertNotIn('next', json.loads(out)['productionBootstrap'])
 
+    def test_following_the_next_step_converges(self):
+        """up -> set install.projectManifest to the variant -> up: the role
+        (here, the real manifest tool as the role calls it) reads and writes
+        the same file, and nothing is left to do; a new seeded digest asks
+        for one more up."""
+        import openshift_production_manifest
+        example = json.loads((install.ROOT / 'examples/quarkus-super-heroes-rest-villains.project.json').read_text())
+        (self.dir / 'manifest.json').write_text(json.dumps(example))
+        registry = 'image-registry.openshift-image-registry.svc:5000/ai-sdlc-production'
+        digests = ['a' * 64]
+
+        def role(argv):
+            values = json.loads(argv[argv.index('-e') + 1])
+            variant = install.state_dir('ai-sdlc-beta') / 'production/project-manifest.openshift.json'
+            variant.parent.mkdir(parents=True, exist_ok=True)
+            with redirect_stdout(io.StringIO()):
+                code = openshift_production_manifest.main(
+                    ['--manifest', values['ai_sdlc_production_project_manifest'], '--namespace', values['ai_sdlc_production_namespace'],
+                     '--base-image', registry + '/superheroes-jvm-base@sha256:' + digests[-1], '--output', str(variant)])
+            return completed(returncode=code)
+
+        def run(**install_changes):
+            production = dict(self.BOOTSTRAP)
+            with patch.object(up, 'run_production_bootstrap', side_effect=role):
+                code, out = self.main(['up', '--config', str(self.write(production=production, install=install_changes))],
+                                      registry_cluster(), Installer())
+            self.assertEqual(code, 0, self.stderr)
+            return json.loads(out)['productionBootstrap']
+
+        first = run()
+        variant = first['projectManifest']
+        self.assertIn('set install.projectManifest to ' + variant, first['next'])
+        self.assertNotIn('next', run(projectManifest=variant), 'the variant is installed and current')
+        self.assertNotIn('next', run(projectManifest=variant), 'idempotent')
+        digests.append('b' * 64)
+        changed = run(projectManifest=variant)
+        self.assertIn('rerun up', changed['next'])
+        self.assertNotIn('next', run(projectManifest=variant))
+        self.assertTrue(json.loads(Path(variant).read_text())['delivery']['baseImage'].endswith('b' * 64))
+
     def test_a_failed_role_run_fails_up_after_the_installer(self):
         with self.assertRaisesRegex(ValueError, 'production bootstrap .* failed .exit 2.'):
             self.bootstrap_up(returncode=2)

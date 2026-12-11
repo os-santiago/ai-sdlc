@@ -69,11 +69,37 @@ class OpenShiftProductionManifest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'symbolic link'):
             tool.main(argv[:-1] + [str(link)])
         self.assertFalse((self.tmp / 'elsewhere.json').exists())
-        with self.assertRaisesRegex(ValueError, 'source manifest'):
+        with self.assertRaisesRegex(ValueError, 'not already the integrated registry variant'):
             tool.main(argv[:-1] + [str(EXAMPLE)])
         with self.assertRaisesRegex(ValueError, 'Cannot read'):
             tool.main(['--manifest', str(self.tmp / 'missing.json')] + argv[2:])
 
+
+    def test_cli_converges_when_the_source_is_the_variant_itself(self):
+        """install.projectManifest names the variant (up's next step): the
+        next bootstrap reads and writes the same file."""
+        output = self.tmp / 'manifest.openshift.json'
+        first = ['--manifest', str(EXAMPLE), '--namespace', 'ai-sdlc-production', '--base-image', BASE, '--output', str(output)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tool.main(first), 0)
+        written = output.read_text()
+        same = ['--manifest', str(output)] + first[2:]
+        for base, changed in ((BASE, False), (BASE[:-1] + 'b', True), (BASE[:-1] + 'b', False)):
+            stream = io.StringIO()
+            with contextlib.redirect_stdout(stream):
+                self.assertEqual(tool.main(same[:5] + [base] + same[6:]), 0)
+            self.assertEqual(json.loads(stream.getvalue())['changed'], changed, base)
+            self.assertEqual(json.loads(output.read_text())['delivery']['baseImage'], base)
+        expected = json.loads(written)
+        expected['delivery']['baseImage'] = BASE[:-1] + 'b'
+        self.assertEqual(json.loads(output.read_text()), expected, 'only the digest changed')
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ['manifest.openshift.json'])
+        # A source that is not a variant is never overwritten in place.
+        plain = self.tmp / 'plain.json'
+        plain.write_text(EXAMPLE.read_text())
+        with self.assertRaisesRegex(ValueError, 'not already the integrated registry variant'):
+            tool.main(['--manifest', str(plain)] + first[2:-1] + [str(plain)])
+        self.assertEqual(plain.read_text(), EXAMPLE.read_text())
 
 if __name__ == '__main__':
     unittest.main()

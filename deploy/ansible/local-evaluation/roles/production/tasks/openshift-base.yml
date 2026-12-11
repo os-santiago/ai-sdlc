@@ -1,7 +1,8 @@
 ---
 # The runtime base image on OpenShift: the same Containerfile and tag as on
 # kind (templates/Containerfile.base.j2), built once on this host with
-# podman, written to a local OCI layout (which fixes its manifest digest) and
+# podman, written in Docker schema 2 to a local dir: copy (which fixes its
+# manifest digest; the integrated registry may refuse OCI manifests) and
 # copied with skopeo --preserve-digests into the integrated registry under
 # the production namespace. A rerun reuses the recorded digest while the
 # registry still serves it under the same tag. The script authenticates with

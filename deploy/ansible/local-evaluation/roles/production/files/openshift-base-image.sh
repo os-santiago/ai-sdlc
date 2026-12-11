@@ -2,9 +2,11 @@
 # Make the runtime base image present in the OpenShift integrated registry,
 # under the production namespace, and print its digest: "present sha256:..."
 # when the registry already serves the tag at the recorded digest, else
-# "pushed sha256:..." after a podman build, a podman push into a local OCI
-# layout (which fixes the manifest digest) and a skopeo copy that preserves
-# that digest; the registry must then serve exactly it.
+# "pushed sha256:..." after a podman build, a podman push in Docker schema 2
+# (v2s2, which the integrated registry accepts on every version; it may
+# refuse OCI manifests) into a local dir: copy, which fixes the manifest
+# digest, and a skopeo copy that preserves that digest; the registry must
+# then serve exactly it.
 #
 # Usage: openshift-base-image.sh NAMESPACE REPOSITORY TAG RECORDED_DIGEST CONTEXT ENDPOINT CA_FILE -- KUBECTL...
 #
@@ -14,7 +16,8 @@
 # from kubectl's standard output into a shell variable and from there to
 # skopeo login on standard input, whose auth file lives in a private
 # temporary directory removed on exit. It is never printed or written
-# elsewhere.
+# elsewhere. A SIGKILL skips the cleanup and leaves that directory (auth file
+# with a token valid for at most 10 minutes) under $TMPDIR.
 #
 # ENDPOINT empty: a kubectl port-forward to service/image-registry in
 # openshift-image-registry on the loopback interface. That hop runs inside
@@ -83,10 +86,10 @@ if [ -n "$recorded" ] && [ "$(served)" = "$recorded" ]; then
 fi
 
 podman build --quiet --pull=missing --tag "localhost/$repository:$tag" --file "$context/Containerfile" "$context" > /dev/null
-podman push --quiet --digestfile "$work/digest" "localhost/$repository:$tag" "oci:$work/layout:$tag"
+podman push --quiet --format v2s2 --digestfile "$work/digest" "localhost/$repository:$tag" "dir:$work/image"
 digest="$(cat "$work/digest")"
 printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'podman reported no digest' >&2; exit 1; }
-skopeo copy --quiet --preserve-digests --authfile "$work/auth.json" "${dest_tls[@]}" "oci:$work/layout:$tag" "docker://$target"
+skopeo copy --quiet --preserve-digests --authfile "$work/auth.json" "${dest_tls[@]}" "dir:$work/image" "docker://$target"
 observed="$(served)"
 [ "$observed" = "$digest" ] || { echo "the registry serves ${observed:-nothing} for $tag, not the copied $digest" >&2; exit 1; }
 echo "pushed $digest"
