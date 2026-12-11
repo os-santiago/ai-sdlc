@@ -81,6 +81,13 @@ Three optional blocks complete the file:
   ([storage.md](storage.md)). Set them at the first install: claims cannot
   change class.
 
+With `install.tektonCI`, up also creates the administrator Group the CI
+admission policies exempt (`admins.group`, default `ai-sdlc-admins`) and
+puts the installing user and any `admins.users` in it. Every member is a CI
+administrator. A Group that up did not create needs `admins.adoptExisting`.
+`down` removes the Group when up created it
+([administrator group](#administrator-group)).
+
 The installer options of the documented demo (the kind evaluation's
 repository manager, dependency overlay and cache, generator tools and
 repairs) are typed `install` fields. Each maps to one installer flag, and
@@ -698,7 +705,7 @@ cover them.
   --github-auth gh-cli --model-upstream upstream.json --project-manifest manifest.json \
   --runtime-class kata --tekton-ci \
   [--tekton-ci-node-selector KEY=VALUE] [--tekton-ci-pipelines-operator-user USER] \
-  [--configure-openshift-pipelines] \
+  [--admin-group NAME] [--configure-openshift-pipelines] \
   [--vulnerability-intake --vulnerability-intake-login BOT]
 ```
 
@@ -710,15 +717,17 @@ On OpenShift:
   this order:
   1. the intake namespace (with `--vulnerability-intake`);
   2. the OpenShift checks above;
-  3. the catalog's RuntimeClass (`--runtime-class`, checked in every
+  3. the installing identity is in an administrator group the catalog's
+     admission policies exempt ([administrator group](#administrator-group));
+  4. the catalog's RuntimeClass (`--runtime-class`, checked in every
      profile) and at least one node matching `--tekton-ci-node-selector`;
-  4. the OpenShift Pipelines preflight (see below).
+  5. the OpenShift Pipelines preflight (see below).
 
   `--configure-openshift-pipelines` patches the TektonConfig after the
-  first three checks and before the fourth.
+  first four checks and before the fifth.
 - The installer applies only the catalog rendered for OpenShift (described
-  below), with the selected `--runtime-class`, `--tekton-ci-node-selector`
-  and `--tekton-ci-pipelines-operator-user`, the repository manager rewrite
+  below), with the selected `--runtime-class`, `--tekton-ci-node-selector`,
+  `--tekton-ci-pipelines-operator-user` and `--admin-group`, the repository manager rewrite
   when one is selected, and `delivery_registry.catalog()` for an `internal`
   or `external` delivery registry. It keeps the kind path's ownership
   checks, server dry-run admission gate and readiness check.
@@ -842,11 +851,14 @@ Compared with kind, the OpenShift rendering changes only the following:
   - The run template may carry only the configured node selector
     (`--node-selector KEY=VALUE`, none by default, because a sandbox class
     places its pods through its own scheduling) and no tolerations.
-  - `system:cluster-admins` counts as an administrator group. The CEL
-    rules see only group membership: a user who is cluster-admin through a
-    ClusterRoleBinding, but not a member of that group, is not treated as
-    an administrator. Such a user can't run the administrator-only
-    pipelines or write other ConfigMaps in `ai-sdlc-ci`.
+  - `system:cluster-admins` and any explicitly selected
+    [administrator Group](#administrator-group) (`--admin-group`; up selects
+    `ai-sdlc-admins`) count as administrator groups, besides kind's `system:masters` and `kubeadm:cluster-admins`.
+    The CEL rules see only group membership: a user who is cluster-admin
+    through a ClusterRoleBinding, but in none of these groups, is not
+    treated as an administrator. Such a user can't run the
+    administrator-only pipelines or write other ConfigMaps in `ai-sdlc-ci`,
+    so `local` refuses to start for them.
   - The ConfigMap policies let each publisher write and delete only its own
     bundle:
 
@@ -863,6 +875,102 @@ Compared with kind, the OpenShift rendering changes only the following:
   on a cluster; confirm them on the beta cluster. A Go test compiles the rendered policy with the API
   server's CEL environment and checks its verdicts
   (`runtime/k8s/internal/tektontasks/openshift_admission_cel_test.go`).
+
+### Administrator group
+
+A cluster administrator from an identity provider (OIDC, LDAP, HTPasswd)
+is usually cluster-admin through a ClusterRoleBinding. The API server then
+reports only `system:authenticated`, `system:authenticated:oauth` and the
+user's OpenShift Group objects, never `system:cluster-admins`, and no Group
+can be named that (Group names cannot contain `:`). The CI admission
+policies would deny that administrator, including the installer's own
+writes into `ai-sdlc-ci`, such as the Maven settings ConfigMap (#1170).
+
+The OpenShift rendering can therefore also exempt administrator Group(s).
+
+> **Security: who becomes a CI administrator.** For these admission
+> policies, every member of a selected Group is a CI administrator. That
+> includes members added later. So the following people and systems can
+> grant CI administration:
+>
+> - anyone who can create or update `groups.user.openshift.io` objects with
+>   that name;
+> - an identity provider whose group claims sync into Group objects (for
+>   example LDAP group sync, or OAuth `mappingMethod` group sync);
+> - with external OIDC authentication, anyone who controls a token's groups
+>   claim of that name.
+>
+> Treat write access to the Group like cluster-admin. RBAC still applies:
+> the exemption only lifts the ai-sdlc CI policies and grants no API
+> permission. The installer and up print this warning
+> (`tektonCI.administratorGroupWarning`, and the `admin-group` step's
+> `warning`) whenever a Group is selected.
+
+- **Direct installer.** `./install.sh local` exempts no extra Group by
+  default, only `system:masters`, `kubeadm:cluster-admins` and
+  `system:cluster-admins`.
+  - `--admin-group NAME` (repeatable, up to 8, OpenShift with `--tekton-ci`
+    only) selects Group(s) explicitly.
+  - A name is up to 63 letters, digits, `-`, `_` or `.`, starting and
+    ending with a letter or digit. It is checked before it reaches a CEL
+    expression.
+  - The plan prints every exempt group (`tektonCI.administratorGroups`).
+- **Identity preflight.** Before any change, `local` reads the installing
+  identity (`kubectl auth whoami`). It refuses, naming the remedy, unless
+  one of the identity's groups is exempt:
+
+  ```bash
+  # the installation's --kubeconfig and --context, so the Group is created on the same cluster
+  oc --kubeconfig KUBECONFIG --context CONTEXT adm groups new ai-sdlc-admins \
+    "$(oc --kubeconfig KUBECONFIG --context CONTEXT whoami)"   # then: --admin-group ai-sdlc-admins
+  ```
+
+- **`./install.sh openshift up`** handles the Group when `install.tektonCI`
+  is set. It is the only path that passes `--admin-group` (its
+  `admins.group`, default `ai-sdlc-admins`).
+  - **Check first.** Before any change, up checks that the identity can be
+    covered.
+  - **Create.** Right before the installer, up creates the Group with the
+    installing user and any `admins.users`. The Group is labelled and
+    annotated as up-owned, like up's other objects.
+  - **Wait.** Up then waits up to 120 seconds until the API server reports
+    the membership.
+  - **Rerun.** Up adds missing members to the Group it owns with a JSON
+    patch. The patch carries a `test` of the `resourceVersion` it re-read
+    just before, so a concurrent change fails the patch instead of being
+    overwritten.
+  - **Existing Group up did not create.** Up refuses it and lists its
+    members, unless `admins.adoptExisting` is `true`. An adopted Group is
+    used unchanged: up adds no member, the report and stderr list its
+    current members in a warning, and up still refuses if the installing
+    user is not a member.
+  - **Teardown.** `down` deletes only a Group this configuration's up
+    created. It deletes the Group last, after re-reading its ownership,
+    with a `uid` precondition, so a Group recreated since the plan is kept.
+  - **Two configurations on one cluster.** Each needs its own
+    `admins.group`. Ownership is per configuration (cluster name), so the
+    second configuration would see the first one's Group as not created by
+    up.
+
+  ```json
+  "admins": {"group": "ai-sdlc-admins", "users": ["second-admin"], "adoptExisting": false}
+  ```
+
+  User names containing `:` or `/` can't be Group members.
+  - **Built-in groups.** If such an identity (`kube:admin`, `system:admin`)
+    is in `system:cluster-admins` or `system:masters`, it is already
+    covered. Up still creates the Group, without that user, possibly empty.
+    The empty Group still matters: adding a member to it is
+    admin-equivalent membership control, so keep write access to it as
+    narrow as cluster-admin. Up's report adds a note when the Group it
+    created is empty.
+  - **No built-in group.** Without one of these groups, such an identity
+    is refused before any change, unless `kubectl auth whoami` already
+    reports it in the configured `admins.group`.
+
+  With external OIDC authentication (no OpenShift OAuth server), the API
+  server does not consult Group objects. Up then times out and says so.
+  Select a group from the token's groups claim with `admins.group` instead.
 
 Every rewrite expects an exact number of matches in the committed manifests
 and refuses anything else. A manifest change that the rewrite does not

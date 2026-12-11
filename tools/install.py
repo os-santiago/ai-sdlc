@@ -816,6 +816,7 @@ def _main(argv, stack):
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install the reviewed Maven CI catalog (docs/operations/tekton-ci.md): on kind with pinned upstream Tekton Pipelines; on --platform openshift into the OpenShift Pipelines operator\'s Tekton, which a read-only preflight checks first (docs/operations/openshift.md#tekton-ci-on-openshift)')
     parser.add_argument('--tekton-ci-node-selector', action='append', metavar='KEY=VALUE', help='--platform openshift with --tekton-ci: node label the CI run template may select (repeatable; default none)')
     parser.add_argument('--tekton-ci-pipelines-operator-user', help='--platform openshift with --tekton-ci: the OpenShift Pipelines operator service account user, as system:serviceaccount:NAMESPACE:NAME (default system:serviceaccount:openshift-operators:openshift-pipelines-operator)')
+    parser.add_argument('--admin-group', action='append', metavar='NAME', help='--platform openshift with --tekton-ci: an OpenShift Group the CI admission policies exempt as administrator, besides system:masters, kubeadm:cluster-admins and system:cluster-admins, which an identity-provider cluster-admin never carries (repeatable, up to 8; none by default). Every member, and whoever can write that Group, becomes a CI administrator for these policies. local refuses before any change unless the installing identity (kubectl auth whoami) is in one of the administrator groups; ./install.sh openshift up creates, fills and selects its own Group (docs/operations/openshift.md#administrator-group)')
     parser.add_argument('--configure-openshift-pipelines', action='store_true', default=None, help='local --platform openshift with --tekton-ci: set the reviewed Tekton feature flags in the operator\'s TektonConfig with one idempotent merge patch, after the other preflights and before any change of the installation (off by default: the preflight then names the gaps and prints the patch for the administrator). The patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code), disables the cluster, bundles, git, http and hub resolvers and credential initialization, and makes TaskRun root filesystems read-only; use it only on a cluster dedicated to ai-sdlc. It is not rolled back if a later step fails')
     parser.add_argument('--vulnerability-intake', action='store_true', default=None, help='Apply the vulnerability intake pipeline for --repository into ai-sdlc-vuln-intake after Tekton CI (docs/architecture/vulnerability-intake.md), rendered for the platform; requires plan or local, --tekton-ci and --vulnerability-intake-login; its two operator Secrets are created by the operator, never by the installer')
     parser.add_argument('--vulnerability-intake-login', help='--vulnerability-intake: the account behind the issues credential (de-duplication trusts only its issues)')
@@ -1593,6 +1594,14 @@ def _main(argv, stack):
         # Informational (#1168): either answer works, the controller falls
         # back to SPDY when the API server cannot translate WebSocket exec.
         print(json.dumps({'execProtocol': openshift_install.exec_protocol(run, kubectl)}), file=sys.stderr)
+        if args.tekton_ci and args.command == 'local':
+            # Before any change (#1170): the installer's own writes into
+            # ai-sdlc-ci pass the CI admission policies only as an
+            # administrator they exempt.
+            admin_identity = tekton_ci_install.require_admin_identity(
+                run, kubectl, tekton_ci_install.installer_openshift_options(args)['admin_groups'],
+                kubeconfig=args.kubeconfig, context=args.context)
+            print(json.dumps({'administratorIdentity': admin_identity}), file=sys.stderr)
         if args.tekton_ci:
             # Before any change of the installation: the catalog's RuntimeClass
             # and placement, then the OpenShift Pipelines operator's Tekton

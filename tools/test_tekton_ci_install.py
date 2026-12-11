@@ -512,9 +512,12 @@ class KindDefaultTests(unittest.TestCase):
 
     def test_kind_refuses_openshift_options(self):
         for options in ({'runtime_class': 'kata'}, {'node_selector': {'a': 'b'}},
-                        {'pipelines_operator_user': tekton.OPENSHIFT_PIPELINES_OPERATOR_USER}):
+                        {'pipelines_operator_user': tekton.OPENSHIFT_PIPELINES_OPERATOR_USER},
+                        {'admin_groups': ['ai-sdlc-admins']}, {'admin_groups': []}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 tekton.plan('kind', **options)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tekton.main(['render', '--admin-group', 'ai-sdlc-admins']), 1)
         with self.assertRaises(ValueError):
             tekton.ci_manifests('kind', runtime_class='kata')
         for platform in ('konflux', 'OpenShift'):
@@ -619,6 +622,48 @@ class OpenShiftCatalogTests(unittest.TestCase):
         self.assertIn('system:serviceaccount:openshift-pipelines:openshift-pipelines-operator',
                       {c['name']: c['expression'] for c in self.policy(other, 'ai-sdlc-ci-candidate-configmaps')['spec']['matchConditions']}['not-openshift-ca-publisher'])
 
+    def test_administrator_groups_extend_every_admin_exemption(self):
+        # #1170: an identity-provider cluster-admin carries only its Group
+        # objects; a selected Group is exempt wherever the built-in
+        # administrator groups are, in all seven places. None by default:
+        # writing a selected Group grants CI administration.
+        def counts(text, group):
+            return text.count("g == '" + group + "'"), text.count("'" + group + "']")
+
+        def render(**options):
+            return tekton.openshift_ci_files(committed_texts(), **options)['admission-policy.yaml']
+        default = render()
+        self.assertEqual(counts(default, 'system:cluster-admins'), (5, 2))
+        self.assertEqual(counts(default, 'ai-sdlc-admins'), (0, 0), 'no extra Group unless selected')
+        self.assertEqual(default, render(admin_groups=[]))
+        selected = render(admin_groups=['ai-sdlc-admins'])
+        self.assertEqual(counts(selected, 'system:cluster-admins'), (5, 0))
+        self.assertEqual(counts(selected, 'ai-sdlc-admins'), (5, 2))
+        chosen = render(admin_groups=['platform-admins', 'ops.Admins_1'])
+        self.assertEqual(counts(chosen, 'ai-sdlc-admins'), (0, 0))
+        self.assertEqual(counts(chosen, 'platform-admins')[0], 5)
+        self.assertEqual(counts(chosen, 'ops.Admins_1'), (5, 2))
+        none = render(admin_groups=[])
+        self.assertEqual(counts(none, 'system:cluster-admins'), (5, 2))
+        self.assertEqual(counts(none, 'ai-sdlc-admins'), (0, 0))
+        self.assertEqual(tekton.openshift_admin_groups(), tekton.OPENSHIFT_ADMIN_GROUPS)
+        plan = tekton.plan('openshift', admin_groups=['platform-admins'])
+        self.assertEqual(plan['administratorGroups'], list(tekton.OPENSHIFT_ADMIN_GROUPS) + ['platform-admins'])
+        self.assertEqual(plan['extraAdministratorGroups'], ['platform-admins'])
+        self.assertEqual(plan['administratorGroupWarning'], tekton.ADMIN_GROUP_WARNING)
+        self.assertIn('groups.user.openshift.io', plan['administratorGroupWarning'])
+        self.assertEqual(tekton.plan('openshift')['extraAdministratorGroups'], [])
+        self.assertNotIn('administratorGroupWarning', tekton.plan('openshift'))
+        self.assertNotEqual(plan['ciSHA256'], tekton.plan('openshift')['ciSHA256'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tekton.main(['plan', '--platform', 'openshift', '--admin-group', 'platform-admins']), 0)
+        self.assertEqual(json.loads(out.getvalue()), plan)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tekton.main(['render', '--platform', 'openshift', '--admin-group', 'platform-admins']), 0)
+        self.assertIn("g == 'platform-admins'", out.getvalue())
+
     def test_explicit_empty_options_are_refused_not_defaulted(self):
         for options in ({'runtime_class': ''}, {'pipelines_operator_user': ''}):
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -647,7 +692,12 @@ class OpenShiftCatalogTests(unittest.TestCase):
                         {'node_selector': {"a'": 'b'}}, {'node_selector': {'a': "b'} || true"}},
                         {'node_selector': {str(i): 'x' for i in range(9)}},
                         {'pipelines_operator_user': "system:serviceaccount:a:b']"},
-                        {'pipelines_operator_user': 'system:admin'}):
+                        {'pipelines_operator_user': 'system:admin'},
+                        {'admin_groups': ["admins') || true || ('"]}, {'admin_groups': ['system:cluster-admins']},
+                        {'admin_groups': ['a"b']}, {'admin_groups': ['a\\b']}, {'admin_groups': ['a b']},
+                        {'admin_groups': ['-admins']}, {'admin_groups': ['']}, {'admin_groups': ['a' * 64]},
+                        {'admin_groups': 'ai-sdlc-admins'}, {'admin_groups': [1]}, {'admin_groups': ['a', 'a']},
+                        {'admin_groups': [str(i) for i in range(9)]}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 tekton.openshift_ci_files(committed_texts(), **options)
 
@@ -666,8 +716,9 @@ class OpenShiftCatalogTests(unittest.TestCase):
         # compiles and evaluates this fixture with the API server's CEL.
         fixture = tekton.ROOT / 'runtime/k8s/internal/tektontasks/testdata/openshift-admission-policy.yaml'
         self.assertEqual(fixture.read_text(),
-                         tekton.openshift_ci_files(committed_texts(), runtime_class='kata')['admission-policy.yaml'],
-                         'regenerate the fixture from openshift_ci_files(runtime_class="kata")')
+                         tekton.openshift_ci_files(committed_texts(), runtime_class='kata',
+                                                   admin_groups=['ai-sdlc-admins'])['admission-policy.yaml'],
+                         'regenerate the fixture from openshift_ci_files(runtime_class="kata", admin_groups=["ai-sdlc-admins"])')
 
     def test_rendered_catalog_keeps_the_reviewed_step_images(self):
         raw, digest = tekton.ci_manifests('openshift', runtime_class='kata')
@@ -703,12 +754,17 @@ class OpenShiftCatalogTests(unittest.TestCase):
         tekton.validate_options(SimpleNamespace(**options))
         self.assertEqual(tekton.installer_openshift_options(SimpleNamespace(**options)), {
             'runtime_class': 'kata', 'node_selector': {'node-role.kubernetes.io/worker': ''},
-            'pipelines_operator_user': tekton.OPENSHIFT_PIPELINES_OPERATOR_USER})
+            'pipelines_operator_user': tekton.OPENSHIFT_PIPELINES_OPERATOR_USER, 'admin_groups': []})
         cases = ((dict(command='plan'), '--configure-openshift-pipelines requires local'),
                  (dict(tekton_ci_node_selector=['novalue']), 'distinct KEY=VALUE'),
                  (dict(tekton_ci_node_selector=['a=b', 'a=c']), 'distinct KEY=VALUE'),
                  (dict(runtime_class='Kata!'), 'RuntimeClass'),
                  (dict(tekton_ci_pipelines_operator_user='admin'), 'system:serviceaccount'),
+                 (dict(admin_group=['system:cluster-admins']), 'administrator group name'),
+                 (dict(admin_group=["x' || true || '"]), 'administrator group name'),
+                 (dict(admin_group=['a', 'a']), 'distinct administrator groups'),
+                 (dict(platform='kind', configure_openshift_pipelines=None, admin_group=['ai-sdlc-admins']),
+                  'require --tekton-ci on --platform openshift'),
                  (dict(platform='kind'), 'require --tekton-ci on --platform openshift'),
                  (dict(tekton_ci=None), 'require --tekton-ci on --platform openshift'))
         for change, message in cases:
@@ -1083,15 +1139,21 @@ class PrerequisiteTests(unittest.TestCase):
         self.assertEqual(plan['tektonCI'], dict(tekton.plan(), podQuotas={'candidate': 1, 'fetch': 1}))
 
 
+    @staticmethod
+    def whoami(username='kube:admin', groups=('system:cluster-admins', 'system:authenticated:oauth', 'system:authenticated')):
+        return json.dumps({'kind': 'SelfSubjectReview', 'apiVersion': 'authentication.k8s.io/v1',
+                           'status': {'userInfo': {'username': username, 'groups': list(groups)}}})
+
     def local(self, extra, run_outputs=None, **patches):
         """install.main local --platform openshift with the cluster mocked up
         to the preflights; returns (exception, commands, order)."""
         commands, order = [], []
+        run_outputs = dict({'auth whoami': self.whoami()}, **(run_outputs or {}))
 
         def run(command, **kwargs):
             argv = [str(c) for c in command]
             commands.append(argv)
-            for key, output in (run_outputs or {}).items():
+            for key, output in run_outputs.items():
                 if key in ' '.join(argv):
                     return completed(output)
             return completed()
@@ -1127,6 +1189,44 @@ class PrerequisiteTests(unittest.TestCase):
                 # The TektonConfig patch is the last check, after every other preflight.
                 self.assertEqual(order, ['openshift', 'ci'] + (['configure'] if configure else []) + ['pipelines'])
                 self.assert_unchanged(commands)
+
+    def test_an_identity_no_policy_exempts_stops_before_any_change(self):
+        # An identity-provider cluster-admin outside every administrator
+        # group would be denied by the CI admission policies halfway (#1170).
+        error, commands, order = self.local(['--configure-openshift-pipelines'], run_outputs={
+            'auth whoami': self.whoami('alice', ('system:authenticated:oauth', 'system:authenticated'))})
+        self.assertIn('"alice" is in none of the administrator groups', str(error))
+        self.assertIn('oc --kubeconfig /nonexistent --context admin adm groups new ai-sdlc-admins alice', str(error))
+        self.assertEqual(tekton.oc_command(), 'oc --kubeconfig KUBECONFIG --context CONTEXT')
+        self.assertEqual(tekton.oc_command('/a b/k', "c'x"), "oc --kubeconfig '/a b/k' --context 'c'\"'\"'x'")
+        self.assertIn('--admin-group', str(error))
+        self.assertEqual(order, ['openshift'], 'refused before the catalog preflight and the TektonConfig patch')
+        self.assert_unchanged(commands)
+        # No extra Group by default: an ai-sdlc-admins member is refused
+        # unless the Group is selected explicitly.
+        idp = {'auth whoami': self.whoami('alice', ('ai-sdlc-admins', 'system:authenticated'))}
+        error, commands, order = self.local([], run_outputs=idp)
+        self.assertIn('--admin-group ai-sdlc-admins', str(error))
+        self.assertEqual(order, ['openshift'])
+        error, commands, order = self.local(['--admin-group', 'ai-sdlc-admins'], run_outputs=idp)
+        self.assertIn('tekton-pipelines-webhook', str(error), 'the selected Group passes the identity preflight')
+        error, commands, order = self.local(['--admin-group', 'platform-admins'], run_outputs=idp)
+        self.assertIn('platform-admins', str(error))
+        self.assertIn('oc --kubeconfig /nonexistent --context admin adm groups new platform-admins alice', str(error))
+        error, commands, order = self.local(['--admin-group', 'platform-admins'], run_outputs={
+            'auth whoami': self.whoami('alice', ('platform-admins', 'system:authenticated'))})
+        self.assertIn('tekton-pipelines-webhook', str(error), 'the selected Group passes the identity preflight')
+        # The built-in administrator groups pass, whatever --admin-group says.
+        for groups in (('system:cluster-admins', 'system:authenticated'), ('system:masters',)):
+            with self.subTest(groups=groups):
+                error, _, order = self.local([], run_outputs={'auth whoami': self.whoami('kube:admin', groups)})
+                self.assertEqual(order, ['openshift', 'ci', 'pipelines'])
+        for answer in ('not json', '[]', '"text"', '{"status": []}', '{"status": {"userInfo": "x"}}',
+                       '{"status": {"userInfo": {"username": "a", "groups": "g"}}}'):
+            with self.subTest(answer=answer):
+                error, commands, order = self.local([], run_outputs={'auth whoami': answer})
+                self.assertIn('Cannot read the installing identity with kubectl auth whoami', str(error))
+                self.assertEqual(order, ['openshift'])
 
     def test_a_missing_runtime_class_or_node_stops_before_the_configuration_patch(self):
         error, commands, order = self.local(['--configure-openshift-pipelines'],
