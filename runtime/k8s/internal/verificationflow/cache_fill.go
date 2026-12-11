@@ -81,18 +81,39 @@ func cacheBudget(f *CacheFill, v project.Verification, expires, now time.Time) t
 	return min(f.Wait, MaxCacheWait, runsBudget(v, expires, now))
 }
 
+// Retries of the automated fill within one verification (issue #1178): a
+// fill run that fails (a transient checkout or repository manager failure)
+// is requested again after a growing pause, at most cacheFillAttempts runs
+// per verification and only while the wait's budget still covers the pause.
+const cacheFillAttempts = 3
+
+// cacheFillBackoff is the pause before attempt n+1 (a variable for tests):
+// 30 s, then 60 s.
+var cacheFillBackoff = func(n int) time.Duration { return 30 * time.Second << (n - 1) }
+
+// cacheFillRequestTimeout bounds the request made without a wait.
+const cacheFillRequestTimeout = 30 * time.Second
+
 // fillDependencyCache requests the automated fill of the base cache and
 // waits, at most budget, until its claim is sealed. It reports whether the
-// cache is sealed; on false (the run failed, the wait ended, the request was
+// cache is sealed; on false (the runs failed, the wait ended, the request was
 // refused or an effect is no longer authorized) the verification keeps
-// today's dependencies-unavailable stop. fence is checked before the
+// today's dependencies-unavailable stop. fence is checked before each
 // request; renew keeps the verification claim while waiting and stops the
 // wait when it fails.
+//
+// Nothing remembers a failed fill: every verification that finds the cache
+// unsealed requests a fresh run (RequestDependencyCache names each one
+// anew). When the command leaves no time to wait (the earlier stages used
+// its validity), the run is still requested, not waited for: it seals the
+// cache for the next verification of the key instead of nothing being
+// requested at all.
 //
 // The run is not a verification effect: it writes nothing the verification
 // owns, its cache serves every later verification of the same base key, it
 // may outlast this wait and seal for the next one, and the sealer's
-// collection removes superseded caches and old runs.
+// collection removes superseded caches and old runs. Of overlapping runs of
+// one key only the oldest unfinished one fills; the others end at once.
 func fillDependencyCache(ctx context.Context, api cacheAPI, request podtransport.DependencyCacheRequest, budget time.Duration, fence, renew func() error) bool {
 	if !request.Valid() {
 		return false
@@ -100,7 +121,19 @@ func fillDependencyCache(ctx context.Context, api cacheAPI, request podtransport
 	return awaitSealed(ctx, budget, fence, renew,
 		func(ctx context.Context) bool { return api.CheckDependencyCache(ctx, request.Key) == nil },
 		func(ctx context.Context) (string, error) { return api.RequestDependencyCache(ctx, request) },
-		api.DependencyCacheRunState)
+		api.DependencyCacheRunState, sealRetry{attempts: cacheFillAttempts, backoff: cacheFillBackoff, requestWithoutWait: true})
+}
+
+// sealRetry is how awaitSealed retries. The zero value requests one run and
+// requests nothing without a budget to wait.
+type sealRetry struct {
+	// attempts bounds the runs one wait requests (at least one).
+	attempts int
+	// backoff is the pause after the n-th failed run (n from 1).
+	backoff func(n int) time.Duration
+	// requestWithoutWait requests one run, not waited for, when the budget
+	// is too short to wait.
+	requestWithoutWait bool
 }
 
 // awaitSealed is the bounded request-and-wait both trusted stages share:
@@ -109,10 +142,21 @@ func fillDependencyCache(ctx context.Context, api cacheAPI, request podtransport
 // until the claim is sealed (true), the run failed or no longer exists, the
 // budget ends or the claim cannot be renewed (false). A run that succeeded
 // without sealing (it yielded to an older run of the key, which holds the
-// work claim) does not end the wait.
+// work claim) does not end the wait. With retry.attempts above one, a failed
+// run is requested again after retry.backoff, while the budget covers the
+// pause; the claim is checked and renewed during the pause too.
 func awaitSealed(ctx context.Context, budget time.Duration, fence, renew func() error, sealed func(context.Context) bool,
-	request func(context.Context) (string, error), state func(context.Context, string) podtransport.DependencyOverlayRunState) bool {
+	request func(context.Context) (string, error), state func(context.Context, string) podtransport.DependencyOverlayRunState, retry sealRetry) bool {
 	if budget < overlayPoll {
+		if !retry.requestWithoutWait || fence() != nil {
+			return false
+		}
+		if sealed(ctx) {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(ctx, cacheFillRequestTimeout)
+		defer cancel()
+		_, _ = request(ctx)
 		return false
 	}
 	if sealed(ctx) {
@@ -129,7 +173,8 @@ func awaitSealed(ctx context.Context, budget time.Duration, fence, renew func() 
 	}
 	ticker := time.NewTicker(overlayPoll)
 	defer ticker.Stop()
-	finished := false
+	finished, attempt := false, 1
+	var retryAt time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -142,12 +187,32 @@ func awaitSealed(ctx context.Context, budget time.Duration, fence, renew func() 
 		if sealed(ctx) {
 			return true
 		}
+		if !retryAt.IsZero() {
+			if time.Now().Before(retryAt) {
+				continue
+			}
+			if fence() != nil {
+				return false
+			}
+			if name, err = request(ctx); err != nil {
+				return false
+			}
+			attempt, retryAt = attempt+1, time.Time{}
+			continue
+		}
 		if finished {
 			continue
 		}
 		switch state(ctx, name) {
 		case podtransport.OverlayRunFailed:
-			return false
+			if attempt >= max(retry.attempts, 1) || retry.backoff == nil {
+				return false
+			}
+			pause := retry.backoff(attempt)
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= pause+overlayPoll {
+				return false
+			}
+			retryAt = time.Now().Add(pause)
 		case podtransport.OverlayRunSucceeded:
 			finished = true
 		}

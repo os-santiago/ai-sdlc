@@ -600,6 +600,17 @@ verifier (ai-sdlc-runtime)               ai-sdlc-ci                             
    own bound is 3600 seconds) keeps going and seals for the next
    verification; that one finds the cache sealed, or yields to the run in
    progress and waits for it.
+7. **Retry and recovery** (issue #1178). Nothing records a failed fill: no
+   database row, ConfigMap or claim annotation blocks a later one, and every
+   verification that finds the cache unsealed requests a fresh run. Within
+   one verification a failed run (a transient checkout or repository manager
+   failure) is requested again after 30 seconds, then 60 seconds, at most 3
+   runs, and only while the wait still covers the pause; each request passes
+   the verification fence first. When the command leaves no time to wait
+   (the execution stage used most of its validity), the verifier still
+   requests one run without waiting for it, so the next verification of the
+   key finds the cache sealed or in progress, instead of no fill being
+   requested at all.
 
 The verifier waits for the base cache before it resolves a candidate
 overlay; both waits share the command's remaining time.

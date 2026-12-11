@@ -199,7 +199,7 @@ func resolveDependencyOverlay(ctx context.Context, api overlayAPI, request podtr
 	sealed := awaitSealed(ctx, budget, fence, renew,
 		func(ctx context.Context) bool { return api.CheckDependencyOverlay(ctx, request.Key) == nil },
 		func(ctx context.Context) (string, error) { return api.RequestDependencyOverlay(ctx, request) },
-		api.DependencyOverlayRunState)
+		api.DependencyOverlayRunState, sealRetry{})
 	if !sealed {
 		return ""
 	}
