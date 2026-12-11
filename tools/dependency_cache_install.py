@@ -68,7 +68,10 @@ SIZE = re.compile(r'[1-9][0-9]{0,3}Gi')
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 ACCESS_MODES = ('ReadWriteOnce', 'ReadWriteMany')
 RECLAIM_ANNOTATION = 'ai-sdlc.io/original-reclaim-policy'
+# The verification sandbox class on kind; on OpenShift --runtime-class names
+# the installation's platform class (for example kata), issue #1172.
 RUNTIME_CLASS = 'ai-sdlc-offline'
+RUNTIME_CLASS_NAME = re.compile(r'[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')
 # project.selectsReactorProjects: Maven launchers by base name, the
 # separators a shell script splits on, and the quotes and backslashes it
 # removes without splitting (--pro'jects'=a is --projects=a).
@@ -661,18 +664,19 @@ def volume_nodes(volume):
     return sorted(hosts)
 
 
-def require_sandbox_node(cluster, volume):
-    """The verification runs that mount the sealed claim use the offline
-    RuntimeClass. A node-local volume (local-path, ReadWriteOnce) draws every
+def require_sandbox_node(cluster, volume, runtime_class=RUNTIME_CLASS):
+    """The verification runs that mount the sealed claim use the sandbox
+    RuntimeClass (ai-sdlc-offline on kind, the installation's class on
+    OpenShift). A node-local volume (local-path, ReadWriteOnce) draws every
     pod that mounts it to its node through the volume's node affinity, so all
     three concurrent runs (baseline, cross, candidate) land there. On a
     cluster with workers the RuntimeClass schedules only onto prepared nodes;
     a volume filled anywhere else would leave every verification of the key
     pending, so it is refused before the hand-over."""
     # A checked read: an API failure must not look like an unrestricted class.
-    result = cluster.kubectl('get', 'runtimeclass', RUNTIME_CLASS, '--ignore-not-found', '-o', 'json', check=False)
+    result = cluster.kubectl('get', 'runtimeclass', runtime_class, '--ignore-not-found', '-o', 'json', check=False)
     if result.returncode != 0:
-        raise RuntimeError('Cannot read RuntimeClass %s; refusing to hand over the cache' % RUNTIME_CLASS)
+        raise RuntimeError('Cannot read RuntimeClass %s; refusing to hand over the cache' % runtime_class)
     runtime = json.loads(result.stdout) if result.stdout.strip() else None
     selector = ((runtime or {}).get('scheduling') or {}).get('nodeSelector') or {}
     hosts = volume_nodes(volume)
@@ -686,7 +690,7 @@ def require_sandbox_node(cluster, volume):
                        'with a Tekton run on a sandbox node' % ', '.join(hosts))
 
 
-def seal(cluster, key, namespace=CI_NAMESPACE, sleep=time.sleep):
+def seal(cluster, key, namespace=CI_NAMESPACE, sleep=time.sleep, runtime_class=RUNTIME_CLASS):
     """Move the filled volume from the work claim to the sealed verifier claim.
 
     Each step is recorded on the volume (the key and the original reclaim
@@ -721,7 +725,7 @@ def seal(cluster, key, namespace=CI_NAMESPACE, sleep=time.sleep):
                                % (name, ', '.join(sorted(p.get('metadata', {}).get('name', '?') for p in mounting))))
     elif volume is None:
         raise RuntimeError('No bound work claim %s/%s for this key' % (namespace, name))
-    require_sandbox_node(cluster, volume or cluster.get('pv', work['spec']['volumeName']) or {})
+    require_sandbox_node(cluster, volume or cluster.get('pv', work['spec']['volumeName']) or {}, runtime_class)
     if volume is None:
         volume = retain(cluster, work['spec']['volumeName'], key)
     volume_name = volume['metadata']['name']
@@ -860,7 +864,7 @@ def run_fill(cluster, rendered, revision, seconds, sleep=time.sleep):
 
 
 def refresh(cluster, key, catalog, revision, modules, size='8Gi', storage_class=None, access_mode='ReadWriteOnce',
-            seconds=3600, allow_unverified=False, sleep=time.sleep):
+            seconds=3600, allow_unverified=False, sleep=time.sleep, runtime_class=RUNTIME_CLASS):
     """prepare, fill every module through the repository manager, seal; each
     step is skipped when a previous run already did it."""
     name = claim_name(key)
@@ -886,7 +890,7 @@ def refresh(cluster, key, catalog, revision, modules, size='8Gi', storage_class=
                                        % (module, observed.get('reason')))
             done.append(module)
             record_filled(cluster, key, done)
-    report['sealed'] = seal(cluster, key, CI_NAMESPACE, sleep)
+    report['sealed'] = seal(cluster, key, CI_NAMESPACE, sleep, runtime_class)
     return report
 
 
@@ -913,7 +917,12 @@ def main(argv=None, run=subprocess.run):
                              'the volume\'s node, and seal checks that node can run sandboxed pods; multi-node block '
                              'storage without that affinity fails with Multi-Attach errors; ReadWriteMany lets them use '
                              'any node (default %(default)s)')
+    parser.add_argument('--runtime-class', default=RUNTIME_CLASS,
+                        help='sandbox RuntimeClass of the verification pods (seal, refresh): the installation\'s '
+                             '--runtime-class on OpenShift, for example kata (default %(default)s)')
     args = parser.parse_args(argv)
+    if len(args.runtime_class) > 253 or not RUNTIME_CLASS_NAME.fullmatch(args.runtime_class):
+        raise ValueError('Invalid --runtime-class')
     raw = args.project_manifest.read_bytes()
     if len(raw) > 16384:
         raise ValueError('Project manifest exceeds 16 KiB')
@@ -946,9 +955,10 @@ def main(argv=None, run=subprocess.run):
         print(prepare(cluster, key, args.namespace, args.size, args.storage_class, args.access_mode))
     elif args.action == 'refresh':
         print(json.dumps(refresh(cluster, key, catalog, args.revision, args.module, args.size, args.storage_class,
-                                 args.access_mode, args.wait, args.allow_unverified), indent=2))
+                                 args.access_mode, args.wait, args.allow_unverified,
+                                 runtime_class=args.runtime_class), indent=2))
     else:
-        print(seal(cluster, key, args.namespace))
+        print(seal(cluster, key, args.namespace, runtime_class=args.runtime_class))
     return 0
 
 

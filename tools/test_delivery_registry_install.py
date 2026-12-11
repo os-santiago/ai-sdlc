@@ -363,6 +363,23 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(plan['deliveryStation']['registry']['registry'], EXTERNAL)
         self.assertEqual(plan['tektonCI']['platform'], 'openshift')
 
+    def test_openshift_runtime_class_reaches_the_delivery_controller(self):
+        # Issue #1172: the image pipeline's build-test runs in the class the CI
+        # admission policy admits, the installation's --runtime-class; kind
+        # (and the default class) keeps the chart default and its renders.
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self.manifest(directory, INTERNAL)
+            values, stdout, _ = self.plan('--delivery-registry', 'internal', '--runtime-class', 'kata', manifest=manifest,
+                                          platform=self.OPENSHIFT)
+            default, _, _ = self.plan('--delivery-registry', 'internal', manifest=manifest, platform=self.OPENSHIFT)
+        self.assertEqual(values['delivery']['runtimeClass'], 'kata')
+        self.assertNotIn('runtimeClass', default['delivery'])
+        if stdout is not None:
+            docs = [d for d in yaml.safe_load_all(stdout) if d]
+            env = [e for d in docs if d['kind'] == 'Deployment' for c in d['spec']['template']['spec']['containers']
+                   for e in c.get('env', []) if e['name'] == 'AI_SDLC_DELIVERY_RUNTIME_CLASS']
+            self.assertEqual(env, [{'name': 'AI_SDLC_DELIVERY_RUNTIME_CLASS', 'value': 'kata'}])
+
     def registry_cases(self, directory):
         for mode in ('internal', 'external'):
             os.mkdir(os.path.join(directory, mode))

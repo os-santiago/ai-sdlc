@@ -876,6 +876,43 @@ Compared with kind, the OpenShift rendering changes only the following:
   server's CEL environment and checks its verdicts
   (`runtime/k8s/internal/tektontasks/openshift_admission_cel_test.go`).
 
+### Sandbox class and sidecars of CI runs
+
+Every CI run that executes candidate code uses the installation's
+`--runtime-class`, the class the CI admission policy is templated with
+(issue #1172):
+
+- generator `build_test` tool PipelineRuns take it from the executor
+  placement (`Placement.SandboxRuntimeClass()`);
+- the delivery controller's image pipeline gets it through
+  `delivery.runtimeClass`, which the installer sets from `--runtime-class`
+  when it differs from `ai-sdlc-offline`;
+- `tools/dependency_cache_install.py seal|refresh --runtime-class kata`
+  checks the sealed volume's node against that class.
+
+On kind all three remain `ai-sdlc-offline`, and the kind renders are
+unchanged.
+
+Tekton stops a Task's service sidecars (postgres, mongodb) by replacing their
+image with its nop image. The upstream nop image has no shell, so the
+container exits. The OpenShift Pipelines nop image has a shell, so the
+kubelet reruns the sidecar's `script` in it. Each sidecar script therefore
+exits 0 when its service is not selected, and also when the service binary is
+absent (the nop image). Tekton v1 treats a terminated sidecar as ready
+(`SidecarsReady`, with the default `enable-kubernetes-sidecar: false`), so
+the readiness probes only gate a service that actually starts. A catalog test
+(`test_sidecar_scripts_have_no_long_running_idle_branch`) refuses any
+sidecar script with a long-running idle branch. Before this fix, an idle
+`sleep` kept every CI pod Running until `activeDeadlineSeconds`. With the
+default `ai-sdlc-ci-fetch-pods` quota of one pod, that stalled the dependency
+cache fill chain.
+
+The fetch and candidate pod quotas apply on OpenShift as on kind.
+`--tekton-ci-fetch-pods N` and `--tekton-ci-candidate-pods N` (1 to 32)
+raise them. The node pid budget check is kind-only and does not apply on
+OpenShift. Each fill of `dependency_cache_install.py refresh` is bounded by
+`--wait` (60 to 7200 seconds, default 3600).
+
 ### Administrator group
 
 A cluster administrator from an identity provider (OIDC, LDAP, HTPasswd)

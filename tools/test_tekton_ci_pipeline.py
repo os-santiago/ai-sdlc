@@ -453,9 +453,42 @@ class ManifestTests(unittest.TestCase):
     def test_sidecars_start_only_when_requested_and_bind_loopback(self):
         for sidecar in by_kind('Task')['maven-build-test']['spec']['sidecars']:
             self.assertIn('127.0.0.1', sidecar['script'], sidecar['name'])
-            self.assertIn('exec sleep', sidecar['script'], sidecar['name'])
             self.assertIn('readinessProbe', sidecar)
             self.assertFalse(any('PASSWORD' in e['name'] for e in sidecar.get('env', [])))
+
+    def test_sidecar_scripts_have_no_long_running_idle_branch(self):
+        # Issue #1172: Tekton stops a sidecar by swapping in its nop image; a
+        # nop image with a shell (OpenShift Pipelines) reruns the script, and an
+        # idle branch (sleep) then held the pod Running, and its CI pod quota,
+        # until activeDeadlineSeconds. Every sidecar of every catalog Task must
+        # exit at once when its service is not selected, and when its service
+        # is selected but the service binary is absent (the nop image).
+        sidecars = [(name, s) for name, task in by_kind('Task').items() for s in task['spec'].get('sidecars', [])]
+        self.assertTrue(sidecars)
+        with tempfile.TemporaryDirectory() as directory:
+            empty = str(Path(directory, 'empty-bin'))
+            os.mkdir(empty)
+            for task, sidecar in sidecars:
+                label = task + '/' + sidecar['name']
+                script = sidecar['script']
+                self.assertNotRegex(script, r'\bsleep\b|\bwhile\b|\buntil\b|\btail\s+-f\b|\bwait\b', label)
+                self.assertIn('SERVICES', script, label)
+                # A probe on a sidecar that does not run its service passes.
+                probe = sidecar['readinessProbe']['exec']['command']
+                for services in ('', 'other', sidecar['name'] + 'x'):
+                    env = {'SERVICES': services, 'HOME': directory}
+                    started = time.monotonic()
+                    result = execute(script, env)
+                    self.assertEqual(result.returncode, 0, (label, services, result.stderr))
+                    self.assertLess(time.monotonic() - started, 5, label)
+                    self.assertEqual(subprocess.run(probe, env=dict(env, PATH='/usr/bin:/bin'),
+                                                    capture_output=True, timeout=10).returncode, 0, label)
+                # Selected, but on a nop image without the service binary.
+                result = subprocess.run([shutil.which('sh'), '-c', script],
+                                        env={'SERVICES': 'a,' + sidecar['name'] + ',b', 'PATH': empty},
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, (label, result.stderr))
+                self.assertIn('sidecar stopped', result.stderr, label)
 
 
 class ScriptTests(unittest.TestCase):
