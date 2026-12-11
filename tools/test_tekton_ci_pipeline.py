@@ -2677,6 +2677,8 @@ class RunToolTests(unittest.TestCase):
             created, names = [], iter(['run-1', 'run-2'])
 
             def fake_run(argv, **kwargs):
+                if 'configmap' in argv:  # the installed storage class: none
+                    return Mock(returncode=0, stdout='', stderr='')
                 created.append(json.loads(kwargs['input']))
                 return Mock(returncode=0 if created_ok else 1, stdout=json.dumps({'metadata': {'name': next(names)}}), stderr='refused')
             outcomes = iter(passes)
@@ -2862,6 +2864,8 @@ class RunToolPlatformTests(unittest.TestCase):
         created = []
 
         def fake_run(command, **kwargs):
+            if 'configmap' in command:  # the installed storage class: none
+                return Mock(returncode=0, stdout='', stderr='')
             created.append(json.loads(kwargs['input']))
             return Mock(returncode=0, stdout=json.dumps({'metadata': {'name': 'run-1'}}), stderr='')
         with patch.object(runner, 'connect', return_value=['kubectl']) as connect, \

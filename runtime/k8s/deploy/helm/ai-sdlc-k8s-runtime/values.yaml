@@ -116,7 +116,9 @@ dependencyProxy:
     # audited lockfile to the registry; needed only by npm audit fix.
     audit: false
   storageSize: 20Gi
+  # Empty: storage.storageClass. One proxy pod writes the cache.
   storageClass: ""
+  accessMode: ReadWriteOnce
 # Trusted resolution of candidate dependency overlays (epic #1035 step 2,
 # docs/operations/dependency-cache.md#candidate-overlays). The installer
 # enables it with --dependency-overlay (verification mode, a project manifest
@@ -129,8 +131,9 @@ dependencyOverlay:
   enabled: false
   # The work claim each resolution fills and seals.
   storageSize: 2Gi
-  # Empty: the default class. ai-sdlc-shared with ReadWriteMany on a kind
-  # cluster created with --workers --shared-storage.
+  # Empty: storage.storageClass, else the default class. ai-sdlc-shared with
+  # ReadWriteMany on a kind cluster created with --workers --shared-storage;
+  # any ReadWriteMany class (--shared-storage-class) elsewhere.
   storageClass: ""
   accessMode: ReadWriteOnce
   # How long a verification waits for the sealed overlay (60-1800): one
@@ -150,8 +153,9 @@ dependencyCacheAuto:
   enabled: false
   # The work claim each fill writes and seals (the base cache).
   storageSize: 8Gi
-  # Empty: the default class. ai-sdlc-shared with ReadWriteMany on a kind
-  # cluster created with --workers --shared-storage.
+  # Empty: storage.storageClass, else the default class. ai-sdlc-shared with
+  # ReadWriteMany on a kind cluster created with --workers --shared-storage;
+  # any ReadWriteMany class (--shared-storage-class) elsewhere.
   storageClass: ""
   accessMode: ReadWriteOnce
   # How long a verification waits for the sealed cache (60-3600). A fill
@@ -196,7 +200,9 @@ repositoryManager:
   directMemoryMiB: 512
   memoryMiB: 2048
   storageSize: 20Gi
+  # Empty: storage.storageClass. One Nexus pod writes the volume.
   storageClass: ""
+  accessMode: ReadWriteOnce
 migrator:
   enabled: true
   digest: ""
@@ -212,12 +218,17 @@ postgres:
     enabled: false
     image: docker.io/library/postgres:17-alpine@sha256:005c5c37db96c1e6652a79ea31f9886402fba81ac95dc2db897739121dd7f8f2
     storageSize: 2Gi
+    # Empty: storage.storageClass. Fixed at first install: a StatefulSet's
+    # volumeClaimTemplates cannot change.
     storageClass: ""
+    accessMode: ReadWriteOnce
   cloudNativePG:
     enabled: true
     clusterName: ai-sdlc-postgres
     instances: 1
     storageSize: 1Gi
+    # Empty: storage.storageClass, else the operator's default.
+    storageClass: ""
   databaseURLSecret: {name: ai-sdlc-postgres-app, key: uri}
 # Scheduled database backup (docs/operations/backup-and-restore.md). Off by
 # default: nothing below renders and recorded installations render unchanged.
@@ -240,10 +251,12 @@ backup:
   image: ""
   storage:
     # An existing PersistentVolumeClaim. Empty creates <fullname>-backup with
-    # size and storageClass; Helm keeps it on uninstall.
+    # size, storageClass (empty: storage.storageClass) and accessMode; Helm
+    # keeps it on uninstall.
     existingClaim: ""
     size: 5Gi
     storageClass: ""
+    accessMode: ReadWriteOnce
   # A run that cannot start within this many seconds of its schedule is skipped.
   startingDeadlineSeconds: 600
   # Retries of a failed run, and the deadline of one run with its retries.
@@ -380,6 +393,17 @@ openshift:
   # default pull secret that OpenShift admission adds to a compiled pod.
   enabled: false
   route: {enabled: false, host: ""}
+# Storage of every PersistentVolumeClaim the platform creates
+# (docs/operations/storage.md). storageClass is the class of each claim whose
+# own storageClass above is empty: the database, the dependency proxy and
+# repository manager, the backup volume, the dependency cache and overlay
+# work claims, and the per-run Tekton workspace claims the controllers create
+# (AI_SDLC_WORKSPACE_STORAGE_CLASS). Empty: the cluster's default class, as
+# before. Access modes stay per claim: ReadWriteOnce for the single-writer
+# volumes, and ReadWriteMany only for the dependency claims with a class that
+# offers it.
+storage:
+  storageClass: ""
 
 review:
   enabled: false

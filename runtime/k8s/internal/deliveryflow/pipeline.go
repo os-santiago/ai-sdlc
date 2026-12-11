@@ -132,8 +132,7 @@ func (r ImageRequest) PipelineRun() (map[string]any, error) {
 			"taskRunTemplate": map[string]any{"serviceAccountName": tektontasks.ServiceAccount, "podTemplate": pod},
 			"taskRunSpecs":    []any{map[string]any{"pipelineTaskName": sandboxedTask, "podTemplate": sandboxed}},
 			"workspaces": []any{
-				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
-					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": sourceClaimSize}}}}},
+				map[string]any{"name": "source", "volumeClaimTemplate": tektontasks.WorkspaceClaimTemplate(sourceClaimSize)},
 				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{
 					"claimName": tektontasks.CacheClaim(strings.ToLower(r.Repository)), "readOnly": true}},
 			},

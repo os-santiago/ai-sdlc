@@ -127,8 +127,7 @@ func (r RefreshRequest) PipelineRun() (map[string]any, error) {
 			"timeouts":        map[string]any{"pipeline": pipelineTimeout},
 			"taskRunTemplate": map[string]any{"serviceAccountName": tektontasks.ServiceAccount, "podTemplate": pod},
 			"workspaces": []any{
-				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
-					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": sourceClaimSize}}}}},
+				map[string]any{"name": "source", "volumeClaimTemplate": tektontasks.WorkspaceClaimTemplate(sourceClaimSize)},
 				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{
 					"claimName": tektontasks.CacheClaim(strings.ToLower(r.Repository))}},
 			},

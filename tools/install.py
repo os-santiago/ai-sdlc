@@ -38,6 +38,7 @@ import install_model_bridge
 import install_model_probe
 import tekton_ci_install
 import delivery_registry
+import storage_options
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
@@ -833,6 +834,8 @@ def _main(argv, stack):
     parser.add_argument('--generation-answer-tokens', type=int, help='Requested output tokens per generator model answer (4096-8192, default 4096; above 4096 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-tool-calls', type=int, help='Let the generator call the project manifest\'s tekton.tools (maven-build-test) up to N times per generation (1-8; off by default); requires --tekton-ci and --project-manifest with a tekton.tools section, recorded in the execution configuration (docs/operations/candidate-runtime.md#generator-tools)')
     parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; the tool window plus one model call window must fit --generation-seconds, and a warning is reported when two do not); requires --generation-tool-calls')
+    parser.add_argument('--storage-class', help='StorageClass of every claim the platform creates: the chart\'s (database, dependency proxy, repository manager, backup), the per-run Tekton workspaces, the Tekton CI caches, the dependency cache and overlay work claims and the vulnerability intake runs (default: the cluster default class); set at first install, claims cannot change class (docs/operations/storage.md)')
+    parser.add_argument('--shared-storage-class', help='ReadWriteMany StorageClass for the claims several nodes mount (Tekton CI caches, dependency cache and overlay work claims), for example ODF CephFS, EFS or Azure Files; without it they are ReadWriteOnce and their pods share one node; not on kind, where --shared-storage creates one (docs/operations/storage.md)')
     args = parser.parse_args(argv)
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
@@ -872,6 +875,7 @@ def _main(argv, stack):
         raise ValueError('--shared-storage requires plan or local on the kind platform')
     if args.shared_storage and (args.workers == 0 or (args.command == 'plan' and not args.workers)):
         raise ValueError('--shared-storage needs workers')
+    storage_options.validate(args)
     if (args.resource_check is not None or args.resource_margin is not None) and (
             args.platform != 'kind' or args.command not in ('plan', 'local')):
         raise ValueError('--resource-check and --resource-margin require plan or local on the kind platform')
@@ -1173,6 +1177,7 @@ def _main(argv, stack):
     if not args.configure_prepared:
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as preview:
             preview_values = copy.deepcopy(execution_values or {})
+            preview_values.update(storage_options.chart_values(args))
             if args.merge:
                 # The native rule is reconciled only by local; the preview needs
                 # a placeholder for the chart's mandatory installed policy.
@@ -1204,7 +1209,7 @@ def _main(argv, stack):
             if in_cluster_manager:
                 preview_values['repositoryManager'] = repository_manager_install.values(repository_manager)
             if dependency_overlay:
-                preview_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, bool(args.shared_storage))
+                preview_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, storage_options.shared_class(args, bool(args.shared_storage)))
                 # The chart reads overlayPath from the manifest, which the
                 # preview binds above only with publication.
                 if 'project' not in preview_values:
@@ -1215,7 +1220,7 @@ def _main(argv, stack):
                 if not preview_values.get('candidate', {}).get('apiServerCIDRs'):
                     preview_values.setdefault('candidate', {})['apiServerCIDRs'] = ['192.0.2.1/32']
             if dependency_cache_auto:
-                preview_values['dependencyCacheAuto'] = dependency_cache_auto_install.values(dependency_cache_auto, bool(args.shared_storage))
+                preview_values['dependencyCacheAuto'] = dependency_cache_auto_install.values(dependency_cache_auto, storage_options.shared_class(args, bool(args.shared_storage)))
                 if 'project' not in preview_values:
                     preview_values['project'] = {'manifestJSON': json.dumps(project_manifest, sort_keys=True, separators=(',', ':'))}
                 if not preview_values.get('candidate', {}).get('apiServerCIDRs'):
@@ -1315,14 +1320,15 @@ def _main(argv, stack):
                                                         **({'memoryBudget': repository_manager_memory}
                                                            if repository_manager_memory else {}))}
                              if repository_manager else {}),
-                          **({'dependencyOverlay': dependency_overlay_install.values(dependency_overlay, bool(args.shared_storage))}
+                          **({'dependencyOverlay': dependency_overlay_install.values(dependency_overlay, storage_options.shared_class(args, bool(args.shared_storage)))}
                              if dependency_overlay else {}),
-                          **({'dependencyCacheAuto': dependency_cache_auto_install.values(dependency_cache_auto, bool(args.shared_storage))}
+                          **({'dependencyCacheAuto': dependency_cache_auto_install.values(dependency_cache_auto, storage_options.shared_class(args, bool(args.shared_storage)))}
                              if dependency_cache_auto else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
                              if node_resources else {}),
                           **({'resourceBudget': resource_budget} if resource_budget else {}),
+                          **storage_options.report(args),
                           'githubAuth': args.github_auth, 'repository': args.repository,
                           'environment': args.environment, 'configurationDigest': config_digest}, indent=2))
         return 0
@@ -1515,6 +1521,9 @@ def _main(argv, stack):
               + ', '.join(str(addresses[n]) + ' (' + n + ')' for n in sorted(addresses)), file=sys.stderr)
         return {'nodes': report, 'addresses': addresses}
     node_report = None
+    storage_options.check_reinstall(run, kubectl, NAMESPACE, args, created)
+    if args.command == 'local' and not openshift and args.storage_class:
+        storage_options.require_classes(run, kubectl, [('--storage-class', args.storage_class)])
     if args.command == 'local' and execution_values is not None:
         candidate_install.require_runtime_class(kubectl, args.runtime_class)
         candidate_install.require_unchanged_tool_budget(kubectl, execution_values)
@@ -1569,7 +1578,9 @@ def _main(argv, stack):
         import vulnerability_intake_install
         intake_endpoints = vulnerability_intake_install.preflight(run, kubectl, cluster_uid)
     if openshift:
-        openshift_install.preflight(run, kubectl, sandbox=args.profile in ('candidate', 'verification'), runtime_class=runtime_class)
+        openshift_install.preflight(run, kubectl, sandbox=args.profile in ('candidate', 'verification'), runtime_class=runtime_class,
+                                    **{k: v for k, v in (('storage_class', args.storage_class),
+                                                         ('shared_storage_class', args.shared_storage_class)) if v})
         if args.tekton_ci:
             # Before any change of the installation: the catalog's RuntimeClass
             # and placement, then the OpenShift Pipelines operator's Tekton
@@ -1653,16 +1664,18 @@ def _main(argv, stack):
                                          freeze=args.profile == 'maintenance', candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
                                          project_manifest=project_manifest, flow_console=bool(args.flow_console), external_review=bool(args.external_review_repair),
                                          delivery_namespace=delivery['namespace'] if delivery else None)
+    # Only with --storage-class: default values, and so renders, are unchanged.
+    public_values.update(storage_options.chart_values(args))
     if dependency_proxy is not None:
         public_values['dependencyProxy'] = dependency_proxy
     if in_cluster_manager:
         public_values['repositoryManager'] = repository_manager_install.values(repository_manager)
     if dependency_overlay:
         # Only with the option: default values, and so renders, are unchanged.
-        public_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, bool(nodes and nodes.get('shared')))
+        public_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, storage_options.shared_class(args, bool(nodes and nodes.get('shared'))))
     if dependency_cache_auto:
         # Only with the option: default values, and so renders, are unchanged.
-        public_values['dependencyCacheAuto'] = dependency_cache_auto_install.values(dependency_cache_auto, bool(nodes and nodes.get('shared')))
+        public_values['dependencyCacheAuto'] = dependency_cache_auto_install.values(dependency_cache_auto, storage_options.shared_class(args, bool(nodes and nodes.get('shared'))))
     if delivery:
         # Only with the option: default values, and so renders, are unchanged.
         # Values name the image only; the credential stays in its Secret.
@@ -1714,7 +1727,9 @@ def _main(argv, stack):
                 run, kubectl, cluster_uid, args.tekton_ci_repository or [args.repository.lower()], tekton_quotas,
                 **tekton_ci_install.installer_openshift_options(args),
                 repository_manager=repository_manager_install.task_selection(repository_manager),
-                delivery_registry_selection=registry_selection, kubeconfig=args.kubeconfig, context=args.context)
+                delivery_registry_selection=registry_selection, kubeconfig=args.kubeconfig, context=args.context,
+                **({'cache_storage_class': args.shared_storage_class} if args.shared_storage_class else {}),
+                **({'workspace_class': args.storage_class} if args.storage_class else {}))
         return tekton_ci_install.install(run, kubectl, cluster_uid, tekton_ci_install.cache_dir(), args.timeout,
                                          args.tekton_ci_repository or [args.repository.lower()],
                                          tekton_quotas,
@@ -1722,7 +1737,8 @@ def _main(argv, stack):
                                          kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None,
                                          repository_manager_install.task_selection(repository_manager),
                                          **({'delivery_registry_selection': registry_selection}
-                                            if registry_selection and registry_selection['mode'] != 'zot' else {}))
+                                            if registry_selection and registry_selection['mode'] != 'zot' else {}),
+                                         **({'workspace_class': args.storage_class} if args.storage_class else {}))
     tekton_ci = None
     if generation_tools is not None or delivery or dependency_overlay or dependency_cache_auto:
         # The chart grants the execution controller (generator tools), the
@@ -1793,7 +1809,9 @@ def _main(argv, stack):
         import vulnerability_intake_install
         vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
                                                                     args.vulnerability_intake_login, args.platform,
-                                                                    intake_endpoints)
+                                                                    intake_endpoints,
+                                                                    **({'storage_class': args.storage_class}
+                                                                       if args.storage_class else {}))
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).

@@ -183,7 +183,7 @@ spec:
                    equal the admission policy's. */}}
             - {name: AI_SDLC_DEPENDENCY_OVERLAY, value: resolve}
             - {name: AI_SDLC_DEPENDENCY_OVERLAY_SIZE, value: {{ .Values.dependencyOverlay.storageSize | quote }}}
-            - {name: AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS, value: {{ .Values.dependencyOverlay.storageClass | quote }}}
+            - {name: AI_SDLC_DEPENDENCY_OVERLAY_STORAGE_CLASS, value: {{ include "ai-sdlc-k8s-runtime.storageClass" (list . .Values.dependencyOverlay.storageClass) | quote }}}
             - {name: AI_SDLC_DEPENDENCY_OVERLAY_ACCESS_MODE, value: {{ .Values.dependencyOverlay.accessMode | quote }}}
             - {name: AI_SDLC_DEPENDENCY_OVERLAY_WAIT_SECONDS, value: {{ .Values.dependencyOverlay.waitSeconds | quote }}}
             {{- end }}
@@ -193,7 +193,7 @@ spec:
                    equal the admission policy's. */}}
             - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO, value: fill}
             - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_SIZE, value: {{ .Values.dependencyCacheAuto.storageSize | quote }}}
-            - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_STORAGE_CLASS, value: {{ .Values.dependencyCacheAuto.storageClass | quote }}}
+            - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_STORAGE_CLASS, value: {{ include "ai-sdlc-k8s-runtime.storageClass" (list . .Values.dependencyCacheAuto.storageClass) | quote }}}
             - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_ACCESS_MODE, value: {{ .Values.dependencyCacheAuto.accessMode | quote }}}
             - {name: AI_SDLC_DEPENDENCY_CACHE_AUTO_WAIT_SECONDS, value: {{ .Values.dependencyCacheAuto.waitSeconds | quote }}}
             {{- end }}

@@ -46,7 +46,7 @@ name order, slot n = the n-th module. */}}
 {{- $strings = append $strings (printf "'browser-%d': '%s'" $slot (ternary "true" "false" (eq (toString $entry.browser) "true"))) }}
 {{- $args = append $args (printf "'maven-args-%d': %s" $slot (toJson ($entry.mavenArgs | default list))) }}
 {{- end }}
-{{- $policies := .Files.Get "files/dependency-cache-policies.yaml" | replace "__CLAIM_SIZE__" (squote $auto.storageSize) | replace "__STORAGE_CLASS__" (squote $auto.storageClass) | replace "__ACCESS_MODE__" (squote $auto.accessMode) | replace "__REPOSITORY__" (squote (toString $manifest.repository)) | replace "__SLOT_STRINGS__" (printf "{%s}" (join ", " $strings)) | replace "__SLOT_ARGS__" (printf "{%s}" (join ", " $args)) | fromYaml }}
+{{- $policies := .Files.Get "files/dependency-cache-policies.yaml" | replace "__CLAIM_SIZE__" (squote $auto.storageSize) | replace "__STORAGE_CLASS__" (squote (include "ai-sdlc-k8s-runtime.storageClass" (list . $auto.storageClass))) | replace "__ACCESS_MODE__" (squote $auto.accessMode) | replace "__REPOSITORY__" (squote (toString $manifest.repository)) | replace "__SLOT_STRINGS__" (printf "{%s}" (join ", " $strings)) | replace "__SLOT_ARGS__" (printf "{%s}" (join ", " $args)) | fromYaml }}
 {{- $sealer := "ai-sdlc-ci-cache-sealer" }}
 # Used only by the cache pipeline's prepare and seal tasks (the catalog
 # admission policy admits it there alone, with a token). No other pod in

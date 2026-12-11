@@ -256,3 +256,13 @@ then may read (only read) the sealed dependency cache claims.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+storageClass resolves the StorageClass of one claim (docs/operations/storage.md):
+the claim's own value when set, else storage.storageClass, else nothing (the
+cluster's default class). Call with (list $ .ownStorageClass).
+*/}}
+{{- define "ai-sdlc-k8s-runtime.storageClass" -}}
+{{- $root := index . 0 -}}
+{{- index . 1 | default ($root.Values.storage).storageClass | default "" -}}
+{{- end -}}
