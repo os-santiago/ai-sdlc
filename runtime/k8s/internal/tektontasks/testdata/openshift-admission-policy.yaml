@@ -106,10 +106,10 @@ spec:
             s.podTemplate.automountServiceAccountToken == false)))
       message: per-task overrides keep the token-free runner account, except the overlay and cache pipelines' prepare and seal tasks, which run as ai-sdlc-ci-overlay-sealer and ai-sdlc-ci-cache-sealer
     - expression: >-
-        (!has(object.metadata.labels) || !('ai-sdlc.io/ci-egress' in object.metadata.labels)) &&
+        (!has(object.metadata.labels) || !object.metadata.labels.exists(k, k in ['ai-sdlc.io/ci-egress', 'tekton.dev/task'])) &&
         (!has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
-          !has(s.metadata) || !has(s.metadata.labels) || !('ai-sdlc.io/ci-egress' in s.metadata.labels)))
-      message: egress labels come only from the reviewed Tasks
+          !has(s.metadata) || !has(s.metadata.labels) || !s.metadata.labels.exists(k, k in ['ai-sdlc.io/ci-egress', 'tekton.dev/task'])))
+      message: egress labels (and tekton.dev/task, which marks that a Task's labels reached its TaskRun) come only from the reviewed Tasks
     # Besides cluster administrators, the delivery controller may refresh its
     # repository's cache after a merge that changed dependency key files, and
     # only with a repository manager: the chart renders its
@@ -280,8 +280,61 @@ spec:
       matchLabels:
         kubernetes.io/metadata.name: ai-sdlc-ci
 ---
+# Tekton copies a Task's labels (the egress label network-policy.yaml
+# selects on, and tekton.dev/task) to its TaskRun only in the reconcile that
+# first stores the resolved Task in status.taskSpec; later reconciles rebuild
+# the Task from that status, without its labels (tektoncd/pipeline#4477). The
+# TaskRun's label update is a separate write: when it conflicts (on OpenShift
+# Pipelines, Chains and Results add their finalizers to every new TaskRun at
+# the same moment) while the status update succeeds, and the pod could not be
+# created in that reconcile (the one-pod fetch quota defers it), the pod is
+# created later without its egress label and default-deny cuts its DNS. So
+# the status update that first stores the Task spec is refused while the
+# TaskRun lacks tekton.dev/task, which Tekton sets in the same merge: the
+# next reconcile resolves the Task again and merges its labels before any pod
+# is created from them. A pod already created in that reconcile carried the
+# labels in memory, and Tekton finds it again by its tekton.dev/taskRun
+# label. Every TaskRun here references a catalog Task (inline specifications
+# are refused), so the label is always due.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ai-sdlc-ci-taskrun-task-labels
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [tekton.dev]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [taskruns/status]
+  validations:
+    - expression: >-
+        !has(object.spec.taskRef) || !has(object.status) || !has(object.status.taskSpec) ||
+        (has(oldObject.status) && has(oldObject.status.taskSpec)) ||
+        (has(object.metadata.labels) && 'tekton.dev/task' in object.metadata.labels)
+      message: the Task's labels must reach the TaskRun before its resolved spec is stored (tektoncd/pipeline#4477)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ai-sdlc-ci-taskrun-task-labels
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc
+spec:
+  policyName: ai-sdlc-ci-taskrun-task-labels
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ai-sdlc-ci
+---
 # Labels propagate from a PipelineRun to TaskRuns and pods created later, so
-# an update must not add, change or remove the egress label; other updates
+# an update must not add, change or remove the egress label, nor
+# tekton.dev/task (a TaskRun created afterwards would inherit it and pass
+# ai-sdlc-ci-taskrun-task-labels without its Task's labels); other updates
 # (such as cancellation through spec.status) stay admitted.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -306,9 +359,19 @@ spec:
       expression: >-
         has(oldObject.metadata.labels) && 'ai-sdlc.io/ci-egress' in oldObject.metadata.labels ?
         oldObject.metadata.labels['ai-sdlc.io/ci-egress'] : ''
+    - name: task
+      expression: >-
+        has(object.metadata.labels) && 'tekton.dev/task' in object.metadata.labels ?
+        object.metadata.labels['tekton.dev/task'] : ''
+    - name: oldTask
+      expression: >-
+        has(oldObject.metadata.labels) && 'tekton.dev/task' in oldObject.metadata.labels ?
+        oldObject.metadata.labels['tekton.dev/task'] : ''
   validations:
     - expression: variables.egress == variables.oldEgress
       message: the egress label of a PipelineRun cannot change
+    - expression: variables.task == variables.oldTask
+      message: the tekton.dev/task label of a PipelineRun cannot change
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

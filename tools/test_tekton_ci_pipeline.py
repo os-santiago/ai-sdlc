@@ -124,6 +124,8 @@ class ManifestTests(unittest.TestCase):
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-candidate-configmap-deletes'),
             ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-taskrun-step-images'),
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-taskrun-step-images'),
+            ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-taskrun-task-labels'),
+            ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-taskrun-task-labels'),
             ('NetworkPolicy', 'ai-sdlc-ci-fetch-dns'), ('NetworkPolicy', 'ai-sdlc-ci-fetch-https'),
             ('NetworkPolicy', 'ai-sdlc-ci-dependency-proxy'), ('NetworkPolicy', 'ai-sdlc-ci-registry'),
             ('NetworkPolicy', 'ai-sdlc-ci-repository-manager'),
@@ -144,7 +146,8 @@ class ManifestTests(unittest.TestCase):
         for pipeline in tekton.PIPELINES:
             self.assertIn(pipeline, rules)
         self.assertIn("'ai-sdlc-ci-runner'", rules)
-        self.assertIn("'ai-sdlc.io/ci-egress' in object.metadata.labels", rules, 'labels propagate to pods')
+        self.assertIn("object.metadata.labels.exists(k, k in ['ai-sdlc.io/ci-egress', 'tekton.dev/task'])", rules,
+                      'labels propagate to pods; tekton.dev/task marks the Task label merge')
         self.assertIn('s.metadata.labels', rules)
         self.assertIn('request.userInfo.groups', rules, 'cache writers are administrators')
         self.assertIn("['accessModes', 'resources']", rules, 'source claims allow no selector, class, data source or volume')
@@ -158,7 +161,8 @@ class ManifestTests(unittest.TestCase):
     def test_egress_label_cannot_change_on_update(self):
         policy = by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelinerun-labels']['spec']
         self.assertEqual(policy['matchConstraints']['resourceRules'][0]['operations'], ['UPDATE'])
-        self.assertEqual([v['expression'] for v in policy['validations']], ['variables.egress == variables.oldEgress'])
+        self.assertEqual([v['expression'] for v in policy['validations']],
+                         ['variables.egress == variables.oldEgress', 'variables.task == variables.oldTask'])
         binding = by_kind('ValidatingAdmissionPolicyBinding')['ai-sdlc-ci-pipelinerun-labels']['spec']
         self.assertEqual((binding['policyName'], binding['validationActions']), ('ai-sdlc-ci-pipelinerun-labels', ['Deny']))
 
@@ -607,6 +611,56 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         listed = subprocess.run(['git', '-C', str(source), 'ls-tree', '--name-only', tree], capture_output=True, text=True, check=True).stdout.split()
         self.assertEqual(sorted(listed), ['.gitignore', 'A.java', 'Helper.java'], 'the tree must describe what the build compiles')
+
+    def apply_after_remount(self, diff, touch):
+        """The checkout and apply run in different pods; remounting the
+        source volume can rewrite every file's ctime (fsGroup ownership
+        change, SELinux relabel). touch(source) emulates that between the
+        checkout's index and the apply step."""
+        text = step('apply-candidate', 'apply')['script']
+        directory = tempfile.mkdtemp()
+        source = Path(directory, 'source')
+        source.mkdir()
+        env = {'HOME': directory, 'GIT_CONFIG_NOSYSTEM': '1', 'PATH': '/usr/bin:/bin'}
+        source.joinpath('A.java').write_text('class A {}\n')
+        source.joinpath('B.java').write_text('class B {}\n')
+        for args in (['init', '-q'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base']):
+            subprocess.run(['git', '-C', str(source), *args], check=True, capture_output=True, env=env)
+        time.sleep(1.1)  # past the index's racy-git window, so stat data decides
+        touch(source)
+        candidate = Path(directory, 'candidate')
+        candidate.mkdir()
+        candidate.joinpath('candidate.diff').write_bytes(diff)
+        candidate.joinpath('candidate.sha256').write_text(hashlib.sha256(diff).hexdigest())
+        result = execute(text, {'SOURCE': str(source), 'CANDIDATE': str(candidate), 'RESULT': directory + '/tree',
+                                'DIGEST_RESULT': directory + '/digest', 'HOME': directory, 'GIT_CONFIG_NOSYSTEM': '1'})
+        return result, source
+
+    def test_apply_candidate_tolerates_a_remount_that_changes_only_stat_data(self):
+        diff = b'--- a/A.java\n+++ b/A.java\n@@ -1 +1 @@\n-class A {}\n+class A { int x; }\n'
+
+        def remount(source):
+            # chmod and a same-content rewrite change ctime (and mtime, inode
+            # for the rewrite) but not content: what a new pod's mount does.
+            for name in ('A.java', 'B.java'):
+                path = source / name
+                path.chmod(0o664)
+                content = path.read_bytes()
+                path.unlink()
+                path.write_bytes(content)
+        result, source = self.apply_after_remount(diff, remount)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(source.joinpath('A.java').read_text(), 'class A { int x; }\n')
+
+        # A real content change after the checkout is still refused, even on
+        # a path the diff does not touch: the refresh keeps it modified.
+        def tamper(source, name):
+            remount(source)
+            source.joinpath(name).write_text('class Tampered {}\n')
+        for name, message in (('A.java', 'does not apply'), ('B.java', 'differs from the applied index')):
+            result, _ = self.apply_after_remount(diff, lambda s: tamper(s, name))
+            self.assertEqual(result.returncode, 2, (name, result.stderr))
+            self.assertIn(message, result.stderr, name)
 
     def test_apply_candidate_refuses_a_work_tree_the_index_does_not_describe(self):
         diff = b'--- a/A.java\n+++ b/A.java\n@@ -1 +1 @@\n-class A {}\n+class A { int x; }\n'
