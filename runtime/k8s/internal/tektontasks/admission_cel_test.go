@@ -320,6 +320,77 @@ func TestCIAdmissionPoliciesKeepTheEgressLabel(t *testing.T) {
 	}
 }
 
+// A PipelineRun cannot carry tekton.dev/task: it propagates to every TaskRun
+// and would satisfy ai-sdlc-ci-taskrun-task-labels without the Task's labels.
+func TestCIAdmissionPoliciesRefuseARunThatPresetsTheTaskLabel(t *testing.T) {
+	runs := loadPolicies(t)["ai-sdlc-ci-pipelineruns"]
+	run, _ := toolRun(t)
+	preset := plain(t, run)
+	preset["metadata"].(map[string]any)["labels"].(map[string]any)["tekton.dev/task"] = "source-checkout"
+	if got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: controllerSA, object: preset}); got != "deny" {
+		t.Fatal("a run presetting tekton.dev/task admitted", got)
+	}
+	perTask := plain(t, run)
+	spec := perTask["spec"].(map[string]any)
+	spec["taskRunSpecs"] = append(spec["taskRunSpecs"].([]any), map[string]any{"pipelineTaskName": "checkout",
+		"metadata": map[string]any{"labels": map[string]any{"tekton.dev/task": "source-checkout"}}})
+	if got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: controllerSA, object: perTask}); got != "deny" {
+		t.Fatal("a per-task tekton.dev/task label admitted", got)
+	}
+}
+
+// The Tekton controller stores the resolved Task in status.taskSpec once; a
+// TaskRun whose label update lost the race must not have that status stored
+// without the Task's labels, or its pod is created without its egress label
+// (tektoncd/pipeline#4477).
+func TestCIAdmissionPoliciesRefuseStoringATaskSpecWithoutTheTaskLabels(t *testing.T) {
+	for _, file := range []string{"../../deploy/tekton-ci/ci/admission-policy.yaml", openshiftPolicies} {
+		policy, ok := loadPolicyFile(t, file)["ai-sdlc-ci-taskrun-task-labels"]
+		if !ok {
+			t.Fatal("no ai-sdlc-ci-taskrun-task-labels policy in", file)
+		}
+		const tektonController = "system:serviceaccount:openshift-pipelines:tekton-pipelines-controller"
+		taskRun := func(labels map[string]any, status map[string]any) map[string]any {
+			object := map[string]any{"apiVersion": "tekton.dev/v1", "kind": "TaskRun",
+				"metadata": map[string]any{"name": "r-checkout", "namespace": "ai-sdlc-ci", "labels": labels},
+				"spec":     map[string]any{"taskRef": map[string]any{"kind": "Task", "name": "source-checkout"}}}
+			if status != nil {
+				object["status"] = status
+			}
+			return plain(t, object)
+		}
+		created := map[string]any{"tekton.dev/pipelineTask": "checkout", "tekton.dev/pipelineRun": "r"}
+		merged := map[string]any{"tekton.dev/pipelineTask": "checkout", "tekton.dev/pipelineRun": "r",
+			"tekton.dev/task": "source-checkout", "ai-sdlc.io/ci-egress": "fetch"}
+		resolved := map[string]any{"podName": "", "taskSpec": map[string]any{"steps": []any{map[string]any{"name": "clone"}}}}
+		pending := map[string]any{"podName": ""}
+		update := func(object, old map[string]any) string {
+			return verdict(t, policy, admission{operation: "UPDATE", resource: "taskruns/status", username: tektonController,
+				object: object, oldObject: old})
+		}
+		for name, c := range map[string]struct {
+			object, old map[string]any
+			want        string
+		}{
+			"labels merged":              {taskRun(merged, resolved), taskRun(merged, nil), "admit"},
+			"labels lost":                {taskRun(created, resolved), taskRun(created, nil), "deny"},
+			"labels lost, status exists": {taskRun(created, resolved), taskRun(created, pending), "deny"},
+			"spec already stored":        {taskRun(created, resolved), taskRun(created, resolved), "admit"},
+			"no spec yet":                {taskRun(created, pending), taskRun(created, nil), "admit"},
+		} {
+			if got := update(c.object, c.old); got != c.want {
+				t.Fatal(file, name, got)
+			}
+		}
+		// The policy judges status writes only: creating the TaskRun (labels
+		// arrive later) and its metadata updates are not its concern.
+		if got := verdict(t, policy, admission{operation: "CREATE", resource: "taskruns", username: tektonController,
+			object: taskRun(created, nil)}); got != "skip" {
+			t.Fatal(file, "create judged", got)
+		}
+	}
+}
+
 // imageRun is the PipelineRun tools/tekton_ci_run.py renders for
 // ai-sdlc-maven-image (tools/test_tekton_ci_pipeline.py pins that shape).
 func imageRun(t *testing.T) map[string]any {

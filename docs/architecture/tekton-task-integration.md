@@ -246,8 +246,11 @@ execution controller (worker) ──pods/exec read-tool──┘
   can grow its encoding (up to six times for control characters), and the
   request bound allows for that. `apply-candidate` verifies the digest,
   refuses binary changes, symbolic links (mode 120000), submodules (160000)
-  and paths outside the tree or under `.git`, applies the diff to the work
-  tree and the index together (`git apply --index`, symlinks disabled), fails
+  and paths outside the tree or under `.git`, refreshes the index's stat
+  data (the checkout ran in another pod, and remounting the volume can change
+  every file's ctime, for example through the kubelet's fsGroup ownership
+  change on Ceph RBD; content changes stay detected), applies the diff to the
+  work tree and the index together (`git apply --index`, symlinks disabled), fails
   if the work tree then differs from the index (untracked, ignored or
   unstaged files; the tools server sends moves as a deletion and an addition,
   `git diff --no-renames`, and the check reads status without rename

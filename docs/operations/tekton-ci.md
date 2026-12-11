@@ -579,7 +579,16 @@ code, so the build and test phases are equally untrusted; they run only in
   changing on update (labels propagate to pods created later); cancellation
   stays allowed. A third, `ai-sdlc-ci-taskrun-step-images`, admits a TaskRun
   only when its `step-image` parameter, if any, is one of the two reviewed
-  digests (see [browser variants](#the-catalog)). **RBAC must never grant create, update or patch on TaskRuns,
+  digests (see [browser variants](#the-catalog)). A fourth,
+  `ai-sdlc-ci-taskrun-task-labels`, refuses the TaskRun status update that
+  first stores the resolved Task (`status.taskSpec`) while the TaskRun lacks
+  `tekton.dev/task`: Tekton merges a Task's labels, including the egress
+  label, only in that reconcile and rebuilds the Task from the status
+  afterwards (tektoncd/pipeline#4477), so a lost label update (on OpenShift
+  Pipelines, Chains and Results write every new TaskRun at the same moment)
+  followed by a quota-deferred pod would create the pod without its egress
+  label. Refused, Tekton resolves the Task again on the next reconcile. A run
+  may not set `tekton.dev/task` itself. **RBAC must never grant create, update or patch on TaskRuns,
   CustomRuns or Pods in `ai-sdlc-ci`**: the policies cover PipelineRuns (and,
   for the step image, TaskRuns), the
   Tekton controller creates TaskRuns and Pods itself, and a label patched onto
