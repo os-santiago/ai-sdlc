@@ -31,6 +31,17 @@ def completed(stdout='', returncode=0, stderr=''):
     return SimpleNamespace(stdout=stdout, returncode=returncode, stderr=stderr)
 
 
+def route(name, namespace, host, service, admitted=True, part_of=False, admitted_host=None):
+    """A Route as the router reports it: admitted for its current spec.host, or not."""
+    item = {'kind': 'Route', 'metadata': {'name': name, 'namespace': namespace,
+                                          'labels': {'app.kubernetes.io/part-of': 'ai-sdlc'} if part_of else {}},
+            'spec': {'host': host, 'to': {'kind': 'Service', 'name': service}, 'tls': {'termination': 'reencrypt'}}}
+    if admitted is not None:
+        item['status'] = {'ingress': [{'host': admitted_host or host, 'routerName': 'default', 'conditions': [
+            {'type': 'Admitted', 'status': 'True' if admitted else 'False'}]}]}
+    return item
+
+
 class FakeCluster:
     """kubectl and helm against an in-memory OpenShift: OLM installs a
     subscribed operator after one poll, the KataConfig yields RuntimeClass
@@ -806,9 +817,10 @@ class StatusTests(Base):
         fake = installed_cluster()
         add_workloads(fake)
         fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
-        fake.add({'kind': 'Route', 'metadata': {'name': 'console', 'namespace': 'ai-sdlc-runtime'},
-                  'spec': {'host': 'console.apps.example', 'to': {'kind': 'Service', 'name': 'ai-sdlc-flow-console'},
-                           'tls': {'termination': 'edge'}}}, resource='routes.route.openshift.io')
+        fake.add(route('console', 'ai-sdlc-runtime', 'console.apps.example', 'ai-sdlc-flow-console'),
+                 resource='routes.route.openshift.io')
+        fake.add(route('rest-villains', 'ai-sdlc-production', 'villains.apps.example', 'rest-villains', part_of=True),
+                 resource='routes.route.openshift.io')
         fake.add({'kind': 'Route', 'metadata': {'name': 'admission', 'namespace': 'ai-sdlc-runtime'},
                   'spec': {'host': 'other.apps.example', 'to': {'kind': 'Service', 'name': 'ai-sdlc-admission-controller'}}},
                  resource='routes.route.openshift.io')
@@ -822,6 +834,9 @@ class StatusTests(Base):
         self.assertEqual(report['tektonGaps'], [])
         self.assertEqual(report['runtimeClass'], {'name': 'kata', 'present': True, 'handler': 'kata'})
         self.assertEqual(report['consoleRoutes'], ['https://console.apps.example/'])
+        self.assertEqual(report['console'], {'url': 'https://console.apps.example/'})
+        self.assertEqual(report['production'], {'exposure': 'route', 'routes': [
+            {'name': 'rest-villains', 'url': 'https://villains.apps.example/'}]})
         self.assertTrue(report['imageRegistry']['disableRedirect'])
 
     def test_a_connection_record_without_ready_workloads_is_not_ready(self):
@@ -845,6 +860,258 @@ class StatusTests(Base):
         self.assertEqual(code, 1)
         self.assertFalse(report['installer']['installed'])
         self.assertFalse(report['runtimeClass']['present'])
+
+
+IMAGE = 'registry.redhat.io/openshift4/ose-oauth-proxy@sha256:' + 'b' * 64
+CONSOLE = {'route': {'group': 'ai-sdlc-console', 'proxyImage': IMAGE, 'oauthCIDRs': ['203.0.113.10/32'],
+                     'apiServerCIDRs': ['10.0.0.10/32'], 'cookieSecret': 'console-cookie', 'host': 'console.apps.example.net',
+                     'cookieExpireHours': 4}}
+CHART_SCHEMA = install.ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/values.schema.json'
+
+
+class RouteConfigTests(Base):
+    """console.route, production and storage (#1155)."""
+
+    def test_schema_and_loader_agree_on_the_new_blocks(self):
+        schema = json.loads(up.SCHEMA.read_text())['properties']
+        self.assertEqual(set(schema['console']['properties']['route']['properties']),
+                         set(up.CONSOLE_ROUTE_REQUIRED + up.CONSOLE_ROUTE_OPTIONAL))
+        self.assertEqual(set(schema['console']['properties']['route']['required']), set(up.CONSOLE_ROUTE_REQUIRED))
+        self.assertEqual(set(schema['storage']['properties']), {k for k, _ in up.STORAGE_FLAGS})
+        self.assertEqual(set(schema['production']['properties']['exposure']['enum']), set(up.PRODUCTION_EXPOSURES))
+        # The console route patterns are the chart's own.
+        chart = json.loads(CHART_SCHEMA.read_text())['properties']['console']['properties']['route']['properties']
+        route = schema['console']['properties']['route']['properties']
+        for key in ('group', 'proxyImage', 'cookieSecret', 'host'):
+            self.assertEqual(route[key]['pattern'], chart[key]['pattern'], key)
+        for key in ('oauthCIDRs', 'apiServerCIDRs'):
+            self.assertEqual(route[key]['items']['pattern'], chart[key]['items']['pattern'], key)
+
+    def test_valid_blocks_pass_both(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        base = json.loads(EXAMPLE.read_text())
+        for config in (dict(base, console=CONSOLE, production={'exposure': 'route', 'appsDomain': 'apps.example.net',
+                                                               'linkModule': 'rest-villains'},
+                            storage={'storageClass': 'gp3-csi', 'sharedStorageClass': 'ocs-storagecluster-cephfs'}),
+                       dict(base, production={'exposure': 'nodeport'}, storage={})):
+            jsonschema.validate(config, schema)
+            up.validate(config)
+
+    def test_invalid_blocks_are_refused_by_both(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        base = json.loads(EXAMPLE.read_text())
+        route = CONSOLE['route']
+        cases = {
+            'route unknown field': {'console': {'route': dict(route, token='x')}},
+            'route without group': {'console': {'route': {k: v for k, v in route.items() if k != 'group'}}},
+            'tag-only image': {'console': {'route': dict(route, proxyImage='registry.example/oauth-proxy:v4.4')}},
+            'any network': {'console': {'route': dict(route, oauthCIDRs=['0.0.0.0/0'])}},
+            'empty networks': {'console': {'route': dict(route, oauthCIDRs=[])}},
+            'duplicate network': {'console': {'route': dict(route, apiServerCIDRs=['10.0.0.1/32', '10.0.0.1/32'])}},
+            'bad secret': {'console': {'route': dict(route, cookieSecret='Bad_Name')}},
+            'hours': {'console': {'route': dict(route, cookieExpireHours=48)}},
+            'exposure': {'production': {'exposure': 'ingress'}},
+            'apps domain with nodeport': {'production': {'exposure': 'nodeport', 'appsDomain': 'apps.example.net'}},
+            'bad apps domain': {'production': {'exposure': 'route', 'appsDomain': 'Apps.Example'}},
+            'storage unknown': {'storage': {'class': 'gp3'}},
+            'bad storage class': {'storage': {'storageClass': 'Gp3_CSI'}},
+        }
+        for name, changes in cases.items():
+            config = dict(base, **changes)
+            with self.subTest(name):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(config, schema)
+                with self.assertRaises(ValueError):
+                    up.validate(config)
+
+    def test_console_route_requires_the_console(self):
+        config = json.loads(EXAMPLE.read_text())
+        config.update(console=CONSOLE)
+        config['install']['flowConsole'] = False
+        with self.assertRaisesRegex(ValueError, 'console.route requires install.flowConsole'):
+            up.validate(config)
+
+    def test_flags_derive_from_the_blocks(self):
+        config = up.load(self.write(console=CONSOLE, storage={'storageClass': 'gp3-csi', 'sharedStorageClass': 'cephfs'}))
+        for command in ('local', 'plan'):
+            argv = up.installer_args(config, command)
+            self.assertEqual(argv[argv.index('--storage-class') + 1], 'gp3-csi')
+            self.assertEqual(argv[argv.index('--shared-storage-class') + 1], 'cephfs')
+            tail = argv[argv.index('--console-route'):]
+            self.assertEqual(tail, ['--console-route', '--console-route-group', 'ai-sdlc-console', '--console-route-proxy-image',
+                                    IMAGE, '--console-route-cookie-secret', 'console-cookie', '--console-route-host',
+                                    'console.apps.example.net', '--console-route-oauth-cidr', '203.0.113.10/32',
+                                    '--console-route-api-cidr', '10.0.0.10/32', '--console-route-cookie-expire-hours', '4'])
+        plain = up.load(self.write())
+        self.assertNotIn('--console-route', up.installer_args(plain))
+        self.assertNotIn('--storage-class', up.installer_args(plain))
+        self.assertEqual(up.production_role_vars(plain), {'ai_sdlc_production_exposure': 'route',
+                                                          'ai_sdlc_production_namespace': 'ai-sdlc-production',
+                                                          'ai_sdlc_production_apps_domain': ''})
+        self.assertIsNone(up.production_role_vars(up.load(self.write(production=None))))
+
+    def test_the_real_installer_plan_accepts_the_derived_flags(self):
+        """Offline ./install.sh plan --platform openshift with the derived argv:
+        the installer's own validation, and the chart render when the pinned
+        helm is available (AI_SDLC_TEST_HELM or helm on PATH)."""
+        import shutil
+        helm = os.environ.get('AI_SDLC_TEST_HELM', 'helm')
+        minimal = {'apiVersion': up.API_VERSION, 'kind': up.KIND, 'cluster': 'ai-sdlc-beta', 'kubeconfig': 'kubeconfig',
+                   'context': 'admin', 'operators': {'sandbox': {'mode': 'existing'}}, 'console': CONSOLE,
+                   'storage': {'storageClass': 'gp3-csi', 'sharedStorageClass': 'cephfs'},
+                   'production': {'exposure': 'route'},
+                   'install': {'repository': 'OWNER/REPO', 'profile': 'maintenance',
+                               'images': str(install.LOCAL / 'images.lock.json'), 'flowConsole': True}}
+        path = self.dir / 'minimal.json'
+        path.write_text(json.dumps(minimal))
+        config = up.load(path)
+        rendered = []
+
+        def run(command, **kwargs):
+            files = [str(command[i + 1]) for i, arg in enumerate(command) if arg == '-f']
+            rendered.append(json.loads(Path(files[-1]).read_text()))
+            if shutil.which(helm):
+                result = subprocess.run([str(c) for c in command], check=True, capture_output=True, text=True)
+                rendered.append(result.stdout)
+            return completed()
+
+        out = io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': helm}), patch.object(install, 'run', side_effect=run), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(install.main(up.installer_args(config, 'plan')), 0)
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan['platform'], 'openshift')
+        self.assertEqual(plan['consoleRoute']['group'], 'ai-sdlc-console')
+        self.assertEqual(plan['storage']['storageClass'], 'gp3-csi')
+        self.assertEqual(rendered[0]['console']['route']['apiServerCIDRs'], ['10.0.0.10/32'])
+        if len(rendered) > 1:
+            self.assertIn('kind: Route', rendered[1])
+            self.assertIn('host: console.apps.example.net', rendered[1])
+
+    def test_kind_refuses_the_console_route_flags(self):
+        with patch.object(install, 'tools') as tools, self.assertRaisesRegex(ValueError, 'openshift platform'):
+            install.main(['plan', '--flow-console', '--console-route', '--console-route-group', 'g',
+                          '--console-route-proxy-image', IMAGE, '--console-route-oauth-cidr', '203.0.113.10/32'])
+        tools.assert_not_called()
+
+    def test_up_plan_names_the_console_route_and_the_production_role(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write(console=CONSOLE)), '--plan'], runner=None, installer=None)
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan['console']['group'], 'ai-sdlc-console')
+        self.assertIn('--console-route', plan['steps'][-1]['run'])
+        self.assertEqual(plan['production']['roleVars']['ai_sdlc_production_exposure'], 'route')
+        self.assertIn('admitted production Route', plan['production']['consoleLink'])
+
+
+def registry_cluster():
+    fake = FakeCluster()
+    fake.add({'kind': 'Config', 'metadata': {'name': 'cluster'}, 'spec': {'managementState': 'Managed', 'storage': {'pvc': {}}}},
+             resource='configs.imageregistry.operator.openshift.io')
+    return fake
+
+
+class RouteUpTests(Base):
+    def test_up_derives_the_production_url_and_prints_the_admitted_urls(self):
+        fake, installer = registry_cluster(), Installer()
+        fake.add(route('ai-sdlc-flow-console', 'ai-sdlc-runtime', 'console.apps.example.net', 'ai-sdlc-flow-console'),
+                 resource='routes.route.openshift.io')
+        for name in ('rest-villains', 'rest-heroes'):
+            fake.add(route(name, 'ai-sdlc-production', name + '-ai-sdlc-production.apps.example.net', name, part_of=True),
+                     resource='routes.route.openshift.io')
+        fake.add(route('not-ours', 'ai-sdlc-production', 'x.apps.example.net', 'x'), resource='routes.route.openshift.io')
+        code, out = self.main(['up', '--config', str(self.write(console=CONSOLE))], fake, installer)
+        self.assertEqual(code, 0)
+        local = installer.calls[-1]
+        self.assertEqual(local[local.index('--production-url') + 1], 'https://rest-heroes-ai-sdlc-production.apps.example.net/')
+        self.assertNotIn('--production-url', installer.calls[0], 'the plan validates the file as written')
+        report = json.loads(out)
+        self.assertEqual(report['console'], {'url': 'https://console.apps.example.net/'})
+        self.assertEqual([r['name'] for r in report['production']['routes']], ['rest-heroes', 'rest-villains'])
+        self.assertEqual(report['production']['consoleLink']['source'], 'route')
+
+    def test_link_module_explicit_url_and_no_route_yet(self):
+        fake = registry_cluster()
+        for name in ('rest-villains', 'rest-heroes'):
+            fake.add(route(name, 'ai-sdlc-production', name + '.apps.example.net', name, part_of=True),
+                     resource='routes.route.openshift.io')
+        installer = Installer()
+        self.main(['up', '--config', str(self.write(production={'exposure': 'route', 'linkModule': 'rest-villains'}))],
+                  fake, installer)
+        local = installer.calls[-1]
+        self.assertEqual(local[local.index('--production-url') + 1], 'https://rest-villains.apps.example.net/')
+        installer = Installer()
+        self.main(['up', '--config', str(self.write(install={'productionUrl': 'https://shop.example/'}))], fake, installer)
+        self.assertEqual(installer.calls[-1].count('--production-url'), 1)
+        self.assertIn('https://shop.example/', installer.calls[-1])
+        # First up, before the production role exposed anything: no link, and a hint.
+        installer = Installer()
+        code, out = self.main(['up', '--config', str(self.write())], registry_cluster(), installer)
+        self.assertNotIn('--production-url', installer.calls[-1])
+        self.assertIn('rerun up', json.loads(out)['production']['consoleLink']['reason'])
+        # nodeport exposure never derives a link.
+        installer = Installer()
+        self.main(['up', '--config', str(self.write(production={'exposure': 'nodeport'}))], fake, installer)
+        self.assertNotIn('--production-url', installer.calls[-1])
+
+    def test_a_route_no_router_admitted_is_not_a_url(self):
+        fake, installer = registry_cluster(), Installer()
+        fake.add(route('ai-sdlc-flow-console', 'ai-sdlc-runtime', 'console.apps.example.net', 'ai-sdlc-flow-console',
+                       admitted=False), resource='routes.route.openshift.io')
+        # Admitted for an earlier host only: not the production address.
+        fake.add(route('rest-villains', 'ai-sdlc-production', 'new.apps.example.net', 'rest-villains', part_of=True,
+                       admitted_host='old.apps.example.net'), resource='routes.route.openshift.io')
+        code, out = self.main(['up', '--config', str(self.write(console=CONSOLE))], fake, installer)
+        report = json.loads(out)
+        self.assertEqual(report['console']['routeNotAdmitted'], ['ai-sdlc-flow-console'])
+        self.assertNotIn('--production-url', installer.calls[-1])
+        self.assertEqual(report['production']['notAdmitted'], ['rest-villains'])
+
+
+class LowItemTests(Base):
+    def test_down_never_lists_kept_operators_as_deleted(self):
+        self.record()
+        fake = installed_cluster()
+        fake.add({'kind': 'Subscription', 'metadata': {'name': 'other-operator', 'namespace': up.OSC_NAMESPACE},
+                  'spec': {'name': 'other-operator'}})
+        code, out = self.main(['down', '--config', str(self.write()), '--yes', '--remove-operators'], fake)
+        result = json.loads(out[out.rindex('{\n  "deleted"'):])
+        deleted = {(i['resource'], i['name']) for i in result['deleted']['operators']}
+        self.assertNotIn((up.OPERATOR_GROUP, 'sandboxed-containers-operator'), deleted)
+        self.assertNotIn(('namespaces', up.OSC_NAMESPACE), deleted)
+        self.assertTrue(all('kept' not in i for i in result['deleted']['operators']))
+        self.assertEqual(len(result['keptInUse']), 2)
+
+    def test_a_non_owned_sandbox_subscription_keeps_the_namespace_and_group(self):
+        self.record()
+        fake = installed_cluster()
+        fake.add({'kind': 'Subscription', 'metadata': {'name': 'osc-by-someone', 'namespace': up.OSC_NAMESPACE},
+                  'spec': {'name': up.OSC_PACKAGE}})
+        code, out = self.main(['down', '--config', str(self.write()), '--yes', '--remove-operators'], fake)
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(fake.find('namespaces', up.OSC_NAMESPACE))
+        self.assertIsNotNone(fake.find(up.OPERATOR_GROUP, 'sandboxed-containers-operator', up.OSC_NAMESPACE))
+        # Another Subscription of the package still uses the operator: its CSV stays.
+        self.assertIsNotNone(fake.find(up.CSV, up.OSC_PACKAGE + '.v1', up.OSC_NAMESPACE))
+        self.assertIsNotNone(fake.find(up.SUBSCRIPTION, 'osc-by-someone', up.OSC_NAMESPACE))
+
+    def test_forget_state_accepts_a_pending_only_state(self):
+        state = install.state_dir('ai-sdlc-beta')
+        state.mkdir(parents=True)
+        (state / up.PENDING).write_text('[]\n')
+        code, out = self.main(['down', '--config', str(self.write()), '--forget-state', '--yes'])
+        self.assertEqual(code, 0)
+        self.assertFalse(state.exists())
+        # Anything beside it is not ours to remove.
+        state.mkdir(parents=True)
+        (state / up.PENDING).write_text('[]\n')
+        (state / 'other.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'not an OpenShift installation'):
+            self.main(['down', '--config', str(self.write()), '--forget-state', '--yes'])
+        self.assertTrue((state / 'other.json').exists())
 
 
 class DispatchTests(unittest.TestCase):

@@ -35,10 +35,47 @@ and `delivery-images.json` must sit beside it.
 **State: unit-tested only.** `tools/test_openshift_up_install.py` covers it against a
 mocked cluster: a fresh up, an idempotent rerun, an operator timeout, down with
 and without `--remove-operators`, status, configuration validation and the
-offline plan. The derived installer flags were also checked against the real
-`./install.sh plan --platform openshift`. Nothing here has been run against a
-live OpenShift cluster yet. In particular, the OLM channels, Kata on the
-beta's nodes and the teardown of the operators are unverified.
+offline plan, the console and production Routes. The derived installer flags,
+console Route and storage classes included, are checked against the real
+`./install.sh plan --platform openshift` (offline, with the chart render when
+the pinned helm is available). Nothing here has been run against a live
+OpenShift cluster yet. In particular, the OLM channels, Kata on the beta's
+nodes, the console's OAuth flow and the teardown of the operators are
+unverified.
+
+Three optional blocks complete the file:
+
+```json
+"console": {"route": {
+  "group": "ai-sdlc-console",
+  "proxyImage": "registry.redhat.io/openshift4/ose-oauth-proxy@sha256:<digest>",
+  "oauthCIDRs": ["203.0.113.10/32"]
+}},
+"production": {"exposure": "route", "appsDomain": "apps.beta.example.net"},
+"storage": {"storageClass": "gp3-csi", "sharedStorageClass": "ocs-storagecluster-cephfs"}
+```
+
+- `console.route` exposes the flow console through its authenticated Route
+  ([flow console route](#flow-console-route)) with the installer's
+  `--console-route` flags. It requires `install.flowConsole`. The optional
+  fields are `cookieSecret`, `host`, `apiServerCIDRs` and
+  `cookieExpireHours`. The administrator still creates the group and the
+  cookie Secret beforehand. up names the Secret and never creates or reads it.
+  Each value is checked against the chart's schema.
+- `production` selects how the production role exposes each module
+  ([production routes](#production-routes)): `exposure` is `route` (the
+  example) or `nodeport`, and `appsDomain` (route only) sets the hosts. The
+  installer does not run that role, so up prints its variables
+  (`ai_sdlc_production_exposure`, `ai_sdlc_production_apps_domain`,
+  `ai_sdlc_production_namespace`) for `production.yml`. With `route` and
+  `install.flowConsole`, but without `install.productionUrl`, up passes the
+  console's `--production-url` from the production Route that a router
+  admitted. It uses `linkModule`, or else the first Route by name. On the
+  first up, before the role has run, no Route exists yet: up reports that
+  and links nothing, so rerun up after the role.
+- `storage` passes `--storage-class` and `--shared-storage-class`
+  ([storage.md](storage.md)). Set them at the first install: claims cannot
+  change class.
 
 The file (`spec/openshift-beta.schema.json`) holds no secret. It names the
 kubeconfig, the model upstream document, the model credential file, the Codex
@@ -89,13 +126,15 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    the file derives (profile, runtime class, review, publication, merge,
    `--github-auth`, model and manifest paths, `--tekton-ci`,
    `--configure-openshift-pipelines`, delivery and delivery registry,
-   vulnerability intake, flow console, timeout). Its preflights and guardrails
-   all apply unchanged.
-5. **Summary**: the console Route URL if one exists, otherwise
-   `./install.sh console --cluster NAME`, plus the next steps. The chart
-   renders the console Route ([flow console route](#flow-console-route)), but
-   `./install.sh local` has no flag for it yet, so up has a hook for it and
-   does not configure it.
+   vulnerability intake, flow console, storage classes, console Route,
+   timeout, and the derived `--production-url`). Its preflights and
+   guardrails all apply unchanged.
+5. **Summary**: the console's `https://` URL from the Route that a router
+   admitted for its current host (the same check as `./install.sh console`).
+   If no router has admitted the Route, up names the Route instead. Without a
+   Route, up prints `./install.sh console --cluster NAME`. With `production`,
+   the summary adds the role's variables, the admitted production Route URLs,
+   the console link and the next steps.
 
 Every object that up creates carries the label `ai-sdlc.io/openshift-up=owned`
 and the annotations `ai-sdlc.io/cluster-uid` (the cluster's kube-system UID),
@@ -130,7 +169,9 @@ workload the configuration installs is present with all replicas ready
 (PostgreSQL, the components, plus the verifier, console and delivery
 controller as configured), and, with Tekton CI, the catalog is ready. A
 console Route is reported only when it targets the `ai-sdlc-flow-console`
-Service.
+Service and a router admitted it for its current host (`console.url`). With
+`production.exposure: route`, status also lists the admitted production
+Routes (`production.routes`) and any that no router has admitted yet.
 
 `down` first checks that the live cluster is the one in the installer's
 ownership record (cluster UID and context). If the UID matches but the context
@@ -166,7 +207,9 @@ and stops. It deletes:
      reports it under `leftovers`; remove that finalizer by hand.
   5. The OperatorGroup, the crun RuntimeClass and the operator Namespace.
      The OperatorGroup and the Namespace are kept while another Subscription
-     or CSV in that namespace uses them (`keptInUse`).
+     or CSV in that namespace uses them, including a Subscription of the
+     sandboxed containers package that up did not create. Those are listed
+     under `keptInUse` and never under `deleted.operators`.
 
   OLM leaves the operators' CRDs, and possibly the `openshift-pipelines`
   namespace, in place;
@@ -181,7 +224,10 @@ It never deletes:
 - GitHub state.
 
 For a cluster that is already destroyed, `down --forget-state` removes only the
-local state, so that `up` can record the new cluster.
+local state, so that `up` can record the new cluster. It also accepts a state
+directory that holds only the pending CSV record, which an interrupted
+operators-only `down` (no installer record) leaves behind. It refuses a
+directory with anything else in it.
 
 kubectl and helm always run with the file's kubeconfig and context.
 `tools/openshift_up.py` itself never gets a Secret: it lists the Helm release
@@ -790,7 +836,9 @@ With `ai_sdlc_production_exposure: route`:
 - The flow console's production link is that URL. Pass it with
   `--production-url https://<route host>/` (or `console.productionUrl`). The
   installer derives the link only on kind, from the NodePort, and warns
-  `production-url-not-kind` otherwise.
+  `production-url-not-kind` otherwise. `./install.sh openshift up` with
+  `production.exposure: route` derives it from the admitted Route
+  ([quick start](#quick-start-one-command)).
 
 The default, `nodeport`, renders the module manifests byte for byte as
 before.
@@ -913,15 +961,34 @@ admitted (`Admitted=True`) for the current `spec.host`, instead of starting a po
 when the Route exists but no router has admitted it. Without a console
 Route it keeps the port-forward.
 
-The installer does not set `console.route` values yet. Apply them with Helm
-([flow-console.md](flow-console.md#manually-helm-only)) until the installer
-wiring lands with the OpenShift outer loop (#1141). With `route.enabled`
-false (the default), and on kind, the chart renders byte for byte as before.
+The installer sets these values on `plan` and `local` with
+`--platform openshift --flow-console` (or `console.route` in the
+[one-command file](#quick-start-one-command)):
+
+```bash
+./install.sh local --platform openshift --kubeconfig ocp.kubeconfig --context admin ... \
+  --flow-console --console-route --console-route-group ai-sdlc-console \
+  --console-route-proxy-image registry.redhat.io/openshift4/ose-oauth-proxy@sha256:<digest> \
+  --console-route-oauth-cidr 203.0.113.10/32
+# optional: --console-route-host H, --console-route-cookie-secret NAME,
+#           --console-route-api-cidr CIDR (repeatable), --console-route-cookie-expire-hours N
+```
+
+The installer checks each value against the chart's schema before any change,
+and kind and Konflux refuse the flags. The cookie Secret is passed by name
+only: the installer never creates, reads or prints it. Without
+`--console-route-api-cidr`, the proxy egress uses `candidate.apiServerCIDRs`
+(candidate and verification profiles). With the other profiles, `local` reads
+the API endpoint addresses as it does for the candidate. `plan` reads no
+cluster, so it renders with a TEST-NET-1 placeholder for them. With
+`route.enabled` false (the default), and on kind, the chart renders byte for
+byte as before.
 
 Validation so far: chart renders and their unit tests
 (`tools/test_helm.py`: Route, TLS, proxy and access review, NetworkPolicy,
-no NodePort, refusals, byte-identical default), and the console command's
-unit tests (`tools/test_install_console.py`). It has not run on a live
+no NodePort, refusals, byte-identical default), the console command's
+unit tests (`tools/test_install_console.py`), and the installer flags
+(`tools/test_console_route_options_install.py`). It has not run on a live
 cluster. Confirm the following on the beta cluster:
 
 - the proxy's OAuth flow through the OAuth route (`oauthCIDRs`);
@@ -1017,5 +1084,5 @@ Not covered:
 | Tekton CI catalog and vulnerability intake | Applied by `./install.sh local --platform openshift --tekton-ci [--vulnerability-intake]` after the OpenShift Pipelines preflight (#1141 O9/O10). Covered by unit tests with a mocked `kubectl` only: preflight gaps, the TektonConfig patch, the applied catalog, and no upstream download. The rendered admission policy is checked with CEL. Not yet run against a cluster, and the OLM prerequisites and TektonConfig `options` patch are unverified there |
 | Production exposure by Route (`ai_sdlc_production_exposure: route`) | Rendered and tested against stub tools; not applied to a cluster. The rest of the production role is still kind-only |
 | Storage classes and access modes (`--storage-class`, `--shared-storage-class`, chart `storage.storageClass`) | Every platform-created claim can take a class, the shared caches can be ReadWriteMany, and the CI policy admits only the selected workspace class ([storage.md](storage.md), #1141 O8). Covered by chart renders, Python and Go unit tests (including CEL verdicts for the rewritten rule); kind defaults render byte-identically. The OpenShift preflight checks that the named classes exist (a named `--storage-class` replaces the default-class requirement). Not yet run on a cluster |
-| Flow console Route behind oauth-proxy (`console.route`) | Chart rendering and unit tests; `./install.sh console` prints the Route URL. Not run on a cluster; the installer does not set the values yet |
+| Flow console Route behind oauth-proxy (`console.route`) | Chart rendering and unit tests; the installer sets the values (`--console-route`, `console.route` in `openshift up`), and `./install.sh console`, `openshift up` and `status` print the admitted Route URL. Not run on a cluster |
 | End-to-end delivery on OpenShift | One issue went from label to merged pull request in 6.5 minutes on OpenShift Local ([evidence](../evidence/2026-11-22-evaluation-batteries-2-3-openshift.md)) |

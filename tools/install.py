@@ -39,6 +39,7 @@ import install_model_probe
 import tekton_ci_install
 import delivery_registry
 import storage_options
+import console_route_options
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
@@ -836,6 +837,7 @@ def _main(argv, stack):
     parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; the tool window plus one model call window must fit --generation-seconds, and a warning is reported when two do not); requires --generation-tool-calls')
     parser.add_argument('--storage-class', help='StorageClass of every claim the platform creates: the chart\'s (database, dependency proxy, repository manager, backup), the per-run Tekton workspaces, the Tekton CI caches, the dependency cache and overlay work claims and the vulnerability intake runs (default: the cluster default class); set at first install, claims cannot change class (docs/operations/storage.md)')
     parser.add_argument('--shared-storage-class', help='ReadWriteMany StorageClass for the claims several nodes mount (Tekton CI caches, dependency cache and overlay work claims), for example ODF CephFS, EFS or Azure Files; without it they are ReadWriteOnce and their pods share one node; not on kind, where --shared-storage creates one (docs/operations/storage.md)')
+    console_route_options.add_arguments(parser)
     args = parser.parse_args(argv)
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
@@ -876,6 +878,7 @@ def _main(argv, stack):
     if args.shared_storage and (args.workers == 0 or (args.command == 'plan' and not args.workers)):
         raise ValueError('--shared-storage needs workers')
     storage_options.validate(args)
+    console_route = console_route_options.validate(args, ROOT)
     if (args.resource_check is not None or args.resource_margin is not None) and (
             args.platform != 'kind' or args.command not in ('plan', 'local')):
         raise ValueError('--resource-check and --resource-margin require plan or local on the kind platform')
@@ -1232,6 +1235,11 @@ def _main(argv, stack):
                     if production_source else None))
                 if console_digest is not None:
                     preview_values['console']['digest'] = console_digest
+                # Only with --console-route: the API addresses that local reads
+                # from the cluster render as a placeholder (TEST-NET-1).
+                preview_values['console'].update(console_route_options.chart_values(
+                    console_route, None if preview_values.get('candidate', {}).get('apiServerCIDRs')
+                    else [console_route_options.PREVIEW_API_CIDR]))
             json.dump(preview_values, preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
     tekton_plan = None
@@ -1329,6 +1337,7 @@ def _main(argv, stack):
                              if node_resources else {}),
                           **({'resourceBudget': resource_budget} if resource_budget else {}),
                           **storage_options.report(args),
+                          **console_route_options.report(console_route),
                           'githubAuth': args.github_auth, 'repository': args.repository,
                           'environment': args.environment, 'configurationDigest': config_digest}, indent=2))
         return 0
@@ -1717,6 +1726,14 @@ def _main(argv, stack):
                                     lock['image']['repository'] + '@' + lock['components']['worker']['digest'])
         execution_values['candidate']['apiServerCIDRs'] = candidate_install.api_cidrs(kubectl)
         public_values.update(execution_values)
+    if console_route is not None:
+        # Only with --console-route; the cookie Secret is named, never read.
+        # Without candidate.apiServerCIDRs (maintenance, shadow) and without
+        # --console-route-api-cidr, the proxy egress uses the API endpoints.
+        import candidate_install
+        public_values['console'].update(console_route_options.chart_values(
+            console_route, None if public_values.get('candidate', {}).get('apiServerCIDRs')
+            or 'apiServerCIDRs' in console_route else candidate_install.api_cidrs(kubectl)))
     if build_bundle is not None:
         public_values['build'] = build_runtime_install.values(provider, image_lock(args.images), build_bundle, public_values, intake_values)
     def install_tekton_ci():

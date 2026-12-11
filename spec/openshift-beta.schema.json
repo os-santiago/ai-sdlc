@@ -308,6 +308,154 @@
           "description": "The installer's --timeout: seconds or minutes, such as 20m"
         }
       }
+    },
+    "console": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route"
+      ],
+      "description": "The flow console's authenticated OpenShift Route (oauth-proxy, OpenShift login) as the installer's --console-route flags; requires install.flowConsole (docs/operations/openshift.md#flow-console-route). Patterns are the chart schema's.",
+      "properties": {
+        "route": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "group",
+            "proxyImage",
+            "oauthCIDRs"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^([A-Za-z0-9]([A-Za-z0-9._@-]{0,251}[A-Za-z0-9])?)?$",
+              "description": "OpenShift group granted the console"
+            },
+            "proxyImage": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^([a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64})?$",
+              "description": "oauth-proxy image pinned by digest"
+            },
+            "cookieSecret": {
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+              "description": "Name of the administrator-created Secret (key session_secret) in ai-sdlc-runtime; referenced by name only, never created or read. Default ai-sdlc-flow-console-proxy"
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+)?$",
+              "description": "Route host; default router-assigned"
+            },
+            "oauthCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"
+              },
+              "description": "Networks the OAuth server's route host resolves to (proxy egress on 443)"
+            },
+            "apiServerCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"
+              },
+              "description": "Kubernetes API endpoint addresses (not the Service IP); default candidate.apiServerCIDRs or the API endpoints the installer reads"
+            },
+            "cookieExpireHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24,
+              "description": "Session lifetime, default 8"
+            }
+          }
+        }
+      }
+    },
+    "production": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exposure"
+      ],
+      "description": "How the production role (deploy/ansible/local-evaluation/roles/production) exposes each module: ai_sdlc_production_exposure and ai_sdlc_production_apps_domain. The installer does not run that role; up prints its variables, and with route derives the console's --production-url from the admitted production Route (docs/operations/openshift.md#production-routes).",
+      "properties": {
+        "exposure": {
+          "enum": [
+            "route",
+            "nodeport"
+          ]
+        },
+        "appsDomain": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+$",
+          "description": "route only: the cluster's apps domain; default router-assigned hosts"
+        },
+        "linkModule": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+([._-][a-z0-9]+)*$",
+          "description": "route only, with install.flowConsole: the module whose admitted Route the console links; default the first by name"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "exposure": {
+                "const": "nodeport"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "appsDomain"
+                  ]
+                },
+                {
+                  "required": [
+                    "linkModule"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The installer's --storage-class and --shared-storage-class (docs/operations/storage.md); set at first install",
+      "properties": {
+        "storageClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+          "description": "StorageClass of every claim the platform creates; default the cluster default class"
+        },
+        "sharedStorageClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+          "description": "ReadWriteMany StorageClass for the claims several nodes mount (for example ODF CephFS)"
+        }
+      }
     }
   }
 }

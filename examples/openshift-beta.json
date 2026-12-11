@@ -42,5 +42,8 @@
     },
     "flowConsole": true,
     "timeout": "20m"
+  },
+  "production": {
+    "exposure": "route"
   }
 }
