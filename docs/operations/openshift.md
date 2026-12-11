@@ -237,6 +237,14 @@ Set `openshift.enabled: true` in the chart values. Then:
   the profile, the transports also accept that CRI-O form: `image` must equal
   the compiled pin exactly, and `imageID` must be a well-formed digest.
 
+  The outer-loop console follows the same rule through its whole chain: the
+  rollout observation (`image` equal to the pin, for a candidate and for the
+  installed baseline alike, where it replaces `baselineRuntimeDigest`), the
+  health check including rollback, and the browser gate, its history and its
+  cleanup, which then name the rollout's own CRI-O digest
+  (`releasing.ObservedRuntimeDigest`). Off the profile every one of them still
+  requires the exact pinned or recorded baseline digest.
+
   Any other difference still fails closed, including a pod admitted under a
   privileged SCC.
 - The catalog PipelineRuns the controllers create in `ai-sdlc-ci` (tool,
@@ -1012,7 +1020,8 @@ Not covered:
 | Exact pod comparison with OpenShift admission (`openshift.enabled`) | Validated on OpenShift Local for executor, verification and review pods (the additions above, plus the memory-pressure toleration and CRI-O image identity) |
 | Sandbox runtime | gVisor under CRI-O fails. Kata cannot install on OpenShift Local (no RHCOS extensions). The validated run used `crun`, which gives no kernel sandbox. Kata needs a full OpenShift cluster |
 | Catalog PipelineRun pod templates without fixed identity | Unit tests, the catalog and chart admission policies (CEL), and the restricted-v2 emulation in kind CI ([What CI checks](#what-ci-checks)); not yet run on an OpenShift cluster |
-| Outer-loop console rollout (`console_rollout.go`) | Not covered: it compares the production pods without the profile |
+| Outer-loop console rollout (`console_rollout.go`) | Under `openshift.enabled` the rollout observation removes the same admission additions as the executor, verification and review transports before its exact comparison, and accepts the CRI-O image identity, and the health, rollback and browser-gate checks accept the same identity downstream (#1141 O12). Go unit tests only; not run on a cluster. The production role that deploys the console is still kind-only, and the browser station itself is not OpenShift-ready (its evidence accepts only `containerd://` container IDs and the browser image's recorded containerd digest) |
+| Workload hardening (#1141 O12) | `tools/test_workload_hardening.py` checks every container of the chart (kind and OpenShift renderings), the kind registry chart, the Tekton CI catalog, the vulnerability intake and the kustomize base for CPU and memory requests and limits and a read-only root filesystem (no exception needed today), and requires a PodDisruptionBudget for any workload rendered with more than one replica. Every chart workload is single-replica by design, so the chart renders none; CloudNativePG manages its own budgets. The replica guard is static: it reads rendered `replicas`, and no HorizontalPodAutoscaler exists today. "Every container" means the containers in those manifests: Tekton's injected containers (step init, sidecars it adds) are not covered, and controller-compiled pods are covered by the Go transport tests |
 | Installer path (`install.sh local --platform openshift`) | Shadow and full verification profiles installed on OpenShift Local |
 | Tekton CI catalog and vulnerability intake | Applied by `./install.sh local --platform openshift --tekton-ci [--vulnerability-intake]` after the OpenShift Pipelines preflight (#1141 O9/O10). Covered by unit tests with a mocked `kubectl` only: preflight gaps, the TektonConfig patch, the applied catalog, and no upstream download. The rendered admission policy is checked with CEL. Not yet run against a cluster, and the OLM prerequisites and TektonConfig `options` patch are unverified there |
 | Production exposure by Route (`ai_sdlc_production_exposure: route`) | Rendered and tested against stub tools; not applied to a cluster. The rest of the production role is still kind-only |

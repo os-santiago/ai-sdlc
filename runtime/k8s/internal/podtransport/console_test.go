@@ -618,3 +618,146 @@ func TestConsoleRollbackRPCDoesNotOutliveOriginalClaimDeadline(t *testing.T) {
 		t.Fatal("fixture target expired instead of caller authority")
 	}
 }
+
+// openShiftConsoleAdmitted adds what OpenShift admission measured on the
+// executor pods (platform_test.go) to the fixture's console pod, and reports
+// the image as CRI-O does: the pinned reference in Image, the resolved
+// platform manifest in ImageID.
+func (f *consoleFixture) openShiftConsoleAdmitted() {
+	f.p.Annotations = map[string]string{
+		"openshift.io/scc": "nonroot-v2", "seccomp.security.alpha.kubernetes.io/pod": "runtime/default",
+		"security.openshift.io/validated-scc-subject-type": "serviceaccount",
+		"k8s.ovn.org/pod-networks":                         `{"default":{"ip_addresses":["10.217.0.60/23"]}}`,
+		"k8s.v1.cni.cncf.io/network-status":                `[{"name":"ovn-kubernetes"}]`,
+	}
+	f.p.Spec.SecurityContext.SELinuxOptions = &core.SELinuxOptions{Level: "s0:c26,c5"}
+	f.p.Spec.Tolerations = append(f.p.Spec.Tolerations, core.Toleration{Key: "node.kubernetes.io/memory-pressure", Operator: core.TolerationOpExists, Effect: core.TaintEffectNoSchedule})
+}
+
+func TestConsoleRolloutAcceptsOpenShiftAdmissionOnlyUnderProfile(t *testing.T) {
+	for _, openShift := range []bool{false, true} {
+		t.Run(fmt.Sprint("openshift=", openShift), func(t *testing.T) {
+			withPlatform(t, openShift)
+			f := newConsoleFixture(t)
+			snapshot, e := f.adapter.Observe(context.Background())
+			if e != nil {
+				t.Fatal(e)
+			}
+			f.mu.Lock()
+			f.openShiftConsoleAdmitted()
+			f.mu.Unlock()
+			rollout, ready, e := f.adapter.ObserveRollout(context.Background(), snapshot)
+			if openShift && (e != nil || !ready || rollout.PodUID != string(f.p.UID)) {
+				t.Fatal("OpenShift-admitted console pod refused under the profile", e, ready)
+			}
+			if !openShift && (e == nil || ready) {
+				t.Fatal("OpenShift admission accepted without the profile")
+			}
+		})
+	}
+}
+
+func TestConsoleRolloutOpenShiftProfileKeepsEverythingElse(t *testing.T) {
+	withPlatform(t, true)
+	for name, mutate := range map[string]func(*consoleFixture){
+		"privileged scc":     func(f *consoleFixture) { f.p.Annotations["openshift.io/scc"] = "privileged" },
+		"unknown annotation": func(f *consoleFixture) { f.p.Annotations["example.com/injected"] = "x" },
+		"selinux type":       func(f *consoleFixture) { f.p.Spec.SecurityContext.SELinuxOptions.Type = "spc_t" },
+		"seccomp unconfined": func(f *consoleFixture) { f.p.Annotations["seccomp.security.alpha.kubernetes.io/pod"] = "unconfined" },
+		"extra pull secret": func(f *consoleFixture) {
+			f.p.Spec.ImagePullSecrets = append(f.p.Spec.ImagePullSecrets, core.LocalObjectReference{Name: "default-dockercfg-bntkq"})
+		},
+		"container args": func(f *consoleFixture) { f.p.Spec.Containers[0].Args = []string{"unapproved"} },
+		"memory NoExecute": func(f *consoleFixture) {
+			f.p.Spec.Tolerations[len(f.p.Spec.Tolerations)-1].Effect = core.TaintEffectNoExecute
+		},
+		// The status image is not the pinned reference, so another imageID
+		// digest is no CRI-O identity (the pin check, not an imageID allowlist).
+		"other imageID digest without the pinned status image": func(f *consoleFixture) {
+			f.p.Status.ContainerStatuses[0].ImageID = "attacker@sha256:" + strings.Repeat("f", 64)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newConsoleFixture(t)
+			snapshot, e := f.adapter.Observe(context.Background())
+			if e != nil {
+				t.Fatal(e)
+			}
+			f.mu.Lock()
+			f.openShiftConsoleAdmitted()
+			mutate(f)
+			f.mu.Unlock()
+			if _, ready, e := f.adapter.ObserveRollout(context.Background(), snapshot); ready || e == nil {
+				t.Fatal("non-admission drift accepted under the OpenShift profile")
+			}
+		})
+	}
+}
+
+func TestConsoleRolloutAcceptsCRIOImageIdentityOnlyUnderProfile(t *testing.T) {
+	for _, openShift := range []bool{false, true} {
+		t.Run(fmt.Sprint("openshift=", openShift), func(t *testing.T) {
+			withPlatform(t, openShift)
+			f := newConsoleFixture(t)
+			ctx := context.Background()
+			before, e := f.adapter.Observe(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			plan := f.plan()
+			if _, e = (&ConsoleEffects{Deployment: f.adapter, Gate: allowConsoleGate()}).Apply(ctx, plan, before); e != nil {
+				t.Fatal(e)
+			}
+			snapshot, e := f.adapter.Observe(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			f.mu.Lock()
+			f.openShiftConsoleAdmitted()
+			f.p.Status.ContainerStatuses[0].Image = plan.Image
+			f.p.Status.ContainerStatuses[0].ImageID = "registry.example/saferus-console@sha256:" + strings.Repeat("c", 64)
+			f.mu.Unlock()
+			_, ready, e := f.adapter.ObserveRollout(ctx, snapshot)
+			if openShift != (e == nil && ready) {
+				t.Fatal("CRI-O image identity", openShift, ready, e)
+			}
+			f.mu.Lock()
+			f.p.Status.ContainerStatuses[0].Image = "registry.example/saferus-console:latest"
+			f.mu.Unlock()
+			if _, ready, e := f.adapter.ObserveRollout(ctx, snapshot); ready || e == nil {
+				t.Fatal("unpinned status image accepted")
+			}
+		})
+	}
+}
+
+// The baseline follows the same rule as a candidate: under the profile its
+// CRI-O identity (the installed reference in Image, another digest in
+// ImageID) replaces BaselineRuntimeDigest; off the profile only that digest.
+func TestConsoleRolloutBaselineCRIOImageIdentityOnlyUnderProfile(t *testing.T) {
+	for _, openShift := range []bool{false, true} {
+		t.Run(fmt.Sprint("openshift=", openShift), func(t *testing.T) {
+			withPlatform(t, openShift)
+			f := newConsoleFixture(t)
+			snapshot, e := f.adapter.Observe(context.Background())
+			if e != nil {
+				t.Fatal(e)
+			}
+			if snapshot.Image != f.adapter.target.BaselineImage {
+				t.Fatal("fixture does not start at the baseline")
+			}
+			f.mu.Lock()
+			f.openShiftConsoleAdmitted()
+			f.p.Status.ContainerStatuses[0].Image = snapshot.Image
+			f.p.Status.ContainerStatuses[0].ImageID = "localhost/saferus-console@sha256:" + strings.Repeat("d", 64)
+			f.mu.Unlock()
+			rollout, ready, e := f.adapter.ObserveRollout(context.Background(), snapshot)
+			if openShift != (e == nil && ready) {
+				t.Fatal("baseline CRI-O identity", openShift, ready, e)
+			}
+			if openShift && !strings.HasSuffix(rollout.ImageID, "@sha256:"+strings.Repeat("d", 64)) {
+				t.Fatal("rollout does not carry the observed CRI-O digest", rollout.ImageID)
+			}
+		})
+	}
+}
