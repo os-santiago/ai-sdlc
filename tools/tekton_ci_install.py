@@ -534,7 +534,9 @@ def plan(platform='kind', runtime_class=None, node_selector=None, pipelines_oper
             'runtimeClass': options['runtime_class'], 'nodeSelector': options['node_selector'],
             'dnsEgress': openshift_manifests.OPENSHIFT_DNS_NAMESPACE + ':' + str(openshift_manifests.OPENSHIFT_DNS_PORT),
             'administratorGroups': list(openshift_admin_groups(options['admin_groups'])),
-            'extraAdministratorGroups': list(extra_admin_groups(options['admin_groups'])), 'pipelinesOperatorUser': options['pipelines_operator_user'],
+            'extraAdministratorGroups': list(extra_admin_groups(options['admin_groups'])),
+            **({'administratorGroupWarning': ADMIN_GROUP_WARNING} if extra_admin_groups(options['admin_groups']) else {}),
+            'pipelinesOperatorUser': options['pipelines_operator_user'],
             'tektonConfigPatch': openshift_tekton_config_patch(config), 'tektonConfigWarning': TEKTON_CONFIG_WARNING,
             'installer': './install.sh local --platform openshift --tekton-ci applies this rendering after '
                          'openshift_pipelines_preflight passes; it never installs or reconfigures the operator unless '
@@ -548,7 +550,7 @@ def openshift_options(runtime_class=None, node_selector=None, pipelines_operator
             'node_selector': {} if node_selector is None else node_selector,
             'pipelines_operator_user': OPENSHIFT_PIPELINES_OPERATOR_USER if pipelines_operator_user is None
             else pipelines_operator_user,
-            'admin_groups': list(DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS) if admin_groups is None else admin_groups}
+            'admin_groups': list(DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS) if admin_groups is None else list(extra_admin_groups(admin_groups))}
 
 
 CI_PLACEMENT = "nodeSelector == {'ai-sdlc.io/ci-node': 'true'}"
@@ -649,9 +651,17 @@ OPENSHIFT_ADMIN_GROUPS = KIND_ADMIN_GROUPS + ('system:cluster-admins',)
 # An identity-provider user who is cluster-admin through a ClusterRoleBinding
 # carries none of those groups (only system:authenticated[:oauth] and its
 # Group objects), and no Group can be named system:cluster-admins (#1170):
-# the OpenShift rendering also exempts these Group objects (--admin-group;
-# ./install.sh openshift up creates and fills the default one).
-DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS = ('ai-sdlc-admins',)
+# the OpenShift rendering can also exempt Group objects (--admin-group). None
+# by default: whoever can write a named Group (or an identity provider that
+# syncs it) becomes a CI administrator, so only an explicit selection adds
+# one; ./install.sh openshift up selects the Group it owns (UP_ADMIN_GROUP).
+DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS = ()
+UP_ADMIN_GROUP = 'ai-sdlc-admins'
+ADMIN_GROUP_WARNING = ('Every member of the extra administrator group(s) is a Tekton CI administrator for the ai-sdlc-ci '
+                       'admission policies: whoever can create or update groups.user.openshift.io objects of that name, '
+                       'an identity provider whose group claims sync into Group objects, or (with external OIDC) a token '
+                       'group claim of that name, can grant it. RBAC still applies '
+                       '(docs/operations/openshift.md#administrator-group)')
 MAX_EXTRA_ADMIN_GROUPS = 8
 # A conservative OpenShift Group name: no ':' (so never a system group), no
 # quote, backslash or space that could reach a CEL string.
@@ -711,7 +721,7 @@ def openshift_ci_files(files, runtime_class=DEFAULT_RUNTIME_CLASS, node_selector
       default, as a sandbox class places its pods through its own
       scheduling) and no tolerations, instead of kind's CI-worker placement;
     - system:cluster-admins counts as a cluster administrator group, and so
-      does each admin_groups Group (default ai-sdlc-admins, #1170);
+      does each admin_groups Group (none by default, #1170);
     - the ConfigMap policies let each of OpenShift's CA bundle publishers
       (OPENSHIFT_CA_BUNDLES, with pipelines_operator_user as the operator)
       write and delete only its own bundle(s).
@@ -1275,9 +1285,9 @@ def whoami(run, kubectl):
     result = run(kubectl + ['auth', 'whoami', '-o', 'json'], capture_output=True, check=False)
     try:
         info = (json.loads(result.stdout or '') if result.returncode == 0 else {}).get('status', {}).get('userInfo') or {}
-    except ValueError:
-        info = {}
-    username, groups = info.get('username'), info.get('groups') or []
+        username, groups = info.get('username'), info.get('groups') or []
+    except (ValueError, AttributeError, TypeError):
+        username, groups = None, []
     if not isinstance(username, str) or not username or not isinstance(groups, list):
         raise ValueError('Cannot read the installing identity with kubectl auth whoami (SelfSubjectReview); '
                          'nothing was changed')
@@ -1295,13 +1305,13 @@ def require_admin_identity(run, kubectl, admin_groups=None):
     covered = sorted(set(groups) & set(administrators))
     if not covered:
         extra = extra_admin_groups(admin_groups)
-        group = extra[0] if extra else DEFAULT_OPENSHIFT_EXTRA_ADMIN_GROUPS[0]
+        group = extra[0] if extra else UP_ADMIN_GROUP
         raise ValueError('The installing identity ' + json.dumps(username) + ' is in none of the administrator groups the '
                          'Tekton CI admission policies exempt (' + ', '.join(administrators) + '), so they would deny the '
                          "installer's own writes. Nothing was changed. Add the user to an administrator Group, for "
                          'example: oc adm groups new ' + group + ' ' + username + ' (or oc adm groups add-users ' + group
-                         + ' ' + username + '), select an existing Group with --admin-group, or run ./install.sh '
-                         'openshift up, which creates the Group (docs/operations/openshift.md#administrator-group)')
+                         + ' ' + username + ') and select it with --admin-group ' + group + ', or run ./install.sh '
+                         'openshift up, which creates and selects its own Group (docs/operations/openshift.md#administrator-group)')
     return {'username': username, 'administratorGroups': covered}
 
 
@@ -1347,7 +1357,7 @@ def main(argv=None):
                         help='node label the CI run template may select; openshift only (repeat; default none)')
     parser.add_argument('--pipelines-operator-user', help='OpenShift Pipelines operator service account user; openshift only')
     parser.add_argument('--admin-group', action='append', metavar='NAME',
-                        help='extra OpenShift Group exempted as administrator; openshift only (repeat; default ai-sdlc-admins)')
+                        help='extra OpenShift Group exempted as administrator; openshift only (repeat; default none)')
     args = parser.parse_args(argv)
     try:
         selector = parse_node_selector(args.node_selector)

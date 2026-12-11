@@ -124,7 +124,7 @@
     "admins": {
       "type": "object",
       "additionalProperties": false,
-      "description": "With install.tektonCI: the OpenShift Group the CI admission policies exempt as administrator besides system:masters, kubeadm:cluster-admins and system:cluster-admins (#1170). up creates it (owned) with the installing identity (kubectl auth whoami) and users, passes it to the installer as --admin-group, and down removes it when up created it.",
+      "description": "With install.tektonCI: the OpenShift Group the CI admission policies exempt as administrator besides system:masters, kubeadm:cluster-admins and system:cluster-admins (#1170). up creates it (owned) with the installing identity (kubectl auth whoami) and users, passes it to the installer as --admin-group, and down removes it when up created it. Every member, and whoever can write the Group, is a CI administrator. Two configurations on one cluster need distinct group names.",
       "properties": {
         "group": {
           "type": "string",
@@ -140,6 +140,11 @@
             "maxLength": 253,
             "pattern": "^[A-Za-z0-9]([-A-Za-z0-9@._+]{0,251}[A-Za-z0-9])?$"
           }
+        },
+        "adoptExisting": {
+          "type": "boolean",
+          "default": false,
+          "description": "Select an existing Group that up did not create, unchanged (its members are printed); without it up refuses such a Group."
         }
       }
     },

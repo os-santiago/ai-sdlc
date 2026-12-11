@@ -158,7 +158,19 @@ class FakeCluster:
         if verb == 'create':
             item = json.loads(kwargs['input'])
             self.mutations.append(('create', item['kind'], item['metadata']['name']))
+            if item['kind'] == 'Group':
+                item['metadata'].update(uid='uid-' + item['metadata']['name'], resourceVersion='1')
             self.add(item)
+            return completed()
+        if verb == 'delete' and args[1] == '--raw':
+            name = args[2].rsplit('/', 1)[1]
+            assert args[2] == '/apis/user.openshift.io/v1/groups/' + name and args[3:] == ['-f', '-'], args
+            options = json.loads(kwargs['input'])
+            current = self.find(up.GROUP, name)
+            if current is None or current['metadata'].get('uid') != options['preconditions']['uid']:
+                raise subprocess.CalledProcessError(1, argv, stderr='Conflict: precondition failed')
+            self.mutations.append(('delete', up.GROUP, name))
+            del self.objects[(up.GROUP, '', name)]
             return completed()
         if verb == 'delete':
             resource, name = ALIASES.get(args[1], args[1]), args[2]
@@ -182,7 +194,13 @@ class FakeCluster:
             item = self.find(args[1], args[2])
             patch_body = json.loads(args[args.index('-p') + 1])
             if args[1] == up.GROUP:
-                item.update(patch_body)
+                assert args[args.index('--type') + 1] == 'json'
+                test, change = patch_body
+                if test != {'op': 'test', 'path': '/metadata/resourceVersion', 'value': item['metadata'].get('resourceVersion')}:
+                    return completed('', 1, 'the server rejected our request: test operation failed')
+                assert change['path'] == '/users'
+                item['users'] = change['value']
+                item['metadata']['resourceVersion'] = str(int(item['metadata']['resourceVersion']) + 1)
             else:
                 item['spec'].update(patch_body['spec'])
             return completed()
@@ -1632,7 +1650,7 @@ class AdminGroupTests(Base):
         fake = FakeCluster(pipelines_ready=True)
         fake.groups_from_objects = False  # external OIDC: Group objects are not consulted
         installer = Installer()
-        with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*external OIDC.*--admin-group'):
+        with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*external OIDC.*admins.group'):
             self.up(fake, installer)
         self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
 
@@ -1651,19 +1669,64 @@ class AdminGroupTests(Base):
         self.assertEqual(fake.find(up.GROUP, 'platform-admins')['users'], ['alice', 'carol'])
         self.assertEqual(report['adminGroup']['action'], 'members-added')
 
-    def test_a_group_up_did_not_create_is_never_changed(self):
+    def test_a_group_up_did_not_create_is_refused_unless_adopted_and_never_changed(self):
         fake = FakeCluster(pipelines_ready=True)
-        fake.add({'kind': 'Group', 'metadata': {'name': 'ai-sdlc-admins'}, 'users': ['someone']})
+        fake.add({'kind': 'Group', 'metadata': {'name': 'ai-sdlc-admins', 'uid': 'foreign'}, 'users': ['someone', 'alice']})
         installer = Installer()
-        with self.assertRaisesRegex(ValueError, 'up did not create it and "alice" is not a member.*Nothing was changed'):
+        with self.assertRaisesRegex(ValueError, r'up did not create it \(members: someone, alice\).*Nothing was changed'
+                                                r'.*admins.adoptExisting'):
             self.up(fake, installer)
         self.assertEqual(fake.mutations, [])
         self.assertEqual([c[0] for c in installer.calls], ['plan'])
-        fake.find(up.GROUP, 'ai-sdlc-admins')['users'].append('alice')
-        _, _, report = self.up(fake)
-        self.assertEqual(report['adminGroup']['present'], 'not created by up: never changed')
+        # Adopted but without the installing user: still refused.
+        fake.find(up.GROUP, 'ai-sdlc-admins')['users'] = ['someone']
+        with self.assertRaisesRegex(ValueError, 'adopted, never changed by up.*does not list "alice"'):
+            self.up(fake, admins={'adoptExisting': True})
         self.assertEqual(fake.mutations, [])
+        fake.find(up.GROUP, 'ai-sdlc-admins')['users'].append('alice')
+        _, _, report = self.up(fake, admins={'adoptExisting': True, 'users': ['carol']})
+        self.assertEqual(report['adminGroup']['action'], 'adopted')
+        self.assertEqual(report['adminGroup']['adoptedMembers'], ['someone', 'alice'])
+        self.assertIn('WARNING: Group ai-sdlc-admins was not created by up', self.stderr)
+        self.assertIn('someone, alice', self.stderr)
+        self.assertEqual(fake.mutations, [], 'an adopted Group is never changed (admins.users not added)')
         self.assertEqual(fake.find(up.GROUP, 'ai-sdlc-admins')['users'], ['someone', 'alice'])
+        # down never deletes it.
+        code, out = self.main(['down', '--config', str(self.write(admins={'adoptExisting': True})), '--plan'], fake)
+        self.assertEqual(json.loads(out)['adminGroups'], [])
+
+    def test_member_add_is_guarded_by_the_resource_version(self):
+        fake, _, _ = self.up()
+        group = fake.find(up.GROUP, 'ai-sdlc-admins')
+        # Someone adds a member after up planned: the patch re-reads first,
+        # so the concurrent member is kept.
+        original = up.plan_admin_group
+
+        def plan_then_concurrent_add(cluster, config, cluster_uid):
+            planned = original(cluster, config, cluster_uid)
+            group['users'].append('dave')
+            group['metadata']['resourceVersion'] = '7'
+            return planned
+
+        with patch.object(up, 'plan_admin_group', plan_then_concurrent_add):
+            _, _, report = self.up(fake, admins={'users': ['carol']})
+        self.assertEqual(group['users'], ['alice', 'dave', 'carol'])
+        patches = [c for c in fake.calls if 'patch' in c]
+        self.assertEqual(json.loads(patches[-1][patches[-1].index('-p') + 1])[0],
+                         {'op': 'test', 'path': '/metadata/resourceVersion', 'value': '7'})
+        # A change between the re-read and the patch fails the test operation.
+        real_get = up.Cluster.get
+
+        def stale_get(cluster, resource, name=None, *args, **kwargs):
+            item = real_get(cluster, resource, name, *args, **kwargs)
+            if resource == up.GROUP and name and item:
+                item = copy.deepcopy(item)
+                item['metadata']['resourceVersion'] = 'stale'
+            return item
+
+        with patch.object(up.Cluster, 'get', stale_get), self.assertRaisesRegex(ValueError, 'nothing was overwritten'):
+            self.up(fake, admins={'users': ['carol', 'erin']})
+        self.assertNotIn('erin', group['users'])
 
     def test_built_in_administrators_and_identities_that_cannot_be_members(self):
         fake = FakeCluster(pipelines_ready=True)
@@ -1671,6 +1734,7 @@ class AdminGroupTests(Base):
         _, _, report = self.up(fake)
         self.assertEqual(fake.find(up.GROUP, 'ai-sdlc-admins')['users'], [], 'kube:admin cannot be a Group member')
         self.assertEqual(report['adminGroup']['administratorGroups'], ['system:cluster-admins'])
+        self.assertIn('treat write access to it like cluster-admin', report['adminGroup']['note'])
         fake = FakeCluster(pipelines_ready=True)
         fake.username = 'system:serviceaccount:ops:installer'
         with self.assertRaisesRegex(ValueError, 'cannot be a Group member.*Nothing was changed'):
@@ -1688,7 +1752,8 @@ class AdminGroupTests(Base):
                  ({'admins': {'group': "x' || true"}}, 'admins.group'),
                  ({'admins': {'users': ['a:b']}}, 'admins.users'),
                  ({'admins': {'users': ['a', 'a']}}, 'must not repeat'),
-                 ({'admins': {'other': 1}}, 'admins'))
+                 ({'admins': {'other': 1}}, 'admins'),
+                 ({'admins': {'adoptExisting': 'yes'}}, 'admins.adoptExisting'))
         import jsonschema
         schema = json.loads(up.SCHEMA.read_text())
         for changes, message in cases:
@@ -1700,7 +1765,7 @@ class AdminGroupTests(Base):
         for changes, _ in cases:
             with self.subTest(schema=changes), self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(dict(json.loads(EXAMPLE.read_text()), **changes), schema)
-        self.assertEqual(set(schema['properties']['admins']['properties']), {'group', 'users'})
+        self.assertEqual(set(schema['properties']['admins']['properties']), {'group', 'users', 'adoptExisting'})
 
     def test_up_plan_shows_the_group_step(self):
         code, out = self.main(['up', '--plan', '--config', str(self.write(admins={'users': ['bob']}))], FakeCluster())
@@ -1708,6 +1773,8 @@ class AdminGroupTests(Base):
         step = next(s for s in json.loads(out)['steps'] if s['step'] == 'admin-group')
         self.assertEqual(step['createIfAbsent'][0]['users'], ['INSTALLING_USER', 'bob'])
         self.assertEqual(step['administratorGroups'][-1], 'ai-sdlc-admins')
+        self.assertIn('groups.user.openshift.io', step['warning'])
+        self.assertNotIn('adoptExisting', step)
         installer = next(s for s in json.loads(out)['steps'] if s['step'] == 'installer')
         self.assertIn('--admin-group', installer['run'])
 
@@ -1716,12 +1783,29 @@ class AdminGroupTests(Base):
         fake.add({'kind': 'Group', 'metadata': {'name': 'other-admins', 'labels': {up.UP_LABEL: up.UP_LABEL_VALUE},
                                                 'annotations': {up.OWNER_ANNOTATION: 'other-cluster'}}, 'users': ['x']})
         code, out = self.main(['down', '--config', str(self.write()), '--plan'], fake)
-        self.assertEqual(json.loads(out)['adminGroups'], [{'resource': up.GROUP, 'name': 'ai-sdlc-admins'}])
-        code, _ = self.main(['down', '--config', str(self.write()), '--yes'], fake)
+        self.assertEqual(json.loads(out)['adminGroups'], [{'resource': up.GROUP, 'name': 'ai-sdlc-admins',
+                                                           'uid': 'uid-ai-sdlc-admins'}])
+        code, out = self.main(['down', '--config', str(self.write()), '--yes'], fake)
         self.assertEqual(code, 0)
         self.assertEqual(fake.mutations[-1], ('delete', up.GROUP, 'ai-sdlc-admins'))
+        delete = next(c for c in fake.calls if '--raw' in c)
+        self.assertEqual(delete[-4:], ['delete', '--raw', '/apis/user.openshift.io/v1/groups/ai-sdlc-admins', '-f', '-'][-4:])
         self.assertIsNone(fake.find(up.GROUP, 'ai-sdlc-admins'))
         self.assertIsNotNone(fake.find(up.GROUP, 'other-admins'))
+
+    def test_down_keeps_a_group_that_changed_since_the_plan(self):
+        fake, _, _ = self.up()
+        self.record()
+        plan = up.plan_down(up.load(self.write()), up.Cluster(up.load(self.write()), {'kubectl': 'kubectl', 'helm': 'helm'},
+                                                              fake, fake.sleep, fake.clock))
+        # Recreated under the same name (another uid) between plan and delete.
+        fake.find(up.GROUP, 'ai-sdlc-admins')['metadata']['uid'] = 'recreated'
+        cluster = up.Cluster(up.load(self.write()), {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock)
+        with patch.object(up.tekton_ci_install, 'observe_openshift', fake.observe), redirect_stderr(io.StringIO()):
+            result = up.down(up.load(self.write()), cluster, plan)
+        self.assertIn('kept', result['adminGroupResults']['ai-sdlc-admins'])
+        self.assertIsNotNone(fake.find(up.GROUP, 'ai-sdlc-admins'))
+        self.assertNotIn(('delete', up.GROUP, 'ai-sdlc-admins'), fake.mutations)
 
 
 if __name__ == '__main__':

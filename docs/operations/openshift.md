@@ -83,9 +83,10 @@ Three optional blocks complete the file:
 
 With `install.tektonCI`, up also creates the administrator Group the CI
 admission policies exempt (`admins.group`, default `ai-sdlc-admins`) and
-puts the installing user and any `admins.users` in it
-([administrator group](#administrator-group)). `down` removes the Group
-when up created it.
+puts the installing user and any `admins.users` in it. Every member is a CI
+administrator. A Group that up did not create needs `admins.adoptExisting`.
+`down` removes the Group when up created it
+([administrator group](#administrator-group)).
 
 The installer options of the documented demo (the kind evaluation's
 repository manager, dependency overlay and cache, generator tools and
@@ -850,9 +851,9 @@ Compared with kind, the OpenShift rendering changes only the following:
   - The run template may carry only the configured node selector
     (`--node-selector KEY=VALUE`, none by default, because a sandbox class
     places its pods through its own scheduling) and no tolerations.
-  - `system:cluster-admins` and the [administrator Group](#administrator-group)
-    (`--admin-group`, `ai-sdlc-admins` by default) count as administrator
-    groups, besides kind's `system:masters` and `kubeadm:cluster-admins`.
+  - `system:cluster-admins` and any explicitly selected
+    [administrator Group](#administrator-group) (`--admin-group`; up selects
+    `ai-sdlc-admins`) count as administrator groups, besides kind's `system:masters` and `kubeadm:cluster-admins`.
     The CEL rules see only group membership: a user who is cluster-admin
     through a ClusterRoleBinding, but in none of these groups, is not
     treated as an administrator. Such a user can't run the
@@ -885,42 +886,88 @@ can be named that (Group names cannot contain `:`). The CI admission
 policies would deny that administrator, including the installer's own
 writes into `ai-sdlc-ci`, such as the Maven settings ConfigMap (#1170).
 
-The OpenShift rendering therefore also exempts an administrator Group:
+The OpenShift rendering can therefore also exempt administrator Group(s).
 
-- `--admin-group NAME` (repeatable, up to 8, OpenShift with `--tekton-ci`
-  only) names the Group(s). The names replace the default `ai-sdlc-admins`.
-  A name is up to 63 letters, digits, `-`, `_` or `.`, starting and ending
-  with a letter or digit. It is checked before it reaches a CEL expression.
-- The plan prints every exempt group (`tektonCI.administratorGroups`).
-- Before any change, `local` reads the installing identity
-  (`kubectl auth whoami`). It refuses, naming the remedy, unless one of
-  the identity's groups is exempt:
+> **Security: who becomes a CI administrator.** For these admission
+> policies, every member of a selected Group is a CI administrator. That
+> includes members added later. So the following people and systems can
+> grant CI administration:
+>
+> - anyone who can create or update `groups.user.openshift.io` objects with
+>   that name;
+> - an identity provider whose group claims sync into Group objects (for
+>   example LDAP group sync, or OAuth `mappingMethod` group sync);
+> - with external OIDC authentication, anyone who controls a token's groups
+>   claim of that name.
+>
+> Treat write access to the Group like cluster-admin. RBAC still applies:
+> the exemption only lifts the ai-sdlc CI policies and grants no API
+> permission. The installer and up print this warning
+> (`tektonCI.administratorGroupWarning`, and the `admin-group` step's
+> `warning`) whenever a Group is selected.
+
+- **Direct installer.** `./install.sh local` exempts no extra Group by
+  default, only `system:masters`, `kubeadm:cluster-admins` and
+  `system:cluster-admins`.
+  - `--admin-group NAME` (repeatable, up to 8, OpenShift with `--tekton-ci`
+    only) selects Group(s) explicitly.
+  - A name is up to 63 letters, digits, `-`, `_` or `.`, starting and
+    ending with a letter or digit. It is checked before it reaches a CEL
+    expression.
+  - The plan prints every exempt group (`tektonCI.administratorGroups`).
+- **Identity preflight.** Before any change, `local` reads the installing
+  identity (`kubectl auth whoami`). It refuses, naming the remedy, unless
+  one of the identity's groups is exempt:
 
   ```bash
-  oc adm groups new ai-sdlc-admins "$(oc whoami)"   # or: oc adm groups add-users ai-sdlc-admins USER
+  oc adm groups new ai-sdlc-admins "$(oc whoami)"   # then: --admin-group ai-sdlc-admins
   ```
 
-- `./install.sh openshift up` does this for you when `install.tektonCI` is
-  set. It creates the Group `admins.group` (default `ai-sdlc-admins`) with
-  the installing user and any `admins.users`, labelled and annotated as
-  up-owned like its other objects. It does this right before the installer
-  and then waits, for up to 120 seconds, until the API server reports the
-  membership. Whether the identity can be covered is checked before any
-  change. An existing Group that up did not create is never changed: up
-  refuses unless the user is already a member. On a rerun, up adds the
-  missing members to the Group it owns. `down` removes that Group last,
-  and only when this configuration's up created it.
+- **`./install.sh openshift up`** handles the Group when `install.tektonCI`
+  is set. It is the only path that passes `--admin-group` (its
+  `admins.group`, default `ai-sdlc-admins`).
+  - **Check first.** Before any change, up checks that the identity can be
+    covered.
+  - **Create.** Right before the installer, up creates the Group with the
+    installing user and any `admins.users`. The Group is labelled and
+    annotated as up-owned, like up's other objects.
+  - **Wait.** Up then waits up to 120 seconds until the API server reports
+    the membership.
+  - **Rerun.** Up adds missing members to the Group it owns with a JSON
+    patch. The patch carries a `test` of the `resourceVersion` it re-read
+    just before, so a concurrent change fails the patch instead of being
+    overwritten.
+  - **Existing Group up did not create.** Up refuses it and lists its
+    members, unless `admins.adoptExisting` is `true`. An adopted Group is
+    used unchanged: up adds no member, the report and stderr list its
+    current members in a warning, and up still refuses if the installing
+    user is not a member.
+  - **Teardown.** `down` deletes only a Group this configuration's up
+    created. It deletes the Group last, after re-reading its ownership,
+    with a `uid` precondition, so a Group recreated since the plan is kept.
+  - **Two configurations on one cluster.** Each needs its own
+    `admins.group`. Ownership is per configuration (cluster name), so the
+    second configuration would see the first one's Group as not created by
+    up.
 
   ```json
-  "admins": {"group": "ai-sdlc-admins", "users": ["second-admin"]}
+  "admins": {"group": "ai-sdlc-admins", "users": ["second-admin"], "adoptExisting": false}
   ```
 
-  User names containing `:` (such as `kube:admin`) can't be Group members;
-  they are already covered by `system:cluster-admins` or `system:masters`.
+  User names containing `:` or `/` can't be Group members.
+  - **Built-in groups.** If such an identity (`kube:admin`, `system:admin`)
+    is in `system:cluster-admins` or `system:masters`, it is already
+    covered. Up still creates the Group, without that user, possibly empty.
+    The empty Group still matters: adding a member to it is
+    admin-equivalent membership control, so keep write access to it as
+    narrow as cluster-admin. Up's report adds a note when the Group it
+    created is empty.
+  - **No built-in group.** Without one of these groups, such an identity
+    is refused before any change.
+
   With external OIDC authentication (no OpenShift OAuth server), the API
-  server does not consult Group objects. In that case up times out naming
-  this. Select a group from the token's groups claim with `admins.group` or
-  `--admin-group` instead.
+  server does not consult Group objects. Up then times out and says so.
+  Select a group from the token's groups claim with `admins.group` instead.
 
 Every rewrite expects an exact number of matches in the committed manifests
 and refuses anything else. A manifest change that the rewrite does not

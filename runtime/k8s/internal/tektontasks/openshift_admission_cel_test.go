@@ -4,7 +4,7 @@ import "testing"
 
 // The ai-sdlc-ci admission policies as tools/tekton_ci_install.py renders
 // them for OpenShift (openshift_ci_files, runtime class kata, no node
-// selector). tools/test_tekton_ci_install.py keeps this fixture equal to the
+// selector, administrator group ai-sdlc-admins as openshift up selects it). tools/test_tekton_ci_install.py keeps this fixture equal to the
 // current rendering; here every rendered expression must compile in the API
 // server's CEL environment and keep its verdicts.
 const openshiftPolicies = "testdata/openshift-admission-policy.yaml"
@@ -94,7 +94,7 @@ func TestOpenShiftCIAdmissionPoliciesExemptEachCABundlePublisherForItsOwnBundle(
 }
 
 // An identity-provider cluster-admin carries only system:authenticated and
-// its Group objects (#1170): the default administrator Group ai-sdlc-admins
+// its Group objects (#1170): a selected administrator Group (ai-sdlc-admins)
 // is exempt wherever the built-in administrator groups are, and nobody else.
 func TestOpenShiftCIAdmissionPoliciesExemptTheAdministratorGroup(t *testing.T) {
 	policies := loadPolicyFile(t, openshiftPolicies)
