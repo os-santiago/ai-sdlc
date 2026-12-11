@@ -70,9 +70,11 @@ Three optional blocks complete the file:
   `ai_sdlc_production_namespace`) for `production.yml`. With `route` and
   `install.flowConsole`, but without `install.productionUrl`, up passes the
   console's `--production-url` from the production Route that a router
-  admitted. It uses `linkModule`, or else the first Route by name. On the
-  first up, before the role has run, no Route exists yet: up reports that
-  and links nothing, so rerun up after the role.
+  admitted, if that Route has the role's shape
+  ([flow console route](#flow-console-route)). With several module Routes
+  it requires `linkModule` and otherwise links nothing. On the first up,
+  before the role has run, no Route exists yet: up reports that and links
+  nothing, so rerun up after the role.
 - `storage` passes `--storage-class` and `--shared-storage-class`
   ([storage.md](storage.md)). Set them at the first install: claims cannot
   change class.
@@ -979,10 +981,25 @@ and kind and Konflux refuse the flags. The cookie Secret is passed by name
 only: the installer never creates, reads or prints it. Without
 `--console-route-api-cidr`, the proxy egress uses `candidate.apiServerCIDRs`
 (candidate and verification profiles). With the other profiles, `local` reads
-the API endpoint addresses as it does for the candidate. `plan` reads no
-cluster, so it renders with a TEST-NET-1 placeholder for them. With
+the addresses the same way the candidate does: the `kubernetes` Service IP
+(as a /32, which never matches after DNAT but does no harm) plus its endpoint
+addresses. `plan` reads no cluster, so it renders with a TEST-NET-1
+placeholder for them; that placeholder never reaches `local`. With
 `route.enabled` false (the default), and on kind, the chart renders byte for
 byte as before.
+
+The Route is part of the Helm release: rerunning `./install.sh local` (or
+`openshift up` with a file without `console.route`) without `--console-route`
+removes the Route and the proxy, and the console is then reached by
+port-forward again.
+
+`openshift up` links the console to a production Route only when it has the
+production role's shape: named after its module, targeting the Service of
+the same name, labelled `app.kubernetes.io/part-of: ai-sdlc`, and, with
+`production.appsDomain`, on `<module>-<namespace>.<appsDomain>`. Other
+Routes, including malformed ones, are listed under `skipped` with a reason
+and never stop up or status. With several module Routes, set
+`production.linkModule`; up does not choose one by name.
 
 Validation so far: chart renders and their unit tests
 (`tools/test_helm.py`: Route, TLS, proxy and access review, NetworkPolicy,

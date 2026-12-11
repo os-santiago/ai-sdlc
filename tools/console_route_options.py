@@ -33,7 +33,7 @@ def add_arguments(parser):
     parser.add_argument('--console-route-cookie-secret', help='Name of the administrator-created Secret with key session_secret in ai-sdlc-runtime (default ai-sdlc-flow-console-proxy); referenced by name only, never created or read')
     parser.add_argument('--console-route-host', help='Route host (default: router-assigned)')
     parser.add_argument('--console-route-oauth-cidr', action='append', help='Network the OAuth server\'s route host resolves to, for the proxy egress on 443 (repeatable, 1 to 8, prefix 1 to 32; required with --console-route)')
-    parser.add_argument('--console-route-api-cidr', action='append', help='Kubernetes API endpoint address network for the proxy egress (repeatable, up to 8; default: candidate.apiServerCIDRs, or the API endpoints local reads)')
+    parser.add_argument('--console-route-api-cidr', action='append', help='Kubernetes API endpoint address network for the proxy egress (repeatable, up to 8; default: candidate.apiServerCIDRs, or the kubernetes Service IP and endpoint addresses local reads)')
     parser.add_argument('--console-route-cookie-expire-hours', type=int, help='Console session lifetime in hours (1 to 24, default 8)')
 
 
@@ -108,6 +108,20 @@ def chart_values(route, api_cidrs=None):
     if 'apiServerCIDRs' not in values and api_cidrs:
         values['apiServerCIDRs'] = list(api_cidrs)
     return {'route': values}
+
+
+def local_values(route, values, read_api_cidrs):
+    """console.route values of ./install.sh local. The proxy egress to the
+    Kubernetes API, in order: --console-route-api-cidr when given; else
+    nothing, so the chart uses candidate.apiServerCIDRs (candidate and
+    verification); else read_api_cidrs(), the addresses local reads from the
+    cluster (the kubernetes Service IP and its endpoints, as for the
+    candidate). Never the plan's placeholder."""
+    if route is None:
+        return {}
+    if 'apiServerCIDRs' in route or (values.get('candidate') or {}).get('apiServerCIDRs'):
+        return chart_values(route)
+    return chart_values(route, read_api_cidrs())
 
 
 def report(route):

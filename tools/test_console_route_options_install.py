@@ -71,6 +71,47 @@ class OptionTests(unittest.TestCase):
                 options.validate(case, ROOT)
 
 
+class LocalApiCidrTests(unittest.TestCase):
+    """./install.sh local: which API networks the proxy egress gets."""
+
+    def read(self):
+        self.reads += 1
+        return ['172.30.0.1/32', '10.0.0.10/32']
+
+    def setUp(self):
+        self.reads = 0
+
+    def test_candidate_api_cidrs_win_without_a_read(self):
+        values = options.local_values(options.validate(args(), ROOT), {'candidate': {'apiServerCIDRs': ['10.0.0.5/32']}},
+                                      self.read)
+        self.assertNotIn('apiServerCIDRs', values['route'])  # the chart falls back to candidate.apiServerCIDRs
+        self.assertEqual(self.reads, 0)
+
+    def test_an_explicit_list_is_kept_without_a_read(self):
+        route = options.validate(args(console_route_api_cidr=['10.0.0.11/32']), ROOT)
+        for public in ({}, {'candidate': {'apiServerCIDRs': ['10.0.0.5/32']}}):
+            self.assertEqual(options.local_values(route, public, self.read)['route']['apiServerCIDRs'], ['10.0.0.11/32'])
+        self.assertEqual(self.reads, 0)
+
+    def test_otherwise_the_endpoints_are_read(self):
+        for public in ({}, {'candidate': {}}, {'candidate': {'apiServerCIDRs': []}}):
+            values = options.local_values(options.validate(args(), ROOT), public, self.read)
+            self.assertEqual(values['route']['apiServerCIDRs'], ['172.30.0.1/32', '10.0.0.10/32'])
+        self.assertEqual(self.reads, 3)
+        self.assertEqual(options.local_values(None, {}, self.read), {})
+
+    def test_the_preview_placeholder_never_reaches_local_values(self):
+        route = options.validate(args(), ROOT)
+        for public in ({}, {'candidate': {'apiServerCIDRs': ['10.0.0.5/32']}}):
+            self.assertNotIn(options.PREVIEW_API_CIDR, json.dumps(options.local_values(route, public, self.read)))
+        # In the installer, the placeholder is used only by the plan preview,
+        # and local takes its route values from local_values.
+        source = (ROOT / 'tools/install.py').read_text()
+        preview_end = source.index('json.dump(preview_values, preview)')
+        self.assertEqual(source.find('PREVIEW_API_CIDR', preview_end), -1)
+        self.assertIn("public_values['console'].update(console_route_options.local_values(", source[preview_end:])
+
+
 def completed(stdout=''):
     return subprocess.CompletedProcess([], 0, stdout, '')
 

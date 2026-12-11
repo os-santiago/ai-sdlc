@@ -1019,9 +1019,8 @@ class RouteUpTests(Base):
         fake, installer = registry_cluster(), Installer()
         fake.add(route('ai-sdlc-flow-console', 'ai-sdlc-runtime', 'console.apps.example.net', 'ai-sdlc-flow-console'),
                  resource='routes.route.openshift.io')
-        for name in ('rest-villains', 'rest-heroes'):
-            fake.add(route(name, 'ai-sdlc-production', name + '-ai-sdlc-production.apps.example.net', name, part_of=True),
-                     resource='routes.route.openshift.io')
+        fake.add(route('rest-heroes', 'ai-sdlc-production', 'rest-heroes-ai-sdlc-production.apps.example.net', 'rest-heroes',
+                       part_of=True), resource='routes.route.openshift.io')
         fake.add(route('not-ours', 'ai-sdlc-production', 'x.apps.example.net', 'x'), resource='routes.route.openshift.io')
         code, out = self.main(['up', '--config', str(self.write(console=CONSOLE))], fake, installer)
         self.assertEqual(code, 0)
@@ -1030,8 +1029,64 @@ class RouteUpTests(Base):
         self.assertNotIn('--production-url', installer.calls[0], 'the plan validates the file as written')
         report = json.loads(out)
         self.assertEqual(report['console'], {'url': 'https://console.apps.example.net/'})
-        self.assertEqual([r['name'] for r in report['production']['routes']], ['rest-heroes', 'rest-villains'])
+        self.assertEqual([r['name'] for r in report['production']['routes']], ['rest-heroes'])
         self.assertEqual(report['production']['consoleLink']['source'], 'route')
+
+    def test_several_modules_without_link_module_link_nothing(self):
+        fake, installer = registry_cluster(), Installer()
+        for name in ('rest-villains', 'rest-heroes'):
+            fake.add(route(name, 'ai-sdlc-production', name + '.apps.example.net', name, part_of=True),
+                     resource='routes.route.openshift.io')
+        code, out = self.main(['up', '--config', str(self.write())], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertNotIn('--production-url', installer.calls[-1])
+        link = json.loads(out)['production']['consoleLink']
+        self.assertEqual(link['source'], 'none')
+        self.assertIn('set production.linkModule', link['reason'])
+
+    def test_routes_outside_the_role_shape_are_skipped_never_linked_or_fatal(self):
+        fake, installer = registry_cluster(), Installer()
+        routes = [
+            # Labelled, but targets another Service: an editor steering the link.
+            route('rest-heroes', 'ai-sdlc-production', 'evil.example.net', 'phishing', part_of=True),
+            # Malformed: an admitted host that is not a DNS name.
+            route('rest-fights', 'ai-sdlc-production', 'Bad_Host', 'rest-fights', part_of=True),
+            # Not named like a module.
+            route('Weird', 'ai-sdlc-production', 'w.apps.example.net', 'Weird', part_of=True),
+            # Host outside <module>-<namespace>.<appsDomain>.
+            route('rest-villains', 'ai-sdlc-production', 'villains.elsewhere.net', 'rest-villains', part_of=True),
+        ]
+        for item in routes:
+            fake.add(item, resource='routes.route.openshift.io')
+        fake.objects[('routes.route.openshift.io', 'ai-sdlc-production', 'broken')] = {
+            'kind': 'Route', 'metadata': {'name': 'broken', 'namespace': 'ai-sdlc-production',
+                                          'labels': {'app.kubernetes.io/part-of': 'ai-sdlc'}}, 'spec': 'not-an-object'}
+        config = self.write(production={'exposure': 'route', 'appsDomain': 'apps.example.net'})
+        code, out = self.main(['up', '--config', str(config)], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'], 'the installer still runs')
+        self.assertNotIn('--production-url', installer.calls[-1])
+        production = json.loads(out)['production']
+        self.assertEqual(production['routes'], [])
+        self.assertEqual(sorted(s['name'] for s in production['skipped']),
+                         ['Weird', 'broken', 'rest-fights', 'rest-heroes', 'rest-villains'])
+        self.assertIn('rest-heroes', ' '.join(s['reason'] for s in production['skipped']))
+        # The role's own shape on the configured domain is linked.
+        fake.add(route('rest-villains', 'ai-sdlc-production', 'rest-villains-ai-sdlc-production.apps.example.net',
+                       'rest-villains', part_of=True), resource='routes.route.openshift.io')
+        installer = Installer()
+        self.main(['up', '--config', str(config)], fake, installer)
+        local = installer.calls[-1]
+        self.assertEqual(local[local.index('--production-url') + 1],
+                         'https://rest-villains-ai-sdlc-production.apps.example.net/')
+        # status reads the same Routes without failing.
+        self.record()
+        code, out = self.main(['status', '--config', str(config)], fake, Installer())
+        self.assertEqual(len(json.loads(out)['production']['skipped']), 4)
+        # Without an apps domain, an unusable admitted host is skipped too.
+        code, out = self.main(['status', '--config', str(self.write(production={'exposure': 'route'}))], fake, Installer())
+        reasons = {s['name']: s['reason'] for s in json.loads(out)['production']['skipped']}
+        self.assertIn('invalid host', reasons['rest-fights'])
 
     def test_link_module_explicit_url_and_no_route_yet(self):
         fake = registry_cluster()

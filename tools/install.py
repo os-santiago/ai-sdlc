@@ -1728,12 +1728,9 @@ def _main(argv, stack):
         public_values.update(execution_values)
     if console_route is not None:
         # Only with --console-route; the cookie Secret is named, never read.
-        # Without candidate.apiServerCIDRs (maintenance, shadow) and without
-        # --console-route-api-cidr, the proxy egress uses the API endpoints.
         import candidate_install
-        public_values['console'].update(console_route_options.chart_values(
-            console_route, None if public_values.get('candidate', {}).get('apiServerCIDRs')
-            or 'apiServerCIDRs' in console_route else candidate_install.api_cidrs(kubectl)))
+        public_values['console'].update(console_route_options.local_values(
+            console_route, public_values, lambda: candidate_install.api_cidrs(kubectl)))
     if build_bundle is not None:
         public_values['build'] = build_runtime_install.values(provider, image_lock(args.images), build_bundle, public_values, intake_values)
     def install_tekton_ci():
