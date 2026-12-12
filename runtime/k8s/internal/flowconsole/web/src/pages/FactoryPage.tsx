@@ -21,7 +21,7 @@ import { StationTable } from '../components/factory/StationTable';
 import { dur, pct } from '../format';
 import type { Translate } from '../i18n';
 import type { FactoryDocument } from '../types';
-import { doraTiles, type MetricTile } from '../utils/factory';
+import { doraTiles, hasDoraData, type MetricTile } from '../utils/factory';
 import { windowText } from './OverviewPage';
 
 interface FactoryPageProps {
@@ -62,11 +62,6 @@ function yieldTiles(doc: FactoryDocument, t: Translate): MetricTile[] {
   ];
 }
 
-function hasDoraData(doc: FactoryDocument): boolean {
-  const d = doc.dora;
-  return Boolean(d.deployments || d.productionChanges || d.pendingChanges || d.restored || d.openFailures || d.leadChanges);
-}
-
 export function FactoryPage({ doc, failed, t }: FactoryPageProps) {
   return (
     <PageSection>
@@ -94,7 +89,7 @@ export function FactoryPage({ doc, failed, t }: FactoryPageProps) {
             </CardBody>
           </Card>
         </GridItem>
-        {hasDoraData(doc) && (
+        {hasDoraData(doc.dora) && (
           <GridItem span={12}>
             <Card>
               <CardTitle component="h2">{t('fx.dora.title')}</CardTitle>

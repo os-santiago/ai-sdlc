@@ -57,6 +57,10 @@ export interface MetricTile {
   help: string;
 }
 
+export function hasDoraData(d: Partial<FactoryDORA>): boolean {
+  return Boolean(d.deployments || d.productionChanges || d.pendingChanges || d.restored || d.openFailures || d.leadChanges || d.drills);
+}
+
 export function doraTiles(d: Partial<FactoryDORA>, t: Translate): MetricTile[] {
   const tiles: MetricTile[] = [];
   const days = Math.round((d.windowDays || 0) * 10) / 10;

@@ -8,7 +8,7 @@ import {
   DescriptionListTerm,
   Label
 } from '@patternfly/react-core';
-import { ExpandableRowContent, Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
+import { CollapseColumn, ExpandableRowContent, Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
 import { useState, type ReactNode } from 'react';
 import { dur, stamp } from '../../format';
 import type { Translate } from '../../i18n';
@@ -148,20 +148,20 @@ export function FlowList({ flows, totalFlows, t }: FlowListProps) {
                 <Th width={30}>{t('fx.col.progress')}</Th>
               </Tr>
             </Thead>
-            {shown.map((flow, rowIndex) => {
+            {shown.map((flow) => {
               const state = outcome(flow, t);
               const isOpen = expanded.has(flow.lane);
               return (
                 <Tbody key={flow.lane} isExpanded={isOpen}>
                   <Tr isContentExpanded={isOpen}>
-                    <Td
-                      expand={{
-                        rowIndex,
-                        isExpanded: isOpen,
-                        onToggle: () => toggle(flow.lane),
-                        expandId: 'flow-expand'
-                      }}
-                    />
+                    <Td className="pf-v6-c-table__toggle">
+                      <CollapseColumn
+                        isOpen={isOpen}
+                        onToggle={() => toggle(flow.lane)}
+                        variant="compact"
+                        aria-label={t('fx.flows.expand.flow', { flow: flow.lane })}
+                      />
+                    </Td>
                     <Td dataLabel={t('fx.col.flow')} modifier="nowrap">
                       <span className="aisf-flow-name" title={flow.lane}>{laneName(flow.lane, flow.issue)}</span>
                     </Td>

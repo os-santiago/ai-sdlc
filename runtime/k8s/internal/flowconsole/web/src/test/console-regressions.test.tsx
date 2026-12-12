@@ -88,7 +88,9 @@ describe('console regression rendering', () => {
       <StationTable stations={[station('generation', 100, 0), station('merge', 0, 0)]} t={en} />
     );
     expect(html).toContain('100%');
-    expect(html).toContain('0%');
+    const mergeRow = html.match(/<tr>.*?<\/tr>/gs)?.find((row) => row.includes('Merge')) || '';
+    const mergeCells = mergeRow.match(/<td>.*?<\/td>/gs) || [];
+    expect(mergeCells.at(-1)).toContain('0%');
   });
 
   it('explains a real rollback failure during a drill in the overview', () => {
