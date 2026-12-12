@@ -1332,6 +1332,8 @@ def _main(argv, stack):
                               tekton_ci_install.installer_openshift_options(args)['runtime_class'],
                               kubeconfig=args.kubeconfig, context=args.context)}
                              if tekton_plan and args.platform == 'openshift' else {}),
+                          **({'verifierMCS': openshift_install.VERIFIER_MCS_PLAN}
+                             if args.platform == 'openshift' and args.profile == 'verification' else {}),
                           **({'vulnerabilityIntake': intake_plan} if intake_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
                           # Only with --model-upstream: what local probes
@@ -1886,6 +1888,13 @@ def _main(argv, stack):
                                                                                      contract=False)
     elif previous_repository_manager(state):
         repository_manager_report = {'removed': repository_manager_install.remove(run, kubectl, cluster_uid)}
+    verifier_mcs = None
+    if openshift and args.profile == 'verification':
+        # After the chart (ai-sdlc-verifiers) and Tekton CI (ai-sdlc-ci), and
+        # before the warm fill: the sealed dependency caches are filled in
+        # ai-sdlc-ci and read, read-only, in ai-sdlc-verifiers, which the
+        # pods' distinct SELinux MCS levels would otherwise deny.
+        verifier_mcs = openshift_install.align_verifier_mcs(run, kubectl)
     dependency_cache_warm_report = None
     if dependency_cache_warm_options:
         # Last, once the chart (the verifier's cache sealer), Tekton CI (the
@@ -1929,6 +1938,7 @@ def _main(argv, stack):
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
               **({'dependencyCacheAuto': public_values['dependencyCacheAuto']} if dependency_cache_auto else {}),
               **({'dependencyCacheWarm': dependency_cache_warm_report} if dependency_cache_warm_report else {}),
+              **({'verifierMCS': verifier_mcs} if verifier_mcs else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
