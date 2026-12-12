@@ -1340,7 +1340,11 @@ openshift-image-registry`). After a binding was just created or changed,
 every check must pass three consecutive times, because each kube-apiserver
 has its own RBAC cache. In the same loop, a server-side dry run as the
 service account must be refused by each [guard policy](#guard-policies), by
-name, so the installer never runs before its guards are in effect.
+name, so the installer never runs before its guards are in effect. The
+delegation paths have their own dry runs: a ClusterRoleBinding of
+`ai-sdlc-installer` and a RoleBinding of `ai-sdlc-installer-namespaced` to
+a service account, a Role that grants RoleBinding creation, and a token
+Secret of another account (each one RBAC alone would allow).
 
 **Interruptions.** SIGINT, SIGTERM and SIGHUP end up and down through their
 cleanup: the private directory is removed and the state kubeconfig copy
@@ -1466,7 +1470,7 @@ rest.
 
 #### Guard policies
 
-The bootstrap tier creates three ValidatingAdmissionPolicies with their
+The bootstrap tier creates six ValidatingAdmissionPolicies with their
 bindings (`failurePolicy: Fail`, `validationActions: [Deny]`), before any
 role or binding of the identity. They match only requests whose user name
 is `system:serviceaccount:ai-sdlc-system:ai-sdlc-installer`, so the
@@ -1497,9 +1501,66 @@ removes them after the service account.
   `admin`, `edit`, `view` or another aggregated role) and no
   `aggregationRule`.
 
+The other three close delegation: without them the installer could bind
+what it holds (its own ClusterRole `ai-sdlc-installer` or
+`ai-sdlc-installer-namespaced` above all) to another service account or a
+`system:serviceaccounts:NAMESPACE` group, obtain that account's token (a
+`kubernetes.io/service-account-token` Secret in `ai-sdlc-runtime`, or a pod
+and `pods/exec`) and act as an identity no guard matches.
+
+- `ai-sdlc-installer-guard-role-references` (RoleBinding and
+  ClusterRoleBinding CREATE and UPDATE): the role a binding names must be
+  one the chart binds. A ClusterRoleBinding may name only the chart's
+  ClusterRoles (`ai-sdlc-sandbox-runtime-class`, `ai-sdlc-ci-cache-sealer`,
+  `ai-sdlc-ci-overlay-sealer`); a RoleBinding only one of the chart's Roles
+  (`ai-sdlc-ci-cache-sealer`, `ai-sdlc-ci-overlay-sealer`, `ai-sdlc-delivery-controller`, `ai-sdlc-flow-console-viewer`, `ai-sdlc-generator-tools`, `ai-sdlc-verification-controller`, `execution-controller`, `review-controller`, `verification-controller`)
+  or the platform ClusterRoles `system:openshift:scc:nonroot-v2`, `system:image-builder`, `system:image-puller`.
+  Never `ai-sdlc-installer`, `ai-sdlc-installer-namespaced`,
+  `cluster-admin`, `admin`, `edit` or any other role. The allowlist is a
+  constant of `tools/openshift_installer_identity.py`; a unit test renders
+  the chart for every supported option combination (registry modes, console
+  route, generator tools, dependency refresh, another production
+  namespace) and requires the allowlist to equal the roles its bindings
+  name.
+- `ai-sdlc-installer-guard-role-rules` (Role and ClusterRole CREATE and
+  UPDATE): no rule may grant a wildcard (verb, API group, resource or
+  subresource), `create`, `update`, `patch`, `delete` or `deletecollection`
+  of namespaces, of any `rbac.authorization.k8s.io` or
+  `admissionregistration.k8s.io` resource (with `bind` and `escalate`),
+  any verb on Secrets or `serviceaccounts/token`, changes of
+  PersistentVolumes, or `impersonate`; and no ClusterRole may grant
+  `pods/exec` or `pods/attach` (command execution in every pod of the
+  cluster). A resource stands for its subresources too. The only exempt
+  rule is the chart's own: `get` and `patch` of PersistentVolumes, exactly,
+  in the ClusterRoles `ai-sdlc-ci-cache-sealer` and
+  `ai-sdlc-ci-overlay-sealer`. The chart's controller Roles keep their
+  namespaced `pods/exec`.
+- `ai-sdlc-installer-guard-service-account-tokens` (Secret CREATE and
+  UPDATE): the only `kubernetes.io/service-account-token` Secret the
+  installer may create or change is the chart's
+  `ai-sdlc-ci/ai-sdlc-delivery-pusher-token`, annotated
+  `kubernetes.io/service-account.name: ai-sdlc-delivery-pusher`; changing or
+  removing that annotation is refused. Other Secret types (Helm's release
+  storage, the credentials) are not affected.
+
+No guard limits the service account of the pods the installer creates. A
+guard on Pod objects alone would be bypassed by any Deployment, Job,
+CronJob, TaskRun or PipelineRun the installer creates (their pods are
+created by controllers, under the controllers' identities), the chart's own
+workloads must run as the chart's service accounts, and the installer can
+run commands in those pods anyway. The only pods the installer creates
+itself are the network probe's, as `default` without a mounted token. That
+residual is listed below.
+
 The expressions are compiled and evaluated with the API server's CEL in
 `runtime/k8s/internal/tektontasks/openshift_installer_guard_cel_test.go`,
-against a fixture a unit test keeps equal to the rendering.
+against a fixture a unit test keeps equal to the rendering, including the
+third audit's paths (a ClusterRoleBinding of `ai-sdlc-installer` and a
+RoleBinding of `ai-sdlc-installer-namespaced` to another service account,
+a token Secret of another account: all refused; the pusher's token Secret:
+admitted), and against every Role, ClusterRole, binding and token Secret
+the chart renders (a second fixture the unit test keeps equal to `helm
+template`): none is refused.
 
 **Admission policy grants (a documented residual).** Admission policies
 never apply to admission policy objects themselves, so no guard can limit
@@ -1566,7 +1627,7 @@ delete such a policy, because policies never apply to policy objects.
 | openshift-pipelines (Role `ai-sdlc-installer-pipelines`) | `apps` | `deployments` | get | `tekton-pipelines-controller`, `tekton-pipelines-remote-resolvers`, `tekton-pipelines-webhook` | the OpenShift Pipelines preflight |
 | openshift-pipelines (Role `ai-sdlc-installer-pipelines`) | `core` | `configmaps` | get | `pipelines-info`, `feature-flags`, `resolvers-feature-flags` | the OpenShift Pipelines feature preflight |
 
-**Residual escalation paths.** The installer holds no escalate, no wildcard and no namespace create. It creates the chart's Roles and ClusterRoles only because it already holds every rule they grant, in the same scope, and binds without holding the rules only the platform ClusterRoles system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller, and only inside the installation's namespaces. The bootstrap tier applies the TektonConfig patch and the verifier namespace's MCS level, and its guard policies (ai-sdlc-installer-guard-namespaces, ai-sdlc-installer-guard-bindings, ai-sdlc-installer-guard-clusterroles) deny the installer any change of the SCC, Pipelines SCC, node selector and Pod Security keys of a namespace, any binding of system:authenticated, system:authenticated:oauth, system:unauthenticated, system:serviceaccounts, system:anonymous, and any aggregated ClusterRole. What a holder of its token can still do, by design: run commands in and read the logs of any pod of the installation's namespaces and production (pods/exec), including the database and the controllers, and so reach their mounted credentials; create pods there that run as the chart's service accounts, as default with the nonroot-v2 SCC it binds, or as the pipeline service account OpenShift Pipelines creates in ai-sdlc-ci with its pipelines-scc (non-root, SETFCAP); exempt from the Tekton CI admission policies (--admin-user), create TaskRuns, PipelineRuns and pods in ai-sdlc-ci with any step image and seal or overwrite the dependency caches the verifiers read (dependency cache poisoning); read and replace every Secret of ai-sdlc-runtime (Helm's release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token of ai-sdlc-delivery-pusher (push to production's image streams); patch any PersistentVolume (the chart's sealer ClusterRoles grant it), which could rebind another workload's volume into an installation namespace; list every pod and node of the cluster, and so read every pod's inline environment values; bind system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller or ClusterRole ai-sdlc-installer-namespaced (whose rules it holds there) in those namespaces to any other named user, group or service account; grant any subject what it holds cluster-wide through a ClusterRoleBinding or ClusterRole it creates; and create a ValidatingAdmissionPolicy and binding, or rewrite one of the chart's, that denies requests cluster-wide with failurePolicy Fail (an availability risk, not an escalation: admission policies never apply to admission policies, so an administrator can always delete it). Only a cluster administrator can mint its token, which lasts installerIdentity.tokenSeconds and never leaves a private temporary directory.
+**Residual escalation paths.** The installer holds no escalate, no wildcard and no namespace create. It creates the chart's Roles and ClusterRoles only because it already holds every rule they grant, in the same scope, and binds without holding the rules only the platform ClusterRoles system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller, and only inside the installation's namespaces. The bootstrap tier applies the TektonConfig patch and the verifier namespace's MCS level, and its guard policies (ai-sdlc-installer-guard-namespaces, ai-sdlc-installer-guard-bindings, ai-sdlc-installer-guard-clusterroles, ai-sdlc-installer-guard-role-references, ai-sdlc-installer-guard-role-rules, ai-sdlc-installer-guard-service-account-tokens) deny the installer any change of the SCC, Pipelines SCC, node selector and Pod Security keys of a namespace, any binding of system:authenticated, system:authenticated:oauth, system:unauthenticated, system:serviceaccounts, system:anonymous, any aggregated ClusterRole, any binding of a role the chart does not bind (its own ClusterRoles ai-sdlc-installer and ai-sdlc-installer-namespaced, cluster-admin, admin, edit and every other role), any Role or ClusterRole that grants wildcards, namespace, RBAC, admission policy or PersistentVolume changes, Secrets, service account tokens or impersonation (beyond the chart's sealer rule) or command execution cluster-wide, and any service account token Secret but ai-sdlc-ci/ai-sdlc-delivery-pusher-token of ai-sdlc-delivery-pusher. So it cannot hand what it holds to another identity that no guard matches: a role it binds to another subject is a chart role (whose rules it can only change within what it holds and those guards allow) or a platform role above. What a holder of its token can still do, by design: run commands in and read the logs of any pod of the installation's namespaces and production (pods/exec), including the database and the controllers, and so act with their mounted credentials and their service accounts' rights; create pods there, directly or through a Deployment, Job, CronJob, TaskRun or PipelineRun, that run as any service account of those namespaces: the chart's, default with the nonroot-v2 SCC it binds, or the pipeline service account OpenShift Pipelines creates in ai-sdlc-ci with its pipelines-scc (non-root, SETFCAP) and whatever namespace role OpenShift Pipelines grants it there; exempt from the Tekton CI admission policies (--admin-user), create TaskRuns, PipelineRuns and pods in ai-sdlc-ci with any step image and seal or overwrite the dependency caches the verifiers read (dependency cache poisoning); read and replace every Secret of ai-sdlc-runtime (Helm's release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token of ai-sdlc-delivery-pusher (push to production's image streams); patch any PersistentVolume (the chart's sealer ClusterRoles grant it), which could rebind another workload's volume into an installation namespace; list every pod and node of the cluster, and so read every pod's inline environment values; bind the chart's roles and system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller to any other named user, group or service account, after changing those roles within the limits above; and create a ValidatingAdmissionPolicy and binding, or rewrite one of the chart's, that denies requests cluster-wide with failurePolicy Fail (an availability risk, not an escalation: admission policies never apply to admission policies, so an administrator can always delete it). Only a cluster administrator can mint its token, which lasts installerIdentity.tokenSeconds and never leaves a private temporary directory.
 
 The only pods the installer creates itself are the network probe's
 (`server-a`, `server-b` and `client` in `ai-sdlc-netcheck`). They run as the

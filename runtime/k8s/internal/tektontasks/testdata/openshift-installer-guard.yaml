@@ -132,3 +132,139 @@
     ]
   }
 }
+---
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicy",
+  "metadata": {
+    "name": "ai-sdlc-installer-guard-role-references"
+  },
+  "spec": {
+    "failurePolicy": "Fail",
+    "matchConditions": [
+      {
+        "expression": "request.userInfo.username == 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'",
+        "name": "installer-service-account"
+      }
+    ],
+    "matchConstraints": {
+      "resourceRules": [
+        {
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "apiVersions": [
+            "*"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "rolebindings",
+            "clusterrolebindings"
+          ]
+        }
+      ]
+    },
+    "validations": [
+      {
+        "expression": "(object.kind == 'ClusterRoleBinding' && object.roleRef.kind == 'ClusterRole' && object.roleRef.name in ['ai-sdlc-sandbox-runtime-class', 'ai-sdlc-ci-cache-sealer', 'ai-sdlc-ci-overlay-sealer']) || (object.kind == 'RoleBinding' && ((object.roleRef.kind == 'Role' && object.roleRef.name in ['ai-sdlc-ci-cache-sealer', 'ai-sdlc-ci-overlay-sealer', 'ai-sdlc-delivery-controller', 'ai-sdlc-flow-console-viewer', 'ai-sdlc-generator-tools', 'ai-sdlc-verification-controller', 'execution-controller', 'review-controller', 'verification-controller']) || (object.roleRef.kind == 'ClusterRole' && object.roleRef.name in ['system:openshift:scc:nonroot-v2', 'system:image-builder', 'system:image-puller'])))",
+        "message": "the installer may bind only the chart's roles and system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller (never its own ClusterRoles, cluster-admin, admin, edit or any other role)"
+      }
+    ]
+  }
+}
+---
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicy",
+  "metadata": {
+    "name": "ai-sdlc-installer-guard-role-rules"
+  },
+  "spec": {
+    "failurePolicy": "Fail",
+    "matchConditions": [
+      {
+        "expression": "request.userInfo.username == 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'",
+        "name": "installer-service-account"
+      }
+    ],
+    "matchConstraints": {
+      "resourceRules": [
+        {
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "apiVersions": [
+            "*"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "roles",
+            "clusterroles"
+          ]
+        }
+      ]
+    },
+    "validations": [
+      {
+        "expression": "!has(object.rules) || object.rules.all(r, !((has(r.verbs) && r.verbs.exists(v, v == '*')) || (has(r.apiGroups) && r.apiGroups.exists(g, g == '*')) || (has(r.resources) && r.resources.exists(x, x == '*' || x.startsWith('*/') || x.endsWith('/*'))) || (has(r.nonResourceURLs) && r.nonResourceURLs.exists(u, u.endsWith('*')))))",
+        "message": "the installer may not grant wildcards"
+      },
+      {
+        "expression": "!has(object.rules) || object.rules.all(r, ((object.kind == 'ClusterRole' && object.metadata.name in ['ai-sdlc-ci-cache-sealer', 'ai-sdlc-ci-overlay-sealer'] && has(r.apiGroups) && r.apiGroups == [''] && has(r.resources) && r.resources == ['persistentvolumes'] && has(r.verbs) && r.verbs == ['get', 'patch'] && (!has(r.resourceNames) || size(r.resourceNames) == 0) && !has(r.nonResourceURLs))) || !((has(r.verbs) && has(r.apiGroups) && r.apiGroups.exists(g, g in ['']) && has(r.resources) && r.resources.exists(x, x == 'namespaces' || x.startsWith('namespaces/')) && r.verbs.exists(v, v in ['create', 'update', 'patch', 'delete', 'deletecollection'])) || (has(r.verbs) && has(r.apiGroups) && r.apiGroups.exists(g, g in ['rbac.authorization.k8s.io']) && r.verbs.exists(v, v in ['create', 'update', 'patch', 'delete', 'deletecollection', 'bind', 'escalate'])) || (has(r.verbs) && has(r.apiGroups) && r.apiGroups.exists(g, g in ['admissionregistration.k8s.io']) && r.verbs.exists(v, v in ['create', 'update', 'patch', 'delete', 'deletecollection'])) || (has(r.verbs) && has(r.apiGroups) && r.apiGroups.exists(g, g in ['']) && has(r.resources) && r.resources.exists(x, x == 'serviceaccounts/token' || x.startsWith('serviceaccounts/token/'))) || (has(r.verbs) && has(r.apiGroups) && r.apiGroups.exists(g, g in ['']) && has(r.resources) && r.resources.exists(x, x == 'secrets' || x.startsWith('secrets/'))) || (has(r.verbs) && has(r.apiGroups) && r.apiGroups.exists(g, g in ['']) && has(r.resources) && r.resources.exists(x, x == 'persistentvolumes' || x.startsWith('persistentvolumes/')) && r.verbs.exists(v, v in ['create', 'update', 'patch', 'delete', 'deletecollection'])) || (has(r.verbs) && r.verbs.exists(v, v in ['impersonate']))))",
+        "message": "the installer may not grant namespace, RBAC, admission policy, PersistentVolume changes, Secrets, service account tokens or impersonation, beyond the chart's own rules"
+      },
+      {
+        "expression": "object.kind != 'ClusterRole' || !has(object.rules) || object.rules.all(r, !((has(r.verbs) && has(r.apiGroups) && r.apiGroups.exists(g, g in ['']) && has(r.resources) && r.resources.exists(x, x == 'pods/exec' || x.startsWith('pods/exec/') || x == 'pods/attach' || x.startsWith('pods/attach/')))))",
+        "message": "the installer may not grant command execution in every pod of the cluster"
+      }
+    ]
+  }
+}
+---
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicy",
+  "metadata": {
+    "name": "ai-sdlc-installer-guard-service-account-tokens"
+  },
+  "spec": {
+    "failurePolicy": "Fail",
+    "matchConditions": [
+      {
+        "expression": "request.userInfo.username == 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'",
+        "name": "installer-service-account"
+      }
+    ],
+    "matchConstraints": {
+      "resourceRules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "*"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "secrets"
+          ]
+        }
+      ]
+    },
+    "validations": [
+      {
+        "expression": "!has(object.type) || object.type != 'kubernetes.io/service-account-token' || (request.namespace == 'ai-sdlc-ci' && object.metadata.name == 'ai-sdlc-delivery-pusher-token' && has(object.metadata.annotations) && 'kubernetes.io/service-account.name' in object.metadata.annotations && object.metadata.annotations['kubernetes.io/service-account.name'] == 'ai-sdlc-delivery-pusher')",
+        "message": "the installer may create or change no service account token Secret but ai-sdlc-ci/ai-sdlc-delivery-pusher-token of ai-sdlc-delivery-pusher"
+      }
+    ]
+  }
+}

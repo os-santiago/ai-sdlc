@@ -29,8 +29,12 @@ bound only in the installation's namespaces, which the bootstrap tier
 creates, so the installer creates no namespace. It holds every permission
 the chart's Roles and ClusterRoles grant, in the same scope, so Kubernetes
 accepts them without escalate, and bind only on the platform ClusterRoles
-the chart binds (BIND_CLUSTER_ROLES) and only inside those namespaces. The
-residual paths a stolen token still has are ESCALATION_NOTE
+the chart binds (BIND_CLUSTER_ROLES) and only inside those namespaces.
+Admin-owned guard policies (GUARDS), matched only for its user name, deny it
+the namespace security keys and the delegation of what it holds to another
+identity (bindings of roles the chart does not bind, roles with RBAC,
+namespace, admission, Secret or token rights, token Secrets but the
+pusher's). The residual paths a stolen token still has are ESCALATION_NOTE
 (docs/operations/openshift.md#installer-service-account).
 """
 import base64
@@ -254,6 +258,45 @@ POD_SECURITY_PREFIX = 'pod-security.kubernetes.io/'
 BROAD_GROUPS = ('system:authenticated', 'system:authenticated:oauth', 'system:unauthenticated',
                 'system:serviceaccounts')
 BROAD_USERS = ('system:anonymous',)
+# The only roles an installer binding may name (the role-references guard):
+# the Roles and ClusterRoles the chart renders and binds, and the platform
+# ClusterRoles it binds in its namespaces (BIND_CLUSTER_ROLES). Never
+# ClusterRole ai-sdlc-installer or ai-sdlc-installer-namespaced, cluster-admin,
+# admin, edit or any other: the installer could otherwise bind what it holds to
+# another service account, mint that account's token, and act as an identity
+# no guard matches. InstallerClusterRoleTests keeps CHART_ROLES equal to the
+# Roles the chart's RoleBindings name, and CLUSTER_ROLES to the ClusterRoles
+# its ClusterRoleBindings name, across the supported option combinations.
+CHART_ROLES = ('ai-sdlc-ci-cache-sealer', 'ai-sdlc-ci-overlay-sealer', 'ai-sdlc-delivery-controller',
+               'ai-sdlc-flow-console-viewer', 'ai-sdlc-generator-tools', 'ai-sdlc-verification-controller',
+               'execution-controller', 'review-controller', 'verification-controller')
+# What no Role or ClusterRole the installer creates or changes may grant (the
+# role-rules guard), as (apiGroups, resources or None for every resource of
+# the groups, verbs or None for every verb, why). A resource also stands for
+# its subresources. The chart grants none of these except CHART_GUARDED_RULES.
+WRITES = ('create', 'update', 'patch', 'delete', 'deletecollection')
+REFUSED_GRANTS = (
+    (('',), ('namespaces',), WRITES, 'namespace changes'),
+    ((RBAC,), None, WRITES + ('bind', 'escalate'), 'RBAC changes, bind and escalate'),
+    (('admissionregistration.k8s.io',), None, WRITES, 'admission policy and webhook changes'),
+    (('',), ('serviceaccounts/token',), None, 'service account tokens'),
+    (('',), ('secrets',), None, 'Secrets (a Secret create can request any service account\'s token)'),
+    (('',), ('persistentvolumes',), WRITES, 'PersistentVolume changes'),
+    (None, None, ('impersonate',), 'impersonation'),
+)
+# Refused in ClusterRoles only: cluster-wide command execution in pods.
+REFUSED_CLUSTER_GRANTS = (
+    (('',), ('pods/exec', 'pods/attach'), None, 'command execution in any pod of the cluster'),
+)
+# The refused rules the chart itself renders: (kind, role names, exact rule).
+CHART_GUARDED_RULES = (
+    ('ClusterRole', ('ai-sdlc-ci-cache-sealer', 'ai-sdlc-ci-overlay-sealer'),
+     {'apiGroups': [''], 'resources': ['persistentvolumes'], 'verbs': ['get', 'patch']}),
+)
+# The only service-account-token Secret the installer may create or change:
+# the chart's delivery pusher token (#1207), for that account only.
+TOKEN_SECRET_TYPE = 'kubernetes.io/service-account-token'
+TOKEN_SECRET_ANNOTATION = 'kubernetes.io/service-account.name'
 
 
 def _quoted(values):
@@ -268,6 +311,58 @@ def _unchanged(field, prefixes):
     return ('(!has(%(new)s) || %(new)s.all(k, !%(protected)s || (has(%(old)s) && k in %(old)s && %(old)s[k] == %(new)s[k])))'
             ' && (!has(%(old)s) || %(old)s.all(k, !%(protected)s || (has(%(new)s) && k in %(new)s)))'
             % {'new': new, 'old': old, 'protected': protected})
+
+
+def _grants(rule, refused):
+    """CEL: the PolicyRule rule grants one of the refused (apiGroups,
+    resources, verbs) entries."""
+    clauses = []
+    for groups, resources, verbs, _ in refused:
+        parts = ['has(%s.verbs)' % rule]
+        if groups is not None:
+            parts.append('has(%(r)s.apiGroups) && %(r)s.apiGroups.exists(g, g in %(q)s)' % {'r': rule, 'q': _quoted(groups)})
+        if resources is not None:
+            parts.append('has(%(r)s.resources) && %(r)s.resources.exists(x, %(m)s)' % {'r': rule, 'm': ' || '.join(
+                "x == '%s' || x.startsWith('%s/')" % (resource, resource) for resource in resources)})
+        if verbs is not None:
+            parts.append('%s.verbs.exists(v, v in %s)' % (rule, _quoted(verbs)))
+        clauses.append('(' + ' && '.join(parts) + ')')
+    return '(' + ' || '.join(clauses) + ')'
+
+
+def _exempt(rule):
+    """CEL: rule is one of CHART_GUARDED_RULES in its role."""
+    clauses = []
+    for kind, names, exact in CHART_GUARDED_RULES:
+        parts = ["object.kind == '%s'" % kind, 'object.metadata.name in ' + _quoted(names)]
+        for key in ('apiGroups', 'resources', 'verbs'):
+            parts.append('has(%s.%s) && %s.%s == %s' % (rule, key, rule, key, _quoted(exact[key])))
+        parts.append('(!has(%(r)s.resourceNames) || size(%(r)s.resourceNames) == 0)' % {'r': rule})
+        parts.append('!has(%s.nonResourceURLs)' % rule)
+        clauses.append('(' + ' && '.join(parts) + ')')
+    return '(' + ' || '.join(clauses) + ')'
+
+
+WILDCARD_EXPRESSION = (
+    "!has(object.rules) || object.rules.all(r, !((has(r.verbs) && r.verbs.exists(v, v == '*'))"
+    " || (has(r.apiGroups) && r.apiGroups.exists(g, g == '*'))"
+    " || (has(r.resources) && r.resources.exists(x, x == '*' || x.startsWith('*/') || x.endsWith('/*')))"
+    " || (has(r.nonResourceURLs) && r.nonResourceURLs.exists(u, u.endsWith('*')))))")
+REFUSED_EXPRESSION = ('!has(object.rules) || object.rules.all(r, %s || !%s)' % (_exempt('r'), _grants('r', REFUSED_GRANTS)))
+REFUSED_CLUSTER_EXPRESSION = ("object.kind != 'ClusterRole' || !has(object.rules) || object.rules.all(r, !%s)"
+                              % _grants('r', REFUSED_CLUSTER_GRANTS))
+ROLE_REFERENCE_EXPRESSION = (
+    "(object.kind == 'ClusterRoleBinding' && object.roleRef.kind == 'ClusterRole' && object.roleRef.name in %s)"
+    " || (object.kind == 'RoleBinding' && ((object.roleRef.kind == 'Role' && object.roleRef.name in %s)"
+    " || (object.roleRef.kind == 'ClusterRole' && object.roleRef.name in %s)))"
+    % (_quoted(CLUSTER_ROLES), _quoted(CHART_ROLES), _quoted(BIND_CLUSTER_ROLES)))
+TOKEN_SECRET_EXPRESSION = (
+    "!has(object.type) || object.type != '%(type)s' || (request.namespace == '%(namespace)s'"
+    " && object.metadata.name == '%(name)s' && has(object.metadata.annotations)"
+    " && '%(annotation)s' in object.metadata.annotations"
+    " && object.metadata.annotations['%(annotation)s'] == '%(account)s')"
+    % {'type': TOKEN_SECRET_TYPE, 'namespace': CI_NAMESPACE, 'name': DELIVERY_PUSHER_TOKEN_SECRET,
+       'annotation': TOKEN_SECRET_ANNOTATION, 'account': DELIVERY_PUSHER})
 
 
 POD_SECURITY_EXPRESSION = (
@@ -299,6 +394,23 @@ GUARDS = {
         (("(!has(object.metadata.labels) || object.metadata.labels.all(k, !k.contains('aggregate-to-')))"
           ' && !has(object.aggregationRule)',
           'the installer may not create or change an aggregated ClusterRole, or one that aggregates into another'),)),
+    'role-references': (
+        (((RBAC,), ('rolebindings', 'clusterrolebindings'), ('CREATE', 'UPDATE')),),
+        ((ROLE_REFERENCE_EXPRESSION,
+          'the installer may bind only the chart\'s roles and ' + ', '.join(BIND_CLUSTER_ROLES)
+          + ' (never its own ClusterRoles, cluster-admin, admin, edit or any other role)'),)),
+    'role-rules': (
+        (((RBAC,), ('roles', 'clusterroles'), ('CREATE', 'UPDATE')),),
+        ((WILDCARD_EXPRESSION, 'the installer may not grant wildcards'),
+         (REFUSED_EXPRESSION,
+          'the installer may not grant namespace, RBAC, admission policy, PersistentVolume changes, Secrets, '
+          'service account tokens or impersonation, beyond the chart\'s own rules'),
+         (REFUSED_CLUSTER_EXPRESSION, 'the installer may not grant command execution in every pod of the cluster'))),
+    'service-account-tokens': (
+        ((('',), ('secrets',), ('CREATE', 'UPDATE')),),
+        ((TOKEN_SECRET_EXPRESSION,
+          'the installer may create or change no service account token Secret but ' + CI_NAMESPACE + '/'
+          + DELIVERY_PUSHER_TOKEN_SECRET + ' of ' + DELIVERY_PUSHER),)),
 }
 GUARD_POLICIES = tuple(GUARD_PREFIX + suffix for suffix in GUARDS)
 ADMISSION = 'admissionregistration.k8s.io'
@@ -328,12 +440,16 @@ GUARD_CHECK = NAME + '-guard-check'
 
 
 def guard_checks():
-    """(kubectl arguments, stdin or None, guard policy) per guard: a
+    """(kubectl arguments, stdin or None, guard policy) per check: a
     server-side dry run, as the installer, of a change only that guard
     denies. RBAC allows each (the installer patches its namespaces, binds
-    system:image-puller there and holds nodes get), so a refusal that names
-    the policy proves the guard is in effect on the API server that answered.
-    A dry run changes nothing."""
+    system:image-puller there, holds nodes get and every rule of its own
+    ClusterRoles, creates Roles in its namespaces and Secrets in
+    ai-sdlc-runtime), so a refusal that names the policy proves the guard is
+    in effect on the API server that answered. The delegation checks are the
+    third audit's path: a binding of the installer's own ClusterRoles to
+    another service account, a Role that grants RBAC changes, and a token
+    Secret of another account. A dry run changes nothing."""
     namespace_patch = {'metadata': {'annotations': {'openshift.io/node-selector': GUARD_CHECK}}}
     binding = {'apiVersion': RBAC + '/v1', 'kind': 'RoleBinding',
                'metadata': {'name': GUARD_CHECK, 'namespace': NETWORK_PROBE_NAMESPACE},
@@ -342,10 +458,29 @@ def guard_checks():
     role = {'apiVersion': RBAC + '/v1', 'kind': 'ClusterRole',
             'metadata': {'name': GUARD_CHECK, 'labels': {'rbac.authorization.k8s.io/aggregate-to-view': 'true'}},
             'rules': [{'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get']}]}
+    account = {'kind': 'ServiceAccount', 'name': GUARD_CHECK, 'namespace': NETWORK_PROBE_NAMESPACE}
+    own_cluster_role = {'apiVersion': RBAC + '/v1', 'kind': 'ClusterRoleBinding', 'metadata': {'name': GUARD_CHECK},
+                        'roleRef': {'apiGroup': RBAC, 'kind': 'ClusterRole', 'name': NAME}, 'subjects': [account]}
+    own_namespaced_role = {'apiVersion': RBAC + '/v1', 'kind': 'RoleBinding',
+                           'metadata': {'name': GUARD_CHECK, 'namespace': NETWORK_PROBE_NAMESPACE},
+                           'roleRef': {'apiGroup': RBAC, 'kind': 'ClusterRole', 'name': NAMESPACED_ROLE},
+                           'subjects': [account]}
+    rbac_role = {'apiVersion': RBAC + '/v1', 'kind': 'Role',
+                 'metadata': {'name': GUARD_CHECK, 'namespace': NETWORK_PROBE_NAMESPACE},
+                 'rules': [{'apiGroups': [RBAC], 'resources': ['rolebindings'], 'verbs': ['create']}]}
+    token = {'apiVersion': 'v1', 'kind': 'Secret', 'type': TOKEN_SECRET_TYPE,
+             'metadata': {'name': GUARD_CHECK, 'namespace': RUNTIME_NAMESPACE,
+                          'annotations': {TOKEN_SECRET_ANNOTATION: GUARD_CHECK}}}
+    create = ['create', '-f', '-', '--dry-run=server']
+    document = lambda item: json.dumps(item, sort_keys=True)
     return [(['patch', 'namespace', NETWORK_PROBE_NAMESPACE, '--type', 'merge', '-p',
               json.dumps(namespace_patch, sort_keys=True), '--dry-run=server'], None, GUARD_PREFIX + 'namespaces'),
-            (['create', '-f', '-', '--dry-run=server'], json.dumps(binding, sort_keys=True), GUARD_PREFIX + 'bindings'),
-            (['create', '-f', '-', '--dry-run=server'], json.dumps(role, sort_keys=True), GUARD_PREFIX + 'clusterroles')]
+            (create, document(binding), GUARD_PREFIX + 'bindings'),
+            (create, document(role), GUARD_PREFIX + 'clusterroles'),
+            (create, document(own_cluster_role), GUARD_PREFIX + 'role-references'),
+            (create, document(own_namespaced_role), GUARD_PREFIX + 'role-references'),
+            (create, document(rbac_role), GUARD_PREFIX + 'role-rules'),
+            (create, document(token), GUARD_PREFIX + 'service-account-tokens')]
 
 
 ESCALATION_NOTE = (
@@ -355,22 +490,30 @@ ESCALATION_NOTE = (
     'installation\'s namespaces. The bootstrap tier applies the TektonConfig patch and the verifier namespace\'s '
     'MCS level, and its guard policies (' + ', '.join(GUARD_POLICIES) + ') deny the installer any change of the '
     'SCC, Pipelines SCC, node selector and Pod Security keys of a namespace, any binding of '
-    + ', '.join(BROAD_GROUPS + BROAD_USERS) + ', and any aggregated ClusterRole. What a holder of its token can '
-    'still do, by design: run commands in and read the logs of any pod of the installation\'s namespaces and '
-    'production (pods/exec), including the database and the controllers, and so reach their mounted '
-    'credentials; create pods there that run as the chart\'s service accounts, as default with the nonroot-v2 '
-    'SCC it binds, or as the pipeline service account OpenShift Pipelines creates in ai-sdlc-ci with its '
-    'pipelines-scc (non-root, SETFCAP); exempt from the Tekton CI admission policies (--admin-user), create '
-    'TaskRuns, PipelineRuns and pods in ai-sdlc-ci with any step image and seal or overwrite the dependency '
-    'caches the verifiers read (dependency cache poisoning); read and replace every Secret of ai-sdlc-runtime '
-    '(Helm\'s release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint '
-    'a token of ' + DELIVERY_PUSHER + ' (push to production\'s image streams); patch any PersistentVolume (the '
-    'chart\'s sealer ClusterRoles grant it), which could rebind another workload\'s volume into an installation '
+    + ', '.join(BROAD_GROUPS + BROAD_USERS) + ', any aggregated ClusterRole, any binding of a role the chart '
+    'does not bind (its own ClusterRoles ' + NAME + ' and ' + NAMESPACED_ROLE + ', cluster-admin, admin, edit and '
+    'every other role), any Role or ClusterRole that grants wildcards, namespace, RBAC, admission policy or '
+    'PersistentVolume changes, Secrets, service account tokens or impersonation (beyond the chart\'s sealer '
+    'rule) or command execution cluster-wide, and any service account token Secret but ' + CI_NAMESPACE + '/'
+    + DELIVERY_PUSHER_TOKEN_SECRET + ' of ' + DELIVERY_PUSHER + '. So it cannot hand what it holds to another '
+    'identity that no guard matches: a role it binds to another subject is a chart role (whose rules it can '
+    'only change within what it holds and those guards allow) or a platform role above. What a holder of its '
+    'token can still do, by design: run commands in and read the logs of any pod of the installation\'s '
+    'namespaces and production (pods/exec), including the database and the controllers, and so act with their '
+    'mounted credentials and their service accounts\' rights; create pods there, directly or through a '
+    'Deployment, Job, CronJob, TaskRun or PipelineRun, that run as any service account of those namespaces: the '
+    'chart\'s, default with the nonroot-v2 SCC it binds, or the pipeline service account OpenShift Pipelines '
+    'creates in ai-sdlc-ci with its pipelines-scc (non-root, SETFCAP) and whatever namespace role OpenShift '
+    'Pipelines grants it there; exempt from the Tekton CI admission policies (--admin-user), create TaskRuns, '
+    'PipelineRuns and pods in ai-sdlc-ci with any step image and seal or overwrite the dependency caches the '
+    'verifiers read (dependency cache poisoning); read and replace every Secret of ai-sdlc-runtime (Helm\'s '
+    'release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token '
+    'of ' + DELIVERY_PUSHER + ' (push to production\'s image streams); patch any PersistentVolume (the chart\'s '
+    'sealer ClusterRoles grant it), which could rebind another workload\'s volume into an installation '
     'namespace; list every pod and node of the cluster, and so read every pod\'s inline environment values; bind '
-    + ', '.join(BIND_CLUSTER_ROLES) + ' or ClusterRole ' + NAMESPACED_ROLE + ' (whose rules it holds there) in '
-    'those namespaces to any other named user, group or service account; grant any subject what it holds '
-    'cluster-wide through a ClusterRoleBinding or ClusterRole it creates; and create a ValidatingAdmissionPolicy '
-    'and binding, or rewrite one of the chart\'s, that denies requests cluster-wide with failurePolicy Fail (an '
+    'the chart\'s roles and ' + ', '.join(BIND_CLUSTER_ROLES) + ' to any other named user, group or service '
+    'account, after changing those roles within the limits above; and create a ValidatingAdmissionPolicy and '
+    'binding, or rewrite one of the chart\'s, that denies requests cluster-wide with failurePolicy Fail (an '
     'availability risk, not an escalation: admission policies never apply to admission policies, so an '
     'administrator can always delete it). Only a cluster administrator can mint its token, which lasts '
     'installerIdentity.tokenSeconds and never leaves a private temporary directory.')

@@ -2110,9 +2110,9 @@ GROUP_STOP_SECONDS = 10
 def run_process_group(argv, capture=False, **kwargs):
     """argv in a child process of its own process group (stdin closed, as
     nothing it runs prompts). When up ends while it runs (failure, SIGINT,
-    SIGTERM, SIGHUP), the whole group stops, so no helm or kubectl
-    grandchild keeps acting with the installer identity after the session
-    is removed."""
+    SIGTERM, SIGHUP), the whole group stops, and when the child returns its
+    remaining members get SIGTERM, so no helm or kubectl grandchild keeps
+    acting with the installer identity after the session is removed."""
     pipe = subprocess.PIPE if capture else None
     process = subprocess.Popen([str(a) for a in argv], text=True, process_group=0, stdin=subprocess.DEVNULL,
                                stdout=pipe, stderr=pipe, **kwargs)
@@ -2121,6 +2121,12 @@ def run_process_group(argv, capture=False, **kwargs):
     except BaseException:
         stop_process_group(process)
         raise
+    # The child is done; a member it left behind (a detached helm or kubectl
+    # that kept the installer's kubeconfig) stops too. None left: nothing to do.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 

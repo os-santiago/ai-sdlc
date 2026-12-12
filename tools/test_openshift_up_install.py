@@ -2510,7 +2510,9 @@ class InstallerIdentityTests(Base):
                 self.assertEqual(call[2], session if '--dry-run=server' in call else admin, call[7:9])
         # Before the installer: every guard policy denied the installer's
         # dry run, three consecutive times (just created).
-        self.assertEqual(fake.dry_runs, list(up.installer_identity.GUARD_POLICIES) * up.ADMIN_GROUP_CONFIRMATIONS)
+        checked = [policy for _, _, policy in up.installer_identity.guard_checks()]
+        self.assertEqual(set(checked), set(up.installer_identity.GUARD_POLICIES))
+        self.assertEqual(fake.dry_runs, checked * up.ADMIN_GROUP_CONFIRMATIONS)
         self.assertEqual(fake.tokens_minted, 1)
         # Every binding in effect, checked as the service account, three
         # times each for just created bindings.
@@ -2604,7 +2606,7 @@ class InstallerIdentityTests(Base):
         fake.guard_effective = [True, False] + [True] * 20
         _, installer, _ = self.up(fake)
         self.assertEqual(installer.calls[-1][0], 'local')
-        self.assertGreater(len(fake.dry_runs), len(up.installer_identity.GUARD_POLICIES) * up.ADMIN_GROUP_CONFIRMATIONS)
+        self.assertGreater(len(fake.dry_runs), len(up.installer_identity.guard_checks()) * up.ADMIN_GROUP_CONFIRMATIONS)
         fake = FakeCluster(pipelines_ready=True)
         fake.guard_effective = [False]
         installer = CopyingInstaller()
@@ -2726,10 +2728,12 @@ class InstallerIdentityTests(Base):
         self.assertEqual([i['name'] for i in plan['installerIdentity']], [objects[k][1]['metadata']['name'] for k in order])
         self.assertEqual([objects[k][1]['kind'] for k in order][:2], ['ClusterRoleBinding', 'RoleBinding'])
         kinds = [objects[k][1]['kind'] for k in order]
+        guards = len(up.installer_identity.GUARD_POLICIES)
+        self.assertEqual(guards, 6)
         # The guard policies go only after the identity holds nothing.
         self.assertEqual(kinds[kinds.index('ServiceAccount') - 1:],
-                         ['ClusterRole', 'ServiceAccount'] + ['ValidatingAdmissionPolicyBinding'] * 3
-                         + ['ValidatingAdmissionPolicy'] * 3 + ['Namespace'])
+                         ['ClusterRole', 'ServiceAccount'] + ['ValidatingAdmissionPolicyBinding'] * guards
+                         + ['ValidatingAdmissionPolicy'] * guards + ['Namespace'])
         self.assertEqual(fake.tokens_minted, 1, '--plan mints no token')
         fake.calls.clear()
         fake.kubeconfigs.clear()
@@ -3019,8 +3023,9 @@ class InstallerIdentityTests(Base):
         self.assertEqual(identity['namespacesIfAbsent'], list(up.installer_identity.INSTALLATION_NAMESPACES)
                          + ['ai-sdlc-production'])
         # The guard policies exist before any role or binding.
-        self.assertEqual([i['kind'] for i in identity['createIfAbsent']][:11],
-                         ['Namespace', 'ServiceAccount'] + ['ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding'] * 3
+        guards = len(up.installer_identity.GUARD_POLICIES)
+        self.assertEqual([i['kind'] for i in identity['createIfAbsent']][:5 + 2 * guards],
+                         ['Namespace', 'ServiceAccount'] + ['ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding'] * guards
                          + ['ClusterRole', 'ClusterRole', 'ClusterRoleBinding'])
         self.assertEqual(identity['guardPolicies'], list(up.installer_identity.GUARD_POLICIES))
         self.assertEqual(len(identity['thenAsAdmin']), 2)
@@ -3238,6 +3243,24 @@ class InstallerSessionTests(unittest.TestCase):
                                   'proxy-url': 'http://proxy:3128', 'insecure-skip-tls-verify': True})
 
 
+def gone(pid, clock, seconds=10):
+    """pid ended within seconds (a zombie awaiting init counts as ended)."""
+    deadline = clock.monotonic() + seconds
+    while clock.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        stat = Path('/proc/%d/stat' % pid)
+        try:
+            if stat.read_text().split(') ', 1)[1].startswith('Z'):
+                return True
+        except (OSError, IndexError):
+            return True
+        clock.sleep(0.05)
+    return False
+
+
 class ProcessGroupTests(unittest.TestCase):
     """The installer and the production role run in their own process
     group: when up ends while they run, no helm or kubectl grandchild keeps
@@ -3251,6 +3274,24 @@ class ProcessGroupTests(unittest.TestCase):
         # stdin is closed: nothing it runs can wait for a prompt.
         result = up.run_process_group([sys.executable, '-c', 'import sys; print(repr(sys.stdin.read()))'], capture=True)
         self.assertEqual(result.stdout, "''\n")
+
+    def test_a_normal_return_stops_what_the_child_left_behind(self):
+        import sys
+        import time as clock
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'grandchild'
+            # The child starts a grandchild in its group (no pipes, so the
+            # child's return does not wait for it), records its pid, exits 0.
+            script = ('import subprocess, sys\n'
+                      'g = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], '
+                      'stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n'
+                      'open(sys.argv[1], "w").write(str(g.pid))\n')
+            result = up.run_process_group([sys.executable, '-c', script, str(marker)], capture=True)
+            self.assertEqual(result.returncode, 0)
+            grandchild = int(marker.read_text())
+            self.assertTrue(gone(grandchild, clock), 'the grandchild outlived the finished run')
+        # A child without members left: the SIGTERM finds no group, quietly.
+        self.assertEqual(up.run_process_group([sys.executable, '-c', 'pass']).returncode, 0)
 
     def test_an_interrupted_run_stops_the_grandchildren(self):
         import signal
@@ -3525,6 +3566,95 @@ class InstallerClusterRoleTests(unittest.TestCase):
                                             (verb, resource, meta['name']))
         self.assertEqual(bound_roles, set(identity.BIND_CLUSTER_ROLES), 'every bind grant is used')
 
+    CHART_RBAC_FIXTURE = install.ROOT / 'runtime/k8s/internal/tektontasks/testdata/openshift-installer-chart-rbac.yaml'
+
+    def chart_guarded_objects(self):
+        """Every distinct Role, ClusterRole, binding and service account token
+        Secret the chart renders across VARIANTS, as the Go CEL test's
+        fixture text."""
+        documents = set()
+        for options in self.VARIANTS.values():
+            for doc in self.render(self.chart_values(**options)):
+                if doc['kind'] in ('Role', 'ClusterRole', 'RoleBinding', 'ClusterRoleBinding') or (
+                        doc['kind'] == 'Secret' and doc.get('type') == up.installer_identity.TOKEN_SECRET_TYPE):
+                    # Without the chart version labels: a release bump is no fixture change.
+                    for key in ('app.kubernetes.io/version', 'helm.sh/chart'):
+                        doc['metadata'].get('labels', {}).pop(key, None)
+                    documents.add(json.dumps(doc, indent=2, sort_keys=True))
+        return documents
+
+    def test_the_role_reference_allowlist_is_what_the_chart_binds(self):
+        """The role-references guard's allowlist is exactly the roles the
+        chart's bindings name (all supported option combinations); none of
+        them is the installer's own, cluster-admin, admin or edit. The Go CEL
+        test evaluates the guards against every rendered RBAC object
+        (CHART_RBAC_FIXTURE, kept equal to the rendering here)."""
+        identity = up.installer_identity
+        roles, cluster_roles, platform = set(), set(), set()
+        documents = self.chart_guarded_objects()
+        for text in documents:
+            doc = json.loads(text)
+            if doc['kind'] == 'Secret':
+                # Only the pusher's token request; the token controller fills it.
+                self.assertEqual((doc['metadata']['namespace'], doc['metadata']['name']),
+                                 (identity.CI_NAMESPACE, identity.DELIVERY_PUSHER_TOKEN_SECRET))
+                self.assertNotIn('data', doc)
+                self.assertNotIn('stringData', doc)
+                continue
+            if doc['kind'] not in ('RoleBinding', 'ClusterRoleBinding'):
+                continue
+            ref = doc['roleRef']
+            if doc['kind'] == 'ClusterRoleBinding':
+                self.assertEqual(ref['kind'], 'ClusterRole')
+                cluster_roles.add(ref['name'])
+            elif ref['kind'] == 'Role':
+                roles.add(ref['name'])
+            else:
+                platform.add(ref['name'])
+        self.assertEqual(roles, set(identity.CHART_ROLES))
+        self.assertEqual(cluster_roles, set(identity.CLUSTER_ROLES))
+        self.assertEqual(platform, set(identity.BIND_CLUSTER_ROLES))
+        for name in identity.CHART_ROLES + identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES:
+            self.assertFalse(name.startswith(identity.NAME), name)
+            self.assertNotIn(name, ('cluster-admin', 'admin', 'edit', 'view'))
+        expression = identity.ROLE_REFERENCE_EXPRESSION
+        for name in identity.CHART_ROLES + identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES:
+            self.assertIn("'" + name + "'", expression)
+        self.assertNotIn("'" + identity.NAME + "'", expression)
+        self.assertEqual(self.CHART_RBAC_FIXTURE.read_text(), ''.join('---\n' + text + '\n' for text in sorted(documents)),
+                         'regenerate the fixture from chart_guarded_objects()')
+
+    def test_the_guard_policies_close_the_delegation_paths(self):
+        """The third audit's path: bind what the installer holds to another
+        identity, mint its token, act unguarded. Every role the installer
+        could bind is one the chart renders, every rule it could grant is
+        one that names no RBAC, namespace, admission, Secret or token
+        change beyond the chart's own, and the only token Secret it may
+        create is the pusher's."""
+        identity = up.installer_identity
+        guards = identity.guard_objects()
+        self.assertEqual(set(guards), set(identity.GUARD_POLICIES))
+        for name in guards:
+            self.assertNotIn(name, identity.ADMISSION_POLICIES)
+        references = guards[identity.GUARD_PREFIX + 'role-references'][0]['spec']
+        self.assertEqual(references['matchConstraints']['resourceRules'][0]['resources'], ['rolebindings', 'clusterrolebindings'])
+        rules = guards[identity.GUARD_PREFIX + 'role-rules'][0]['spec']
+        self.assertEqual(rules['matchConstraints']['resourceRules'][0]['resources'], ['roles', 'clusterroles'])
+        tokens = guards[identity.GUARD_PREFIX + 'service-account-tokens'][0]['spec']
+        self.assertEqual(tokens['matchConstraints']['resourceRules'][0]['resources'], ['secrets'])
+        for spec in (references, rules, tokens):
+            self.assertEqual(spec['matchConstraints']['resourceRules'][0]['operations'], ['CREATE', 'UPDATE'])
+        # Each refused grant the installer holds somewhere is in the guard.
+        refused = {(g, r) for groups, resources, _, _ in identity.REFUSED_GRANTS
+                   for g in (groups or ('*',)) for r in (resources or ('*',))}
+        for pair in (('', 'namespaces'), ('rbac.authorization.k8s.io', '*'), ('admissionregistration.k8s.io', '*'),
+                     ('', 'serviceaccounts/token'), ('', 'secrets'), ('', 'persistentvolumes')):
+            self.assertIn(pair, refused)
+        # The exemptions are the chart's own rules (the rendered chart test
+        # checks every chart rule against the guard in Go).
+        self.assertEqual([(k, n) for k, n, _ in identity.CHART_GUARDED_RULES],
+                         [('ClusterRole', ('ai-sdlc-ci-cache-sealer', 'ai-sdlc-ci-overlay-sealer'))])
+
     def test_the_catalog_objects_are_named_in_the_change_grants(self):
         import yaml
         identity = up.installer_identity
@@ -3670,19 +3800,46 @@ class InstallerClusterRoleTests(unittest.TestCase):
         # Created before any role or binding of the identity.
         keys = list(objects)
         self.assertLess(max(keys.index(k) for k in keys if k.startswith('guardPolicy')), keys.index('clusterRole'))
-        # Each guard check is a server-side dry run of a change RBAC allows.
-        for arguments, document, policy in identity.guard_checks():
+        # Each guard check is a server-side dry run of a change RBAC allows
+        # (with escalation: the installer holds every rule a role grants,
+        # or bind on it), and every guard has one.
+        checks = identity.guard_checks()
+        self.assertEqual({policy for _, _, policy in checks}, set(identity.GUARD_POLICIES))
+        rbac = 'rbac.authorization.k8s.io'
+        bootstrap = {item['metadata']['name']: item for _, item in objects.values() if item['kind'] == 'ClusterRole'}
+        for arguments, document, policy in checks:
             self.assertIn('--dry-run=server', arguments)
             self.assertIn(policy, identity.GUARD_POLICIES)
             item = json.loads(document) if document else None
-            if item and item['kind'] == 'RoleBinding':
-                self.assertTrue(identity.covers('rbac.authorization.k8s.io', 'clusterroles', 'bind', name=item['roleRef']['name'],
-                                                namespace=item['metadata']['namespace']))
-            elif item:
-                for rule in item['rules']:
-                    self.assertTrue(identity.covers_rule(rule))
-            else:
-                self.assertTrue(identity.covers('', 'namespaces', 'patch', name=arguments[2]))
+            kind = item['kind'] if item else 'Namespace'
+            namespace = item['metadata'].get('namespace') if item else None
+            with self.subTest(kind=kind, policy=policy):
+                if kind in ('RoleBinding', 'ClusterRoleBinding'):
+                    self.assertTrue(identity.covers(rbac, kind.lower() + 's', 'create', namespace=namespace))
+                    ref = item['roleRef']['name']
+                    if ref in bootstrap:
+                        # The delegation path: the installer's own ClusterRoles.
+                        self.assertNotIn(ref, identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES + identity.CHART_ROLES)
+                        self.assertEqual(item['subjects'][0]['kind'], 'ServiceAccount')
+                    else:
+                        self.assertTrue(identity.covers(rbac, 'clusterroles', 'bind', name=ref, namespace=namespace))
+                elif kind in ('Role', 'ClusterRole'):
+                    self.assertTrue(identity.covers(rbac, kind.lower() + 's', 'create', namespace=namespace))
+                    for rule in item['rules']:
+                        self.assertTrue(identity.covers_rule(rule, namespace), rule)
+                elif kind == 'Secret':
+                    self.assertEqual(item['type'], identity.TOKEN_SECRET_TYPE)
+                    self.assertTrue(identity.covers('', 'secrets', 'create', namespace=namespace))
+                    self.assertNotEqual(item['metadata']['annotations'][identity.TOKEN_SECRET_ANNOTATION], identity.DELIVERY_PUSHER)
+                else:
+                    self.assertTrue(identity.covers('', 'namespaces', 'patch', name=arguments[2]))
+        # The installer holds every rule of the ClusterRoles the delegation
+        # checks bind, where they bind them: RBAC alone would allow them.
+        for _, document, policy in checks:
+            item = json.loads(document) if document else {}
+            if item.get('kind') in ('RoleBinding', 'ClusterRoleBinding') and item['roleRef']['name'] in bootstrap:
+                for rule in bootstrap[item['roleRef']['name']]['rules']:
+                    self.assertTrue(identity.covers_rule(rule, item['metadata'].get('namespace')), rule)
 
     def test_go_cel_guard_fixture_is_the_current_rendering(self):
         # runtime/k8s/internal/tektontasks/openshift_installer_guard_cel_test.go
