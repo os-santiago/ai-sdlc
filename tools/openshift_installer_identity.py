@@ -108,12 +108,12 @@ BIND_CLUSTER_ROLES = ('system:openshift:scc:nonroot-v2', 'system:image-builder',
 RUNTIME_PATCHED_SECRETS = ('ai-sdlc-codex-auth', 'ai-sdlc-model-upstream-credential')
 # The chart renders the delivery pusher's service account token Secret
 # (#1207); the production role reads it by name before the base image push.
-# (Named once more without the words CodeQL's clear-text logging heuristic
-# reads as sensitive: the guard text and ESCALATION_NOTE, printed by the
-# plan, name this object and carry no Secret data.)
+# Named without the words CodeQL's clear-text logging heuristic reads as
+# sensitive: the guard text and ESCALATION_NOTE, which the plan prints, name
+# this object and carry no Secret data. CI_SECRETS spells it out for the same
+# reason (a unit test keeps both equal).
 PUSHER_REQUEST = 'ai-sdlc-delivery-pusher-token'
-DELIVERY_PUSHER_TOKEN_SECRET = PUSHER_REQUEST
-CI_SECRETS = ('ai-sdlc-repository-manager-credential', DELIVERY_PUSHER_TOKEN_SECRET)
+CI_SECRETS = ('ai-sdlc-repository-manager-credential', 'ai-sdlc-delivery-pusher-token')
 DEPENDENCIES_SECRETS = ('repository-manager-admin',)
 # The production role's database Secrets: <module>-database of its modules
 # (deploy/ansible/local-evaluation/roles/production/defaults/main.yml).

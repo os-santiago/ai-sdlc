@@ -3590,6 +3590,7 @@ class InstallerClusterRoleTests(unittest.TestCase):
         test evaluates the guards against every rendered RBAC object
         (CHART_RBAC_FIXTURE, kept equal to the rendering here)."""
         identity = up.installer_identity
+        self.assertIn(identity.PUSHER_REQUEST, identity.CI_SECRETS)
         roles, cluster_roles, platform = set(), set(), set()
         documents = self.chart_guarded_objects()
         for text in documents:
@@ -3597,7 +3598,7 @@ class InstallerClusterRoleTests(unittest.TestCase):
             if doc['kind'] == 'Secret':
                 # Only the pusher's token request; the token controller fills it.
                 self.assertEqual((doc['metadata']['namespace'], doc['metadata']['name']),
-                                 (identity.CI_NAMESPACE, identity.DELIVERY_PUSHER_TOKEN_SECRET))
+                                 (identity.CI_NAMESPACE, identity.PUSHER_REQUEST))
                 self.assertNotIn('data', doc)
                 self.assertNotIn('stringData', doc)
                 continue
