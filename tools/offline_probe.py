@@ -25,6 +25,10 @@ START_EVENTS = {'FailedCreatePodSandBox', 'FailedCreatePodContainer', 'FailedKil
 START_STDERR = ('container not found', 'is not running', 'unable to upgrade connection',
                 'does not have a host assigned', 'cannot exec into a container')
 EXIT_STDERR = re.compile(r'command terminated with exit code (\d+)')
+# The fixture exits CONTROL_FAILED when a positive control (a check expecting
+# 'reachable') cannot establish its verdict: retrying can never hide a denial.
+CONTROL_FAILED = 3
+PART_OF_LABEL = 'ai-sdlc-offline-conformance'
 
 
 class ProbeLaunchError(ValueError):
@@ -50,12 +54,15 @@ def command_failure(stderr, returncode):
 
     A command run inside a probe pod that exits by itself (code below 128)
     is a check that failed, for example the fixture refusing a writable root:
-    a denial, never retried. A signal exit (128 and above) is a launch
-    failure."""
+    a denial, never retried — unless the fixture marked it CONTROL_FAILED, a
+    positive control whose failure can never hide a denial. A signal exit
+    (128 and above) is a launch failure."""
     text = (stderr or '').lower()
     exited = EXIT_STDERR.search(text)
     if exited:
         code = int(exited.group(1))
+        if code == CONTROL_FAILED:
+            return 'exit', code
         if code < 128:
             raise ValueError('Offline runtime probe check failed inside the probe pod (exit code %d)' % code)
         return 'exit', code
@@ -75,7 +82,9 @@ def pod_failure(pods, events):
             reasons.add('Failed')
         for container in status.get('containerStatuses', []) + status.get('initContainerStatuses', []):
             state = container.get('state', {})
-            reasons.add(state.get('waiting', {}).get('reason'))
+            reason = state.get('waiting', {}).get('reason')
+            if reason:
+                reasons.add(reason)
             if state.get('terminated'):
                 reasons.add('Terminated')
     if reasons & PULL_REASONS:
@@ -155,13 +164,20 @@ def retried(attempt, attempts=ATTEMPTS, backoff=BACKOFF_SECONDS, sleep=time.slee
 
     Returns the result and the failure labels of earlier attempts."""
     failures = []
+
+    def message(error):
+        # The denial message stands on its own; earlier classes stay recorded
+        # so that a retried positive-control failure is never lost (#995).
+        return str(error) + ('' if not failures else
+                             '; earlier probe attempts failed (' + ', '.join(failures) + ')')
+
     for number in range(1, attempts + 1):
         try:
             return attempt(), failures
         except ProbeLaunchError as error:
             denied = denial(error)
             if denied is not None:
-                raise ValueError(str(denied) + '; probe cleanup also failed') from error
+                raise ValueError(message(denied)) from error
             failures.append(error.label())
             if number == attempts:
                 raise ProbeLaunchError(error.summary, error.failure_class, error.exit_code, attempts) from error
@@ -169,6 +185,27 @@ def retried(attempt, attempts=ATTEMPTS, backoff=BACKOFF_SECONDS, sleep=time.slee
             print('Offline runtime probe attempt %d/%d failed (%s); no denial inferred, retrying in %ds'
                   % (number, attempts, error.label(), delay), file=sys.stderr, flush=True)
             sleep(delay)
+        except ValueError as error:
+            if failures:
+                raise ValueError(message(error)) from error
+            raise
+
+
+def adopted_uid(call, args, name):
+    """The uid of a probe resource whose create failed but may have committed.
+
+    Looked up by name and adopted only when it carries the conformance label,
+    so a retry never leaks it and a foreign namesake is never deleted. None
+    when absent or unreachable: the original create failure stands."""
+    try:
+        metadata = json.loads(call(args)).get('metadata', {})
+    except ProbeLaunchError:
+        return None
+    if metadata.get('name') != name:
+        return None
+    if metadata.get('labels', {}).get('app.kubernetes.io/part-of') != PART_OF_LABEL:
+        return None
+    return metadata.get('uid')
 
 
 def pod(namespace, name, image, runtime_class=None):
@@ -220,32 +257,46 @@ def verify_once(kubectl, image, runtime_class):
         return call(['-n', namespace, 'exec', name, '--', 'node', '-e', SCRIPT, mode, *args])
 
     try:
-        created = json.loads(call(['create', '-f', '-', '-o', 'json'], {
-            'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
-            'labels': {'app.kubernetes.io/part-of': 'ai-sdlc-offline-conformance',
-                       'pod-security.kubernetes.io/enforce': 'restricted'}}}))
-        uid = created['metadata']['uid']
+        try:
+            created = json.loads(call(['create', '-f', '-', '-o', 'json'], {
+                'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
+                'labels': {'app.kubernetes.io/part-of': PART_OF_LABEL,
+                           'pod-security.kubernetes.io/enforce': 'restricted'}}}))
+            uid = created['metadata']['uid']
+        except ProbeLaunchError:
+            # A timed-out create may still have committed server-side: adopt
+            # the namespace by name and label so the retry cannot leak it.
+            uid = adopted_uid(call, ['get', 'namespace', namespace, '-o', 'json'], namespace)
+            raise
         # Deliberately no NetworkPolicy: native connectivity is the positive
         # control, while the offline runtime must enforce its own boundary.
         for name in ('server-a', 'client', 'offline'):
             call(['create', '-f', '-'], pod(namespace, name, image, runtime_class if name == 'offline' else None))
         wait_ready(call, namespace, '90s')
         target = call(['-n', namespace, 'get', 'pod', 'server-a', '-o', 'jsonpath={.status.podIP}']).strip()
-        checked_network(probe('client', 'network', target), 'reachable')
+        checked_network(probe('client', 'network', target, 'reachable'), 'reachable')
         local = checked_local(probe('offline', 'local'))
         checked_network(probe('offline', 'network', target), 'unreachable')
         # Positive recheck prevents a dead server from being counted as a deny.
-        checked_network(probe('client', 'network', target), 'reachable')
+        checked_network(probe('client', 'network', target, 'reachable'), 'reachable')
         scc = call(['-n', namespace, 'exec', 'offline', '--', 'scc', '--version']).strip()
         if scc != '0.4.2':
             raise ValueError('Unexpected SCC version inside offline runtime')
         observed_uid = call(['-n', namespace, 'get', 'pod', 'offline', '-o', 'jsonpath={.metadata.uid}']).strip()
         if not observed_uid:
             raise ValueError('Offline probe Pod identity missing')
-        missing = json.loads(call(['create', '-f', '-', '-o', 'json'], {
-            'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
-            'metadata': {'name': missing_class}, 'handler': missing_class}))
-        missing_uid = missing['metadata']['uid']
+        try:
+            missing = json.loads(call(['create', '-f', '-', '-o', 'json'], {
+                'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
+                'metadata': {'name': missing_class,
+                             'labels': {'app.kubernetes.io/part-of': PART_OF_LABEL}},
+                'handler': missing_class}))
+            missing_uid = missing['metadata']['uid']
+        except ProbeLaunchError:
+            # Same adoption as the namespace: a cluster-scoped RuntimeClass
+            # committed before its timeout must not survive the retry.
+            missing_uid = adopted_uid(call, ['get', 'runtimeclass', missing_class, '-o', 'json'], missing_class)
+            raise
         call(['create', '-f', '-'], pod(namespace, 'missing-handler', image, missing_class))
         deadline = time.monotonic() + 30
         while True:
@@ -298,11 +349,15 @@ def verify_nodes_once(kubectl, image, runtime_class, nodes):
 
     results = {}
     try:
-        created = json.loads(call(['create', '-f', '-', '-o', 'json'], {
-            'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
-            'labels': {'app.kubernetes.io/part-of': 'ai-sdlc-offline-conformance',
-                       'pod-security.kubernetes.io/enforce': 'restricted'}}}))
-        uid = created['metadata']['uid']
+        try:
+            created = json.loads(call(['create', '-f', '-', '-o', 'json'], {
+                'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
+                'labels': {'app.kubernetes.io/part-of': PART_OF_LABEL,
+                           'pod-security.kubernetes.io/enforce': 'restricted'}}}))
+            uid = created['metadata']['uid']
+        except ProbeLaunchError:
+            uid = adopted_uid(call, ['get', 'namespace', namespace, '-o', 'json'], namespace)
+            raise
         names = {}
         for index, node in enumerate(nodes):
             name = 'offline-' + str(index)

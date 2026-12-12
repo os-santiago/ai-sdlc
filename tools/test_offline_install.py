@@ -188,15 +188,16 @@ class OfflineProbeRetryTests(unittest.TestCase):
         failures = {step: list(results) for step, results in failures}
         calls = []
         local = json.dumps({name: True for name in probe.LOCAL_KEYS})
+        not_found = subprocess.CompletedProcess([], 1, '', 'Error from server (NotFound)')
 
-        def outcome(step, args, stdout=''):
+        def outcome(step, args, stdout='', default=None):
             calls.append(step)
             if failures.get(step):
                 result = failures[step].pop(0)
                 if isinstance(result, BaseException):
                     raise result
                 return result
-            return subprocess.CompletedProcess(args, 0, stdout, '')
+            return default or subprocess.CompletedProcess(args, 0, stdout, '')
 
         def run(args, **kwargs):
             args = args[1:]
@@ -205,6 +206,10 @@ class OfflineProbeRetryTests(unittest.TestCase):
                 return outcome('namespace', args, json.dumps({'metadata': {'uid': 'ns-uid'}}))
             if args[:1] == ['create'] and body.get('kind') == 'RuntimeClass':
                 return outcome('runtimeclass', args, json.dumps({'metadata': {'uid': 'rc-uid'}}))
+            if args[:2] == ['get', 'namespace']:
+                return outcome('namespace-lookup', args, default=not_found)
+            if args[:2] == ['get', 'runtimeclass']:
+                return outcome('runtimeclass-lookup', args, default=not_found)
             if args[:1] == ['create']:
                 return outcome('pod', args)
             if 'wait' in args and '--for=condition=Ready' in args:
@@ -328,6 +333,93 @@ class OfflineProbeRetryTests(unittest.TestCase):
         with self.assertRaises(probe.ProbeLaunchError) as raised:
             self.verify(run)
         self.assertNotIn('secret-looking-output', str(raised.exception))
+
+    def test_a_failed_positive_control_is_retried_and_recorded(self):
+        # The fixture exits CONTROL_FAILED: a check expecting 'reachable' that
+        # cannot establish its verdict is a launch failure, never a denial.
+        run, calls = self.kubectl([('exec-client', [self.failed('command terminated with exit code %d'
+                                                                % probe.CONTROL_FAILED)])])
+        result = self.verify(run)
+        self.assertTrue(result['nativePositiveControls'])
+        self.assertEqual(result['probeAttempts'], 2)
+        self.assertEqual(result['retriedFailureClasses'], ['exit:%d' % probe.CONTROL_FAILED])
+        self.assertEqual(self.sleeps, [probe.BACKOFF_SECONDS])
+        self.assertEqual(calls.count('namespace'), 2)
+
+    def test_a_failed_negative_control_is_still_a_denial(self):
+        # Only a positive control is inconclusive; a failed denial check is not.
+        run, calls = self.kubectl([('exec-offline', [self.failed('command terminated with exit code 2')] * 3)])
+        with self.assertRaisesRegex(ValueError, r'check failed inside the probe pod \(exit code 2\)') as raised:
+            self.verify(run)
+        self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
+        self.assertEqual(calls.count('exec-offline'), 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_denial_after_a_retry_keeps_the_earlier_failure_class(self):
+        # The first attempt's positive-control failure is recorded even when a
+        # later attempt ends in a real denial.
+        run, calls = self.kubectl([('exec-client', [self.failed('command terminated with exit code %d'
+                                                                % probe.CONTROL_FAILED)])],
+                                  network='reachable')
+        with self.assertRaisesRegex(ValueError, 'did not establish') as raised:
+            self.verify(run)
+        self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
+        self.assertIn('exit:%d' % probe.CONTROL_FAILED, str(raised.exception))
+        self.assertEqual(calls.count('namespace'), 2)
+
+    def test_a_chained_denial_is_reported_without_a_cleanup_claim(self):
+        # retried() can reach a denial through the failure's context without a
+        # cleanup failure, so the message must not claim one.
+        def attempt():
+            try:
+                raise ValueError('Offline network probe did not establish the expected outcome')
+            except ValueError:
+                raise probe.ProbeLaunchError('Offline runtime probe command failed', 'timeout')
+        with patch('sys.stderr', io.StringIO()), \
+             self.assertRaisesRegex(ValueError, 'expected outcome') as raised:
+            probe.retried(attempt, sleep=lambda _s: None)
+        self.assertNotIn('cleanup', str(raised.exception))
+
+    def test_a_timed_out_namespace_create_is_adopted_and_removed(self):
+        # The create timed out but committed server-side: the namespace is
+        # found by name and label, adopted for cleanup and deleted.
+        found = subprocess.CompletedProcess([], 0, json.dumps({'metadata': {
+            'name': 'ai-sdlc-offlinecheck-x', 'uid': 'leaked',
+            'labels': {'app.kubernetes.io/part-of': probe.PART_OF_LABEL}}}), '')
+        run, calls = self.kubectl([('namespace', [subprocess.TimeoutExpired('kubectl', 110)]),
+                                   ('namespace-lookup', [found])])
+        result = self.verify(run)
+        self.assertEqual(result['retriedFailureClasses'], ['timeout'])
+        self.assertEqual(calls.count('namespace'), 2)
+        self.assertEqual(calls.count('namespace-lookup'), 1)
+        self.assertEqual(calls.count('cleanup'), 5, 'attempt 1 removes the adopted namespace too')
+
+    def test_a_lookup_without_our_label_is_never_deleted(self):
+        foreign = subprocess.CompletedProcess([], 0, json.dumps({'metadata': {
+            'name': 'ai-sdlc-offlinecheck-x', 'uid': 'foreign', 'labels': {}}}), '')
+        run, calls = self.kubectl([('namespace', [subprocess.TimeoutExpired('kubectl', 110)]),
+                                   ('namespace-lookup', [foreign])])
+        result = self.verify(run)
+        self.assertEqual(result['probeAttempts'], 2)
+        self.assertEqual(calls.count('cleanup'), 3, 'only the second attempt cleans up')
+
+    def test_a_timed_out_runtimeclass_create_is_adopted_and_removed(self):
+        found = subprocess.CompletedProcess([], 0, json.dumps({'metadata': {
+            'name': 'ai-sdlc-missing-x', 'uid': 'rc-leak',
+            'labels': {'app.kubernetes.io/part-of': probe.PART_OF_LABEL}}}), '')
+        run, calls = self.kubectl([('runtimeclass', [subprocess.TimeoutExpired('kubectl', 110)]),
+                                   ('runtimeclass-lookup', [found])])
+        result = self.verify(run)
+        self.assertEqual(result['retriedFailureClasses'], ['timeout'])
+        self.assertEqual(calls.count('runtimeclass-lookup'), 1)
+        self.assertEqual(calls.count('cleanup'), 6, 'the adopted class is deleted on both attempts')
+
+    def test_pod_failure_treats_a_container_without_a_reason_as_no_evidence(self):
+        running = {'items': [{'status': {'containerStatuses': [{'state': {'running': {}}}]}}]}
+        self.assertIsNone(probe.pod_failure(running, {'items': []}))
+        mixed = {'items': [{'status': {'containerStatuses': [{'state': {'running': {}}},
+                {'state': {'waiting': {'reason': 'ErrImagePull'}}}]}}]}
+        self.assertEqual(probe.pod_failure(mixed, {'items': []}), 'pull')
 
     def test_node_probe_retries_only_launch_failures(self):
         attempts = []

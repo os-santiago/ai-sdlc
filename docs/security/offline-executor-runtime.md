@@ -201,15 +201,22 @@ An offline Pod using the pinned SCC image must then prove:
 
 Only the fixture's structured results establish network denial; exec failures,
 timeouts and unexpected server responses fail verification. Probe namespaces
-and the missing-handler RuntimeClass are deleted with UID preconditions.
+and the missing-handler RuntimeClass are deleted with UID preconditions. When
+a namespace or RuntimeClass `create` fails, it may still have committed
+server-side: the probe looks the resource up by name, adopts it only when it
+carries the `ai-sdlc-offline-conformance` label, and removes it so a retry
+cannot leak it.
 
 A probe command that fails before any result was checked is a launch failure,
 not a denial. A gVisor sandbox start race just after node creation, or a slow
-image pull, can cause one. The installer retries the whole probe in a fresh
-namespace up to three times, waiting 10 s and then 20 s. It reports each
-failure with one class: `timeout`, `pull`, `start` or `exit <code>`. The
-message never includes command output. Some failures are never retried and
-stop the install, as before:
+image pull, can cause one. A positive control — a check inside a probe pod
+that expects `reachable`, like the client to server-a checks — also fails as
+a launch failure: the fixture exits `CONTROL_FAILED` for it, and retrying a
+failed positive control can never hide a denial. The installer retries the
+whole probe in a fresh namespace up to three times, waiting 10 s and then
+20 s. It reports each failure with one class: `timeout`, `pull`, `start` or
+`exit <code>`. The message never includes command output. Some failures are
+never retried and stop the install, as before:
 
 - a failed check;
 - unexpected output;

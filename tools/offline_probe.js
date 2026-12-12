@@ -8,7 +8,16 @@ const os = require('os');
 
 const mode = process.argv[1];
 const target = process.argv[2];
+// The expected verdict marks a positive control: its failure can never hide a
+// denial, so the fixture exits CONTROL_FAILED and the caller may retry it.
+const expected = process.argv[3];
+const CHECK_FAILED = 2;
+const CONTROL_FAILED = 3;
 const marker = 'ai-sdlc-offline-probe-v1';
+
+function controlFailed(mode, expectation) {
+  return mode === 'network' && expectation === 'reachable';
+}
 
 function rootMountReadOnly(mountinfo) {
   const roots = mountinfo.trim().split('\n').map(line => line.split(' ')).filter(fields => fields[4] === '/');
@@ -65,6 +74,10 @@ async function main() {
     results.udp4 = await udp(target, 'udp4');
     results.udp6Mapped = await udp('::ffff:' + target, 'udp6');
     console.log(JSON.stringify(results));
+    // A verdict is still printed for the caller's own check, but a failed
+    // positive control exits nonzero so it is never mistaken for a denial.
+    if (controlFailed(mode, expected) && Object.values(results).some(value => value !== expected))
+      process.exitCode = CONTROL_FAILED;
     return;
   }
   if (mode !== 'local') throw Error('unknown conformance mode');
@@ -94,7 +107,10 @@ async function main() {
     rootReadOnly: true, workspaceWritable: true, externalInterfacesAbsent: true }));
 }
 function run() {
-  main().catch(() => { console.error('offline conformance fixture failed'); process.exit(2); });
+  main().catch(() => {
+    console.error('offline conformance fixture failed');
+    process.exit(controlFailed(mode, expected) ? CONTROL_FAILED : CHECK_FAILED);
+  });
 }
-module.exports = { rootMountReadOnly, run };
+module.exports = { rootMountReadOnly, controlFailed, CONTROL_FAILED, CHECK_FAILED, run };
 if (require.main === module) run();
