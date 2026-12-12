@@ -1059,6 +1059,35 @@ class PlaybookGuards(unittest.TestCase):
     def credential(self):
         return json.loads((self.state / 'production/registry-push.json').read_text())
 
+    def assert_waits_for_database(self, objects, module, db, database, user, image_pattern):
+        """The application pod holds the application until its database accepts
+        connections: one bounded pg_isready loop, from the database's own pinned
+        image, under the pod's restricted context, and only the application
+        container after it (the delivery controller patches it by name)."""
+        pod = objects[('Deployment', 'ai-sdlc-production', module)]['spec']['template']['spec']
+        database_pod = objects[('Deployment', 'ai-sdlc-production', db)]['spec']['template']['spec']
+        self.assertEqual([c['name'] for c in pod['containers']], [module])
+        self.assertEqual([c['name'] for c in pod['initContainers']], ['wait-for-database'])
+        wait = pod['initContainers'][0]
+        self.assertRegex(wait['image'], image_pattern)
+        self.assertEqual(wait['image'], database_pod['containers'][0]['image'])
+        self.assertEqual(wait['command'], ['sh', '-c'])
+        script = wait['args'][0]
+        self.assertIn('until pg_isready -q -t 3 -h %s -p 5432 -d %s -U %s; do' % (db, database, user), script)
+        self.assertIn('deadline=$(($(date +%s) + 240))', script)
+        self.assertIn('exit 1', script)
+        # On timeout, one unquiet attempt says why (no response, rejecting, DNS).
+        self.assertIn('pg_isready -t 3 -h %s -p 5432 -d %s -U %s >&2' % (db, database, user), script)
+        self.assertEqual(wait['securityContext'], {'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True,
+                                                   'capabilities': {'drop': ['ALL']}})
+        self.assertEqual(wait['resources'], {'requests': {'cpu': '10m', 'memory': '16Mi'},
+                                             'limits': {'cpu': '100m', 'memory': '64Mi'}})
+        self.assertTrue(pod['securityContext']['runAsNonRoot'])
+        self.assertEqual(pod['securityContext']['seccompProfile'], {'type': 'RuntimeDefault'})
+        # No credential, Secret, volume, port or probe in the wait.
+        for field in ('env', 'envFrom', 'volumeMounts', 'ports', 'livenessProbe', 'readinessProbe', 'startupProbe'):
+            self.assertNotIn(field, wait)
+
     def assert_no_production_write(self):
         self.assertEqual(self.kubectl_stdin('apply') + self.kubectl_stdin('create'), [])
         self.assertEqual([c for c in self.called('podman', 'exec') if 'sh' in c['argv']], [])
@@ -1110,10 +1139,17 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(manifests.count('name: QUARKUS_OTEL_SDK_DISABLED'), 2)
         self.assertEqual(manifests.count('kubernetes.io/hostname: ' + CLUSTER + '-control-plane'), 5)
         self.assertNotIn('get-data', manifests)
-        self.assertNotIn('initContainers', manifests)
         self.assertEqual(len(self.scenario['builds']), 1, 'the base is built once')
         # The rendered policies, exactly: who may reach the registry and each database.
         objects = self.applied_objects()
+        alpine = r'^docker\.io/library/postgres:18-alpine@sha256:[0-9a-f]{64}$'
+        for module, db, database, user in (('rest-villains', 'villains-db', 'villains_database', 'superbad'),
+                                           ('rest-heroes', 'heroes-db', 'heroes_database', 'superman')):
+            self.assert_waits_for_database(objects, module, db, database, user, alpine)
+            # kind keeps the application's fixed UID at the pod level only; the wait inherits it.
+            pod = objects[('Deployment', 'ai-sdlc-production', module)]['spec']['template']['spec']
+            self.assertEqual(pod['securityContext']['runAsUser'], 185)
+        self.assertEqual(manifests.count('initContainers:'), 2, 'only the applications wait')
         policies = {(k[1], k[2]): v['spec'] for k, v in objects.items() if k[0] == 'NetworkPolicy'}
         deny = {'podSelector': {}, 'policyTypes': ['Ingress', 'Egress']}
         self.assertEqual(policies[('ai-sdlc-delivery', 'default-deny')], deny)
@@ -1371,9 +1407,11 @@ class PlaybookGuards(unittest.TestCase):
             pod = objects[('Deployment', 'ai-sdlc-production', name)]['spec']['template']['spec']
             self.assertEqual(pod['securityContext'], {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}}, name)
             self.assertNotIn('nodeSelector', pod)
-            for container in pod['containers']:
+            for container in pod['containers'] + pod.get('initContainers', []):
                 self.assertEqual(container['securityContext'], {'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True,
                                                                 'capabilities': {'drop': ['ALL']}})
+        self.assert_waits_for_database(objects, 'rest-villains', 'villains-db', 'villains_database', 'superbad',
+                                       r'^docker\.io/library/postgres:18-trixie@sha256:[0-9a-f]{64}$')
         for word in ('runAsUser', 'runAsGroup', 'fsGroup', 'nodeSelector', 'NodePort', 'nodePort'):
             self.assertNotIn(word, applied)
         database = objects[('Deployment', 'ai-sdlc-production', 'villains-db')]['spec']['template']['spec']['containers'][0]

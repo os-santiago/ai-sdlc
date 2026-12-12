@@ -59,6 +59,37 @@ Adapted from each module's `deploy/k8s/java25-kubernetes.yml`:
 - **No `get-data` init container.** The `%prod` profile drops and recreates
   the schema and loads `import.sql`, so **every rollout resets the demo
   data**; the databases use `emptyDir`.
+- **The application waits for its database.** An init container,
+  `wait-for-database`, runs `pg_isready -h <database Service> -p 5432 -d
+  <database> -U <user>` every 2 seconds until the database accepts TCP
+  connections, and fails after 240 seconds (the kubelet then retries it with
+  back-off, and the pod shows `Init:Error`). It uses the database's own
+  pinned image (Alpine on kind, Debian on OpenShift), holds no password,
+  Secret or volume, and runs under the pod's restricted context (non-root,
+  RuntimeDefault seccomp, read-only root filesystem, no capabilities).
+  It shares the application's labels, so the application's NetworkPolicy
+  (cluster DNS and its database on 5432) and the database's policy (only its
+  application) already admit it. Without it, rest-heroes (Hibernate
+  Reactive, `drop-and-create`) could start before PostgreSQL accepted
+  connections: its schema generation failed with only a warning, the
+  application stayed up and ready, and every request answered 500
+  (`relation "hero" does not exist`) until it restarted (#1208). The
+  delivery controller patches only the application container's image, by
+  name, so its rollouts are unchanged.
+- **A replaced database pod loses the schema.** The data lives in an
+  `emptyDir`, which survives a container restart but not a new pod
+  (deletion, eviction, a node restart). The applications create their schema
+  only at startup, so after a new database pod they answer 500 on their API
+  (`/api/heroes/random`, `/api/villains/random`) while `/q/health/ready`
+  stays `UP` (it tests only the connection). Restart the applications once
+  the database is ready: `kubectl -n ai-sdlc-production rollout restart
+  deploy/rest-heroes deploy/rest-villains`. The delivery controller's smoke
+  checks and soak use the same API paths, so a delivery in progress fails and
+  rolls back instead of certifying such a state. No liveness probe on an
+  API path restarts them automatically: it would restart the application on
+  every database interruption, count as a soak restart unrelated to the
+  delivered change, and tie the platform template to an application endpoint
+  that a delivered change may move.
 - **`QUARKUS_OTEL_SDK_DISABLED=true`**: no collector runs in the namespace.
 - **Datasources** as environment variables: rest-villains uses JDBC
   (`QUARKUS_DATASOURCE_JDBC_URL`), rest-heroes the reactive client
