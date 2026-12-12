@@ -2585,6 +2585,8 @@ def owned_operators(cluster, cluster_uid, cluster_name):
         for item in cluster.get(resource, selector=selector, **({'namespace': OSC_NAMESPACE} if namespaced else {})):
             if not is_up_owned(item, cluster_uid, cluster_name):
                 continue
+            if resource == 'namespaces' and (_meta(item).get('labels') or {}).get(bridge_egress.PROBE_LABEL):
+                continue  # a modelBridge probe namespace, maybe in use: plan_down lists the stale ones apart
             entry = {'resource': resource, 'name': _meta(item)['name']}
             if namespaced:
                 entry['namespace'] = _meta(item)['namespace']
@@ -2656,6 +2658,9 @@ def plan_down(config, cluster, remove_operators=False):
     if service_account_mode(config) and not usable:
         plan['identityNote'] = ('the installer service account (or its ClusterRole or binding) up created is absent, so '
                                 'down removes the installation with the configured kubeconfig')
+    # modelBridge probe namespaces an interrupted session left behind; a
+    # recent one may belong to a running up or status and is never listed.
+    plan['probeNamespaces'] = bridge_egress.stale_namespaces(cluster, cluster_uid, config['cluster'])
     operators = owned_operators(cluster, cluster_uid, config['cluster'])
     if remove_operators:
         plan['operators'] = operators
@@ -2758,6 +2763,8 @@ def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
     if csvs:
         record_pending(config['cluster'], [p for p in pending_csvs(config['cluster'])
                                            if (p['namespace'], p['name']) not in done])
+    for name in plan.get('probeNamespaces', []):
+        cluster.delete('namespace', name)
     # Last: until the policies are gone the Group is the administrator
     # exemption of whoever runs down.
     groups_removed = {item['name']: delete_admin_group(cluster, item, cluster_uid, config['cluster'])
@@ -2767,7 +2774,8 @@ def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
     kept = [i['resource'] + ' ' + i['name'] + ' (' + i['kept'] + ')' for i in plan.get('operators', []) if i.get('kept')]
     if plan['installerRecord']:
         forget_state(config)
-    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups') if plan.get(k)},
+    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups', 'probeNamespaces')
+                    if plan.get(k)},
                    **({'operators': operators} if operators else {}))
     return dict({'deleted': removed, 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}),
                 **({'adminGroupResults': groups_removed} if groups_removed else {}),

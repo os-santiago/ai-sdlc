@@ -331,7 +331,12 @@ digest (`@sha256:969c614c…`; it has `/bin/sh` and `curl`). With the block,
    (administrator) identity. It creates a temporary namespace of its own,
    `ai-sdlc-egress-probe-<id>` and labelled as up's, so a concurrent
    `status` never deletes its pods. It also removes owned probe namespaces
-   that an interrupted run left behind more than an hour ago. A fresh
+   that an interrupted run left behind more than six hours ago. Six hours is
+   well above the longest session (about 1 h 45 min with `probeSeconds: 900`:
+   the measurement, the lock wait, the restarts and every verification
+   round), so this age-based cleanup never removes the namespace of an `up`
+   or `status` still running. `down` removes the same stale namespaces, and
+   never a recent one, even with `--remove-operators`. A fresh
    namespace gets its `default` ServiceAccount and its SCC UID range
    (`openshift.io/sa.scc.uid-range`) from controllers a moment after it is
    created, and admission refuses a pod created before then. So up waits up
@@ -342,7 +347,11 @@ digest (`@sha256:969c614c…`; it has `/bin/sh` and `curl`). With the block,
    `egressEchoURL`. The pods require `restricted-v2` through
    `openshift.io/required-scc` (OpenShift 4.14 or later): non-root with no
    fixed UID, every capability dropped, `RuntimeDefault` seccomp and a
-   read-only root. Every node must answer within `probeSeconds`. Otherwise
+   read-only root. Every node must answer within `probeSeconds`, a window
+   that starts before the first pod is created: pod creation (with its
+   retries), the image pull and the answer all count against it, and a pod
+   created late gets only the time left as its `activeDeadlineSeconds`.
+   Deleting the pods afterwards is cleanup, outside the window. Otherwise
    up stops with `model-bridge-egress-incomplete` and leaves the file as it
    was, the same rule as the loop above.
 3. Updates `CLUSTER_EGRESS` under an exclusive lock
@@ -389,10 +398,15 @@ digest (`@sha256:969c614c…`; it has `/bin/sh` and `curl`). With the block,
    `GET <upstream>/v1/models` answers 401: admitted, token required. The
    probe sends no credential and never reads the token file. After a few
    rounds, further apart each time, a 403 stops up with
-   `model-bridge-egress-refused`. Any other code (`000` unreachable, `502`
-   the model service down behind Caddy) stops it with
-   `model-bridge-upstream-unavailable`: the allowlist is right, so check the
-   model service. Then up deletes the namespace.
+   `model-bridge-egress-refused`. Any other code stops it with
+   `model-bridge-upstream-unavailable`. A `502` or another HTTP code came
+   from Caddy, which admitted the node, so check the model service behind
+   it. `000` means no HTTP answer at all (TLS, DNS or connection failure
+   between the nodes and the bridge), so admission could not be checked:
+   check that the nodes reach the bridge. Then up deletes the namespace. If
+   only that deletion fails, the allowlist stays in place and the report
+   carries `probeCleanup` (`model-bridge-probe-cleanup-incomplete`); the
+   namespace is removed later as a stale one.
 5. After a successful installer run, measures every node again. It then
    removes the installer host address when up added it and no node (now),
    `additionalCIDRs`, other cluster or foreign entry needs it. When the set
@@ -402,12 +416,33 @@ digest (`@sha256:969c614c…`; it has `/bin/sh` and `curl`). With the block,
    host admitted, and becomes the `model-bridge-release-incomplete` warning
    in `warnings` and `modelBridgeRelease` with its remedy, not a failed up.
    Rerun `up` to remove the address, or remove it by hand. A failed up also
-   keeps the host admitted for the rerun.
+   keeps the host admitted for the rerun. If putting the previous file back
+   fails too, the warning carries `restored: false` and says that admission
+   is not confirmed: compare the file with its `.bak` copy. `released` is
+   true only when no entry still covers the host address: an
+   `additionalCIDRs` or foreign network that contains it keeps it admitted
+   (`released: false`, `entryRemoved: true`, and a note naming the network).
+   When the release succeeded but the probe namespace could not be deleted,
+   `released` stays true and the namespace failure is reported apart as
+   `model-bridge-probe-cleanup-incomplete`.
 
 `./install.sh openshift status` takes the same measurement, but only reads
-the file. It reports `model-bridge-egress-drift` with the `observed` node
+the file. It is not read-only on the cluster: like up, it creates the
+temporary probe namespace and one pod per schedulable node, reads their
+logs, deletes them, and removes stale probe namespaces. So `status` with
+`modelBridge` needs the same configured (administrator) kubeconfig as up:
+list nodes and `egressips.k8s.ovn.org`, create, get and delete namespaces,
+create, list and delete pods, and get pod logs. Run it without
+`modelBridge` in the configuration for a read-only check. It reads the file
+before and after the measurement; when a concurrent up rewrote it, or its
+pending-activation marker came or went, meanwhile, it measures once more,
+then reports `model-bridge-egress-inconsistent` instead of comparing the
+probes with the wrong list. A marker left by an interrupted up is reported
+the same way: rerun up. It reports `model-bridge-egress-drift` with the `observed` node
 addresses, the `allowed` entries, the `missing` ones (refused with 403), the
-`stale` ones that up would remove, and the `keptForeign` ones it keeps. A
+`stale` ones that up would remove (by up's own rule: an entry another
+cluster's record still holds is never stale), and the `keptForeign` ones it
+keeps. A
 missing address makes the installation not ready. So do a 403
 (`model-bridge-egress-refused`) and any other code than 401
 (`model-bridge-upstream-unavailable`) from a node. This is how a cluster

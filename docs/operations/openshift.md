@@ -14,7 +14,7 @@ be recreated whenever needed:
 cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, credential paths
 ./install.sh openshift up     --config ocp.json --plan   # offline: every step, nothing read or changed
 ./install.sh openshift up     --config ocp.json          # operators, sandbox, registry check, installer
-./install.sh openshift status --config ocp.json          # read-only, per layer
+./install.sh openshift status --config ocp.json          # read-only per layer (modelBridge: probe pods)
 ./install.sh openshift down   --config ocp.json          # lists, then asks for the cluster name
 ```
 
@@ -341,7 +341,11 @@ down refuse a configuration in these cases:
 
 The release and namespaces therefore belong to the only record of that cluster.
 
-`status` is read-only, including the local state. It does not run the
+`status` is read-only, including the local state, with one exception: with
+`modelBridge`, it creates and deletes a temporary probe namespace and pods
+as the configured administrator to measure the node egress
+([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).
+It does not run the
 installer's `status`, which rewrites the saved kubeconfig. It reports `ready`
 only when the installer record matches, the RuntimeClass exists, every
 workload the configuration installs is present with all replicas ready

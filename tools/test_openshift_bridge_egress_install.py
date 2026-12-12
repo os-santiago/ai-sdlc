@@ -276,9 +276,10 @@ class MeasureTests(Base):
         config = self.config()
         old, recent, foreign = (bridge.namespace_object(bridge.NAMESPACE + '-' + n, UID, 'ai-sdlc-beta')
                                 for n in ('old', 'recent', 'foreign'))
-        old['metadata']['creationTimestamp'] = '2026-12-12T08:00:00Z'
-        recent['metadata']['creationTimestamp'] = '2026-12-12T09:50:00Z'
-        foreign['metadata']['creationTimestamp'] = '2026-12-12T08:00:00Z'
+        # STALE_SECONDS is 6 h: 'recent' (2 h, a long probeSeconds: 900 session) is in use.
+        old['metadata']['creationTimestamp'] = '2026-12-12T03:00:00Z'
+        recent['metadata']['creationTimestamp'] = '2026-12-12T08:00:00Z'
+        foreign['metadata']['creationTimestamp'] = '2026-12-12T03:00:00Z'
         foreign['metadata']['annotations'][up.OWNER_ANNOTATION] = 'another-cluster'
         kube = FakeKube(self.caddy, self.NODES, namespaces=[old, recent, foreign])
         now = bridge.datetime.datetime(2026, 12, 12, 10, 0, tzinfo=bridge.datetime.timezone.utc)
@@ -446,7 +447,7 @@ class InstallerHostTests(Base):
         self.assertEqual(report['installerHost'], {'address': '198.51.100.7/32', 'admitted': True})
         self.assertIn('198.51.100.7/32', self.allowlist())
         release = session.release(cluster, UID)
-        self.assertEqual(release['installerHost'], {'address': '198.51.100.7/32', 'released': True})
+        self.assertEqual(release['installerHost'], {'address': '198.51.100.7/32', 'released': True, 'entryRemoved': True})
         self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32', '203.0.113.99/32'])
         self.assertNotIn('198.51.100.7/32', bridge.read_state(self.env.read_text())[UID]['entries'])
         self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'] * 2)
@@ -851,6 +852,196 @@ class FileSafetyTests(Base):
         session.admit(cluster, UID)
         self.assertEqual({p['spec']['containers'][0]['image'] for p in kube.created if p['kind'] == 'Pod'},
                          {bridge.PROBE_IMAGE})
+
+
+class ReviewRobustnessTests(Base):
+    """CodeRabbit round on #1212: session bounds, messages and failure paths."""
+    OTHER = '0f0e0d0c-0000-4000-8000-0000000000b2'
+
+    def test_stale_cleanup_never_reaches_a_running_session(self):
+        self.assertGreater(bridge.STALE_SECONDS, bridge.max_session_seconds())
+        self.assertGreater(bridge.max_session_seconds(), 3600)  # probeSeconds 900 sessions outlast an hour
+
+    def test_the_round_window_starts_before_the_first_pod(self):
+        config = self.config(probeSeconds=30)
+        refused = 'pods "x" is forbidden: serviceaccount "default" not found'
+        kube = FakeKube(self.caddy, self.NODES, pending={'worker-2'}, create_errors=[refused, refused])
+        with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+            session = bridge.prepare(config, FakeHost(self.caddy))
+        with self.assertRaisesRegex(ValueError, bridge.INCOMPLETE + '.*worker-2'):
+            session.admit(self.cluster(config, kube), UID)
+        # 6 s of create backoff come out of the 30 s window, not on top of it.
+        self.assertLess(kube.now, 6 + 30)
+        deadlines = [p['spec']['activeDeadlineSeconds'] for p in kube.created if p['kind'] == 'Pod']
+        self.assertEqual(deadlines, [30, 24, 24])
+
+    def test_no_http_answer_never_claims_caddy_admitted_the_node(self):
+        config = self.config()
+        kube = FakeKube(self.caddy, self.NODES, forced={'worker-0': '000'})
+        with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+            session = bridge.prepare(config, FakeHost(self.caddy))
+        with self.assertRaisesRegex(ValueError, bridge.UNAVAILABLE) as caught:
+            session.admit(self.cluster(config, kube), UID)
+        self.assertIn('could not be checked', str(caught.exception))
+        self.assertNotIn('Caddy admits worker-0', str(caught.exception))
+        self.assertNotIn('(no 403)', str(caught.exception))
+        report = bridge.status(self.cluster(config, FakeKube(self.caddy, self.NODES,
+                                                             forced={'worker-0': '000', 'worker-1': '502'})), config, UID)
+        problem = [p for p in report['problems'] if p.startswith(bridge.UNAVAILABLE)][0]
+        self.assertIn('no HTTP answer from worker-0', problem)
+        self.assertIn('Caddy admits worker-1', problem)
+
+    def test_an_entry_another_cluster_holds_is_not_reported_stale(self):
+        session, cluster, _, _ = self.admit(nodes={'b-0': '203.0.113.10'}, admitInstallerHost=False)
+        session.admit(cluster, self.OTHER)
+        session, cluster, _, _ = self.admit(admitInstallerHost=False)
+        session.admit(cluster, UID)
+        moved = {'worker-0': '203.0.113.20', 'worker-1': '203.0.113.21', 'worker-2': '203.0.113.20'}
+        config = self.config(admitInstallerHost=False)
+        report = bridge.status(self.cluster(config, FakeKube(self.caddy, moved)), config, UID)
+        # .11 was only this cluster's: stale; .10 the other cluster still holds: kept.
+        self.assertEqual(report['stale'], ['203.0.113.11/32'])
+        self.assertIn('203.0.113.10/32', report['keptForeign'])
+        session, cluster, _, _ = self.admit(nodes=moved, admitInstallerHost=False)
+        applied = session.admit(cluster, UID)
+        self.assertEqual(applied['before']['stale'], ['203.0.113.11/32'])
+        self.assertEqual(applied['allowlist']['removed'], ['203.0.113.11/32'])
+        self.assertIn('203.0.113.10/32', self.allowlist())
+
+    def test_a_result_above_the_size_limit_is_refused_before_any_write(self):
+        padded = ENV + '#' * (bridge.MAX_ENV_BYTES - len(ENV) - 20) + '\n'
+        self.env.write_text(padded)
+        self.caddy.load()
+        session, cluster, _, host = self.admit()
+        with self.assertRaisesRegex(ValueError, 'would exceed 64 KiB'):
+            session.admit(cluster, UID)
+        self.assertEqual(self.env.read_text(), padded)
+        self.assertEqual(host.restarts, [])
+        self.assertFalse((self.dir / ('caddy.env' + bridge.BACKUP_SUFFIX)).exists())
+        self.assertFalse(Path(str(self.env) + bridge.PENDING_SUFFIX).exists())
+
+    def test_a_failed_sync_after_the_replace_is_restored(self):
+        session, cluster, kube, host = self.admit()
+        session.admit(cluster, UID)
+        admitted = self.env.read_text()
+        real_sync, calls = bridge._fsync_directory, []
+
+        def failing(directory):
+            calls.append(directory)
+            if len(calls) == 3:  # the release's replace of the environment file itself
+                raise OSError(errno.EIO, 'I/O error')
+            real_sync(directory)
+
+        with patch.object(bridge, '_fsync_directory', failing):
+            release = session.release(cluster, UID)
+        self.assertEqual(release['warning'], bridge.RELEASE_INCOMPLETE)
+        self.assertTrue(release['restored'])
+        self.assertEqual(self.env.read_text(), admitted)
+        self.assertIn(HOST + '/32', self.caddy.allowed)
+        self.assertIn('stays admitted', release['remedy'])
+
+    def test_a_failed_restore_reports_admission_as_unconfirmed(self):
+        class FailingRestore(FakeHost):
+            def restart(self, service, seconds=bridge.SERVICE_SECONDS):
+                if len(self.restarts) == 2:  # admit, release; the restoring restart fails
+                    raise ValueError('Unit ' + service + ' is failed after the restart')
+                super().restart(service, seconds)
+
+        session, cluster, kube, _ = self.admit(host=FailingRestore(self.caddy))
+        session.admit(cluster, UID)
+        kube.forced['worker-1'] = '502'
+        release = session.release(cluster, UID)
+        self.assertFalse(release['restored'])
+        self.assertIn('not confirmed', release['remedy'])
+        self.assertNotIn('stays admitted', release['remedy'])
+
+    def test_a_failed_namespace_cleanup_keeps_the_release_result(self):
+        session, cluster, kube, _ = self.admit()
+        session.admit(cluster, UID)
+        real_delete = cluster.delete
+
+        def delete(resource, name, namespace=None):
+            if resource == 'namespace':
+                raise bridge.subprocess.CalledProcessError(1, ['kubectl', 'delete'])
+            real_delete(resource, name, namespace)
+
+        cluster.delete = delete
+        release = session.release(cluster, UID)
+        self.assertTrue(release['installerHost']['released'])
+        self.assertEqual(release['warning'], bridge.PROBE_CLEANUP)
+        self.assertIn('oc delete namespace ' + bridge.NAMESPACE + '-', release['remedy'])
+        # A failed release with a failed cleanup reports the release's own failure.
+        session, cluster, kube, _ = self.admit()
+        session.admit(cluster, UID)
+        kube.forced['worker-1'] = '502'
+        cluster.delete = delete
+        release = session.release(cluster, UID)
+        self.assertEqual(release['warning'], bridge.RELEASE_INCOMPLETE)
+        self.assertIn(bridge.UNAVAILABLE, release['detail'])
+
+    def test_a_wider_network_that_still_admits_the_host_is_not_released(self):
+        session, cluster, _, _ = self.admit(additionalCIDRs=['198.51.100.0/24'])
+        session.admit(cluster, UID)
+        release = session.release(cluster, UID)
+        self.assertEqual(release['installerHost']['released'], False)
+        self.assertTrue(release['installerHost']['entryRemoved'])
+        self.assertIn('198.51.100.0/24', release['installerHost']['note'])
+
+    def status_with_changes(self, changes):
+        self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.10/32 203.0.113.11/32'))
+        self.caddy.load()
+        config = self.config()
+        real_measure, calls = bridge.measure, []
+
+        def measure(*args, **kwargs):
+            calls.append(1)
+            if len(calls) <= changes:
+                self.env.write_text(self.env.read_text() + '# rewritten %d\n' % len(calls))
+            return real_measure(*args, **kwargs)
+
+        with patch.object(bridge, 'measure', measure):
+            report = bridge.status(self.cluster(config, FakeKube(self.caddy, self.NODES)), config, UID)
+        return report, len(calls)
+
+    def test_status_measures_again_when_the_file_changes_meanwhile(self):
+        report, rounds = self.status_with_changes(1)
+        self.assertEqual(rounds, 2)
+        self.assertEqual(report['problems'], [])
+        report, rounds = self.status_with_changes(5)
+        self.assertEqual(rounds, bridge.STATUS_ATTEMPTS)
+        self.assertEqual([p.split(':')[0] for p in report['problems']], [bridge.INCONSISTENT])
+        self.assertNotIn('verification', report)
+
+    def test_status_reports_a_pending_activation(self):
+        self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.10/32 203.0.113.11/32'))
+        self.caddy.load()
+        Path(str(self.env) + bridge.PENDING_SUFFIX).write_text('')
+        config = self.config()
+        report = bridge.status(self.cluster(config, FakeKube(self.caddy, self.NODES)), config, UID)
+        self.assertEqual([p.split(':')[0] for p in report['problems']], [bridge.INCONSISTENT])
+        self.assertIn('rerun up', report['problems'][0])
+
+
+class DownProbeNamespaceTests(up_tests.Base):
+    def probe_namespace(self, fake, name, created):
+        item = bridge.namespace_object(name, UID, 'ai-sdlc-beta')
+        item['metadata']['creationTimestamp'] = created
+        fake.add(item)
+
+    def test_down_never_deletes_a_running_probe_and_removes_stale_ones(self):
+        self.record()
+        fake = up_tests.installed_cluster()
+        now = bridge.datetime.datetime.now(bridge.datetime.timezone.utc)
+        stamp = lambda hours: (now - bridge.datetime.timedelta(hours=hours)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.probe_namespace(fake, bridge.NAMESPACE + '-running', stamp(0))
+        self.probe_namespace(fake, bridge.NAMESPACE + '-stale', stamp(12))
+        code, out = self.main(['down', '--config', str(self.write()), '--plan', '--remove-operators'], fake)
+        plan = json.loads(out)
+        self.assertEqual(plan['probeNamespaces'], [bridge.NAMESPACE + '-stale'])
+        self.assertFalse([i for i in plan['operators'] if i['name'].startswith(bridge.NAMESPACE)])
+        self.main(['down', '--config', str(self.write()), '--yes', '--remove-operators'], fake)
+        self.assertIsNotNone(fake.find('namespaces', bridge.NAMESPACE + '-running'))
+        self.assertIsNone(fake.find('namespaces', bridge.NAMESPACE + '-stale'))
 
 
 class ConfigTests(up_tests.Base):
