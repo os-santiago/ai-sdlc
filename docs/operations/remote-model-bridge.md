@@ -304,6 +304,77 @@ MODEL_SERVICE_PORT=18091
 Add the address you test from (step 9), and the installer host's public
 address while you install (step 9), temporarily; then remove them.
 
+### Automated: `./install.sh openshift up` with `modelBridge`
+
+When this kit runs on the installer host itself, the one-command OpenShift
+install ([quick start](openshift.md#quick-start-one-command)) can do this step
+and the temporary installer-host admission of step 9 for you. It is off
+unless the configuration names it:
+
+```json
+"modelBridge": {"mode": "local-caddy"}
+```
+
+The defaults are `envFile: /etc/ai-sdlc-remote-caddy/caddy.env`,
+`service: ai-sdlc-remote-caddy`, `admitInstallerHost: true`,
+`releaseInstallerHost: true`, `additionalCIDRs: []`,
+`egressEchoURL: https://api.ipify.org`,
+`probeImage: registry.access.redhat.com/ubi9/ubi-minimal` and
+`probeSeconds: 180`. With the block, `up`:
+
+1. Before any change, checks that the environment file is readable and
+   writable, that the unit is loaded, and that `install.modelUpstream` is the
+   HTTPS endpoint. With `admitInstallerHost`, it also reads the host's public
+   address from `egressEchoURL`.
+2. After the operators and before the installer, runs as the configured
+   (administrator) identity. It creates the temporary namespace
+   `ai-sdlc-egress-probe`, labelled as up's, and starts one short-lived pod
+   on each schedulable node, pinned with `nodeName`. Each pod reads that
+   node's egress address from `egressEchoURL`. The pods require
+   `restricted-v2` through `openshift.io/required-scc` (OpenShift 4.14 or
+   later): non-root with no fixed UID, every capability dropped,
+   `RuntimeDefault` seccomp and a read-only root. Every node must
+   answer within `probeSeconds`. Otherwise up stops with
+   `model-bridge-egress-incomplete` and leaves the file as it was, the same
+   rule as the loop above.
+3. Sets `CLUSTER_EGRESS` to exactly the measured `/32` addresses, plus
+   `additionalCIDRs`, plus the installer host while up installs. Any other
+   entry is removed. When that set differs from the file's, up rewrites the
+   file atomically. Other lines, the file mode and the owner are kept, and
+   the previous file is kept as `caddy.env.ai-sdlc-up.bak`. It then runs
+   `systemctl restart ai-sdlc-remote-caddy` and waits until the unit is
+   active. When the set is already right, nothing is written or restarted.
+4. Checks from every node, again with probe pods, that
+   `GET <upstream>/v1/models` answers 401: admitted, token required. The
+   probe sends no credential and never reads the token file. A 403 stops up
+   with `model-bridge-egress-refused`. Then up deletes the namespace.
+5. After a successful installer run, removes the installer host address
+   again, unless a node or `additionalCIDRs` leaves through the same
+   address. It restarts Caddy and repeats the 401 check. A failed up keeps
+   the host admitted for the rerun.
+
+`./install.sh openshift status` takes the same measurement, but only reads
+the file. It reports `model-bridge-egress-drift` with the `observed` node
+addresses, the `allowed` entries, the `missing` ones (refused with 403) and
+the `stale` ones. A missing address makes the installation not ready. This
+is how a cluster restart that brings new node addresses shows up. Rerun
+`up` to correct it.
+
+Limits:
+
+- It requires the bridge on the installer host, and `up` run as root, for the
+  environment file and `systemctl`. On a remote bridge host, use the manual
+  loop above.
+- The pods measure the nodes' own egress from a namespace no `EgressIP`
+  selects. When the cluster has an `EgressIP`, up refuses: put its addresses
+  in `CLUSTER_EGRESS` (or `additionalCIDRs`) and leave `modelBridge` out.
+  Pinning `ai-sdlc-runtime` with an `EgressIP` is still the recommended,
+  stable setup on clusters that support it.
+- The nodes must reach `egressEchoURL` and pull `probeImage`. On a
+  restricted network, set both to reachable equivalents.
+- Probes run when `up` or `status` runs. Between runs, a changed address
+  still shows up only as 403s in Caddy's access log.
+
 ## 8. TLS front end: Caddy
 
 [`Caddyfile`](../../tools/local_model_service/deploy/Caddyfile) terminates TLS
@@ -381,8 +452,9 @@ sudo systemctl restart ai-sdlc-remote-caddy
 ```
 
 Remove it (and restart Caddy again) once the installation and any `doctor`
-probe are done. When the installer host is the workstation itself behind the
-same router, its public address is the router's, which the probe reaches only
+probe are done. `./install.sh openshift up` with `modelBridge` does both for
+you ([automated](#automated-installsh-openshift-up-with-modelbridge)). When
+the installer host is the workstation itself behind the same router, its public address is the router's, which the probe reaches only
 with hairpin NAT; then pass `--skip-model-probe` to `local` and check from
 outside (above) instead.
 

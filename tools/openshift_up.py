@@ -63,6 +63,7 @@ import dependency_cache_warm_install as dependency_cache_warm
 import dependency_proxy_install
 import install
 import install_console
+import openshift_bridge_egress as bridge_egress
 import openshift_install
 import repository_manager_install
 import tekton_ci_install
@@ -266,7 +267,7 @@ def validate(config):
     """Every structural and cross-field rule, before anything runs. The
     installer's offline plan then checks the derived flags (up only)."""
     _fields(config, 'The configuration', ('apiVersion', 'kind', 'cluster', 'kubeconfig', 'context', 'install'),
-            ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage', 'admins'))
+            ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage', 'admins', 'modelBridge'))
     if config['apiVersion'] != API_VERSION or config['kind'] != KIND:
         raise ValueError('Unsupported configuration: apiVersion must be ' + API_VERSION + ' and kind ' + KIND)
     _string(config['cluster'], 'cluster', install.CLUSTER_NAME)
@@ -394,6 +395,7 @@ def validate(config):
     validate_console(config)
     validate_production(config)
     validate_storage(config)
+    bridge_egress.validate(config)
     return config
 
 
@@ -1001,6 +1003,7 @@ def plan_up(config):
             step['patchIfNeeded'] = {'resource': delivery_registry.IMAGE_REGISTRY_CONFIG + '/cluster',
                                      'patch': {'spec': {'disableRedirect': True}}, 'warning': IMAGE_REGISTRY_WARNING}
         steps.append(step)
+    steps += bridge_egress.plan_steps(config, 'before')
     if admin_group(config):
         steps.append({'step': 'admin-group',
                       'createIfAbsent': [admin_group_object(config, ['INSTALLING_USER'] + config.get('admins', {}).get('users', []))],
@@ -1029,6 +1032,7 @@ def plan_up(config):
             'revision, waiting up to ciSeconds and then requesting the remaining runs; rerun up when the report\'s '
             'ciCache is not filled (install.dependencyCacheWarm)'))
     steps.append(installer_step)
+    steps += bridge_egress.plan_steps(config, 'after')
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
             'offline': True, 'files': local_files(config), 'steps': steps,
             'console': console_plan(config), **({'production': production_plan(config)} if 'production' in config else {}),
@@ -1826,6 +1830,7 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
     require_files(config)
+    bridge = bridge_egress.prepare(config)  # modelBridge: checked before any change (#1191)
     validation = installer(installer_args(config, 'plan'), capture=True)
     if validation.returncode != 0:
         detail = (validation.stderr or '').strip().splitlines()[-1:] or ['exit %d' % validation.returncode]
@@ -1847,6 +1852,9 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     registry = ensure_image_registry(cluster, config)
     if registry is not None:
         report['imageRegistry'] = registry
+    if bridge is not None:
+        # As the admin identity: probe pods per node, then the host's allowlist.
+        report['modelBridge'] = bridge.admit(cluster, cluster_uid)
     if planned is not None:
         # Planned (and refused when impossible) before any change; applied
         # last, so a failed prerequisite leaves no Group behind.
@@ -1863,6 +1871,8 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     if 'bootstrap' in config.get('production', {}):
         report['productionBootstrap'] = production_bootstrap(config, bootstrapper)
     report['console'] = console_report(cluster, config)
+    if bridge is not None:
+        report['modelBridgeRelease'] = bridge.release(cluster, cluster_uid)
     if 'production' in config:
         found = production_routes(cluster, config) if production_exposure(config) == 'route' else ([], [], [])
         report['production'] = dict({'exposure': production_exposure(config), 'roleVars': production_role_vars(config)},
@@ -2254,6 +2264,10 @@ def status(config, cluster, installer=None):
     report['ready'] = bool(report['installer'].get('installed') and report['runtimeClass']['present']
                            and (report.get('tektonCI', {}).get('ready', True))
                            and not report.get('kata', {}).get('problems'))
+    bridge = bridge_egress.status(cluster, config, cluster_uid)
+    if bridge is not None:
+        report['modelBridge'] = bridge
+        report['ready'] = report['ready'] and not bridge['problems']
     return report
 
 
