@@ -210,8 +210,12 @@ func TestSummariesAreDecodedStrictlyAndBounded(t *testing.T) {
 	message := func(m string) string {
 		return strings.Replace(failing, `"compilerErrors":[]`, `"compilerErrors":[],"failureMessages":[`+m+`]`, 1)
 	}
-	for _, ok := range []string{`{"test":"a.B.c","type":"","message":"x"}`, `{"test":"a.B.c\\d","type":"T","message":"x"}`} {
-		if _, err := ParseMavenSummary(message(ok)); err != nil {
+	withTest := strings.Replace(failing, `"failingTests":["a.B.c"]`, `"failingTests":["a.B.c\\d"]`, 1)
+	for _, ok := range []string{
+		message(`{"test":"a.B.c","type":"","message":"x"}`),
+		strings.Replace(withTest, `"compilerErrors":[]`, `"compilerErrors":[],"failureMessages":[{"test":"a.B.c\\d","type":"T","message":"x"}]`, 1),
+	} {
+		if _, err := ParseMavenSummary(ok); err != nil {
 			t.Fatal("a message without a type, or a test with a backslash as in failingTests", ok, err)
 		}
 	}
@@ -228,6 +232,9 @@ func TestSummariesAreDecodedStrictlyAndBounded(t *testing.T) {
 		message(`{"test":"a.B.c","type":"T","message":"café"}`),
 		message(`{"test":"a.B.c","type":"` + strings.Repeat("T", MaxFailureNameBytes+1) + `","message":"x"}`),
 		message(`{"test":"a.B.c","type":"T","message":"x","extra":1}`),
+		// A message for a test failingTests does not keep is not the bounded
+		// shape the task publishes.
+		message(`{"test":"a.B.other","type":"T","message":"x"}`),
 		strings.Replace(good, `"module"`, `"extra":1,"module"`, 1),
 		strings.Replace(good, `"failingTests":[]`, `"failingTests":["a","b","c","d","e","f","g","h","i","j","k"]`, 1),
 		strings.Replace(good, `"failingTests":[],`, ``, 1),

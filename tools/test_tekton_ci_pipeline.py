@@ -1066,6 +1066,29 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(kept['failingTests'], ['a.B.t%02d' % i for i in range(10)])
         self.assertEqual([m['test'] for m in kept['failureMessages']], ['a.B.t%02d' % i for i in range(1, 10)])
 
+    def test_failure_messages_survive_a_tab_in_the_test_name(self):
+        # A literal tab byte in a name is written as a space in failingTests,
+        # exactly as the message pass writes it, so the case keeps its message
+        # and the name still matches a kept failingTests entry.
+        for task in ('maven-build-test', 'maven-dependencies'):
+            summary = self.run_summary('<testsuite tests="1" failures="1">\n'
+                                       '<testcase name="ta\tb" classname="a.B">\n<failure message="x" type="T"/>\n</testcase>\n'
+                                       '</testsuite>\n', task)
+            self.assertEqual(summary['failingTests'], ['a.B.ta b'], task)
+            self.assertEqual(summary['failureMessages'],
+                             [{'test': 'a.B.ta b', 'type': 'T', 'message': 'x'}], task)
+            self.assertFalse(summary['truncated'], 'a normalized name loses nothing the summary keeps')
+
+    def test_failure_messages_cap_an_attribute_or_body_line_before_the_list(self):
+        text = step('maven-build-test', 'summarize')['script']
+        self.assertIn('substr(xml(attr(tag, "message")), 1, 4096)', text,
+                      'an attribute of report size must not enter fmsgs')
+        self.assertIn('substr(t, 1, 4096)', text, 'a body line is capped for the same reason')
+        summary = self.run_summary('<testsuite tests="1" failures="1">\n<testcase name="t" classname="a.B">\n'
+                                   '<failure message="%s" type="T"/>\n</testcase>\n</testsuite>\n' % ('y' * 5000))
+        self.assertEqual(summary['failureMessages'][0]['message'], 'y' * 600)
+        self.assertTrue(summary['truncated'], 'a capped message lost text')
+
     def test_summary_stays_within_the_result_bound(self):
         text = step('maven-build-test', 'summarize')['script']
         with tempfile.TemporaryDirectory() as directory:

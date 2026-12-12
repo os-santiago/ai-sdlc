@@ -283,7 +283,19 @@ cut, or a removed or replaced character. The messages
 are untrusted repository output written by code under test: the generator
 receives them inside the tool result's untrusted framing, as data, never
 instructions. `ParseMavenSummary` refuses more than 10 entries or an entry
-outside these bounds.
+outside these bounds, or a `test` that `failingTests` does not keep.
+
+**A summary-shape change is a paired CI/runtime change.** The install plan
+reports the CI desired state as `ciSHA256`, and `install.py` applies Tekton
+before the chart's `helm upgrade`, so the new tasks are live while the
+previous runtime still parses results. An older `ParseMavenSummary` rejects
+unknown fields outright, so a `build_test` with failing tests in that
+window — a summary carrying `failureMessages` to a runtime that predates
+it — returns `ErrOutcome` and the delivery flow reports `ErrPipeline`
+instead of a test failure. Reinstall the CI and the runtime together, and
+roll them back together: a runtime older than the field must never face
+tasks that emit it. The reverse pair, a new runtime with older tasks, is
+harmless — the field is simply absent.
 
 Tekton stores results JSON-escaped in each step's
 termination message, and the kubelet gives each container min(4,096, 12,288 /

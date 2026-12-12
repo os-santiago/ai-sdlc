@@ -161,7 +161,8 @@ func strict(raw string, value any) error {
 	return nil
 }
 
-// ParseMavenSummary decodes a Maven summary strictly and checks its bounds.
+// ParseMavenSummary decodes a Maven summary strictly and checks its bounds;
+// a failure message must name a test failingTests keeps.
 func ParseMavenSummary(raw string) (MavenSummary, error) {
 	var s MavenSummary
 	if strict(raw, &s) != nil || s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > 10 ||
@@ -169,8 +170,14 @@ func ParseMavenSummary(raw string) (MavenSummary, error) {
 		s.Failures < 0 || s.Errors < 0 || s.Skipped < 0 || len(s.FailureMessages) > MaxFailureMessages {
 		return MavenSummary{}, ErrOutcome
 	}
+	// A message belongs to a failing test: its test appears in failingTests,
+	// as the task writes it.
+	names := make(map[string]bool, len(s.FailingTests))
+	for _, name := range s.FailingTests {
+		names[name] = true
+	}
 	for _, m := range s.FailureMessages {
-		if !validFailureMessage(m) {
+		if !validFailureMessage(m) || !names[m.Test] {
 			return MavenSummary{}, ErrOutcome
 		}
 	}

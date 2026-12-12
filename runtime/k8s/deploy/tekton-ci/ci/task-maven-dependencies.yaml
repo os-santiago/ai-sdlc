@@ -502,7 +502,9 @@ spec:
             function attr(s, a) { if (match(s, " " a "=\"[^\"]*\"")) return substr(s, RSTART + length(a) + 3, RLENGTH - length(a) - 4); return "" }
             function xml(s) { gsub(/&quot;/, "\"", s); gsub(/&apos;/, "'\''", s); gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s); gsub(/&amp;/, "\\&", s); return s }
             /<testcase / { line = $0; sub(/.*<testcase /, " ", line); name = xml(attr(line, "name")); cls = xml(attr(line, "classname")) }
-            /<(failure|error)[ >\/]/ { if (name != "") print cls "." name; name = "" }
+            # A literal tab becomes a space, as finish writes it in the
+            # message pass below, so a tab in a name keeps its message.
+            /<(failure|error)[ >\/]/ { if (name != "") { test = cls "." name; gsub(/\t/, " ", test); print test } name = "" }
           ' "$@" | sort -u | head -n 10)"
           # Failure messages (issue 1019): one line per failing case, first
           # failure or error element only, as test<TAB>type<TAB>message<TAB>lost,
@@ -527,7 +529,7 @@ spec:
             function bodyline(s,  t) {
               if (++read > 400) { if (usebody) lost = 1; return }
               sub(/^[ \t]*<!\[CDATA\[/, "", s); sub(/\]\]>.*$/, "", s); s = xml(s)
-              t = s; sub(/^[ \t]+/, "", t)
+              t = s; sub(/^[ \t]+/, "", t); t = substr(t, 1, 4096)
               if (t ~ /^at /) { if (frame == "" && index(t, "at " cls ".") == 1) frame = t; return }
               if (t ~ /^\.\.\. [0-9]+ more/) return
               if (usebody && t != "") { if (kept < 6) { msg = msg (kept ? "\001" : "") t; kept++ } else lost = 1 }
@@ -537,7 +539,9 @@ spec:
             /<testcase / { line = $0; sub(/.*<testcase /, " ", line); name = xn(attr(line, "name")); cls = xn(attr(line, "classname")) }
             /<(failure|error)[ >\/]/ && name != "" {
               tag = $0; match(tag, /<(failure|error)[ >\/]/); tag = substr(tag, RSTART)
-              test = cls "." name; name = ""; kind = xml(attr(tag, "type")); msg = xml(attr(tag, "message"))
+              # A message attribute or body line is capped before it enters
+              # fmsgs; a cut byte marks the summary truncated below.
+              test = cls "." name; name = ""; kind = xml(attr(tag, "type")); msg = substr(xml(attr(tag, "message")), 1, 4096)
               usebody = (msg == ""); kept = 0; read = 0; frame = ""; lost = 0
               end = index(tag, ">"); rest = end ? substr(tag, end + 1) : ""
               if (end == 0) { finish(); next }
