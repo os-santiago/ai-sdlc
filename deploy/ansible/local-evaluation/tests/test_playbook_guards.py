@@ -1076,6 +1076,8 @@ class PlaybookGuards(unittest.TestCase):
         self.assertIn('until pg_isready -q -t 3 -h %s -p 5432 -d %s -U %s; do' % (db, database, user), script)
         self.assertIn('deadline=$(($(date +%s) + 240))', script)
         self.assertIn('exit 1', script)
+        # On timeout, one unquiet attempt says why (no response, rejecting, DNS).
+        self.assertIn('pg_isready -t 3 -h %s -p 5432 -d %s -U %s >&2' % (db, database, user), script)
         self.assertEqual(wait['securityContext'], {'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True,
                                                    'capabilities': {'drop': ['ALL']}})
         self.assertEqual(wait['resources'], {'requests': {'cpu': '10m', 'memory': '16Mi'},

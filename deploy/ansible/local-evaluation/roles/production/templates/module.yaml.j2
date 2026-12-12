@@ -237,6 +237,7 @@ spec:
               deadline=$(($(date +%s) + {{ database_wait_seconds }}))
               until pg_isready -q -t 3 -h {{ db }} -p 5432 -d {{ m.database }} -U {{ m.database_user }}; do
                 if [ "$(date +%s)" -ge "$deadline" ]; then
+                  pg_isready -t 3 -h {{ db }} -p 5432 -d {{ m.database }} -U {{ m.database_user }} >&2
                   echo "{{ db }} did not accept connections within {{ database_wait_seconds }}s" >&2
                   exit 1
                 fi
