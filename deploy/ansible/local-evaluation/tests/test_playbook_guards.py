@@ -1588,6 +1588,7 @@ class PlaybookGuards(unittest.TestCase):
         self.assertIn('WARNING: kept the installed base ' + self.BASE_DIGEST, self.output)
         record = json.loads((self.state / 'production/base-image.json').read_text())
         self.assertEqual((record['digest'], record['kept'], record['stale']), (self.BASE_DIGEST, True, True))
+        self.assertEqual((record['tag'], record['from']), ('', ''), 'a stale kept base names no current tag')
         self.assertEqual(record['image'], self.OPENSHIFT_REGISTRY + '/superheroes-jvm-base@' + self.BASE_DIGEST)
         inspected = [c['argv'][-1] for c in self.called('skopeo', 'inspect')]
         self.assertTrue(any(i.endswith('/ai-sdlc-production/superheroes-jvm-base@' + self.BASE_DIGEST) for i in inspected))
@@ -1596,7 +1597,9 @@ class PlaybookGuards(unittest.TestCase):
         self.scenario['servedBase'] = self.BASE_DIGEST
         self.assertEqual(self.run_seed(keep), 0, self.output[-3000:])
         self.assertNotIn('WARNING: kept the installed base', self.output)
-        self.assertFalse(json.loads((self.state / 'production/base-image.json').read_text())['stale'])
+        current = json.loads((self.state / 'production/base-image.json').read_text())
+        self.assertFalse(current['stale'])
+        self.assertRegex(current['tag'], r'^[0-9a-f]{16}$')
         # The registry no longer holds it: refused, nothing built.
         self.assertNotEqual(self.run_seed(dict(values, ai_sdlc_production_base_keep_digest='sha256:' + '2' * 64)), 0)
         self.assertIn('the registry no longer serves the installed base', self.output)

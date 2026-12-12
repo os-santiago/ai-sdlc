@@ -2314,7 +2314,7 @@ class FakeRole:
 
     def __init__(self, fake, events, digest='a' * 64, seed_rc=0, role_rc=0):
         self.fake, self.events, self.digest, self.seed_rc, self.role_rc = fake, events, digest, seed_rc, role_rc
-        self.pushes, self.interrupt = 0, None
+        self.pushes, self.interrupt, self.routes = 0, None, []
 
     def __call__(self, argv):
         values = json.loads(argv[argv.index('-e') + 1])
@@ -2344,6 +2344,9 @@ class FakeRole:
             return completed()
         assert argv[1] == str(up.PRODUCTION_PLAYBOOK), argv
         self.events.append(('role', values))
+        for item in self.routes:
+            # The Routes the role creates (and a router admits).
+            self.fake.add(item, resource='routes.route.openshift.io')
         return completed(returncode=self.role_rc)
 
 
@@ -2382,11 +2385,12 @@ class ProductionBootstrapTests(Base):
     def base(self, digest):
         return INTEGRATED + '/superheroes-jvm-base@sha256:' + digest
 
-    def run_up(self, fake=None, digest='a' * 64, seed_rc=0, role_rc=0, production=None, **changes):
+    def run_up(self, fake=None, digest='a' * 64, seed_rc=0, role_rc=0, production=None, routes=(), local_rc=0, **changes):
         fake = fake or registry_cluster()
         self.events = []
         self.role = FakeRole(fake, self.events, digest, seed_rc, role_rc)
-        self.installer = RecordingInstaller(fake, self.events)
+        self.role.routes = list(routes)
+        self.installer = RecordingInstaller(fake, self.events, local_rc=local_rc)
         with patch.object(up, 'run_production_bootstrap', side_effect=self.role):
             return self.main(['up', '--config', str(self.write(production=production or self.BOOTSTRAP, **changes))],
                              fake, self.installer)
@@ -2772,6 +2776,121 @@ class ProductionBootstrapTests(Base):
                          ['rolebindings.rbac.authorization.k8s.io', 'serviceaccounts'])
         self.assertNotIn(SEEDER_SA, fake.objects)
         self.assertNotIn(SEEDER_BINDING, fake.objects)
+
+    # -- the console's production link on the first up (#1217) -------------
+
+    PREDICTED = 'https://rest-villains-ai-sdlc-production.apps.example.net/'
+
+    def module_route(self, name='rest-villains', host=None, admitted=True):
+        return route(name, 'ai-sdlc-production', host or name + '-ai-sdlc-production.apps.example.net', name,
+                     admitted=admitted, part_of=True)
+
+    def local_production_url(self):
+        argv = self.installer.calls[[c[0] for c in self.installer.calls].index('local')]
+        return argv[argv.index('--production-url') + 1] if '--production-url' in argv else None
+
+    def test_the_first_up_links_the_predicted_route_and_confirms_it_after_the_role(self):
+        code, out = self.run_up(routes=[self.module_route()])
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(self.local_production_url(), self.PREDICTED)
+        report = json.loads(out)
+        link = report['production']['consoleLink']
+        self.assertEqual((link['source'], link['route'], link['url'], link['confirmed']),
+                         ('predicted', 'rest-villains', self.PREDICTED, True))
+        self.assertEqual(link['from'], 'the project manifest\'s only delivery module')
+        self.assertNotIn('warnings', report)
+        self.assertNotIn('rerun up', out)
+
+    def test_a_predicted_route_the_role_did_not_serve_is_a_warning_naming_it(self):
+        for routes, state in (((), 'absent'), ((self.module_route(admitted=False),), 'not admitted by a router yet'),
+                              ((self.module_route(host='elsewhere.apps.example.net'),), 'skipped: host is not')):
+            with self.subTest(state):
+                code, out = self.run_up(routes=routes)
+                self.assertEqual(code, 0, self.stderr)
+                report = json.loads(out)
+                self.assertFalse(report['production']['consoleLink']['confirmed'])
+                warning = [w for w in report['warnings'] if 'predicted' in w]
+                self.assertEqual(len(warning), 1, report.get('warnings'))
+                self.assertIn('the production Route rest-villains is ' + state, warning[0])
+                self.assertIn(self.PREDICTED, warning[0])
+
+    def test_the_link_precedence_is_unchanged(self):
+        # install.productionUrl first.
+        code, out = self.run_up(install={'productionUrl': 'https://shop.example.net/'})
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(self.local_production_url(), 'https://shop.example.net/')
+        self.assertNotIn('consoleLink', json.loads(out)['production'])
+        # Then an admitted Route of the role's shape (here, the same host).
+        fake = registry_cluster()
+        fake.add(self.module_route(), resource='routes.route.openshift.io')
+        code, out = self.run_up(fake)
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(self.local_production_url(), self.PREDICTED)
+        self.assertEqual(json.loads(out)['production']['consoleLink']['source'], 'route')
+
+    def test_without_a_deterministic_host_nothing_is_predicted(self):
+        two = copy.deepcopy(self.source)
+        two['delivery']['modules'].append(dict(two['delivery']['modules'][0], name='rest-heroes'))
+        no_domain = copy.deepcopy(self.BOOTSTRAP)
+        del no_domain['appsDomain']
+        no_bootstrap = {'exposure': 'route', 'appsDomain': 'apps.example.net'}
+        for name, production, manifest in (('no apps domain', no_domain, self.source),
+                                           ('two modules, no linkModule', self.BOOTSTRAP, two),
+                                           ('no bootstrap', no_bootstrap, self.source)):
+            with self.subTest(name):
+                (self.dir / 'manifest.json').write_text(json.dumps(manifest))
+                fake = registry_cluster()
+                if 'bootstrap' in production:
+                    code, out = self.run_up(fake, production=production)
+                    calls = self.installer.calls
+                else:
+                    installer = Installer()
+                    code, out = self.main(['up', '--config', str(self.write(production=production))], fake, installer)
+                    calls = installer.calls
+                self.assertEqual(code, 0, self.stderr)
+                local = calls[[c[0] for c in calls].index('local')]
+                self.assertNotIn('--production-url', local)
+                link = json.loads(out)['production']['consoleLink']
+                self.assertEqual(link['source'], 'none')
+                self.assertIn('rerun up to link it', link['reason'])
+        # production.linkModule makes the module deterministic again.
+        (self.dir / 'manifest.json').write_text(json.dumps(two))
+        production = copy.deepcopy(self.BOOTSTRAP)
+        production['linkModule'] = 'rest-heroes'
+        code, out = self.run_up(production=production, routes=[self.module_route('rest-heroes')])
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(self.local_production_url(), 'https://rest-heroes-ai-sdlc-production.apps.example.net/')
+        link = json.loads(out)['production']['consoleLink']
+        self.assertEqual((link['from'], link['confirmed']), ('production.linkModule', True))
+
+    def test_the_plan_names_the_predicted_link(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write(production=self.BOOTSTRAP)), '--plan'], runner=None, installer=None)
+        plan = json.loads(out.getvalue())
+        run = plan['steps'][-1]['run']
+        self.assertEqual(run[run.index('--production-url') + 1], self.PREDICTED)
+        self.assertIn('predicted', plan['steps'][-1]['productionUrl'])
+        self.assertTrue(plan['production']['consoleLink'].startswith('predicted as --production-url ' + self.PREDICTED))
+        self.assertNotIn('rerun up', plan['production']['consoleLink'])
+
+    # -- #1213 delta audit nits --------------------------------------------
+
+    def test_an_installer_failure_on_an_existing_installation_names_the_reinstall(self):
+        fake = registry_cluster()
+        self.assertEqual(self.run_up(fake)[0], 0, self.stderr)
+        fake.release = 'deployed'
+        with self.assertRaisesRegex(ValueError, r'for an existing installation: .*down, then up'):
+            self.run_up(fake, local_rc=1)
+        self.assertFalse(json.loads(self.variant.read_text()) is None)
+
+    def test_a_variant_of_another_production_namespace_is_named(self):
+        other = 'image-registry.openshift-image-registry.svc:5000/old-production'
+        self.variant.write_text(json.dumps(dict(self.source, delivery=dict(
+            self.source['delivery'], registry=other, baseImage=other + '/superheroes-jvm-base@sha256:' + 'c' * 64))))
+        with self.assertRaisesRegex(ValueError, r'variant of another production namespace \(old-production, not '
+                                                r'ai-sdlc-production of install.environment\)'):
+            up.load(self.write(production=self.BOOTSTRAP))
 
     def test_without_bootstrap_up_never_runs_the_role(self):
         with patch.object(up, 'run_production_bootstrap') as run:

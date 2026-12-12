@@ -77,7 +77,11 @@ Three optional blocks complete the file:
   admitted, if that Route has the role's shape
   ([flow console route](#flow-console-route)). With several module Routes
   it requires `linkModule` and otherwise links nothing. On the first up,
-  before the role has run, no Route exists yet: up reports that and links
+  before the role has run, no Route exists yet. With `bootstrap`,
+  `appsDomain` and a deterministic module (`linkModule`, or the project
+  manifest's only delivery module), up predicts the link instead
+  ([production link on the first up](#production-link-on-the-first-up)), so
+  the first up links production. Otherwise up reports that and links
   nothing, so rerun up after the role.
 - `storage` passes `--storage-class` and `--shared-storage-class`
   ([storage.md](storage.md)). Set them at the first install: claims cannot
@@ -1749,7 +1753,8 @@ With `ai_sdlc_production_exposure: route`:
   installer derives the link only on kind, from the NodePort, and warns
   `production-url-not-kind` otherwise. `./install.sh openshift up` with
   `production.exposure: route` derives it from the admitted Route
-  ([quick start](#quick-start-one-command)).
+  ([quick start](#quick-start-one-command)), or predicts it on the first
+  up ([production link on the first up](#production-link-on-the-first-up)).
 
 The default, `nodeport`, renders the module manifests byte for byte as
 before.
@@ -2155,6 +2160,32 @@ the same name, labelled `app.kubernetes.io/part-of: ai-sdlc`, and, with
 Routes, including malformed ones, are listed under `skipped` with a reason
 and never stop up or status. With several module Routes, set
 `production.linkModule`; up does not choose one by name.
+
+### Production link on the first up
+
+On a first up with `production.bootstrap`, the installer runs before the
+production role has created the module Routes, so there is no admitted
+Route to link yet (#1217). When the host is deterministic, up predicts it
+before the installer instead. That is the case with `production.exposure:
+route`, `production.appsDomain`, and a module: `production.linkModule`, or
+the project manifest's only delivery module. The link is then
+`https://<module>-<install.environment>.<appsDomain>/`, the host the role's
+`module.yaml.j2` renders and the shape check above enforces. The order is
+unchanged:
+
+1. `install.productionUrl`, when set;
+2. an admitted production Route of that module (or the only one);
+3. the predicted Route, reported as `consoleLink.source: predicted`.
+
+After the production role, in the same up, the report confirms that an
+admitted Route of the role's shape serves that host (`consoleLink.confirmed`).
+If none does (the Route is absent, not admitted by a router yet, or skipped
+for its shape), up adds a warning that names the Route; the console keeps
+the link, which starts to work once the Route serves it. Without an apps
+domain, with several modules and no `linkModule`, or without
+`production.bootstrap`, nothing is predicted and the behaviour is as before.
+`--plan` shows the predicted `--production-url` on the installer step and in
+`production.consoleLink`.
 
 Validation so far: chart renders and their unit tests
 (`tools/test_helm.py`: Route, TLS, proxy and access review, NetworkPolicy,

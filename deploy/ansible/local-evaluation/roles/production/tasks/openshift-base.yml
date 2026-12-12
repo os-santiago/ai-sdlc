@@ -89,13 +89,17 @@
 
 # image: the pinned reference ./install.sh openshift up writes into the
 # project manifest variant after the seed.
+# A stale kept base is not what the current tag (or upstream pin) builds:
+# its record names no tag and no upstream, so nothing reads the pair as the
+# current Containerfile's digest.
 - name: Write the base image record
   ansible.builtin.copy:
     dest: "{{ ai_sdlc_production_state_dir }}/base-image.json"
     mode: "0600"
     content: >-
-      {{ {'tag': ai_sdlc_production_base_tag, 'digest': ai_sdlc_production_base_digest,
-          'from': ai_sdlc_production_base_from, 'registry': ai_sdlc_production_image_registry,
+      {{ {'tag': '' if ai_sdlc_production_base_stale | bool else ai_sdlc_production_base_tag,
+          'digest': ai_sdlc_production_base_digest,
+          'from': '' if ai_sdlc_production_base_stale | bool else ai_sdlc_production_base_from, 'registry': ai_sdlc_production_image_registry,
           'image': ai_sdlc_production_base_image, 'kept': ai_sdlc_production_base_keep_digest != '',
           'stale': ai_sdlc_production_base_stale | bool} | to_json }}
 

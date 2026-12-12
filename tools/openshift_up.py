@@ -782,8 +782,14 @@ def check_bootstrap_paths(config, path):
             current = json.loads(output.read_text()) if output.is_file() else None
         except (OSError, ValueError):
             current = None
-        if not (isinstance(current, dict) and isinstance(current.get('delivery'), dict)
-                and current['delivery'].get('registry') == registry):
+        found = current['delivery'].get('registry') if (isinstance(current, dict)
+                                                          and isinstance(current.get('delivery'), dict)) else None
+        prefix = delivery_registry.OPENSHIFT_REGISTRY + '/'
+        if isinstance(found, str) and found.startswith(prefix) and found != registry:
+            raise ValueError('production.bootstrap.manifestOutput is the variant of another production namespace ('
+                             + found[len(prefix):] + ', not ' + registry[len(prefix):] + ' of install.environment): '
+                             + str(output) + '; choose another path, or remove it if that namespace is gone')
+        if found != registry:
             raise ValueError('production.bootstrap.manifestOutput exists and is not a project manifest variant of the '
                              'integrated registry (' + registry + '), which up would overwrite: ' + str(output)
                              + '; remove it or choose another path')
@@ -1473,6 +1479,13 @@ def plan_up(config):
     installer_step = {'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(install_base, 'plan'),
                       'run': ['./install.sh'] + installer_args(install_config, 'local'),
                       'identity': 'installer' if service_account_mode(config) else 'admin'}
+    predicted = predicted_production_link(config)
+    if predicted is not None and config['install'].get('flowConsole') and 'productionUrl' not in config['install']:
+        # The same URL an admitted Route of that module would give (the
+        # role's shape fixes its host), so the first up links production.
+        installer_step['run'] += ['--production-url', predicted['url']]
+        installer_step['productionUrl'] = (predicted['url'] + ': predicted from ' + predicted['from'] + ' and '
+                                           'production.appsDomain; confirmed after the production role')
     if seeds_base(config):
         installer_step['projectManifest'] = (
             str(production_manifest_variant(config)) + ': the variant of install.projectManifest with the seeded base, '
@@ -1567,7 +1580,12 @@ def production_plan(config):
     if 'bootstrap' in config['production']:
         plan.update(production_bootstrap_plan(config))
     if production_exposure(config) == 'route' and config['install'].get('flowConsole'):
+        predicted = predicted_production_link(config)
         plan['consoleLink'] = (config['install']['productionUrl'] + ' (install.productionUrl)' if 'productionUrl' in config['install']
+                               else 'predicted as --production-url ' + predicted['url'] + ' (' + predicted['from']
+                                    + ': the Route ' + predicted['module'] + ' production.bootstrap creates on this up, '
+                                    'unless an admitted Route of that module already exists), confirmed after the '
+                                    'production role' if predicted is not None
                                else 'derived as --production-url from the admitted production Route '
                                     + (config['production'].get('linkModule') or '(the only module Route; set production.linkModule when there are several)')
                                     + ' in ' + config['install'].get('environment', 'ai-sdlc-production')
@@ -2685,17 +2703,51 @@ def production_report(urls, pending, skipped):
                 **({'skipped': skipped} if skipped else {}))
 
 
+def predicted_production_link(config):
+    """The production Route the role will create on this very up, when its
+    host is deterministic (#1217): production.bootstrap with route exposure
+    and production.appsDomain, and the module production.linkModule names or
+    the project manifest's only delivery module. {'module', 'host', 'url',
+    'from'} in the shape production_route_shape enforces and the role's
+    module.yaml.j2 renders (<module>-<namespace>.<domain>), or None."""
+    production = config.get('production', {})
+    if not ('bootstrap' in production and production_exposure(config) == 'route' and production.get('appsDomain')):
+        return None
+    module, origin = production.get('linkModule'), 'production.linkModule'
+    if not module:
+        try:
+            modules = (source_manifest(config).get('delivery') or {}).get('modules') or []
+        except (ValueError, AttributeError):
+            return None
+        names = [m.get('name') for m in modules if isinstance(m, dict)] if isinstance(modules, list) else []
+        if len(names) != 1 or not isinstance(names[0], str):
+            return None
+        module, origin = names[0], 'the project manifest\'s only delivery module'
+    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    host = module + '-' + namespace + '.' + production['appsDomain']
+    url = 'https://' + host + '/'
+    if (not _MODULE.fullmatch(module) or len(module + '-' + namespace) > 63 or len(host) > 253
+            or not install.valid_production_url(url)):
+        return None
+    return {'module': module, 'host': host, 'url': url, 'from': origin}
+
+
 def derived_production_url(cluster, config):
-    """--production-url from the admitted production Route, when the console
-    links production, the role exposes it by Route and the file sets no
-    install.productionUrl: (url, report) or (None, report). With several
-    module Routes and no production.linkModule nothing is chosen."""
+    """--production-url when the console links production, the role exposes
+    it by Route and the file sets no install.productionUrl: (url, report) or
+    (None, report). In order: the admitted production Route (of
+    production.linkModule, or the only one), else the Route the production
+    bootstrap will create on this up when its host is deterministic
+    (predicted_production_link, confirmed after the role by
+    confirm_predicted_link). With several module Routes and no module
+    chosen nothing is linked."""
     if not (config['install'].get('flowConsole') and production_exposure(config) == 'route'
             and 'productionUrl' not in config['install']):
         return None, None
     urls, pending, skipped = production_routes(cluster, config)
     extra = dict(**({'notAdmitted': pending} if pending else {}), **({'skipped': skipped} if skipped else {}))
-    wanted = config['production'].get('linkModule')
+    predicted = predicted_production_link(config)
+    wanted = config['production'].get('linkModule') or (predicted or {}).get('module')
     usable = [u for u in urls if install.valid_production_url(u['url'])]
     if wanted:
         chosen = [u for u in usable if u['name'] == wanted]
@@ -2704,11 +2756,36 @@ def derived_production_url(cluster, config):
                            + '): set production.linkModule to the one the console links'}, **extra)
     else:
         chosen = usable
+    if not chosen and predicted is not None:
+        return predicted['url'], dict({'source': 'predicted', 'route': predicted['module'], 'url': predicted['url'],
+                                       'from': predicted['from'],
+                                       'note': 'the Route production.bootstrap creates on this up; confirmed after the '
+                                               'production role'}, **extra)
     if not chosen:
         return None, dict({'source': 'none', 'reason': 'no admitted production Route' + (' ' + wanted if wanted else '')
-                           + ' yet; run the production role with production.exposure route, then rerun up to link it'},
-                          **extra)
+                           + ' yet; run the production role with production.exposure route, then rerun up to link it'
+                           + ('' if 'bootstrap' in config['production'] else ' (or set production.bootstrap, with '
+                              'production.appsDomain, so up predicts it)')}, **extra)
     return chosen[0]['url'], dict({'source': 'route', 'route': chosen[0]['name'], 'url': chosen[0]['url']}, **extra)
+
+
+def confirm_predicted_link(link, found):
+    """After the production role: whether an admitted Route of the role's
+    shape serves the predicted host. Returns a warning naming the Route, or
+    None (link['confirmed'] records the outcome)."""
+    if not link or link.get('source') != 'predicted':
+        return None
+    urls, pending, skipped = found
+    if any(u['name'] == link['route'] and u['url'] == link['url'] for u in urls):
+        link['confirmed'] = True
+        return None
+    link['confirmed'] = False
+    state = ('not admitted by a router yet' if link['route'] in pending else
+             'skipped: ' + next((s['reason'] for s in skipped if s['name'] == link['route']), '')
+             if any(s['name'] == link['route'] for s in skipped) else
+             'admitted for another host' if any(u['name'] == link['route'] for u in urls) else 'absent')
+    return ('the console links ' + link['url'] + ' (predicted), but the production Route ' + link['route'] + ' is '
+            + state + '; check the production role\'s modules (the Route ' + link['route'] + ') and the router')
 
 
 def console_report(cluster, config):
@@ -2825,9 +2902,9 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         result = installer(argv)
         if result.returncode != 0:
             seed = report.get('productionSeed') or {}
-            hint = ('. up rewrote ' + seed['projectManifest'] + ' for an existing installation: if the installer refused '
-                    'because the installed authority binds a different project manifest, rotating it requires '
-                    './install.sh openshift down, then up') if seed.get('changed') and seed.get('installationExisted') else ''
+            hint = ('. The installer installed ' + seed['projectManifest'] + ' for an existing installation: if it '
+                    'refused because the installed authority binds a different project manifest, rotating it requires '
+                    './install.sh openshift down, then up') if seed.get('installationExisted') else ''
             raise ValueError('./install.sh local failed (exit %d); the prerequisites stay in place and up is idempotent: '
                              'fix the cause above and rerun%s' % (result.returncode, hint))
         report['installedBy'] = record_installed_by(config, cluster_uid, installing_identity(cluster, config, report))
@@ -2877,6 +2954,10 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
             print('WARNING: ' + warning, file=sys.stderr, flush=True)
     if 'production' in config:
         found = production_routes(cluster, config) if production_exposure(config) == 'route' else ([], [], [])
+        warning = confirm_predicted_link(link, found)
+        if warning:
+            report.setdefault('warnings', []).append(warning)
+            print('WARNING: ' + warning, file=sys.stderr, flush=True)
         report['production'] = dict({'exposure': production_exposure(config), 'roleVars': production_role_vars(config)},
                                     **production_report(*found), **({'consoleLink': link} if link else {}))
     report['next'] = ['./install.sh openshift status --config FILE',
