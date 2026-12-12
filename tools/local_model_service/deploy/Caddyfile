@@ -9,7 +9,6 @@
 # Environment (for example /etc/ai-sdlc-remote-caddy/caddy.env, read by
 # ai-sdlc-remote-caddy.service):
 #   MODEL_HOST          the public DNS name, e.g. model.example.net
-#   ACME_EMAIL          the ACME account contact (expiry notices)
 #   CLUSTER_EGRESS      space-separated egress addresses/CIDRs of the cluster,
 #                       e.g. "203.0.113.10/32 203.0.113.11/32". Required: set it
 #                       to "0.0.0.0/0 ::/0" only to rely on the token alone.
@@ -18,10 +17,16 @@
 # ACME: TLS-ALPN-01 needs only TCP 443; HTTP-01 also needs TCP 80. The
 # address restriction below is applied after TLS, so it never blocks the
 # certificate authority's validation. A DNS-01 setup needs a Caddy build with
-# your DNS provider's module; replace the tls line accordingly.
-
+# your DNS provider's module; add a tls directive to the site accordingly.
+#
+# ACME account email: optional (Let's Encrypt does not require one). Caddy
+# refuses an "email" option without a value, so it lives in its own file,
+# imported only if present beside this Caddyfile: to receive notices, install
+# acme-email.caddy.example as acme-email.caddy and set ACME_EMAIL. Without
+# that file Caddy registers the account without a contact.
 {
-	email {$ACME_EMAIL}
+	# Optional ACME contact; a glob that matches no file imports nothing.
+	import acme-email*.caddy
 	# No admin API: nothing on the host can reconfigure Caddy at run time
 	# (restart the unit after editing this file).
 	admin off

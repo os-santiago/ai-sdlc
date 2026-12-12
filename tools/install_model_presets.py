@@ -468,14 +468,92 @@ def write_preset(preset, output_dir, force=False, environ=None, stdin=None, **se
             'notes': summary['notes']}
 
 
-def _write_remote_preset(output, force=False, *, url=None, token_file=None, **settings):
+def _remote_token(token_file):
+    """The operator's service token from token_file, refused (without its
+    value) when shorter than the service accepts."""
+    key = candidate_install.read_upstream_credential(token_file)
+    if len(key) < MIN_SERVICE_TOKEN:
+        raise ValueError('The remote-bridge token must be at least %d characters (for example: python3 -c '
+                         '"import secrets; print(secrets.token_urlsafe(32))")' % MIN_SERVICE_TOKEN)
+    return key
+
+
+# Service settings a rerun keeps from the existing configuration, with the
+# command-line flag that sets each one.
+REMOTE_SERVICE_FLAGS = {'service_port': '--bridge-port', 'binary': '--binary', 'cli_model': '--cli-model',
+                        'environment': '--pass-env', 'environment_values': 'environmentValues'}
+
+
+def ignored_service_settings(config, alias, bridge_settings):
+    """The flags of bridge_settings whose value differs from the existing
+    service configuration (so a rerun that keeps it ignores them), as sorted
+    flag names. Values are never returned: environment_values may be
+    sensitive enough not to print."""
+    current = {'service_port': config.get('port'), 'binary': config.get('binary'),
+               'cli_model': (config.get('models') or {}).get(alias),
+               'environment': list(config.get('environment') or ()),
+               'environment_values': dict(config.get('environmentValues') or {})}
+    ignored = set()
+    for name, value in bridge_settings.items():
+        if name not in REMOTE_SERVICE_FLAGS or value is None:
+            continue
+        if name == 'environment':
+            value = list(value)
+        elif name == 'environment_values':
+            value = dict(value)
+        if value != current[name]:
+            ignored.add(REMOTE_SERVICE_FLAGS[name])
+    return sorted(ignored)
+
+
+def _load_json_object(path):
+    try:
+        value = json.loads(Path(path).read_text())
+    except (ValueError, OSError):
+        raise ValueError('Invalid local model service configuration: ' + str(path)) from None
+    if not isinstance(value, dict):
+        raise ValueError('Invalid local model service configuration: ' + str(path))
+    return value
+
+
+def _replace_service_config(config_path, document, credential_path, bridge_settings):
+    """Rewrite the remote service configuration from bridge_settings (the
+    defaults for the others), keeping the set's token. The new document is
+    validated beside the old one before it replaces it."""
+    port = bridge_settings.get('service_port', REMOTE_PORT)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('The remote-bridge service port must be an integer from 1 to 65535')
+    config = bridge_service_config(address=REMOTE_SERVICE_ADDRESS, port=port, upstream_seconds=document['seconds'],
+                                   alias=document['model'],
+                                   cli_model=bridge_settings.get('cli_model') or BRIDGE_CLI_MODEL,
+                                   binary=bridge_settings.get('binary') or 'claude', token_file=credential_path,
+                                   environment=bridge_settings.get('environment') or (),
+                                   environment_values=bridge_settings.get('environment_values'),
+                                   rate_limit=REMOTE_RATE_LIMIT)
+    candidate = config_path.with_name('.%s.%s.new' % (config_path.name, secrets.token_hex(4)))
+    try:
+        write_document(candidate, config, mode=0o600)
+        _check_bridge_config(candidate)
+        _refuse_existing(config_path, True)
+        os.replace(candidate, config_path)
+    finally:
+        candidate.unlink(missing_ok=True)
+    return config_path
+
+
+def _write_remote_preset(output, force=False, *, url=None, token_file=None, regenerate_service_config=False,
+                         **settings):
     """The quickstart seam for remote-bridge. The token comes from
     token_file (the operator's, re-read on every run, so a rotated token is
     picked up), else from an earlier run's credential, else a new random one.
     Files written for another URL or model are refused unless force. A
     complete earlier set is reused as is: the service configuration (and any
-    edit to it, such as provider variables) is kept, and only a token_file
-    whose value changed is copied into the set."""
+    edit to it, such as provider variables) is kept, a note names every
+    service setting passed now that differs from it (and so is ignored), and
+    only a token_file whose value changed is copied into the set, after the
+    kept configuration validates. regenerate_service_config rewrites the
+    service configuration from the settings passed now (edits are lost),
+    keeping the set's token unless token_file is given."""
     if not url:
         raise ValueError('The remote-bridge preset needs the public endpoint: pass --model-url '
                          'https://NAME/v1/chat/completions (see ' + REMOTE_GUIDE + ')')
@@ -484,7 +562,7 @@ def _write_remote_preset(output, force=False, *, url=None, token_file=None, **se
     upstream, credential_path = output / UPSTREAM_FILE, output / REMOTE_TOKEN_FILE
     if credential_path.is_symlink():
         raise ValueError('Refusing to read a credential through a symbolic link: ' + str(credential_path))
-    key = candidate_install.read_upstream_credential(token_file) if token_file is not None else None
+    key = _remote_token(token_file) if token_file is not None else None
     if not force and upstream.is_file():
         try:
             existing = _validator()(json.loads(upstream.read_text()))
@@ -495,18 +573,38 @@ def _write_remote_preset(output, force=False, *, url=None, token_file=None, **se
             raise ValueError('The files in ' + str(output) + ' were generated for another model selection; '
                              'remove them or choose another directory')
     config_path = output / REMOTE_CONFIG_FILE
+    if config_path.is_symlink():
+        raise ValueError('Refusing to read a service configuration through a symbolic link: ' + str(config_path))
     if not force and upstream.is_file() and credential_path.is_file() and config_path.is_file():
-        if config_path.is_symlink():
-            raise ValueError('Refusing to read a service configuration through a symbolic link: ' + str(config_path))
+        document = _validator()(json.loads(upstream.read_text()))
+        if regenerate_service_config:
+            _replace_service_config(config_path, document, credential_path, bridge_settings)
+            notes = ['Regenerated ' + str(config_path) + ' from the settings of this run; earlier edits to it '
+                     'are replaced. Restart the service to apply it.']
+        else:
+            # Validate the kept configuration before anything in the set changes.
+            _check_bridge_config(config_path)
+            ignored = ignored_service_settings(_load_json_object(config_path), document['model'], bridge_settings)
+            notes = []
+            if ignored:
+                notes.append('Kept the existing service configuration ' + str(config_path) + ' (including your '
+                             'edits); these settings differ from it and were ignored: ' + ', '.join(ignored)
+                             + '. Edit the file, or rewrite it from the flags with: ./install.sh model-upstream '
+                             'remote-bridge --output-dir ' + str(output) + ' --url ' + url
+                             + ' --regenerate-service-config [flags].')
         if key is not None and key != candidate_install.read_upstream_credential(credential_path):
             write_credential(credential_path, key, force=True)
-        _check_bridge_config(config_path)
-        document = _validator()(json.loads(upstream.read_text()))
+            notes.append('Copied the token of ' + str(token_file) + ' into ' + str(credential_path)
+                         + ': restart the service, and rotate the cluster (' + REMOTE_GUIDE + '#token-rotation).')
         return {'modelUpstream': upstream, 'modelCredentialFile': credential_path, 'bridgeConfig': None,
-                'serviceConfig': config_path, 'notes': preset_notes('remote-bridge', document, config_path)}
+                'serviceConfig': config_path,
+                'notes': notes + preset_notes('remote-bridge', document, config_path)}
+    if regenerate_service_config and not force:
+        raise ValueError('--regenerate-service-config needs a complete earlier set in ' + str(output)
+                         + ' (model-upstream.json, ' + REMOTE_TOKEN_FILE + ' and ' + REMOTE_CONFIG_FILE + ')')
     if key is None and not force and credential_path.is_file():
         key = candidate_install.read_upstream_credential(credential_path)
-    resume = not force and any(p.exists() for p in (upstream, credential_path, output / REMOTE_CONFIG_FILE))
+    resume = not force and any(p.exists() for p in (upstream, credential_path, config_path))
     summary = generate('remote-bridge', output, key=key, force=force or resume, url=url, **bridge_settings, **settings)
     return {'modelUpstream': Path(summary['upstream']), 'modelCredentialFile': Path(summary['credential']),
             'bridgeConfig': None, 'serviceConfig': Path(summary['bridgeConfig']), 'notes': summary['notes']}
@@ -603,10 +701,17 @@ def main(argv=None):
     parser.add_argument('--direct-answers', action=argparse.BooleanOptionalAction, default=None,
                         help='Send chat_template_kwargs.enable_thinking=false (llama.cpp, vLLM)')
     parser.add_argument('--force', action='store_true', help='Replace existing files')
+    parser.add_argument('--regenerate-service-config', action='store_true',
+                        help='remote-bridge: rewrite only the existing remote-model-service.json from --bridge-port, '
+                        '--binary, --cli-model and --pass-env (edits to it are replaced), keeping the upstream and the '
+                        'token (or copying --token-file)')
     args = parser.parse_args(argv)
     windows = {'seconds': args.seconds, 'callSeconds': args.call_seconds,
                'reviewCallSeconds': args.review_call_seconds, 'directAnswers': args.direct_answers}
     key = None
+    extra_notes = None
+    if args.regenerate_service_config and (args.preset != 'remote-bridge' or args.force):
+        raise ValueError('--regenerate-service-config applies only to the remote-bridge preset, without --force')
     if args.token_file is not None and args.preset != 'remote-bridge':
         raise ValueError('--token-file applies only to the remote-bridge preset')
     if args.preset == 'remote-bridge' and (args.key_file or args.key_env or args.no_key or args.cidr
@@ -628,8 +733,20 @@ def main(argv=None):
                            bridge_clients=args.bridge_client, binary=args.binary, cli_model=args.cli_model,
                            environment=args.pass_env, model=args.model, bridge_address=args.bridge_address,
                            port=args.bridge_port if args.bridge_port is not None else BRIDGE_PORT, **windows)
+    elif args.preset == 'remote-bridge' and args.regenerate_service_config:
+        summary = _write_remote_preset(args.output_dir, url=args.url, token_file=args.token_file,
+                                       regenerate_service_config=True, binary=args.binary, cli_model=args.cli_model,
+                                       environment=args.pass_env,
+                                       service_port=args.bridge_port if args.bridge_port is not None else REMOTE_PORT,
+                                       model=args.model, **windows)
+        extra_notes = list(summary['notes'])
     elif args.preset == 'remote-bridge':
-        token = candidate_install.read_upstream_credential(args.token_file) if args.token_file is not None else None
+        if not args.force and (args.output_dir / REMOTE_CONFIG_FILE).exists():
+            raise ValueError('Refusing to overwrite the set in ' + str(args.output_dir) + ': rerun with '
+                             '--regenerate-service-config to rewrite only ' + REMOTE_CONFIG_FILE + ' from the flags '
+                             '(keeping the token), or --force to replace every file (a new token without '
+                             '--token-file)')
+        token = _remote_token(args.token_file) if args.token_file is not None else None
         summary = generate(args.preset, args.output_dir, key=token, force=args.force, binary=args.binary,
                            cli_model=args.cli_model, environment=args.pass_env,
                            service_port=args.bridge_port if args.bridge_port is not None else REMOTE_PORT,
@@ -642,6 +759,8 @@ def main(argv=None):
     # written (public) upstream document rather than from in-memory values.
     del summary
     report = public_report(args.output_dir, args.preset)
+    if extra_notes is not None:
+        report['notes'] = extra_notes
     print(json.dumps(report, indent=2, sort_keys=True))
     if args.preset == 'local-bridge':
         # The validated document's URL (an IPv6 address is bracketed there).

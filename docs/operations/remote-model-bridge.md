@@ -79,9 +79,11 @@ configuration, and never follow this guide's teardown with the kind bridge
 names.
 
 Templates live in [`tools/local_model_service/deploy/`](../../tools/local_model_service/deploy/):
-`Caddyfile`, `cloudflared.yml`, `ai-sdlc-remote-maas.service`,
-`ai-sdlc-remote-caddy.service` and `remote-service.example.json`. Nothing in
-the repository changes your host; you install each file yourself.
+`Caddyfile` (with the optional `acme-email.caddy.example`), `cloudflared.yml`,
+`ai-sdlc-remote-maas.service`, `ai-sdlc-remote-caddy.service`,
+`remote-service.example.json`, and the optional DuckDNS updater
+(`duckdns-update.sh`, `ai-sdlc-duckdns.service`, `ai-sdlc-duckdns.timer`).
+Nothing in the repository changes your host; you install each file yourself.
 
 ## 1. Generate the upstream, the token and the service configuration
 
@@ -107,6 +109,16 @@ It writes, and prints the paths of (never the token):
 
 `--bridge-port` changes the loopback port. A short `--token-file`, an `http://`
 URL, a port other than 443, an IP literal or a name without a dot are refused.
+
+Run again on the same `--output-dir`, the command refuses to overwrite the
+set. To change only the service configuration (another `--bridge-port`,
+`--binary`, `--cli-model` or `--pass-env`), keeping the upstream and the
+token, add `--regenerate-service-config`: it rewrites
+`remote-model-service.json` from the flags (edits you made to it are
+replaced; flags you omit take their defaults), validates the new file before
+it replaces the old one, and copies `--token-file` into the set if you pass
+one. `--force` replaces every file, with a new token unless you pass
+`--token-file`.
 To generate a token yourself:
 
 ```bash
@@ -144,8 +156,9 @@ prompt.
 2. Check that you are not behind CGNAT (step 4) before going further.
 3. Create the name:
    - **Dynamic DNS** (most home connections change address): use the router's
-     built-in DDNS client (DuckDNS, No-IP, Dynu and others) or `ddclient` on
-     the workstation for a domain you host (for example on Cloudflare DNS).
+     built-in DDNS client (DuckDNS, No-IP, Dynu and others), the
+     [optional DuckDNS updater](#optional-duckdns-updater) on the workstation,
+     or `ddclient` for a domain you host (for example on Cloudflare DNS).
      The result is a name such as `ai-sdlc-model.duckdns.org`.
    - **A static address**: an `A` record in your own zone.
 4. Publish an `A` record only. Add `AAAA` only if you also forward and
@@ -239,10 +252,33 @@ exist yet: measure from any namespace not selected by an `EgressIP` rule, and
 check the gateways after installing (403 in Caddy's access log means a missing
 address).
 
-Run it a few times: a cloud cluster may leave through several NAT gateway
-addresses (one per zone), which the cloud console also lists. OpenShift
-`EgressIP` can pin a namespace to known addresses. A recreated cluster usually
-gets new addresses: repeat this step.
+Without an `EgressIP` rule, egress is usually translated per node (SNAT to
+the node's address, or to the NAT gateway of its zone), so one probe shows
+only the address of the node it ran on. Measure from **every** node that can
+run the gateways, pinning one probe per node: on one OpenShift beta cluster,
+6 nodes left through 4 distinct addresses, and an allowlist built from a
+single probe admitted the gateways only on some nodes (a 403 that comes and
+goes as pods are rescheduled).
+
+```bash
+i=0
+for node in $(oc get nodes -o jsonpath='{.items[*].metadata.name}'); do
+  i=$((i + 1))
+  printf '%s ' "$node"
+  oc run "egress-probe-$i" -n ai-sdlc-runtime --rm -i --restart=Never \
+    --overrides="{\"apiVersion\": \"v1\", \"spec\": {\"nodeName\": \"$node\"}}" \
+    --image=registry.access.redhat.com/ubi9/ubi-minimal -- curl -s https://api.ipify.org
+  echo
+done | tee egress-by-node.txt
+awk '{print $2 "/32"}' egress-by-node.txt | sort -u | tr '\n' ' '   # the CLUSTER_EGRESS value
+```
+
+Add every distinct address. A cloud cluster may also leave through several
+NAT gateway addresses (one per zone), which the cloud console lists; repeat
+the loop a few times. OpenShift `EgressIP` can pin a namespace to known
+addresses, which makes the list short and stable. A new node (scaling,
+replacement) or a recreated cluster usually brings new addresses: repeat
+this step, and read a 403 in Caddy's access log as a missing address.
 
 Write them to Caddy's environment. The Caddyfile has no default for
 `CLUSTER_EGRESS`: left empty, Caddy still starts but answers 403 to every
@@ -252,12 +288,14 @@ the token alone:
 ```bash
 # /etc/ai-sdlc-remote-caddy/caddy.env
 MODEL_HOST=model.example.net
-ACME_EMAIL=you@example.net
-CLUSTER_EGRESS=203.0.113.10/32 203.0.113.11/32
+CLUSTER_EGRESS=203.0.113.10/32 203.0.113.11/32 203.0.113.12/32 203.0.113.13/32
 MODEL_SERVICE_PORT=18091
+# Only with acme-email.caddy installed (step 8): the ACME account contact.
+#ACME_EMAIL=you@example.net
 ```
 
-Add the address you test from (step 9) temporarily, then remove it.
+Add the address you test from (step 9), and the installer host's public
+address while you install (step 9), temporarily; then remove them.
 
 ## 8. TLS front end: Caddy
 
@@ -274,6 +312,20 @@ on 443 with a certificate obtained and renewed automatically through ACME for
   completion up to about 10 minutes;
 - writes an access log to the journal without request or response headers,
   so `Authorization` is never logged.
+
+The ACME account email is optional: Let's Encrypt issues certificates
+without one, and Caddy refuses an `email` option without a value, so the
+Caddyfile imports it from `acme-email.caddy` beside it only if that file
+exists. To receive expiry notices, install the example and set `ACME_EMAIL`
+in `caddy.env`:
+
+```bash
+sudo install -m 0644 tools/local_model_service/deploy/acme-email.caddy.example \
+  /etc/ai-sdlc-remote-caddy/acme-email.caddy
+```
+
+The unit runs `caddy validate` before it starts Caddy, so a configuration
+error stops the start with the reason in `journalctl -u ai-sdlc-remote-caddy`.
 
 Install it with the hardened unit
 [`ai-sdlc-remote-caddy.service`](../../tools/local_model_service/deploy/ai-sdlc-remote-caddy.service)
@@ -310,11 +362,22 @@ certificate with `curl -sv "$URL/v1/models" 2>&1 | grep -E 'issuer|expire'`.
 Then probe from the installer host:
 `./install.sh doctor --cluster my-openshift --probe-model-upstream --model-credential-file "$TOKEN_FILE"`
 on an existing installation, or let `./install.sh local` probe it before it
-changes anything. Both probes come from the installer host, not the cluster:
-while you install, add the host's public address to `CLUSTER_EGRESS` (and
-restart Caddy), or pass `--skip-model-probe` to `local` when the host cannot
-be admitted; otherwise Caddy answers the probe 403 and the installation stops
-although the cluster would be admitted.
+changes anything. Both probes come from the installer host, not the cluster,
+so Caddy answers them 403 unless that host's public address is in
+`CLUSTER_EGRESS`, and the installation stops although the cluster would be
+admitted. While you install, admit the host temporarily:
+
+```bash
+curl -s https://api.ipify.org          # on the installer host: its public address, e.g. 198.51.100.7
+# /etc/ai-sdlc-remote-caddy/caddy.env: append " 198.51.100.7/32" to CLUSTER_EGRESS, then
+sudo systemctl restart ai-sdlc-remote-caddy
+```
+
+Remove it (and restart Caddy again) once the installation and any `doctor`
+probe are done. When the installer host is the workstation itself behind the
+same router, its public address is the router's, which the probe reaches only
+with hairpin NAT; then pass `--skip-model-probe` to `local` and check from
+outside (above) instead.
 
 ## 10. Install on the cluster
 
@@ -348,10 +411,15 @@ beside the upstream, check it from outside (step 9), then rerun without
 before the service uses the new token, and stop.
 
 A rerun reuses the complete set it wrote: the service configuration is kept,
-including your edits. With `--model-credential-file`, every run copies the
-current token into the set, but quickstart never replaces the token already
-installed in the cluster: to rotate, follow [Token rotation](#token-rotation)
-before you rerun quickstart.
+including your edits, and a note lists every service setting passed to the
+rerun that differs from it and was therefore ignored, with the
+`./install.sh model-upstream remote-bridge ... --regenerate-service-config`
+command that rewrites it (step 1). The kept configuration is validated
+first: if it fails, the rerun stops before anything in the set changes. Then,
+with `--model-credential-file`, a token that differs from the set's is copied
+into it (and the rerun says so), but quickstart never replaces the token
+already installed in the cluster: to rotate, follow
+[Token rotation](#token-rotation) before you rerun quickstart.
 
 ## Token rotation
 
@@ -371,6 +439,48 @@ reusing the endpoint for another cluster:
    file you pass as `--model-credential-file` (or, without one, the
    `remote-model-service.token` in its working directory's `model/`
    directory). Copy with `install -m 0600 NEW DESTINATION`.
+
+## Optional: DuckDNS updater
+
+If your public address changes and the router has no DuckDNS client, the
+workstation can keep a `NAME.duckdns.org` `A` record current itself. The kit
+in [`tools/local_model_service/deploy/`](../../tools/local_model_service/deploy/)
+is a oneshot unit started every 5 minutes by a timer:
+
+- [`duckdns-update.sh`](../../tools/local_model_service/deploy/duckdns-update.sh)
+  asks DuckDNS to point the name at the address the request comes from
+  (IPv4 only, matching the `A`-record-only advice of step 3), and logs only
+  the domain and DuckDNS's `OK`/`KO` answer;
+- [`ai-sdlc-duckdns.service`](../../tools/local_model_service/deploy/ai-sdlc-duckdns.service)
+  runs it as a transient user (`DynamicUser`) with `ProtectSystem=strict`,
+  no capabilities and only outbound network, and hands it the account token
+  as a systemd credential (`LoadCredential`), never as an environment
+  variable or argument; the script passes it to `curl` on standard input, so
+  it never appears in a process list or the journal;
+- [`ai-sdlc-duckdns.timer`](../../tools/local_model_service/deploy/ai-sdlc-duckdns.timer)
+  runs the update one minute after boot and every 5 minutes.
+
+Create the subdomain and copy the account token on duckdns.org, then, as
+root (the header of the unit has the same steps):
+
+```bash
+install -m 0755 tools/local_model_service/deploy/duckdns-update.sh /usr/local/libexec/ai-sdlc-duckdns-update
+install -d -m 0700 /etc/ai-sdlc-duckdns
+install -m 0600 /path/to/duckdns.token /etc/ai-sdlc-duckdns/token      # one line, the token only
+echo 'DUCKDNS_DOMAIN=ai-sdlc-model' | install -m 0644 /dev/stdin /etc/ai-sdlc-duckdns/duckdns.env
+install -m 0644 tools/local_model_service/deploy/ai-sdlc-duckdns.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ai-sdlc-duckdns.timer
+systemctl start ai-sdlc-duckdns.service && journalctl -u ai-sdlc-duckdns -n 5   # "ai-sdlc-model updated (OK)"
+dig +short ai-sdlc-model.duckdns.org A
+```
+
+Write the token file without putting the token on a command line (for
+example paste it into an editor, or `install -m 0600 /dev/stdin ...` and
+paste). `DUCKDNS_DOMAIN` is the subdomain without `.duckdns.org`. `KO` in
+the journal means DuckDNS refused the domain or the token. With the name
+updated from the workstation, you do not need the router's DDNS client; run
+only one of them.
 
 ## CGNAT or no router access: use a tunnel
 
@@ -415,7 +525,12 @@ names vary between versions: check `tailscale funnel --help`.
 4. Close the firewall: `sudo firewall-cmd --zone="$ZONE" --remove-service=https
    --remove-service=http` (add `--permanent` too if you made them permanent),
    and remove any rich rule you added.
-5. Delete or point away the DNS record (or the DDNS name).
+5. Delete or point away the DNS record (or the DDNS name). With the DuckDNS
+   updater: `sudo systemctl disable --now ai-sdlc-duckdns.timer`, then
+   remove `/etc/systemd/system/ai-sdlc-duckdns.{service,timer}`,
+   `/usr/local/libexec/ai-sdlc-duckdns-update` and `/etc/ai-sdlc-duckdns`
+   (the token), run `sudo systemctl daemon-reload`, and delete the
+   subdomain on duckdns.org.
 6. Rotate or delete the token: remove `remote-model-service.token` and
    `/etc/ai-sdlc-remote-maas/token`; uninstall the cluster or rerun it with
    another upstream.
@@ -439,6 +554,8 @@ names vary between versions: check `tailscale funnel --help`.
 | Symptom | Cause and remedy |
 |---|---|
 | The service exits with `tokenFile is required ...` | It listens on loopback, on every interface or on a public address without a token. Use the generated configuration, which sets `tokenFile`. |
+| `caddy validate` fails with `wrong argument count ... after 'email'` | An older Caddyfile with `email {$ACME_EMAIL}` and `ACME_EMAIL` empty. Use the current Caddyfile, which imports the email only from an optional `acme-email.caddy`. |
+| 403 on some calls only, varying over time | Per-node SNAT: a gateway on a node whose egress address is missing from `CLUSTER_EGRESS`. Measure every node (step 7). |
 | Caddy cannot obtain a certificate | The name does not resolve to your public address yet, TCP 443 is not forwarded, or a firewall source rule blocks validation. Check `dig`, the forward and step 6; or use DNS-01. |
 | Timeout from outside, works on the LAN | Port forward missing, CGNAT (step 4), or the provider blocks inbound 443: use a tunnel. |
 | Works from outside, not from inside the LAN | The router has no hairpin NAT. Test from outside. |
