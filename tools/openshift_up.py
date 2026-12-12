@@ -475,17 +475,20 @@ def validate_dependencies_and_repairs(spec, tekton):
                              'install.projectManifest and install.repositoryManager')
     if 'dependencyCacheWarm' in spec:
         warm = spec['dependencyCacheWarm']
-        _fields(warm, 'install.dependencyCacheWarm', (), ('enabled', 'seconds', 'required'))
+        _fields(warm, 'install.dependencyCacheWarm', (), ('enabled', 'seconds', 'required', 'ciSeconds'))
         _bool(warm.get('enabled', True), 'install.dependencyCacheWarm.enabled')
         _bool(warm.get('required', False), 'install.dependencyCacheWarm.required')
         if 'seconds' in warm:
             _integer(warm['seconds'], 'install.dependencyCacheWarm.seconds', dependency_cache_warm.MIN_SECONDS,
                      dependency_cache_warm.MAX_SECONDS)
+        if 'ciSeconds' in warm:
+            _integer(warm['ciSeconds'], 'install.dependencyCacheWarm.ciSeconds', dependency_cache_warm.MIN_CI_SECONDS,
+                     dependency_cache_warm.MAX_CI_SECONDS)
         if not spec.get('dependencyCacheAuto'):
             raise ValueError('install.dependencyCacheWarm requires install.dependencyCacheAuto (the warm fill is the run '
                              'the verifier would request)')
         if warm.get('enabled', True) is False and set(warm) != {'enabled'}:
-            raise ValueError('install.dependencyCacheWarm.seconds and required apply only when it is enabled')
+            raise ValueError('install.dependencyCacheWarm.seconds, required and ciSeconds apply only when it is enabled')
     # The installer's rules for the review and verification repairs.
     for key in ('reviewRepair', 'reviewVerdictReask'):
         if spec.get(key) and not spec.get('independentReview'):
@@ -808,7 +811,8 @@ def warm_options(spec):
     warm = spec.get('dependencyCacheWarm', {})
     if not spec.get('dependencyCacheAuto') or warm.get('enabled', True) is False:
         return None
-    return {'seconds': warm.get('seconds', dependency_cache_warm.DEFAULT_SECONDS), 'required': warm.get('required', False)}
+    return {'seconds': warm.get('seconds', dependency_cache_warm.DEFAULT_SECONDS), 'required': warm.get('required', False),
+            'ciSeconds': warm.get('ciSeconds', dependency_cache_warm.DEFAULT_CI_SECONDS)}
 
 
 def dependency_and_repair_args(spec):
@@ -832,7 +836,8 @@ def dependency_and_repair_args(spec):
             argv.append('--external-review-resolve-not-applicable')
     warm = warm_options(spec)
     if warm is not None:
-        argv += ['--dependency-cache-warm-seconds', str(warm['seconds'])]
+        argv += ['--dependency-cache-warm-seconds', str(warm['seconds']),
+                 '--dependency-cache-warm-ci-seconds', str(warm['ciSeconds'])]
         if warm['required']:
             argv.append('--dependency-cache-warm-required')
     return argv
@@ -1013,8 +1018,9 @@ def plan_up(config):
             'verifier would request) and waits up to the seconds for its seal; '
             + ('the install fails when it is not sealed by then' if warm['required'] else
                'a slower fill continues in background (the report names the PipelineRun)')
-            + '; then, in the same wait, it fills the repository\'s Tekton CI cache, which generator build_test '
-            'runs read, at that revision (install.dependencyCacheWarm)'))
+            + '; then it fills the repository\'s Tekton CI cache, which generator build_test runs read, at that '
+            'revision, waiting up to ciSeconds and then requesting the remaining runs; rerun up when the report\'s '
+            'ciCache is not filled (install.dependencyCacheWarm)'))
     steps.append(installer_step)
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
             'offline': True, 'files': local_files(config), 'steps': steps,

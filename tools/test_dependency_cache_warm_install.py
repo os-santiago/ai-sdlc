@@ -26,6 +26,7 @@ MANIFEST = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'b
 SETTINGS = {'storageSize': '8Gi', 'storageClass': '', 'accessMode': 'ReadWriteOnce'}
 KUBECTL = ['kubectl', '--kubeconfig', 'k', '--context', 'c']
 CI_CLAIM = tekton_ci_install.cache_claim('example/service')
+CLAIM_CREATED = '2026-12-12T00:00:00Z'
 
 
 def completed(stdout='', returncode=0, stderr=''):
@@ -112,7 +113,8 @@ class FakeCluster:
         resource, name = args[1], args[2]
         if resource == 'pvc' and args[4] == cache.CI_NAMESPACE:
             assert name == CI_CLAIM, name
-            return completed(json.dumps({'metadata': {'name': name}}) if self.ci_claim else '')
+            return completed(json.dumps({'metadata': {'name': name, 'creationTimestamp': CLAIM_CREATED}})
+                             if self.ci_claim else '')
         if resource == 'pvc':
             assert args[4] == cache.VERIFIER_NAMESPACE and name == 'deps-' + KEY
             return completed(json.dumps(self.claim()) if self.sealed else '')
@@ -133,8 +135,11 @@ class FakeCluster:
         if seals:
             self.sealed = True
         status = {'pending': None, 'succeeded': 'True', 'failed': 'False'}[state]
-        meta = self.items.get(name, {}).get('metadata', {})
-        item = {'metadata': {'name': name, 'labels': meta.get('labels', {}), 'annotations': meta.get('annotations', {})},
+        created = self.items.get(name, {})
+        meta = created.get('metadata', {})
+        item = {'metadata': {'name': name, 'labels': meta.get('labels', {}), 'annotations': meta.get('annotations', {}),
+                             'creationTimestamp': meta.get('creationTimestamp', '2026-12-12T01:00:00Z')},
+                'spec': created.get('spec', {}),
                 'status': {'conditions': [] if status is None else [
             {'type': 'Succeeded', 'status': status, 'reason': reason}]}}
         return completed(json.dumps(item))
@@ -156,9 +161,9 @@ class OptionTests(unittest.TestCase):
         self.assertIsNone(warm.parse(self.args(), {'storageSize': '8Gi'}))
         self.assertIsNone(warm.parse(self.args(), None))
         self.assertEqual(warm.parse(self.args(dependency_cache_warm_seconds=900), {'storageSize': '8Gi'}),
-                         {'seconds': 900, 'required': False})
+                         {'seconds': 900, 'required': False, 'ciSeconds': warm.DEFAULT_CI_SECONDS})
         self.assertEqual(warm.parse(self.args(dependency_cache_warm_seconds=60, dependency_cache_warm_required=True), {'x': 1}),
-                         {'seconds': 60, 'required': True})
+                         {'seconds': 60, 'required': True, 'ciSeconds': warm.DEFAULT_CI_SECONDS})
         for label, (changes, auto) in {
                 'without auto': ({'dependency_cache_warm_seconds': 900}, None),
                 'required alone': ({'dependency_cache_warm_required': True}, {'x': 1}),
@@ -439,20 +444,94 @@ class CiFillTests(unittest.TestCase):
         self.assertEqual(ci['failed'], [ci['runs'][0] + ' (Failed)'])
         self.assertIn('tekton_ci_run.py maven-dependencies', ci['note'])
 
-    def test_the_wait_bounds_the_fill_and_never_cancels(self):
+    def test_the_ci_fill_has_its_own_wait_and_then_requests_the_rest(self):
         fake = FakeCluster(sealed=True, ci_claim=True)
-        ci = run_warm(fake, seconds=120)['ciCache']
-        self.assertEqual(ci['state'], 'filling')
-        self.assertIn(ci['runs'][0] + ' keeps running', ci['note'])
-        self.assertEqual([c[0] for c in fake.mutations()], ['create'])
+        report = warm.warm(fake, KUBECTL, BROWSER_MANIFEST, SETTINGS, {'seconds': 60, 'required': False, 'ciSeconds': 120},
+                           git=FakeGit(), sleep=fake.sleep, clock=fake.clock)
+        ci = report['ciCache']
+        self.assertEqual(ci['state'], 'pending')
+        # The first run was awaited until the wait ended, then every other run
+        # was requested at once (the fetch quota runs them one at a time).
+        self.assertEqual(len(fake.created), 4)
+        self.assertEqual(ci['pending'], ci['runs'])
+        self.assertEqual(ci['pending'], [r['metadata']['name'] for r in fake.created])
+        self.assertIn('rerun the install', ci['note'])
+        self.assertEqual([c[0] for c in fake.mutations()], ['create'] * 4)
+        self.assertGreaterEqual(fake.now, 120)
         self.assertLessEqual(fake.now, 120 + warm.POLL_SECONDS)
 
-    def test_a_slow_seal_leaves_no_time_and_requests_nothing(self):
-        fake = FakeCluster(ci_claim=True)
+    def test_a_slow_seal_does_not_consume_the_ci_wait(self):
+        fake = FakeCluster(ci_claim=True, scripts=[[('pending', '', False)], [('succeeded', 'Succeeded', False)],
+                                                   [('succeeded', 'Succeeded', False)]])
         report = run_warm(fake, seconds=120)
-        self.assertEqual((report['state'], report['ciCache']['state']), ('warming', 'incomplete'))
-        self.assertEqual(len(fake.created), 1)
-        self.assertIn('rest-heroes', report['ciCache']['note'])
+        self.assertEqual((report['state'], report['ciCache']['state']), ('warming', 'filled'))
+        self.assertEqual(len(fake.created), 3)
+
+    def test_zero_ci_seconds_requests_every_run_without_waiting(self):
+        fake = FakeCluster(sealed=True, ci_claim=True)
+        ci = warm.warm(fake, KUBECTL, MANIFEST, SETTINGS, {'seconds': 600, 'required': False, 'ciSeconds': 0},
+                       git=FakeGit(), sleep=fake.sleep, clock=fake.clock)['ciCache']
+        self.assertEqual((ci['state'], len(ci['pending'])), ('pending', 2))
+
+    def foreign(self, name, claim=CI_CLAIM, state=None, **meta):
+        """A run already in the namespace, shaped like a CI fill of the warmed
+        revision and module rest-heroes unless changed."""
+        item = warm.ci_runs(MANIFEST, REVISION)[0]
+        item['metadata'].update(name=name, **meta)
+        item['spec']['workspaces'][1]['persistentVolumeClaim']['claimName'] = claim
+        status = {'succeeded': [{'type': 'Succeeded', 'status': 'True', 'reason': 'Succeeded'}],
+                  'pending': [{'type': 'Succeeded', 'status': 'Unknown'}]}[state]
+        item['status'] = {'conditions': status}
+        return item
+
+    def test_reuse_requires_the_ci_claim_and_the_repository(self):
+        verifier = self.foreign('into-deps', claim='deps-' + 'a' * 64, state='succeeded')
+        other_repository = self.foreign('other-repo', state='succeeded')
+        other_repository['metadata']['annotations'] = dict(other_repository['metadata']['annotations'],
+                                                           **{'ai-sdlc.io/repository': 'Example/Service'})
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        fake.others = [verifier, other_repository]
+        ci = run_warm(fake)['ciCache']
+        self.assertNotIn('reused', ci)
+        self.assertEqual(len(fake.created), 2)
+
+    def test_a_success_older_than_the_claim_is_not_reused(self):
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        fake.others = [self.foreign('before-claim', state='succeeded', creationTimestamp='2026-12-11T23:00:00Z')]
+        self.assertNotIn('reused', run_warm(fake)['ciCache'])
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(1))
+        fake.others = [self.foreign('after-claim', state='succeeded', creationTimestamp='2026-12-12T00:30:00Z')]
+        self.assertEqual(run_warm(fake)['ciCache']['reused'], ['after-claim'])
+
+    def test_another_writer_of_the_claim_is_awaited_first(self):
+        writer = self.foreign('operator-fill', state='pending')
+        writer['metadata']['labels'] = dict(writer['metadata']['labels'], **{'ai-sdlc.io/revision': 'd' * 40})
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        fake.others = [writer]
+        tick = fake.sleep
+
+        def sleep(seconds):
+            tick(seconds)
+            if fake.now >= 30:
+                writer['status'] = {'conditions': [{'type': 'Succeeded', 'status': 'True'}]}
+        ci = warm.warm(fake, KUBECTL, MANIFEST, SETTINGS, {'seconds': 600, 'required': False, 'ciSeconds': 600},
+                       git=FakeGit(), sleep=sleep, clock=fake.clock)['ciCache']
+        self.assertEqual(ci['state'], 'filled')
+        self.assertEqual(fake.now, 30)
+        # A writer into another claim never blocks.
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        fake.others = [self.foreign('into-deps', claim='deps-' + 'a' * 64, state='pending')]
+        self.assertEqual(run_warm(fake)['ciCache']['state'], 'filled')
+        self.assertEqual(fake.now, 0)
+
+    def test_a_writer_that_outlasts_the_wait_still_gets_the_runs_requested(self):
+        writer = self.foreign('stuck', state='pending')
+        writer['metadata']['labels'] = dict(writer['metadata']['labels'], **{'ai-sdlc.io/revision': 'd' * 40})
+        fake = FakeCluster(sealed=True, ci_claim=True)
+        fake.others = [writer]
+        ci = warm.warm(fake, KUBECTL, MANIFEST, SETTINGS, {'seconds': 600, 'required': False, 'ciSeconds': 60},
+                       git=FakeGit(), sleep=fake.sleep, clock=fake.clock)['ciCache']
+        self.assertEqual((ci['state'], len(ci['pending'])), ('pending', 2))
 
     def test_a_refused_fill_is_reported_not_raised(self):
         fake = FakeCluster(sealed=True, ci_claim=True, refuse='only cluster administrators')
@@ -468,7 +547,21 @@ class CiFillTests(unittest.TestCase):
         self.assertEqual(fake.calls, [])
 
     def test_plan_names_the_ci_fill(self):
-        self.assertIn('Tekton CI cache', warm.plan({'seconds': 600, 'required': False}, MANIFEST)['ciCache'])
+        text = warm.plan({'seconds': 600, 'required': False, 'ciSeconds': 900}, MANIFEST)['ciCache']
+        self.assertIn('Tekton CI cache', text)
+        self.assertIn('900 s', text)
+        self.assertIn('rerun the install', text)
+
+    def test_ci_seconds_option(self):
+        parse = lambda **c: warm.parse(Namespace(**dict(dict(dependency_cache_warm_seconds=600,
+                                                             dependency_cache_warm_required=None), **c)), True)
+        self.assertEqual(parse()['ciSeconds'], warm.DEFAULT_CI_SECONDS)
+        self.assertEqual(parse(dependency_cache_warm_ci_seconds=0)['ciSeconds'], 0)
+        for bad in (-1, 3601, '60'):
+            with self.assertRaises(ValueError):
+                parse(dependency_cache_warm_ci_seconds=bad)
+        with self.assertRaisesRegex(ValueError, 'requires --dependency-cache-warm-seconds'):
+            parse(dependency_cache_warm_seconds=None, dependency_cache_warm_ci_seconds=60)
 
 
 if __name__ == '__main__':

@@ -1687,7 +1687,11 @@ class DemoOptionsTests(Base):
             self.assertNotIn('--dependency-cache-warm-required', argv)
         argv = up.installer_args(up.load(self.write(install=dict(DEMO, dependencyCacheWarm={'seconds': 3600, 'required': True}))))
         self.assertEqual(argv[argv.index('--dependency-cache-warm-seconds') + 1], '3600')
+        # #1192: the Tekton CI cache fill's own wait, 3600 s by default.
+        self.assertEqual(argv[argv.index('--dependency-cache-warm-ci-seconds') + 1], '3600')
         self.assertIn('--dependency-cache-warm-required', argv)
+        argv = up.installer_args(up.load(self.write(install=dict(DEMO, dependencyCacheWarm={'ciSeconds': 0}))))
+        self.assertEqual(argv[argv.index('--dependency-cache-warm-ci-seconds') + 1], '0')
         for install_fields in (dict(DEMO, dependencyCacheWarm={'enabled': False}), dict(DEMO, dependencyCacheAuto=False)):
             argv = up.installer_args(up.load(self.write(install=install_fields)))
             self.assertNotIn('--dependency-cache-warm-seconds', argv)
@@ -1702,7 +1706,8 @@ class DemoOptionsTests(Base):
         schema = json.loads(up.SCHEMA.read_text())
         for name, warm in {'short': {'seconds': 59}, 'long': {'seconds': 3601}, 'string': {'seconds': '600'},
                            'unknown': {'wait': 600}, 'enabled string': {'enabled': 'yes'},
-                           'required string': {'required': 'yes'}}.items():
+                           'required string': {'required': 'yes'}, 'ci negative': {'ciSeconds': -1},
+                           'ci long': {'ciSeconds': 3601}, 'ci string': {'ciSeconds': '60'}}.items():
             with self.subTest(name):
                 config = self.demo(dependencyCacheWarm=warm)
                 with self.assertRaises(jsonschema.ValidationError):
@@ -1714,7 +1719,7 @@ class DemoOptionsTests(Base):
         with self.assertRaisesRegex(ValueError, 'apply only when it is enabled'):
             up.validate(self.demo(dependencyCacheWarm={'enabled': False, 'seconds': 600}))
         self.assertEqual(set(json.loads(up.SCHEMA.read_text())['properties']['install']['properties']['dependencyCacheWarm']
-                             ['properties']), {'enabled', 'seconds', 'required'})
+                             ['properties']), {'enabled', 'seconds', 'required', 'ciSeconds'})
 
     def test_invalid_values_are_refused_by_both(self):
         import jsonschema

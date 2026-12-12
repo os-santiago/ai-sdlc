@@ -450,6 +450,12 @@
             "required": {
               "type": "boolean",
               "description": "--dependency-cache-warm-required: fail up when the cache is not sealed within seconds (default false)"
+            },
+            "ciSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600,
+              "description": "--dependency-cache-warm-ci-seconds: how long the install then waits for the fill of the repository's Tekton CI cache that generator build_test runs read (default 3600); runs still unrequested then are requested without waiting (#1192)"
             }
           }
         },

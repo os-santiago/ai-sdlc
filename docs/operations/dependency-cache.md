@@ -566,7 +566,8 @@ completed:
    same key, which alone can seal the cache. The wait continues while that
    run is unfinished. Every kubectl request is bounded (30 seconds on the
    API server, 60 seconds as a process).
-4. Then, within the same wait, it fills the repository's **Tekton CI
+4. Then, with its own wait (`--dependency-cache-warm-ci-seconds`, 0-3600,
+   default 3600), it fills the repository's **Tekton CI
    cache** (`ai-sdlc-ci/ai-sdlc-ci-maven-cache-<digest>`) at the same
    revision (issue [#1192](https://github.com/os-santiago/ai-sdlc/issues/1192)).
    Generator `build_test` tool runs and `maven-image` read that claim
@@ -579,12 +580,23 @@ completed:
    `tools/tekton_ci_run.py maven-dependencies --resolution no-tests` renders.
    For a browser module it then creates the `-browser` run. The mirror URL
    stays empty, so the installed Task's repository-manager settings apply.
-   It runs these one after the other. An earlier run of the same pipeline,
-   revision and module that succeeded is reused, and one still running is
-   awaited, so a rerun does not fill the cache again. A run that fails does
-   not stop the other modules. When the wait ends, the current run keeps
-   running and the remaining modules are not requested. Nothing is done
-   without the CI cache claim (`--tekton-ci`).
+   It runs these one after the other. Before each run it waits for any
+   unfinished `maven-dependencies` run bound to the same claim (an
+   operator's fill, the delivery controller's refresh), so two Maven
+   processes never write the cache at once. An earlier run of the same
+   pipeline, repository, revision and module **into that claim** is reused:
+   if it succeeded, nothing new is created, and if it is still running, the
+   step waits for it. So a rerun does not fill the cache again. A run into
+   another claim (a verifier `deps-<key>` work claim) is never reused. A
+   success older than the claim (a claim deleted and recreated since) is
+   never reused either. A run that fails does not stop the other modules.
+   When the wait ends, nothing is cancelled, and the step stops waiting: it
+   requests every remaining run at once. The CI namespace's one-pod fetch
+   quota then runs their pods one at a time. Nothing is done without the CI
+   cache claim (`--tekton-ci`). On kind, passing the warm flags also fills
+   the CI cache, overlapping the Ansible role's fill. Reuse avoids a second
+   fill when the role ran `tekton_ci_run.py` at the same revision, but not
+   after a restore from a backup, which leaves no run to reuse.
 
 The report's `dependencyCacheWarm` entry, in `installation.json` and on
 stdout, has a `state` and one line on stderr:
@@ -598,12 +610,18 @@ stdout, has a `state` and one line on stderr:
 | `skipped` | the base revision or its key could not be computed (for example a private repository, which the anonymous fetch cannot read, or a command that selects Maven reactor projects) |
 
 `dependencyCacheWarm.ciCache` reports step 4, with a second stderr line
-(`Tekton CI cache fill: <state>`). Its `state` is `filled` (its `runs`
-succeeded and the `reused` earlier runs had succeeded), `filling` (the wait
-ended while a run was still running, and that run keeps running), `incomplete`
-(the wait ended before a module was requested), `failed` (`failed` lists the
-runs, or `reason` gives the refusal or kubectl error), or `skipped` (no CI
-cache claim). Otherwise, its note gives the manual fill command. The entry is
+(`Tekton CI cache fill: <state>`). Its `state` is one of:
+
+- `filled`: its `runs` succeeded, and the `reused` earlier runs had succeeded.
+- `pending`: the wait ended. `pending` lists the runs still running or
+  queued.
+- `failed`: `failed` lists the runs, or `reason` gives the refusal or the
+  kubectl error.
+- `skipped`: there is no CI cache claim.
+
+When the state is not `filled`, **rerun the install**. The rerun reuses
+the runs that succeeded and waits for the ones still running. You can also
+run the manual fill command that the note gives. The entry is
 absent when the base revision could not be read. `--dependency-cache-warm-required`
 applies to the seal only.
 
