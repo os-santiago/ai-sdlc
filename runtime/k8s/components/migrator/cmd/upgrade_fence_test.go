@@ -246,8 +246,11 @@ END $$;
 		source = source[:61]
 	}
 	if count < 61 {
-		// Reverse 0061: the publication effect primary key.
-		if _, err = db.Pool.ExecContext(ctx, `DROP INDEX public.publication_effects_attempt;
+		// Reverse 0061: the publication effect primary key and the receipt
+		// check it replaced.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.publication_effects DROP CONSTRAINT publication_effects_receipt_state;
+ ALTER TABLE public.publication_effects ADD CONSTRAINT publication_effects_check1 CHECK((receipt IS NULL)=(completed_at IS NULL));
+ DROP INDEX public.publication_effects_attempt;
  ALTER TABLE public.publication_effects ADD CONSTRAINT publication_effects_pkey PRIMARY KEY (request_id, kind);
  DELETE FROM public.schema_migrations WHERE filename='0061_publication_lookup_retry.sql'`); err != nil {
 			t.Fatal(err)

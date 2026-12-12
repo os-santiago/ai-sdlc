@@ -392,8 +392,10 @@ admitted), so a
 configuration upgrade applies it like the other relaxations
 (`store.RelaxationMigrations`). It adds no setting, column, role or privilege;
 the release manager already holds the column grants it writes. Against a
-schema without 0061 the journal refuses the retry's row: the request then
-fails with its first attempt known unsent, so nothing is quarantined. The
+schema without 0061 the update that would record the proven absence violates
+`publication_effects_check1` (a receipt required an acknowledged effect), so
+`RecordPublicationEffectAbsent` fails, the attempt stays uncertain and
+publication quarantines until reconciliation. It still fails closed. The
 runtime does not re-deliver the issue itself: an operator re-labels it, as
 described in [re-delivery](#re-delivery-is-an-operator-action-decision-can-be-changed-later).
 

@@ -76,7 +76,9 @@ var repairUpgradeTables = []string{"execution_repairs", "repair_model_budgets", 
 // checks to the 64-call cap, and the generation trace check to 64 steps
 // (#1003). 0061 replaces the publication effect primary key by a partial
 // unique index over the rows that are not known unsent (issue #1013), as
-// 0040 did for merge requests: it admits every row set the key admitted.
+// 0040 did for merge requests: it admits every row set the key admitted, and
+// replaces the receipt check (a receipt required an acknowledged effect) to
+// admit a receipt on a known-unsent row (the lookup's absence record).
 // 0062 admits the delivery dependency refresh effect kinds, diagnostics and
 // run reasons (issue #1041), as 0054 admitted a merge reason. 0063 admits the
 // delivery soak effect kind, its diagnostics and the rollback causes they
