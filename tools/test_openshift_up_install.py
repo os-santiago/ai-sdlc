@@ -2440,6 +2440,24 @@ class ProductionBootstrapTests(Base):
             up.load(self.write(production=self.BOOTSTRAP,
                                install={'projectManifest': str(state / 'production/project-manifest.openshift.json')}))
 
+    def test_the_variant_never_overwrites_the_configuration_or_a_file_it_names(self):
+        for name, target in (('the configuration file', 'ocp.json'), ('kubeconfig', 'kubeconfig'),
+                             ('production.bootstrap.routeCAFile', 'router-ca.pem'),
+                             ('install.modelUpstream', 'upstream.json')):
+            production = copy.deepcopy(self.BOOTSTRAP)
+            production['bootstrap']['manifestOutput'] = target
+            with self.subTest(name), self.assertRaisesRegex(ValueError, 'manifestOutput must not be ' + name):
+                up.load(self.write(production=production))
+
+    def test_a_duplicate_field_in_the_source_is_refused_before_any_change(self):
+        text = json.dumps(self.source)
+        (self.dir / 'manifest.json').write_text('{"version": "x", ' + text[1:])
+        fake = registry_cluster()
+        with self.assertRaisesRegex(ValueError, 'Duplicate project manifest field'):
+            self.run_up(fake)
+        self.assertEqual(self.events, [])
+        self.assertEqual(fake.mutations, [])
+
     def test_plan_seeds_before_the_installer_and_names_each_identity(self):
         out = io.StringIO()
         with redirect_stdout(out):

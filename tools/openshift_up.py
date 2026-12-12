@@ -87,6 +87,7 @@ import openshift_bridge_egress as bridge_egress
 import openshift_install
 import openshift_installer_identity as installer_identity
 import openshift_production_manifest
+import project_install
 import repository_manager_install
 import tekton_ci_install
 
@@ -746,6 +747,20 @@ def check_bootstrap_paths(config, path):
             raise ValueError(name + ' must not be inside the state directory ' + str(state) + ', which down deletes: name '
                              'the source project manifest in install.projectManifest; up writes the variant it installs '
                              'to production.bootstrap.manifestOutput (default: beside this file)')
+    # up overwrites the variant after the seed changed the cluster: never
+    # the configuration itself or another file it names (install.projectManifest
+    # may be the variant: seed_production_base allows that one only when it
+    # already names the integrated registry).
+    output = Path(bootstrap['manifestOutput'])
+    named = {'the configuration file': str(path.resolve()), 'kubeconfig': config['kubeconfig'],
+             'production.bootstrap.routeCAFile': bootstrap.get('routeCAFile')}
+    named.update({'install.' + key: config['install'].get(key) for key in PATH_FIELDS if key != 'projectManifest'})
+    if config['install'].get('images', 'auto') != 'auto':
+        named['install.images'] = config['install']['images']
+    for name, value in named.items():
+        if value and (output == Path(value) or same_file(output, Path(value))):
+            raise ValueError('production.bootstrap.manifestOutput must not be ' + name + ' (' + value + '): up overwrites '
+                             'it with the project manifest variant')
 
 
 def known_base_image(config):
@@ -764,10 +779,22 @@ def known_base_image(config):
 
 
 def source_manifest(config):
+    """install.projectManifest, read as the installer reads it: bounded,
+    and a duplicate field refused (project_install.load), so the variant
+    never hides a duplicate the installer would have refused in the source."""
+    path = config['install']['projectManifest']
     try:
-        return json.loads(Path(config['install']['projectManifest']).read_text())
-    except (OSError, ValueError):
-        raise ValueError('Cannot read install.projectManifest: ' + config['install']['projectManifest']) from None
+        with Path(path).open('rb') as source:
+            raw = source.read(project_install.MAX_BYTES + 1)
+    except OSError:
+        raise ValueError('Cannot read install.projectManifest: ' + path) from None
+    if len(raw) > project_install.MAX_BYTES:
+        raise ValueError('install.projectManifest exceeds 16 KiB: ' + path)
+    try:
+        return json.loads(raw, object_pairs_hook=project_install._unique)
+    except ValueError as error:
+        detail = str(error) if str(error) == 'Duplicate project manifest field' else 'not valid JSON'
+        raise ValueError('Cannot read install.projectManifest (' + detail + '): ' + path) from None
 
 
 def manifest_variant(config, base_image):
