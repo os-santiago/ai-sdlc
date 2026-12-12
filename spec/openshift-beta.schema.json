@@ -200,6 +200,27 @@
         }
       }
     },
+    "installerIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Which identity installs (#1205). serviceaccount (default): up creates, as the configured administrator, the ServiceAccount ai-sdlc-system/ai-sdlc-installer with the ClusterRole ai-sdlc-installer, then runs the installer, Helm, the production role and down's removal of the installation with a short-lived TokenRequest token of it, kept in a private temporary kubeconfig removed on exit. kubeconfig: everything runs with the configured kubeconfig, as before.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "serviceaccount",
+            "kubeconfig"
+          ],
+          "default": "serviceaccount"
+        },
+        "tokenSeconds": {
+          "type": "integer",
+          "minimum": 600,
+          "maximum": 86400,
+          "default": 3600,
+          "description": "Lifetime of each installer token (mode serviceaccount); up refreshes it before it expires."
+        }
+      }
+    },
     "install": {
       "type": "object",
       "additionalProperties": false,

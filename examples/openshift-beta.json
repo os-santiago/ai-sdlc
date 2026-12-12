@@ -24,6 +24,10 @@
     "group": "ai-sdlc-admins",
     "users": []
   },
+  "installerIdentity": {
+    "mode": "serviceaccount",
+    "tokenSeconds": 3600
+  },
   "install": {
     "repository": "OWNER/REPO",
     "environment": "ai-sdlc-production",
