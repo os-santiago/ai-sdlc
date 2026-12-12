@@ -116,9 +116,15 @@ BACKUP_WARNING = ('Deleting ai-sdlc-runtime destroys the database backup Persist
 KATA_STUCK_SECONDS = 120
 DEFAULT_TIMEOUTS = {'operatorSeconds': 900, 'kataSeconds': 3600, 'deleteSeconds': 900}
 # The administrator Group (#1170): its name, its members and how long up waits
-# for the API server to report the new membership.
+# for the API server to report the new membership. OpenShift runs one
+# kube-apiserver per control-plane node, each with its own cache of the
+# OAuth token review (user and groups): one whoami that shows the Group can
+# come from a refreshed instance while the installer's next request reaches
+# a stale one (#1195), so up waits for ADMIN_GROUP_CONFIRMATIONS consecutive
+# reviews that show it, POLL_SECONDS apart.
 GROUP = 'groups.user.openshift.io'
 ADMIN_GROUP_SECONDS = 120
+ADMIN_GROUP_CONFIRMATIONS = 3
 MAX_ADMIN_USERS = 32
 # An OpenShift user name a Group may list: no ':' or '/' (kube:admin and
 # system:admin are covered by system:cluster-admins and system:masters).
@@ -1002,11 +1008,12 @@ def plan_up(config):
                               'such as kube:admin, which system:cluster-admins already covers; the owned Group may then be '
                               'empty). An owned Group gains missing members; a Group up did not create is refused unless '
                               'admins.adoptExisting, and then used unchanged with its members printed. up then waits for '
-                              'the identity to carry an administrator group, as ./install.sh local requires before any change',
+                              'the identity to carry an administrator group in consecutive reviews (each kube-apiserver caches '
+                              'the token\'s groups), as ./install.sh local requires before any change',
                       **({'adoptExisting': True} if config.get('admins', {}).get('adoptExisting') else {}),
                       'warning': tekton_ci_install.ADMIN_GROUP_WARNING,
                       'administratorGroups': list(tekton_ci_install.openshift_admin_groups([admin_group(config)])),
-                      'timeoutSeconds': ADMIN_GROUP_SECONDS})
+                      'timeoutSeconds': ADMIN_GROUP_SECONDS, 'confirmations': ADMIN_GROUP_CONFIRMATIONS})
     installer_step = {'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(config, 'plan'),
                       'run': ['./install.sh'] + installer_args(config, 'local')}
     if 'repositoryManager' in config['install']:
@@ -1220,14 +1227,26 @@ def ensure_admin_group(cluster, config, cluster_uid, planned):
                           'treat write access to it like cluster-admin')
     administrators = set(tekton_ci_install.openshift_admin_groups([group]))
 
+    # Runs for every action (created, members-added, present, adopted): the
+    # installer is passed the same kubeconfig file and context (it reads a
+    # private copy of that file), so these reviews see its identity.
+    streak = []
+
     def covered():
         _, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
         found = sorted(set(groups) & administrators)
-        return bool(found), found or 'groups ' + ', '.join(groups)
+        if not found:
+            streak.clear()
+            return False, 'groups ' + ', '.join(groups)
+        streak.append(found)
+        if len(streak) < ADMIN_GROUP_CONFIRMATIONS:
+            return False, '%d of %d consecutive reviews show %s' % (len(streak), ADMIN_GROUP_CONFIRMATIONS, ', '.join(found))
+        return True, found
 
     try:
-        report['administratorGroups'] = cluster.wait('the installing identity to carry an administrator group',
-                                                     ADMIN_GROUP_SECONDS, covered)
+        report['administratorGroups'] = cluster.wait(
+            'the installing identity to carry an administrator group in %d consecutive reviews' % ADMIN_GROUP_CONFIRMATIONS,
+            ADMIN_GROUP_SECONDS, covered)
     except ValueError as error:
         raise ValueError(str(error) + '. The cluster may authenticate this identity without OpenShift Group objects '
                          '(external OIDC): select a group of its token with admins.group (adoptExisting does not apply '
