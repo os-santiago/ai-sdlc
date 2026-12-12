@@ -1044,6 +1044,15 @@ class DownProbeNamespaceTests(up_tests.Base):
         self.assertIsNone(fake.find('namespaces', bridge.NAMESPACE + '-stale'))
 
 
+    def test_down_removes_stale_probes_when_nothing_else_is_installed(self):
+        # A failed first up can leave only a probe namespace: down still removes it.
+        fake = up_tests.FakeCluster()
+        now = bridge.datetime.datetime.now(bridge.datetime.timezone.utc)
+        self.probe_namespace(fake, bridge.NAMESPACE + '-stale',
+                             (now - bridge.datetime.timedelta(hours=12)).strftime('%Y-%m-%dT%H:%M:%SZ'))
+        self.main(['down', '--config', str(self.write()), '--yes'], fake)
+        self.assertIsNone(fake.find('namespaces', bridge.NAMESPACE + '-stale'))
+
 class ConfigTests(up_tests.Base):
     BLOCK = {'mode': 'local-caddy', 'envFile': '/etc/ai-sdlc-remote-caddy/caddy.env', 'service': 'ai-sdlc-remote-caddy',
              'admitInstallerHost': True, 'releaseInstallerHost': True, 'additionalCIDRs': ['192.0.2.0/28'],

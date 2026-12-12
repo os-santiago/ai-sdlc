@@ -3046,7 +3046,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     if args.plan:
         return 0
     if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
-            and not plan.get('installerIdentity')):
+            and not plan.get('installerIdentity') and not plan.get('probeNamespaces')):
         return 0  # Nothing this installation created is listed.
     if not args.yes:
         confirm(config, plan, prompt, interactive)
