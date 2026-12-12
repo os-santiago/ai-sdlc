@@ -261,6 +261,20 @@ all services to observation without deleting issue history, credentials or data.
 The installer only configures infrastructure; it does not manufacture issue
 events or complete a workflow stage.
 
+Keep the same `--cluster` name when switching profiles and checking the
+result; the name selects the installation while `--profile` selects its
+authority:
+
+| Step | Maintenance | Shadow |
+| --- | --- | --- |
+| Apply | `./install.sh local --cluster ai-sdlc-dev --profile maintenance` | `./install.sh local --cluster ai-sdlc-dev --profile shadow --github-auth gh-cli` |
+| Check | `./install.sh status --cluster ai-sdlc-dev` | `./install.sh status --cluster ai-sdlc-dev` |
+
+Under `shadow` an accepted issue produces a signed, blocked plan: the profile
+grants no execution authority, so nothing is merged, released or deployed and
+no release is delivered. `status` reports the named cluster's state under
+either profile without changing its mode.
+
 ## Git-managed desired state
 
 The source of truth is the chart plus committed
