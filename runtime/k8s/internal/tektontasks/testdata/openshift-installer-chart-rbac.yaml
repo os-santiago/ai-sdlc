@@ -1,0 +1,1359 @@
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRole",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-cache-sealer"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "persistentvolumes"
+      ],
+      "verbs": [
+        "get",
+        "patch"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRole",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-overlay-sealer"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "persistentvolumes"
+      ],
+      "verbs": [
+        "get",
+        "patch"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRole",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-sandbox-runtime-class"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        "node.k8s.io"
+      ],
+      "resourceNames": [
+        "ai-sdlc-offline"
+      ],
+      "resources": [
+        "runtimeclasses"
+      ],
+      "verbs": [
+        "get"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-cache-sealer"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "ai-sdlc-ci-cache-sealer"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-ci-cache-sealer",
+      "namespace": "ai-sdlc-ci"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-overlay-sealer"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "ai-sdlc-ci-overlay-sealer"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-ci-overlay-sealer",
+      "namespace": "ai-sdlc-ci"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-sandbox-runtime-class"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "ai-sdlc-sandbox-runtime-class"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-execution-controller",
+      "namespace": "ai-sdlc-runtime"
+    },
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-verification-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/component": "flow-console",
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-flow-console-viewer",
+    "namespace": "ai-sdlc-runtime"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        "ai-sdlc.os-santiago.dev"
+      ],
+      "resourceNames": [
+        "ai-sdlc"
+      ],
+      "resources": [
+        "flowconsoles"
+      ],
+      "verbs": [
+        "get"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-cache-sealer",
+    "namespace": "ai-sdlc-ci"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "persistentvolumeclaims"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "create",
+        "delete"
+      ]
+    },
+    {
+      "apiGroups": [
+        "tekton.dev"
+      ],
+      "resources": [
+        "pipelineruns"
+      ],
+      "verbs": [
+        "list",
+        "delete"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods"
+      ],
+      "verbs": [
+        "list",
+        "delete"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-cache-sealer",
+    "namespace": "ai-sdlc-verifiers"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "persistentvolumeclaims"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "create",
+        "delete"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-overlay-sealer",
+    "namespace": "ai-sdlc-ci"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "persistentvolumeclaims"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "create",
+        "delete"
+      ]
+    },
+    {
+      "apiGroups": [
+        "tekton.dev"
+      ],
+      "resources": [
+        "pipelineruns"
+      ],
+      "verbs": [
+        "list",
+        "delete"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods"
+      ],
+      "verbs": [
+        "list",
+        "delete"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-overlay-sealer",
+    "namespace": "ai-sdlc-verifiers"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "persistentvolumeclaims"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "create",
+        "delete"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-controller",
+    "namespace": "ai-sdlc-ci"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        "tekton.dev"
+      ],
+      "resources": [
+        "pipelineruns"
+      ],
+      "verbs": [
+        "create",
+        "get"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-controller",
+    "namespace": "ai-sdlc-ci"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        "tekton.dev"
+      ],
+      "resources": [
+        "pipelineruns"
+      ],
+      "verbs": [
+        "create",
+        "get"
+      ]
+    },
+    {
+      "apiGroups": [
+        "tekton.dev"
+      ],
+      "resourceNames": [
+        "maven-dependencies"
+      ],
+      "resources": [
+        "tasks"
+      ],
+      "verbs": [
+        "get"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resourceNames": [
+        "ai-sdlc-maven-settings"
+      ],
+      "resources": [
+        "configmaps"
+      ],
+      "verbs": [
+        "get"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-controller",
+    "namespace": "ai-sdlc-production"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        "apps"
+      ],
+      "resources": [
+        "deployments",
+        "replicasets"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        "apps"
+      ],
+      "resourceNames": [
+        "rest-villains"
+      ],
+      "resources": [
+        "deployments"
+      ],
+      "verbs": [
+        "patch"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-controller",
+    "namespace": "shop-production"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        "apps"
+      ],
+      "resources": [
+        "deployments",
+        "replicasets"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch"
+      ]
+    },
+    {
+      "apiGroups": [
+        "apps"
+      ],
+      "resourceNames": [
+        "rest-villains"
+      ],
+      "resources": [
+        "deployments"
+      ],
+      "verbs": [
+        "patch"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-verification-controller",
+    "namespace": "ai-sdlc-ci"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        "tekton.dev"
+      ],
+      "resources": [
+        "pipelineruns"
+      ],
+      "verbs": [
+        "create",
+        "get"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "name": "ai-sdlc-generator-tools",
+    "namespace": "ai-sdlc-ci"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        "tekton.dev"
+      ],
+      "resources": [
+        "pipelineruns"
+      ],
+      "verbs": [
+        "create",
+        "get",
+        "patch"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "configmaps"
+      ],
+      "verbs": [
+        "create",
+        "patch",
+        "delete",
+        "list"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "name": "execution-controller",
+    "namespace": "ai-sdlc-executors"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods",
+        "configmaps"
+      ],
+      "verbs": [
+        "create",
+        "get",
+        "delete"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods/exec"
+      ],
+      "verbs": [
+        "get",
+        "create"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "name": "review-controller",
+    "namespace": "ai-sdlc-reviewers"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods",
+        "configmaps"
+      ],
+      "verbs": [
+        "create",
+        "get",
+        "delete"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods/exec"
+      ],
+      "verbs": [
+        "get",
+        "create"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "name": "verification-controller",
+    "namespace": "ai-sdlc-verifiers"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods",
+        "configmaps"
+      ],
+      "verbs": [
+        "create",
+        "get",
+        "delete"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods/log"
+      ],
+      "verbs": [
+        "get"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods/exec"
+      ],
+      "verbs": [
+        "get",
+        "create"
+      ]
+    },
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "persistentvolumeclaims"
+      ],
+      "verbs": [
+        "get"
+      ]
+    },
+    {
+      "apiGroups": [
+        "networking.k8s.io"
+      ],
+      "resources": [
+        "networkpolicies"
+      ],
+      "verbs": [
+        "list"
+      ]
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/component": "flow-console",
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-flow-console-viewer",
+    "namespace": "ai-sdlc-runtime"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-flow-console-viewer"
+  },
+  "subjects": [
+    {
+      "apiGroup": "rbac.authorization.k8s.io",
+      "kind": "Group",
+      "name": "ai-sdlc-console"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-cache-sealer",
+    "namespace": "ai-sdlc-ci"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-ci-cache-sealer"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-ci-cache-sealer",
+      "namespace": "ai-sdlc-ci"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-cache-sealer",
+    "namespace": "ai-sdlc-verifiers"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-ci-cache-sealer"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-ci-cache-sealer",
+      "namespace": "ai-sdlc-ci"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-overlay-sealer",
+    "namespace": "ai-sdlc-ci"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-ci-overlay-sealer"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-ci-overlay-sealer",
+      "namespace": "ai-sdlc-ci"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-ci-overlay-sealer",
+    "namespace": "ai-sdlc-verifiers"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-ci-overlay-sealer"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-ci-overlay-sealer",
+      "namespace": "ai-sdlc-ci"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-controller",
+    "namespace": "ai-sdlc-ci"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-delivery-controller"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-delivery-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-controller",
+    "namespace": "ai-sdlc-production"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-delivery-controller"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-delivery-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-controller",
+    "namespace": "shop-production"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-delivery-controller"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-delivery-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-image-builder",
+    "namespace": "ai-sdlc-production"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "system:image-builder"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-delivery-pusher",
+      "namespace": "ai-sdlc-ci"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-image-builder",
+    "namespace": "shop-production"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "system:image-builder"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-delivery-pusher",
+      "namespace": "ai-sdlc-ci"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-image-puller",
+    "namespace": "ai-sdlc-production"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "system:image-puller"
+  },
+  "subjects": [
+    {
+      "apiGroup": "rbac.authorization.k8s.io",
+      "kind": "Group",
+      "name": "system:serviceaccounts:ai-sdlc-production"
+    },
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-delivery-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-image-puller",
+    "namespace": "shop-production"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "system:image-puller"
+  },
+  "subjects": [
+    {
+      "apiGroup": "rbac.authorization.k8s.io",
+      "kind": "Group",
+      "name": "system:serviceaccounts:shop-production"
+    },
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-delivery-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-scc-nonroot-v2",
+    "namespace": "ai-sdlc-executors"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "system:openshift:scc:nonroot-v2"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "default",
+      "namespace": "ai-sdlc-executors"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-scc-nonroot-v2",
+    "namespace": "ai-sdlc-reviewers"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "system:openshift:scc:nonroot-v2"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "default",
+      "namespace": "ai-sdlc-reviewers"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-scc-nonroot-v2",
+    "namespace": "ai-sdlc-runtime"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "system:openshift:scc:nonroot-v2"
+  },
+  "subjects": [
+    {
+      "apiGroup": "rbac.authorization.k8s.io",
+      "kind": "Group",
+      "name": "system:serviceaccounts:ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-scc-nonroot-v2",
+    "namespace": "ai-sdlc-verifiers"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "ClusterRole",
+    "name": "system:openshift:scc:nonroot-v2"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "default",
+      "namespace": "ai-sdlc-verifiers"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-verification-controller",
+    "namespace": "ai-sdlc-ci"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-verification-controller"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-verification-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "name": "ai-sdlc-generator-tools",
+    "namespace": "ai-sdlc-ci"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "ai-sdlc-generator-tools"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-execution-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "name": "execution-controller",
+    "namespace": "ai-sdlc-executors"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "execution-controller"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-execution-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "name": "review-controller",
+    "namespace": "ai-sdlc-reviewers"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "review-controller"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-verification-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "name": "verification-controller",
+    "namespace": "ai-sdlc-verifiers"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "verification-controller"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "ai-sdlc-verification-controller",
+      "namespace": "ai-sdlc-runtime"
+    }
+  ]
+}
+---
+{
+  "apiVersion": "v1",
+  "kind": "Secret",
+  "metadata": {
+    "annotations": {
+      "kubernetes.io/service-account.name": "ai-sdlc-delivery-pusher"
+    },
+    "labels": {
+      "app.kubernetes.io/instance": "ai-sdlc",
+      "app.kubernetes.io/managed-by": "Helm",
+      "app.kubernetes.io/name": "ai-sdlc-k8s-runtime",
+      "app.kubernetes.io/part-of": "ai-sdlc"
+    },
+    "name": "ai-sdlc-delivery-pusher-token",
+    "namespace": "ai-sdlc-ci"
+  },
+  "type": "kubernetes.io/service-account-token"
+}

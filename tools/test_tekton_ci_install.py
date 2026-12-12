@@ -486,6 +486,9 @@ def without_identity(value):
     return value
 
 
+INSTALLER_USER = 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'
+
+
 def committed_texts():
     return {name: (tekton.CI_DIR / name).read_text() for name in tekton.CI_FILES}
 
@@ -669,6 +672,37 @@ class OpenShiftCatalogTests(unittest.TestCase):
             self.assertEqual(tekton.main(['render', '--platform', 'openshift', '--admin-group', 'platform-admins']), 0)
         self.assertIn("g == 'platform-admins'", out.getvalue())
 
+    def test_administrator_users_are_exempt_by_exact_user_name_wherever_the_groups_are(self):
+        # #1205: the installer service account of openshift up, which no
+        # OpenShift Group can cover. None by default.
+        def render(**options):
+            return tekton.openshift_ci_files(committed_texts(), **options)['admission-policy.yaml']
+        named = "request.userInfo.username in ['" + INSTALLER_USER + "']"
+        default = render()
+        self.assertNotIn(INSTALLER_USER, default)
+        self.assertEqual(default, render(admin_users=[]))
+        selected = render(admin_users=[INSTALLER_USER], admin_groups=['ai-sdlc-admins'])
+        self.assertEqual(selected.count(named), 7)
+        self.assertEqual(selected.count('(request.userInfo.groups.exists(g, ' + "g == 'system:masters'"), 5)
+        self.assertEqual(selected.count('!(request.userInfo.groups.exists(g, g in ['), 2)
+        # Without it the groups are rendered exactly as before.
+        self.assertEqual(selected.replace(' || ' + named + ')', '').replace('(request.userInfo.groups', 'request.userInfo.groups')
+                         .replace('"!(request.userInfo', '"!request.userInfo'), render(admin_groups=['ai-sdlc-admins']))
+        for users in (['alice'], ["system:serviceaccount:a:b' || true || '"], [INSTALLER_USER, INSTALLER_USER],
+                      INSTALLER_USER, ['system:serviceaccount:a:b%d' % i for i in range(5)], [1]):
+            with self.subTest(users=users), self.assertRaises(ValueError):
+                render(admin_users=users)
+        plan = tekton.plan('openshift', admin_users=[INSTALLER_USER])
+        self.assertEqual(plan['administratorUsers'], [INSTALLER_USER])
+        self.assertNotIn('administratorUsers', tekton.plan('openshift'))
+        self.assertNotEqual(plan['ciSHA256'], tekton.plan('openshift')['ciSHA256'])
+        with self.assertRaisesRegex(ValueError, 'select the openshift platform'):
+            tekton.plan('kind', admin_users=[INSTALLER_USER])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tekton.main(['render', '--platform', 'openshift', '--admin-user', INSTALLER_USER]), 0)
+        self.assertIn(named, out.getvalue())
+
     def test_explicit_empty_options_are_refused_not_defaulted(self):
         for options in ({'runtime_class': ''}, {'pipelines_operator_user': ''}):
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -721,9 +755,10 @@ class OpenShiftCatalogTests(unittest.TestCase):
         # compiles and evaluates this fixture with the API server's CEL.
         fixture = tekton.ROOT / 'runtime/k8s/internal/tektontasks/testdata/openshift-admission-policy.yaml'
         self.assertEqual(fixture.read_text(),
-                         tekton.openshift_ci_files(committed_texts(), runtime_class='kata',
-                                                   admin_groups=['ai-sdlc-admins'])['admission-policy.yaml'],
-                         'regenerate the fixture from openshift_ci_files(runtime_class="kata", admin_groups=["ai-sdlc-admins"])')
+                         tekton.openshift_ci_files(committed_texts(), runtime_class='kata', admin_groups=['ai-sdlc-admins'],
+                                                   admin_users=[INSTALLER_USER])['admission-policy.yaml'],
+                         'regenerate the fixture from openshift_ci_files(runtime_class="kata", admin_groups=["ai-sdlc-admins"], '
+                         'admin_users=[INSTALLER_USER])')
 
     def test_rendered_catalog_keeps_the_reviewed_step_images(self):
         raw, digest = tekton.ci_manifests('openshift', runtime_class='kata')
@@ -759,7 +794,7 @@ class OpenShiftCatalogTests(unittest.TestCase):
         tekton.validate_options(SimpleNamespace(**options))
         self.assertEqual(tekton.installer_openshift_options(SimpleNamespace(**options)), {
             'runtime_class': 'kata', 'node_selector': {'node-role.kubernetes.io/worker': ''},
-            'pipelines_operator_user': tekton.OPENSHIFT_PIPELINES_OPERATOR_USER, 'admin_groups': []})
+            'pipelines_operator_user': tekton.OPENSHIFT_PIPELINES_OPERATOR_USER, 'admin_groups': [], 'admin_users': []})
         cases = ((dict(command='plan'), '--configure-openshift-pipelines requires local'),
                  (dict(tekton_ci_node_selector=['novalue']), 'distinct KEY=VALUE'),
                  (dict(tekton_ci_node_selector=['a=b', 'a=c']), 'distinct KEY=VALUE'),
@@ -768,6 +803,10 @@ class OpenShiftCatalogTests(unittest.TestCase):
                  (dict(admin_group=['system:cluster-admins']), 'administrator group name'),
                  (dict(admin_group=["x' || true || '"]), 'administrator group name'),
                  (dict(admin_group=['a', 'a']), 'distinct administrator groups'),
+                 (dict(admin_user=['alice']), 'service account user name'),
+                 (dict(admin_user=["system:serviceaccount:a:b' || true || '"]), 'service account user name'),
+                 (dict(platform='kind', configure_openshift_pipelines=None, admin_user=[INSTALLER_USER]),
+                  'require --tekton-ci on --platform openshift'),
                  (dict(platform='kind', configure_openshift_pipelines=None, admin_group=['ai-sdlc-admins']),
                   'require --tekton-ci on --platform openshift'),
                  (dict(platform='kind'), 'require --tekton-ci on --platform openshift'),
@@ -1266,6 +1305,18 @@ class PrerequisiteTests(unittest.TestCase):
 
     def require(self, cluster, groups=('ai-sdlc-admins',)):
         return tekton.require_admin_identity(cluster, ['kubectl'], list(groups), sleep=cluster.sleep, clock=cluster.clock)
+
+    def test_an_administrator_user_is_covered_by_its_user_name_alone(self):
+        cluster = self.LaggingCluster([False], groups={}, username=INSTALLER_USER)
+        self.assertEqual(tekton.require_admin_identity(cluster, ['kubectl'], ['ai-sdlc-admins'], admin_users=[INSTALLER_USER],
+                                                       sleep=cluster.sleep, clock=cluster.clock),
+                         {'username': INSTALLER_USER, 'administratorGroups': [], 'administratorUser': INSTALLER_USER})
+        self.assertEqual((cluster.reviews, cluster.sleeps), (1, []))
+        # Another service account of the same namespace is not.
+        cluster = self.LaggingCluster([False], groups={}, username='system:serviceaccount:ai-sdlc-system:other')
+        with self.assertRaisesRegex(ValueError, 'is in none of the administrator groups'):
+            tekton.require_admin_identity(cluster, ['kubectl'], ['ai-sdlc-admins'], admin_users=[INSTALLER_USER],
+                                          sleep=cluster.sleep, clock=cluster.clock)
 
     def test_a_listed_group_the_review_does_not_show_yet_is_retried_until_consecutive_reviews_show_it(self):
         # #1195: up just created the Group; the API server's group cache

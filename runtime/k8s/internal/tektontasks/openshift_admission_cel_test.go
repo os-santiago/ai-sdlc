@@ -4,7 +4,9 @@ import "testing"
 
 // The ai-sdlc-ci admission policies as tools/tekton_ci_install.py renders
 // them for OpenShift (openshift_ci_files, runtime class kata, no node
-// selector, administrator group ai-sdlc-admins as openshift up selects it). tools/test_tekton_ci_install.py keeps this fixture equal to the
+// selector, administrator group ai-sdlc-admins and administrator user
+// system:serviceaccount:ai-sdlc-system:ai-sdlc-installer as openshift up
+// selects them). tools/test_tekton_ci_install.py keeps this fixture equal to the
 // current rendering; here every rendered expression must compile in the API
 // server's CEL environment and keep its verdicts.
 const openshiftPolicies = "testdata/openshift-admission-policy.yaml"
@@ -126,5 +128,35 @@ func TestOpenShiftCIAdmissionPoliciesExemptTheAdministratorGroup(t *testing.T) {
 	}
 	if got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: "bob", groups: other, object: run}); got != "deny" {
 		t.Fatal("the image run is admitted for a non-administrator", got)
+	}
+}
+
+// The installer service account of openshift up (#1205) carries only its
+// token's groups, which no OpenShift Group object extends: it is exempt by
+// its exact user name, and no other service account of its namespace is.
+func TestOpenShiftCIAdmissionPoliciesExemptTheInstallerServiceAccount(t *testing.T) {
+	policies := loadPolicyFile(t, openshiftPolicies)
+	groups := []string{"system:serviceaccounts", "system:serviceaccounts:ai-sdlc-system", "system:authenticated"}
+	settings := plain(t, map[string]any{"metadata": map[string]any{"name": "ai-sdlc-maven-settings"}, "data": map[string]any{"settings.xml": "x"}})
+	writes, deletes := policies["ai-sdlc-ci-candidate-configmaps"], policies["ai-sdlc-ci-candidate-configmap-deletes"]
+	runs := policies["ai-sdlc-ci-pipelineruns"]
+	run := imageRun(t)
+	run["spec"].(map[string]any)["taskRunSpecs"].([]any)[0].(map[string]any)["podTemplate"].(map[string]any)["runtimeClassName"] = "kata"
+	for _, c := range []struct {
+		user, write, run string
+	}{
+		{"system:serviceaccount:ai-sdlc-system:ai-sdlc-installer", "skip", "admit"},
+		{"system:serviceaccount:ai-sdlc-system:other", "deny", "deny"},
+		{"system:serviceaccount:ai-sdlc-system:ai-sdlc-installer-x", "deny", "deny"},
+	} {
+		if got := verdict(t, writes, admission{operation: "CREATE", resource: "configmaps", username: c.user, groups: groups, namespace: "ai-sdlc-ci", object: settings}); got != c.write {
+			t.Fatal("ConfigMap write", c.user, got, "want", c.write)
+		}
+		if got := verdict(t, deletes, admission{operation: "DELETE", resource: "configmaps", username: c.user, groups: groups, namespace: "ai-sdlc-ci", oldObject: settings}); got != c.write {
+			t.Fatal("ConfigMap delete", c.user, got, "want", c.write)
+		}
+		if got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: c.user, groups: groups, object: run}); got != c.run {
+			t.Fatal("image run", c.user, got, "want", c.run)
+		}
 	}
 }

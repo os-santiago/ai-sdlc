@@ -51,5 +51,47 @@ class NetworkConformanceTests(unittest.TestCase):
             self.assertFalse(container['securityContext']['allowPrivilegeEscalation'])
 
 
+    def test_a_prepared_namespace_is_used_and_kept_and_the_uid_left_to_the_platform(self):
+        """#1205: the OpenShift installer service account may not create
+        namespaces; the probe then works in the prepared one, removes only
+        its own pods and policies (before and after), and leaves runAsUser
+        to the restricted-v2 SCC."""
+        calls = []
+
+        def runner(command, **kwargs):
+            calls.append([str(c) for c in command])
+            if 'apply' in command:
+                raise TimeoutError('stop after the first pod')
+            return SimpleNamespace(returncode=0, stdout='')
+        with self.assertRaisesRegex(TimeoutError, 'stop'):
+            verify(['kubectl'], 'pinned-image', runner=runner, namespace='ai-sdlc-netcheck')
+        self.assertFalse([c for c in calls if 'Namespace' in ' '.join(c) or '--raw' in c or c[1:3] == ['create', '-f']])
+        removals = [c for c in calls if 'delete' in c]
+        self.assertEqual(removals, [
+            ['kubectl', '-n', 'ai-sdlc-netcheck', 'delete', 'networkpolicy', 'client-egress', 'server-ingress', '--ignore-not-found'],
+            ['kubectl', '-n', 'ai-sdlc-netcheck', 'delete', 'pod', 'server-a', 'server-b', 'client', '--ignore-not-found',
+             '--wait=true', '--timeout=60s']] * 2)
+        self.assertEqual(calls[2][1:], ['apply', '-f', '-'])
+        for name in ('client', 'server-a', 'server-b'):
+            context = pod('ai-sdlc-netcheck', name, 'pinned-image', assigned_uid=True)['spec']['containers'][0]['securityContext']
+            self.assertNotIn('runAsUser', context)
+            self.assertEqual((context['runAsNonRoot'], context['allowPrivilegeEscalation'], context['capabilities']),
+                             (True, False, {'drop': ['ALL']}))
+            self.assertEqual(pod('x', name, 'pinned-image')['spec']['containers'][0]['securityContext']['runAsUser'], 1000)
+        self.assertEqual(pod('x', 'client', 'i', assigned_uid=True)['spec']['securityContext'],
+                         {'seccompProfile': {'type': 'RuntimeDefault'}})
+
+    def test_the_installer_uses_the_netcheck_namespace_only_when_it_is_this_installations(self):
+        import install
+        cases = ((json.dumps({'metadata': {'annotations': {'ai-sdlc.io/cluster-uid': 'uid-1'}}}), 'ai-sdlc-netcheck'),
+                 (json.dumps({'metadata': {'annotations': {'ai-sdlc.io/cluster-uid': 'other'}}}), None),
+                 (json.dumps({'metadata': {}}), None), ('', None))
+        for stdout, expected in cases:
+            seen = []
+            runner = lambda command, **kwargs: seen.append(command) or SimpleNamespace(returncode=0, stdout=stdout)
+            self.assertEqual(install.prepared_probe_namespace(['kubectl'], 'uid-1', runner), expected, stdout)
+            self.assertEqual(seen[0], ['kubectl', 'get', 'namespace', 'ai-sdlc-netcheck', '--ignore-not-found', '-o', 'json'])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -375,6 +375,22 @@ def production_namespace(name):
             'metadata': {'name': name, 'labels': dict(PRODUCTION_NAMESPACE_LABELS)}}
 
 
+NETWORK_PROBE_NAMESPACE = 'ai-sdlc-netcheck'
+
+
+def prepared_probe_namespace(kubectl, cluster_uid, runner=None):
+    """NETWORK_PROBE_NAMESPACE when it exists and this installation owns it:
+    ./install.sh openshift up prepares it for its installer service account,
+    which may not create namespaces (#1205). Otherwise None: the probe
+    creates a namespace of its own, as before."""
+    result = (runner or run)(kubectl + ['get', 'namespace', NETWORK_PROBE_NAMESPACE, '--ignore-not-found', '-o', 'json'],
+                             capture_output=True, check=False)
+    if result.returncode != 0 or not (result.stdout or '').strip():
+        return None
+    annotations = (json.loads(result.stdout).get('metadata') or {}).get('annotations') or {}
+    return NETWORK_PROBE_NAMESPACE if annotations.get('ai-sdlc.io/cluster-uid') == cluster_uid else None
+
+
 def ensure_production_namespace(kubectl, name, installer=None):
     """Server-side apply the delivery namespace before the chart renders the
     controller's Role and RoleBinding there (issue #946). Idempotent, under
@@ -820,6 +836,7 @@ def _main(argv, stack):
     parser.add_argument('--tekton-ci-node-selector', action='append', metavar='KEY=VALUE', help='--platform openshift with --tekton-ci: node label the CI run template may select (repeatable; default none)')
     parser.add_argument('--tekton-ci-pipelines-operator-user', help='--platform openshift with --tekton-ci: the OpenShift Pipelines operator service account user, as system:serviceaccount:NAMESPACE:NAME (default system:serviceaccount:openshift-operators:openshift-pipelines-operator)')
     parser.add_argument('--admin-group', action='append', metavar='NAME', help='--platform openshift with --tekton-ci: an OpenShift Group the CI admission policies exempt as administrator, besides system:masters, kubeadm:cluster-admins and system:cluster-admins, which an identity-provider cluster-admin never carries (repeatable, up to 8; none by default). Every member, and whoever can write that Group, becomes a CI administrator for these policies. local refuses before any change unless the installing identity (kubectl auth whoami) is in one of the administrator groups; ./install.sh openshift up creates, fills and selects its own Group (docs/operations/openshift.md#administrator-group)')
+    parser.add_argument('--admin-user', action='append', metavar='USER', help='--platform openshift with --tekton-ci: a service account user (system:serviceaccount:NAMESPACE:NAME) the CI admission policies exempt as administrator by its exact user name (repeatable, up to 4; none by default). ./install.sh openshift up selects its dedicated installer identity, system:serviceaccount:ai-sdlc-system:ai-sdlc-installer, which no OpenShift Group can cover (docs/operations/openshift.md#installer-service-account)')
     parser.add_argument('--configure-openshift-pipelines', action='store_true', default=None, help='local --platform openshift with --tekton-ci: set the reviewed Tekton feature flags in the operator\'s TektonConfig with one idempotent merge patch, after the other preflights and before any change of the installation (off by default: the preflight then names the gaps and prints the patch for the administrator). The patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code), disables the cluster, bundles, git, http and hub resolvers and credential initialization, and makes TaskRun root filesystems read-only; use it only on a cluster dedicated to ai-sdlc. It is not rolled back if a later step fails')
     parser.add_argument('--vulnerability-intake', action='store_true', default=None, help='Apply the vulnerability intake pipeline for --repository into ai-sdlc-vuln-intake after Tekton CI (docs/architecture/vulnerability-intake.md), rendered for the platform; requires plan or local, --tekton-ci and --vulnerability-intake-login; its two operator Secrets are created by the operator, never by the installer')
     parser.add_argument('--vulnerability-intake-login', help='--vulnerability-intake: the account behind the issues credential (de-duplication trusts only its issues)')
@@ -1631,7 +1648,8 @@ def _main(argv, stack):
             # administrator they exempt.
             admin_identity = tekton_ci_install.require_admin_identity(
                 run, kubectl, tekton_ci_install.installer_openshift_options(args)['admin_groups'],
-                kubeconfig=args.kubeconfig, context=args.context)
+                kubeconfig=args.kubeconfig, context=args.context,
+                admin_users=tekton_ci_install.installer_openshift_options(args)['admin_users'])
             print(json.dumps({'administratorIdentity': admin_identity}), file=sys.stderr)
         if args.tekton_ci:
             # Before any change of the installation: the catalog's RuntimeClass
@@ -1849,7 +1867,8 @@ def _main(argv, stack):
         # The migrator has run without the delivery entry: drop its URL Secret.
         remove_delivery_credential(kubectl, cluster_uid)
     lock = image_lock(args.images)
-    network = network_probe.verify(kubectl, lock['image']['repository'] + '@' + lock['components']['worker']['digest'])
+    network = network_probe.verify(kubectl, lock['image']['repository'] + '@' + lock['components']['worker']['digest'],
+                                   namespace=prepared_probe_namespace(kubectl, cluster_uid) if openshift else None)
     worker_network = None
     if nodes and nodes['workers']:
         # The same conformance on the workers, where sandboxed pods run.
