@@ -282,7 +282,9 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
 4. **The installer**: `./install.sh local --platform openshift` with the flags
    the file derives (profile, runtime class, review, publication, merge,
    `--github-auth`, model and manifest paths, `--tekton-ci`,
-   `--configure-openshift-pipelines`, delivery and delivery registry,
+   `--configure-openshift-pipelines` (only with `installerIdentity.mode:
+   kubeconfig`; with the [installer service account](#installer-service-account)
+   the bootstrap tier applies that patch), delivery and delivery registry,
    vulnerability intake, flow console, repository manager, dependency proxy,
    overlay and cache, generator limits and tools, the review and verification
    repairs, storage classes, console Route, timeout, and the derived
@@ -459,7 +461,12 @@ JSON patch that tests the current value first. The report records the change
 as `verifierMCS` (`changed`, `level`, `previous`). Pods created afterwards get
 the new level, and claims sealed earlier become readable without a refill.
 When the levels already match, nothing changes, and without `ai-sdlc-ci`
-there is no filled cache to read.
+there is no filled cache to read. With the
+[installer service account](#installer-service-account), `./install.sh
+openshift up` applies the same alignment in its bootstrap tier, as the
+administrator, right after it creates the namespaces (`verifierMCS` in the
+prerequisites report). The installer then finds the levels aligned and
+changes nothing; its guard policy would deny it the change.
 
 Other fixes were considered and not chosen, because each needs more privilege:
 
@@ -982,7 +989,14 @@ nothing. It never installs the operator or creates the TektonConfig: a
 missing or unready operator, or a missing `config` TektonConfig, is refused
 before any change. The patch is not rolled back if the reconcile wait times
 out or a later installation step fails. To revert it, remove the keys from
-the TektonConfig by hand.
+the TektonConfig by hand. With the
+[installer service account](#installer-service-account),
+`install.configureOpenShiftPipelines` is applied by `./install.sh openshift
+up`'s bootstrap tier with the same function, as the administrator, and the
+installer gets no `--configure-openshift-pipelines`: it holds only `get` on
+TektonConfig, because a TektonConfig patch could also set
+`spec.platforms.openshift.scc.default` and run every `pipeline` service
+account's pods privileged.
 
 To review the rendering offline:
 
@@ -1244,12 +1258,19 @@ personal token that expires mid-session:
   installation namespace, Roles `ai-sdlc-installer-local` where a namespace
   needs more, and Roles in `openshift-image-registry`, `default` and (with
   Tekton CI) `openshift-pipelines` (see
-  [the roles](#roles-of-the-installer-service-account)). Each identity
-  object is labelled and annotated as up-owned. One that exists but that up
+  [the roles](#roles-of-the-installer-service-account)), and the
+  [guard policies](#guard-policies). Then, as the administrator, what the
+  installer may not do itself: the TektonConfig patch
+  (`install.configureOpenShiftPipelines`) and, on the verification profile,
+  the [verifier namespace's MCS level](#dependency-caches-and-selinux). Each
+  identity object is labelled and annotated as up-owned. One that exists but that up
   did not create is refused before any change, and so is an existing
   installation namespace that is not this installation's. On a rerun, up
   brings the rules and subjects of the objects it owns to the current
-  version (`kubectl replace`, guarded by the `resourceVersion` it read).
+  version (`kubectl replace`, guarded by the `resourceVersion` it read), and
+  removes its RoleBinding and Role from a namespace the configuration no
+  longer binds it in (the previous production namespace after
+  `install.environment` changed).
 - **Install, upgrade and teardown**, as
   `system:serviceaccount:ai-sdlc-system:ai-sdlc-installer`. Up mints a token
   with the TokenRequest API (`kubectl create token ai-sdlc-installer -n
@@ -1270,9 +1291,11 @@ personal token that expires mid-session:
 The token is minted per run and never printed, logged, passed as an
 argument or written anywhere else. kubectl and Helm reread a `tokenFile`,
 and a refresher thread mints a new token after a third of the lifetime the
-server granted (the token's `exp` claim, decoded in memory, because the API
-server may grant less than `installerIdentity.tokenSeconds`; default 3600,
-600 to 86400), at least 60 seconds apart, so a phase longer than one token
+server granted (the token's `exp` minus `iat`, decoded in memory: both come
+from the server's clock, so a skewed workstation clock does not shift the
+cadence, and the API server may grant less than
+`installerIdentity.tokenSeconds`; default 3600, 600 to 86400), at least 60
+seconds apart, so a phase longer than one token
 keeps working. **Each refresh is a TokenRequest by the configured
 administrator kubeconfig**: the service account cannot mint its own
 tokens. If the administrator's credential expires during the run, refreshes
@@ -1287,12 +1310,19 @@ namespaced role in every installation namespace, each local Role and each
 Role outside them (for example `create pods/portforward -n
 openshift-image-registry`). After a binding was just created or changed,
 every check must pass three consecutive times, because each kube-apiserver
-has its own RBAC cache.
+has its own RBAC cache. In the same loop, a server-side dry run as the
+service account must be refused by each [guard policy](#guard-policies), by
+name, so the installer never runs before its guards are in effect.
 
 **Interruptions.** SIGINT, SIGTERM and SIGHUP end up and down through their
 cleanup: the private directory is removed and the state kubeconfig copy
 restored. A failed restore is reported next to the original error, never
-instead of it. A run killed with SIGKILL cannot clean up, so each up first
+instead of it, and a signal that arrives during the restore is recorded and
+reported, never raised in its place. The installer and the production role
+run in their own process group: when up ends while they run, the whole group
+gets SIGTERM and, 10 seconds later, SIGKILL, so no helm or kubectl
+grandchild keeps acting with the installer identity after its token file is
+gone. Their standard input is closed (neither prompts). A run killed with SIGKILL cannot clean up, so each up first
 restores a state kubeconfig copy that names a removed session token file,
 and removes session directories (`$TMPDIR/ai-sdlc-installer-*`) of the same
 user whose owner process is gone. A running session's directory is kept. The configured `kubeconfig` cannot be the installer's
@@ -1327,8 +1357,13 @@ configured kubeconfig, and mints no token.
 the Helm release, the cluster-scoped objects and the namespaces, and the
 administrator for the operators (`--remove-operators`), the Group and the
 installer identity. `down` removes the installer identity last, after the
-Group: bindings first, then the roles, the service account and the
-`ai-sdlc-system` namespace. The installer session ends before the first
+Group: bindings first (including a RoleBinding left in a namespace an
+earlier configuration bound it in), then the roles, the service account,
+the guard policies and the `ai-sdlc-system` namespace. The Helm release is
+removed with `helm uninstall --wait=legacy`, as the installer's upgrade
+waits: Helm 4's default watcher lists and watches each kind cluster-wide
+for a release that spans namespaces, which the service account may not.
+The installer session ends before the first
 administrator step, so no installer token exists while the administrator
 removes the identity. When the service account, its ClusterRole or
 its binding is missing (for example, an installation made with
@@ -1364,7 +1399,12 @@ namespace) and check that:
   `BIND_CLUSTER_ROLES`, bound only by a RoleBinding;
 - every chart object lands in a namespace the installer is bound in, and
   every cluster-scoped object the chart or the Tekton CI catalog creates is
-  named in the grants that change or delete it.
+  named in the grants that change or delete it;
+- every rendered object of a kind granted by name (Secrets, Pods,
+  LimitRanges, Namespaces) is held by its name for what Helm does to it
+  (create, get, update, patch, delete). The chart's
+  `ai-sdlc-ci/ai-sdlc-delivery-pusher-token` (#1207) is in the `ai-sdlc-ci`
+  Secret grants, which the production role also uses to read it.
 
 **Namespaces.** The installer holds no namespace `create`. Its namespaced
 writes are bound only in `ai-sdlc-runtime`, `ai-sdlc-ci`,
@@ -1386,10 +1426,70 @@ assigns one from the namespace's range. An installation made earlier with
 `kubeconfig` mode may own namespaces outside this list; remove those with
 that mode.
 
+**Namespace patches.** The installer keeps `update` and `patch` on its
+namespaces (by name). Removing them is not possible without changing how
+the installation applies its namespaces: Helm adopts and upgrades the
+chart's namespaces, and the installer server-side applies production, the
+Tekton CI namespace and the vulnerability intake namespace. Every apply is
+a patch request, even when nothing changes, and RBAC cannot limit a patch
+to some keys. So the bootstrap tier does every namespace security change
+itself (the MCS alignment), and a guard policy denies the installer the
+rest.
+
+#### Guard policies
+
+The bootstrap tier creates three ValidatingAdmissionPolicies with their
+bindings (`failurePolicy: Fail`, `validationActions: [Deny]`), before any
+role or binding of the identity. They match only requests whose user name
+is `system:serviceaccount:ai-sdlc-system:ai-sdlc-installer`, so the
+administrator, the namespace allocator and the operators are unaffected.
+Their names are outside the admission policy names the installer may
+change or delete, so it can do neither. They are up-owned like the other
+identity objects (drift in their `spec` is replaced on a rerun), and down
+removes them after the service account.
+
+- `ai-sdlc-installer-guard-namespaces` (namespace UPDATE): the annotations
+  and labels with the prefixes `openshift.io/sa.scc.` (UID range, MCS
+  level, supplemental groups), `operator.tekton.dev/scc` (the `pipeline`
+  service account's SCC), `security.openshift.io/` (the SCC label sync),
+  `openshift.io/node-selector` and `scheduler.alpha.kubernetes.io/node-selector`
+  keep their values and are never added or removed. The
+  `pod-security.kubernetes.io/` labels may be set only to `restricted`
+  (their `-version` labels only to `latest`), never removed, which is what
+  the chart and the installer's namespaces declare.
+- `ai-sdlc-installer-guard-bindings` (RoleBinding and ClusterRoleBinding
+  CREATE and UPDATE): no subject may be the group `system:authenticated`,
+  `system:authenticated:oauth`, `system:unauthenticated` or
+  `system:serviceaccounts`, or the user `system:anonymous`. The chart binds
+  only its service accounts, the console route's group (which cannot
+  contain `:`) and the `system:serviceaccounts:NAMESPACE` group of its own
+  namespaces.
+- `ai-sdlc-installer-guard-clusterroles` (ClusterRole CREATE and UPDATE): no
+  label containing `aggregate-to-` (which would add the role's rules to
+  `admin`, `edit`, `view` or another aggregated role) and no
+  `aggregationRule`.
+
+The expressions are compiled and evaluated with the API server's CEL in
+`runtime/k8s/internal/tektontasks/openshift_installer_guard_cel_test.go`,
+against a fixture a unit test keeps equal to the rendering.
+
+**Admission policy grants (a documented residual).** Admission policies
+never apply to admission policy objects themselves, so no guard can limit
+what the installer does with the `create` and the named `update`, `patch`
+and `delete` it holds on ValidatingAdmissionPolicies and their bindings. It
+needs them because the chart and the Tekton CI catalog render 19 policies
+and the installer applies and upgrades them. Moving them to the bootstrap
+tier would split the chart's rendering between two identities on every
+upgrade, so they stay with the installer, and the residual is accepted: a
+token holder could create a policy (or rewrite one of the chart's) that
+denies requests cluster-wide with `failurePolicy: Fail`. That is an
+availability risk, not an escalation, and an administrator can always
+delete such a policy, because policies never apply to policy objects.
+
 | Scope | API groups | Resources | Verbs | Names | Why |
 | --- | --- | --- | --- | --- | --- |
 | cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | get, list, watch | all | the cluster UID, namespace preflights and down's wait |
-| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | update, patch | `ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck`, `ai-sdlc-production` | labels and annotations of the installation's namespaces (Helm adoption, SELinux MCS, ownership) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | update, patch | `ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck`, `ai-sdlc-production` | Helm's adoption and server-side applies of the installation's namespaces (every apply is a patch, even unchanged); the guard policy denies changes of security keys (NAMESPACE_GUARD_PREFIXES) |
 | cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | delete | `ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck` | down deletes the installation's namespaces (never production) |
 | cluster (ClusterRole `ai-sdlc-installer`) | `core` | `nodes` | get, list, watch | all | node selection and capacity preflights |
 | cluster (ClusterRole `ai-sdlc-installer`) | `core` | `pods` | list | all | the in-cluster repository manager's per-node memory preflight (all namespaces) |
@@ -1403,8 +1503,7 @@ that mode.
 | cluster (ClusterRole `ai-sdlc-installer`) | `node.k8s.io` | `runtimeclasses` | get, list, watch | all | the sandbox RuntimeClass preflight (bootstrap creates it) |
 | cluster (ClusterRole `ai-sdlc-installer`) | `storage.k8s.io` | `storageclasses` | get, list, watch | all | storage preflight |
 | cluster (ClusterRole `ai-sdlc-installer`) | `apiextensions.k8s.io` | `customresourcedefinitions` | get, list, watch | all | Tekton API preflight |
-| cluster (ClusterRole `ai-sdlc-installer`) | `operator.tekton.dev` | `tektonconfigs` | get, list, watch | all | the OpenShift Pipelines preflight |
-| cluster (ClusterRole `ai-sdlc-installer`) | `operator.tekton.dev` | `tektonconfigs` | patch | `config` | install.configureOpenShiftPipelines |
+| cluster (ClusterRole `ai-sdlc-installer`) | `operator.tekton.dev` | `tektonconfigs` | get, list, watch | all | the OpenShift Pipelines preflight (the bootstrap tier applies install.configureOpenShiftPipelines) |
 | cluster (ClusterRole `ai-sdlc-installer`) | `config.openshift.io` | `featuregates` | get | `cluster` | the exec protocol check |
 | cluster (ClusterRole `ai-sdlc-installer`) | `imageregistry.operator.openshift.io` | `configs` | get | `cluster` | the internal delivery registry preflight |
 | installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `configmaps`, `services`, `serviceaccounts`, `persistentvolumeclaims`, `resourcequotas` | get, list, watch, create, update, patch, delete | all | chart, Tekton CI catalog and production role objects |
@@ -1426,8 +1525,8 @@ that mode.
 | installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `ai-sdlc.os-santiago.dev` | `flowconsoles` | get | `ai-sdlc` | the flow console viewer Role grants it (a virtual resource) |
 | ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, list, create, update, delete | all | Helm's release storage (named per revision), the credentials the installer creates and the database role Secrets it reads on upgrade; no watch |
 | ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `secrets` | patch | `ai-sdlc-codex-auth`, `ai-sdlc-model-upstream-credential` | the model credentials it refreshes |
-| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the external repository manager credential |
-| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, update, delete | `ai-sdlc-repository-manager-credential` | only that Secret |
+| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the external repository manager credential and the chart's pusher token Secret |
+| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, update, patch, delete | `ai-sdlc-repository-manager-credential`, `ai-sdlc-delivery-pusher-token` | only these Secrets (Helm upgrades and removes the token Secret; the production role reads it) |
 | ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `serviceaccounts/token` | create | `ai-sdlc-delivery-pusher` | the production role's short-lived push token for the base image |
 | ai-sdlc-dependencies (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the in-cluster repository manager's administrator Secret |
 | ai-sdlc-dependencies (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, delete | `repository-manager-admin` | only that Secret |
@@ -1439,7 +1538,7 @@ that mode.
 | openshift-pipelines (Role `ai-sdlc-installer-pipelines`) | `apps` | `deployments` | get | `tekton-pipelines-controller`, `tekton-pipelines-remote-resolvers`, `tekton-pipelines-webhook` | the OpenShift Pipelines preflight |
 | openshift-pipelines (Role `ai-sdlc-installer-pipelines`) | `core` | `configmaps` | get | `pipelines-info`, `feature-flags`, `resolvers-feature-flags` | the OpenShift Pipelines feature preflight |
 
-**Residual escalation paths.** The installer holds no escalate, no wildcard and no namespace create. It creates the chart's Roles and ClusterRoles only because it already holds every rule they grant, in the same scope, and binds without holding the rules only the platform ClusterRoles system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller, and only inside the installation's namespaces. What a holder of its token can still do, by design: run commands in and read the logs of any pod of the installation's namespaces and production (pods/exec), including the database and the controllers, and so reach their mounted credentials; create pods there that run as the chart's service accounts, or as default with the nonroot-v2 SCC it binds; read and replace every Secret of ai-sdlc-runtime (Helm's release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token of ai-sdlc-delivery-pusher (push to production's image streams); patch any PersistentVolume (the chart's sealer ClusterRoles grant it), which could rebind another workload's volume into an installation namespace; list every pod and node of the cluster; and grant any subject what it holds cluster-wide through a ClusterRoleBinding or ClusterRole it creates. Only a cluster administrator can mint its token, which lasts installerIdentity.tokenSeconds and never leaves a private temporary directory.
+**Residual escalation paths.** The installer holds no escalate, no wildcard and no namespace create. It creates the chart's Roles and ClusterRoles only because it already holds every rule they grant, in the same scope, and binds without holding the rules only the platform ClusterRoles system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller, and only inside the installation's namespaces. The bootstrap tier applies the TektonConfig patch and the verifier namespace's MCS level, and its guard policies (ai-sdlc-installer-guard-namespaces, ai-sdlc-installer-guard-bindings, ai-sdlc-installer-guard-clusterroles) deny the installer any change of the SCC, Pipelines SCC, node selector and Pod Security keys of a namespace, any binding of system:authenticated, system:authenticated:oauth, system:unauthenticated, system:serviceaccounts, system:anonymous, and any aggregated ClusterRole. What a holder of its token can still do, by design: run commands in and read the logs of any pod of the installation's namespaces and production (pods/exec), including the database and the controllers, and so reach their mounted credentials; create pods there that run as the chart's service accounts, as default with the nonroot-v2 SCC it binds, or as the pipeline service account OpenShift Pipelines creates in ai-sdlc-ci with its pipelines-scc (non-root, SETFCAP); exempt from the Tekton CI admission policies (--admin-user), create TaskRuns, PipelineRuns and pods in ai-sdlc-ci with any step image and seal or overwrite the dependency caches the verifiers read (dependency cache poisoning); read and replace every Secret of ai-sdlc-runtime (Helm's release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token of ai-sdlc-delivery-pusher (push to production's image streams); patch any PersistentVolume (the chart's sealer ClusterRoles grant it), which could rebind another workload's volume into an installation namespace; list every pod and node of the cluster, and so read every pod's inline environment values; bind system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller or ClusterRole ai-sdlc-installer-namespaced (whose rules it holds there) in those namespaces to any other named user, group or service account; grant any subject what it holds cluster-wide through a ClusterRoleBinding or ClusterRole it creates; and create a ValidatingAdmissionPolicy and binding, or rewrite one of the chart's, that denies requests cluster-wide with failurePolicy Fail (an availability risk, not an escalation: admission policies never apply to admission policies, so an administrator can always delete it). Only a cluster administrator can mint its token, which lasts installerIdentity.tokenSeconds and never leaves a private temporary directory.
 
 The only pods the installer creates itself are the network probe's
 (`server-a`, `server-b` and `client` in `ai-sdlc-netcheck`). They run as the
@@ -1455,17 +1554,23 @@ split against the mocked cluster: which kubeconfig each call uses, the
 token request and its failure, the private kubeconfig's modes, its removal
 after success, after an installer failure, after a production bootstrap
 failure and on SIGTERM or SIGHUP, that the token appears in no argv, output
-or other file, the refresher's cadence from the token's expiry and its race
+or other file, the refresher's cadence from the token's `exp` and `iat` and its race
 with close, the recovery after a killed run, the prepared namespaces and
-the per-binding RBAC wait, reruns and drift, refusal of foreign objects and
-namespaces, the plan, the ownership record, status and down (the session
-closed before the administrator steps). The role tests render the chart as
+the per-binding RBAC wait and the guard policies' dry runs, reruns and
+drift (guard policy defaults are not drift), refusal of foreign objects and
+namespaces, the TektonConfig patch and the MCS alignment as the
+administrator, the stale production binding after `install.environment`
+changes, a signal during the restore, the process group stop of the
+installer's grandchildren, the plan, the ownership record, status and down
+(the session closed before the administrator steps, `--wait=legacy`). The role tests render the chart as
 described above. `tools/test_tekton_ci_install.py` covers the
 `--admin-user` rendering. Nothing here has run against a live cluster. In
 particular, the completeness of the roles for every option and code path
 (the tests cover the rendered chart and the installer's known calls, not a
-live install), the token duration the API server accepts and the
-attribution in the audit log and `managedFields` are unverified. A missing
+live install), the token duration the API server accepts, the
+attribution in the audit log and `managedFields`, and the guard policies on
+a live API server (their CEL is evaluated with the dynamic environment of
+the Go test, not the API server's typed schema) are unverified. A missing
 rule fails the installer with a Forbidden error that names the resource.
 Set `installerIdentity.mode` to `kubeconfig` to install as before.
 

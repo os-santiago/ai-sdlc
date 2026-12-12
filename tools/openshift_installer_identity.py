@@ -102,7 +102,10 @@ BIND_CLUSTER_ROLES = ('system:openshift:scc:nonroot-v2', 'system:image-builder',
 # ai-sdlc-runtime are named per revision, so there it needs Secrets without
 # names (no watch).
 RUNTIME_PATCHED_SECRETS = ('ai-sdlc-codex-auth', 'ai-sdlc-model-upstream-credential')
-CI_SECRETS = ('ai-sdlc-repository-manager-credential',)
+# The chart renders the delivery pusher's service account token Secret
+# (#1207); the production role reads it by name before the base image push.
+DELIVERY_PUSHER_TOKEN_SECRET = 'ai-sdlc-delivery-pusher-token'
+CI_SECRETS = ('ai-sdlc-repository-manager-credential', DELIVERY_PUSHER_TOKEN_SECRET)
 DEPENDENCIES_SECRETS = ('repository-manager-admin',)
 # The production role's database Secrets: <module>-database of its modules
 # (deploy/ansible/local-evaluation/roles/production/defaults/main.yml).
@@ -117,7 +120,8 @@ DELIVERY_PUSHER = 'ai-sdlc-delivery-pusher'
 RULES = (
     (('',), ('namespaces',), READ, (), 'the cluster UID, namespace preflights and down\'s wait'),
     (('',), ('namespaces',), ('update', 'patch'), 'INSTALLATION_AND_PRODUCTION',
-     'labels and annotations of the installation\'s namespaces (Helm adoption, SELinux MCS, ownership)'),
+     'Helm\'s adoption and server-side applies of the installation\'s namespaces (every apply is a patch, even '
+     'unchanged); the guard policy denies changes of security keys (NAMESPACE_GUARD_PREFIXES)'),
     (('',), ('namespaces',), ('delete',), 'INSTALLATION',
      'down deletes the installation\'s namespaces (never production)'),
     (('',), ('nodes',), READ, (), 'node selection and capacity preflights'),
@@ -136,8 +140,8 @@ RULES = (
     (('node.k8s.io',), ('runtimeclasses',), READ, (), 'the sandbox RuntimeClass preflight (bootstrap creates it)'),
     (('storage.k8s.io',), ('storageclasses',), READ, (), 'storage preflight'),
     (('apiextensions.k8s.io',), ('customresourcedefinitions',), READ, (), 'Tekton API preflight'),
-    (('operator.tekton.dev',), ('tektonconfigs',), READ, (), 'the OpenShift Pipelines preflight'),
-    (('operator.tekton.dev',), ('tektonconfigs',), ('patch',), ('config',), 'install.configureOpenShiftPipelines'),
+    (('operator.tekton.dev',), ('tektonconfigs',), READ, (),
+     'the OpenShift Pipelines preflight (the bootstrap tier applies install.configureOpenShiftPipelines)'),
     (('config.openshift.io',), ('featuregates',), ('get',), ('cluster',), 'the exec protocol check'),
     (('imageregistry.operator.openshift.io',), ('configs',), ('get',), ('cluster',),
      'the internal delivery registry preflight'),
@@ -183,8 +187,10 @@ LOCAL_RULES = {
         (('',), ('secrets',), ('patch',), RUNTIME_PATCHED_SECRETS, 'the model credentials it refreshes'),
     ),
     CI_NAMESPACE: (
-        (('',), ('secrets',), ('create',), (), 'the external repository manager credential'),
-        (('',), ('secrets',), ('get', 'update', 'delete'), CI_SECRETS, 'only that Secret'),
+        (('',), ('secrets',), ('create',), (), 'the external repository manager credential and the chart\'s pusher '
+         'token Secret'),
+        (('',), ('secrets',), ('get', 'update', 'patch', 'delete'), CI_SECRETS,
+         'only these Secrets (Helm upgrades and removes the token Secret; the production role reads it)'),
         (('',), ('serviceaccounts/token',), ('create',), (DELIVERY_PUSHER,),
          'the production role\'s short-lived push token for the base image'),
     ),
@@ -222,20 +228,152 @@ EXTERNAL_ROLES = (
     ('pipelines', PIPELINES_NAMESPACE, NAME + '-pipelines', PIPELINES_RULES),
 )
 
+# --- the guard policies (bootstrap tier, administrator-owned) ---------------
+#
+# The installer must patch its namespaces: Helm adopts and upgrades the
+# chart's namespaces and the installer server-side applies the others, and
+# every apply is a patch request even when nothing changes. RBAC cannot limit
+# a patch to some keys, so the bootstrap tier creates these
+# ValidatingAdmissionPolicies, matched only for the installer's user name,
+# before any binding of the identity. Their names are outside
+# ADMISSION_POLICIES, so the installer can neither change nor delete them.
+# Admission policies never apply to admission policies themselves, so these
+# cannot guard the installer's own policy grants (ESCALATION_NOTE).
+GUARD_PREFIX = NAME + '-guard-'
+# Labels and annotations whose change would weaken the SCC or placement of
+# every pod in the namespace: the SCC UID range, MCS level and supplemental
+# groups the namespace allocator assigns, the OpenShift Pipelines SCC of the
+# pipeline service account, the SCC label sync, and the node selectors.
+NAMESPACE_GUARD_PREFIXES = ('openshift.io/sa.scc.', 'operator.tekton.dev/scc', 'security.openshift.io/',
+                            'openshift.io/node-selector', 'scheduler.alpha.kubernetes.io/node-selector')
+# Pod Security labels: the installer may set enforce, audit and warn only to
+# restricted, and their -version labels only to latest; it never removes one.
+POD_SECURITY_PREFIX = 'pod-security.kubernetes.io/'
+# Groups that stand for every user, every service account or anonymous
+# requests; no installer binding may name them (the chart never does).
+BROAD_GROUPS = ('system:authenticated', 'system:authenticated:oauth', 'system:unauthenticated',
+                'system:serviceaccounts')
+BROAD_USERS = ('system:anonymous',)
+
+
+def _quoted(values):
+    return '[' + ', '.join("'" + value + "'" for value in values) + ']'
+
+
+def _unchanged(field, prefixes):
+    """CEL: the keys of metadata.<field> with one of the prefixes keep their
+    value and are neither added nor removed."""
+    protected = _quoted(prefixes) + '.exists(p, k.startsWith(p))'
+    new, old = 'object.metadata.' + field, 'oldObject.metadata.' + field
+    return ('(!has(%(new)s) || %(new)s.all(k, !%(protected)s || (has(%(old)s) && k in %(old)s && %(old)s[k] == %(new)s[k])))'
+            ' && (!has(%(old)s) || %(old)s.all(k, !%(protected)s || (has(%(new)s) && k in %(new)s)))'
+            % {'new': new, 'old': old, 'protected': protected})
+
+
+POD_SECURITY_EXPRESSION = (
+    "(!has(object.metadata.labels) || object.metadata.labels.all(k, !k.startsWith('%(prefix)s') || "
+    "(has(oldObject.metadata.labels) && k in oldObject.metadata.labels && oldObject.metadata.labels[k] == "
+    "object.metadata.labels[k]) || object.metadata.labels[k] == (k.endsWith('-version') ? 'latest' : 'restricted')))"
+    " && (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k, !k.startsWith('%(prefix)s') || "
+    "(has(object.metadata.labels) && k in object.metadata.labels)))" % {'prefix': POD_SECURITY_PREFIX})
+
+# name suffix -> (resource rules, validations as (expression, message)).
+GUARDS = {
+    'namespaces': (
+        ((('',), ('namespaces',), ('UPDATE',)),),
+        ((_unchanged('annotations', NAMESPACE_GUARD_PREFIXES + (POD_SECURITY_PREFIX,)),
+          'the installer may not change the SCC, Pipelines SCC, Pod Security or node selector annotations of a '
+          'namespace'),
+         (_unchanged('labels', NAMESPACE_GUARD_PREFIXES),
+          'the installer may not change the SCC or node selector labels of a namespace'),
+         (POD_SECURITY_EXPRESSION,
+          'the installer may set Pod Security labels only to restricted (and their versions to latest), never '
+          'remove them'))),
+    'bindings': (
+        (((RBAC,), ('rolebindings', 'clusterrolebindings'), ('CREATE', 'UPDATE')),),
+        (("!has(object.subjects) || object.subjects.all(s, !((s.kind == 'Group' && s.name in " + _quoted(BROAD_GROUPS)
+          + ") || (s.kind == 'User' && s.name in " + _quoted(BROAD_USERS) + ')))',
+          'the installer may not bind every user, every service account or anonymous requests'),)),
+    'clusterroles': (
+        (((RBAC,), ('clusterroles',), ('CREATE', 'UPDATE')),),
+        (("(!has(object.metadata.labels) || object.metadata.labels.all(k, !k.contains('aggregate-to-')))"
+          ' && !has(object.aggregationRule)',
+          'the installer may not create or change an aggregated ClusterRole, or one that aggregates into another'),)),
+}
+GUARD_POLICIES = tuple(GUARD_PREFIX + suffix for suffix in GUARDS)
+ADMISSION = 'admissionregistration.k8s.io'
+
+
+def guard_objects():
+    """name -> (policy, binding) of the guard policies, unowned."""
+    objects = {}
+    for suffix, (rules, validations) in GUARDS.items():
+        name = GUARD_PREFIX + suffix
+        policy = {'apiVersion': ADMISSION + '/v1', 'kind': 'ValidatingAdmissionPolicy', 'metadata': {'name': name},
+                  'spec': {'failurePolicy': 'Fail',
+                           'matchConstraints': {'resourceRules': [
+                               {'apiGroups': list(groups), 'apiVersions': ['*'], 'operations': list(operations),
+                                'resources': list(resources)} for groups, resources, operations in rules]},
+                           'matchConditions': [{'name': 'installer-service-account',
+                                                'expression': "request.userInfo.username == '" + USERNAME + "'"}],
+                           'validations': [{'expression': expression, 'message': message}
+                                           for expression, message in validations]}}
+        binding = {'apiVersion': ADMISSION + '/v1', 'kind': 'ValidatingAdmissionPolicyBinding', 'metadata': {'name': name},
+                   'spec': {'policyName': name, 'validationActions': ['Deny']}}
+        objects[name] = (policy, binding)
+    return objects
+
+
+GUARD_CHECK = NAME + '-guard-check'
+
+
+def guard_checks():
+    """(kubectl arguments, stdin or None, guard policy) per guard: a
+    server-side dry run, as the installer, of a change only that guard
+    denies. RBAC allows each (the installer patches its namespaces, binds
+    system:image-puller there and holds nodes get), so a refusal that names
+    the policy proves the guard is in effect on the API server that answered.
+    A dry run changes nothing."""
+    namespace_patch = {'metadata': {'annotations': {'openshift.io/node-selector': GUARD_CHECK}}}
+    binding = {'apiVersion': RBAC + '/v1', 'kind': 'RoleBinding',
+               'metadata': {'name': GUARD_CHECK, 'namespace': NETWORK_PROBE_NAMESPACE},
+               'roleRef': {'apiGroup': RBAC, 'kind': 'ClusterRole', 'name': 'system:image-puller'},
+               'subjects': [{'apiGroup': RBAC, 'kind': 'Group', 'name': 'system:authenticated'}]}
+    role = {'apiVersion': RBAC + '/v1', 'kind': 'ClusterRole',
+            'metadata': {'name': GUARD_CHECK, 'labels': {'rbac.authorization.k8s.io/aggregate-to-view': 'true'}},
+            'rules': [{'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get']}]}
+    return [(['patch', 'namespace', NETWORK_PROBE_NAMESPACE, '--type', 'merge', '-p',
+              json.dumps(namespace_patch, sort_keys=True), '--dry-run=server'], None, GUARD_PREFIX + 'namespaces'),
+            (['create', '-f', '-', '--dry-run=server'], json.dumps(binding, sort_keys=True), GUARD_PREFIX + 'bindings'),
+            (['create', '-f', '-', '--dry-run=server'], json.dumps(role, sort_keys=True), GUARD_PREFIX + 'clusterroles')]
+
+
 ESCALATION_NOTE = (
     'The installer holds no escalate, no wildcard and no namespace create. It creates the chart\'s Roles and '
     'ClusterRoles only because it already holds every rule they grant, in the same scope, and binds without '
     'holding the rules only the platform ClusterRoles ' + ', '.join(BIND_CLUSTER_ROLES) + ', and only inside the '
-    'installation\'s namespaces. What a holder of its token can still do, by design: run commands in and read '
-    'the logs of any pod of the installation\'s namespaces and production (pods/exec), including the database '
-    'and the controllers, and so reach their mounted credentials; create pods there that run as the chart\'s '
-    'service accounts, or as default with the nonroot-v2 SCC it binds; read and replace every Secret of '
-    'ai-sdlc-runtime (Helm\'s release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and '
-    'production; mint a token of ' + DELIVERY_PUSHER + ' (push to production\'s image streams); patch any '
-    'PersistentVolume (the chart\'s sealer ClusterRoles grant it), which could rebind another workload\'s volume '
-    'into an installation namespace; list every pod and node of the cluster; and grant any subject what it holds '
-    'cluster-wide through a ClusterRoleBinding or ClusterRole it creates. Only a cluster administrator can mint '
-    'its token, which lasts installerIdentity.tokenSeconds and never leaves a private temporary directory.')
+    'installation\'s namespaces. The bootstrap tier applies the TektonConfig patch and the verifier namespace\'s '
+    'MCS level, and its guard policies (' + ', '.join(GUARD_POLICIES) + ') deny the installer any change of the '
+    'SCC, Pipelines SCC, node selector and Pod Security keys of a namespace, any binding of '
+    + ', '.join(BROAD_GROUPS + BROAD_USERS) + ', and any aggregated ClusterRole. What a holder of its token can '
+    'still do, by design: run commands in and read the logs of any pod of the installation\'s namespaces and '
+    'production (pods/exec), including the database and the controllers, and so reach their mounted '
+    'credentials; create pods there that run as the chart\'s service accounts, as default with the nonroot-v2 '
+    'SCC it binds, or as the pipeline service account OpenShift Pipelines creates in ai-sdlc-ci with its '
+    'pipelines-scc (non-root, SETFCAP); exempt from the Tekton CI admission policies (--admin-user), create '
+    'TaskRuns, PipelineRuns and pods in ai-sdlc-ci with any step image and seal or overwrite the dependency '
+    'caches the verifiers read (dependency cache poisoning); read and replace every Secret of ai-sdlc-runtime '
+    '(Helm\'s release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint '
+    'a token of ' + DELIVERY_PUSHER + ' (push to production\'s image streams); patch any PersistentVolume (the '
+    'chart\'s sealer ClusterRoles grant it), which could rebind another workload\'s volume into an installation '
+    'namespace; list every pod and node of the cluster, and so read every pod\'s inline environment values; bind '
+    + ', '.join(BIND_CLUSTER_ROLES) + ' or ClusterRole ' + NAMESPACED_ROLE + ' (whose rules it holds there) in '
+    'those namespaces to any other named user, group or service account; grant any subject what it holds '
+    'cluster-wide through a ClusterRoleBinding or ClusterRole it creates; and create a ValidatingAdmissionPolicy '
+    'and binding, or rewrite one of the chart\'s, that denies requests cluster-wide with failurePolicy Fail (an '
+    'availability risk, not an escalation: admission policies never apply to admission policies, so an '
+    'administrator can always delete it). Only a cluster administrator can mint its token, which lasts '
+    'installerIdentity.tokenSeconds and never leaves a private temporary directory.')
 
 
 def production_namespace(config):
@@ -332,6 +470,14 @@ def bootstrap_objects(production=None, pipelines=False):
         'clusterRoleBinding': ('clusterrolebindings.' + RBAC,
                                _binding('ClusterRoleBinding', NAME, None, 'ClusterRole', NAME)),
     }
+    # The guard policies exist before any binding of the identity is used:
+    # up waits for them to deny the installer (guard_checks) before it runs.
+    guards = {}
+    for name, (policy, binding) in guard_objects().items():
+        suffix = name[len(GUARD_PREFIX):]
+        guards['guardPolicy:' + suffix] = ('validatingadmissionpolicies.' + ADMISSION, policy)
+        guards['guardPolicyBinding:' + suffix] = ('validatingadmissionpolicybindings.' + ADMISSION, binding)
+    objects = dict(list(objects.items())[:2] + list(guards.items()) + list(objects.items())[2:])
     local = local_rules(production)
     for namespace in bound_namespaces(production):
         objects['roleBinding:' + namespace] = ('rolebindings.' + RBAC, _binding(
@@ -349,8 +495,10 @@ def bootstrap_objects(production=None, pipelines=False):
 
 
 # Deletion order of down: bindings first, the Namespace (with the service
-# account) last, so the identity never keeps a binding to a missing role.
-TEARDOWN_KINDS = ('ClusterRoleBinding', 'RoleBinding', 'Role', 'ClusterRole', 'ServiceAccount', 'Namespace')
+# account) last, so the identity never keeps a binding to a missing role; the
+# guard policies only once the identity holds nothing.
+TEARDOWN_KINDS = ('ClusterRoleBinding', 'RoleBinding', 'Role', 'ClusterRole', 'ServiceAccount',
+                  'ValidatingAdmissionPolicyBinding', 'ValidatingAdmissionPolicy', 'Namespace')
 
 
 def teardown_order(objects):
@@ -482,21 +630,41 @@ MIN_REFRESH_SECONDS = 60
 UNOWNED_GRACE_SECONDS = 300
 
 
-def token_expiry(token):
-    """The exp claim (seconds since the epoch) of a service account token, a
-    JWT, decoded in memory; None when absent or unreadable. kubectl create
-    token prints only the token, and the server may grant less than the
-    requested duration (--service-account-max-token-expiration), so this is
-    the server's own expiry. The token and its claims are never logged."""
+def _claims(token):
     parts = token.split('.')
     if len(parts) != 3:
-        return None
+        return {}
     try:
         claims = json.loads(base64.urlsafe_b64decode(parts[1] + '=' * (-len(parts[1]) % 4)))
     except (ValueError, TypeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def _seconds_claim(claims, name):
+    value = claims.get(name)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def token_expiry(token):
+    """The exp claim (seconds since the epoch) of a service account token, a
+    JWT, decoded in memory; None when absent or unreadable. The token and its
+    claims are never logged."""
+    return _seconds_claim(_claims(token), 'exp')
+
+
+def token_lifetime(token):
+    """exp - iat of a service account token: the lifetime the server granted,
+    from the server's own clock (kubectl create token prints only the token,
+    and the server may grant less than the requested duration,
+    --service-account-max-token-expiration). None when either claim is absent
+    or unreadable, or the difference is not positive. A skewed local clock
+    does not change it."""
+    claims = _claims(token)
+    expiry, issued = _seconds_claim(claims, 'exp'), _seconds_claim(claims, 'iat')
+    if expiry is None or issued is None or expiry <= issued:
         return None
-    expiry = claims.get('exp') if isinstance(claims, dict) else None
-    return expiry if isinstance(expiry, int) and not isinstance(expiry, bool) else None
+    return expiry - issued
 
 
 def sweep_stale_sessions(directory=None, uid=None, alive=None, now=None):
@@ -548,7 +716,8 @@ class Session:
     passed as an argument.
 
     The refresher mints again after a third of the lifetime the server
-    granted (the token's exp claim), at least MIN_REFRESH_SECONDS apart.
+    granted (the token's exp - iat, never the local clock), at least
+    MIN_REFRESH_SECONDS apart.
     Each refresh is a TokenRequest by the configured (administrator)
     kubeconfig: the installer service account cannot mint its own tokens.
     If the administrator credential expires during the run, refreshes fail
@@ -557,25 +726,23 @@ class Session:
     token still fails."""
 
     def __init__(self, run, kubectl, context, seconds=DEFAULT_TOKEN_SECONDS, refresh_seconds=None, refresher=True,
-                 log=None, clock=None):
+                 log=None):
         self.run, self.kubectl, self.context, self.seconds = run, list(kubectl), context, seconds
         # A fixed interval (tests); otherwise from each token's expiry.
         self.refresh_seconds = refresh_seconds
         self.refresher, self.log = refresher, log or (lambda message: print(message, file=sys.stderr, flush=True))
-        self.clock = clock or time.time
         self.directory = self.kubeconfig = self.token_file = None
         self.minted = 0
         self.next_refresh = None
         self._stop, self._thread, self._lock = threading.Event(), None, threading.Lock()
 
-    def refresh_after(self, expiry):
+    def refresh_after(self, lifetime):
         """Seconds until the next TokenRequest: a third of the granted
-        lifetime left (the requested duration when the token carries no
-        readable exp), never less than MIN_REFRESH_SECONDS."""
+        lifetime (the requested duration when the token carries no readable
+        exp and iat), never less than MIN_REFRESH_SECONDS."""
         if self.refresh_seconds is not None:
             return self.refresh_seconds
-        left = self.seconds if expiry is None else expiry - self.clock()
-        return max(MIN_REFRESH_SECONDS, left // 3)
+        return max(MIN_REFRESH_SECONDS, (self.seconds if lifetime is None else lifetime) // 3)
 
     def mint(self):
         """TokenRequest for the installer service account; the token goes
@@ -590,7 +757,7 @@ class Session:
             # would hold the token, is never shown.
             raise ValueError('Cannot mint a token for ' + USERNAME + ' with the TokenRequest API (kubectl exit %d): %s'
                              % (result.returncode, error[-1] if error else 'no token returned'))
-        wait = self.refresh_after(token_expiry(token))
+        wait = self.refresh_after(token_lifetime(token))
         with self._lock:
             # close() may have run while the request was in flight: never
             # write into (or recreate) a removed directory.

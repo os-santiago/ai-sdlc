@@ -20,7 +20,9 @@ UID = 'kube-system-uid-1'
 ALIASES = {'runtimeclass': 'runtimeclasses.node.k8s.io', 'namespace': 'namespaces', 'route': 'routes.route.openshift.io'}
 KIND_RESOURCE = {'Subscription': up.SUBSCRIPTION, 'Namespace': 'namespaces', 'OperatorGroup': up.OPERATOR_GROUP,
                  'KataConfig': up.KATA_CONFIG, 'RuntimeClass': 'runtimeclasses.node.k8s.io',
-                 'ValidatingAdmissionPolicy': 'validatingadmissionpolicies.admissionregistration.k8s.io', 'Group': up.GROUP, 'Node': 'nodes',
+                 'ValidatingAdmissionPolicy': 'validatingadmissionpolicies.admissionregistration.k8s.io',
+                 'ValidatingAdmissionPolicyBinding': 'validatingadmissionpolicybindings.admissionregistration.k8s.io',
+                 'Group': up.GROUP, 'Node': 'nodes',
                  'ServiceAccount': 'serviceaccounts', 'ClusterRole': 'clusterroles.rbac.authorization.k8s.io',
                  'ClusterRoleBinding': 'clusterrolebindings.rbac.authorization.k8s.io',
                  'Role': 'roles.rbac.authorization.k8s.io', 'RoleBinding': 'rolebindings.rbac.authorization.k8s.io'}
@@ -39,7 +41,8 @@ def identity_creates(config=None):
 
 IDENTITY_CREATES = identity_creates()
 IDENTITY_NAMES = {'ai-sdlc-system', 'ai-sdlc-installer', 'ai-sdlc-installer-namespaced', 'ai-sdlc-installer-local',
-                  'ai-sdlc-installer-registry-forward', 'ai-sdlc-installer-api-endpoints', 'ai-sdlc-installer-pipelines'}
+                  'ai-sdlc-installer-registry-forward', 'ai-sdlc-installer-api-endpoints', 'ai-sdlc-installer-pipelines',
+                  *up.installer_identity.GUARD_POLICIES}
 PREPARED_NAMESPACES = set(up.installer_identity.INSTALLATION_NAMESPACES) | {'ai-sdlc-production'}
 
 
@@ -143,6 +146,12 @@ class FakeCluster:
         # and whether its RBAC is in effect yet (auth can-i).
         self.tokens_minted, self.kubeconfigs, self.can_i = 0, [], ['yes']
         self.token_error = None
+        # The namespace security allocator's MCS level of each namespace it
+        # annotates on creation (default: one level for all), and whether
+        # the guard policies deny the installer yet (per dry run; None:
+        # whenever they exist).
+        self.mcs, self.default_mcs, self.guard_effective = {}, 's0:c26,c10', None
+        self.dry_runs = []
         if pipelines_ready:
             self.add({'kind': 'CustomResourceDefinition', 'metadata': {'name': 'pipelines.tekton.dev'}}, resource=CRD)
         self.now = 0.0
@@ -150,7 +159,12 @@ class FakeCluster:
     # helpers
     def add(self, item, resource=None):
         resource = resource or KIND_RESOURCE[item['kind']]
-        self.objects[(resource, item['metadata'].get('namespace', ''), item['metadata']['name'])] = copy.deepcopy(item)
+        item = copy.deepcopy(item)
+        if item['kind'] == 'Namespace':
+            # The namespace security allocator annotates every namespace.
+            item['metadata'].setdefault('annotations', {}).setdefault(
+                'openshift.io/sa.scc.mcs', self.mcs.get(item['metadata']['name'], self.default_mcs))
+        self.objects[(resource, item['metadata'].get('namespace', ''), item['metadata']['name'])] = item
 
     def find(self, resource, name, namespace=''):
         return self.objects.get((resource, namespace or '', name))
@@ -282,6 +296,8 @@ class FakeCluster:
                 key, value = selector.split('=')
                 items = [i for i in items if (i['metadata'].get('labels') or {}).get(key) == value]
             return completed(json.dumps({'items': items}))
+        if '--dry-run=server' in args:
+            return self.dry_run(argv, args, kwargs)
         if verb == 'create':
             item = json.loads(kwargs['input'])
             self.mutations.append(('create', item['kind'], item['metadata']['name']))
@@ -320,9 +336,18 @@ class FakeCluster:
             return completed()
         if verb == 'patch':
             self.mutations.append(('patch',) + tuple(args[1:3]))
-            item = self.find(args[1], args[2])
+            item = self.find(ALIASES.get(args[1], args[1]), args[2])
             patch_body = json.loads(args[args.index('-p') + 1])
-            if args[1] == up.GROUP:
+            if args[1] == 'namespace':
+                # openshift_install.align_verifier_mcs: test, then replace.
+                assert args[args.index('--type') + 1] == 'json'
+                test, change = patch_body
+                key = 'openshift.io/sa.scc.mcs'
+                assert test['path'] == change['path'] == '/metadata/annotations/' + key.replace('/', '~1')
+                if item['metadata']['annotations'].get(key) != test['value']:
+                    return completed('', 1, 'the server rejected our request: test operation failed')
+                item['metadata']['annotations'][key] = change['value']
+            elif args[1] == up.GROUP:
                 assert args[args.index('--type') + 1] == 'json'
                 test, change = patch_body
                 if test != {'op': 'test', 'path': '/metadata/resourceVersion', 'value': item['metadata'].get('resourceVersion')}:
@@ -359,6 +384,22 @@ class FakeCluster:
                 item['spec'].update(patch_body['spec'])
             return completed()
         raise AssertionError(argv)
+
+
+    def dry_run(self, argv, args, kwargs):
+        """A server-side dry run: only the installer's guard checks use one.
+        A guard policy with its binding denies the installer by name."""
+        assert up.installer_identity.SESSION_PREFIX in argv[2], 'dry runs are the installer\'s guard checks'
+        checks = {(tuple(a), d): policy for a, d, policy in up.installer_identity.guard_checks()}
+        policy = checks[(tuple(args), kwargs.get('input'))]
+        self.dry_runs.append(policy)
+        effective = (self.guard_effective.pop(0) if self.guard_effective and len(self.guard_effective) > 1
+                     else self.guard_effective[0] if self.guard_effective else True)
+        resource = 'validatingadmissionpolicies.admissionregistration.k8s.io'
+        if effective and self.find(resource, policy) and self.find(resource.replace('policies', 'policybindings'), policy):
+            return completed('', 1, 'The request is invalid: ValidatingAdmissionPolicy \'%s\' with binding \'%s\' '
+                                    'denied request: the installer may not ...' % (policy, policy))
+        return completed('created (server dry run)\n')
 
 
 class Installer:
@@ -548,9 +589,14 @@ class ConfigTests(Base):
         local = up.installer_args(config, 'local')
         self.assertEqual(local[:9], ['local', '--platform', 'openshift', '--cluster', 'ai-sdlc-beta', '--kubeconfig',
                                      config['kubeconfig'], '--context', 'admin'])
-        for flag in ('--independent-review', '--publication', '--merge', '--tekton-ci', '--configure-openshift-pipelines',
+        for flag in ('--independent-review', '--publication', '--merge', '--tekton-ci',
                      '--delivery', '--flow-console', '--model-credential-file', '--vulnerability-intake'):
             self.assertIn(flag, local)
+        # The TektonConfig patch: the installer's own with kubeconfig mode,
+        # the bootstrap tier's with the installer service account.
+        self.assertNotIn('--configure-openshift-pipelines', local)
+        self.assertIn('--configure-openshift-pipelines',
+                      up.installer_args(dict(config, installerIdentity={'mode': 'kubeconfig'}), 'local'))
         self.assertEqual(local[local.index('--runtime-class') + 1], 'kata')
         self.assertEqual(local[local.index('--delivery-registry') + 1], 'external')
         self.assertEqual(local[local.index('--tekton-ci-node-selector') + 1], 'ai-sdlc.io/ci=true')
@@ -2261,7 +2307,7 @@ class AdminGroupTests(Base):
         with patch.object(up, 'plan_admin_group', plan_then_concurrent_add):
             _, _, report = self.up(fake, admins={'users': ['carol']})
         self.assertEqual(group['users'], ['alice', 'dave', 'carol'])
-        patches = [c for c in fake.calls if 'patch' in c]
+        patches = [c for c in fake.calls if c[7:9] == ['patch', up.GROUP]]
         self.assertEqual(json.loads(patches[-1][patches[-1].index('-p') + 1])[0],
                          {'op': 'test', 'path': '/metadata/resourceVersion', 'value': '7'})
         # A change between the re-read and the patch fails the test operation.
@@ -2457,9 +2503,14 @@ class InstallerIdentityTests(Base):
         self.assertEqual(plan[0], 'plan')
         self.assertEqual(plan[plan.index('--admin-user') + 1], 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer')
         # Every bootstrap change and the token request: the administrator.
-        for kubeconfig, verb in fake.kubeconfigs:
-            if verb in ('create', 'patch', 'replace', 'delete'):
-                self.assertEqual(kubeconfig, admin, verb)
+        # The installer's only calls that look like changes are the guard
+        # checks' server-side dry runs.
+        for call in fake.calls:
+            if call[0] == 'kubectl' and call[7] in ('create', 'patch', 'replace', 'delete'):
+                self.assertEqual(call[2], session if '--dry-run=server' in call else admin, call[7:9])
+        # Before the installer: every guard policy denied the installer's
+        # dry run, three consecutive times (just created).
+        self.assertEqual(fake.dry_runs, list(up.installer_identity.GUARD_POLICIES) * up.ADMIN_GROUP_CONFIRMATIONS)
         self.assertEqual(fake.tokens_minted, 1)
         # Every binding in effect, checked as the service account, three
         # times each for just created bindings.
@@ -2542,8 +2593,24 @@ class InstallerIdentityTests(Base):
         self.assertEqual(installer.calls[-1][0], 'local')
         fake = FakeCluster(pipelines_ready=True)
         fake.can_i = ['no']
-        with self.assertRaisesRegex(ValueError, "Timed out .* the installer identity's roles to take effect"):
-            self.up(fake, CopyingInstaller())
+        installer = CopyingInstaller()
+        with self.assertRaisesRegex(ValueError, "Timed out .* the installer identity's roles and guard policies to take effect"):
+            self.up(fake, installer)
+        self.assertEqual([c[0] for c in installer.calls], ['plan'])
+        # A guard policy that does not deny yet (an API server whose policy
+        # cache lags) restarts the streak; one that never does stops up
+        # before the installer.
+        fake = FakeCluster(pipelines_ready=True)
+        fake.guard_effective = [True, False] + [True] * 20
+        _, installer, _ = self.up(fake)
+        self.assertEqual(installer.calls[-1][0], 'local')
+        self.assertGreater(len(fake.dry_runs), len(up.installer_identity.GUARD_POLICIES) * up.ADMIN_GROUP_CONFIRMATIONS)
+        fake = FakeCluster(pipelines_ready=True)
+        fake.guard_effective = [False]
+        installer = CopyingInstaller()
+        with self.assertRaisesRegex(ValueError, 'guard policy ai-sdlc-installer-guard-namespaces does not deny the installer yet'):
+            self.up(fake, installer)
+        self.assertEqual([c[0] for c in installer.calls], ['plan'])
 
     def test_rerun_keeps_the_owned_identity_and_updates_drifted_rules(self):
         fake, installer, _ = self.up()
@@ -2658,7 +2725,11 @@ class InstallerIdentityTests(Base):
         order = up.installer_identity.teardown_order(objects)
         self.assertEqual([i['name'] for i in plan['installerIdentity']], [objects[k][1]['metadata']['name'] for k in order])
         self.assertEqual([objects[k][1]['kind'] for k in order][:2], ['ClusterRoleBinding', 'RoleBinding'])
-        self.assertEqual([objects[k][1]['kind'] for k in order][-3:], ['ClusterRole', 'ServiceAccount', 'Namespace'])
+        kinds = [objects[k][1]['kind'] for k in order]
+        # The guard policies go only after the identity holds nothing.
+        self.assertEqual(kinds[kinds.index('ServiceAccount') - 1:],
+                         ['ClusterRole', 'ServiceAccount'] + ['ValidatingAdmissionPolicyBinding'] * 3
+                         + ['ValidatingAdmissionPolicy'] * 3 + ['Namespace'])
         self.assertEqual(fake.tokens_minted, 1, '--plan mints no token')
         fake.calls.clear()
         fake.kubeconfigs.clear()
@@ -2669,6 +2740,10 @@ class InstallerIdentityTests(Base):
         self.assertEqual(result['removedAs'], username)
         admin = self.admin_kubeconfig()
         uninstall = next(c for c in fake.calls if c[0] == 'helm' and c[5] == 'uninstall')
+        # Helm 4's default watcher lists each kind cluster-wide; the legacy
+        # wait reads only the release's objects.
+        self.assertIn('--wait=legacy', uninstall)
+        self.assertNotIn('--wait', uninstall)
         self.assertNotEqual(uninstall[2], admin)
         self.assertTrue(Path(uninstall[2]).parent.name.startswith('ai-sdlc-installer-'))
         self.assertFalse(Path(uninstall[2]).parent.exists())
@@ -2748,6 +2823,133 @@ class InstallerIdentityTests(Base):
         self.assertIn('cannot restore the installer state kubeconfig', self.stderr)
         self.assertIn('disk full', self.stderr)
 
+    def test_a_signal_while_restoring_never_replaces_the_installer_failure(self):
+        import signal
+        fake = FakeCluster(pipelines_ready=True)
+        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+        original = up.restore_state_kubeconfig
+
+        def interrupted(config):
+            os.kill(os.getpid(), signal.SIGTERM)
+            original(config)
+
+        before = signal.getsignal(signal.SIGTERM)
+        with patch.object(up, 'restore_state_kubeconfig', side_effect=interrupted), \
+                self.assertRaisesRegex(ValueError, r'./install.sh local failed \(exit 4\)'):
+            self.main(['up', '--config', str(self.write(
+                operators={'pipelines': {'install': False}, 'sandbox': {'mode': 'existing'}},
+                install={'deliveryRegistry': {'mode': 'zot'}}))], fake, CopyingInstaller(local_rc=4))
+        self.assertIn('signal %d received while restoring' % signal.SIGTERM, self.stderr)
+        # The restore itself completed, and the handlers are main()'s again.
+        self.assertEqual((install.state_dir('ai-sdlc-beta') / 'kubeconfig').read_text(), 'placeholder\n')
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        # After a successful install, a signal during the restore ends the
+        # run once the restore is done.
+        fake = FakeCluster(pipelines_ready=True)
+        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+        with patch.object(up, 'restore_state_kubeconfig', side_effect=interrupted), self.assertRaises(SystemExit) as raised:
+            self.main(['up', '--config', str(self.write(
+                operators={'pipelines': {'install': False}, 'sandbox': {'mode': 'existing'}},
+                install={'deliveryRegistry': {'mode': 'zot'}}))], fake, CopyingInstaller())
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual((install.state_dir('ai-sdlc-beta') / 'kubeconfig').read_text(), 'placeholder\n')
+
+    def test_the_bootstrap_tier_patches_tektonconfig_and_aligns_the_verifier_mcs(self):
+        """The installer holds neither TektonConfig patch nor the namespace
+        security keys: the administrator applies both before it runs."""
+        fake = FakeCluster(pipelines_ready=True)
+        fake.mcs = {'ai-sdlc-ci': 's0:c26,c10', 'ai-sdlc-verifiers': 's0:c27,c4'}
+        fake.add({'kind': 'TektonConfig', 'metadata': {'name': 'config'}, 'spec': {}}, resource='tektonconfig.operator.tekton.dev')
+        # The reviewed configuration is missing until the TektonConfig patch.
+        def gaps(*args, **kwargs):
+            patched = ('patch', 'tektonconfig.operator.tekton.dev', 'config') in fake.mutations
+            return [] if patched else ['configuration feature-flags enable-api-fields']
+
+        installer = CopyingInstaller()
+        with patch.object(up.tekton_ci_install, 'openshift_pipelines_gaps', side_effect=gaps), \
+                patch.object(up.tekton_ci_install.time, 'sleep'):
+            fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+            code, out = self.main_unpatched_gaps(['up', '--config', str(self.write(
+                operators={'pipelines': {'install': False}, 'sandbox': {'mode': 'existing'}},
+                install={'deliveryRegistry': {'mode': 'zot'}}))], fake, installer)
+        self.assertEqual(code, 0)
+        admin = self.admin_kubeconfig()
+        patches = {tuple(c[8:10]): c[2] for c in fake.calls if c[7:8] == ['patch'] and '--dry-run=server' not in c}
+        self.assertEqual(patches, {('tektonconfig.operator.tekton.dev', 'config'): admin, ('namespace', 'ai-sdlc-verifiers'): admin})
+        self.assertEqual(fake.find('namespaces', 'ai-sdlc-verifiers')['metadata']['annotations']['openshift.io/sa.scc.mcs'],
+                         's0:c26,c10')
+        report = json.loads(out)
+        local = installer.calls[-1]
+        self.assertNotIn('--configure-openshift-pipelines', local)
+        # Both before the installer's session.
+        mint = next(i for i, c in enumerate(fake.calls) if c[7:9] == ['create', 'token'])
+        self.assertLess(max(i for i, c in enumerate(fake.calls) if c[7:8] == ['patch'] and '--dry-run=server' not in c), mint)
+        del report
+
+    def main_unpatched_gaps(self, argv, fake, installer):
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with patch.object(up.tekton_ci_install, 'observe_openshift', fake.observe), redirect_stdout(out), redirect_stderr(err):
+                code = up.main(argv, binaries={'kubectl': 'kubectl', 'helm': 'helm'}, runner=fake, installer=installer,
+                               sleep=fake.sleep, clock=fake.clock)
+        finally:
+            self.stderr = err.getvalue()
+        return code, out.getvalue()
+
+    def test_a_changed_environment_removes_the_previous_production_binding(self):
+        fake, _, _ = self.up()
+        rb, role = 'rolebindings.rbac.authorization.k8s.io', 'roles.rbac.authorization.k8s.io'
+        self.assertIsNotNone(fake.find(rb, 'ai-sdlc-installer', 'ai-sdlc-production'))
+        # Someone else's RoleBinding of that name elsewhere is never touched.
+        fake.add({'kind': 'RoleBinding', 'metadata': {'name': 'ai-sdlc-installer', 'namespace': 'team',
+                                                      'labels': {up.UP_LABEL: up.UP_LABEL_VALUE}}})
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'shop-production'}})
+        fake.mutations.clear()
+        _, _, report = self.up(fake, install={'environment': 'shop-production'})
+        self.assertEqual(report['installerIdentity']['roleBinding:shop-production'], 'created')
+        self.assertEqual(set(report['installerIdentity']['staleRemoved'].values()), {'deleted'})
+        for resource, name in ((rb, 'ai-sdlc-installer'), (rb, 'ai-sdlc-installer-local'), (role, 'ai-sdlc-installer-local')):
+            self.assertIsNone(fake.find(resource, name, 'ai-sdlc-production'), (resource, name))
+        self.assertIsNotNone(fake.find(rb, 'ai-sdlc-installer', 'team'))
+        # The stale objects go after the new bindings exist, as the administrator.
+        created = fake.mutations.index(('create', 'RoleBinding', 'ai-sdlc-installer'))
+        removed = fake.mutations.index(('delete', rb, 'ai-sdlc-installer'))
+        self.assertLess(created, removed)
+        # down also removes a stale production binding left behind.
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'old-production'}})
+        stale = copy.deepcopy(fake.find(rb, 'ai-sdlc-installer', 'shop-production'))
+        stale['metadata']['namespace'] = 'old-production'
+        fake.add(stale)
+        path = str(self.write(operators={'pipelines': {'install': False}, 'sandbox': {'mode': 'existing'}},
+                              install={'environment': 'shop-production', 'deliveryRegistry': {'mode': 'zot'}}))
+        code, out = self.main(['down', '--config', path, '--plan'], fake)
+        listed = [(i['resource'], i.get('namespace'), i['name']) for i in json.loads(out)['installerIdentity']]
+        self.assertIn((rb, 'old-production', 'ai-sdlc-installer'), listed)
+        self.assertLess(listed.index((rb, 'old-production', 'ai-sdlc-installer')),
+                        listed.index(('roles.rbac.authorization.k8s.io', 'ai-sdlc-ci', 'ai-sdlc-installer-local')))
+        self.assertNotIn((rb, 'team', 'ai-sdlc-installer'), listed)
+
+    def test_guard_policy_drift_is_replaced_and_server_defaults_are_not_drift(self):
+        fake, _, _ = self.up()
+        resource = 'validatingadmissionpolicies.admissionregistration.k8s.io'
+        policy = fake.find(resource, 'ai-sdlc-installer-guard-bindings')
+        # Defaults the API server adds: not drift.
+        policy['spec'].update(matchPolicy='Equivalent', namespaceSelector={}, objectSelector={})
+        for rule in policy['spec']['matchConstraints']['resourceRules']:
+            rule['scope'] = '*'
+        fake.mutations.clear()
+        _, _, report = self.up(fake)
+        self.assertEqual(report['installerIdentity']['guardPolicy:bindings'], 'present')
+        self.assertFalse([m for m in fake.mutations if m[0] == 'replace'])
+        # A weakened validation: brought back.
+        policy = fake.find(resource, 'ai-sdlc-installer-guard-bindings')
+        policy['spec']['validations'] = [{'expression': 'true'}]
+        policy['metadata']['resourceVersion'] = '3'
+        _, _, report = self.up(fake)
+        self.assertEqual(report['installerIdentity']['guardPolicy:bindings'], 'updated (spec)')
+        self.assertEqual(fake.find(resource, 'ai-sdlc-installer-guard-bindings')['spec']['validations'],
+                         up.installer_identity.guard_objects()['ai-sdlc-installer-guard-bindings'][0]['spec']['validations'])
+
     def test_up_recovers_what_a_killed_run_left(self):
         config = up.load(self.write())
         state = install.state_dir('ai-sdlc-beta')
@@ -2816,8 +3018,14 @@ class InstallerIdentityTests(Base):
         self.assertEqual(identity['createIfAbsent'], [item for _, item in up.installer_identity_objects(config).values()])
         self.assertEqual(identity['namespacesIfAbsent'], list(up.installer_identity.INSTALLATION_NAMESPACES)
                          + ['ai-sdlc-production'])
-        self.assertEqual([i['kind'] for i in identity['createIfAbsent']][:5],
-                         ['Namespace', 'ServiceAccount', 'ClusterRole', 'ClusterRole', 'ClusterRoleBinding'])
+        # The guard policies exist before any role or binding.
+        self.assertEqual([i['kind'] for i in identity['createIfAbsent']][:11],
+                         ['Namespace', 'ServiceAccount'] + ['ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding'] * 3
+                         + ['ClusterRole', 'ClusterRole', 'ClusterRoleBinding'])
+        self.assertEqual(identity['guardPolicies'], list(up.installer_identity.GUARD_POLICIES))
+        self.assertEqual(len(identity['thenAsAdmin']), 2)
+        self.assertIn('TektonConfig', identity['thenAsAdmin'][0])
+        self.assertIn('MCS', identity['thenAsAdmin'][1])
         self.assertIn('holds no escalate', identity['escalationNote'])
         run = next(s for s in plan['steps'] if s['step'] == 'installer')['run']
         self.assertEqual(run[run.index('--kubeconfig') + 1], 'INSTALLER_KUBECONFIG')
@@ -2928,15 +3136,22 @@ class InstallerSessionTests(unittest.TestCase):
         self.assertEqual(identity.token_expiry(jwt({'exp': now + 900})), now + 900)
         for token in (FAKE_TOKEN, jwt({'exp': 'soon'}), jwt({'exp': True}), 'a.b', jwt([1])):
             self.assertIsNone(identity.token_expiry(token), token)
-        for granted, expected in ((3600, 1200), (900, 300), (120, identity.MIN_REFRESH_SECONDS)):
-            run, _ = self.runner([jwt({'exp': now + granted, 'iat': now})])
-            session = identity.Session(run, ['kubectl'], 'admin', 3600, refresher=False, clock=lambda: now)
-            with session:
-                self.assertEqual(session.next_refresh, expected, granted)
-        # No readable exp: a third of the requested duration.
-        run, _ = self.runner([FAKE_TOKEN])
-        with identity.Session(run, ['kubectl'], 'admin', 1800, refresher=False) as session:
-            self.assertEqual(session.next_refresh, 600)
+        self.assertEqual(identity.token_lifetime(jwt({'exp': now + 900, 'iat': now})), 900)
+        for claims in ({'exp': now + 900}, {'iat': now}, {'exp': now, 'iat': now}, {'exp': now - 1, 'iat': now},
+                       {'exp': now + 900, 'iat': True}, {'exp': now + 900, 'iat': 'now'}):
+            self.assertIsNone(identity.token_lifetime(jwt(claims)), claims)
+        # exp - iat, both from the server's clock: an issue time far from the
+        # local clock (a skewed workstation) gives the same cadence.
+        for issued in (now, 0, 4_000_000_000):
+            for granted, expected in ((3600, 1200), (900, 300), (120, identity.MIN_REFRESH_SECONDS)):
+                run, _ = self.runner([jwt({'exp': issued + granted, 'iat': issued})])
+                with identity.Session(run, ['kubectl'], 'admin', 3600, refresher=False) as session:
+                    self.assertEqual(session.next_refresh, expected, (issued, granted))
+        # No readable exp and iat: a third of the requested duration.
+        for token in (FAKE_TOKEN, jwt({'exp': now + 900})):
+            run, _ = self.runner([token])
+            with identity.Session(run, ['kubectl'], 'admin', 1800, refresher=False) as session:
+                self.assertEqual(session.next_refresh, 600)
 
     def test_a_refresh_in_flight_at_close_writes_nothing(self):
         """close() removes the directory under the lock; a TokenRequest that
@@ -2954,7 +3169,8 @@ class InstallerSessionTests(unittest.TestCase):
                 release.wait(5)
             return completed(FAKE_TOKEN + '\n')
 
-        session = up.installer_identity.Session(run, ['kubectl'], 'admin', 600, refresh_seconds=0.01)
+        logged = []
+        session = up.installer_identity.Session(run, ['kubectl'], 'admin', 600, refresh_seconds=0.01, log=logged.append)
         session.__enter__()
         directory, token_file = session.directory, session.token_file
         self.assertTrue(started.wait(5))
@@ -2969,6 +3185,12 @@ class InstallerSessionTests(unittest.TestCase):
             pass
         __import__('time').sleep(0.05)
         self.assertFalse(token_file.exists())
+        self.assertFalse(directory.exists())
+        self.assertEqual(session.minted, 1)
+        self.assertEqual(logged, [], 'the late refresh returns quietly: no failed write into the removed directory')
+        # A TokenRequest that completes after close() returns None and
+        # writes nothing, rather than failing on the removed directory.
+        self.assertIsNone(session.mint())
         self.assertFalse(directory.exists())
         self.assertEqual(session.minted, 1)
 
@@ -3016,6 +3238,80 @@ class InstallerSessionTests(unittest.TestCase):
                                   'proxy-url': 'http://proxy:3128', 'insecure-skip-tls-verify': True})
 
 
+class ProcessGroupTests(unittest.TestCase):
+    """The installer and the production role run in their own process
+    group: when up ends while they run, no helm or kubectl grandchild keeps
+    acting with the installer identity."""
+
+    def test_output_and_exit_code(self):
+        import sys
+        result = up.run_process_group([sys.executable, '-c', 'import sys; print("out"); print("err", file=sys.stderr); sys.exit(3)'],
+                                      capture=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (3, 'out\n', 'err\n'))
+        # stdin is closed: nothing it runs can wait for a prompt.
+        result = up.run_process_group([sys.executable, '-c', 'import sys; print(repr(sys.stdin.read()))'], capture=True)
+        self.assertEqual(result.stdout, "''\n")
+
+    def test_an_interrupted_run_stops_the_grandchildren(self):
+        import signal
+        import sys
+        import time as clock
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'grandchild'
+            # The child starts a grandchild that ignores SIGTERM (as a
+            # stuck helm might), records its pid, and waits.
+            script = ('import subprocess, sys, time\n'
+                      'g = subprocess.Popen([sys.executable, "-c", "import signal, time; '
+                      'signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])\n'
+                      'open(sys.argv[1], "w").write(str(g.pid))\n'
+                      'time.sleep(60)\n')
+
+            class Interrupted(Exception):
+                pass
+
+            def interrupt(number, frame):
+                raise Interrupted()
+
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            try:
+                with patch.object(up, 'GROUP_STOP_SECONDS', 0.5):
+                    # Interrupt only once the grandchild has recorded its pid.
+                    def arm():
+                        deadline = clock.monotonic() + 10
+                        while not (marker.exists() and marker.read_text()) and clock.monotonic() < deadline:
+                            clock.sleep(0.02)
+                        os.kill(os.getpid(), signal.SIGALRM)
+                    import threading
+                    threading.Thread(target=arm, daemon=True).start()
+                    with self.assertRaises(Interrupted):
+                        up.run_process_group([sys.executable, '-c', script, str(marker)])
+            finally:
+                signal.signal(signal.SIGALRM, previous)
+            grandchild = int(marker.read_text())
+            deadline = clock.monotonic() + 10
+            while clock.monotonic() < deadline:
+                try:
+                    os.kill(grandchild, 0)
+                except ProcessLookupError:
+                    break
+                # Reaped by init once killed; a zombie still answers kill 0.
+                if Path('/proc/%d/stat' % grandchild).exists() and \
+                        Path('/proc/%d/stat' % grandchild).read_text().split(') ', 1)[1].startswith('Z'):
+                    break
+                clock.sleep(0.05)
+            else:
+                self.fail('the grandchild outlived the interrupted run')
+
+    def test_the_installer_and_the_role_use_it(self):
+        with patch.object(up, 'run_process_group', return_value='done') as group:
+            self.assertEqual(up.run_installer(['plan'], capture=True), 'done')
+            self.assertEqual(group.call_args.args[0][-1], 'plan')
+            self.assertTrue(group.call_args.kwargs['capture'])
+            with patch.object(up.shutil, 'which', return_value='/usr/bin/ansible-playbook'):
+                self.assertEqual(up.run_production_bootstrap(['ansible-playbook', 'production.yml']), 'done')
+            self.assertEqual(group.call_args.kwargs['cwd'], str(up.PRODUCTION_PLAYBOOK.parent))
+
+
 class InstallerClusterRoleTests(unittest.TestCase):
     """The installer identity's roles against what the chart, the Tekton CI
     catalog and up's installer tier create; and the documented table."""
@@ -3037,9 +3333,43 @@ class InstallerClusterRoleTests(unittest.TestCase):
              'postgresql.cnpg.io': {'Cluster': 'clusters'}}
     CLUSTER_KINDS = {'Namespace', 'ClusterRole', 'ClusterRoleBinding', 'ValidatingAdmissionPolicy',
                      'ValidatingAdmissionPolicyBinding', 'PriorityClass'}
-    # Created by name only through the installer's own code paths, checked
-    # in test_what_the_installer_tier_does.
+    # Granted by name (or created only through the installer's own code
+    # paths, checked in test_what_the_installer_tier_does); a rendered one is
+    # checked by name (by_name_gaps).
     BY_NAME = {'Secret', 'Pod', 'LimitRange', 'Namespace'}
+    # What Helm does to a rendered object of the kind: create on install,
+    # get and patch (or update) on upgrade, delete on uninstall.
+    BY_NAME_VERBS = {'Secret': ('create', 'get', 'update', 'patch', 'delete'), 'Pod': ('create', 'get', 'delete'),
+                     'LimitRange': ('create', 'get', 'update', 'patch', 'delete')}
+
+    def by_name_gaps(self, doc, production):
+        """The (verb, resource, namespace, name) a rendered BY_NAME object
+        needs and the installer does not hold for that name."""
+        identity = up.installer_identity
+        kind, meta = doc['kind'], doc['metadata']
+        if kind == 'Namespace':
+            verbs = ('get', 'update', 'patch') + (('delete',) if meta['name'] != production else ())
+            return [(v, 'namespaces', None, meta['name']) for v in verbs
+                    if not identity.covers('', 'namespaces', v, name=meta['name'], production=production)]
+        resource = self.KINDS['v1'][kind]
+        return [(v, resource, meta['namespace'], meta['name']) for v in self.BY_NAME_VERBS[kind]
+                if not identity.covers('', resource, v, name=meta['name'], namespace=meta['namespace'], production=production)]
+
+    def test_by_name_objects_are_checked_against_the_named_grants(self):
+        """The chart's pusher token Secret (#1207, #1209) is held by name;
+        any other rendered Secret, or a LimitRange, is a named gap."""
+        secret = lambda name, namespace: {'kind': 'Secret', 'metadata': {'name': name, 'namespace': namespace}}
+        self.assertEqual(self.by_name_gaps(secret('ai-sdlc-delivery-pusher-token', 'ai-sdlc-ci'), 'ai-sdlc-production'), [])
+        self.assertEqual(self.by_name_gaps(secret('anything', 'ai-sdlc-runtime'), 'ai-sdlc-production'),
+                         [('patch', 'secrets', 'ai-sdlc-runtime', 'anything')])
+        self.assertEqual([g[0] for g in self.by_name_gaps(secret('other', 'ai-sdlc-ci'), 'ai-sdlc-production')],
+                         ['get', 'update', 'patch', 'delete'])
+        self.assertEqual(len(self.by_name_gaps({'kind': 'LimitRange', 'metadata': {'name': 'l', 'namespace': 'ai-sdlc-ci'}},
+                                               'ai-sdlc-production')), 5)
+        self.assertEqual(self.by_name_gaps({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-verifiers'}}, 'ai-sdlc-production'), [])
+        self.assertEqual(self.by_name_gaps({'kind': 'Namespace', 'metadata': {'name': 'shop'}}, 'shop'), [])
+        self.assertEqual([g[0] for g in self.by_name_gaps({'kind': 'Namespace', 'metadata': {'name': 'other'}}, 'shop')],
+                         ['update', 'patch', 'delete'])
 
     def rendered_kinds(self):
         import re
@@ -3162,6 +3492,8 @@ class InstallerClusterRoleTests(unittest.TestCase):
                         self.assertIn(meta['name'], namespaces, 'the bootstrap tier prepares it')
                     elif meta.get('namespace'):
                         self.assertIn(meta['namespace'], namespaces)
+                    if kind in self.BY_NAME:
+                        self.assertEqual(self.by_name_gaps(doc, production), [])
                     if kind == 'Role':
                         for rule in doc['rules']:
                             self.assertTrue(identity.covers_rule(rule, meta['namespace'], production), rule)
@@ -3243,7 +3575,8 @@ class InstallerClusterRoleTests(unittest.TestCase):
                 ('', 'services', 'get', 'kubernetes', 'default'), ('', 'endpoints', 'get', 'kubernetes', 'default'),
                 ('apps', 'deployments', 'get', 'tekton-pipelines-controller', 'openshift-pipelines'),
                 ('', 'configmaps', 'get', 'feature-flags', 'openshift-pipelines'),
-                ('operator.tekton.dev', 'tektonconfigs', 'patch', 'config', None),
+                ('operator.tekton.dev', 'tektonconfigs', 'get', 'config', None),
+                ('', 'secrets', 'get', 'ai-sdlc-delivery-pusher-token', 'ai-sdlc-ci'),
                 ('config.openshift.io', 'featuregates', 'get', 'cluster', None),
                 ('imageregistry.operator.openshift.io', 'configs', 'get', 'cluster', None),
                 ('apiextensions.k8s.io', 'customresourcedefinitions', 'get', 'pipelines.tekton.dev', None),
@@ -3298,6 +3631,10 @@ class InstallerClusterRoleTests(unittest.TestCase):
                 ('config.openshift.io', 'featuregates', 'patch', 'cluster', None),
                 ('imageregistry.operator.openshift.io', 'configs', 'patch', 'cluster', None),
                 ('operator.tekton.dev', 'tektonconfigs', 'patch', 'other', None),
+                ('operator.tekton.dev', 'tektonconfigs', 'patch', 'config', None),
+                ('operator.tekton.dev', 'tektonconfigs', 'update', 'config', None),
+                ('admissionregistration.k8s.io', 'validatingadmissionpolicies', 'delete', 'ai-sdlc-installer-guard-namespaces', None),
+                ('admissionregistration.k8s.io', 'validatingadmissionpolicybindings', 'patch', 'ai-sdlc-installer-guard-bindings', None),
                 ('kataconfiguration.openshift.io', 'kataconfigs', 'create', None, None)):
             self.assertFalse(covers(group, resource, verb, name=name, namespace=namespace),
                              (group, resource, verb, name, namespace))
@@ -3311,6 +3648,50 @@ class InstallerClusterRoleTests(unittest.TestCase):
         # No Tekton CI: no Role in openshift-pipelines.
         self.assertNotIn('pipelinesRole', identity.bootstrap_objects('ai-sdlc-production', False))
         self.assertNotIn('roleBinding:ai-sdlc-production', identity.bootstrap_objects(None, False))
+
+    def test_the_guard_policies_are_out_of_the_installers_reach(self):
+        identity = up.installer_identity
+        objects = identity.bootstrap_objects('ai-sdlc-production', True)
+        guards = [item for _, item in objects.values() if item['kind'].startswith('ValidatingAdmissionPolicy')]
+        self.assertEqual(sorted({g['metadata']['name'] for g in guards}), sorted(identity.GUARD_POLICIES))
+        for item in guards:
+            name = item['metadata']['name']
+            self.assertNotIn(name, identity.ADMISSION_POLICIES)
+            for verb in ('update', 'patch', 'delete'):
+                for resource in ('validatingadmissionpolicies', 'validatingadmissionpolicybindings'):
+                    self.assertFalse(identity.covers('admissionregistration.k8s.io', resource, verb, name=name), (verb, name))
+            if item['kind'] == 'ValidatingAdmissionPolicy':
+                self.assertEqual(item['spec']['failurePolicy'], 'Fail')
+                self.assertEqual(item['spec']['matchConditions'],
+                                 [{'name': 'installer-service-account',
+                                   'expression': "request.userInfo.username == '" + identity.USERNAME + "'"}])
+            else:
+                self.assertEqual(item['spec'], {'policyName': name, 'validationActions': ['Deny']})
+        # Created before any role or binding of the identity.
+        keys = list(objects)
+        self.assertLess(max(keys.index(k) for k in keys if k.startswith('guardPolicy')), keys.index('clusterRole'))
+        # Each guard check is a server-side dry run of a change RBAC allows.
+        for arguments, document, policy in identity.guard_checks():
+            self.assertIn('--dry-run=server', arguments)
+            self.assertIn(policy, identity.GUARD_POLICIES)
+            item = json.loads(document) if document else None
+            if item and item['kind'] == 'RoleBinding':
+                self.assertTrue(identity.covers('rbac.authorization.k8s.io', 'clusterroles', 'bind', name=item['roleRef']['name'],
+                                                namespace=item['metadata']['namespace']))
+            elif item:
+                for rule in item['rules']:
+                    self.assertTrue(identity.covers_rule(rule))
+            else:
+                self.assertTrue(identity.covers('', 'namespaces', 'patch', name=arguments[2]))
+
+    def test_go_cel_guard_fixture_is_the_current_rendering(self):
+        # runtime/k8s/internal/tektontasks/openshift_installer_guard_cel_test.go
+        # compiles and evaluates this fixture with the API server's CEL.
+        fixture = install.ROOT / 'runtime/k8s/internal/tektontasks/testdata/openshift-installer-guard.yaml'
+        self.assertEqual(fixture.read_text(), ''.join(
+            '---\n' + json.dumps(policy, indent=2, sort_keys=True) + '\n'
+            for policy, _ in up.installer_identity.guard_objects().values()),
+            'regenerate the fixture from openshift_installer_identity.guard_objects()')
 
     def test_the_documented_table_is_the_cluster_role(self):
         text = (install.ROOT / 'docs/operations/openshift.md').read_text()
