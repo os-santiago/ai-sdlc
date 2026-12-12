@@ -1,4 +1,5 @@
 """openshift up's remote model bridge allowlist (#1191) against a mocked cluster and host."""
+import errno
 import io
 import ipaddress
 import json
@@ -50,12 +51,16 @@ class FakeKube:
     once (unless their node is in pending) and print their node's egress
     address (None: the echo endpoint did not answer) and Caddy's answer."""
 
-    def __init__(self, caddy, egress, pending=(), egress_ips=(), namespaces=(), forced=None):
+    def __init__(self, caddy, egress, pending=(), egress_ips=(), namespaces=(), forced=None, settle_polls=0,
+                 create_errors=()):
         self.caddy, self.egress, self.pending = caddy, dict(egress), set(pending)
         self.egress_ips, self.forced = list(egress_ips), dict(forced or {})
         self.namespaces = {n['metadata']['name']: n for n in namespaces}
         self.nodes = [{'metadata': {'name': n}, 'spec': {}} for n in self.egress]
         self.pods, self.created, self.deleted, self.calls = {}, [], [], []
+        # A fresh namespace gets its SCC UID range and default ServiceAccount
+        # after settle_polls reads; create_errors: stderr of refused pod creates.
+        self.settle_polls, self.create_errors, self.settling, self.refused = settle_polls, list(create_errors), {}, 0
         self.now = 0.0
 
     def clock(self):
@@ -76,6 +81,17 @@ class FakeKube:
                 return completed(json.dumps({'items': self.egress_ips}))
             if resource == 'namespaces':
                 return completed(json.dumps({'items': list(self.namespaces.values())}))
+            if resource == 'namespace':
+                item = self.namespaces.get(rest[1])
+                if item is None:
+                    return completed()
+                self.settling[rest[1]] = self.settling.get(rest[1], self.settle_polls) - 1
+                if self.settling[rest[1]] < 0:
+                    item['metadata'].setdefault('annotations', {})[bridge.UID_RANGE_ANNOTATION] = '1000680000/10000'
+                return completed(json.dumps(item))
+            if resource == 'serviceaccount':
+                ready = rest[3] in self.namespaces and self.settling.get(rest[3], 0) < 0
+                return completed(json.dumps({'metadata': {'name': rest[1]}}) if ready else '')
             if resource == 'pods':
                 return completed(json.dumps({'items': [
                     {'metadata': {'name': n}, 'status': {'phase': 'Pending' if p['spec']['nodeName'] in self.pending
@@ -83,6 +99,13 @@ class FakeKube:
             raise AssertionError(argv)
         if verb == 'create':
             item = json.loads(input)
+            if item['kind'] == 'Pod' and self.create_errors:
+                return completed(returncode=1, stderr=self.create_errors.pop(0))
+            if item['kind'] == 'Pod' and self.settling.get(item['metadata']['namespace'], self.settle_polls) >= 0:
+                # Admission before the controllers set the namespace up.
+                self.refused += 1
+                return completed(returncode=1, stderr='pods "%s" is forbidden: error looking up service account %s/default: '
+                                 'serviceaccount "default" not found' % (item['metadata']['name'], item['metadata']['namespace']))
             self.created.append(item)
             if item['kind'] == 'Namespace':
                 self.namespaces[item['metadata']['name']] = item
@@ -108,6 +131,9 @@ class FakeHost:
     def __init__(self, caddy, address=HOST, loaded=True, restart_fails=False):
         self.caddy, self.address, self._loaded, self.restart_fails = caddy, address, loaded, restart_fails
         self.restarts, self.slept = [], 0
+
+    def clock(self):
+        return float(self.slept)
 
     def public_address(self, url):
         return self.address
@@ -163,14 +189,18 @@ class MeasureTests(Base):
     def test_a_complete_measurement_becomes_the_allowlist_and_every_node_answers_401(self):
         session, cluster, kube, host = self.admit()
         report = session.admit(cluster, UID)
-        self.assertEqual(self.allowlist(), ['198.51.100.7/32', '203.0.113.10/32', '203.0.113.11/32'])
+        # merge (the default): the entry up did not add is kept.
+        self.assertEqual(self.allowlist(), ['198.51.100.7/32', '203.0.113.10/32', '203.0.113.11/32', '203.0.113.99/32'])
         self.assertEqual(report['nodes'], self.NODES)
         self.assertEqual(report['verification'], {n: '401' for n in self.NODES})
         self.assertTrue(report['changed'])
         self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'])
         self.assertEqual(report['before']['reason'], bridge.DRIFT)
         self.assertEqual(report['before']['missing'], ['203.0.113.10/32', '203.0.113.11/32'])
-        self.assertEqual(report['before']['stale'], ['203.0.113.99/32'])
+        self.assertEqual(report['before']['keptForeign'], ['203.0.113.99/32'])
+        self.assertNotIn('stale', report['before'])
+        self.assertEqual(report['allowlist'], {'mode': 'merge', 'keptForeign': ['203.0.113.99/32'],
+                                               'added': ['198.51.100.7/32', '203.0.113.10/32', '203.0.113.11/32']})
         self.assertEqual(report['upstream'], MODELS)
         # One probe namespace, owned by up, deleted at the end; no pod left.
         namespaces = [i for i in kube.created if i['kind'] == 'Namespace']
@@ -277,25 +307,39 @@ class AllowlistTests(Base):
         self.assertEqual(stat.S_IMODE(after.st_mode), 0o640)
         self.assertEqual((after.st_uid, after.st_gid), (before.st_uid, before.st_gid))
         lines = self.env.read_text().splitlines()
-        self.assertEqual([line for line in lines if not line.startswith('CLUSTER_EGRESS=')],
+        self.assertEqual([line for line in lines if not line.startswith(('CLUSTER_EGRESS=', bridge.STATE_PREFIX))],
                          [line for line in ENV.splitlines() if not line.startswith('CLUSTER_EGRESS=')])
-        self.assertEqual(lines[2], 'CLUSTER_EGRESS=198.51.100.7/32 203.0.113.10/32 203.0.113.11/32')
+        # up's state comment sits just above the value it describes.
+        self.assertTrue(lines[2].startswith(bridge.STATE_PREFIX))
+        self.assertEqual(lines[3], 'CLUSTER_EGRESS=198.51.100.7/32 203.0.113.10/32 203.0.113.11/32 203.0.113.99/32')
+        state = bridge.read_state(self.env.read_text())
+        self.assertEqual(state[UID]['entries'], ['198.51.100.7/32', '203.0.113.10/32', '203.0.113.11/32'])
+        self.assertEqual(state[UID]['nodes'], {n: a + '/32' for n, a in self.NODES.items()})
         backup = self.dir / ('caddy.env' + bridge.BACKUP_SUFFIX)
         self.assertEqual(backup.read_text(), ENV)
         self.assertEqual(stat.S_IMODE(os.stat(backup).st_mode), 0o640)
-        self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name.startswith('.')), [])
+        # Only the stable lock file stays beside it (no temporary file).
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name.startswith('.')),
+                         ['.caddy.env' + bridge.LOCK_SUFFIX])
 
     def test_an_unchanged_set_is_neither_rewritten_nor_restarted(self):
         self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.11/32 198.51.100.7/32 203.0.113.10/32'))
         self.caddy.load()
-        inode = os.stat(self.env).st_ino
         session, cluster, _, host = self.admit()
         report = session.admit(cluster, UID)
         self.assertFalse(report['changed'])
         self.assertEqual(host.restarts, [])
-        self.assertEqual(os.stat(self.env).st_ino, inode)
         self.assertNotIn('reason', report['before'])
         self.assertEqual(report['verification'], {n: '401' for n in self.NODES})
+        # The first run records the nodes (a comment, no restart); the next
+        # one writes nothing at all.
+        inode = os.stat(self.env).st_ino
+        session, cluster, _, host = self.admit()
+        report = session.admit(cluster, UID)
+        self.assertFalse(report['changed'])
+        self.assertNotIn('backup', report)
+        self.assertEqual(host.restarts, [])
+        self.assertEqual(os.stat(self.env).st_ino, inode)
 
     def test_render_keeps_quotes_line_endings_and_appends_when_absent(self):
         self.assertEqual(bridge.render_env('A=1\r\nCLUSTER_EGRESS="10.0.0.1/32"\r\n', ['192.0.2.1/32', '192.0.2.2/32']),
@@ -310,16 +354,16 @@ class AllowlistTests(Base):
         self.assertEqual(bridge.read_env(self.env)[1], None)
 
     def test_additional_cidrs_are_kept_and_other_entries_replaced(self):
-        session, cluster, _, _ = self.admit(additionalCIDRs=['192.0.2.0/28'], admitInstallerHost=False)
+        session, cluster, _, _ = self.admit(additionalCIDRs=['192.0.2.0/28'], admitInstallerHost=False, allowlist='exact')
         session.admit(cluster, UID)
         self.assertEqual(self.allowlist(), ['192.0.2.0/28', '203.0.113.10/32', '203.0.113.11/32'])
 
     def test_equivalent_additional_networks_cause_no_rewrite(self):
-        session, cluster, _, host = self.admit(additionalCIDRs=['2001:0DB8::/32'], admitInstallerHost=False)
+        session, cluster, _, host = self.admit(additionalCIDRs=['2001:0DB8::/32'], admitInstallerHost=False, allowlist='exact')
         report = session.admit(cluster, UID)
         self.assertIn('2001:db8::/32', self.allowlist())
         self.assertEqual(report['before']['stale'], ['203.0.113.99/32'])
-        session, cluster, _, host = self.admit(additionalCIDRs=['2001:0DB8::/32'], admitInstallerHost=False)
+        session, cluster, _, host = self.admit(additionalCIDRs=['2001:0DB8::/32'], admitInstallerHost=False, allowlist='exact')
         report = session.admit(cluster, UID)
         self.assertFalse(report['changed'])
         self.assertNotIn('reason', report['before'])
@@ -403,7 +447,8 @@ class InstallerHostTests(Base):
         self.assertIn('198.51.100.7/32', self.allowlist())
         release = session.release(cluster, UID)
         self.assertEqual(release['installerHost'], {'address': '198.51.100.7/32', 'released': True})
-        self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32'])
+        self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32', '203.0.113.99/32'])
+        self.assertNotIn('198.51.100.7/32', bridge.read_state(self.env.read_text())[UID]['entries'])
         self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'] * 2)
         self.assertEqual(release['verification'], {n: '401' for n in self.NODES})
         self.assertEqual(kube.namespaces, {})
@@ -413,7 +458,8 @@ class InstallerHostTests(Base):
         session.admit(cluster, UID)
         release = session.release(cluster, UID)
         self.assertFalse(release['installerHost']['released'])
-        self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32'])
+        self.assertIn('a node', release['installerHost']['note'])
+        self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32', '203.0.113.99/32'])
         self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'])
 
     def test_release_measures_again_and_keeps_the_host_a_node_moved_to(self):
@@ -424,7 +470,10 @@ class InstallerHostTests(Base):
         self.assertFalse(release['installerHost']['released'])
         self.assertEqual(release['nodes']['worker-1'], HOST)
         self.assertIn('198.51.100.7/32', self.allowlist())
-        self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'])
+        # worker-1's old address, which up added, is gone with the move.
+        self.assertNotIn('203.0.113.11/32', self.allowlist())
+        self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'] * 2)
+        self.assertEqual(set(release['verification'].values()), {'401'})
 
     def test_release_and_admission_are_configurable(self):
         session, cluster, _, _ = self.admit(releaseInstallerHost=False)
@@ -493,20 +542,24 @@ class PreflightTests(Base):
 
 
 class DriftTests(Base):
-    def status(self, nodes, forced=None):
-        config = self.config()
+    def status(self, nodes, forced=None, **block):
+        config = self.config(**block)
         kube = FakeKube(self.caddy, nodes, forced=forced)
         return bridge.status(self.cluster(config, kube), config, UID), kube
 
     def test_restart_drift_is_reported_with_observed_and_allowed(self):
         self.env.write_text(ENV.replace('203.0.113.99/32', '75.126.251.6/32 203.0.113.10/32'))
         self.caddy.load()
-        report, kube = self.status({'worker-0': '169.62.143.19', 'worker-1': '203.0.113.10'})
+        report, kube = self.status({'worker-0': '169.62.143.19', 'worker-1': '203.0.113.10'}, allowlist='exact')
         self.assertEqual(report['reason'], bridge.DRIFT)
         self.assertEqual(report['observed'], ['169.62.143.19/32', '203.0.113.10/32'])
         self.assertEqual(report['allowed'], ['75.126.251.6/32', '203.0.113.10/32'])
         self.assertEqual(report['missing'], ['169.62.143.19/32'])
         self.assertEqual(report['stale'], ['75.126.251.6/32'])
+        # merge: an entry up never added is reported as kept, not stale.
+        merged, _ = self.status({'worker-0': '169.62.143.19', 'worker-1': '203.0.113.10'})
+        self.assertEqual(merged['keptForeign'], ['75.126.251.6/32'])
+        self.assertNotIn('stale', merged)
         self.assertEqual(report['verification'], {'worker-0': '403', 'worker-1': '401'})
         self.assertTrue(any(p.startswith(bridge.DRIFT) for p in report['problems']))
         self.assertTrue(any(p.startswith(bridge.REFUSED) for p in report['problems']))
@@ -543,6 +596,247 @@ class DriftTests(Base):
         self.caddy.load()
         report, _ = self.status({'worker-0': '203.0.113.10', 'worker-1': None})
         self.assertTrue(any(p.startswith(bridge.INCOMPLETE) for p in report['problems']))
+
+
+class NamespaceRaceTests(Base):
+    def test_pods_wait_for_the_service_account_and_the_uid_range(self):
+        config = self.config()
+        kube = FakeKube(self.caddy, self.NODES, settle_polls=3)
+        with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+            session = bridge.prepare(config, FakeHost(self.caddy))
+        report = session.admit(self.cluster(config, kube), UID)
+        self.assertEqual(report['nodes'], self.NODES)
+        self.assertEqual(kube.refused, 0)  # no pod was created before the namespace was ready
+        self.assertGreaterEqual(kube.now, 3 * bridge.NAMESPACE_POLL_SECONDS)
+
+    def test_a_namespace_that_never_settles_stops_with_a_reason_and_is_deleted(self):
+        config = self.config()
+        kube = FakeKube(self.caddy, self.NODES, settle_polls=10 ** 6)
+        with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+            session = bridge.prepare(config, FakeHost(self.caddy))
+        with self.assertRaisesRegex(ValueError, bridge.UID_RANGE_ANNOTATION + ' annotation after 60 s'):
+            session.admit(self.cluster(config, kube), UID)
+        self.assertEqual(kube.namespaces, {})
+        self.assertEqual([i for i in kube.created if i['kind'] == 'Pod'], [])
+        self.assertEqual(self.env.read_text(), ENV)
+
+    def test_transient_admission_refusals_are_retried_with_backoff(self):
+        config = self.config()
+        refusals = ['Error from server (Forbidden): pods "egress-probe" is forbidden: error looking up service account '
+                    'x/default: serviceaccount "default" not found',
+                    'Error from server (Forbidden): pods "egress-probe" is forbidden: unable to validate against any '
+                    'security context constraint: []']
+        kube = FakeKube(self.caddy, self.NODES, create_errors=refusals)
+        with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+            session = bridge.prepare(config, FakeHost(self.caddy))
+        report = session.admit(self.cluster(config, kube), UID)
+        self.assertEqual(report['nodes'], self.NODES)
+        self.assertGreaterEqual(kube.now, bridge.CREATE_BACKOFF_SECONDS * 3)
+
+    def test_a_lasting_or_permanent_refusal_stops(self):
+        config = self.config()
+        lasting = ['pods is forbidden: unable to validate against any security context constraint'] * bridge.CREATE_ATTEMPTS
+        for errors, expected in ((lasting, 'after 5 attempts'), (['admission webhook denied the request'], 'webhook denied')):
+            kube = FakeKube(self.caddy, self.NODES, create_errors=errors)
+            with self.subTest(expected):
+                with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+                    session = bridge.prepare(config, FakeHost(self.caddy))
+                with self.assertRaisesRegex(ValueError, 'Cannot create the probe pod .*' + expected):
+                    session.admit(self.cluster(config, kube), UID)
+                self.assertEqual(kube.namespaces, {})
+                self.assertEqual(self.env.read_text(), ENV)
+
+
+class MultiConsumerTests(Base):
+    OTHER = '0f0e0d0c-0000-4000-8000-0000000000b2'
+
+    def test_two_clusters_keep_each_others_entries_and_foreign_ones(self):
+        session, cluster, _, _ = self.admit(admitInstallerHost=False)
+        session.admit(cluster, UID)
+        session, cluster, _, _ = self.admit(nodes={'b-0': '192.0.2.50'}, admitInstallerHost=False)
+        session.admit(cluster, self.OTHER)
+        self.assertEqual(self.allowlist(), ['192.0.2.50/32', '203.0.113.10/32', '203.0.113.11/32', '203.0.113.99/32'])
+        # The first cluster's worker-1 moves: only its own old entry goes.
+        moved = dict(self.NODES, **{'worker-1': '203.0.113.12'})
+        session, cluster, _, _ = self.admit(nodes=moved, admitInstallerHost=False)
+        report = session.admit(cluster, UID)
+        self.assertEqual(self.allowlist(), ['192.0.2.50/32', '203.0.113.10/32', '203.0.113.12/32', '203.0.113.99/32'])
+        self.assertEqual(report['allowlist']['removed'], ['203.0.113.11/32'])
+        self.assertEqual(report['before']['stale'], ['203.0.113.11/32'])
+        self.assertEqual(report['before']['keptForeign'], ['192.0.2.50/32', '203.0.113.99/32'])
+        state = bridge.read_state(self.env.read_text())
+        self.assertEqual(state[self.OTHER]['entries'], ['192.0.2.50/32'])
+
+    def test_exact_mode_owns_the_whole_value(self):
+        session, cluster, _, _ = self.admit(nodes={'b-0': '192.0.2.50'}, admitInstallerHost=False)
+        session.admit(cluster, self.OTHER)
+        session, cluster, _, _ = self.admit(admitInstallerHost=False, allowlist='exact')
+        report = session.admit(cluster, UID)
+        self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32'])
+        self.assertEqual(report['allowlist']['removed'], ['192.0.2.50/32', '203.0.113.99/32'])
+        self.assertEqual(list(bridge.read_state(self.env.read_text())), [UID])
+
+    def test_release_never_removes_a_host_address_up_did_not_add(self):
+        self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.99/32 ' + HOST + '/32'))
+        self.caddy.load()
+        session, cluster, _, host = self.admit()
+        session.admit(cluster, UID)
+        self.assertNotIn(HOST + '/32', bridge.read_state(self.env.read_text())[UID]['entries'])
+        release = session.release(cluster, UID)
+        self.assertFalse(release['installerHost']['released'])
+        self.assertIn('up did not add it', release['installerHost']['note'])
+        self.assertIn(HOST + '/32', self.allowlist())
+
+    def test_an_entry_removed_by_hand_is_not_restored_for_another_cluster(self):
+        session, cluster, _, _ = self.admit(nodes={'b-0': '192.0.2.50'}, admitInstallerHost=False)
+        session.admit(cluster, self.OTHER)
+        text = self.env.read_text()
+        self.env.write_text(text.replace(' 192.0.2.50/32', '').replace('192.0.2.50/32 ', ''))
+        session, cluster, _, _ = self.admit(admitInstallerHost=False)
+        session.admit(cluster, UID)
+        self.assertNotIn('192.0.2.50/32', self.allowlist())
+
+    def test_a_damaged_state_line_keeps_every_entry(self):
+        self.env.write_text(bridge.STATE_PREFIX + '{not json\n' + ENV)
+        self.assertEqual(bridge.read_state(self.env.read_text()), {})
+        session, cluster, _, _ = self.admit(admitInstallerHost=False)
+        session.admit(cluster, UID)
+        self.assertIn('203.0.113.99/32', self.allowlist())
+        self.assertEqual(sum(line.startswith(bridge.STATE_PREFIX) for line in self.env.read_text().splitlines()), 1)
+
+
+class SkippedNodeTests(Base):
+    def test_a_skipped_node_keeps_its_last_measured_address(self):
+        session, cluster, kube, _ = self.admit(admitInstallerHost=False)
+        session.admit(cluster, UID)
+        config = self.config(admitInstallerHost=False)
+        kube = FakeKube(self.caddy, {'worker-0': '203.0.113.20', 'worker-1': '203.0.113.11', 'worker-2': '203.0.113.20',
+                                     'worker-3': '203.0.113.30'})
+        kube.nodes[1]['spec'] = {'unschedulable': True}
+        kube.nodes[3]['spec'] = {'taints': [{'key': 'node.kubernetes.io/not-ready', 'effect': 'NoExecute'}]}
+        with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+            session = bridge.prepare(config, FakeHost(self.caddy))
+        report = session.admit(self.cluster(config, kube), UID)
+        self.assertEqual(sorted(p['spec']['nodeName'] for p in kube.created if p['kind'] == 'Pod'
+                                and p['metadata']['name'].endswith(('-0', '-1'))), ['worker-0', 'worker-0', 'worker-2',
+                                                                                    'worker-2'])
+        self.assertEqual(report['skippedNodes']['worker-1']['kept'], '203.0.113.11/32')
+        self.assertIsNone(report['skippedNodes']['worker-3']['kept'])
+        self.assertIn('never measured', report['skippedNodes']['worker-3']['note'])
+        # The old worker-0 address goes; the cordoned node's stays.
+        self.assertEqual(self.allowlist(), ['203.0.113.11/32', '203.0.113.20/32', '203.0.113.99/32'])
+        self.assertEqual(bridge.read_state(self.env.read_text())[UID]['nodes'],
+                         {'worker-0': '203.0.113.20/32', 'worker-1': '203.0.113.11/32', 'worker-2': '203.0.113.20/32'})
+        status = bridge.status(self.cluster(config, kube), config, UID)
+        self.assertEqual(status['skippedNodes'], {'worker-1': {'kept': '203.0.113.11/32'}, 'worker-3': {'kept': None}})
+        self.assertNotIn('stale', status)
+
+
+class ReleaseBestEffortTests(Base):
+    def test_a_failed_release_check_keeps_the_host_admitted_and_warns(self):
+        session, cluster, kube, host = self.admit()
+        session.admit(cluster, UID)
+        admitted = self.env.read_text()
+        kube.forced['worker-1'] = '502'
+        release = session.release(cluster, UID)
+        self.assertEqual(release['warning'], bridge.RELEASE_INCOMPLETE)
+        self.assertIn(bridge.UNAVAILABLE, release['detail'])
+        self.assertEqual(release['installerHost'], {'address': HOST + '/32', 'released': False})
+        self.assertIn('rerun ./install.sh openshift up', release['remedy'])
+        # The previous file is back and active: the host stays admitted.
+        self.assertEqual(self.env.read_text(), admitted)
+        self.assertIn(HOST + '/32', self.caddy.allowed)
+        self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'] * 3)
+        self.assertFalse(Path(str(self.env) + bridge.PENDING_SUFFIX).exists())
+        self.assertEqual(kube.namespaces, {})
+
+    def test_a_failed_release_measurement_is_a_warning(self):
+        session, cluster, kube, host = self.admit()
+        session.admit(cluster, UID)
+        kube.egress['worker-1'] = None
+        release = session.release(cluster, UID)
+        self.assertEqual(release['warning'], bridge.RELEASE_INCOMPLETE)
+        self.assertIn(bridge.INCOMPLETE, release['detail'])
+        self.assertIn(HOST + '/32', self.allowlist())
+        self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'])
+
+
+class UpstreamCodeTests(Base):
+    def test_a_502_is_upstream_unavailable_not_refused(self):
+        config = self.config()
+        kube = FakeKube(self.caddy, self.NODES, forced={'worker-0': '502'})
+        with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+            session = bridge.prepare(config, FakeHost(self.caddy))
+        with self.assertRaisesRegex(ValueError, bridge.UNAVAILABLE + '.*worker-0 502') as caught:
+            session.admit(self.cluster(config, kube), UID)
+        self.assertNotIn(bridge.REFUSED, str(caught.exception))
+        self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.10/32 203.0.113.11/32'))
+        self.caddy.load()
+        report = bridge.status(self.cluster(config, FakeKube(self.caddy, self.NODES, forced={'worker-0': '502'})), config, UID)
+        self.assertEqual([p.split(':')[0] for p in report['problems']], [bridge.UNAVAILABLE])
+
+    def test_classify(self):
+        self.assertEqual(bridge.classify({'a': '401', 'b': '403', 'c': '000', 'd': '502'}), (['b'], ['c', 'd']))
+
+
+class FileSafetyTests(Base):
+    def test_a_linked_env_file_stays_a_link_and_its_siblings_sit_beside_the_target(self):
+        target = self.dir / 'real'
+        target.mkdir()
+        real = target / 'caddy.env'
+        os.replace(self.env, real)
+        os.symlink(real, self.env)
+        session, cluster, _, _ = self.admit()
+        report = session.admit(cluster, UID)
+        self.assertTrue(os.path.islink(self.env))
+        self.assertEqual(report['backup'], str(real) + bridge.BACKUP_SUFFIX)
+        self.assertTrue((target / ('.caddy.env' + bridge.LOCK_SUFFIX)).exists())
+        self.assertIn('203.0.113.10/32', bridge.read_env(real)[1])
+
+    def test_concurrent_runs_wait_for_the_lock_and_give_up_after_the_bound(self):
+        import fcntl
+        lock = self.dir / ('.caddy.env' + bridge.LOCK_SUFFIX)
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        now = [0.0]
+        with self.assertRaisesRegex(ValueError, 'Another run holds'):
+            with bridge.env_lock(str(self.env), clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                 seconds=5):
+                pass
+        self.assertGreaterEqual(now[0], 5)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        with bridge.env_lock(str(self.env)):
+            pass
+
+    def test_a_linked_lock_file_is_refused(self):
+        os.symlink(self.dir / 'elsewhere', self.dir / ('.caddy.env' + bridge.LOCK_SUFFIX))
+        with self.assertRaisesRegex(ValueError, 'must not be a link'):
+            with bridge.env_lock(str(self.env)):
+                pass
+        self.assertFalse((self.dir / 'elsewhere').exists())
+
+    def test_the_selinux_label_is_copied_best_effort(self):
+        labels = []
+        with patch.object(bridge.os, 'getxattr', lambda path, name: b'system_u:object_r:etc_t:s0'), \
+                patch.object(bridge.os, 'setxattr', lambda fd, name, value: labels.append((name, value))):
+            session, cluster, _, _ = self.admit()
+            session.admit(cluster, UID)
+        self.assertIn(('security.selinux', b'system_u:object_r:etc_t:s0'), labels)
+
+        def unsupported(*a):
+            raise OSError(errno.ENOTSUP, 'not supported')
+
+        with patch.object(bridge.os, 'getxattr', unsupported):
+            bridge.write_env(str(self.env), self.env.read_text(), self.env.read_text() + '# x\n')
+        self.assertTrue(self.env.read_text().endswith('# x\n'))
+
+    def test_the_default_probe_image_is_pinned_by_digest(self):
+        self.assertRegex(bridge.DEFAULTS['probeImage'], r'@sha256:[0-9a-f]{64}$')
+        session, cluster, kube, _ = self.admit()
+        session.admit(cluster, UID)
+        self.assertEqual({p['spec']['containers'][0]['image'] for p in kube.created if p['kind'] == 'Pod'},
+                         {bridge.PROBE_IMAGE})
 
 
 class ConfigTests(up_tests.Base):
@@ -659,6 +953,21 @@ class UpHookTests(up_tests.Base):
         report = json.loads(out)
         self.assertEqual(report['modelBridge'], {'changed': True})
         self.assertEqual(report['modelBridgeRelease'], {'installerHost': {'released': True}})
+
+    def test_a_failed_release_is_a_warning_not_a_failed_up(self):
+        class Incomplete(FakeBridge):
+            def release(self, cluster, cluster_uid):
+                return {'warning': bridge.RELEASE_INCOMPLETE, 'installerHost': {'address': '198.51.100.7/32', 'released': False},
+                        'detail': bridge.UNAVAILABLE + ': worker-0 502', 'remedy': 'rerun ./install.sh openshift up'}
+
+        with patch.object(up.bridge_egress, 'prepare', lambda config: Incomplete([])):
+            code, out = self.main(['up', '--config', str(self.write(modelBridge={'mode': 'local-caddy'}))], ready_cluster())
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual(report['modelBridgeRelease']['warning'], bridge.RELEASE_INCOMPLETE)
+        self.assertEqual(len(report['warnings']), 1)
+        self.assertTrue(report['warnings'][0].startswith(bridge.RELEASE_INCOMPLETE + ': '))
+        self.assertIn('rerun ./install.sh openshift up', report['warnings'][0])
 
     def test_a_failed_admission_stops_before_the_installer(self):
         installer = up_tests.Installer()

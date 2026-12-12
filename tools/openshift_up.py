@@ -1872,7 +1872,13 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         report['productionBootstrap'] = production_bootstrap(config, bootstrapper)
     report['console'] = console_report(cluster, config)
     if bridge is not None:
-        report['modelBridgeRelease'] = bridge.release(cluster, cluster_uid)
+        # Best effort: the installation is complete; a failed release keeps
+        # the installer host admitted and is a warning, not a failed up.
+        release = report['modelBridgeRelease'] = bridge.release(cluster, cluster_uid)
+        if release and release.get('warning'):
+            warning = release['warning'] + ': ' + release['detail'] + ' (' + release['remedy'] + ')'
+            report.setdefault('warnings', []).append(warning)
+            print('WARNING: ' + warning, file=sys.stderr, flush=True)
     if 'production' in config:
         found = production_routes(cluster, config) if production_exposure(config) == 'route' else ([], [], [])
         report['production'] = dict({'exposure': production_exposure(config), 'roleVars': production_role_vars(config)},

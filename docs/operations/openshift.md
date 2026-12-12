@@ -94,10 +94,12 @@ running on the installer host itself, the optional `modelBridge` block
 allowlist matched to the cluster. Before the installer, up measures each
 schedulable node's public egress with one short-lived pod per node, in a
 temporary namespace it creates and deletes as the configured administrator.
-It then admits exactly those addresses, plus the installer host while it
-installs. It rewrites the environment file only when the set changed,
-restarts Caddy, and checks from every node that `/v1/models` answers 401 and
-not 403. After a successful install it removes the host address again.
+It then admits those addresses, plus the installer host while it installs,
+and by default keeps the entries it did not add (another cluster's, an
+operator's). It rewrites the environment file under a lock only when it
+changed, restarts Caddy, and checks from every node that `/v1/models`
+answers 401 and not 403. After a successful install it removes the host
+address again, best effort: a failure there is a warning, not a failed up.
 `status` reports `model-bridge-egress-drift` when node addresses changed,
 for example after a cluster restart. This needs root on the installer host
 and a cluster without an `EgressIP`. Where an `EgressIP` is available, it

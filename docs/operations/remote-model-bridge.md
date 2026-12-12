@@ -317,10 +317,11 @@ unless the configuration names it:
 
 The defaults are `envFile: /etc/ai-sdlc-remote-caddy/caddy.env`,
 `service: ai-sdlc-remote-caddy`, `admitInstallerHost: true`,
-`releaseInstallerHost: true`, `additionalCIDRs: []`,
-`egressEchoURL: https://api.ipify.org`,
-`probeImage: registry.access.redhat.com/ubi9/ubi-minimal` and
-`probeSeconds: 180`. With the block, `up`:
+`releaseInstallerHost: true`, `additionalCIDRs: []`, `allowlist: merge`,
+`egressEchoURL: https://api.ipify.org`, `probeSeconds: 180` and
+`probeImage`: `registry.access.redhat.com/ubi9/ubi-minimal` 9.9 pinned by
+digest (`@sha256:969c614c…`; it has `/bin/sh` and `curl`). With the block,
+`up`:
 
 1. Before any change, checks that the environment file is readable and
    writable, that the unit is loaded, and that `install.modelUpstream` is the
@@ -330,41 +331,87 @@ The defaults are `envFile: /etc/ai-sdlc-remote-caddy/caddy.env`,
    (administrator) identity. It creates a temporary namespace of its own,
    `ai-sdlc-egress-probe-<id>` and labelled as up's, so a concurrent
    `status` never deletes its pods. It also removes owned probe namespaces
-   that an interrupted run left behind more than an hour ago. Then it starts
-   one short-lived pod
-   on each schedulable node, pinned with `nodeName`. Each pod reads that
-   node's egress address from `egressEchoURL`. The pods require
-   `restricted-v2` through `openshift.io/required-scc` (OpenShift 4.14 or
-   later): non-root with no fixed UID, every capability dropped,
-   `RuntimeDefault` seccomp and a read-only root. Every node must
-   answer within `probeSeconds`. Otherwise up stops with
-   `model-bridge-egress-incomplete` and leaves the file as it was, the same
-   rule as the loop above.
-3. Sets `CLUSTER_EGRESS` to exactly the measured `/32` addresses, plus
-   `additionalCIDRs`, plus the installer host while up installs. Any other
-   entry is removed. When that set differs from the file's, up rewrites the
-   file atomically. Other lines, the file mode and the owner are kept, and
-   the previous file is kept as `caddy.env.ai-sdlc-up.bak`. It then runs
+   that an interrupted run left behind more than an hour ago. A fresh
+   namespace gets its `default` ServiceAccount and its SCC UID range
+   (`openshift.io/sa.scc.uid-range`) from controllers a moment after it is
+   created, and admission refuses a pod created before then. So up waits up
+   to 60 seconds for both, and creates a pod again (up to 5 times, with
+   backoff) when admission still refuses it for one of those reasons. Then
+   it starts one short-lived pod on each schedulable node, pinned with
+   `nodeName`. Each pod reads that node's egress address from
+   `egressEchoURL`. The pods require `restricted-v2` through
+   `openshift.io/required-scc` (OpenShift 4.14 or later): non-root with no
+   fixed UID, every capability dropped, `RuntimeDefault` seccomp and a
+   read-only root. Every node must answer within `probeSeconds`. Otherwise
+   up stops with `model-bridge-egress-incomplete` and leaves the file as it
+   was, the same rule as the loop above.
+3. Updates `CLUSTER_EGRESS` under an exclusive lock
+   (`.caddy.env.ai-sdlc-up.lock` beside the file), so two concurrent runs
+   never lose each other's entries. This cluster's entries become the
+   measured `/32` addresses, plus `additionalCIDRs`, plus the installer host
+   while up installs. A node that exists but is cordoned, tainted or
+   NotReady cannot be measured: it keeps the address recorded when it was
+   last measured, and the report lists it under `skippedNodes` (`kept: null`
+   when it was never measured; rerun up once it is schedulable).
+   - With `allowlist: merge` (the default), up replaces only the entries it
+     added for this cluster. A comment line just above `CLUSTER_EGRESS`
+     (`# ai-sdlc-up managed CLUSTER_EGRESS entries (do not edit): {...}`)
+     records them per cluster identity, together with each node's last
+     address. Entries up did not add, such as another cluster's or an
+     address you added by hand, stay, and the report lists them as
+     `keptForeign`. An entry that was already in the file before up needed
+     it stays yours: up never removes it. Merge is the default because the
+     bridge often serves more than one client (a second cluster, a kind
+     evaluation, a test address), and a run for one cluster must not cut
+     the others off. Its cost is that up never removes an old address it
+     did not add itself.
+   - With `allowlist: exact`, the value becomes exactly this cluster's
+     entries. Every other entry, and every other cluster's record, is
+     removed. Use it when this cluster is the bridge's only client.
+
+   The comment line and the value change in one atomic replace, so they
+   never disagree. A damaged comment line counts as empty, which only ever
+   keeps entries. When the file's content changes, up writes a temporary
+   file beside it with the same mode, owner and SELinux label (copied when
+   SELinux is present), syncs it, renames it over the file and syncs the
+   directory. The previous file is kept as `caddy.env.ai-sdlc-up.bak`. A
+   replace rather than an in-place write means a reader never sees half a
+   file. When `envFile` is a symbolic link, up writes its target and keeps
+   the link; the backup, the lock and the pending marker sit beside the
+   target. When the `CLUSTER_EGRESS` set changed, it runs
    `systemctl restart ai-sdlc-remote-caddy` and waits until the unit is
-   active. When the set is already right, nothing is written or restarted.
-   A marker file (`caddy.env.ai-sdlc-up.pending`) exists from just before
-   the write until the restart succeeds. If a run stops in between, the next
-   run restarts the unit even though the file already holds the set.
+   active. A change to the comment line alone needs no restart, and when
+   nothing changed nothing is written. A marker file
+   (`caddy.env.ai-sdlc-up.pending`) exists from just before the write until
+   the restart succeeds. If a run stops in between, the next run restarts
+   the unit even though the file already holds the set.
 4. Checks from every node, again with probe pods, that
    `GET <upstream>/v1/models` answers 401: admitted, token required. The
-   probe sends no credential and never reads the token file. A 403 stops up
-   with `model-bridge-egress-refused`. Then up deletes the namespace.
+   probe sends no credential and never reads the token file. After a few
+   rounds, further apart each time, a 403 stops up with
+   `model-bridge-egress-refused`. Any other code (`000` unreachable, `502`
+   the model service down behind Caddy) stops it with
+   `model-bridge-upstream-unavailable`: the allowlist is right, so check the
+   model service. Then up deletes the namespace.
 5. After a successful installer run, measures every node again. It then
-   removes the installer host address, unless a node (now) or
-   `additionalCIDRs` leaves through the same address. It restarts Caddy and repeats the 401 check. A failed up keeps
-   the host admitted for the rerun.
+   removes the installer host address when up added it and no node (now),
+   `additionalCIDRs`, other cluster or foreign entry needs it. When the set
+   changed, it restarts Caddy and repeats the 401 check. This step is best
+   effort: the installation is already complete, so a failure here
+   (measurement, restart or check) puts the previous file back, keeps the
+   host admitted, and becomes the `model-bridge-release-incomplete` warning
+   in `warnings` and `modelBridgeRelease` with its remedy, not a failed up.
+   Rerun `up` to remove the address, or remove it by hand. A failed up also
+   keeps the host admitted for the rerun.
 
 `./install.sh openshift status` takes the same measurement, but only reads
 the file. It reports `model-bridge-egress-drift` with the `observed` node
-addresses, the `allowed` entries, the `missing` ones (refused with 403) and
-the `stale` ones. A missing address makes the installation not ready. This
-is how a cluster restart that brings new node addresses shows up. Rerun
-`up` to correct it.
+addresses, the `allowed` entries, the `missing` ones (refused with 403), the
+`stale` ones that up would remove, and the `keptForeign` ones it keeps. A
+missing address makes the installation not ready. So do a 403
+(`model-bridge-egress-refused`) and any other code than 401
+(`model-bridge-upstream-unavailable`) from a node. This is how a cluster
+restart that brings new node addresses shows up. Rerun `up` to correct it.
 
 Limits:
 
@@ -380,6 +427,8 @@ Limits:
   restricted network, set both to reachable equivalents.
 - Probes run when `up` or `status` runs. Between runs, a changed address
   still shows up only as 403s in Caddy's access log.
+- A cordoned, tainted or NotReady node keeps its last measured address,
+  which may no longer be its egress. Rerun `up` once it is schedulable again.
 
 ## 8. TLS front end: Caddy
 

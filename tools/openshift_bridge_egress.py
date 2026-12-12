@@ -16,18 +16,27 @@ restart) otherwise turns into 403 answers and crash-looping gateways.
    egressEchoURL (./install.sh local probes the upstream from this host);
 2. after the operators, before the installer, as the configured (admin)
    identity (admit): one short-lived pod per schedulable node, pinned with
-   nodeName in a temporary namespace up owns (ai-sdlc-egress-probe-<run id>), reads
-   the node's public egress address from egressEchoURL. Every node must
-   answer: a partial measurement never becomes the allowlist. CLUSTER_EGRESS
-   becomes exactly the measured addresses, additionalCIDRs and (while up
-   installs) the installer host; the file is rewritten atomically only when
-   that set changed (other lines, mode and owner kept, the previous file
-   kept as a backup), the unit restarted and waited for, and the same pods
-   then check from every node that GET <upstream>/v1/models answers 401
-   (admitted, token required), never 403;
-3. after a successful installer run (release): the installer host address is
-   removed again when only the installation needed it (releaseInstallerHost),
-   and the 401 check repeated.
+   nodeName in a temporary namespace up owns (ai-sdlc-egress-probe-<run id>,
+   used once its default ServiceAccount and SCC UID range exist; a pod refused
+   by admission meanwhile is created again), reads the node's public egress
+   address from egressEchoURL. Every node must answer: a partial measurement
+   never becomes the allowlist. Under a lock beside the environment file,
+   this cluster's entries in CLUSTER_EGRESS become the measured addresses,
+   the last measured address of each cordoned, tainted or NotReady node,
+   additionalCIDRs and (while up installs) the installer host. With
+   allowlist: merge (the default) entries up did not add (another cluster's,
+   an operator's) are kept, which a comment line of the file records per
+   cluster; exact makes the value exactly this cluster's entries. The file is
+   rewritten atomically only when it changes (other lines, mode, owner and
+   SELinux label kept, the previous file kept as a backup), the unit
+   restarted and waited for when the set changed, and the same pods then
+   check from every node that GET <upstream>/v1/models answers 401
+   (admitted, token required): 403 is refused, another code means the model
+   service is unavailable;
+3. after a successful installer run (release, best effort): the installer
+   host address is removed again when up added it and nothing else needs it
+   (releaseInstallerHost), and the 401 check repeated; a failure keeps the
+   host admitted and becomes a warning, never a failed up.
 
 status measures the same way (the temporary namespace is created and deleted;
 the environment file is only read) and reports model-bridge-egress-drift with
@@ -55,10 +64,15 @@ import install
 import install_model_probe
 
 MODE = 'local-caddy'
+# ubi9/ubi-minimal 9.9 (multi-architecture index; it ships /bin/sh and curl),
+# pinned so every node runs the same reviewed image.
+PROBE_IMAGE = ('registry.access.redhat.com/ubi9/ubi-minimal@sha256:'
+               '969c614c9128a36df6652a1b2a4e8cd20f3bb8ee0e95b4a2942389d374e82d74')
 DEFAULTS = {'envFile': '/etc/ai-sdlc-remote-caddy/caddy.env', 'service': 'ai-sdlc-remote-caddy',
             'admitInstallerHost': True, 'releaseInstallerHost': True, 'additionalCIDRs': [],
-            'egressEchoURL': 'https://api.ipify.org',
-            'probeImage': 'registry.access.redhat.com/ubi9/ubi-minimal', 'probeSeconds': 180}
+            'allowlist': 'merge', 'egressEchoURL': 'https://api.ipify.org',
+            'probeImage': PROBE_IMAGE, 'probeSeconds': 180}
+ALLOWLIST_MODES = ('merge', 'exact')
 FIELDS = ('mode',) + tuple(DEFAULTS)
 VARIABLE = 'CLUSTER_EGRESS'
 # One namespace per probe session (prefix + run id), so a concurrent up and
@@ -73,14 +87,35 @@ NODE_ANNOTATION = 'ai-sdlc.io/egress-probe-node'
 REQUIRED_SCC_ANNOTATION = 'openshift.io/required-scc'
 REQUIRED_SCC = 'restricted-v2'
 BACKUP_SUFFIX = '.ai-sdlc-up.bak'
+LOCK_SUFFIX = '.ai-sdlc-up.lock'
+# The comment line of the environment file that records, per cluster, the
+# CLUSTER_EGRESS entries up added (and each node's last measured address).
+# It sits in the same file as the allowlist, so both change in one atomic
+# replace and can never disagree.
+STATE_PREFIX = '# ai-sdlc-up managed CLUSTER_EGRESS entries (do not edit): '
+UID_RANGE_ANNOTATION = 'openshift.io/sa.scc.uid-range'
 DRIFT = 'model-bridge-egress-drift'
 INCOMPLETE = 'model-bridge-egress-incomplete'
 REFUSED = 'model-bridge-egress-refused'
+UNAVAILABLE = 'model-bridge-upstream-unavailable'
+RELEASE_INCOMPLETE = 'model-bridge-release-incomplete'
 ADMITTED_CODE = '401'
+REFUSED_CODES = ('403',)
 CURL_SECONDS = 15
 SERVICE_SECONDS = 60
-VERIFY_ATTEMPTS = 3
+VERIFY_ATTEMPTS = 4
 POLL_SECONDS = 5
+# A fresh namespace gets its default ServiceAccount and its SCC UID range from
+# controllers, moments after it is created; a pod created before then is
+# refused by admission.
+NAMESPACE_SECONDS = 60
+NAMESPACE_POLL_SECONDS = 2
+CREATE_ATTEMPTS = 5
+CREATE_BACKOFF_SECONDS = 2
+TRANSIENT_ADMISSION = ('serviceaccount "default" not found', 'error looking up service account',
+                       'unable to validate against any security context constraint',
+                       'no api token found for service account')  # matched lower-cased
+LOCK_SECONDS = 900
 MAX_ADDITIONAL = 32
 MAX_ENV_BYTES = 65536
 EGRESS_IP = 'egressips.k8s.ovn.org'
@@ -128,6 +163,8 @@ def validate(config):
     for key, valid in checks:
         if key in block and not (isinstance(block[key], str) and valid(block[key])):
             raise ValueError('modelBridge.' + key + ' is invalid')
+    if block.get('allowlist', 'merge') not in ALLOWLIST_MODES:
+        raise ValueError('modelBridge.allowlist must be merge or exact')
     seconds = block.get('probeSeconds', DEFAULTS['probeSeconds'])
     if type(seconds) is not int or not 30 <= seconds <= 900:
         raise ValueError('modelBridge.probeSeconds must be an integer from 30 to 900')
@@ -178,9 +215,10 @@ def plan_steps(config, when):
             return []
         return [{'step': 'model-bridge-release-host', 'identity': 'admin',
                  'run': 'after a successful installer run: remove the installer host address from ' + VARIABLE
-                        + ' unless a node or additionalCIDRs needs it, restart ' + bridge['service']
-                        + ', then repeat the 401 check from every node',
-                 'note': 'a failed up keeps the host admitted; the next successful up removes it'}]
+                        + ' when up added it and no node, additionalCIDRs, other cluster or foreign entry needs it, '
+                        'restart ' + bridge['service'] + ', then repeat the 401 check from every node',
+                 'note': 'best effort: a failure here keeps the host admitted, is reported as ' + RELEASE_INCOMPLETE
+                         + ' and does not fail up; a failed up keeps the host admitted; the next successful up removes it'}]
     return [{'step': 'model-bridge-egress', 'identity': 'admin',
              'preflight': 'before any change: ' + bridge['envFile'] + ' readable and writable (root), unit '
                           + bridge['service'] + ' loaded, install.modelUpstream HTTPS'
@@ -194,13 +232,18 @@ def plan_steps(config, when):
                          'timeoutSeconds': bridge['probeSeconds'],
                          'refusedWhen': 'any node gives no address (a partial measurement never becomes the '
                                         'allowlist), or an EgressIP exists (measure its addresses instead)'},
-             'allowlist': {'file': bridge['envFile'], 'variable': VARIABLE,
+             'allowlist': {'file': bridge['envFile'], 'variable': VARIABLE, 'mode': bridge['allowlist'],
                            'value': 'the measured node addresses (/32), additionalCIDRs'
-                                    + (' and the installer host (while up installs)' if bridge['admitInstallerHost'] else ''),
-                           'rewriteWhen': 'the set differs (atomic; other lines, mode and owner kept; previous file '
-                                          'kept as ' + bridge['envFile'] + BACKUP_SUFFIX + ')',
+                                    + (' and the installer host (while up installs)' if bridge['admitInstallerHost'] else '')
+                                    + ('; entries up did not add (another cluster, an operator) are kept'
+                                       if bridge['allowlist'] == 'merge' else '; every other entry is removed'),
+                           'skippedNodes': 'cordoned, tainted or NotReady nodes keep their last measured address',
+                           'rewriteWhen': 'the set differs (atomic, under a lock; other lines, mode, owner and SELinux '
+                                          'label kept; previous file kept beside the resolved file as *'
+                                          + BACKUP_SUFFIX + ')',
                            'then': 'systemctl restart ' + bridge['service'] + ', waited until active'},
-             'verify': 'from every node, GET MODEL_UPSTREAM/v1/models with no credential answers 401 (403: refused)',
+             'verify': 'from every node, GET MODEL_UPSTREAM/v1/models with no credential answers 401 (403: '
+                       + REFUSED + '; another code: ' + UNAVAILABLE + ')',
              'drift': DRIFT + ' is reported (observed against allowed) before it is corrected'}]
 
 
@@ -268,7 +311,8 @@ _ASSIGNMENT = re.compile(r'^(\s*)' + VARIABLE + r'=(.*?)\s*$')
 
 def read_env(path):
     """(text, the CLUSTER_EGRESS networks or None when the line is absent).
-    Only that line is interpreted; the file is never printed."""
+    Only that line (and up's own state comment) is interpreted; the file is
+    never printed."""
     with open(path, 'rb') as source:
         raw = source.read(MAX_ENV_BYTES + 1)
     if len(raw) > MAX_ENV_BYTES:
@@ -293,36 +337,150 @@ def read_env(path):
     return text, networks
 
 
-def render_env(text, networks):
-    """text with CLUSTER_EGRESS set to networks (appended when absent);
-    every other line, and the line ending, unchanged."""
+def _network_list(value):
+    if not isinstance(value, list):
+        return []
+    found = []
+    for entry in value:
+        try:
+            found.append(str(ipaddress.ip_network(entry, strict=False)))
+        except (TypeError, ValueError):
+            continue
+    return sorted(set(found))
+
+
+def read_state(text):
+    """{cluster uid: {'cluster', 'entries', 'nodes'}} from up's state comment.
+    A missing or damaged line reads as empty: every entry then counts as one
+    up did not add, which only ever keeps entries, never removes them."""
+    owners = {}
+    for line in text.splitlines():
+        if not line.startswith(STATE_PREFIX):
+            continue
+        try:
+            document = json.loads(line[len(STATE_PREFIX):])
+        except ValueError:
+            return {}
+        if not isinstance(document, dict) or not isinstance(document.get('owners'), dict):
+            return {}
+        for uid, owner in document['owners'].items():
+            if not (isinstance(uid, str) and isinstance(owner, dict)):
+                continue
+            nodes = owner.get('nodes') if isinstance(owner.get('nodes'), dict) else {}
+            owners[uid] = {'cluster': str(owner.get('cluster', ''))[:253], 'entries': _network_list(owner.get('entries')),
+                           'nodes': {str(n)[:253]: a for n, a in nodes.items() if _network_list([a])}}
+    return owners
+
+
+def _sort_networks(networks):
+    return sorted(set(networks), key=lambda n: (ipaddress.ip_network(n).version, ipaddress.ip_network(n)))
+
+
+def render_env(text, networks, owners=None):
+    """text with CLUSTER_EGRESS set to networks (appended when absent) and,
+    unless owners is None, up's state comment just above it (removed when no
+    owner is left); every other line, and the line ending, unchanged."""
     value = ' '.join(networks)
-    lines = text.splitlines(keepends=True)
+    lines = [line for line in text.splitlines(keepends=True)
+             if owners is None or not line.startswith(STATE_PREFIX)]
+    state = None
+    if owners:
+        state = STATE_PREFIX + json.dumps({'version': 1, 'owners': owners}, sort_keys=True, separators=(',', ':'))
     replaced = False
-    for i, line in enumerate(lines):
+    rendered = []
+    for line in lines:
         body = line.rstrip('\r\n')
         match = _ASSIGNMENT.match(body)
         if match:
             old = match.group(2).strip()
             quote = old[0] if len(old) >= 2 and old[0] == old[-1] and old[0] in '"\'' else ''
-            lines[i] = match.group(1) + VARIABLE + '=' + quote + value + quote + line[len(body):]
+            ending = line[len(body):] or '\n'
+            if state is not None and not replaced:
+                rendered.append(state + ending)
+            line = match.group(1) + VARIABLE + '=' + quote + value + quote + line[len(body):]
             replaced = True
+        rendered.append(line)
     if not replaced:
-        if lines and not lines[-1].endswith('\n'):
-            lines[-1] += '\n'
-        lines.append(VARIABLE + '=' + value + '\n')
-    return ''.join(lines)
+        if rendered and not rendered[-1].endswith('\n'):
+            rendered[-1] += '\n'
+        if state is not None:
+            rendered.append(state + '\n')
+        rendered.append(VARIABLE + '=' + value + '\n')
+    return ''.join(rendered)
 
 
-def _atomic_write(path, data, like):
+def plan_allowlist(current, owners, cluster_uid, cluster_name, desired, nodes, exact):
+    """The new CLUSTER_EGRESS and state for this cluster's desired entries.
+
+    merge (default): only the entries this cluster's up added earlier are
+    replaced; another cluster's entries (recorded under its own uid) and
+    foreign ones (an operator's, another consumer's) are kept. exact: the
+    value becomes exactly desired and the other records are dropped.
+    Returns (networks, owners, summary)."""
+    current = set(current or [])
+    owners = {uid: dict(owner) for uid, owner in owners.items()}
+    previous = set(owners.get(cluster_uid, {}).get('entries', []))
+    others = set()
+    for uid, owner in owners.items():
+        if uid != cluster_uid:
+            # An entry removed by hand stays removed.
+            owner['entries'] = sorted(set(owner['entries']) & current)
+            others |= set(owner['entries'])
+    foreign = current - previous - others
+    desired = set(desired)
+    if exact:
+        final, mine, owners = desired, desired, {}
+    else:
+        # An entry already present before up needed it stays foreign, so a
+        # later run never removes what up did not add.
+        mine = desired - foreign
+        final = desired | others | foreign
+    owners = {uid: owner for uid, owner in owners.items() if owner['entries']}
+    owners[cluster_uid] = {'cluster': cluster_name, 'entries': _sort_networks(mine), 'nodes': dict(sorted(nodes.items()))}
+    summary = {'mode': 'exact' if exact else 'merge'}
+    if current - final:
+        summary['removed'] = _sort_networks(current - final)
+    if final - current:
+        summary['added'] = _sort_networks(final - current)
+    kept = (others | foreign) - desired
+    if kept and not exact:
+        summary['keptForeign'] = _sort_networks(kept)
+    return _sort_networks(final), owners, summary
+
+
+def _copy_label(source, target_fd):
+    """Give the new file the SELinux label of the one it replaces, so a
+    confined reader keeps access. Best effort: without SELinux (or without
+    the permission to relabel) the new file keeps its directory's default
+    label, which is what a file created there by hand gets as well."""
+    try:
+        os.setxattr(target_fd, 'security.selinux', os.getxattr(source, 'security.selinux'))
+    except OSError:
+        pass
+
+
+def _fsync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write(path, data, like, label_from=None):
     """Replace path with data through a temporary file in its directory,
-    with the mode and owner of the stat result like."""
+    with the mode and owner of the stat result like and the SELinux label of
+    label_from; the directory is synced so the rename survives a crash.
+    A replace (rather than an in-place write) means a reader never sees a
+    half-written file."""
     directory, name = os.path.split(path)
     fd, temporary = tempfile.mkstemp(dir=directory, prefix='.' + name + '.')
     try:
         os.fchmod(fd, stat.S_IMODE(like.st_mode))
         if (like.st_uid, like.st_gid) != (os.geteuid(), os.getegid()):
             os.fchown(fd, like.st_uid, like.st_gid)
+        if label_from:
+            _copy_label(label_from, fd)
         with os.fdopen(fd, 'wb') as target:
             fd = None
             target.write(data)
@@ -335,36 +493,66 @@ def _atomic_write(path, data, like):
         if os.path.exists(temporary):
             os.unlink(temporary)
         raise
+    _fsync_directory(directory or '.')
 
 
-def write_env(path, networks):
-    """Set CLUSTER_EGRESS to networks when the set differs. Returns the backup
-    path when the file changed, else None."""
-    real = os.path.realpath(path)
-    text, current = read_env(real)
-    if current is not None and set(current) == set(networks):
+def write_env(real, text, rendered):
+    """Replace real (the resolved environment file) with rendered when it
+    differs from text, keeping text as the backup beside it. Returns the
+    backup path when the file changed, else None."""
+    if rendered == text:
         return None
     like = os.stat(real)
     backup = real + BACKUP_SUFFIX
-    _atomic_write(backup, text.encode('utf-8'), like)
-    _atomic_write(real, render_env(text, networks).encode('utf-8'), like)
+    _atomic_write(backup, text.encode('utf-8'), like, label_from=real)
+    _atomic_write(real, rendered.encode('utf-8'), like, label_from=real)
     return backup
+
+
+@contextlib.contextmanager
+def env_lock(real, clock=time.monotonic, sleep=time.sleep, seconds=LOCK_SECONDS):
+    """An exclusive lock on a stable sibling of the resolved environment file
+    (never the file itself, whose inode the atomic replace changes), so two
+    concurrent ups never lose each other's entries. Waits up to seconds."""
+    import fcntl
+    directory, name = os.path.split(real)
+    path = os.path.join(directory, '.' + name + LOCK_SUFFIX)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise ValueError('Cannot lock ' + path + ' (it must not be a link, and its directory must be writable)') from None
+    try:
+        deadline = clock() + seconds
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= deadline:
+                    raise ValueError('Another run holds ' + path + ' for more than %d s; rerun when it ends' % seconds) from None
+                sleep(1)
+        yield
+    finally:
+        os.close(fd)
 
 
 # --- cluster side ----------------------------------------------------------------
 
-def schedulable_nodes(cluster):
-    """Names of the nodes a gateway can run on: not cordoned, no NoSchedule
-    or NoExecute taint (a NotReady node carries one)."""
-    names = []
+def node_sets(cluster):
+    """(schedulable, skipped): the nodes a gateway can run on (not cordoned,
+    no NoSchedule or NoExecute taint, which a NotReady node carries), and the
+    others, which a probe pod cannot be measured from now."""
+    names, skipped = [], []
     for item in cluster.get('nodes'):
         spec = item.get('spec') or {}
-        if spec.get('unschedulable'):
-            continue
-        if any(t.get('effect') in ('NoSchedule', 'NoExecute') for t in spec.get('taints') or []):
-            continue
-        names.append(item['metadata']['name'])
-    return sorted(names)
+        blocked = spec.get('unschedulable') or any(t.get('effect') in ('NoSchedule', 'NoExecute')
+                                                   for t in spec.get('taints') or [])
+        (skipped if blocked else names).append(item['metadata']['name'])
+    return sorted(names), sorted(skipped)
+
+
+def schedulable_nodes(cluster):
+    return node_sets(cluster)[0]
 
 
 def namespace_object(name, cluster_uid, cluster_name):
@@ -417,6 +605,42 @@ def remove_stale_namespaces(cluster, cluster_uid, cluster_name, now=None):
     return removed
 
 
+def wait_namespace_ready(cluster, name, seconds=NAMESPACE_SECONDS):
+    """Until the fresh namespace has its default ServiceAccount and its SCC
+    UID range (both set by controllers just after creation): a pod created
+    earlier is refused by admission."""
+    deadline = cluster.clock() + seconds
+    while True:
+        namespace = cluster.get('namespace', name) or {}
+        annotations = (namespace.get('metadata') or {}).get('annotations') or {}
+        ranged = bool(annotations.get(UID_RANGE_ANNOTATION))
+        account = ranged and cluster.get('serviceaccount', 'default', namespace=name) is not None
+        if account:
+            return
+        if cluster.clock() >= deadline:
+            raise ValueError('The probe namespace ' + name + ' has no ' + ('default ServiceAccount' if ranged else
+                             UID_RANGE_ANNOTATION + ' annotation') + ' after %d s (the cluster\'s namespace controllers '
+                             'are slow or down); rerun up (%s)' % (seconds, DOCS))
+        cluster.sleep(NAMESPACE_POLL_SECONDS)
+
+
+def create_pod(cluster, item):
+    """kubectl create, retried with backoff while admission refuses the pod
+    for a reason that clears by itself (a namespace still being set up)."""
+    command = cluster.kubectl + ['create', '-f', '-']
+    for attempt in range(CREATE_ATTEMPTS):
+        result = cluster.run(command, input=json.dumps(item, sort_keys=True), capture_output=True, check=False)
+        error = (result.stderr or '').strip()
+        if result.returncode == 0 or (attempt and 'AlreadyExists' in error):
+            return
+        transient = any(reason in error.lower() for reason in TRANSIENT_ADMISSION)
+        if not transient or attempt + 1 == CREATE_ATTEMPTS:
+            detail = install_model_probe.sanitize(error.splitlines()[-1] if error else 'exit %d' % result.returncode)
+            raise ValueError('Cannot create the probe pod ' + item['metadata']['name'] + ' in ' + item['metadata']['namespace']
+                             + (' after %d attempts' % CREATE_ATTEMPTS if transient else '') + ': ' + detail)
+        cluster.sleep(CREATE_BACKOFF_SECONDS * 2 ** attempt)
+
+
 def probe_round(cluster, probe, bridge, models, seconds):
     """One pod per node; {node: (address or None, http code or None)}. A pod
     that does not finish within seconds counts as unanswered."""
@@ -426,7 +650,8 @@ def probe_round(cluster, probe, bridge, models, seconds):
     for index, node in enumerate(nodes):
         name = 'egress-probe-%s-%d' % (run_id, index)
         names[name] = node
-        cluster.create(probe_pod(probe.namespace, name, node, run_id, bridge['probeImage'], bridge['egressEchoURL'], models, seconds))
+        create_pod(cluster, probe_pod(probe.namespace, name, node, run_id, bridge['probeImage'], bridge['egressEchoURL'],
+                                      models, seconds))
     results = {node: (None, None) for node in nodes}
     finished = set()
     deadline = cluster.clock() + seconds
@@ -457,22 +682,24 @@ def refuse_egress_ip(cluster):
                          'and remove modelBridge, or drop the EgressIP (' + DOCS + ')')
 
 
-Probe = collections.namedtuple('Probe', 'namespace nodes')
+Probe = collections.namedtuple('Probe', 'namespace nodes skipped')
 
 
 @contextlib.contextmanager
 def probe_namespace(cluster, config, cluster_uid):
-    """A Probe (its own temporary namespace, the schedulable nodes); the
-    namespace is deleted on exit, whatever happened."""
+    """A Probe (its own temporary namespace, ready for pods; the schedulable
+    nodes; the skipped ones); the namespace is deleted on exit, whatever
+    happened."""
     refuse_egress_ip(cluster)
-    nodes = schedulable_nodes(cluster)
+    nodes, skipped = node_sets(cluster)
     if not nodes:
         raise ValueError('No schedulable node to measure the egress from')
     remove_stale_namespaces(cluster, cluster_uid, config['cluster'])
     name = NAMESPACE + '-' + secrets.token_hex(4)
     cluster.create(namespace_object(name, cluster_uid, config['cluster']))
     try:
-        yield Probe(name, nodes)
+        wait_namespace_ready(cluster, name)
+        yield Probe(name, nodes, skipped)
     finally:
         cluster.delete('namespace', name)
 
@@ -500,38 +727,58 @@ def covered(address, networks):
     return any(ip in ipaddress.ip_network(n) for n in networks)
 
 
-def drift(observed, allowed, expected_extra=()):
+def drift(observed, allowed, expected_extra=(), removable=None):
     """observed: node addresses; allowed: the current CLUSTER_EGRESS networks
     (None: no line). missing: node addresses the allowlist does not cover
-    (refused with 403); stale: allowlisted networks no node, additionalCIDRs
-    nor the admitted installer host accounts for."""
+    (refused with 403); stale: allowlisted networks no node, additionalCIDRs,
+    skipped node nor the admitted installer host accounts for, and that up
+    would remove (removable: the entries up added; None: every entry, the
+    exact mode); keptForeign: the other unaccounted entries, which up keeps."""
     allowed = list(allowed or [])
     nodes = sorted(set(observed))
     missing = [a for a in nodes if not covered(a, allowed)]
     accounted = {host_network(a) for a in nodes} | normalized(expected_extra)
-    stale = sorted(n for n in allowed if n not in accounted)
+    unaccounted = [n for n in allowed if n not in accounted]
+    stale = sorted(n for n in unaccounted if removable is None or n in removable)
+    foreign = sorted(n for n in unaccounted if n not in stale)
     result = {'observed': [host_network(a) for a in nodes], 'allowed': allowed}
+    if foreign:
+        result['keptForeign'] = foreign
     if missing or stale:
         result.update(reason=DRIFT, **({'missing': [host_network(a) for a in missing]} if missing else {}),
                       **({'stale': stale} if stale else {}))
     return result
 
 
+def classify(codes):
+    """(refused nodes, unavailable nodes) of {node: code}: 403 means Caddy
+    refuses the address; any other code but 401 (000 unreachable, 502 the
+    model service down behind Caddy) is not an allowlist matter."""
+    refused = sorted(n for n, c in codes.items() if c in REFUSED_CODES)
+    unavailable = sorted(n for n, c in codes.items() if c != ADMITTED_CODE and c not in REFUSED_CODES)
+    return refused, unavailable
+
+
 def verify(cluster, config, probe, models, host):
     """Every node's GET /v1/models answers 401 (no credential sent); a few
-    rounds absorb Caddy's restart. Returns {node: code}; raises otherwise."""
+    rounds, further apart each time, absorb Caddy's restart. Returns
+    {node: code}; raises otherwise."""
     for attempt in range(VERIFY_ATTEMPTS):
         results = measure(cluster, config, probe, models, require_complete=False)
         codes = {node: code or '000' for node, (_, code) in results.items()}
         if all(code == ADMITTED_CODE for code in codes.values()):
             return codes
         if attempt + 1 < VERIFY_ATTEMPTS:
-            host.sleep(POLL_SECONDS)
-    refused = sorted(node for node, code in codes.items() if code == '403')
-    raise ValueError(REFUSED + ': GET ' + models + ' from the cluster did not answer 401 on every node ('
-                     + ', '.join('%s %s' % (n, c) for n, c in sorted(codes.items())) + ')'
-                     + ('; 403 means Caddy still refuses those nodes\' egress' if refused else '')
-                     + '. The previous environment file is kept as ' + settings(config)['envFile'] + BACKUP_SUFFIX)
+            host.sleep(POLL_SECONDS * (attempt + 1))
+    refused, unavailable = classify(codes)
+    listed = ', '.join('%s %s' % (n, c) for n, c in sorted(codes.items()))
+    if refused:
+        raise ValueError(REFUSED + ': GET ' + models + ' from the cluster did not answer 401 on every node (' + listed
+                         + '); 403 means Caddy still refuses those nodes\' egress. The previous environment file is kept '
+                         'beside it as *' + BACKUP_SUFFIX + ' (' + DOCS + ')')
+    raise ValueError(UNAVAILABLE + ': GET ' + models + ' from the cluster did not answer 401 on every node (' + listed
+                     + '): Caddy admits them (no 403), but the model service behind it is not answering (000: '
+                     'unreachable; 5xx: the service is down). Check the model service on this host, then rerun up')
 
 
 class Bridge:
@@ -540,12 +787,16 @@ class Bridge:
     def __init__(self, config, host):
         self.config, self.host, self.bridge = config, host, settings(config)
         self.models = models_url(config['install']['modelUpstream'])
+        # The resolved file: the atomic replace writes the target of a link,
+        # never the link; the backup, the pending marker and the lock sit
+        # beside it.
+        self.real = os.path.realpath(self.bridge['envFile'])
+        self.exact = self.bridge['allowlist'] == 'exact'
         self.host_address = None
-        self.nodes = []
+        self.nodes = {}
 
     def preflight(self):
-        path = self.bridge['envFile']
-        real = os.path.realpath(path)
+        path, real = self.bridge['envFile'], self.real
         if not os.path.isfile(real):
             raise ValueError('modelBridge.envFile does not exist: ' + path + ' (' + DOCS + ')')
         if not (os.access(real, os.R_OK | os.W_OK) and os.access(os.path.dirname(real), os.W_OK)):
@@ -559,39 +810,85 @@ class Bridge:
             self.host_address = self.host.public_address(self.bridge['egressEchoURL'])
         return self
 
-    def desired(self, with_host):
-        networks = {host_network(a) for a in self.nodes} | normalized(self.bridge['additionalCIDRs'])
+    def _entries(self, owners, cluster_uid, skipped, with_host):
+        """(desired networks, {node: network} to record, skipped-node report).
+        A skipped node keeps the address recorded when it was last measured."""
+        recorded = owners.get(cluster_uid, {}).get('nodes', {})
+        nodes = {node: host_network(address) for node, address in self.nodes.items()}
+        report = {}
+        for node in skipped:
+            if node in recorded:
+                nodes[node] = recorded[node]
+                report[node] = {'kept': recorded[node], 'note': 'cordoned, tainted or NotReady: its last measured '
+                                                                'address is kept until it can be measured again'}
+            else:
+                report[node] = {'kept': None, 'note': 'cordoned, tainted or NotReady and never measured: a gateway '
+                                                      'scheduled there later may get 403; rerun up once it is schedulable'}
+        desired = set(nodes.values()) | normalized(self.bridge['additionalCIDRs'])
         if with_host and self.host_address:
-            networks.add(host_network(self.host_address))
-        return sorted(networks, key=lambda n: (ipaddress.ip_network(n).version, ipaddress.ip_network(n)))
+            desired.add(host_network(self.host_address))
+        return desired, nodes, report
 
-    def apply(self, cluster, probe, networks):
-        """Write the allowlist when its set differs and restart the unit. A
-        marker beside the file records an activation in progress: a run
-        interrupted between the write and the restart leaves it, and the next
-        run restarts the unit although the file already holds the set."""
-        real = os.path.realpath(self.bridge['envFile'])
-        marker = real + PENDING_SUFFIX
-        _, current = read_env(real)
-        changed = current is None or set(current) != set(networks)
-        pending = os.path.exists(marker)
-        report = {'changed': changed, 'allowed': networks}
-        if changed or pending:
-            _atomic_write(marker, b'', os.stat(real))
-            if changed:
-                report['backup'] = write_env(real, networks)
+    def apply(self, cluster, cluster_uid, probe, with_host, always_verify=True, restore=False):
+        """Under the lock: plan the allowlist, write the file when its text
+        differs, restart the unit when the CLUSTER_EGRESS set changed, then
+        check 401 from every node. A marker beside the file records an
+        activation in progress: a run interrupted between the write and the
+        restart leaves it, and the next run restarts the unit although the
+        file already holds the set. With restore, a failure after the write
+        puts the previous file back (best effort)."""
+        marker = self.real + PENDING_SUFFIX
+        with env_lock(self.real, self.host.clock, self.host.sleep):
+            text, current = read_env(self.real)
+            owners = read_state(text)
+            desired, nodes, skipped = self._entries(owners, cluster_uid, probe.skipped, with_host)
+            removable = None if self.exact else set(owners.get(cluster_uid, {}).get('entries', []))
+            before = drift(self.nodes.values(), current, desired, removable)
+            networks, owners, summary = plan_allowlist(current, owners, cluster_uid, self.config['cluster'], desired,
+                                                       nodes, self.exact)
+            rendered = render_env(text, networks, owners)
+            changed = current is None or set(current) != set(networks)
+            pending = os.path.exists(marker)
+            report = {'before': before, 'changed': changed, 'allowed': networks, 'allowlist': summary}
+            if skipped:
+                report['skippedNodes'] = skipped
+            self.desired_networks = desired
+            written = False
+            try:
+                if changed:
+                    _atomic_write(marker, b'', os.stat(self.real))
+                if rendered != text:
+                    report['backup'] = write_env(self.real, text, rendered)
+                    written = True
+                if changed or pending:
+                    self.host.restart(self.bridge['service'])
+                    if os.path.exists(marker):
+                        os.unlink(marker)
+                    report['restarted'] = self.bridge['service']
+                    if pending and not changed:
+                        report['pendingActivation'] = 'restarted: an earlier run wrote the file but did not finish the restart'
+                if always_verify or 'restarted' in report:
+                    report['verification'] = verify(cluster, self.config, probe, self.models, self.host)
+            except Exception:
+                if restore and written:
+                    self._restore(text, marker)
+                raise
+        return report
+
+    def _restore(self, text, marker):
+        """Put text back as the environment file and restart (best effort)."""
+        try:
+            write_env(self.real, read_env(self.real)[0], text)
+            _atomic_write(marker, b'', os.stat(self.real))
             self.host.restart(self.bridge['service'])
             os.unlink(marker)
-            report['restarted'] = self.bridge['service']
-            if pending and not changed:
-                report['pendingActivation'] = 'restarted: an earlier run wrote the file but did not finish the restart'
-        report['verification'] = verify(cluster, self.config, probe, self.models, self.host)
-        return report
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
 
     def measure_nodes(self, cluster, probe):
         results = measure(cluster, self.config, probe, self.models)
-        self.nodes = sorted({address for address, _ in results.values()})
-        return {node: address for node, (address, _) in sorted(results.items())}
+        self.nodes = {node: address for node, (address, _) in sorted(results.items())}
+        return dict(self.nodes)
 
     def admit(self, cluster, cluster_uid):
         """Measure every node, rewrite the allowlist when it differs, restart,
@@ -599,29 +896,37 @@ class Bridge:
         with probe_namespace(cluster, self.config, cluster_uid) as probe:
             report = {'envFile': self.bridge['envFile'], 'service': self.bridge['service'], 'upstream': self.models,
                       'nodes': self.measure_nodes(cluster, probe)}
-            _, current = read_env(os.path.realpath(self.bridge['envFile']))
-            extra = set(self.bridge['additionalCIDRs']) | ({host_network(self.host_address)} if self.host_address else set())
-            report['before'] = drift(self.nodes, current, extra)
             if self.host_address:
                 report['installerHost'] = {'address': host_network(self.host_address), 'admitted': True}
-            report.update(self.apply(cluster, probe, self.desired(with_host=True)))
+            report.update(self.apply(cluster, cluster_uid, probe, with_host=True))
         return report
 
     def release(self, cluster, cluster_uid):
-        """After a successful installer run: measure again (a node may have
-        moved to the installer host's address meanwhile), then drop that
-        address unless a node or additionalCIDRs needs it."""
+        """After a successful installer run, best effort: measure again (a
+        node may have moved to the installer host's address meanwhile), then
+        drop that address when up added it and nothing else needs it. A
+        failure keeps the host admitted and becomes a warning, never a failed
+        up: the installation itself is complete."""
         if not (self.host_address and self.bridge['releaseInstallerHost']):
             return None
         address = host_network(self.host_address)
-        with probe_namespace(cluster, self.config, cluster_uid) as probe:
-            nodes = self.measure_nodes(cluster, probe)
-            networks = self.desired(with_host=False)
-            if address in networks:
-                return {'nodes': nodes, 'installerHost': {'address': address, 'released': False,
-                                                          'note': 'kept: a node or additionalCIDRs uses the same address'}}
-            report = dict(nodes=nodes, **self.apply(cluster, probe, networks))
-        report['installerHost'] = {'address': address, 'released': True}
+        try:
+            with probe_namespace(cluster, self.config, cluster_uid) as probe:
+                nodes = self.measure_nodes(cluster, probe)
+                report = dict(nodes=nodes, **self.apply(cluster, cluster_uid, probe, with_host=False,
+                                                        always_verify=False, restore=True))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return {'warning': RELEASE_INCOMPLETE, 'installerHost': {'address': address, 'released': False},
+                    'detail': install_model_probe.sanitize(str(error), limit=400),
+                    'remedy': 'the installation is complete and the installer host stays admitted; rerun '
+                              './install.sh openshift up to remove it, or remove ' + address + ' from ' + VARIABLE
+                              + ' in ' + self.bridge['envFile'] + ' and systemctl restart ' + self.bridge['service']}
+        released = address not in report['allowed']
+        report['installerHost'] = {'address': address, 'released': released}
+        if not released:
+            report['installerHost']['note'] = ('kept: a node or additionalCIDRs uses the same address'
+                                               if address in self.desired_networks
+                                               else 'kept: up did not add it (another cluster or an operator did)')
         return report
 
 
@@ -639,29 +944,40 @@ def status(cluster, config, cluster_uid, host=None):
     bridge = settings(config)
     if bridge is None:
         return None
-    report = {'envFile': bridge['envFile'], 'service': bridge['service'], 'problems': []}
+    report = {'envFile': bridge['envFile'], 'service': bridge['service'], 'allowlist': bridge['allowlist'], 'problems': []}
     try:
         models = models_url(config['install']['modelUpstream'])
-        _, current = read_env(os.path.realpath(bridge['envFile']))
+        text, current = read_env(os.path.realpath(bridge['envFile']))
         with probe_namespace(cluster, config, cluster_uid) as probe:
             results = measure(cluster, config, probe, models, require_complete=False)
+            skipped = probe.skipped
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         report['problems'].append(install_model_probe.sanitize(str(error), limit=400))
         return report
+    mine = read_state(text).get(cluster_uid, {})
+    recorded = mine.get('nodes', {})
     nodes = {node: address for node, (address, _) in sorted(results.items())}
     report['nodes'] = nodes
+    if skipped:
+        report['skippedNodes'] = {node: {'kept': recorded.get(node)} for node in skipped}
     unanswered = sorted(node for node, address in nodes.items() if address is None)
     if unanswered:
         report['problems'].append(INCOMPLETE + ': no address from ' + ', '.join(unanswered))
-    found = drift([a for a in nodes.values() if a], current, bridge['additionalCIDRs'])
+    extra = set(bridge['additionalCIDRs']) | {recorded[n] for n in skipped if n in recorded}
+    removable = None if bridge['allowlist'] == 'exact' else set(mine.get('entries', []))
+    found = drift([a for a in nodes.values() if a], current, extra, removable)
     report.update(found)
     if found.get('missing'):
         report['problems'].append(DRIFT + ': the allowlist does not admit ' + ', '.join(found['missing'])
                                   + '; rerun up (modelBridge rewrites ' + VARIABLE + ')')
     report['verification'] = {node: code or '000' for node, (_, code) in sorted(results.items())}
-    refused = sorted(n for n, c in report['verification'].items() if c != ADMITTED_CODE)
+    refused, unavailable = classify(report['verification'])
     if refused:
-        report['problems'].append(REFUSED + ': GET /v1/models did not answer 401 from ' + ', '.join(refused))
+        report['problems'].append(REFUSED + ': GET /v1/models answered 403 from ' + ', '.join(refused))
+    if unavailable:
+        report['problems'].append(UNAVAILABLE + ': GET /v1/models did not answer 401 from '
+                                  + ', '.join('%s (%s)' % (n, report['verification'][n]) for n in unavailable)
+                                  + '; Caddy admits them, but the model service behind it is not answering')
     if found.get('stale') and not found.get('missing'):
         report['note'] = ('stale entries (no node uses them; an installer host admitted by an interrupted up, or '
                           'old node addresses): the next up removes them')
