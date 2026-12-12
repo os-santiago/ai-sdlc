@@ -2827,6 +2827,24 @@ class ProductionBootstrapTests(Base):
         self.assertEqual(code, 0, self.stderr)
         self.assertEqual(self.local_production_url(), self.PREDICTED)
         self.assertEqual(json.loads(out)['production']['consoleLink']['source'], 'route')
+        # An admitted Route of another module than the predicted one (the only
+        # Route, no linkModule) keeps its precedence over the prediction.
+        fake = registry_cluster()
+        fake.add(self.module_route('rest-heroes'), resource='routes.route.openshift.io')
+        code, out = self.run_up(fake)
+        self.assertEqual(code, 0, self.stderr)
+        heroes = 'https://rest-heroes-ai-sdlc-production.apps.example.net/'
+        self.assertEqual(self.local_production_url(), heroes)
+        link = json.loads(out)['production']['consoleLink']
+        self.assertEqual((link['source'], link['route']), ('route', 'rest-heroes'))
+        # Several admitted Routes and no linkModule: the predicted module's Route.
+        fake = registry_cluster()
+        for name in ('rest-heroes', 'rest-villains'):
+            fake.add(self.module_route(name), resource='routes.route.openshift.io')
+        code, out = self.run_up(fake)
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(self.local_production_url(), self.PREDICTED)
+        self.assertEqual(json.loads(out)['production']['consoleLink']['source'], 'route')
 
     def test_without_a_deterministic_host_nothing_is_predicted(self):
         two = copy.deepcopy(self.source)

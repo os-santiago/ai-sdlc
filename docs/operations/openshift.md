@@ -2174,7 +2174,8 @@ the project manifest's only delivery module. The link is then
 unchanged:
 
 1. `install.productionUrl`, when set;
-2. an admitted production Route of that module (or the only one);
+2. an admitted production Route, chosen as before: `linkModule`'s, or the
+   only one (even of another module); with several, the predicted module's;
 3. the predicted Route, reported as `consoleLink.source: predicted`.
 
 After the production role, in the same up, the report confirms that an

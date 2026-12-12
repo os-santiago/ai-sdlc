@@ -2747,13 +2747,18 @@ def derived_production_url(cluster, config):
     urls, pending, skipped = production_routes(cluster, config)
     extra = dict(**({'notAdmitted': pending} if pending else {}), **({'skipped': skipped} if skipped else {}))
     predicted = predicted_production_link(config)
-    wanted = config['production'].get('linkModule') or (predicted or {}).get('module')
+    wanted = config['production'].get('linkModule')
     usable = [u for u in urls if install.valid_production_url(u['url'])]
+    # The admitted Routes first, by the rules before #1217; the prediction
+    # only when they choose nothing (then an admitted Route of the predicted
+    # module still wins over the prediction).
     if wanted:
         chosen = [u for u in usable if u['name'] == wanted]
     elif len(usable) > 1:
-        return None, dict({'source': 'none', 'reason': 'several production Routes (' + ', '.join(u['name'] for u in usable)
-                           + '): set production.linkModule to the one the console links'}, **extra)
+        chosen = [u for u in usable if predicted is not None and u['name'] == predicted['module']]
+        if not chosen and predicted is None:
+            return None, dict({'source': 'none', 'reason': 'several production Routes (' + ', '.join(u['name'] for u in usable)
+                               + '): set production.linkModule to the one the console links'}, **extra)
     else:
         chosen = usable
     if not chosen and predicted is not None:
