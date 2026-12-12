@@ -1,10 +1,13 @@
 # Helm chart Secret contract
 
-The `ai-sdlc-k8s-runtime` chart never creates a Secret and never receives a
-secret value through Helm values. Every workload reads its private material
-from a Secret that exists in the release namespace before the chart's Pods
-start. This page lists each of those Secrets, the keys the chart and the
-runtime read, and who creates them today. It is the contract a cluster
+The `ai-sdlc-k8s-runtime` chart never receives a secret value through Helm
+values and never renders secret material. Every workload reads its private
+material from a Secret that exists in the release namespace before the
+chart's Pods start. The one Secret object the chart renders is an empty
+request that the cluster fills (see
+[Secrets the chart renders](#secrets-the-chart-renders)). This page lists
+each of those Secrets, the keys the chart and the runtime read, and who
+creates them today. It is the contract a cluster
 administrator follows to install the chart without `install.sh`, and the
 contract the installer already satisfies.
 
@@ -68,6 +71,29 @@ needed only when its workload renders: the six core Deployments always, the
 `modelProvider.apiKeySecret` is accepted by the values schema but no template
 mounts it. The chart only refuses to reuse its name for the provenance
 registry credential. It is not part of the contract.
+
+## Secrets the chart renders
+
+The chart renders a Secret object only when the cluster itself fills it: no
+`data`, no `stringData` and no `immutable` flag, so no value passes through
+Helm values, the rendered manifest or the Helm release record.
+`tools/test_helm_chart_secret_contract.py` fails when a rendering contains
+any other Secret, or one of these with any of those fields.
+
+<!-- secret-chart-contract:begin -->
+| Secret | Namespace | Type | Rendered when | Filled by |
+|---|---|---|---|---|
+| `ai-sdlc-delivery-pusher-token` | `ai-sdlc-ci` | `kubernetes.io/service-account-token` | `delivery.enabled` with `delivery.registryMode=internal` (OpenShift) | the Kubernetes token controller, for the `ai-sdlc-delivery-pusher` ServiceAccount named in its `kubernetes.io/service-account.name` annotation; only the push step of the image pipeline mounts it (see [OpenShift](openshift.md#delivery-registry)) |
+<!-- secret-chart-contract:end -->
+
+Helm upgrades keep the filled token: the client-side three-way merge
+patches only fields that the previous or the new manifest sets, and
+server-side apply only the fields Helm's field manager owns, while `data`
+and the `kubernetes.io/service-account.uid` annotation belong to the
+controller. A replace (`helm upgrade --force`) or a recreated ServiceAccount
+empties or deletes the Secret; the controller then fills a new token, which
+the next image push mounts. `helm uninstall` deletes it with the
+ServiceAccount.
 
 ## Secrets read through the Kubernetes API
 

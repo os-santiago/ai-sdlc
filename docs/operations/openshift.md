@@ -702,8 +702,19 @@ place of `plan` to install):
   --tekton-ci --runtime-class kata --delivery --delivery-registry internal
 ```
 
-For `internal`, the operator creates the pusher's token Secret once. The
-cluster fills in the token, so nobody handles its value:
+For `internal`, the chart also creates the pusher's token Secret,
+`ai-sdlc-delivery-pusher-token` in `ai-sdlc-ci` (#1207). It renders only the
+request: type `kubernetes.io/service-account-token`, annotated with
+`kubernetes.io/service-account.name: ai-sdlc-delivery-pusher`, with no data.
+The cluster's token controller fills in the token, so nobody handles its
+value. A Helm upgrade keeps the filled token (see the
+[Secret contract](helm-chart-secret-contract.md#secrets-the-chart-renders)).
+Before it starts an image run, the production role checks that the Secret
+exists and that its `token` key is present, without reading the value. It
+waits up to `ai_sdlc_production_pusher_token_wait_seconds` (60 by default)
+for the controller, then refuses with the remedy. A chart that predates this
+change does not render the Secret; on such a release, create it with the
+same request:
 
 ```yaml
 apiVersion: v1
@@ -716,13 +727,28 @@ metadata:
 type: kubernetes.io/service-account-token
 ```
 
+**Upgrading an installation that already has this Secret.** If you created
+it by hand before the chart rendered it, the next `helm upgrade` (through
+`local` or `openshift up`) refuses to adopt it: Helm reports that the Secret
+exists and has invalid ownership metadata. Either delete it first (that
+rotates the token, see below), or mark it as the release's own without
+touching its data:
+
+```bash
+kubectl -n ai-sdlc-ci annotate secret ai-sdlc-delivery-pusher-token \
+  meta.helm.sh/release-name=ai-sdlc meta.helm.sh/release-namespace=ai-sdlc-runtime
+kubectl -n ai-sdlc-ci label secret ai-sdlc-delivery-pusher-token app.kubernetes.io/managed-by=Helm
+```
+
 Only the push step mounts the token. crane's docker config, which holds the
 token after login, lives on a memory-backed emptyDir that only the push step
 mounts, so the token never reaches the node's disk.
 
-To rotate the token, delete the Secret and apply the manifest again. The
-cluster issues a new token and invalidates the old one, and the next push
-mounts the new token. Push runs that are already in progress fail and are
+To rotate the token, delete the Secret and run `helm upgrade` again (the
+installer's `local` or `openshift up` does this; on a chart that predates
+this change, apply the manifest above instead).
+The cluster issues a new token and invalidates the old one, and the next
+push mounts the new token. Push runs that are already in progress fail and are
 retried by the next delivery. A short-lived TokenRequest token, projected
 into the pod, would replace this long-lived Secret. That needs the push
 TaskRun to run as the pusher ServiceAccount, rather than as the runner, which
@@ -741,7 +767,9 @@ is not the case today.
     routable IPv4 address.
 - **Credentials.**
   - The installer and the chart reference push Secrets by name only. They
-    never read, create or print them.
+    never read or print them. The only one created is the `internal`
+    pusher's token Secret, which the chart renders empty and the cluster
+    fills; `external` push Secrets are the operator's.
   - The CI runner gets no registry grant in any mode. It runs candidate
     builds and tests, and with such a grant any CI step could overwrite
     production images. For the same reason, Tekton's credential
@@ -1299,7 +1327,7 @@ It needs an installation from `./install.sh local --platform openshift` (or
 `openshift up`) with `--tekton-ci`, `--delivery` and `--delivery-registry
 internal`. That installation provides the image pipeline and the
 `ai-sdlc-delivery-pusher` ServiceAccount with `system:image-builder` in the
-production namespace. The role checks, in order:
+production namespace, and its token Secret. The role checks, in order:
 
 - **Ownership.** The installer's `openshift-ownership.json` record of
   `ai_sdlc_cluster` (cluster name, platform, context, cluster UID). kubectl
@@ -1307,7 +1335,16 @@ production namespace. The role checks, in order:
   kube-system UID must match the record. The kind ownership marker is not
   used.
 - **Prerequisites.** The `ai-sdlc-maven-image` pipeline and the delivery
-  pusher must exist. Exposure must be `route`.
+  pusher must exist. Exposure must be `route`. The pusher's token Secret
+  `ai-sdlc-ci/ai-sdlc-delivery-pusher-token` must exist as a
+  `kubernetes.io/service-account-token` whose `token` key the cluster has
+  filled. The role asks kubectl for a go-template that prints only the
+  Secret's type and whether that key is present, never its value, and keeps
+  even that out of the log (`no_log`). It waits up to
+  `ai_sdlc_production_pusher_token_wait_seconds` (60 by default, at most
+  600) for the token controller, then refuses with the remedy (see
+  [delivery registry](#delivery-registry)). Without this check the image
+  pod would wait in `Init` on the missing volume until the run timed out.
 - **Base image.** The role renders the same `Containerfile.base.j2` as on
   kind and uses the same tag (the hash of that file). It builds the image
   once on this host with podman and pushes it in Docker schema 2 (`--format

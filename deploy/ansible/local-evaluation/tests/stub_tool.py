@@ -107,6 +107,19 @@ def production_kubectl(s, rest):
         print('pipeline.tekton.dev/' + rest[2] if rest[2] in s.get('pipelines', []) else '')
     elif rest[:3] == ['get', 'service', 'registry']:
         print(s.get('registryIP', ''), end='')
+    elif rest[:2] == ['get', 'secret'] and (option('-o') or '').startswith('go-template='):
+        # The OpenShift pusher token preflight: only the role's exact
+        # template, which prints the type and whether the token key is
+        # present. tokenSecrets maps namespace/name to the polls left until
+        # the token controller fills it (0: filled); absent: no Secret.
+        if option('-o') != 'go-template={{.type}}{{with .data}}{{if .token}} token{{end}}{{end}}':
+            sys.exit(2)
+        key = option('-n') + '/' + rest[2]
+        tokens = s.get('tokenSecrets', {})
+        if key in tokens:
+            print(s.get('tokenSecretType', 'kubernetes.io/service-account-token') + (' token' if tokens[key] <= 0 else ''), end='')
+            tokens[key] -= 1
+            save(s)
     elif rest[:2] == ['get', 'secret']:
         key = option('-n') + '/' + rest[2]
         if key in s.get('secrets', {}):

@@ -186,8 +186,8 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $sa }}}
 # The OpenShift integrated registry authorizes pushes and pulls as
 # imagestream permissions of the production namespace. Only the dedicated
 # pusher builds images there: the push Task alone mounts its token (the
-# operator's ai-sdlc-delivery-pusher-token service-account-token Secret);
-# the CI runner, which runs candidate code, holds no registry grant. The
+# ai-sdlc-delivery-pusher-token service-account-token Secret below); the CI
+# runner, which runs candidate code, holds no registry grant. The
 # namespace's ServiceAccounts and the controller (image facts) pull them.
 apiVersion: v1
 kind: ServiceAccount
@@ -197,6 +197,26 @@ metadata:
   labels:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
 automountServiceAccountToken: false
+---
+# The pusher's token Secret (#1207). The chart renders the request only: no
+# data, no stringData. The cluster's token controller fills token, ca.crt and
+# namespace and adds the service-account.uid annotation. A Helm upgrade
+# leaves those alone: the client-side three-way merge patches only fields
+# that the previous or the new manifest sets, and server-side apply only the
+# fields Helm's field manager owns (data belongs to the controller). A
+# replace (--force) or a recreated ServiceAccount empties or deletes it, and
+# the controller fills a new token, which the next push mounts. Deleting
+# the Secret rotates the token; the next helm upgrade recreates it.
+apiVersion: v1
+kind: Secret
+type: kubernetes.io/service-account-token
+metadata:
+  name: ai-sdlc-delivery-pusher-token
+  namespace: ai-sdlc-ci
+  labels:
+    {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
+  annotations:
+    kubernetes.io/service-account.name: ai-sdlc-delivery-pusher
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
