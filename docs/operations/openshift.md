@@ -103,7 +103,7 @@ each is omitted from the installer's argv when absent:
   "dependencyOverlay": true,
   "dependencyCacheAuto": true,
   "generationSeconds": 1800, "generationSteps": 64, "generationAnswerTokens": 8192,
-  "generationToolCalls": 4, "generationToolSeconds": 240,
+  "generationToolCalls": 4, "generationToolSeconds": 600,
   "externalReviewRepair": {"actors": ["coderabbitai"]},
   "reviewVerdictReask": true,
   "verificationRepair": true,
@@ -147,7 +147,19 @@ each is omitted from the installer's argv when absent:
   [dependency-cache.md](dependency-cache.md#warm-at-install).
 - `generationToolCalls` (1-8) and `generationToolSeconds` (120-900) pass the
   generator tool budget ([candidate-runtime.md](candidate-runtime.md#generator-tools)).
-  They require `tektonCI` and a manifest with `tekton.tools`.
+  They require `tektonCI` and a manifest with `tekton.tools`. With
+  `runtimeClass: kata`, an omitted `generationToolSeconds` defaults to 600
+  (lowered to what `generationSeconds` leaves after one model call window,
+  never below 300) instead of 300 (#1194). A Maven `build_test` with
+  database sidecars inside a Kata VM over CephFS caches takes about 4-5
+  minutes, and a shorter window cancels every run, which the generator then
+  sees as `timeout` results. With a model upstream whose `callSeconds` is
+  600 the default stays at 300 unless `generationSeconds` is at least 1200,
+  so set `generationToolSeconds` explicitly on Kata (the beta uses 600, as
+  above). An explicit value always wins. The default applies only to a first
+  installation: a later `up` without `generationToolSeconds` keeps the
+  recorded window, and changing it requires a reinstallation, like every
+  other budget field.
 - `externalReviewRepair` passes `--external-review-repair` with one
   `--external-review-actor` per entry of `actors` (1-8), and
   `resolveNotApplicable: true` passes

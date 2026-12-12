@@ -153,7 +153,8 @@ func TestBaseDependencyRunsFitTheJournal(t *testing.T) {
 }
 
 // A check that cannot finish within the call's window reports it and leaves
-// the call's own result intact; its run is cancelled.
+// the call's own result intact; its run is cancelled and journaled as a
+// timeout (#1194).
 func TestUnfinishedBaseDependencyCheckKeepsTheCallResult(t *testing.T) {
 	minimum, margin := baseDependencyMinimum, baseDependencyMargin
 	baseDependencyMinimum, baseDependencyMargin = 10*time.Millisecond, 10*time.Millisecond
@@ -166,7 +167,7 @@ func TestUnfinishedBaseDependencyCheckKeepsTheCallResult(t *testing.T) {
 	result, err := InvokeTool(ctx, cluster, journal, &ToolBudget{MaxCalls: 2, MaxSeconds: 600}, manifest(), call, sha, "", time.Millisecond)
 	if err != nil || result.PipelineRun != "run-1" || !strings.Contains(string(result.Summary), `"missingDependencies":true`) ||
 		result.BaseDependencies == nil || result.BaseDependencies.Skipped != BaseDependencyUnfinished || cluster.cancelled != "run-1" ||
-		journal.finished[2].State != "error" {
+		journal.finished[2].State != "timeout" {
 		t.Fatal("unfinished", result, err, journal.finished)
 	}
 }

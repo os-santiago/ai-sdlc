@@ -142,6 +142,8 @@ class FakeCluster:
                 'spec': created.get('spec', {}),
                 'status': {'conditions': [] if status is None else [
             {'type': 'Succeeded', 'status': status, 'reason': reason}]}}
+        if status is not None and name in getattr(self, 'times', {}):
+            item['status']['startTime'], item['status']['completionTime'] = self.times[name]
         return completed(json.dumps(item))
 
     def mutations(self):
@@ -435,6 +437,29 @@ class CiFillTests(unittest.TestCase):
         self.assertEqual(report['ciCache'], {'claim': cache.CI_NAMESPACE + '/' + CI_CLAIM, 'state': 'filled',
                                              'runs': [pending['metadata']['name']],
                                              'reused': [done['metadata']['name']]})
+
+    def test_measured_ci_fill_runs_are_reported_as_a_tuning_hint(self):
+        # #1194: the no-tests build each fill run measured is reported, never applied.
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        fake.times = {}
+        original = fake.__call__
+        names = []
+
+        def record(argv, **kwargs):
+            result = original(argv, **kwargs)
+            args = argv[len(KUBECTL) + 2:]
+            if args[0] == 'create':
+                name = json.loads(kwargs['input'])['metadata']['name']
+                names.append(name)
+                fake.times[name] = ('2026-12-12T01:00:00Z', '2026-12-12T01:0%d:05Z' % (2 + len(names)))
+            return result
+        ci = warm.warm(record, KUBECTL, MANIFEST, SETTINGS, {'seconds': 600, 'required': False},
+                       git=FakeGit(), sleep=fake.sleep, clock=fake.clock)['ciCache']
+        self.assertEqual(ci['state'], 'filled')
+        self.assertEqual(ci['runSeconds'], {names[0]: 185, names[1]: 245})
+        self.assertIn('--generation-tool-seconds', ci['runSecondsHint'])
+        self.assertIsNone(warm.run_seconds({'startTime': '2026-12-12T01:00:00Z'}))
+        self.assertIsNone(warm.run_seconds({'startTime': '2026-12-12T01:00:00Z', 'completionTime': 'later'}))
 
     def test_a_failed_module_does_not_stop_the_others(self):
         fake = FakeCluster(sealed=True, ci_claim=True, scripts=[[('failed', 'Failed', False)]] + succeeded(1))

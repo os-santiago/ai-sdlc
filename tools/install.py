@@ -838,7 +838,7 @@ def _main(argv, stack):
     parser.add_argument('--generation-steps', type=int, help='Generation SCC tool-step budget (24-64, default 24; above 24 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-answer-tokens', type=int, help='Requested output tokens per generator model answer (4096-8192, default 4096; above 4096 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-tool-calls', type=int, help='Let the generator call the project manifest\'s tekton.tools (maven-build-test) up to N times per generation (1-8; off by default); requires --tekton-ci and --project-manifest with a tekton.tools section, recorded in the execution configuration (docs/operations/candidate-runtime.md#generator-tools)')
-    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; the tool window plus one model call window must fit --generation-seconds, and a warning is reported when two do not); requires --generation-tool-calls')
+    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300, or 600 within the generation budget on --platform openshift with a kata RuntimeClass; the tool window plus one model call window must fit --generation-seconds, and a warning is reported when two do not); requires --generation-tool-calls')
     parser.add_argument('--storage-class', help='StorageClass of every claim the platform creates: the chart\'s (database, dependency proxy, repository manager, backup), the per-run Tekton workspaces, the Tekton CI caches, the dependency cache and overlay work claims and the vulnerability intake runs (default: the cluster default class); set at first install, claims cannot change class (docs/operations/storage.md)')
     parser.add_argument('--shared-storage-class', help='ReadWriteMany StorageClass for the claims several nodes mount (Tekton CI caches, dependency cache and overlay work claims), for example ODF CephFS, EFS or Azure Files; without it they are ReadWriteOnce and their pods share one node; not on kind, where --shared-storage creates one (docs/operations/storage.md)')
     console_route_options.add_arguments(parser)
@@ -1083,6 +1083,7 @@ def _main(argv, stack):
         import candidate_install
         candidate_install.answer_tokens(args.generation_answer_tokens, args.model_upstream is not None)
     generation_tools = None
+    sandbox_tool_default = False
     if args.generation_tool_calls is not None or args.generation_tool_seconds is not None:
         import candidate_install
         generation_tools = candidate_install.tool_options(args.generation_tool_calls, args.generation_tool_seconds)
@@ -1146,6 +1147,13 @@ def _main(argv, stack):
             candidate_install.apply_model_upstream(execution_values, args.model_upstream,
                                                    credential=args.model_credential_file is not None)
         if generation_tools is not None:
+            sandbox_tool_default = (args.generation_tool_seconds is None
+                                    and candidate_install.vm_sandbox_runtime(args.platform, runtime_class))
+            if sandbox_tool_default:
+                # Builds inside a Kata VM need a longer tool window (#1194);
+                # an explicit --generation-tool-seconds always wins.
+                generation_tools = (generation_tools[0], candidate_install.sandbox_tool_seconds(
+                    json.loads(execution_values['candidate']['configJSON'])['profile']))
             # After the model upstream: its call window and call ledger decide
             # whether the tool budget leaves room for model calls.
             candidate_install.apply_generation_tools(execution_values, *generation_tools)
@@ -1544,6 +1552,19 @@ def _main(argv, stack):
         storage_options.require_classes(run, kubectl, [('--storage-class', args.storage_class)])
     if args.command == 'local' and execution_values is not None:
         candidate_install.require_runtime_class(kubectl, args.runtime_class)
+        if sandbox_tool_default:
+            # The Kata default (#1194) applies to a first installation; a
+            # reconciliation that omits --generation-tool-seconds keeps the
+            # recorded window, as every omitted budget field does.
+            seconds = candidate_install.keep_recorded_tool_seconds(kubectl, execution_values, generation_tools)
+            if seconds != generation_tools[1]:
+                generation_tools = (generation_tools[0], seconds)
+                generator_tools_report['seconds'] = seconds
+                generator_tools_report.pop('warning', None)
+                warning = candidate_install.tool_room_warning(
+                    json.loads(execution_values['candidate']['configJSON'])['profile'], seconds)
+                if warning:
+                    generator_tools_report['warning'] = warning
         candidate_install.require_unchanged_tool_budget(kubectl, execution_values)
     if not created and args.platform == 'konflux':
         konflux_runtime_install.namespace(run, kubectl, state, cluster_uid, create=args.command == 'local')

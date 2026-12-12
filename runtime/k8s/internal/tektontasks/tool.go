@@ -141,8 +141,25 @@ type ToolRecord struct {
 	Revision      string
 	Tree          string
 	SummarySHA256 string
-	State         string // passed | failed | error
+	State         string // passed | failed | error | timeout
 }
+
+// ToolTimeoutError reports a tool run cancelled because its deadline passed
+// (the tool window, or the generation's remaining time) before the
+// PipelineRun finished: a run that did not finish, not a build that failed.
+// PipelineRun names the cancelled run. Deadline is the bound the call
+// actually had (its reservation, or the caller's earlier deadline) and
+// Elapsed how long it ran, both from the start of the call. Unconfirmed is
+// set when the request to cancel the run failed. It is an ErrDeadline.
+type ToolTimeoutError struct {
+	PipelineRun string
+	Deadline    time.Duration
+	Elapsed     time.Duration
+	Unconfirmed bool
+}
+
+func (e *ToolTimeoutError) Error() string { return ErrDeadline.Error() }
+func (e *ToolTimeoutError) Unwrap() error { return ErrDeadline }
 
 // ToolResult is what the generator receives: the bounded summary as
 // untrusted data, with the run's identity and what it ran.
@@ -261,6 +278,11 @@ func InvokeRebasedTool(ctx context.Context, cluster Cluster, journal ToolJournal
 	defer cancel()
 	run, err := journaledRun(runCtx, cluster, journal, request, call.Digest(), revision, runtimeClass, poll, true)
 	if err != nil {
+		var timeout *ToolTimeoutError
+		if errors.As(err, &timeout) {
+			deadline, _ := runCtx.Deadline()
+			timeout.Deadline, timeout.Elapsed = deadline.Sub(started), time.Since(started)
+		}
 		return ToolResult{}, err
 	}
 	result := ToolResult{Tool: call.Tool, Target: call.Target, PipelineRun: run.outcome.Name, Revision: revision, Tree: run.outcome.Tree,
@@ -308,6 +330,17 @@ func journaledRun(ctx context.Context, cluster Cluster, journal ToolJournal, req
 		return journal.Created(ctx, sequence, pipelineRun, configMap)
 	})
 	if err != nil {
+		// A run cancelled because the deadline passed is journaled as a
+		// timeout (#1194); a cancellation for any other reason (authority
+		// lost, the controller stopping) stays an error.
+		if errors.Is(err, ErrDeadline) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// A schema before migration 0070 refuses the timeout state;
+			// the run is then journaled as an error, as before.
+			if finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "timeout"}) != nil {
+				_ = finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "error"})
+			}
+			return journaledOutcome{}, &ToolTimeoutError{PipelineRun: name, Unconfirmed: errors.Is(err, ErrCancelUnconfirmed)}
+		}
 		_ = finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "error"})
 		return journaledOutcome{}, err
 	}

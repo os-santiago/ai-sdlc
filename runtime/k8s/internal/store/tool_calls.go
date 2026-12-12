@@ -25,7 +25,7 @@ type ToolCallRecord struct {
 	Revision      string // the 40-hex base revision the run used
 	Tree          string // the 40-hex tree after the candidate diff; empty without a diff
 	SummarySHA256 string // sha256 of the bounded summary
-	State         string // passed | failed | error
+	State         string // passed | failed | error | timeout (the run was cancelled at its deadline; migration 0070)
 }
 
 var toolPipelineRun = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
@@ -45,7 +45,7 @@ func (r ToolCallRecord) Validate() error {
 		if r.PipelineRun == "" || r.Revision == "" || r.SummarySHA256 == "" {
 			return ErrToolCall
 		}
-	case "error":
+	case "error", "timeout":
 	default:
 		return ErrToolCall
 	}

@@ -37,6 +37,7 @@ succeeds, unless --dependency-cache-warm-required asks it to fail. Nothing
 here reads a Secret or sends a credential: the fetch is anonymous, and the run
 resolves through the repository manager like the verifier's.
 """
+import datetime
 import json
 import os
 import re
@@ -257,16 +258,41 @@ def sealed(cluster, key):
 def run_state(cluster, name):
     """('pending'|'succeeded'|'failed', reason) as podtransport reads it: a run
     that no longer exists is failed."""
+    return run_outcome(cluster, name)[:2]
+
+
+def run_outcome(cluster, name):
+    """run_state plus the run's duration in whole seconds (status startTime
+    to completionTime), or None when Tekton has not recorded both."""
     current = cluster.get('pipelinerun.tekton.dev', name, cache.CI_NAMESPACE)
     if current is None:
-        return 'failed', ''
-    for condition in (current.get('status') or {}).get('conditions') or []:
+        return 'failed', '', None
+    status = current.get('status') or {}
+    for condition in status.get('conditions') or []:
         if condition.get('type') == 'Succeeded':
             if condition.get('status') == 'True':
-                return 'succeeded', condition.get('reason', '')
+                return 'succeeded', condition.get('reason', ''), run_seconds(status)
             if condition.get('status') == 'False':
-                return 'failed', condition.get('reason', '')
-    return 'pending', ''
+                return 'failed', condition.get('reason', ''), None
+    return 'pending', '', None
+
+
+def run_seconds(status):
+    """Whole seconds from status.startTime to status.completionTime (RFC 3339
+    UTC, as Tekton writes them), or None."""
+    try:
+        start, end = (datetime.datetime.strptime(status[k], '%Y-%m-%dT%H:%M:%SZ') for k in ('startTime', 'completionTime'))
+    except (KeyError, TypeError, ValueError):
+        return None
+    seconds = int((end - start).total_seconds())
+    return seconds if 0 <= seconds <= 86400 else None
+
+
+# installation.json hint next to the measured CI fill runs (#1194). Advisory
+# only: nothing changes --generation-tool-seconds automatically.
+CI_SECONDS_HINT = ('seconds each maven-dependencies run took (verify -DskipTests plus go-offline, with a cold cache); '
+                   'a generator build_test also runs the tests and their services, so a --generation-tool-seconds '
+                   'well above the longest is needed (docs/operations/candidate-runtime.md#generator-tools)')
 
 
 def other_fill_running(cluster, key, own):
@@ -463,6 +489,7 @@ def ci_fill(cluster, manifest, revision, deadline, platform='kind', workspace_cl
     claim = tekton_ci_install.cache_claim(str(manifest.get('repository', '')).lower())
     report = {'claim': cache.CI_NAMESPACE + '/' + claim}
     runs, reused, failed, pending = [], [], [], []
+    durations = {}
     waiting = True
     try:
         current = cluster.get('pvc', claim, cache.CI_NAMESPACE)
@@ -486,8 +513,10 @@ def ci_fill(cluster, manifest, revision, deadline, platform='kind', workspace_cl
                 cluster.create(item)
             runs.append(name)
             while waiting:
-                state, reason = run_state(cluster, name)
+                state, reason, seconds = run_outcome(cluster, name)
                 if state == 'succeeded':
+                    if seconds is not None:
+                        durations[name] = seconds
                     break
                 if state == 'failed':
                     failed.append(name + (' (' + reason + ')' if reason else ''))
@@ -503,6 +532,8 @@ def ci_fill(cluster, manifest, revision, deadline, platform='kind', workspace_cl
                     else 'kubectl failed (' + type(error).__name__ + ')',
                     **{k: v for k, v in (('runs', runs), ('pending', pending)) if v}, note=CI_MANUAL)
     extra = {k: v for k, v in (('runs', runs), ('reused', reused), ('pending', pending)) if v}
+    if durations:
+        extra.update(runSeconds=durations, runSecondsHint=CI_SECONDS_HINT)
     if failed:
         return dict(report, state='failed', failed=failed, note=CI_MANUAL, **extra)
     if pending:
