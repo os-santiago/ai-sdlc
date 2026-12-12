@@ -16,8 +16,8 @@ One installer option (--delivery-registry) and one chart value
   ServiceAccount (the chart creates it in ai-sdlc-ci and binds it to
   system:image-builder in the production namespace): it mounts that
   account's token from the service-account-token Secret
-  ai-sdlc-delivery-pusher-token, which the operator creates and the cluster
-  fills, referenced by name only. The CI runner, which runs candidate code,
+  ai-sdlc-delivery-pusher-token, which the chart renders without data and the
+  cluster's token controller fills; it is mounted by name only. The CI runner, which runs candidate code,
   gets no registry grant, and Tekton's credential initialization stays
   disabled. The production namespace's ServiceAccounts (and the delivery
   controller, which reads image facts) pull through system:image-puller.
@@ -216,15 +216,20 @@ def role_bindings(selection, namespace, labels=None):
 
 
 def push_identity(selection, labels=None):
-    """The ServiceAccount the internal registry's push authenticates as (the
-    chart renders exactly this). Its token Secret is the operator's
-    (kubernetes.io/service-account-token, annotated with this account,
-    filled by the cluster); nothing here creates or reads it."""
+    """The ServiceAccount the internal registry's push authenticates as and
+    its token Secret (the chart renders exactly these, #1207). The Secret is
+    a kubernetes.io/service-account-token request annotated with the account
+    and without data: the cluster's token controller fills it. Nothing here
+    reads it."""
     if selection['mode'] != 'internal':
         return []
+    extra = {'labels': labels} if labels else {}
     return [{'apiVersion': 'v1', 'kind': 'ServiceAccount',
-             'metadata': {'name': PUSHER, 'namespace': CI_NAMESPACE, **({'labels': labels} if labels else {})},
-             'automountServiceAccountToken': False}]
+             'metadata': {'name': PUSHER, 'namespace': CI_NAMESPACE, **extra},
+             'automountServiceAccountToken': False},
+            {'apiVersion': 'v1', 'kind': 'Secret', 'type': 'kubernetes.io/service-account-token',
+             'metadata': {'name': PUSHER_TOKEN_SECRET, 'namespace': CI_NAMESPACE, **extra,
+                          'annotations': {'kubernetes.io/service-account.name': PUSHER}}}]
 
 
 # The committed push Task's mode-specific lines (runtime/k8s/deploy/tekton-ci/
@@ -263,7 +268,7 @@ def push_task(items, selection):
     - accepts base images and pushes only under the selected registry, by
       name (registry-address must equal the registry host);
     - internal: the push step alone mounts the token of the dedicated
-      ai-sdlc-delivery-pusher ServiceAccount (key token of the operator's
+      ai-sdlc-delivery-pusher ServiceAccount (key token of the chart's
       ai-sdlc-delivery-pusher-token Secret, by name; Tekton's credential
       initialization stays disabled and the runner holds no registry
       grant), logs crane in with it on standard input into a docker config
