@@ -82,7 +82,7 @@ func TestAQuarantinedReviewIsReconciledFromAnObservedAbsence(t *testing.T) {
 		t.Fatal("unbounded limit")
 	}
 	pending, skipped, err := db.ReviewReconciliations(ctx, 4)
-	if err != nil || skipped != 0 || len(pending) != 1 || pending[0].Effect.Kind != "config" || pending[0].Effect.Claim.ID != r.ID || pending[0].Effect.Name != "assignment-"+r.AssignmentDigest[:32] || pending[0].Assignment != r.AssignmentDigest || pending[0].WorkItem != r.WorkItem {
+	if err != nil || len(skipped) != 0 || len(pending) != 1 || pending[0].Effect.Kind != "config" || pending[0].Effect.Claim.ID != r.ID || pending[0].Effect.Name != "assignment-"+r.AssignmentDigest[:32] || pending[0].Assignment != r.AssignmentDigest || pending[0].WorkItem != r.WorkItem {
 		t.Fatal("settled effect not offered", pending, skipped, err)
 	}
 	// Only the verifier role resolves, only the exact effect and run, once.
@@ -187,7 +187,7 @@ func TestAMalformedReconciliationRowDoesNotBlockTheBatch(t *testing.T) {
 		}
 		settleReview(t, f, r.ID)
 		pending, skipped, err := db.ReviewReconciliations(ctx, 1)
-		if err != nil || skipped != 1 || len(pending) != 1 || pending[0].Effect.Kind != "config" {
+		if err != nil || len(skipped) != 1 || skipped[0] != r.ID || len(pending) != 1 || pending[0].Effect.Kind != "config" {
 			t.Fatal("malformed row blocked the batch", pending, skipped, err)
 		}
 		if db.ResolveReviewEffect(ctx, pending[0], "") != nil {
@@ -206,7 +206,7 @@ func TestAMalformedReconciliationRowDoesNotBlockTheBatch(t *testing.T) {
 		}
 		settleVerification(t, f, r.ID)
 		pending, skipped, err := db.VerificationReconciliations(ctx, 1)
-		if err != nil || skipped != 1 || len(pending) != 1 || pending[0].Kind != "config" {
+		if err != nil || len(skipped) != 1 || skipped[0] != r.ID || len(pending) != 1 || pending[0].Kind != "config" {
 			t.Fatal("malformed row blocked the batch", pending, skipped, err)
 		}
 		if db.ResolveVerificationEffect(ctx, pending[0], "") != nil {

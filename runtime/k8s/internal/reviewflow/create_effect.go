@@ -33,10 +33,13 @@ func refusedStage(stage string, err error) string {
 
 // runEffect performs one ledgered effect: fence, record intent, fence,
 // invoke, then acknowledge. invoke receives a context bounded by the claim's
-// Until, so a process frozen between the fence and the POST cannot create an
-// object after its claim ended, when the settled reconciliation
-// (store.ReviewReconciliations) may already have recorded the effect as not
-// sent (issue #1188).
+// Until (issue #1188). The bound is best effort: it keeps a create from
+// starting after the claim ended on this process's clock, and the settled
+// reconciliation (store.ReviewReconciliations) waits a further 120 seconds
+// on the database clock. A process frozen inside the POST itself, or skew of
+// more than that window between this host's and the database's clocks, can
+// still land a late create after the effect was recorded as not sent; hosts
+// keep their clocks synchronized (NTP) for the window to hold.
 //
 // A definitive refusal (quota, RBAC, admission, or never sent) created
 // nothing: it is recorded as not sent, so cleanup completes instead of

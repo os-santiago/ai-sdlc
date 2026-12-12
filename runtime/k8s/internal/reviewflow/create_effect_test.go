@@ -17,6 +17,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -157,16 +158,16 @@ func TestAReviewEffectIsBoundedByTheClaim(t *testing.T) {
 
 type fakeReconciler struct {
 	pending    []store.ReviewReconciliation
-	skipped    int
+	skipped    []string
 	listErr    error
 	resolveErr map[string]error
 	resolved   map[string]string
 	paced      []store.ReviewClaim
 }
 
-func (f *fakeReconciler) ReviewReconciliations(_ context.Context, limit int) ([]store.ReviewReconciliation, int, error) {
+func (f *fakeReconciler) ReviewReconciliations(_ context.Context, limit int) ([]store.ReviewReconciliation, []string, error) {
 	if limit != reconcileEffectsLimit {
-		return nil, 0, errors.New("limit")
+		return nil, nil, errors.New("limit")
 	}
 	return f.pending, f.skipped, f.listErr
 }
@@ -209,9 +210,9 @@ func TestReviewReconcileEffectsResolvesFromObservationAndPacesTheRest(t *testing
 	item := func(kind string) store.ReviewReconciliation {
 		return store.ReviewReconciliation{Effect: store.ReviewEffect{Claim: claim, Kind: kind, Token: store.NewID()}, WorkItem: work, Assignment: assignment}
 	}
-	ledger := &fakeReconciler{pending: []store.ReviewReconciliation{item("config"), item("pod")}, skipped: 1, resolved: map[string]string{}}
+	ledger := &fakeReconciler{pending: []store.ReviewReconciliation{item("config"), item("pod")}, skipped: []string{claim.ID}, resolved: map[string]string{}}
 	observer := &fakeObserver{answers: map[string]observation{"config": {present: false}, "pod": {uid: fixtureUID, present: true}}}
-	reconcileEffects(context.Background(), ledger, observer)
+	reconcileEffects(context.Background(), ledger, observer, &verificationflow.SkipPacer{})
 	if uid, ok := ledger.resolved["config"]; !ok || uid != "" || ledger.resolved["pod"] != fixtureUID || len(ledger.paced) != 0 {
 		t.Fatal("observations not resolved", ledger.resolved, ledger.paced)
 	}
@@ -220,7 +221,7 @@ func TestReviewReconcileEffectsResolvesFromObservationAndPacesTheRest(t *testing
 			t.Fatal("observation not bound to the run", identity)
 		}
 	}
-	want := "review cleanup reconciliation: skipped=1 malformed\n" +
+	want := "review cleanup reconciliation: skipped=1 malformed request=" + claim.ID + "\n" +
 		"review cleanup reconciliation: effect=config outcome=absent\n" +
 		"review cleanup reconciliation: effect=pod outcome=observed\n"
 	if logs.String() != want {
@@ -229,13 +230,13 @@ func TestReviewReconcileEffectsResolvesFromObservationAndPacesTheRest(t *testing
 	logs.Reset()
 	ledger = &fakeReconciler{pending: []store.ReviewReconciliation{item("config"), item("pod")}, resolveErr: map[string]error{"pod": errors.New("raced")}, resolved: map[string]string{}}
 	observer = &fakeObserver{answers: map[string]observation{"config": {err: podtransport.ErrTransport}, "pod": {present: false}}}
-	reconcileEffects(context.Background(), ledger, observer)
+	reconcileEffects(context.Background(), ledger, observer, &verificationflow.SkipPacer{})
 	if len(ledger.resolved) != 0 || len(ledger.paced) != 2 || !strings.Contains(logs.String(), "effect=config outcome=unresolved") || !strings.Contains(logs.String(), "effect=pod outcome=unresolved") {
 		t.Fatal("unresolved observations not paced", ledger.paced, logs.String())
 	}
 	logs.Reset()
 	observer = &fakeObserver{}
-	reconcileEffects(context.Background(), &fakeReconciler{pending: []store.ReviewReconciliation{item("config")}, listErr: errors.New("db"), resolved: map[string]string{}}, observer)
+	reconcileEffects(context.Background(), &fakeReconciler{pending: []store.ReviewReconciliation{item("config")}, listErr: errors.New("db"), resolved: map[string]string{}}, observer, &verificationflow.SkipPacer{})
 	if len(observer.identities) != 0 || logs.Len() != 0 {
 		t.Fatal("failed listing acted")
 	}

@@ -203,7 +203,7 @@ const reconcileEffectsLimit = 4
 // reconcileLedger is the part of the verifier's ledger that reconciliation
 // uses (*store.DB).
 type reconcileLedger interface {
-	VerificationReconciliations(context.Context, int) ([]store.VerificationEffect, int, error)
+	VerificationReconciliations(context.Context, int) ([]store.VerificationEffect, []string, error)
 	ResolveVerificationEffect(context.Context, store.VerificationEffect, string) error
 	PaceVerificationReconciliation(context.Context, store.VerificationClaim) error
 }
@@ -219,15 +219,19 @@ type effectObserver interface {
 // remains, present (an object of that request) names the UID cleanup then
 // deletes. An observation that resolves nothing paces that request's next
 // observation; the quarantine stays until an observation resolves it. Each
-// outcome is one bounded line, as is a count of skipped malformed rows.
+// outcome is one bounded line; skipped malformed rows are logged at most
+// once per SkipLogWindow per request.
 func (r Runtime) reconcileEffects(ctx context.Context) {
-	reconcileEffects(ctx, r.DB, r.Client)
+	reconcileEffects(ctx, r.DB, r.Client, &malformedLog)
 }
 
-func reconcileEffects(ctx context.Context, ledger reconcileLedger, observer effectObserver) {
+// malformedLog paces this process's malformed-row log.
+var malformedLog SkipPacer
+
+func reconcileEffects(ctx context.Context, ledger reconcileLedger, observer effectObserver, pacer *SkipPacer) {
 	effects, skipped, err := ledger.VerificationReconciliations(ctx, reconcileEffectsLimit)
-	if skipped > 0 {
-		log.Printf("verification cleanup reconciliation: skipped=%d malformed", skipped)
+	for _, line := range pacer.LogSkipped("verification", skipped, time.Now()) {
+		log.Print(line)
 	}
 	if err != nil {
 		return

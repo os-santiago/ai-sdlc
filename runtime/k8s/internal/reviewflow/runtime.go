@@ -54,7 +54,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	}
 	// A quarantined cleanup is resolved from observation once settled
 	// (issue #1188); its run's cleanup then reopens and completes below.
-	reconcileEffects(ctx, r.DB, r.Client)
+	reconcileEffects(ctx, r.DB, r.Client, &malformedLog)
 	cleanup, e := r.DB.NextReviewCleanup(ctx)
 	if e != nil {
 		return "", ControllerError{Stage: "cleanup"}
@@ -160,13 +160,16 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	return "review-passed", nil
 }
 
+// malformedLog paces this process's malformed-row log.
+var malformedLog verificationflow.SkipPacer
+
 // reconcileEffectsLimit bounds the observations of one poll.
 const reconcileEffectsLimit = 4
 
 // reconcileLedger is the part of the review ledger that reconciliation uses
 // (*store.DB).
 type reconcileLedger interface {
-	ReviewReconciliations(context.Context, int) ([]store.ReviewReconciliation, int, error)
+	ReviewReconciliations(context.Context, int) ([]store.ReviewReconciliation, []string, error)
 	ResolveReviewEffect(context.Context, store.ReviewReconciliation, string) error
 	PaceReviewReconciliation(context.Context, store.ReviewClaim) error
 }
@@ -184,11 +187,12 @@ type effectObserver interface {
 // carrying the run's identity) names the UID cleanup then deletes. An
 // observation that resolves nothing paces that run's next observation; the
 // quarantine stays until an observation resolves it. Each outcome is one
-// bounded line, as is a count of skipped malformed rows.
-func reconcileEffects(ctx context.Context, ledger reconcileLedger, observer effectObserver) {
+// bounded line; skipped malformed rows are logged at most once per
+// verificationflow.SkipLogWindow per run.
+func reconcileEffects(ctx context.Context, ledger reconcileLedger, observer effectObserver, pacer *verificationflow.SkipPacer) {
 	pending, skipped, err := ledger.ReviewReconciliations(ctx, reconcileEffectsLimit)
-	if skipped > 0 {
-		log.Printf("review cleanup reconciliation: skipped=%d malformed", skipped)
+	for _, line := range pacer.LogSkipped("review", skipped, time.Now()) {
+		log.Print(line)
 	}
 	if err != nil {
 		return

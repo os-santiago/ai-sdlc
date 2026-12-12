@@ -237,7 +237,9 @@ reconciliation to bypass that boundary. Feedback retention does not grant repair
 authority or recover historical discarded explanations.
 
 Recovery uses only acknowledged UIDs. Unknown creates quarantine the run; cleanup
-attempts are bounded. Every create is bounded by the claim's deadline. A create the
+attempts are bounded. Every create is bounded by the claim's deadline, best effort
+as for the verifier: keep nodes and the database host synchronized with NTP (see
+[independent verification](independent-verification.md)). A create the
 API server definitively refused (for example a ResourceQuota `exceeded quota`), or
 one never sent, is recorded as not sent, cleanup completes, and the stop names the
 reason, for example `config-refused-quota`. An uncertain cleanup is reconciled like

@@ -23,16 +23,16 @@ type ReviewReconciliation struct {
 
 // ReviewReconciliations lists up to limit unresolved config and pod effects
 // of failed runs whose cleanup is uncertain and whose original attempt has
-// settled, oldest first, and how many malformed rows it skipped. A malformed
-// row never blocks the rest of the batch. It grants no write.
-func (db *DB) ReviewReconciliations(ctx context.Context, limit int) ([]ReviewReconciliation, int, error) {
+// settled, oldest first, and the run of each malformed row it skipped ("" when
+// unknown). A malformed row never blocks the rest of the batch. It grants no write.
+func (db *DB) ReviewReconciliations(ctx context.Context, limit int) ([]ReviewReconciliation, []string, error) {
 	if limit < 1 || limit > 16 {
-		return nil, 0, ErrExecution
+		return nil, nil, ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "verifier") != nil {
-		return nil, 0, ErrExecution
+		return nil, nil, ErrExecution
 	}
 	rows, err := db.Pool.QueryContext(ctx, `SELECT r.id,r.claim_token,r.claim_until,r.work_item_uuid,r.assignment_digest,e.kind,e.token,e.resource_name
  FROM review_effects e JOIN review_runs r ON r.id=e.run_id
@@ -41,22 +41,22 @@ func (db *DB) ReviewReconciliations(ctx context.Context, limit int) ([]ReviewRec
  AND e.kind IN ('config','pod') AND e.resource_uid IS NULL AND e.not_sent_at IS NULL
  ORDER BY e.created_at,r.id,e.kind LIMIT $1`, limit*reconcileScanFactor)
 	if err != nil {
-		return nil, 0, ErrExecution
+		return nil, nil, ErrExecution
 	}
 	defer rows.Close()
 	var result []ReviewReconciliation
-	skipped := 0
+	var skipped []string
 	for rows.Next() && len(result) < limit {
 		var r ReviewReconciliation
 		e := &r.Effect
 		if rows.Scan(&e.Claim.ID, &e.Claim.Token, &e.Claim.Until, &r.WorkItem, &r.Assignment, &e.Kind, &e.Token, &e.Name) != nil || !lifecycleUUID.MatchString(e.Token) || e.Name == "" || e.Name != reviewResourceName(e.Kind, r.WorkItem, r.Assignment) {
-			skipped++
+			skipped = append(skipped, skippedID(e.Claim.ID))
 			continue
 		}
 		result = append(result, r)
 	}
 	if rows.Err() != nil {
-		return nil, 0, ErrExecution
+		return nil, nil, ErrExecution
 	}
 	return result, skipped, nil
 }

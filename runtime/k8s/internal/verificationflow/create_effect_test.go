@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -213,16 +214,16 @@ func TestACreateFencedAfterIntentIsCancelledUnsent(t *testing.T) {
 // fakeReconciler serves a fixed listing and records resolutions and pacing.
 type fakeReconciler struct {
 	pending    []store.VerificationEffect
-	skipped    int
+	skipped    []string
 	listErr    error
 	resolveErr map[string]error // by kind
 	resolved   map[string]string
 	paced      []store.VerificationClaim
 }
 
-func (f *fakeReconciler) VerificationReconciliations(_ context.Context, limit int) ([]store.VerificationEffect, int, error) {
+func (f *fakeReconciler) VerificationReconciliations(_ context.Context, limit int) ([]store.VerificationEffect, []string, error) {
 	if limit != reconcileEffectsLimit {
-		return nil, 0, errors.New("limit")
+		return nil, nil, errors.New("limit")
 	}
 	return f.pending, f.skipped, f.listErr
 }
@@ -271,7 +272,7 @@ func TestReconcileEffectsResolvesFromObservationAndPacesTheRest(t *testing.T) {
 	effect := func(kind string) store.VerificationEffect {
 		return store.VerificationEffect{Claim: claim, Kind: kind, Token: store.NewID(), Name: "verify-" + strings.Repeat("9", 32) + "-" + kind}
 	}
-	ledger := &fakeReconciler{pending: []store.VerificationEffect{effect("config"), effect("baseline"), effect("candidate"), effect("reference")}, skipped: 2,
+	ledger := &fakeReconciler{pending: []store.VerificationEffect{effect("config"), effect("baseline"), effect("candidate"), effect("reference")}, skipped: []string{claim.ID, claim.ID},
 		resolveErr: map[string]error{"reference": errors.New("raced")}, resolved: map[string]string{}}
 	observer := &fakeObserver{answers: map[string]observation{
 		"config":    {present: false},
@@ -279,7 +280,8 @@ func TestReconcileEffectsResolvesFromObservationAndPacesTheRest(t *testing.T) {
 		"candidate": {err: podtransport.ErrTransport},
 		"reference": {present: false},
 	}}
-	reconcileEffects(context.Background(), ledger, observer)
+	pacer := &SkipPacer{}
+	reconcileEffects(context.Background(), ledger, observer, pacer)
 	if uid, ok := ledger.resolved["config"]; !ok || uid != "" {
 		t.Fatal("absence not resolved", ledger.resolved)
 	}
@@ -294,7 +296,7 @@ func TestReconcileEffectsResolvesFromObservationAndPacesTheRest(t *testing.T) {
 			t.Fatal("observation not bound to the request", command)
 		}
 	}
-	want := "verification cleanup reconciliation: skipped=2 malformed\n" +
+	want := "verification cleanup reconciliation: skipped=2 malformed request=" + claim.ID + "\n" +
 		"verification cleanup reconciliation: effect=config outcome=absent\n" +
 		"verification cleanup reconciliation: effect=baseline outcome=observed\n" +
 		"verification cleanup reconciliation: effect=candidate outcome=unresolved\n" +
@@ -302,12 +304,46 @@ func TestReconcileEffectsResolvesFromObservationAndPacesTheRest(t *testing.T) {
 	if logs.String() != want {
 		t.Fatalf("log:\n%s", logs.String())
 	}
-	// A failed listing observes nothing but still reports skipped rows.
+	// The same request's malformed rows are not logged again within the
+	// window; another request's are.
+	logs.Reset()
+	other := "verification-" + strings.Repeat("8", 64)
+	reconcileEffects(context.Background(), &fakeReconciler{skipped: []string{claim.ID, other}, resolved: map[string]string{}}, &fakeObserver{}, pacer)
+	if logs.String() != "verification cleanup reconciliation: skipped=1 malformed request="+other+"\n" {
+		t.Fatalf("malformed log not paced:\n%s", logs.String())
+	}
+	// A failed listing observes nothing.
 	logs.Reset()
 	failed := &fakeReconciler{pending: []store.VerificationEffect{effect("config")}, listErr: errors.New("db"), resolved: map[string]string{}}
 	observer = &fakeObserver{}
-	reconcileEffects(context.Background(), failed, observer)
+	reconcileEffects(context.Background(), failed, observer, pacer)
 	if len(observer.commands) != 0 || len(failed.resolved) != 0 || len(failed.paced) != 0 || logs.Len() != 0 {
 		t.Fatal("failed listing acted", logs.String())
+	}
+}
+
+func TestTheMalformedRowLogIsPacedPerRequest(t *testing.T) {
+	var p SkipPacer
+	now := time.Now()
+	a, b := "verification-"+strings.Repeat("a", 64), "review-"+strings.Repeat("b", 64)
+	if !p.Due(a, now) || p.Due(a, now.Add(SkipLogWindow-time.Second)) || !p.Due(b, now.Add(time.Second)) {
+		t.Fatal("pacing within the window")
+	}
+	if !p.Due(a, now.Add(SkipLogWindow)) {
+		t.Fatal("not logged again after the window")
+	}
+	lines := (&SkipPacer{}).LogSkipped("review", []string{"", b, ""}, now)
+	if len(lines) != 2 || lines[0] != "review cleanup reconciliation: skipped=2 malformed request=unknown" || lines[1] != "review cleanup reconciliation: skipped=1 malformed request="+b {
+		t.Fatal(lines)
+	}
+	// Memory is bounded: past the limit unknown requests are still logged.
+	var full SkipPacer
+	for i := 0; i < skipPacerLimit+10; i++ {
+		if !full.Due(strconv.Itoa(i), now) {
+			t.Fatal("first sighting not logged", i)
+		}
+	}
+	if len(full.last) != skipPacerLimit {
+		t.Fatal("unbounded memory", len(full.last))
 	}
 }
