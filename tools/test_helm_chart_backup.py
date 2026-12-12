@@ -664,20 +664,31 @@ class BackupScriptTests(unittest.TestCase):
 
     def run_contenders(self, count):
         """Starts count runs at once. Whoever owns the volume waits in pg_dump
-        until the others have finished (or 10 seconds passed), so a slow start
-        cannot turn a refused run into a later, legitimate owner."""
+        until the others have finished, so a slow start cannot turn a refused
+        run into a later, legitimate owner.
+
+        The gate opens on the condition that every run but the owner has
+        exited, not on time: the owner cannot leave pg_dump before the gate
+        opens, so a contender that is scheduled late still finds the lock
+        held. The bound only guards a run that is genuinely stuck — it stays
+        under the stub's own 60-second gate wait — and expiring with more
+        than the owner alive is reported instead of racing."""
         gate = Path(str(self.log) + '.gate')
         env = self.environment('postgresql://ai_sdlc:%s@h/d' % FAKE_PASSWORD, '5', {'STUB_GATE': str(gate)})
         runs = [subprocess.Popen([SHELL, '-c', SCRIPT.read_text()], env=env, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True) for _ in range(count)]
-        limit = time.time() + 10
+        limit = time.time() + 55
         while sum(run.poll() is not None for run in runs) < count - 1 and time.time() < limit:
             time.sleep(0.05)
+        pending = [run for run in runs if run.poll() is None]
+        # Open the gate before waiting on the runs so the owner can exit too.
         gate.touch()
         results = [(run.wait(timeout=60), run.stdout.read(), run.stderr.read()) for run in runs]
         for run in runs:
             run.stdout.close()
             run.stderr.close()
+        self.assertEqual(len(pending), 1,
+                         'only the volume owner may still be running when the gate opens: %r' % (results,))
         return results
 
     def install_stub(self, name, body):
