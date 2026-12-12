@@ -126,17 +126,23 @@ observation, made before anything is sent to the mailbox, was read and
 refused: a changed or restarted instance, a terminated worker whose
 termination does not name the pinned container, a permission refusal, or an
 observation that ran out of the session or the publication's time. Before
-#1016 an unreadable pod was logged under this name too. It does not mean that the worker exited 0 (an exit of the pinned worker is named
+#1016 an unreadable pod was logged under this name too. It does not mean
+that the worker exited 0 (an exit of the pinned worker is named
 `model-publication-worker-exit-<code>`, above).
 `model-publication-before-observation-unavailable` means that pod could not
 be read at all (a transport failure or a 429/5xx answer), after the
-observation's own repeat. One publication, observation included, has 21
+observation's own repeats. One publication, observation included, has 21
 seconds (`modelbroker.PublicationBound`), never beyond the mailbox window or
-the current authority, so a transiently failed observation is read again once
-before the call stops. Until #1016 it had 5 seconds, which left the
-observation no room to repeat: one slow or refused pod GET right after a
-completed model call stopped that call uncertain. The respond exchange itself
-is never repeated.
+the current authority. A transiently failed observation is read again while
+3 seconds have not passed since the first attempt or until 3 attempts were
+made, so a quick failure can repeat several times, and a repeat starts only
+while at least 15.25 seconds remain for the new read, the 250-millisecond
+pause and the 10 seconds the respond exchange and the after-observation
+keep. A call that ran to the broker's cut-off (the window end minus 15
+seconds) has 15 seconds left, so it gets no repeat at all. Until #1016 the
+bound was 5 seconds, which left the observation no room to repeat either:
+one slow or refused pod GET right after a completed model call stopped that
+call uncertain. The respond exchange itself is never repeated.
 
 When the installed `maxSeconds` is above the 600-second default, SCC receives a
 shorter time budget than the launcher's kill: one call window plus 15 seconds

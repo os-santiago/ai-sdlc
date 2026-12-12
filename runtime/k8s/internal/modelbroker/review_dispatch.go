@@ -385,11 +385,18 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 		return result, ErrUncertain
 	}
 	stage = "authorization-acknowledgement"
-	until, err = d.authorizeReview(ctx, run, c)
+	// The acknowledgement keeps its own reserve, like the generator path: a
+	// publication that used the whole shared ExpiresAt-10s deadline must not
+	// leave the ack under a second and turn a confirmed handoff into a
+	// post-handoff uncertain stop. Live authority (the claim and the run's
+	// expiry) still bounds the check and the write; the store bounds the
+	// write itself.
+	ackBase := context.WithoutCancel(ctx)
+	until, err = d.authorizeReview(ackBase, run, c)
 	if err != nil {
 		return result, ErrUncertain
 	}
-	ackCtx, stopAck := context.WithDeadline(ctx, until)
+	ackCtx, stopAck := context.WithDeadline(ackBase, until)
 	defer stopAck()
 	stage = "acknowledgement"
 	if err = d.DB.AcknowledgeReviewModelCall(ackCtx, call, digest); err != nil {

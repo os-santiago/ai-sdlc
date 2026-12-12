@@ -361,16 +361,20 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 }
 
 // PublicationBound bounds one mailbox publication (Publisher.Publish): the
-// pod observation before it (one 5-second GET) and one repeat of that GET
-// after a transient failure, the respond exchange (5 s), the observation
-// after it (5 s) and the pauses between attempts. The executor transport
-// repeats its before-observation only while the exchange and the
-// after-observation keep their 10 seconds, so with the 5-second bound used
-// before #1016 it never could: one slow or refused pod GET right after a
-// completed model call stopped the call uncertain
+// pod observation before it (one 5-second GET) and its repeats after a
+// transient failure, the respond exchange (5 s), the observation after it
+// (5 s) and the pauses between attempts. The executor transport starts
+// another before-observation attempt while its 3-second retry window lasts
+// or until three attempts were made, so a quick failure can repeat several
+// times, and only while at least 15.25 s remain for the new attempt, the
+// pause and the 10 s the exchange and the after-observation keep, so with
+// the 5-second bound used before #1016 it never could: one slow or refused
+// pod GET right after a completed model call stopped the call uncertain
 // (model-publication-before-observation). The bound never extends a
-// publication past the mailbox window or the current authority (until), and
-// a publication that succeeds early returns as early as before.
+// publication past the mailbox window or the current authority (until); a
+// call that ran to the broker's cut-off (the window end minus 15 s) has
+// 15 s left and gets no repeat. A publication that succeeds early returns
+// as early as before.
 const PublicationBound = 21 * time.Second
 
 // SafeFailureStage is an allowlist, never exception text, provider output,
