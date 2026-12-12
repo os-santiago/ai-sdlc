@@ -110,15 +110,18 @@ def production_kubectl(s, rest):
     elif rest[:2] == ['get', 'secret'] and (option('-o') or '').startswith('go-template='):
         # The OpenShift pusher token preflight: only the role's exact
         # template, which prints the type and whether the token key is
-        # present. tokenSecrets maps namespace/name to the polls left until
-        # the token controller fills it (0: filled); absent: no Secret.
+        # present. secretFills maps namespace/name to the polls left until
+        # the token controller fills it (0: filled); absent: no Secret. The
+        # stub holds no value: it answers with the type and a key name.
         if option('-o') != 'go-template={{.type}}{{with .data}}{{if .token}} token{{end}}{{end}}':
             sys.exit(2)
         key = option('-n') + '/' + rest[2]
-        tokens = s.get('tokenSecrets', {})
-        if key in tokens:
-            print(s.get('tokenSecretType', 'kubernetes.io/service-account-token') + (' token' if tokens[key] <= 0 else ''), end='')
-            tokens[key] -= 1
+        polls = s.get('secretFills', {})
+        if key in polls:
+            filled = polls[key] <= 0
+            answer = s.get('secretFillType', 'kubernetes.io/service-account-token') + (' token' if filled else '')
+            sys.stdout.write(answer)
+            polls[key] -= 1
             save(s)
     elif rest[:2] == ['get', 'secret']:
         key = option('-n') + '/' + rest[2]
