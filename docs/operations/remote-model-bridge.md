@@ -327,8 +327,11 @@ The defaults are `envFile: /etc/ai-sdlc-remote-caddy/caddy.env`,
    HTTPS endpoint. With `admitInstallerHost`, it also reads the host's public
    address from `egressEchoURL`.
 2. After the operators and before the installer, runs as the configured
-   (administrator) identity. It creates the temporary namespace
-   `ai-sdlc-egress-probe`, labelled as up's, and starts one short-lived pod
+   (administrator) identity. It creates a temporary namespace of its own,
+   `ai-sdlc-egress-probe-<id>` and labelled as up's, so a concurrent
+   `status` never deletes its pods. It also removes owned probe namespaces
+   that an interrupted run left behind more than an hour ago. Then it starts
+   one short-lived pod
    on each schedulable node, pinned with `nodeName`. Each pod reads that
    node's egress address from `egressEchoURL`. The pods require
    `restricted-v2` through `openshift.io/required-scc` (OpenShift 4.14 or
@@ -344,13 +347,16 @@ The defaults are `envFile: /etc/ai-sdlc-remote-caddy/caddy.env`,
    the previous file is kept as `caddy.env.ai-sdlc-up.bak`. It then runs
    `systemctl restart ai-sdlc-remote-caddy` and waits until the unit is
    active. When the set is already right, nothing is written or restarted.
+   A marker file (`caddy.env.ai-sdlc-up.pending`) exists from just before
+   the write until the restart succeeds. If a run stops in between, the next
+   run restarts the unit even though the file already holds the set.
 4. Checks from every node, again with probe pods, that
    `GET <upstream>/v1/models` answers 401: admitted, token required. The
    probe sends no credential and never reads the token file. A 403 stops up
    with `model-bridge-egress-refused`. Then up deletes the namespace.
-5. After a successful installer run, removes the installer host address
-   again, unless a node or `additionalCIDRs` leaves through the same
-   address. It restarts Caddy and repeats the 401 check. A failed up keeps
+5. After a successful installer run, measures every node again. It then
+   removes the installer host address, unless a node (now) or
+   `additionalCIDRs` leaves through the same address. It restarts Caddy and repeats the 401 check. A failed up keeps
    the host admitted for the rerun.
 
 `./install.sh openshift status` takes the same measurement, but only reads

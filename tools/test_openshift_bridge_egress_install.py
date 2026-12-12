@@ -50,9 +50,10 @@ class FakeKube:
     once (unless their node is in pending) and print their node's egress
     address (None: the echo endpoint did not answer) and Caddy's answer."""
 
-    def __init__(self, caddy, egress, pending=(), egress_ips=(), namespace=None, forced=None):
+    def __init__(self, caddy, egress, pending=(), egress_ips=(), namespaces=(), forced=None):
         self.caddy, self.egress, self.pending = caddy, dict(egress), set(pending)
-        self.egress_ips, self.namespace, self.forced = list(egress_ips), namespace, dict(forced or {})
+        self.egress_ips, self.forced = list(egress_ips), dict(forced or {})
+        self.namespaces = {n['metadata']['name']: n for n in namespaces}
         self.nodes = [{'metadata': {'name': n}, 'spec': {}} for n in self.egress]
         self.pods, self.created, self.deleted, self.calls = {}, [], [], []
         self.now = 0.0
@@ -73,8 +74,8 @@ class FakeKube:
                 return completed(json.dumps({'items': self.nodes}))
             if resource == bridge.EGRESS_IP:
                 return completed(json.dumps({'items': self.egress_ips}))
-            if resource == 'namespace':
-                return completed(json.dumps(self.namespace) if self.namespace else '')
+            if resource == 'namespaces':
+                return completed(json.dumps({'items': list(self.namespaces.values())}))
             if resource == 'pods':
                 return completed(json.dumps({'items': [
                     {'metadata': {'name': n}, 'status': {'phase': 'Pending' if p['spec']['nodeName'] in self.pending
@@ -84,14 +85,14 @@ class FakeKube:
             item = json.loads(input)
             self.created.append(item)
             if item['kind'] == 'Namespace':
-                self.namespace = item
+                self.namespaces[item['metadata']['name']] = item
             else:
                 self.pods[item['metadata']['name']] = item
             return completed()
         if verb == 'delete':
             self.deleted.append(tuple(rest[:2]))
             if rest[0] == 'namespace':
-                self.namespace = None
+                self.namespaces.pop(rest[1], None)
             else:
                 self.pods.pop(rest[1], None)
             return completed()
@@ -175,8 +176,12 @@ class MeasureTests(Base):
         namespaces = [i for i in kube.created if i['kind'] == 'Namespace']
         self.assertEqual(len(namespaces), 1)
         self.assertTrue(up.is_up_owned(namespaces[0], UID, 'ai-sdlc-beta'))
-        self.assertEqual(kube.deleted[-1], ('namespace', bridge.NAMESPACE))
-        self.assertIsNone(kube.namespace)
+        self.assertTrue(namespaces[0]['metadata']['name'].startswith(bridge.NAMESPACE + '-'))
+        self.assertEqual(kube.deleted[-1], ('namespace', namespaces[0]['metadata']['name']))
+        # Every pod ran in that namespace.
+        self.assertEqual({i['metadata']['namespace'] for i in kube.created if i['kind'] == 'Pod'},
+                         {namespaces[0]['metadata']['name']})
+        self.assertEqual(kube.namespaces, {})
         self.assertEqual(kube.pods, {})
 
     def test_probe_pods_are_pinned_and_restricted_v2_compatible(self):
@@ -214,7 +219,7 @@ class MeasureTests(Base):
         self.assertEqual(self.env.read_text(), ENV)
         self.assertEqual(host.restarts, [])
         self.assertFalse((self.dir / ('caddy.env' + bridge.BACKUP_SUFFIX)).exists())
-        self.assertIsNone(kube.namespace)
+        self.assertEqual(kube.namespaces, {})
 
     def test_a_pod_that_never_finishes_times_out_as_unanswered(self):
         config = self.config(probeSeconds=30)
@@ -237,29 +242,30 @@ class MeasureTests(Base):
             session.admit(self.cluster(config, kube), UID)
         self.assertEqual(kube.created, [])
 
-    def test_a_foreign_probe_namespace_is_refused(self):
+    def test_only_old_owned_probe_namespaces_are_removed(self):
         config = self.config()
-        kube = FakeKube(self.caddy, self.NODES, namespace={'metadata': {'name': bridge.NAMESPACE}})
-        with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
-            session = bridge.prepare(config, FakeHost(self.caddy))
-        with self.assertRaisesRegex(ValueError, 'did not create'):
-            session.admit(self.cluster(config, kube), UID)
-        self.assertEqual(kube.created, [])
+        old, recent, foreign = (bridge.namespace_object(bridge.NAMESPACE + '-' + n, UID, 'ai-sdlc-beta')
+                                for n in ('old', 'recent', 'foreign'))
+        old['metadata']['creationTimestamp'] = '2026-12-12T08:00:00Z'
+        recent['metadata']['creationTimestamp'] = '2026-12-12T09:50:00Z'
+        foreign['metadata']['creationTimestamp'] = '2026-12-12T08:00:00Z'
+        foreign['metadata']['annotations'][up.OWNER_ANNOTATION] = 'another-cluster'
+        kube = FakeKube(self.caddy, self.NODES, namespaces=[old, recent, foreign])
+        now = bridge.datetime.datetime(2026, 12, 12, 10, 0, tzinfo=bridge.datetime.timezone.utc)
+        removed = bridge.remove_stale_namespaces(self.cluster(config, kube), UID, 'ai-sdlc-beta', now)
+        self.assertEqual(removed, [bridge.NAMESPACE + '-old'])
+        self.assertEqual(sorted(kube.namespaces), [bridge.NAMESPACE + '-foreign', bridge.NAMESPACE + '-recent'])
 
-    def test_a_terminating_owned_namespace_is_waited_for(self):
+    def test_concurrent_sessions_use_their_own_namespaces(self):
         config = self.config()
-        owned = bridge.namespace_object(UID, 'ai-sdlc-beta')
-        owned['metadata']['deletionTimestamp'] = '2026-12-12T00:00:00Z'
-        kube = FakeKube(self.caddy, self.NODES, namespace=owned)
-        sleep = kube.sleep
-
-        def gone(seconds):
-            sleep(seconds)
-            kube.namespace = None
-
-        kube.sleep = gone
-        bridge.ensure_namespace(self.cluster(config, kube), UID, 'ai-sdlc-beta', 60)
-        self.assertEqual([i['kind'] for i in kube.created], ['Namespace'])
+        kube = FakeKube(self.caddy, self.NODES)
+        cluster = self.cluster(config, kube)
+        with bridge.probe_namespace(cluster, config, UID) as first:
+            with bridge.probe_namespace(cluster, config, UID) as second:
+                self.assertNotEqual(first.namespace, second.namespace)
+            # The second session's cleanup leaves the first one's namespace.
+            self.assertEqual(list(kube.namespaces), [first.namespace])
+        self.assertEqual(kube.namespaces, {})
 
 
 class AllowlistTests(Base):
@@ -308,6 +314,32 @@ class AllowlistTests(Base):
         session.admit(cluster, UID)
         self.assertEqual(self.allowlist(), ['192.0.2.0/28', '203.0.113.10/32', '203.0.113.11/32'])
 
+    def test_equivalent_additional_networks_cause_no_rewrite(self):
+        session, cluster, _, host = self.admit(additionalCIDRs=['2001:0DB8::/32'], admitInstallerHost=False)
+        report = session.admit(cluster, UID)
+        self.assertIn('2001:db8::/32', self.allowlist())
+        self.assertEqual(report['before']['stale'], ['203.0.113.99/32'])
+        session, cluster, _, host = self.admit(additionalCIDRs=['2001:0DB8::/32'], admitInstallerHost=False)
+        report = session.admit(cluster, UID)
+        self.assertFalse(report['changed'])
+        self.assertNotIn('reason', report['before'])
+        self.assertEqual(host.restarts, [])
+
+    def test_an_interrupted_activation_is_restarted_by_the_next_run(self):
+        session, cluster, _, host = self.admit(host=FakeHost(self.caddy, restart_fails=True))
+        with self.assertRaises(ValueError):
+            session.admit(cluster, UID)
+        marker = Path(str(self.env) + bridge.PENDING_SUFFIX)
+        self.assertTrue(marker.exists())
+        # The file holds the set, but Caddy never loaded it.
+        session, cluster, _, host = self.admit()
+        report = session.admit(cluster, UID)
+        self.assertFalse(report['changed'])
+        self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'])
+        self.assertIn('pendingActivation', report)
+        self.assertFalse(marker.exists())
+        self.assertEqual(set(report['verification'].values()), {'401'})
+
     def test_a_failed_restart_names_the_unit_and_keeps_the_backup(self):
         session, cluster, _, _ = self.admit(host=FakeHost(self.caddy, restart_fails=True))
         with self.assertRaisesRegex(ValueError, 'ai-sdlc-remote-caddy is failed'):
@@ -326,7 +358,7 @@ class VerificationTests(Base):
             session.admit(self.cluster(config, kube), UID)
         rounds = len([i for i in kube.created if i['kind'] == 'Pod']) // len(self.NODES)
         self.assertEqual(rounds, 1 + bridge.VERIFY_ATTEMPTS)
-        self.assertIsNone(kube.namespace)
+        self.assertEqual(kube.namespaces, {})
 
     def test_a_late_restart_is_absorbed_by_a_second_round(self):
         config = self.config()
@@ -374,7 +406,7 @@ class InstallerHostTests(Base):
         self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32'])
         self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'] * 2)
         self.assertEqual(release['verification'], {n: '401' for n in self.NODES})
-        self.assertIsNone(kube.namespace)
+        self.assertEqual(kube.namespaces, {})
 
     def test_a_host_sharing_a_node_address_is_kept(self):
         session, cluster, _, host = self.admit(host=FakeHost(self.caddy, address='203.0.113.11'))
@@ -382,6 +414,16 @@ class InstallerHostTests(Base):
         release = session.release(cluster, UID)
         self.assertFalse(release['installerHost']['released'])
         self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32'])
+        self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'])
+
+    def test_release_measures_again_and_keeps_the_host_a_node_moved_to(self):
+        session, cluster, kube, host = self.admit()
+        session.admit(cluster, UID)
+        kube.egress['worker-1'] = HOST  # the node now leaves through the installer host's address
+        release = session.release(cluster, UID)
+        self.assertFalse(release['installerHost']['released'])
+        self.assertEqual(release['nodes']['worker-1'], HOST)
+        self.assertIn('198.51.100.7/32', self.allowlist())
         self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'])
 
     def test_release_and_admission_are_configurable(self):
@@ -470,7 +512,19 @@ class DriftTests(Base):
         self.assertTrue(any(p.startswith(bridge.REFUSED) for p in report['problems']))
         # status only reads the file.
         self.assertEqual(self.env.read_text(), ENV.replace('203.0.113.99/32', '75.126.251.6/32 203.0.113.10/32'))
-        self.assertIsNone(kube.namespace)
+        self.assertEqual(kube.namespaces, {})
+
+    def test_a_failed_kubectl_write_is_a_problem_not_a_lost_report(self):
+        config = self.config()
+        kube = FakeKube(self.caddy, self.NODES)
+        cluster = self.cluster(config, kube)
+
+        def refuse(item):
+            raise bridge.subprocess.CalledProcessError(1, ['kubectl', 'create'])
+
+        cluster.create = refuse
+        report = bridge.status(cluster, config, UID)
+        self.assertEqual(len(report['problems']), 1)
 
     def test_no_drift_no_problem(self):
         self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.10/32 203.0.113.11/32'))
@@ -551,7 +605,7 @@ class ConfigTests(up_tests.Base):
         self.assertEqual(steps[-2:], ['installer', 'model-bridge-release-host'])
         egress = plan['steps'][4]
         self.assertEqual(egress['identity'], 'admin')
-        self.assertEqual(egress['measure']['namespace'], bridge.NAMESPACE)
+        self.assertEqual(egress['measure']['namespace'], bridge.NAMESPACE + '-RUN_ID')
         self.assertEqual(egress['allowlist']['file'], '/etc/ai-sdlc-remote-caddy/caddy.env')
         self.assertIn('401', egress['verify'])
         out = io.StringIO()

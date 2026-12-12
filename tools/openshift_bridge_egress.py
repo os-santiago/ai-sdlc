@@ -16,7 +16,7 @@ restart) otherwise turns into 403 answers and crash-looping gateways.
    egressEchoURL (./install.sh local probes the upstream from this host);
 2. after the operators, before the installer, as the configured (admin)
    identity (admit): one short-lived pod per schedulable node, pinned with
-   nodeName in a temporary namespace up owns (ai-sdlc-egress-probe), reads
+   nodeName in a temporary namespace up owns (ai-sdlc-egress-probe-<run id>), reads
    the node's public egress address from egressEchoURL. Every node must
    answer: a partial measurement never becomes the allowlist. CLUSTER_EGRESS
    becomes exactly the measured addresses, additionalCIDRs and (while up
@@ -35,7 +35,9 @@ the observed and allowed addresses. No credential is read, sent or printed:
 the check expects 401 precisely because it sends none, and only the
 CLUSTER_EGRESS line of the environment file is interpreted.
 """
+import collections
 import contextlib
+import datetime
 import ipaddress
 import json
 import os
@@ -44,6 +46,7 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -58,7 +61,13 @@ DEFAULTS = {'envFile': '/etc/ai-sdlc-remote-caddy/caddy.env', 'service': 'ai-sdl
             'probeImage': 'registry.access.redhat.com/ubi9/ubi-minimal', 'probeSeconds': 180}
 FIELDS = ('mode',) + tuple(DEFAULTS)
 VARIABLE = 'CLUSTER_EGRESS'
+# One namespace per probe session (prefix + run id), so a concurrent up and
+# status never delete each other's pods; leftovers of an interrupted session
+# (owned, older than STALE_SECONDS) are removed by the next one.
 NAMESPACE = 'ai-sdlc-egress-probe'
+PROBE_LABEL = 'ai-sdlc.io/egress-probe'
+STALE_SECONDS = 3600
+PENDING_SUFFIX = '.ai-sdlc-up.pending'
 RUN_LABEL = 'ai-sdlc.io/egress-probe-run'
 NODE_ANNOTATION = 'ai-sdlc.io/egress-probe-node'
 REQUIRED_SCC_ANNOTATION = 'openshift.io/required-scc'
@@ -177,8 +186,9 @@ def plan_steps(config, when):
                           + bridge['service'] + ' loaded, install.modelUpstream HTTPS'
                           + (', the installer host\'s public address from ' + bridge['egressEchoURL']
                              if bridge['admitInstallerHost'] else ''),
-             'measure': {'namespace': NAMESPACE, 'note': 'created when absent (labelled ai-sdlc.io/openshift-up) and '
-                         'deleted afterwards', 'pods': 'one per schedulable node (nodeName; restricted-v2: non-root, '
+             'measure': {'namespace': NAMESPACE + '-RUN_ID', 'note': 'one per probe session (labelled '
+                         'ai-sdlc.io/openshift-up), deleted afterwards; owned leftovers older than %d s are removed'
+                         % STALE_SECONDS, 'pods': 'one per schedulable node (nodeName; restricted-v2: non-root, '
                          'no fixed UID, every capability dropped, RuntimeDefault seccomp, read-only root)',
                          'image': bridge['probeImage'], 'echo': bridge['egressEchoURL'],
                          'timeoutSeconds': bridge['probeSeconds'],
@@ -357,19 +367,19 @@ def schedulable_nodes(cluster):
     return sorted(names)
 
 
-def namespace_object(cluster_uid, cluster_name):
+def namespace_object(name, cluster_uid, cluster_name):
     import openshift_up
-    return openshift_up._owned({'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': NAMESPACE}},
-                               cluster_uid, cluster_name)
+    return openshift_up._owned({'apiVersion': 'v1', 'kind': 'Namespace',
+                                'metadata': {'name': name, 'labels': {PROBE_LABEL: 'true'}}}, cluster_uid, cluster_name)
 
 
-def probe_pod(name, node, run_id, image, echo_url, models, seconds):
+def probe_pod(namespace, name, node, run_id, image, echo_url, models, seconds):
     """A short-lived pod pinned to node, admitted by restricted-v2 unchanged.
     The admin identity that creates it may use every SCC, and a higher
     priority one (anyuid) would run the image as root, which runAsNonRoot then
     refuses: openshift.io/required-scc selects restricted-v2 (OpenShift 4.14+)."""
     return {'apiVersion': 'v1', 'kind': 'Pod',
-            'metadata': {'name': name, 'namespace': NAMESPACE, 'labels': {RUN_LABEL: run_id},
+            'metadata': {'name': name, 'namespace': namespace, 'labels': {RUN_LABEL: run_id},
                          'annotations': {NODE_ANNOTATION: node, REQUIRED_SCC_ANNOTATION: REQUIRED_SCC}},
             'spec': {'nodeName': node, 'restartPolicy': 'Never', 'automountServiceAccountToken': False,
                      # The image pull counts against it, so it follows the round's window.
@@ -384,44 +394,50 @@ def probe_pod(name, node, run_id, image, echo_url, models, seconds):
                                                          'runAsNonRoot': True, 'capabilities': {'drop': ['ALL']}}}]}}
 
 
-def ensure_namespace(cluster, cluster_uid, cluster_name, seconds):
+def _age_seconds(item, now):
+    try:
+        created = datetime.datetime.strptime(item['metadata']['creationTimestamp'], '%Y-%m-%dT%H:%M:%SZ')
+    except (KeyError, TypeError, ValueError):
+        return 0
+    return (now - created.replace(tzinfo=datetime.timezone.utc)).total_seconds()
+
+
+def remove_stale_namespaces(cluster, cluster_uid, cluster_name, now=None):
+    """Owned probe namespaces an interrupted session left behind; a recent one
+    may belong to a concurrent up or status and is left alone."""
     import openshift_up
-    deadline = cluster.clock() + seconds
-    while True:
-        current = cluster.get('namespace', NAMESPACE)
-        if current is None:
-            cluster.create(namespace_object(cluster_uid, cluster_name))
-            return
-        if not openshift_up.is_up_owned(current, cluster_uid, cluster_name):
-            raise ValueError('Namespace ' + NAMESPACE + ' exists but this configuration\'s up did not create it; '
-                             'refusing to run the egress probe in it. Nothing was changed')
-        if not (current.get('metadata') or {}).get('deletionTimestamp'):
-            return
-        if cluster.clock() >= deadline:
-            raise ValueError('Namespace ' + NAMESPACE + ' is still terminating from an earlier probe')
-        cluster.sleep(POLL_SECONDS)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    removed = []
+    for item in cluster.get('namespaces', selector=PROBE_LABEL + '=true'):
+        meta = item.get('metadata') or {}
+        if (openshift_up.is_up_owned(item, cluster_uid, cluster_name) and not meta.get('deletionTimestamp')
+                and _age_seconds(item, now) > STALE_SECONDS):
+            cluster.delete('namespace', meta['name'])
+            removed.append(meta['name'])
+    return removed
 
 
-def probe_round(cluster, nodes, bridge, models, seconds):
+def probe_round(cluster, probe, bridge, models, seconds):
     """One pod per node; {node: (address or None, http code or None)}. A pod
     that does not finish within seconds counts as unanswered."""
     run_id = secrets.token_hex(4)
     names = {}
+    nodes = probe.nodes
     for index, node in enumerate(nodes):
         name = 'egress-probe-%s-%d' % (run_id, index)
         names[name] = node
-        cluster.create(probe_pod(name, node, run_id, bridge['probeImage'], bridge['egressEchoURL'], models, seconds))
+        cluster.create(probe_pod(probe.namespace, name, node, run_id, bridge['probeImage'], bridge['egressEchoURL'], models, seconds))
     results = {node: (None, None) for node in nodes}
     finished = set()
     deadline = cluster.clock() + seconds
     while True:
-        for item in cluster.get('pods', namespace=NAMESPACE, selector=RUN_LABEL + '=' + run_id):
+        for item in cluster.get('pods', namespace=probe.namespace, selector=RUN_LABEL + '=' + run_id):
             name = item['metadata']['name']
             phase = (item.get('status') or {}).get('phase')
             if name in names and name not in finished and phase in ('Succeeded', 'Failed'):
                 finished.add(name)
                 if phase == 'Succeeded':
-                    logs = cluster.run(cluster.kubectl + ['logs', '-n', NAMESPACE, name], capture_output=True, check=False)
+                    logs = cluster.run(cluster.kubectl + ['logs', '-n', probe.namespace, name], capture_output=True, check=False)
                     lines = (logs.stdout or '').splitlines() if logs.returncode == 0 else []
                     address = parse_address(lines[0]) if lines else None
                     code = lines[1].strip() if len(lines) > 1 and re.fullmatch(r'[0-9]{3}', lines[1].strip()) else None
@@ -430,7 +446,7 @@ def probe_round(cluster, nodes, bridge, models, seconds):
             break
         cluster.sleep(POLL_SECONDS)
     for name in names:
-        cluster.delete('pod', name, NAMESPACE)
+        cluster.delete('pod', name, probe.namespace)
     return results
 
 
@@ -441,34 +457,42 @@ def refuse_egress_ip(cluster):
                          'and remove modelBridge, or drop the EgressIP (' + DOCS + ')')
 
 
+Probe = collections.namedtuple('Probe', 'namespace nodes')
+
+
 @contextlib.contextmanager
 def probe_namespace(cluster, config, cluster_uid):
-    """The schedulable nodes, with the temporary namespace in place; the
+    """A Probe (its own temporary namespace, the schedulable nodes); the
     namespace is deleted on exit, whatever happened."""
-    bridge = settings(config)
     refuse_egress_ip(cluster)
     nodes = schedulable_nodes(cluster)
     if not nodes:
         raise ValueError('No schedulable node to measure the egress from')
-    ensure_namespace(cluster, cluster_uid, config['cluster'], bridge['probeSeconds'])
+    remove_stale_namespaces(cluster, cluster_uid, config['cluster'])
+    name = NAMESPACE + '-' + secrets.token_hex(4)
+    cluster.create(namespace_object(name, cluster_uid, config['cluster']))
     try:
-        yield nodes
+        yield Probe(name, nodes)
     finally:
-        cluster.delete('namespace', NAMESPACE)
+        cluster.delete('namespace', name)
 
 
-def measure(cluster, config, nodes, models, require_complete=True):
+def measure(cluster, config, probe, models, require_complete=True):
     """{node: (address, code)} for every node. With require_complete, a node
     without an address raises: a partial measurement never becomes the
     allowlist."""
     bridge = settings(config)
-    results = probe_round(cluster, nodes, bridge, models, bridge['probeSeconds'])
+    results = probe_round(cluster, probe, bridge, models, bridge['probeSeconds'])
     missing = sorted(node for node, (address, _) in results.items() if address is None)
     if missing and require_complete:
         raise ValueError(INCOMPLETE + ': no egress address measured from ' + ', '.join(missing) + ' within %d s (image '
                          '%s, echo %s); the allowlist is left unchanged. Rerun up, or check the nodes\' egress to the '
                          'echo endpoint (%s)' % (bridge['probeSeconds'], bridge['probeImage'], bridge['egressEchoURL'], DOCS))
     return results
+
+
+def normalized(networks):
+    return {str(ipaddress.ip_network(n, strict=False)) for n in networks}
 
 
 def covered(address, networks):
@@ -484,7 +508,7 @@ def drift(observed, allowed, expected_extra=()):
     allowed = list(allowed or [])
     nodes = sorted(set(observed))
     missing = [a for a in nodes if not covered(a, allowed)]
-    accounted = {host_network(a) for a in nodes} | set(expected_extra)
+    accounted = {host_network(a) for a in nodes} | normalized(expected_extra)
     stale = sorted(n for n in allowed if n not in accounted)
     result = {'observed': [host_network(a) for a in nodes], 'allowed': allowed}
     if missing or stale:
@@ -493,11 +517,11 @@ def drift(observed, allowed, expected_extra=()):
     return result
 
 
-def verify(cluster, config, nodes, models, host):
+def verify(cluster, config, probe, models, host):
     """Every node's GET /v1/models answers 401 (no credential sent); a few
     rounds absorb Caddy's restart. Returns {node: code}; raises otherwise."""
     for attempt in range(VERIFY_ATTEMPTS):
-        results = measure(cluster, config, nodes, models, require_complete=False)
+        results = measure(cluster, config, probe, models, require_complete=False)
         codes = {node: code or '000' for node, (_, code) in results.items()}
         if all(code == ADMITTED_CODE for code in codes.values()):
             return codes
@@ -536,48 +560,67 @@ class Bridge:
         return self
 
     def desired(self, with_host):
-        networks = {host_network(a) for a in self.nodes} | set(self.bridge['additionalCIDRs'])
+        networks = {host_network(a) for a in self.nodes} | normalized(self.bridge['additionalCIDRs'])
         if with_host and self.host_address:
             networks.add(host_network(self.host_address))
         return sorted(networks, key=lambda n: (ipaddress.ip_network(n).version, ipaddress.ip_network(n)))
 
-    def apply(self, cluster, nodes, networks):
-        backup = write_env(self.bridge['envFile'], networks)
-        report = {'changed': backup is not None, 'allowed': networks}
-        if backup is not None:
+    def apply(self, cluster, probe, networks):
+        """Write the allowlist when its set differs and restart the unit. A
+        marker beside the file records an activation in progress: a run
+        interrupted between the write and the restart leaves it, and the next
+        run restarts the unit although the file already holds the set."""
+        real = os.path.realpath(self.bridge['envFile'])
+        marker = real + PENDING_SUFFIX
+        _, current = read_env(real)
+        changed = current is None or set(current) != set(networks)
+        pending = os.path.exists(marker)
+        report = {'changed': changed, 'allowed': networks}
+        if changed or pending:
+            _atomic_write(marker, b'', os.stat(real))
+            if changed:
+                report['backup'] = write_env(real, networks)
             self.host.restart(self.bridge['service'])
-            report.update(backup=backup, restarted=self.bridge['service'])
-        report['verification'] = verify(cluster, self.config, nodes, self.models, self.host)
+            os.unlink(marker)
+            report['restarted'] = self.bridge['service']
+            if pending and not changed:
+                report['pendingActivation'] = 'restarted: an earlier run wrote the file but did not finish the restart'
+        report['verification'] = verify(cluster, self.config, probe, self.models, self.host)
         return report
+
+    def measure_nodes(self, cluster, probe):
+        results = measure(cluster, self.config, probe, self.models)
+        self.nodes = sorted({address for address, _ in results.values()})
+        return {node: address for node, (address, _) in sorted(results.items())}
 
     def admit(self, cluster, cluster_uid):
         """Measure every node, rewrite the allowlist when it differs, restart,
         and check 401 from every node."""
-        with probe_namespace(cluster, self.config, cluster_uid) as nodes:
-            results = measure(cluster, self.config, nodes, self.models)
-            self.nodes = sorted({address for address, _ in results.values()})
-            _, current = read_env(os.path.realpath(self.bridge['envFile']))
+        with probe_namespace(cluster, self.config, cluster_uid) as probe:
             report = {'envFile': self.bridge['envFile'], 'service': self.bridge['service'], 'upstream': self.models,
-                      'nodes': {node: address for node, (address, _) in sorted(results.items())}}
+                      'nodes': self.measure_nodes(cluster, probe)}
+            _, current = read_env(os.path.realpath(self.bridge['envFile']))
             extra = set(self.bridge['additionalCIDRs']) | ({host_network(self.host_address)} if self.host_address else set())
             report['before'] = drift(self.nodes, current, extra)
             if self.host_address:
                 report['installerHost'] = {'address': host_network(self.host_address), 'admitted': True}
-            report.update(self.apply(cluster, nodes, self.desired(with_host=True)))
+            report.update(self.apply(cluster, probe, self.desired(with_host=True)))
         return report
 
     def release(self, cluster, cluster_uid):
-        """After a successful installer run: drop the installer host address
-        unless a node or additionalCIDRs needs it."""
+        """After a successful installer run: measure again (a node may have
+        moved to the installer host's address meanwhile), then drop that
+        address unless a node or additionalCIDRs needs it."""
         if not (self.host_address and self.bridge['releaseInstallerHost']):
             return None
-        networks = self.desired(with_host=False)
         address = host_network(self.host_address)
-        if address in networks:
-            return {'installerHost': {'address': address, 'released': False,
-                                      'note': 'kept: a node or additionalCIDRs uses the same address'}}
-        with probe_namespace(cluster, self.config, cluster_uid) as nodes:
-            report = self.apply(cluster, nodes, networks)
+        with probe_namespace(cluster, self.config, cluster_uid) as probe:
+            nodes = self.measure_nodes(cluster, probe)
+            networks = self.desired(with_host=False)
+            if address in networks:
+                return {'nodes': nodes, 'installerHost': {'address': address, 'released': False,
+                                                          'note': 'kept: a node or additionalCIDRs uses the same address'}}
+            report = dict(nodes=nodes, **self.apply(cluster, probe, networks))
         report['installerHost'] = {'address': address, 'released': True}
         return report
 
@@ -600,9 +643,9 @@ def status(cluster, config, cluster_uid, host=None):
     try:
         models = models_url(config['install']['modelUpstream'])
         _, current = read_env(os.path.realpath(bridge['envFile']))
-        with probe_namespace(cluster, config, cluster_uid) as nodes:
-            results = measure(cluster, config, nodes, models, require_complete=False)
-    except (OSError, ValueError) as error:
+        with probe_namespace(cluster, config, cluster_uid) as probe:
+            results = measure(cluster, config, probe, models, require_complete=False)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         report['problems'].append(install_model_probe.sanitize(str(error), limit=400))
         return report
     nodes = {node: address for node, (address, _) in sorted(results.items())}
