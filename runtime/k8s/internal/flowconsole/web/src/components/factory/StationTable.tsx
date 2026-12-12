@@ -11,8 +11,8 @@ interface StationTableProps {
   t: Translate;
 }
 
-function header(t: Translate, labelKey: string, helpKey: string) {
-  return <Th title={t(helpKey)} modifier="wrap">{t(labelKey)}</Th>;
+function header(t: Translate, labelKey: string, helpKey?: string) {
+  return <Th modifier="wrap" info={helpKey ? { tooltip: t(helpKey) } : undefined}>{t(labelKey)}</Th>;
 }
 
 export function StationTable({ stations, bottleneck, t }: StationTableProps) {
@@ -32,14 +32,14 @@ export function StationTable({ stations, bottleneck, t }: StationTableProps) {
 
   return (
     <Card isFullHeight>
-      <CardTitle>{t('fx.stations')}</CardTitle>
+      <CardTitle component="h2">{t('fx.stations')}</CardTitle>
       <CardBody>
         <p className="aisf-bottleneck">{bottleneckLine}</p>
         <div className="aisf-table-scroll">
           <Table aria-label={t('fx.stations')} variant="compact" gridBreakPoint="grid-lg">
             <Thead>
               <Tr>
-                {header(t, 'fx.col.station', 'fx.col.station')}
+                {header(t, 'fx.col.station')}
                 {header(t, 'fx.col.work', 'fx.col.work.help')}
                 {header(t, 'fx.col.completed', 'fx.col.completed.help')}
                 {header(t, 'fx.col.wip', 'fx.col.wip.help')}
@@ -75,15 +75,23 @@ export function StationTable({ stations, bottleneck, t }: StationTableProps) {
                     </Td>
                     <Td dataLabel={t('fx.col.processing')} modifier="nowrap">
                       {station.measured ? (station.runs ? `${dur(station.processingP50Ms)} / ${dur(station.processingP90Ms)}` : '–') : (
-                        <span title={t('fx.notmeasured.help')}>–</span>
+                        <span className="aisf-muted" title={t('fx.notmeasured.help')}>{t('fx.notmeasured')}</span>
                       )}
                     </Td>
                     <Td dataLabel={t('fx.col.stops')} modifier="nowrap">
                       {station.refused + station.stopped ? t('fx.stops', { r: station.refused, s: station.stopped }) : '0'}
                     </Td>
                     <Td dataLabel={t('fx.col.share')} modifier="nowrap">
-                      {share > 0 ? (
-                        <div className="aisf-share" title={t('fx.share.help', { q: dur(station.queueTotalMs), p: dur(station.processingTotalMs) })}>
+                      {totalLoad > 0 ? (
+                        <div
+                          className="aisf-share"
+                          title={t('fx.share.help', { q: dur(station.queueTotalMs), p: dur(station.processingTotalMs) })}
+                          role="meter"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(share * 100)}
+                          aria-label={`${pct(share)} · ${t('fx.share.help', { q: dur(station.queueTotalMs), p: dur(station.processingTotalMs) })}`}
+                        >
                           <span className="aisf-share-track" aria-hidden="true">
                             <span className="aisf-share-bar" style={{ width: `${share * 100}%` }} />
                           </span>

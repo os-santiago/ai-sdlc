@@ -105,6 +105,9 @@ func TestFactoryLiveFixture(t *testing.T) {
 	if doc.Lots.Count != 1 || doc.Lots.Bucket != "hour" || len(doc.Lots.Buckets) != 2 || doc.Lots.Buckets[0].Count != 1 || *doc.Lots.LeadP50Ms != *d.LeadTimeMs {
 		t.Fatalf("lots %+v", doc.Lots)
 	}
+	if len(doc.Lots.Deliveries) != 1 || doc.Lots.Deliveries[0].ID != d.Decided.ID {
+		t.Fatalf("delivery identity %+v", doc.Lots.Deliveries)
+	}
 	// Tool errors of #2 (both followed by more work) and its uncertain stop
 	// (followed by a new admission and work): all resolved.
 	if doc.Incidents.Total != 3 || doc.Incidents.Open != 0 {

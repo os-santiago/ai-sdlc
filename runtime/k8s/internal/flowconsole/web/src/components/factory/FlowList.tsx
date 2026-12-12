@@ -8,7 +8,7 @@ import {
   DescriptionListTerm,
   Label
 } from '@patternfly/react-core';
-import { Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
+import { ExpandableRowContent, Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
 import { useState, type ReactNode } from 'react';
 import { dur, stamp } from '../../format';
 import type { Translate } from '../../i18n';
@@ -82,6 +82,7 @@ function FlowDetail({ flow, t }: { flow: FactoryFlow; t: Translate }) {
   const route = laneRoute(flow.lane);
   return (
     <DescriptionList isCompact isHorizontal className="aisf-flow-detail">
+      <DetailRow term={t('fx.d.lane')}>{flow.lane}</DetailRow>
       <DetailRow term={t('fx.d.path')}>{(flow.path || []).map((station) => stationLabel(station, t)).join(' → ') || '–'}</DetailRow>
       {route && (
         <DetailRow term={t('fx.d.progress')}>
@@ -96,6 +97,15 @@ function FlowDetail({ flow, t }: { flow: FactoryFlow; t: Translate }) {
       )}
       {flow.repairOrigins?.length ? <DetailRow term={t('fx.d.repairs')}>{flow.repairOrigins.join(', ')}</DetailRow> : null}
       {flow.interruptions ? <DetailRow term={t('fx.d.interruptions')}>{flow.interruptions}</DetailRow> : null}
+      {flow.milestones?.some((milestone) => milestone.state !== 'not-configured') ? (
+        <DetailRow term={t('fx.col.progress')}>
+          <ul className="aisf-milestone-list">
+            {flow.milestones.filter((milestone) => milestone.state !== 'not-configured').map((milestone) => (
+              <li key={`${milestone.module || ''}:${milestone.name}`}>{describeMilestone(milestone, t, stamp)}</li>
+            ))}
+          </ul>
+        </DetailRow>
+      ) : null}
       <DetailRow term={flow.outcome === 'in-progress' ? t('fx.d.last') : t('fx.d.decided')}>
         {stamp(event.time)} · {[event.stage, event.step, event.kind, event.diagnostic].filter(Boolean).join(' / ')}
         {event.attempt ? ` · ${t('fx.attempt', { n: event.attempt })}` : ''}
@@ -120,16 +130,16 @@ export function FlowList({ flows, totalFlows, t }: FlowListProps) {
 
   return (
     <Card isFullHeight>
-      <CardTitle>
+      <CardTitle component="h2">
         {t('fx.flows')} <span className="aisf-muted">{t('fx.flows.count', { n: shown.length, m: totalFlows })}</span>
       </CardTitle>
       <CardBody>
         <p className="aisf-muted">{t('fx.flows.sub')}</p>
         <div className="aisf-table-scroll">
-          <Table aria-label={t('fx.flows')} variant="compact" gridBreakPoint="grid-lg">
+          <Table aria-label={t('fx.flows')} variant="compact" gridBreakPoint="grid-lg" isExpandable>
             <Thead>
               <Tr>
-                <Th screenReaderText={t('fx.flows.sub')} />
+                <Th screenReaderText={t('fx.flows.expand')} />
                 <Th>{t('fx.col.flow')}</Th>
                 <Th>{t('fx.col.state')}</Th>
                 <Th width={30}>{t('fx.col.detail')}</Th>
@@ -143,13 +153,13 @@ export function FlowList({ flows, totalFlows, t }: FlowListProps) {
               const isOpen = expanded.has(flow.lane);
               return (
                 <Tbody key={flow.lane} isExpanded={isOpen}>
-                  <Tr>
+                  <Tr isContentExpanded={isOpen}>
                     <Td
                       expand={{
                         rowIndex,
                         isExpanded: isOpen,
                         onToggle: () => toggle(flow.lane),
-                        expandId: `flow-${flow.lane}`
+                        expandId: 'flow-expand'
                       }}
                     />
                     <Td dataLabel={t('fx.col.flow')} modifier="nowrap">
@@ -170,7 +180,9 @@ export function FlowList({ flows, totalFlows, t }: FlowListProps) {
                   </Tr>
                   <Tr isExpanded={isOpen}>
                     <Td colSpan={7}>
-                      <FlowDetail flow={flow} t={t} />
+                      <ExpandableRowContent>
+                        <FlowDetail flow={flow} t={t} />
+                      </ExpandableRowContent>
                     </Td>
                   </Tr>
                 </Tbody>

@@ -18,7 +18,7 @@ export function LotsChart({ lots, t }: { lots: FactoryLots; t: Translate }) {
 
   return (
     <Card isFullHeight>
-      <CardTitle>{t(lots.bucket === 'day' ? 'fx.lots.day' : 'fx.lots.hour')}</CardTitle>
+      <CardTitle component="h2">{t(lots.bucket === 'day' ? 'fx.lots.day' : 'fx.lots.hour')}</CardTitle>
       <CardBody>
         <svg
           className="aisf-lots-chart"
@@ -80,7 +80,7 @@ export function LotsChart({ lots, t }: { lots: FactoryLots; t: Translate }) {
               </Thead>
               <Tbody>
                 {lots.deliveries.map((delivery, index) => (
-                  <Tr key={`${delivery.lane}:${delivery.time}:${delivery.attempt || 1}:${delivery.leadTimeMs}:${index}`}>
+                  <Tr key={delivery.id || `${delivery.lane}:${delivery.time}:${delivery.attempt || 1}:${delivery.leadTimeMs}:${index}`}>
                     <Td dataLabel={t('fx.col.merged')}>{stamp(delivery.time)}</Td>
                     <Td dataLabel={t('fx.col.flow')} title={delivery.lane}>{laneName(delivery.lane, delivery.issue)}</Td>
                     <Td dataLabel={t('fx.col.attempt')}>{delivery.attempt || 1}</Td>

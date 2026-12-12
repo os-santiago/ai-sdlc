@@ -140,6 +140,7 @@ export interface FactoryBucket {
 }
 
 export interface FactoryDelivery {
+  id?: string;
   lane: string;
   issue?: number;
   time: string;

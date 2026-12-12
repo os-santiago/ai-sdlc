@@ -12,7 +12,7 @@ import type { Translate } from '../i18n';
 export function TimelinePage({ t }: { t: Translate }) {
   return (
     <PageSection>
-      <EmptyState titleText={t('pf.migration.title')} headingLevel="h2" icon={CubesIcon} variant="lg">
+      <EmptyState titleText={t('pf.migration.title')} headingLevel="h1" icon={CubesIcon} variant="lg">
         <EmptyStateBody>{t('pf.migration.body')}</EmptyStateBody>
         <EmptyStateFooter>
           <EmptyStateActions>

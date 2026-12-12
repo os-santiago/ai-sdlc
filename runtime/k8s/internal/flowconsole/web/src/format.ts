@@ -1,17 +1,23 @@
 export const pad = (n: number) => String(n).padStart(2, '0');
 
-export function clock(iso: string): string {
+function parseDate(iso: string): Date | null {
   const d = new Date(iso);
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export function clock(iso: string): string {
+  const d = parseDate(iso);
+  return d ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '–';
 }
 
 export function day(iso: string): string {
-  const d = new Date(iso);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const d = parseDate(iso);
+  return d ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : '–';
 }
 
 export function stamp(iso: string): string {
-  return `${day(iso)} ${clock(iso)}`;
+  const d = parseDate(iso);
+  return d ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}` : '–';
 }
 
 export function pct(rate: number | null | undefined): string {

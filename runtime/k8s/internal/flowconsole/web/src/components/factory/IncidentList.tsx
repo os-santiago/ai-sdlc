@@ -10,7 +10,7 @@ export function IncidentList({ incidents, t }: { incidents: FactoryIncidents; t:
 
   return (
     <Card isFullHeight>
-      <CardTitle>
+      <CardTitle component="h2">
         {t('fx.incidents')} <span className="aisf-muted">{t('fx.andon.count', { o: incidents.open, n: incidents.total })}</span>
       </CardTitle>
       <CardBody>
@@ -18,7 +18,7 @@ export function IncidentList({ incidents, t }: { incidents: FactoryIncidents; t:
         {held && <p className="aisf-hold" role="status">{held}</p>}
         {awaiting && <p className="aisf-hold aisf-awaiting" role="status">{awaiting}</p>}
         {incidents.items.length === 0 ? (
-          <EmptyState variant="xs" titleText={t('fx.incidents.none')}>
+          <EmptyState variant="xs" titleText={t('fx.incidents.none')} headingLevel="h3">
             <EmptyStateBody />
           </EmptyState>
         ) : (

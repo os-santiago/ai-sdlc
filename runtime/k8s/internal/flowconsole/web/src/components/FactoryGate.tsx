@@ -14,7 +14,7 @@ export function FactoryGate({ doc, failed, t, children }: FactoryGateProps) {
   if (!doc) {
     return (
       <PageSection isFilled>
-        {failed ? <Alert variant="danger" title={t('fx.error')} isInline /> : (
+        {failed ? <Alert variant="danger" title={t('fx.error.initial')} isInline /> : (
           <Bullseye className="aisf-loading"><Spinner aria-label={t('fx.loading')} /></Bullseye>
         )}
       </PageSection>

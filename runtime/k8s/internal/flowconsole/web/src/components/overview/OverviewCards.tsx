@@ -49,7 +49,7 @@ export function StatusCard({ doc, t }: { doc: Doc; t: Translate }) {
   const open = doc.incidents.open;
   return (
     <Card isFullHeight>
-      <CardTitle>{t('ov.status')}</CardTitle>
+      <CardTitle component="h2">{t('ov.status')}</CardTitle>
       <CardBody>
         <div className="aisf-health">
           {open === 0 ? (
@@ -82,7 +82,7 @@ export function InventoryCard({ doc, t }: { doc: Doc; t: Translate }) {
   const y = doc.yield;
   return (
     <Card isFullHeight>
-      <CardTitle>{t('view.flows')}</CardTitle>
+      <CardTitle component="h2">{t('view.flows')}</CardTitle>
       <CardBody>
         <ul className="aisf-inventory">
           <InventoryRow icon={<CheckCircleIcon />} className="aisf-health-ok" text={seg(t, 'delivered', y.delivered)} />
@@ -110,7 +110,7 @@ export function PerformanceCard({ doc, t }: { doc: Doc; t: Translate }) {
   ];
   return (
     <Card isFullHeight>
-      <CardTitle>{t('ov.performance')}</CardTitle>
+      <CardTitle component="h2">{t('ov.performance')}</CardTitle>
       <CardBody>
         <DescriptionList isCompact isHorizontal>
           {rows.map(([term, value, note]) => (
@@ -136,7 +136,7 @@ export function AttentionCard({ incidents, t }: { incidents: FactoryIncidents; t
 
   return (
     <Card isFullHeight>
-      <CardTitle>
+      <CardTitle component="h2">
         {t('ov.attention')}{' '}
         {incidents.open > 0 && <Label color="red" isCompact>{t('fx.andon.count', { o: incidents.open, n: incidents.total })}</Label>}
       </CardTitle>
@@ -144,7 +144,7 @@ export function AttentionCard({ incidents, t }: { incidents: FactoryIncidents; t
         {held && <p className="aisf-hold" role="status">{held}</p>}
         {awaiting && <p className="aisf-hold aisf-awaiting" role="status">{awaiting}</p>}
         {empty ? (
-          <EmptyState variant="xs" titleText={t('ov.attention.none')}>
+          <EmptyState variant="xs" titleText={t('ov.attention.none')} headingLevel="h3">
             <EmptyStateBody />
           </EmptyState>
         ) : (
@@ -161,6 +161,7 @@ export function AttentionCard({ incidents, t }: { incidents: FactoryIncidents; t
                 </div>
                 {incident.blocking && <div className="aisf-incident-note">{t('fx.blocking', { m: incident.module || '' })}</div>}
                 {incident.drill && <div className="aisf-incident-note">{t('fx.drill')}</div>}
+                {incident.drillRollbackFailed && <div className="aisf-incident-note">{t('fx.drill.failed')}</div>}
               </li>
             ))}
           </ol>

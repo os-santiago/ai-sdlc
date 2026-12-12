@@ -7,6 +7,7 @@ import { FactoryPage } from './pages/FactoryPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { TimelinePage } from './pages/TimelinePage';
+import { consoleViewFromLocation } from './utils/navigation';
 
 function initialTheme(): Theme {
   const query = new URLSearchParams(window.location.search).get('theme');
@@ -20,14 +21,8 @@ function initialTheme(): Theme {
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
 }
 
-const KNOWN_VIEWS: ConsoleView[] = ['overview', 'flows', 'factory', 'timeline'];
-
 function readView(): ConsoleView {
-  const hash = window.location.hash.replace(/^#/, '') as ConsoleView;
-  if (KNOWN_VIEWS.includes(hash)) return hash;
-  const query = new URLSearchParams(window.location.search).get('view') as ConsoleView;
-  if (query && KNOWN_VIEWS.includes(query)) return query;
-  return 'overview';
+  return consoleViewFromLocation(window.location.hash, window.location.search);
 }
 
 export default function App() {

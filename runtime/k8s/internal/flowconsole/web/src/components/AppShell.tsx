@@ -18,12 +18,15 @@ import {
 } from '@patternfly/react-core';
 import { MoonIcon, SunIcon } from '@patternfly/react-icons';
 import type { ReactNode } from 'react';
-import { useEffect, useState } from 'react';
 import { fetchSnapshotStatus } from '../api/client';
+import { usePolledResource } from '../api/usePolledResource';
 import type { Language, Translate } from '../i18n';
 import type { ConsoleStatus } from '../types';
+import { CONSOLE_VIEWS, type ConsoleView } from '../utils/navigation';
+import { focusMainContent } from '../utils/skipToContent';
 
-export type ConsoleView = 'overview' | 'flows' | 'factory' | 'timeline';
+export { CONSOLE_VIEWS } from '../utils/navigation';
+export type { ConsoleView } from '../utils/navigation';
 export type Theme = 'light' | 'dark';
 
 interface AppShellProps {
@@ -38,31 +41,7 @@ interface AppShellProps {
 }
 
 function useConsoleStatus() {
-  const [status, setStatus] = useState<ConsoleStatus | null>(null);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    let stopped = false;
-    let timer = 0;
-    const load = async () => {
-      try {
-        const next = await fetchSnapshotStatus();
-        if (stopped) return;
-        setStatus(next);
-        setFailed(false);
-      } catch {
-        if (!stopped) setFailed(true);
-      } finally {
-        if (!stopped) timer = window.setTimeout(load, 10000);
-      }
-    };
-    load();
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-    };
-  }, []);
-
+  const { data: status, failed } = usePolledResource(fetchSnapshotStatus);
   return { status, failed };
 }
 
@@ -73,8 +52,6 @@ function sourceLabel(t: Translate, status: ConsoleStatus | null, failed: boolean
   const source = status.source === 'fixture' ? t('src.fixture') : t('src.journal');
   return { color: 'green' as const, text: t('src.live', { source }) };
 }
-
-const VIEWS: ConsoleView[] = ['overview', 'flows', 'factory', 'timeline'];
 
 export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange, onViewChange, children }: AppShellProps) {
   const { status, failed } = useConsoleStatus();
@@ -119,8 +96,9 @@ export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange
   return (
     <Page
       masthead={masthead}
-      skipToContent={<SkipToContent href="#main-content">{t('skip.content')}</SkipToContent>}
+      skipToContent={<SkipToContent href="#main-content" onClick={focusMainContent}>{t('skip.content')}</SkipToContent>}
       mainContainerId="main-content"
+      mainTabIndex={-1}
       isContentFilled
     >
       <PageSection type="tabs" padding={{ default: 'noPadding' }}>
@@ -130,7 +108,7 @@ export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange
           aria-label={t('view.aria')}
           inset={{ default: 'insetMd', xl: 'insetLg' }}
         >
-          {VIEWS.map((name) => (
+          {CONSOLE_VIEWS.map((name) => (
             <Tab key={name} eventKey={name} title={<TabTitleText>{t(`view.${name}`)}</TabTitleText>} />
           ))}
         </Tabs>

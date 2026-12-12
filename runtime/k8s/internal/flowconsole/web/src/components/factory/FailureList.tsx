@@ -7,11 +7,11 @@ export function FailureList({ failures, t }: { failures: FactoryFailure[]; t: Tr
   const max = Math.max(1, ...failures.map((f) => f.count));
   return (
     <Card isFullHeight>
-      <CardTitle>{t('fx.failures')}</CardTitle>
+      <CardTitle component="h2">{t('fx.failures')}</CardTitle>
       <CardBody>
         <p className="aisf-muted">{t('fx.failures.sub')}</p>
         {failures.length === 0 ? (
-          <EmptyState variant="xs" titleText={t('fx.failures.none')}>
+          <EmptyState variant="xs" titleText={t('fx.failures.none')} headingLevel="h3">
             <EmptyStateBody />
           </EmptyState>
         ) : (

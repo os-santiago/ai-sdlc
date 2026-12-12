@@ -189,6 +189,9 @@ jobs:
       - name: Install locked frontend dependencies
         working-directory: runtime/k8s/internal/flowconsole/web
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Audit production frontend dependencies
+        working-directory: runtime/k8s/internal/flowconsole/web
+        run: npm audit --omit=dev --audit-level=high --no-fund
       - name: Test and build the PatternFly console
         working-directory: runtime/k8s/internal/flowconsole/web
         run: |

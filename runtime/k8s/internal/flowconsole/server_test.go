@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
@@ -279,6 +280,14 @@ func TestSnapshotCursorAndReadOnlySurface(t *testing.T) {
 		t.Fatal("CSP does not allow the embedded PatternFly fonts")
 	}
 	resp.Body.Close()
+	resp, err = http.Get(server.URL + "/pf/assets/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusNotFound || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("PatternFly asset directory exposes a listing or a cacheable failure", resp.StatusCode, resp.Header.Get("Cache-Control"))
+	}
+	resp.Body.Close()
 	asset := ""
 	if entries, err := uiFS.ReadDir("ui/pf/assets"); err == nil {
 		for _, entry := range entries {
@@ -302,6 +311,33 @@ func TestSnapshotCursorAndReadOnlySurface(t *testing.T) {
 	}
 	if resp, _ := http.Get(server.URL + "/api/snapshot?since=x"); resp.StatusCode != http.StatusBadRequest {
 		t.Fatal("invalid cursor accepted")
+	}
+}
+
+func TestStaticFilesServeOnlyIndexedDirectories(t *testing.T) {
+	filesystem := indexOnlyFS{fstest.MapFS{
+		"index.html":         &fstest.MapFile{Data: []byte("root")},
+		"pf/index.html":      &fstest.MapFile{Data: []byte("pf")},
+		"pf/assets/app.js":   &fstest.MapFile{Data: []byte("js")},
+		"pf/assets/extra.js": &fstest.MapFile{Data: []byte("js")},
+	}}
+	server := httptest.NewServer(http.FileServer(http.FS(filesystem)))
+	defer server.Close()
+	for path, want := range map[string]int{
+		"/":                  http.StatusOK,
+		"/pf/":               http.StatusOK,
+		"/pf/assets/app.js":  http.StatusOK,
+		"/pf/assets/":        http.StatusNotFound,
+		"/pf/assets/missing": http.StatusNotFound,
+	} {
+		resp, err := http.Get(server.URL + path)
+		if err != nil {
+			t.Fatal(path, err)
+		}
+		if resp.StatusCode != want {
+			t.Fatal(path, "status", resp.StatusCode, "want", want)
+		}
+		resp.Body.Close()
 	}
 }
 

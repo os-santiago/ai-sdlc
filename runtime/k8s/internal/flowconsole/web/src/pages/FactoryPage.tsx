@@ -6,12 +6,14 @@ import {
   DescriptionList,
   DescriptionListDescription,
   DescriptionListGroup,
-  DescriptionListTerm,
+  DescriptionListTermHelpText,
+  DescriptionListTermHelpTextButton,
   ExpandableSection,
   Grid,
   GridItem,
   PageSection,
-  Title
+  Title,
+  Tooltip
 } from '@patternfly/react-core';
 import { FailureList } from '../components/factory/FailureList';
 import { IncidentList } from '../components/factory/IncidentList';
@@ -33,10 +35,14 @@ function MetricList({ tiles }: { tiles: MetricTile[] }) {
     <DescriptionList isCompact columnModifier={{ default: '1Col', lg: '2Col' }}>
       {tiles.map((tile) => (
         <DescriptionListGroup key={tile.label}>
-          <DescriptionListTerm title={tile.help}>{tile.label}</DescriptionListTerm>
+          <DescriptionListTermHelpText>
+            <Tooltip content={tile.help}>
+              <DescriptionListTermHelpTextButton className="aisf-help-text-button">{tile.label}</DescriptionListTermHelpTextButton>
+            </Tooltip>
+          </DescriptionListTermHelpText>
           <DescriptionListDescription>
             <span className="aisf-stat-value">{tile.value}</span>{' '}
-            <span className="aisf-muted" title={tile.note}>{tile.note}</span>
+            <span className="aisf-muted">{tile.note}</span>
           </DescriptionListDescription>
         </DescriptionListGroup>
       ))}
@@ -82,7 +88,7 @@ export function FactoryPage({ doc, failed, t }: FactoryPageProps) {
         </GridItem>
         <GridItem span={12}>
           <Card>
-            <CardTitle>{t('fx.tiles')}</CardTitle>
+            <CardTitle component="h2">{t('fx.tiles')}</CardTitle>
             <CardBody>
               <MetricList tiles={yieldTiles(doc, t)} />
             </CardBody>
@@ -91,7 +97,7 @@ export function FactoryPage({ doc, failed, t }: FactoryPageProps) {
         {hasDoraData(doc) && (
           <GridItem span={12}>
             <Card>
-              <CardTitle>{t('fx.dora.title')}</CardTitle>
+              <CardTitle component="h2">{t('fx.dora.title')}</CardTitle>
               <CardBody>
                 <MetricList tiles={doraTiles(doc.dora, t)} />
               </CardBody>

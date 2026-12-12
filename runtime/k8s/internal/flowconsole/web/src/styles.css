@@ -57,7 +57,7 @@
 }
 
 .aisf-bottleneck-row {
-  --pf-v6-c-table--BackgroundColor: var(--pf-t--global--background--color--secondary--default);
+  background-color: var(--pf-t--global--background--color--secondary--default);
 }
 
 .aisf-share {
@@ -229,6 +229,13 @@
   margin-block-start: var(--pf-t--global--spacer--md);
 }
 
+.aisf-milestone-list {
+  display: grid;
+  gap: var(--pf-t--global--spacer--xs);
+  padding-inline-start: var(--pf-t--global--spacer--lg);
+  margin: 0;
+}
+
 .aisf-defs {
   display: grid;
   gap: var(--pf-t--global--spacer--sm);
@@ -288,6 +295,12 @@
   align-items: center;
   gap: var(--pf-t--global--spacer--sm);
   font-size: var(--pf-t--global--font--size--md);
+}
+
+.pf-v6-c-description-list__term .aisf-help-text-button.pf-v6-c-description-list__text {
+  display: inline-flex;
+  align-items: center;
+  min-height: 25px;
 }
 
 .aisf-stat-value {
