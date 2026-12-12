@@ -1294,10 +1294,20 @@ def installer_openshift_options(args):
                              getattr(args, 'admin_group', None))
 
 
+# Every identity read is bounded so the preflight cannot hang (#1195).
+IDENTITY_REQUEST_TIMEOUT = '20s'
+IDENTITY_PROCESS_SECONDS = 30
+
+
 def whoami(run, kubectl):
     """The installing identity's user name and groups (kubectl auth whoami,
     a SelfSubjectReview). Nothing else of the review is kept."""
-    result = run(kubectl + ['auth', 'whoami', '-o', 'json'], capture_output=True, check=False)
+    try:
+        result = run(kubectl + ['auth', 'whoami', '-o', 'json', '--request-timeout=' + IDENTITY_REQUEST_TIMEOUT],
+                     capture_output=True, check=False, timeout=IDENTITY_PROCESS_SECONDS)
+    except (subprocess.SubprocessError, OSError):
+        raise ValueError('Cannot read the installing identity with kubectl auth whoami (SelfSubjectReview); '
+                         'nothing was changed') from None
     try:
         info = (json.loads(result.stdout or '') if result.returncode == 0 else {}).get('status', {}).get('userInfo') or {}
         username, groups = info.get('username'), info.get('groups') or []
@@ -1331,8 +1341,12 @@ def _groups_listing(run, kubectl, groups, username):
     that cannot be read counts as not listing it)."""
     listing = []
     for group in groups:
-        result = run(kubectl + ['get', 'groups.user.openshift.io', group, '--ignore-not-found', '-o', 'json'],
-                     capture_output=True, check=False)
+        try:
+            result = run(kubectl + ['get', 'groups.user.openshift.io', group, '--ignore-not-found', '-o', 'json',
+                                    '--request-timeout=' + IDENTITY_REQUEST_TIMEOUT],
+                         capture_output=True, check=False, timeout=IDENTITY_PROCESS_SECONDS)
+        except (subprocess.SubprocessError, OSError):
+            continue
         try:
             item = json.loads(result.stdout) if result.returncode == 0 and (result.stdout or '').strip() else {}
         except ValueError:
