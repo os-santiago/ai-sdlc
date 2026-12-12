@@ -191,6 +191,32 @@ class GeneratorToolsInstallTests(unittest.TestCase):
             with self.subTest(tools=bad), installed(broken), self.assertRaisesRegex(ValueError, 'malformed'):
                 candidate_install.require_unchanged_tool_budget(['kubectl'], recorded)
 
+    def test_reconcile_keeps_the_recorded_window_instead_of_the_kata_default(self):
+        # #1194: an installation recorded at 300 s, reconciled on Kata without
+        # --generation-tool-seconds, keeps 300 s; a first installation (no
+        # recorded configuration) gets the computed default.
+        def installed(values):
+            return patch.object(install, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps({'data': {'config.json': values['candidate']['configJSON']}}) if values else ''))
+        budget = {'generation_seconds': 1800}
+        recorded = candidate_install.apply_generation_tools(self.values(**budget), 4, 300)
+        desired = candidate_install.apply_generation_tools(self.values(**budget), 4, 600)
+        with installed(recorded):
+            self.assertEqual(candidate_install.keep_recorded_tool_seconds(['kubectl'], desired, (4, 600)), 300)
+            self.assertEqual(json.loads(desired['candidate']['configJSON'])['profile']['tools'], {'calls': 4, 'seconds': 300})
+            candidate_install.require_unchanged_tool_budget(['kubectl'], desired)
+        first = candidate_install.apply_generation_tools(self.values(**budget), 4, 600)
+        with installed(None):
+            self.assertEqual(candidate_install.keep_recorded_tool_seconds(['kubectl'], first, (4, 600)), 600)
+            self.assertEqual(json.loads(first['candidate']['configJSON'])['profile']['tools'], {'calls': 4, 'seconds': 600})
+            candidate_install.require_unchanged_tool_budget(['kubectl'], first)
+        # An installation without tools keeps refusing tools turned on.
+        plain = self.values(**budget)
+        with installed(plain):
+            self.assertEqual(candidate_install.keep_recorded_tool_seconds(['kubectl'], first, (4, 600)), 600)
+            with self.assertRaisesRegex(ValueError, 'generator tool budget differs'):
+                candidate_install.require_unchanged_tool_budget(['kubectl'], first)
+
     def local_order(self, *options):
         """The order of Tekton CI and the runtime chart in a local install.
 

@@ -29,11 +29,22 @@ func TestToolRunCancelledAtTheDeadlineIsATimeout(t *testing.T) {
 	journal := &memJournal{}
 	_, err := InvokeTool(ctx, cluster, journal, &ToolBudget{MaxCalls: 1, MaxSeconds: 600}, manifest(), call, sha, "", time.Millisecond)
 	var timeout *ToolTimeoutError
-	if !errors.As(err, &timeout) || !errors.Is(err, ErrDeadline) || timeout.PipelineRun != "run-1" || cluster.cancelled != "run-1" {
+	if !errors.As(err, &timeout) || !errors.Is(err, ErrDeadline) || timeout.PipelineRun != "run-1" || cluster.cancelled != "run-1" ||
+		timeout.Unconfirmed || timeout.Deadline <= 0 || timeout.Deadline > 30*time.Millisecond || timeout.Elapsed < timeout.Deadline {
 		t.Fatal("timeout", err, cluster.cancelled)
 	}
 	if record := journal.finished[1]; record.State != "timeout" || record.PipelineRun != "run-1" || record.Revision != sha || record.SummarySHA256 != "" {
 		t.Fatal("journal", record)
+	}
+	// The deadline is the caller's when it is earlier than the reservation;
+	// a failed cancellation is reported as unconfirmed, still a timeout.
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel3()
+	failing := &fakeCluster{reads: []map[string]any{status("Unknown", "")}, cancelErr: errors.New("forbidden")}
+	journal3 := &memJournal{}
+	_, err = InvokeTool(ctx3, failing, journal3, &ToolBudget{MaxCalls: 1, MaxSeconds: 600}, manifest(), call, sha, "", time.Millisecond)
+	if !errors.As(err, &timeout) || !timeout.Unconfirmed || journal3.finished[1].State != "timeout" {
+		t.Fatal("unconfirmed cancellation", err, journal3.finished)
 	}
 	// A schema without the timeout state still journals the run as an error.
 	old := &refusingJournal{}

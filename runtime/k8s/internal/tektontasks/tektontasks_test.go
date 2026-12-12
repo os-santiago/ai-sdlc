@@ -255,11 +255,12 @@ type fakeCluster struct {
 	ownFails   bool
 	listed     []map[string]any
 	conflict   map[string]bool
+	cancelErr  error
 }
 
 func (f *fakeCluster) Cancel(_ context.Context, name string) error {
 	f.cancelled = name
-	return nil
+	return f.cancelErr
 }
 
 func (f *fakeCluster) CreateConfigMap(_ context.Context, object map[string]any) error {

@@ -1083,6 +1083,7 @@ def _main(argv, stack):
         import candidate_install
         candidate_install.answer_tokens(args.generation_answer_tokens, args.model_upstream is not None)
     generation_tools = None
+    sandbox_tool_default = False
     if args.generation_tool_calls is not None or args.generation_tool_seconds is not None:
         import candidate_install
         generation_tools = candidate_install.tool_options(args.generation_tool_calls, args.generation_tool_seconds)
@@ -1146,7 +1147,9 @@ def _main(argv, stack):
             candidate_install.apply_model_upstream(execution_values, args.model_upstream,
                                                    credential=args.model_credential_file is not None)
         if generation_tools is not None:
-            if args.generation_tool_seconds is None and candidate_install.vm_sandbox_runtime(args.platform, runtime_class):
+            sandbox_tool_default = (args.generation_tool_seconds is None
+                                    and candidate_install.vm_sandbox_runtime(args.platform, runtime_class))
+            if sandbox_tool_default:
                 # Builds inside a Kata VM need a longer tool window (#1194);
                 # an explicit --generation-tool-seconds always wins.
                 generation_tools = (generation_tools[0], candidate_install.sandbox_tool_seconds(
@@ -1549,6 +1552,19 @@ def _main(argv, stack):
         storage_options.require_classes(run, kubectl, [('--storage-class', args.storage_class)])
     if args.command == 'local' and execution_values is not None:
         candidate_install.require_runtime_class(kubectl, args.runtime_class)
+        if sandbox_tool_default:
+            # The Kata default (#1194) applies to a first installation; a
+            # reconciliation that omits --generation-tool-seconds keeps the
+            # recorded window, as every omitted budget field does.
+            seconds = candidate_install.keep_recorded_tool_seconds(kubectl, execution_values, generation_tools)
+            if seconds != generation_tools[1]:
+                generation_tools = (generation_tools[0], seconds)
+                generator_tools_report['seconds'] = seconds
+                generator_tools_report.pop('warning', None)
+                warning = candidate_install.tool_room_warning(
+                    json.loads(execution_values['candidate']['configJSON'])['profile'], seconds)
+                if warning:
+                    generator_tools_report['warning'] = warning
         candidate_install.require_unchanged_tool_budget(kubectl, execution_values)
     if not created and args.platform == 'konflux':
         konflux_runtime_install.namespace(run, kubectl, state, cluster_uid, create=args.command == 'local')

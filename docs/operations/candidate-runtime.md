@@ -446,10 +446,20 @@ Tools are off by default. Enable them at installation:
   elapsed time and the budget, distinct from a build `failure` or an `error`,
   and the flow console's tool event carries status `timeout`. On
   `--platform openshift` with a Kata RuntimeClass (`kata` or `kata-*`), an
-  omitted `--generation-tool-seconds` defaults to 600 instead (#1194),
-  lowered to the room the generation budget leaves for one model call but
-  never below 300: builds inside a VM sandbox over network storage are
-  slower than on kind. kind plans are unchanged. The two set the executor profile's
+  omitted `--generation-tool-seconds` defaults to 600 instead on a first
+  installation (#1194), lowered to the room the generation budget leaves for
+  one model call but never below 300: builds inside a VM sandbox over network
+  storage are slower than on kind. kind plans are unchanged. With a typical
+  model upstream (`callSeconds` 600) the room is `--generation-seconds` minus
+  600, so the default stays at 300 unless the generation budget is at least
+  1200 s (900 s leaves 300). On Kata, set `--generation-tool-seconds`
+  explicitly (the OpenShift beta uses 600 with `--generation-seconds 1800`).
+  A timeout answer names the deadline the call actually had: the tool window
+  less the controller's ten-second margin, or less when the generation had
+  less time left. When the controller could not cancel the PipelineRun, the
+  answer says the deadline was reached and the cancellation is not
+  confirmed (`"cancellation":"unconfirmed"`); the status is still
+  `timeout`. The two set the executor profile's
   `tools: {calls, seconds}`, which is part of the profile digest every signed
   command binds. Without the options the profile has no `tools` section, and
   the configuration, the chart render and every workload stay byte-identical.
@@ -564,10 +574,11 @@ Reinstall rules follow the other budget fields: repeat the recorded
 `--generation-tool-calls` and `--generation-tool-seconds` on every
 reconciliation. Omitting them on an installation with tools, or adding them to
 one without, is refused like a changed step or time budget; changing the tool
-budget of an existing installation requires a reinstallation. An installation
-made with tools before the Kata default (300 s, no explicit seconds) is refused
-by a reconciliation that now computes 600: pass `--generation-tool-seconds 300`
-to keep it, or reinstall to adopt the longer window.
+budget of an existing installation requires a reinstallation. The Kata
+default applies only to a first installation: a reconciliation that omits
+`--generation-tool-seconds` keeps the recorded window (for example 300 s from
+before the default existed), and an explicit value is still checked against
+it. To adopt a longer window, reinstall.
 
 Tuning on sandboxed runtimes: when generator tool results end in `timeout`,
 time one `tools/tekton_ci_run.py maven-build-test` run of the target module on

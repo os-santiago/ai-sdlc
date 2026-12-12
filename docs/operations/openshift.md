@@ -153,8 +153,13 @@ each is omitted from the installer's argv when absent:
   never below 300) instead of 300 (#1194). A Maven `build_test` with
   database sidecars inside a Kata VM over CephFS caches takes about 4-5
   minutes, and a shorter window cancels every run, which the generator then
-  sees as `timeout` results. An explicit value always wins. Changing the tool window of an existing
-  installation requires a reinstallation, like every other budget field.
+  sees as `timeout` results. With a model upstream whose `callSeconds` is
+  600 the default stays at 300 unless `generationSeconds` is at least 1200,
+  so set `generationToolSeconds` explicitly on Kata (the beta uses 600, as
+  above). An explicit value always wins. The default applies only to a first
+  installation: a later `up` without `generationToolSeconds` keeps the
+  recorded window, and changing it requires a reinstallation, like every
+  other budget field.
 - `externalReviewRepair` passes `--external-review-repair` with one
   `--external-review-actor` per entry of `actors` (1-8), and
   `resolveNotApplicable: true` passes

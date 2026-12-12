@@ -147,9 +147,15 @@ type ToolRecord struct {
 // ToolTimeoutError reports a tool run cancelled because its deadline passed
 // (the tool window, or the generation's remaining time) before the
 // PipelineRun finished: a run that did not finish, not a build that failed.
-// PipelineRun names the cancelled run. It is an ErrDeadline.
+// PipelineRun names the cancelled run. Deadline is the bound the call
+// actually had (its reservation, or the caller's earlier deadline) and
+// Elapsed how long it ran, both from the start of the call. Unconfirmed is
+// set when the request to cancel the run failed. It is an ErrDeadline.
 type ToolTimeoutError struct {
 	PipelineRun string
+	Deadline    time.Duration
+	Elapsed     time.Duration
+	Unconfirmed bool
 }
 
 func (e *ToolTimeoutError) Error() string { return ErrDeadline.Error() }
@@ -272,6 +278,11 @@ func InvokeRebasedTool(ctx context.Context, cluster Cluster, journal ToolJournal
 	defer cancel()
 	run, err := journaledRun(runCtx, cluster, journal, request, call.Digest(), revision, runtimeClass, poll, true)
 	if err != nil {
+		var timeout *ToolTimeoutError
+		if errors.As(err, &timeout) {
+			deadline, _ := runCtx.Deadline()
+			timeout.Deadline, timeout.Elapsed = deadline.Sub(started), time.Since(started)
+		}
 		return ToolResult{}, err
 	}
 	result := ToolResult{Tool: call.Tool, Target: call.Target, PipelineRun: run.outcome.Name, Revision: revision, Tree: run.outcome.Tree,
@@ -328,7 +339,7 @@ func journaledRun(ctx context.Context, cluster Cluster, journal ToolJournal, req
 			if finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "timeout"}) != nil {
 				_ = finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "error"})
 			}
-			return journaledOutcome{}, &ToolTimeoutError{PipelineRun: name}
+			return journaledOutcome{}, &ToolTimeoutError{PipelineRun: name, Unconfirmed: errors.Is(err, ErrCancelUnconfirmed)}
 		}
 		_ = finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "error"})
 		return journaledOutcome{}, err

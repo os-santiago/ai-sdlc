@@ -116,6 +116,30 @@ def sandbox_tool_seconds(profile):
     return max(DEFAULT_TOOL_SECONDS, min(SANDBOX_TOOL_SECONDS, profile['maxSeconds'] - window))
 
 
+def recorded_tool_seconds(kubectl):
+    """The installed generator tool window (profile tools.seconds), or None
+    without an installed configuration or tools. A malformed configuration
+    returns None here; require_unchanged_tool_budget refuses it."""
+    config = installed_execution_config(kubectl)
+    try:
+        seconds = config['profile']['tools']['seconds']
+    except (KeyError, TypeError):
+        return None
+    return seconds if type(seconds) is int and MIN_TOOL_SECONDS <= seconds <= MAX_TOOL_SECONDS else None
+
+
+def keep_recorded_tool_seconds(kubectl, values, tools):
+    """Reconciliation with the computed VM-sandbox default (#1194): an
+    installed tool window is kept, so omitting --generation-tool-seconds never
+    changes it; the values are re-rendered with it. Returns the window used:
+    the recorded one, or tools' computed default on a first installation."""
+    recorded = recorded_tool_seconds(kubectl)
+    if recorded is None or recorded == tools[1]:
+        return tools[1]
+    apply_generation_tools(values, tools[0], recorded)
+    return recorded
+
+
 def manifest_tools(manifest):
     """The offered generator tools a project manifest declares (tekton.tools
     entries on a catalog pipeline the runtime offers, with declared modules
@@ -294,9 +318,7 @@ def require_unchanged_tool_budget(kubectl, desired):
     # an existing installation, like every other budget field.
     if tools != expected.get('tools'):
         raise ValueError('Installed generator tool budget differs; repeat the recorded --generation-tool-calls and '
-                         '--generation-tool-seconds (none when tools are off; an omitted --generation-tool-seconds '
-                         'defaults to ' + str(DEFAULT_TOOL_SECONDS) + ' s, or up to ' + str(SANDBOX_TOOL_SECONDS)
-                         + ' s on OpenShift with a Kata RuntimeClass). No runtime transition changes it: '
+                         '--generation-tool-seconds (none when tools are off). No runtime transition changes it: '
                          'changing an installed budget requires a reinstallation')
     if config.get('model', {}).get('Limits') != json.loads(desired['candidate']['configJSON']).get('model', {}).get('Limits'):
         raise ValueError('Installed model budget differs; use a reviewed runtime transition before reconciliation')

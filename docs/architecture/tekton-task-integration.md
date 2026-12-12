@@ -367,7 +367,9 @@ execution controller (worker) ──pods/exec read-tool──┘
   cluster detail or log is forwarded. A PipelineRun cancelled because the
   deadline passed (`tektontasks.ToolTimeoutError`, #1194) is answered 504
   with a timeout text and one bounded JSON line (`status` `timeout`, the
-  tool, target and PipelineRun names, `elapsedSeconds`, `budgetSeconds`),
+  tool, target and PipelineRun names, `elapsedSeconds`, and `budgetSeconds`,
+  the deadline the call actually had; `cancellation` `unconfirmed` when the
+  cancel request failed),
   so the generator can tell a build that did not finish from one that
   failed.
 - **Allowlist.** `tektontasks.InvokeTool` accepts only a tool named in

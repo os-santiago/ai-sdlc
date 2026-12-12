@@ -109,7 +109,11 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 	}
 	var timeout *tektontasks.ToolTimeoutError
 	if errors.As(err, &timeout) {
-		status, text, passed = 504, toolTimeoutText(call, timeout.PipelineRun, d.elapsed(request, started), d.window), false
+		elapsed, deadline := timeout.Elapsed, timeout.Deadline
+		if deadline <= 0 {
+			elapsed, deadline = d.elapsed(request, started), d.window
+		}
+		status, text, passed = 504, toolTimeoutText(call, timeout.PipelineRun, elapsed, deadline, timeout.Unconfirmed), false
 	} else if err != nil {
 		status, text = toolFailure(err)
 		passed = false
@@ -167,10 +171,13 @@ func (d *toolDispatch) elapsed(request modelmailbox.Envelope, read time.Time) ti
 
 // toolTimeoutText tells the generator that a tool run was cancelled at its
 // deadline (#1194): the build did not finish, which is neither a build
-// failure nor a refused call. Every value is controller-held or a declared
-// tool and target name (ParseToolCall and authorizeToolCall bound them), so
-// the text is bounded and carries no run output.
-func toolTimeoutText(call tektontasks.ToolCall, pipelineRun string, elapsed, window time.Duration) string {
+// failure nor a refused call. deadline is the bound the call actually had
+// (the tool window, or less when the generation had less time left);
+// unconfirmed says the cancellation request failed. Every value is
+// controller-held or a declared tool and target name (ParseToolCall and
+// authorizeToolCall bound them), so the text is bounded and carries no run
+// output.
+func toolTimeoutText(call tektontasks.ToolCall, pipelineRun string, elapsed, deadline time.Duration, unconfirmed bool) string {
 	raw, _ := json.Marshal(struct {
 		Status         string `json:"status"`
 		Tool           string `json:"tool"`
@@ -178,14 +185,20 @@ func toolTimeoutText(call tektontasks.ToolCall, pipelineRun string, elapsed, win
 		PipelineRun    string `json:"pipelineRun,omitempty"`
 		ElapsedSeconds int64  `json:"elapsedSeconds"`
 		BudgetSeconds  int64  `json:"budgetSeconds,omitempty"`
-	}{"timeout", call.Tool, call.Target, pipelineRun, int64(elapsed / time.Second), int64(window / time.Second)})
-	budget := "its bound"
-	if window > 0 {
-		budget = fmt.Sprintf("the %d s tool window", int64(window/time.Second))
+		Cancellation   string `json:"cancellation,omitempty"`
+	}{"timeout", call.Tool, call.Target, pipelineRun, int64(elapsed / time.Second), int64(deadline / time.Second),
+		map[bool]string{true: "unconfirmed"}[unconfirmed]})
+	bound := "its bound"
+	if deadline > 0 {
+		bound = fmt.Sprintf("its %d s deadline", int64(deadline/time.Second))
 	}
-	return fmt.Sprintf("The tool run timed out: it was cancelled after %d s, at %s, before the build finished. "+
-		"This is not a build or test failure and says nothing about the change. Calling the same tool again will likely time out too; "+
-		"continue without this result, or call it on a smaller target if one is declared.\n%s", int64(elapsed/time.Second), budget, raw)
+	what := fmt.Sprintf("it was cancelled after %d s, at %s, before the build finished", int64(elapsed/time.Second), bound)
+	if unconfirmed {
+		what = fmt.Sprintf("deadline reached; cancellation not confirmed (it ran %d s of %s and the build had not finished)", int64(elapsed/time.Second), bound)
+	}
+	return "The tool run timed out: " + what + ". " +
+		"This is not a build or test failure and says nothing about the change. Calling the same tool again will likely time out too; " +
+		"continue without this result, or call it on a smaller target if one is declared.\n" + string(raw)
 }
 
 // authorizeToolCall checks a call against the assignment's tool spec on the
