@@ -70,7 +70,10 @@ def connect(run, binaries, state, args):
     marker = state / MARKER
     expected = {'cluster': args.cluster, 'platform': 'openshift', 'context': args.context, 'clusterUID': cluster_uid}
     if marker.exists():
-        if json.loads(marker.read_text()) != expected:
+        # ./install.sh openshift up adds who installed (installedBy, #1205);
+        # the identity of the cluster and context is these four fields.
+        recorded = json.loads(marker.read_text())
+        if not isinstance(recorded, dict) or {key: recorded.get(key) for key in expected} != expected:
             raise ValueError('This installation state belongs to a different OpenShift cluster or context')
         return kubeconfig, kubectl, cluster_uid, False
     if args.command != 'local':

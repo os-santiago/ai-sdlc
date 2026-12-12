@@ -123,7 +123,7 @@ spec:
     # (docs/operations/delivery-controller.md#dependency-refresh).
     - expression: >-
         !(object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser']) ||
-        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') ||
+        (request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') || request.userInfo.username in ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer']) ||
         request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller'
       message: only cluster administrators and the delivery controller may run maven-dependencies (and its browser variant), which writes a shared cache
     # The dependency overlay pipeline (epic #1035 step 2) seals what it
@@ -135,7 +135,7 @@ spec:
     # and its work claim is its own key's.
     - expression: >-
         object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-overlay' ||
-        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') ||
+        (request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') || request.userInfo.username in ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer']) ||
         request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller'
       message: only cluster administrators and the verifier may run the dependency overlay pipeline
     - expression: >-
@@ -162,7 +162,7 @@ spec:
     # (admission cannot read GitHub), as for maven-dependencies.
     - expression: >-
         object.spec.pipelineRef.name != 'ai-sdlc-maven-dependency-cache' ||
-        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') ||
+        (request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') || request.userInfo.username in ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer']) ||
         request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-verification-controller'
       message: only cluster administrators and the verifier may run the dependency cache pipeline
     - expression: >-
@@ -184,7 +184,7 @@ spec:
     # holds the credential: the push task mounts it.
     - expression: >-
         object.spec.pipelineRef.name != 'ai-sdlc-maven-image' ||
-        request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') ||
+        (request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') || request.userInfo.username in ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer']) ||
         request.userInfo.username == 'system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller'
       message: only cluster administrators and the delivery controller may run maven-image, which pushes to the delivery registry
     - expression: >-
@@ -208,7 +208,7 @@ spec:
               (has(w.persistentVolumeClaim.readOnly) && w.persistentVolumeClaim.readOnly == true))) ||
             (w.persistentVolumeClaim.claimName.matches('^deps-[0-9a-f]{64}$') &&
              object.spec.pipelineRef.name in ['ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser'] &&
-             request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins')) ||
+             (request.userInfo.groups.exists(g, g == 'system:masters' || g == 'kubeadm:cluster-admins' || g == 'system:cluster-admins' || g == 'ai-sdlc-admins') || request.userInfo.username in ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'])) ||
             (w.persistentVolumeClaim.claimName.matches('^deps-[0-9a-f]{64}$') &&
              w.persistentVolumeClaim.all(k, k in ['claimName']) &&
              object.spec.pipelineRef.name == 'ai-sdlc-maven-dependency-cache'))) ||
@@ -424,7 +424,7 @@ spec:
         !(object.metadata.name == 'kube-root-ca.crt' &&
         request.userInfo.username in ['system:serviceaccount:kube-system:root-ca-cert-publisher', 'system:kube-controller-manager'])
     - name: not-cluster-admin
-      expression: "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins', 'system:cluster-admins', 'ai-sdlc-admins'])"
+      expression: "!(request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins', 'system:cluster-admins', 'ai-sdlc-admins']) || request.userInfo.username in ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'])"
   validations:
     - expression: object.metadata.name.matches('^ai-sdlc-candidate-[0-9a-f]{16}-[0-9a-z]{6}$')
       message: ConfigMaps in ai-sdlc-ci are generator candidates named ai-sdlc-candidate-<digest>-<suffix>
@@ -485,7 +485,7 @@ spec:
         !request.userInfo.username.startsWith('system:serviceaccount:kube-system:') &&
         request.userInfo.username != 'system:kube-controller-manager'
     - name: not-cluster-admin
-      expression: "!request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins', 'system:cluster-admins', 'ai-sdlc-admins'])"
+      expression: "!(request.userInfo.groups.exists(g, g in ['system:masters', 'kubeadm:cluster-admins', 'system:cluster-admins', 'ai-sdlc-admins']) || request.userInfo.username in ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'])"
   validations:
     - expression: >-
         oldObject.metadata.name.matches('^ai-sdlc-candidate-[0-9a-f]{16}-[0-9a-z]{6}$') &&

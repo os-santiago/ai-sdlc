@@ -1,0 +1,134 @@
+---
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicy",
+  "metadata": {
+    "name": "ai-sdlc-installer-guard-namespaces"
+  },
+  "spec": {
+    "failurePolicy": "Fail",
+    "matchConditions": [
+      {
+        "expression": "request.userInfo.username == 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'",
+        "name": "installer-service-account"
+      }
+    ],
+    "matchConstraints": {
+      "resourceRules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "*"
+          ],
+          "operations": [
+            "UPDATE"
+          ],
+          "resources": [
+            "namespaces"
+          ]
+        }
+      ]
+    },
+    "validations": [
+      {
+        "expression": "(!has(object.metadata.annotations) || object.metadata.annotations.all(k, !['openshift.io/sa.scc.', 'operator.tekton.dev/scc', 'security.openshift.io/', 'openshift.io/node-selector', 'scheduler.alpha.kubernetes.io/node-selector', 'pod-security.kubernetes.io/'].exists(p, k.startsWith(p)) || (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) && (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k, !['openshift.io/sa.scc.', 'operator.tekton.dev/scc', 'security.openshift.io/', 'openshift.io/node-selector', 'scheduler.alpha.kubernetes.io/node-selector', 'pod-security.kubernetes.io/'].exists(p, k.startsWith(p)) || (has(object.metadata.annotations) && k in object.metadata.annotations)))",
+        "message": "the installer may not change the SCC, Pipelines SCC, Pod Security or node selector annotations of a namespace"
+      },
+      {
+        "expression": "(!has(object.metadata.labels) || object.metadata.labels.all(k, !['openshift.io/sa.scc.', 'operator.tekton.dev/scc', 'security.openshift.io/', 'openshift.io/node-selector', 'scheduler.alpha.kubernetes.io/node-selector'].exists(p, k.startsWith(p)) || (has(oldObject.metadata.labels) && k in oldObject.metadata.labels && oldObject.metadata.labels[k] == object.metadata.labels[k]))) && (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k, !['openshift.io/sa.scc.', 'operator.tekton.dev/scc', 'security.openshift.io/', 'openshift.io/node-selector', 'scheduler.alpha.kubernetes.io/node-selector'].exists(p, k.startsWith(p)) || (has(object.metadata.labels) && k in object.metadata.labels)))",
+        "message": "the installer may not change the SCC or node selector labels of a namespace"
+      },
+      {
+        "expression": "(!has(object.metadata.labels) || object.metadata.labels.all(k, !k.startsWith('pod-security.kubernetes.io/') || (has(oldObject.metadata.labels) && k in oldObject.metadata.labels && oldObject.metadata.labels[k] == object.metadata.labels[k]) || object.metadata.labels[k] == (k.endsWith('-version') ? 'latest' : 'restricted'))) && (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k, !k.startsWith('pod-security.kubernetes.io/') || (has(object.metadata.labels) && k in object.metadata.labels)))",
+        "message": "the installer may set Pod Security labels only to restricted (and their versions to latest), never remove them"
+      }
+    ]
+  }
+}
+---
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicy",
+  "metadata": {
+    "name": "ai-sdlc-installer-guard-bindings"
+  },
+  "spec": {
+    "failurePolicy": "Fail",
+    "matchConditions": [
+      {
+        "expression": "request.userInfo.username == 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'",
+        "name": "installer-service-account"
+      }
+    ],
+    "matchConstraints": {
+      "resourceRules": [
+        {
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "apiVersions": [
+            "*"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "rolebindings",
+            "clusterrolebindings"
+          ]
+        }
+      ]
+    },
+    "validations": [
+      {
+        "expression": "!has(object.subjects) || object.subjects.all(s, !((s.kind == 'Group' && s.name in ['system:authenticated', 'system:authenticated:oauth', 'system:unauthenticated', 'system:serviceaccounts']) || (s.kind == 'User' && s.name in ['system:anonymous'])))",
+        "message": "the installer may not bind every user, every service account or anonymous requests"
+      }
+    ]
+  }
+}
+---
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicy",
+  "metadata": {
+    "name": "ai-sdlc-installer-guard-clusterroles"
+  },
+  "spec": {
+    "failurePolicy": "Fail",
+    "matchConditions": [
+      {
+        "expression": "request.userInfo.username == 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'",
+        "name": "installer-service-account"
+      }
+    ],
+    "matchConstraints": {
+      "resourceRules": [
+        {
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "apiVersions": [
+            "*"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "clusterroles"
+          ]
+        }
+      ]
+    },
+    "validations": [
+      {
+        "expression": "(!has(object.metadata.labels) || object.metadata.labels.all(k, !k.contains('aggregate-to-'))) && !has(object.aggregationRule)",
+        "message": "the installer may not create or change an aggregated ClusterRole, or one that aggregates into another"
+      }
+    ]
+  }
+}
