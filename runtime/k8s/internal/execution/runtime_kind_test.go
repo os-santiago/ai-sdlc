@@ -87,6 +87,14 @@ func TestRealCandidateRuntimeFixture(t *testing.T) {
 	snapshot.Issue.Body = "Synthetic fixture.\n## Acceptance criteria\n- Create AI_SDLC_EXECUTOR_FIXTURE.txt with the requested fixture text.\n- Preserve all original files.\n"
 	if in.Scenario == "verification" {
 		snapshot.Issue.Body = "Synthetic fixture.\n" + verification.RecipeMarker + "\n## Acceptance criteria\n- Correct locale fallback and add regression tests.\n"
+		// This command's expiry bounds the whole downstream chain the
+		// scenario drives: the verification command, the review run and
+		// the publication command all copy it, and the release manager
+		// re-verifies it around the live source fetch. The default
+		// five-minute fixture lifetime can legitimately elapse on a slow
+		// runner before the publication re-check, so sign the chain with
+		// the maximum command age instead.
+		f.command.ExpiresAt = time.Now().Add(verification.MaxCommandAge).UnixMilli()
 	}
 	snapshot.Revision = snapshot.ContentRevision()
 	f.seedReadinessSnapshot(t, snapshot)

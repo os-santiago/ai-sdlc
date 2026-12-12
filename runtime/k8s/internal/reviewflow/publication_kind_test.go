@@ -128,6 +128,19 @@ func verifyPublicationFixture(t *testing.T, parent context.Context, admin, verif
 			}
 		}
 		server.Close()
+		// The signed chain's expiry bounds every proof re-read of the run,
+		// including the authority re-check after the live source fetch.
+		// It must outlive the fixture's own context deadline: an expiry
+		// inside the budget is a fixture sizing fault, not a controller
+		// outcome, so fail before the run rather than at publisher.calls.
+		var authorityUntil time.Time
+		if db.Pool.QueryRow(`SELECT expires_at FROM publication_requests`).Scan(&authorityUntil) != nil {
+			t.Fatal("publication request expiry", scenario)
+		}
+		deadline, bounded := ctx.Deadline()
+		if !bounded || !authorityUntil.After(deadline) {
+			t.Fatal("publication authority expires inside the fixture budget", scenario, authorityUntil, deadline)
+		}
 		publisher := &fixturePublisher{scenario: scenario, revoke: &revoked}
 		runtime := publicationflow.Runtime{DB: db, Policy: policy, Review: review, Writer: publisher}
 		state, runErr := runtime.PollOnce(ctx)
