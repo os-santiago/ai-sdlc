@@ -3,6 +3,7 @@ package verificationflow
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"time"
 
@@ -115,6 +116,9 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.DB.ExpireVerifications(ctx) != nil {
 		return "", ControllerError{"expiry"}
 	}
+	// A quarantined cleanup is resolved from observation once settled
+	// (issue #1186); its request's cleanup then reopens and completes below.
+	r.reconcileEffects(ctx)
 	cleanup, err := r.DB.NextVerificationCleanup(ctx)
 	if err != nil {
 		return "", ControllerError{"cleanup"}
@@ -191,4 +195,39 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		return "behavior-verified " + mode, nil
 	}
 	return "behavior-verified", nil
+}
+
+// reconcileEffectsLimit bounds the observations of one poll.
+const reconcileEffectsLimit = 4
+
+// reconcileEffects resolves settled, unresolved effects of quarantined
+// verifications (store.VerificationReconciliations) from a read-only
+// observation of each effect's deterministic name: absent proves nothing
+// remains, present names the UID cleanup then deletes. An observation that
+// resolves nothing paces that request's next observation; the quarantine
+// stays until an observation resolves it. Each outcome is one bounded line.
+func (r Runtime) reconcileEffects(ctx context.Context) {
+	effects, err := r.DB.VerificationReconciliations(ctx, reconcileEffectsLimit)
+	if err != nil {
+		return
+	}
+	for _, effect := range effects {
+		outcome := "unresolved"
+		uid, present, err := r.Client.ObserveVerification(ctx, effect.Kind, effect.Name)
+		if err == nil {
+			if !present {
+				uid = ""
+			}
+			if r.DB.ResolveVerificationEffect(ctx, effect, uid) == nil {
+				outcome = "absent"
+				if present {
+					outcome = "observed"
+				}
+			}
+		}
+		if outcome == "unresolved" {
+			_ = r.DB.PaceVerificationReconciliation(ctx, effect.Claim)
+		}
+		log.Print("verification cleanup reconciliation: effect=" + effect.Kind + " outcome=" + outcome)
+	}
 }

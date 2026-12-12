@@ -337,6 +337,19 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 		}
 		if e != nil {
+			// A definitive refusal (a quota, RBAC or admission denial, or a
+			// POST never sent) proves nothing exists under the name: record
+			// it as not sent, so cleanup completes and the stop does not
+			// quarantine every later verification (issue #1186).
+			if reason, refused := podtransport.CreateRefusal(e); refused && uid == "" {
+				unsentCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+				cancelled := db.CancelUnsentVerificationEffect(unsentCtx, effect) == nil
+				stop()
+				if cancelled {
+					return createStop{"refused-" + reason}
+				}
+				return createStop{"create"}
+			}
 			// The create response named the object even though a later check
 			// failed: record that UID, or cleanup could never remove it and
 			// the verifier would stay blocked.

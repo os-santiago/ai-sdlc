@@ -321,6 +321,28 @@ class ChartTests(unittest.TestCase):
             with self.subTest(values=values):
                 self.assertNotEqual(self.sandbox_docs(values)[0].returncode, 0)
 
+    def test_openshift_quotas_reserve_the_platform_configmaps(self):
+        # OpenShift injects openshift-service-ca.crt and OpenShift Pipelines
+        # config-service-cabundle and config-trusted-cabundle into every
+        # namespace; without a reserve they fill the workload quota and every
+        # verification ConfigMap create is refused (issue #1186).
+        review = {'review': {'enabled': True, 'configJSON': '{}'}}
+        counts = {}
+        for openshift in (False, True):
+            result, docs = self.sandbox_docs(dict(review, openshift={'enabled': openshift, 'route': {'enabled': False, 'host': ''}}))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            counts[openshift] = {d['metadata']['name']: d['spec']['hard']['configmaps'] for d in docs if d['kind'] == 'ResourceQuota' and 'configmaps' in d['spec']['hard']}
+        self.assertEqual(counts[False], {'executor-bounds': '8', 'verifier-bounds': '4', 'reviewer-bounds': '4'})
+        self.assertEqual(counts[True], {'executor-bounds': '11', 'verifier-bounds': '7', 'reviewer-bounds': '7'})
+        # A project verifier quota and a sandbox overhead keep the reserve.
+        project = {'requests.cpu': '1500m', 'requests.memory': '3Gi', 'limits.cpu': '6', 'limits.memory': '6Gi'}
+        for values in ({'project': {'verifierQuota': project}}, {'sandbox': {'podOverhead': {'cpu': '100m', 'memory': '50Mi'}}}):
+            with self.subTest(values=values):
+                result, docs = self.sandbox_docs(dict(values, openshift={'enabled': True, 'route': {'enabled': False, 'host': ''}}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                hard = next(d['spec']['hard'] for d in docs if d['kind'] == 'ResourceQuota' and d['metadata']['name'] == 'verifier-bounds')
+                self.assertEqual(hard['configmaps'], '7')
+
     def test_sandbox_pod_overhead_adds_exact_quota_headroom(self):
         result, docs = self.sandbox_docs({'review': {'enabled': True, 'configJSON': '{}'},
                                           'sandbox': {'podOverhead': {'cpu': '250m', 'memory': '350Mi'}}})

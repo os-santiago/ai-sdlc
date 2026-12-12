@@ -95,7 +95,9 @@ func (r *Resources) request(ctx context.Context, method, kind, name string, inpu
 		return nil, 0, ErrTransport
 	}
 	if response.StatusCode == http.StatusForbidden {
-		return nil, response.StatusCode, ErrPermission
+		// The body is kept for a create's refusal reason (refusedCreate);
+		// every caller checks the error first.
+		return raw, response.StatusCode, ErrPermission
 	}
 	return raw, response.StatusCode, nil
 }
@@ -148,6 +150,9 @@ func (r *Resources) CreateConfig(ctx context.Context) (string, error) {
 	}
 	raw, _ := json.Marshal(r.config)
 	response, status, err := r.request(ctx, http.MethodPost, "configmaps", "", raw, false)
+	if refused := refusedCreate(status, response); refused != nil {
+		return "", refused
+	}
 	if err != nil {
 		return "", err
 	}
@@ -177,10 +182,14 @@ func (r *Resources) CreatePodObserved(ctx context.Context, configUID string) (st
 	// A retry of this read must leave the POST its full bound: a POST cut short
 	// could create a pod whose UID is never learned.
 	if err := r.getConfig(withReadReserve(ctx, readAttemptBound+time.Second), configUID); err != nil {
-		return "", err
+		// No POST was sent: nothing can exist under the pod's name.
+		return "", createRefusal{reason: "config-unverified", cause: err}
 	}
 	raw, _ := json.Marshal(r.pod)
 	response, status, err := r.request(ctx, http.MethodPost, "pods", "", raw, false)
+	if refused := refusedCreate(status, response); refused != nil {
+		return "", refused
+	}
 	if err != nil {
 		return "", err
 	}

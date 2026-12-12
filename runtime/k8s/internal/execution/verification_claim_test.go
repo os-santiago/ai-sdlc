@@ -199,6 +199,172 @@ func TestVerificationExpiredClaimDoesNotAdoptUnknownResources(t *testing.T) {
 		t.Fatal("uncertain cleanup replay")
 	}
 }
+// quarantineVerification reproduces the beta's quarantine (issue #1186): a
+// config effect begun but never acknowledged nor cancelled, its claim ended,
+// and its cleanup made uncertain by the recovery cleanup.
+func quarantineVerification(t *testing.T, f *lifecycleFixture, db *store.DB, r store.VerificationRequest) store.VerificationClaim {
+	t.Helper()
+	ctx := context.Background()
+	c, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.BeginVerificationEffect(ctx, c, "config"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET claim_until=clock_timestamp()-interval '1 second' WHERE id=$1`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if db.ExpireVerifications(ctx) != nil {
+		t.Fatal("expiry")
+	}
+	cleanup, err := db.NextVerificationCleanup(ctx)
+	if err != nil || cleanup.Claim.ID != r.ID || db.FinishVerificationCleanup(ctx, cleanup, true) != nil {
+		t.Fatal("recovery", err)
+	}
+	if blocked, err := db.VerificationCleanupBlocked(ctx); err != nil || !blocked {
+		t.Fatal("quarantine must block")
+	}
+	return cleanup.Claim
+}
+
+// settleVerification moves the ended claim past the settle window and makes
+// its observation due; only the fixture admin moves time.
+func settleVerification(t *testing.T, f *lifecycleFixture, id string) {
+	t.Helper()
+	if _, err := f.Admin.Pool.Exec(`UPDATE verification_requests SET claim_until=claim_until-interval '121 seconds',cleanup_next_at=clock_timestamp() WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAQuarantinedVerificationIsReconciledFromAnObservedAbsence(t *testing.T) {
+	f, db, r := verificationClaimFixture(t)
+	ctx := context.Background()
+	quarantineVerification(t, f, db, r)
+	// Within the settle window nothing is offered: the create may be in flight.
+	if pending, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
+		t.Fatal("unsettled effect offered", pending, err)
+	}
+	settleVerification(t, f, r.ID)
+	pending, err := db.VerificationReconciliations(ctx, 4)
+	if err != nil || len(pending) != 1 || pending[0].Kind != "config" || pending[0].Claim.ID != r.ID || !strings.HasSuffix(pending[0].Name, "-inputs") {
+		t.Fatal("settled effect not offered", pending, err)
+	}
+	// Only the verifier role resolves, only the exact effect, only once.
+	if f.db.ResolveVerificationEffect(ctx, pending[0], "") == nil {
+		t.Fatal("worker resolved a verifier effect")
+	}
+	wrong := pending[0]
+	wrong.Token = store.NewID()
+	if db.ResolveVerificationEffect(ctx, wrong, "") == nil {
+		t.Fatal("foreign effect resolved")
+	}
+	if db.ResolveVerificationEffect(ctx, pending[0], "") != nil {
+		t.Fatal("observed absence not recorded")
+	}
+	if db.ResolveVerificationEffect(ctx, pending[0], "") == nil || db.ResolveVerificationEffect(ctx, pending[0], store.NewID()) == nil {
+		t.Fatal("resolution replayed")
+	}
+	var state string
+	var attempts int
+	if f.Admin.Pool.QueryRow(`SELECT cleanup_state,cleanup_attempts FROM verification_requests WHERE id=$1`, r.ID).Scan(&state, &attempts) != nil || state != "pending" || attempts != 0 {
+		t.Fatal("cleanup not reopened", state, attempts)
+	}
+	// The normal bounded cleanup then completes and unblocks the queue.
+	cleanup, err := db.NextVerificationCleanup(ctx)
+	if err != nil || cleanup.Claim.ID != r.ID {
+		t.Fatal("reopened cleanup", err)
+	}
+	effects, err := db.ReadVerificationEffects(ctx, cleanup.Claim)
+	if err != nil || len(effects) != 1 || !effects[0].NotSent || effects[0].UID != "" {
+		t.Fatal("absence lost", effects, err)
+	}
+	if db.FinishVerificationCleanup(ctx, cleanup, true) != nil {
+		t.Fatal("cleanup disposition")
+	}
+	if blocked, err := db.VerificationCleanupBlocked(ctx); err != nil || blocked {
+		t.Fatal("reconciled quarantine still blocks")
+	}
+	if pending, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
+		t.Fatal("resolved effect offered again")
+	}
+}
+
+func TestAQuarantinedVerificationAdoptsOnlyTheObservedObject(t *testing.T) {
+	f, db, r := verificationClaimFixture(t)
+	ctx := context.Background()
+	quarantineVerification(t, f, db, r)
+	settleVerification(t, f, r.ID)
+	pending, err := db.VerificationReconciliations(ctx, 4)
+	if err != nil || len(pending) != 1 {
+		t.Fatal(pending, err)
+	}
+	if db.ResolveVerificationEffect(ctx, pending[0], "not-a-uid") == nil {
+		t.Fatal("invalid UID adopted")
+	}
+	uid := store.NewID()
+	if db.ResolveVerificationEffect(ctx, pending[0], uid) != nil {
+		t.Fatal("observed object not recorded")
+	}
+	cleanup, err := db.NextVerificationCleanup(ctx)
+	if err != nil || cleanup.Claim.ID != r.ID {
+		t.Fatal("reopened cleanup", err)
+	}
+	effects, err := db.ReadVerificationEffects(ctx, cleanup.Claim)
+	if err != nil || len(effects) != 1 || effects[0].NotSent || effects[0].UID != uid {
+		t.Fatal("observed UID lost", effects, err)
+	}
+	// A delete that keeps failing is still bounded: three attempts, then
+	// uncertain again, with no unresolved effect left to observe.
+	for attempt := 1; attempt <= 3; attempt++ {
+		if attempt > 1 {
+			if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET cleanup_next_at=clock_timestamp() WHERE id=$1`, r.ID); err != nil {
+				t.Fatal(err)
+			}
+			if cleanup, err = db.NextVerificationCleanup(ctx); err != nil || cleanup.Attempt != attempt {
+				t.Fatal("attempt", attempt, err)
+			}
+		}
+		if db.FinishVerificationCleanup(ctx, cleanup, false) != nil {
+			t.Fatal("failed cleanup")
+		}
+	}
+	var state string
+	if f.Admin.Pool.QueryRow(`SELECT cleanup_state FROM verification_requests WHERE id=$1`, r.ID).Scan(&state) != nil || state != "uncertain" {
+		t.Fatal("retry bound", state)
+	}
+	if pending, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
+		t.Fatal("acknowledged effect offered")
+	}
+}
+
+func TestAnUnresolvedObservationIsPaced(t *testing.T) {
+	f, db, r := verificationClaimFixture(t)
+	ctx := context.Background()
+	stale := quarantineVerification(t, f, db, r)
+	settleVerification(t, f, r.ID)
+	if _, err := db.VerificationReconciliations(ctx, 0); err == nil {
+		t.Fatal("unbounded limit")
+	}
+	pending, err := db.VerificationReconciliations(ctx, 4)
+	if err != nil || len(pending) != 1 {
+		t.Fatal(pending, err)
+	}
+	// Only the listed (current) claim paces.
+	if db.PaceVerificationReconciliation(ctx, stale) == nil {
+		t.Fatal("stale claim paced")
+	}
+	if db.PaceVerificationReconciliation(ctx, pending[0].Claim) != nil {
+		t.Fatal("pace")
+	}
+	if pending, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
+		t.Fatal("paced effect observed again at once")
+	}
+	if blocked, err := db.VerificationCleanupBlocked(ctx); err != nil || !blocked {
+		t.Fatal("pacing lifted the quarantine")
+	}
+}
+
 func TestVerificationCleanupAttemptsAreBounded(t *testing.T) {
 	f, db, r := verificationClaimFixture(t)
 	ctx := context.Background()
