@@ -1888,23 +1888,17 @@ def _main(argv, stack):
                                                                                      contract=False)
     elif previous_repository_manager(state):
         repository_manager_report = {'removed': repository_manager_install.remove(run, kubectl, cluster_uid)}
-    verifier_mcs = None
-    if openshift and args.profile == 'verification':
-        # After the chart (ai-sdlc-verifiers) and Tekton CI (ai-sdlc-ci), and
-        # before the warm fill: the sealed dependency caches are filled in
-        # ai-sdlc-ci and read, read-only, in ai-sdlc-verifiers, which the
-        # pods' distinct SELinux MCS levels would otherwise deny.
-        verifier_mcs = openshift_install.align_verifier_mcs(run, kubectl)
-    dependency_cache_warm_report = None
-    if dependency_cache_warm_options:
-        # Last, once the chart (the verifier's cache sealer), Tekton CI (the
-        # catalog pipeline) and the repository manager's consumer contract
-        # are in place: the first fill of the base cache, so the first
-        # verification finds it sealed (#1184). A slow fill never fails the
-        # install unless --dependency-cache-warm-required.
-        dependency_cache_warm_report = dependency_cache_warm.after_install(
+    # Last, once the chart (the verifier's cache sealer), Tekton CI (the
+    # catalog pipeline) and the repository manager's consumer contract are in
+    # place: the verifier namespace's MCS level, then the first fill of the
+    # base cache, so the first verification finds it sealed (#1184) and
+    # readable (#1200). A slow fill never fails the install unless
+    # --dependency-cache-warm-required.
+    verifier_mcs, dependency_cache_warm_report = verifier_mcs_then_warm(
+        openshift, args.profile, lambda: openshift_install.align_verifier_mcs(run, kubectl),
+        (lambda: dependency_cache_warm.after_install(
             run, kubectl, project_manifest, public_values['dependencyCacheAuto'], dependency_cache_warm_options,
-            platform=args.platform, storage_class=args.storage_class)
+            platform=args.platform, storage_class=args.storage_class)) if dependency_cache_warm_options else None)
     report = {'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE, 'provider': provider,
               'repository': args.repository, 'environment': args.environment,
               'configurationDigest': config_digest,
@@ -1956,6 +1950,16 @@ def _main(argv, stack):
         # Recorded above: the installation itself is complete.
         dependency_cache_warm.require(dependency_cache_warm_options, dependency_cache_warm_report)
     return 0
+
+
+def verifier_mcs_then_warm(openshift, profile, align, warm):
+    """The installer's last two cluster steps, in order: on OpenShift with the
+    verification profile, give ai-sdlc-verifiers the MCS level of ai-sdlc-ci
+    (openshift_install.align_verifier_mcs, #1200), so the sealed caches filled
+    there are readable; then the warm fill when requested (warm, or None).
+    Returns (verifier MCS report or None, warm report or None)."""
+    verifier_mcs = align() if openshift and profile == 'verification' else None
+    return verifier_mcs, (warm() if warm is not None else None)
 
 
 @contextmanager

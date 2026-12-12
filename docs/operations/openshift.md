@@ -460,12 +460,39 @@ Other fixes were considered and not chosen, because each needs more privilege:
   changes every sealed claim on each mount;
 - a relabel pod in `ai-sdlc-verifiers` at seal time.
 
-The trade-off is that pods in the two namespaces share MCS categories. Both
-namespaces already run repository code under the sandbox RuntimeClass and
-exchange exactly these volumes by design. MCS is a second barrier, behind
-Kata, against a container escape. A cache filled manually into a namespace
-other than `ai-sdlc-ci` (`dependency_cache_install.py --namespace`) still
-carries that namespace's level.
+There is a narrower alternative still to evaluate
+([#1202](https://github.com/os-santiago/ai-sdlc/issues/1202)). When the
+sealer rebinds a cache to `ai-sdlc-verifiers`, it would set PV
+`spec.mountOptions: ["context=\"system_u:object_r:container_ro_file_t:<verifier level>\""]`.
+Verification would then see the cache read-only at its own level, and the two
+namespaces would keep distinct categories. It depends on CephFS honouring
+`context=` (under runc and Kata) and on `mountOptions` being changeable on a
+bound PV, neither of which is measured yet.
+
+The trade-off is that pods in the two namespaces share MCS categories. In
+`ai-sdlc-ci`, only build-test runs under the sandbox RuntimeClass (Kata). The
+checkout, apply, `maven-dependencies` fill and dependency-cache prepare/seal
+pods run under runc (`restricted-v2`). They have egress to the repository
+manager and run third-party build plugins and tests. For these pods, MCS is
+the main barrier after a container escape, not a second one.
+
+**Residual risk, accepted for the beta:** an escaped container in either
+namespace can read and write the other namespace's files on the same node.
+This covers:
+
+- the fill work claims, which allows cache poisoning before the seal;
+- the shared Tekton CI Maven cache;
+- build-test workspaces;
+- projected ServiceAccount tokens, including the cache and overlay sealers';
+- a verification running on the same node, which an escape from CI can
+  tamper with.
+
+Before this change, an escape from a verification pod could not reach CI
+files, and an escape from CI could not reach verification files.
+
+A cache filled manually into a namespace other than `ai-sdlc-ci`
+(`dependency_cache_install.py --namespace`) still carries that namespace's
+level.
 
 ## The profile
 

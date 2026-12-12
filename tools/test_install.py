@@ -1,4 +1,5 @@
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 import tempfile
@@ -6,6 +7,8 @@ import subprocess
 import os
 import unittest
 from unittest.mock import patch
+
+import openshift_install
 
 spec = importlib.util.spec_from_file_location('installer', Path(__file__).with_name('install.py'))
 installer = importlib.util.module_from_spec(spec)
@@ -146,6 +149,49 @@ class InstallerBoundaryTests(unittest.TestCase):
         self.assertEqual(values['sandbox'], {'runtimeClassName': 'kata'})
         self.assertEqual(json.loads(values['candidate']['configJSON'])['placement']['RuntimeClass'], 'kata')
         self.assertEqual(json.loads(values['review']['configJSON'])['runtimeClass'], 'kata')
+
+    def test_verifier_mcs_is_aligned_on_openshift_verification_before_the_warm_fill(self):
+        # #1200: the sealed caches filled in ai-sdlc-ci must be readable in
+        # ai-sdlc-verifiers before the warm fill and the first verification.
+        for openshift, profile, warm, expected in ((True, 'verification', True, ['align', 'warm']),
+                                                   (True, 'verification', False, ['align']),
+                                                   (False, 'verification', True, ['warm']),
+                                                   (True, 'candidate', True, ['warm']),
+                                                   (True, 'shadow', False, []),
+                                                   (False, 'candidate', False, [])):
+            calls = []
+            with self.subTest(openshift=openshift, profile=profile, warm=warm):
+                result = installer.verifier_mcs_then_warm(
+                    openshift, profile, lambda: calls.append('align') or {'changed': True},
+                    (lambda: calls.append('warm') or {'sealed': True}) if warm else None)
+                self.assertEqual(calls, expected)
+                self.assertEqual(result, ({'changed': True} if 'align' in expected else None,
+                                          {'sealed': True} if warm else None))
+
+    def test_local_runs_the_mcs_alignment_through_the_ordered_step_only(self):
+        source = inspect.getsource(installer._main)
+        self.assertEqual(source.count('verifier_mcs_then_warm('), 1)
+        self.assertEqual(source.count('align_verifier_mcs('), 1)
+        self.assertEqual(source.count('dependency_cache_warm.after_install('), 1)
+        step = source.index('verifier_mcs_then_warm(')
+        self.assertLess(source.rindex("'upgrade', '--install', 'ai-sdlc'"), step)
+        self.assertLess(source.rindex('tekton_ci = install_tekton_ci()'), step)
+        self.assertLess(step, source.index('dependency_cache_warm.after_install('))
+        self.assertLess(source.index('align_verifier_mcs('), source.index('dependency_cache_warm.after_install('))
+
+    def test_plan_names_the_mcs_alignment_only_for_openshift_verification(self):
+        def plan(*args):
+            printed = []
+            with patch.object(installer, 'tools', return_value={'helm': 'helm'}), \
+                    patch.object(installer, 'run', return_value=subprocess.CompletedProcess([], 0, '')), \
+                    patch('builtins.print', side_effect=lambda *a, **k: printed.append(a[0] if a else '')):
+                self.assertEqual(installer.main(['plan', *args]), 0)
+            return json.loads([p for p in printed if isinstance(p, str) and p.lstrip().startswith('{')][-1])
+        openshift = ['--platform', 'openshift', '--kubeconfig', 'k', '--context', 'admin', '--runtime-class', 'kata']
+        self.assertEqual(plan('--profile', 'verification', '--independent-review', *openshift)['verifierMCS'],
+                         openshift_install.VERIFIER_MCS_PLAN)
+        self.assertNotIn('verifierMCS', plan('--profile', 'candidate', *openshift))
+        self.assertNotIn('verifierMCS', plan('--profile', 'verification', '--independent-review'))
 
     def test_flow_console_pin_scope_and_default_render(self):
         lock = self.lock()
