@@ -5,6 +5,7 @@ import (
 
 	"encoding/json"
 	"errors"
+	"fmt"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"slices"
@@ -92,7 +93,9 @@ func TestDeliveryBuildsReleasesDeploysAndVerifies(t *testing.T) {
 	cache := spec["workspaces"].([]any)[1].(map[string]any)["persistentVolumeClaim"].(map[string]any)
 	if template["serviceAccountName"] != "ai-sdlc-ci-runner" || template["podTemplate"].(map[string]any)["automountServiceAccountToken"] != false ||
 		sandboxed["pipelineTaskName"] != "build-test" || sandboxed["podTemplate"].(map[string]any)["runtimeClassName"] != "ai-sdlc-offline" ||
-		sandboxed["podTemplate"].(map[string]any)["priorityClassName"] != "ai-sdlc-ci-candidate" || cache["readOnly"] != true {
+		sandboxed["podTemplate"].(map[string]any)["priorityClassName"] != "ai-sdlc-ci-candidate" || cache["readOnly"] != true ||
+		sandboxed["podTemplate"].(map[string]any)["dnsPolicy"] != "None" ||
+		fmt.Sprint(sandboxed["podTemplate"].(map[string]any)["dnsConfig"]) != "map[nameservers:[127.0.0.1]]" {
 		t.Fatal("pipeline run pods", spec)
 	}
 	// The registry is asked for the module's revision tag and the image.

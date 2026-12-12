@@ -269,6 +269,20 @@ The parts that differ from a Maven-only manifest are:
   (`candidate-failed`). Serve such assets from the application first, for
   example from `src/main/resources/META-INF/resources/js/`, before you
   include the UI tests.
+
+  A remote resource that the page does not need, such as an image, only
+  has to fail quickly. Every run pod (verification and the Tekton
+  build-test task) has `dnsPolicy: None` and a single nameserver,
+  `127.0.0.1`. Nothing answers on that address, so a name lookup fails at
+  once and Chromium can still reach the page's `load` event. This matters
+  on a sandbox that has a pod network, such as Kata on OpenShift. Without
+  this setting the pod would use the cluster resolver, and the namespace's
+  deny-all policy drops those queries without a reply. Each lookup would
+  then wait for resolver timeouts. The quarkus-super-heroes villains table
+  links 100 pictures on `raw.githubusercontent.com`, so
+  `UIResourceTests` would hit Playwright's 30-second navigation timeout.
+  An IP literal still waits for the TCP connect timeout, so serve those
+  resources locally.
 - **Pulls.** The image is about 0.57 GB compressed (the upstream image about
   1.5 GB). Pre-pull it on the nodes that run verification so it fits the
   300-second pull budget.

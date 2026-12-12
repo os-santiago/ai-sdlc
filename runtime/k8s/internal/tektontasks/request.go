@@ -206,6 +206,30 @@ func (r Request) InstalledPipeline() string {
 // build-test, the only catalog task that runs candidate code.
 const CandidatePriorityClass = "ai-sdlc-ci-candidate"
 
+// OfflineNameserver is the only nameserver of a sandboxed build-test pod:
+// loopback, where nothing listens on port 53, so every name lookup fails at
+// once (issue 1198). Under a no-network sandbox (kind's gVisor class) a
+// lookup already fails at once. A sandbox with a pod network (Kata on
+// OpenShift) instead keeps the cluster resolver, which the CI namespace's
+// default-deny policy silently drops: each lookup then waits for resolver
+// timeouts. A browser UI test page that references a remote image never
+// reaches its load event within Playwright's 30 s navigation timeout.
+const OfflineNameserver = "127.0.0.1"
+
+// SandboxedPodTemplate is the build-test pod template of a catalog run: the
+// sandbox RuntimeClass, the candidate PriorityClass, loopback-only name
+// resolution (OfflineNameserver), and the run's pod fields. Admission
+// (admission-policy.yaml) admits these values only. It returns a fresh map
+// on every call.
+func SandboxedPodTemplate(runtimeClass string, pod map[string]any) map[string]any {
+	sandboxed := map[string]any{"runtimeClassName": runtimeClass, "priorityClassName": CandidatePriorityClass,
+		"dnsPolicy": "None", "dnsConfig": map[string]any{"nameservers": []any{OfflineNameserver}}}
+	for key, value := range pod {
+		sandboxed[key] = value
+	}
+	return sandboxed
+}
+
 // PipelineRun renders the request as a PipelineRun object for the dynamic
 // client. runtimeClass, when set, applies only to the offline build-test task
 // (the installed gVisor class has no network, which fetch tasks need).
@@ -247,11 +271,8 @@ func (r Request) PipelineRun(runtimeClass string) (map[string]any, error) {
 		// The CI namespace admits build-test only under the sandbox and the
 		// candidate PriorityClass, whose scoped quota runs one candidate pod
 		// at a time (docs/operations/tekton-ci.md, CI concurrency).
-		sandboxed := map[string]any{"runtimeClassName": runtimeClass, "priorityClassName": CandidatePriorityClass}
-		for key, value := range pod {
-			sandboxed[key] = value
-		}
-		spec["taskRunSpecs"] = []any{map[string]any{"pipelineTaskName": "build-test", "podTemplate": sandboxed}}
+		// Name lookups fail at once there (OfflineNameserver).
+		spec["taskRunSpecs"] = []any{map[string]any{"pipelineTaskName": "build-test", "podTemplate": SandboxedPodTemplate(runtimeClass, pod)}}
 	}
 	return map[string]any{
 		"apiVersion": "tekton.dev/v1", "kind": "PipelineRun",

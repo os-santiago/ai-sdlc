@@ -153,6 +153,19 @@ profile. Playwright launches Chromium with `--no-sandbox` and
 `--disable-dev-shm-usage`, so no `/dev/shm` volume or extra privilege is
 needed.
 
+The build-test pod resolves names only through loopback. Its `taskRunSpecs`
+pod template sets `dnsPolicy: None` with `127.0.0.1` as the only
+nameserver, and the run template and fetch tasks keep the cluster resolver.
+`ai-sdlc-ci-pipelineruns` admits only these values. The setting matters
+when the sandbox has a pod network, as Kata on OpenShift does. The
+namespace's default-deny policy drops cluster DNS queries without a reply,
+so a UI test page that links a remote image, such as the
+quarkus-super-heroes villains table, would wait for resolver timeouts.
+Playwright's 30-second navigation timeout would expire before the page's
+`load` event. With nothing listening on `127.0.0.1:53`, a lookup fails at
+once, as it does under kind's no-network gVisor class
+(docs/operations/project-manifest-installation.md, browser UI tests).
+
 The image is pinned by the reviewed Pipelines, never by a run: no pipeline
 declares `step-image`, `ai-sdlc-ci-pipelineruns` refuses a run that passes it,
 and `ai-sdlc-ci-taskrun-step-images` admits a TaskRun's `step-image` only when

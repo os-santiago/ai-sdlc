@@ -57,15 +57,18 @@ spec:
         (!has(object.spec.taskRunSpecs) || object.spec.taskRunSpecs.all(s,
           s.all(k, k in ['pipelineTaskName', 'serviceAccountName', 'podTemplate', 'stepSpecs', 'sidecarSpecs', 'computeResources', 'metadata']) &&
           (!has(s.podTemplate) ||
-           (s.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName']) &&
+           (s.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName', 'dnsPolicy', 'dnsConfig']) &&
             (!has(s.podTemplate.runtimeClassName) || s.podTemplate.runtimeClassName in ['kata']) &&
+            has(s.podTemplate.dnsPolicy) == has(s.podTemplate.dnsConfig) &&
+            (!has(s.podTemplate.dnsPolicy) || s.podTemplate.dnsPolicy == 'None') &&
+            (!has(s.podTemplate.dnsConfig) || s.podTemplate.dnsConfig == {'nameservers': ['127.0.0.1']}) &&
             (!has(s.podTemplate.priorityClassName) ||
              (s.podTemplate.priorityClassName == 'ai-sdlc-ci-candidate' &&
               object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-build-test-browser', 'ai-sdlc-maven-image'] &&
               s.pipelineTaskName == 'build-test')))) &&
           (!has(s.stepSpecs) || s.stepSpecs.all(x, x.all(k, k in ['name', 'computeResources']))) &&
           (!has(s.sidecarSpecs) || s.sidecarSpecs.all(x, x.all(k, k in ['name', 'computeResources'])))))
-      message: pod templates allow only automountServiceAccountToken, securityContext, the kata runtime class, on build-test alone the candidate priority class, and in the run template no node placement; step and sidecar overrides only computeResources
+      message: pod templates allow only automountServiceAccountToken, securityContext, the kata runtime class, loopback-only name resolution per task, on build-test alone the candidate priority class, and in the run template no node placement; step and sidecar overrides only computeResources
     - expression: >-
         has(object.spec.pipelineRef) && has(object.spec.pipelineRef.name) &&
         object.spec.pipelineRef.name in ['ai-sdlc-maven-build-test', 'ai-sdlc-maven-dependencies', 'ai-sdlc-npm-lock-update', 'ai-sdlc-dependency-audit',

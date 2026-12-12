@@ -151,7 +151,12 @@ class ManifestTests(unittest.TestCase):
         self.assertIn('s.metadata.labels', rules)
         self.assertIn('request.userInfo.groups', rules, 'cache writers are administrators')
         self.assertIn("['accessModes', 'resources']", rules, 'source claims allow no selector, class, data source or volume')
-        self.assertIn("['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName']", rules, 'pod template allowlist')
+        self.assertIn("['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName', 'dnsPolicy', 'dnsConfig']", rules,
+                      'pod template allowlist')
+        # Per-task name resolution is loopback only (issue 1198).
+        self.assertIn("s.podTemplate.dnsPolicy == 'None'", rules)
+        self.assertIn("s.podTemplate.dnsConfig == {'nameservers': ['127.0.0.1']}", rules)
+        self.assertIn('has(s.podTemplate.dnsPolicy) == has(s.podTemplate.dnsConfig)', rules)
         self.assertIn("['name', 'computeResources']", rules, 'step and sidecar overrides')
         self.assertIn('readOnly == true', rules)
         namespace = by_kind('Namespace')['ai-sdlc-ci']['metadata']['labels']
@@ -2601,7 +2606,8 @@ class RunToolTests(unittest.TestCase):
         self.assertEqual(template['serviceAccountName'], 'ai-sdlc-ci-runner')
         self.assertIs(template['podTemplate']['automountServiceAccountToken'], False)
         self.assertEqual(spec['taskRunSpecs'], [{'pipelineTaskName': 'build-test', 'podTemplate': dict(
-            template['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate')}])
+            template['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate',
+            dnsPolicy='None', dnsConfig={'nameservers': ['127.0.0.1']})}])
         for name, task in runner.SANDBOXED_TASKS.items():
             self.assertIn(task, {t['name'] for t in by_kind('Pipeline')[name]['spec']['tasks']})
         self.assertNotIn('taskRunSpecs', runner.maven_build_test('a/b', SHA, '.', ['none'], [])['spec'], 'sandbox is opt-in')
@@ -2621,7 +2627,8 @@ class RunToolTests(unittest.TestCase):
         self.assertEqual(spec['workspaces'][1], {'name': 'maven-cache', 'persistentVolumeClaim': {
             'claimName': tekton.cache_claim('os-santiago/quarkus-super-heroes'), 'readOnly': True}})
         self.assertEqual(spec['taskRunSpecs'], [{'pipelineTaskName': 'build-test', 'podTemplate': dict(
-            spec['taskRunTemplate']['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate')}])
+            spec['taskRunTemplate']['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate',
+            dnsPolicy='None', dnsConfig={'nameservers': ['127.0.0.1']})}])
         build = next(t for t in pipeline['tasks'] if t['name'] == 'build-test')
         self.assertEqual({p['name']: p['value'] for p in build['params']},
                          {'module': '$(params.module)', 'services': 'none', 'maven-args': ['-DskipTests', '-DskipITs']})
@@ -2994,7 +3001,8 @@ class RunToolTests(unittest.TestCase):
             {'key': 'ai-sdlc.io/sandbox', 'operator': 'Equal', 'value': 'true', 'effect': 'NoSchedule'}]},
             'the installer template and the admitted values must stay identical')
         # Per-task overrides still allow no placement fields.
-        self.assertIn("s.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName'])", rules)
+        self.assertIn("s.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName', "
+                      "'dnsPolicy', 'dnsConfig'])", rules)
 
     def test_admission_requires_the_sandbox_for_build_test(self):
         rules = ' '.join(v['expression'] for v in by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelineruns']['spec']['validations'])

@@ -225,9 +225,24 @@ func TestCIAdmissionPoliciesAdmitTheToolRunAndRefuseMutations(t *testing.T) {
 		return nil
 	}
 	for name, change := range map[string]func(map[string]any){
-		"runc":          func(s map[string]any) { buildTest(s)["runtimeClassName"] = "runc" },
-		"no-sandbox":    func(s map[string]any) { delete(buildTest(s), "runtimeClassName") },
-		"no-priority":   func(s map[string]any) { delete(buildTest(s), "priorityClassName") },
+		"runc":        func(s map[string]any) { buildTest(s)["runtimeClassName"] = "runc" },
+		"no-sandbox":  func(s map[string]any) { delete(buildTest(s), "runtimeClassName") },
+		"no-priority": func(s map[string]any) { delete(buildTest(s), "priorityClassName") },
+		// Name resolution: loopback only (issue 1198), never a cluster
+		// or outside resolver, a search domain or a half-stated pair.
+		"cluster-dns": func(s map[string]any) { buildTest(s)["dnsPolicy"] = "ClusterFirst" },
+		"host-dns":    func(s map[string]any) { buildTest(s)["dnsPolicy"] = "Default" },
+		"other-nameserver": func(s map[string]any) {
+			buildTest(s)["dnsConfig"] = map[string]any{"nameservers": []any{"172.30.0.10"}}
+		},
+		"search-domain": func(s map[string]any) {
+			buildTest(s)["dnsConfig"].(map[string]any)["searches"] = []any{"svc.cluster.local"}
+		},
+		"dns-policy-alone": func(s map[string]any) { delete(buildTest(s), "dnsConfig") },
+		"dns-config-alone": func(s map[string]any) { delete(buildTest(s), "dnsPolicy") },
+		"run-template-dns": func(s map[string]any) {
+			s["taskRunTemplate"].(map[string]any)["podTemplate"].(map[string]any)["dnsPolicy"] = "None"
+		},
 		"other-account": func(s map[string]any) { s["taskRunTemplate"].(map[string]any)["serviceAccountName"] = "default" },
 		"other-pipeline": func(s map[string]any) {
 			s["pipelineRef"].(map[string]any)["name"] = "custom"
@@ -418,6 +433,8 @@ func imageRun(t *testing.T) map[string]any {
 	}
 	sandboxed["runtimeClassName"] = "ai-sdlc-offline"
 	sandboxed["priorityClassName"] = "ai-sdlc-ci-candidate"
+	sandboxed["dnsPolicy"] = "None"
+	sandboxed["dnsConfig"] = map[string]any{"nameservers": []any{"127.0.0.1"}}
 	return plain(t, map[string]any{
 		"apiVersion": "tekton.dev/v1", "kind": "PipelineRun",
 		"metadata": map[string]any{"generateName": "maven-image-", "namespace": "ai-sdlc-ci",

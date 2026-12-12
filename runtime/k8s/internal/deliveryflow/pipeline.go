@@ -98,7 +98,7 @@ func (r ImageRequest) validAddress() bool {
 }
 
 // PipelineRun renders the request: the reviewed pipeline by reference,
-// the token-free runner account, restricted pods, the offline sandbox and
+// the token-free runner account, restricted pods, the offline sandbox (no name resolution) and
 // the candidate quota class on build-test, a fresh source claim and the
 // repository's own Maven cache read-only. Admission in ai-sdlc-ci refuses
 // any other shape.
@@ -107,10 +107,7 @@ func (r ImageRequest) PipelineRun() (map[string]any, error) {
 		return nil, ErrPipeline
 	}
 	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}
-	sandboxed := map[string]any{"runtimeClassName": r.RuntimeClass, "priorityClassName": tektontasks.CandidatePriorityClass}
-	for key, value := range pod {
-		sandboxed[key] = value
-	}
+	sandboxed := tektontasks.SandboxedPodTemplate(r.RuntimeClass, pod)
 	param := func(name, value string) map[string]any { return map[string]any{"name": name, "value": value} }
 	label := strings.Trim(strings.ReplaceAll(strings.ToLower(r.Repository), "/", "."), "._-")
 	if len(label) > 63 {
