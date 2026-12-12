@@ -445,7 +445,7 @@ func drillEvent(e flowevent.Event) bool {
 
 // andon reports the abnormal situations listed as incidents: quarantines,
 // blocks (a lapsed lease, a passed deadline, a person needed), uncertain
-// stops, failed or abandoned tool runs, uncertain forge replies and
+// stops, failed, abandoned or timed-out tool runs, uncertain forge replies and
 // resolutions, stale queue waits, model server errors and uncertain model
 // calls. A named capture stop (#984) that used to read as uncertain stays an
 // incident when it is not an expected outcome (andonCaptureStops).
@@ -465,7 +465,7 @@ func andon(e flowevent.Event) bool {
 		return d == "stale-wait"
 	case flowevent.KindDegraded:
 		switch d {
-		case "tool-error", "tool-abandoned", "reply-uncertain", "resolve-uncertain", "model-call-uncertain", "model-call-ambiguous":
+		case "tool-error", "tool-abandoned", "tool-timeout", "reply-uncertain", "resolve-uncertain", "model-call-uncertain", "model-call-ambiguous":
 			return true
 		}
 		return strings.HasPrefix(d, "model-status-5")

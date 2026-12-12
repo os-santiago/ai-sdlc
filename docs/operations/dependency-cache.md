@@ -619,6 +619,16 @@ stdout, has a `state` and one line on stderr:
   kubectl error.
 - `skipped`: there is no CI cache claim.
 
+`runSeconds` maps each run this install waited for and saw succeed to its
+duration in seconds (Tekton `startTime` to `completionTime`), with a fixed
+`runSecondsHint` (#1194). Each run is a `verify -DskipTests` build plus
+`quarkus:go-offline` against a cold cache, so it measures the nodes and
+storage, not a generator `build_test`: that also runs the tests and their
+service sidecars. Use it to choose `--generation-tool-seconds`
+([generator tools](candidate-runtime.md#generator-tools)). Nothing is changed
+automatically, and changing the tool window of an existing installation
+requires a reinstallation.
+
 When the state is not `filled`, **rerun the install**. The rerun reuses
 the runs that succeeded and waits for the ones still running. You can also
 run the manual fill command that the note gives. The entry is

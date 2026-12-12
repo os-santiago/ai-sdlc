@@ -91,6 +91,24 @@ class GeneratorToolsInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'leaves no room'):
             candidate_install.tool_room({'maxSeconds': 900, 'callSeconds': 600}, 301)
 
+    def test_kata_on_openshift_defaults_to_a_longer_tool_window(self):
+        # #1194: builds inside a Kata VM over network storage outlast the
+        # kind-sized default; only OpenShift with a kata class changes it.
+        vm = candidate_install.vm_sandbox_runtime
+        self.assertTrue(vm('openshift', 'kata'))
+        self.assertTrue(vm('openshift', 'kata-qemu'))
+        for platform, runtime_class in (('kind', 'kata'), ('kind', 'ai-sdlc-offline'), ('openshift', 'ai-sdlc-offline'),
+                                        ('openshift', 'gvisor'), ('openshift', 'katana'), ('konflux', 'kata'), ('openshift', None)):
+            with self.subTest(platform=platform, runtime_class=runtime_class):
+                self.assertFalse(vm(platform, runtime_class))
+        seconds = candidate_install.sandbox_tool_seconds
+        self.assertEqual(seconds({'maxSeconds': 1800, 'callSeconds': 600}), 600)
+        self.assertEqual(seconds({'maxSeconds': 1200}), 600)
+        # Lowered to the room for one model call, never below the default.
+        self.assertEqual(seconds({'maxSeconds': 600}), 540)
+        self.assertEqual(seconds({'maxSeconds': 900, 'callSeconds': 600}), 300)
+        self.assertEqual(seconds({'maxSeconds': 600, 'callSeconds': 600}), 300)
+
     def test_offered_tools_need_declared_modules(self):
         manifest = json.loads(MANIFEST.read_text())
         self.assertEqual(candidate_install.manifest_tools(manifest), ['build_test'])
@@ -268,6 +286,25 @@ class GeneratorToolsInstallTests(unittest.TestCase):
                                                    'ResponseLimit': 262144})
         with self.assertRaisesRegex(ValueError, 'from 24 to 64'):
             self.plan_render(steps='65')
+
+    def test_openshift_kata_plan_selects_the_sandbox_tool_window(self):
+        # #1194: on OpenShift with the kata class an omitted
+        # --generation-tool-seconds selects 600 s within the budget; an
+        # explicit value wins, and a budget without room keeps 300.
+        if helm() is None:
+            self.skipTest('helm required')
+        openshift = ('--platform', 'openshift', '--kubeconfig', '/nonexistent/kubeconfig', '--context', 'admin',
+                     '--runtime-class', 'kata', '--generation-tool-calls', '4')
+        for extra, expected in ((('--generation-seconds', '1800'), 600), ((), 300),
+                                (('--generation-seconds', '1800', '--generation-tool-seconds', '240'), 240)):
+            with self.subTest(extra=extra):
+                docs, plan = self.plan_render(*openshift, *extra)
+                self.assertEqual(plan['generatorTools']['seconds'], expected)
+                execution = next(d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'ai-sdlc-execution')
+                self.assertEqual(json.loads(execution['data']['config.json'])['profile']['tools'], {'calls': 4, 'seconds': expected})
+        # kind keeps the generic default with the same budget.
+        _, plan = self.plan_render('--generation-tool-calls', '4', '--generation-seconds', '1800')
+        self.assertEqual(plan['generatorTools']['seconds'], 300)
 
     def test_full_install_render_offers_the_manifest_tools(self):
         if helm() is None:

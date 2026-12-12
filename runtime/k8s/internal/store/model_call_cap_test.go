@@ -41,9 +41,9 @@ func TestModelCallCapBounds(t *testing.T) {
 // byte-identical, the schema refused 33 calls before and admits 64 after,
 // and it still refuses 65 calls and bytes beyond 64 calls' worth.
 func TestModelCallCapMigrationKeepsInstalledRows(t *testing.T) {
-	// Omit 0053 and every later migration (0054 to 0069), so the fixture is
+	// Omit 0053 and every later migration (0054 to 0070), so the fixture is
 	// the schema right before 0053.
-	db, _, source := upgradeFixture(t, 17)
+	db, _, source := upgradeFixture(t, 18)
 	if source[len(source)-1].Filename != "0052_delivery_journal.sql" {
 		t.Fatal("fixture is not the schema before 0053")
 	}

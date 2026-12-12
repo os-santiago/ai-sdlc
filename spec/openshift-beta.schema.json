@@ -311,7 +311,7 @@
           "type": "integer",
           "minimum": 120,
           "maximum": 900,
-          "description": "--generation-tool-seconds; requires generationToolCalls"
+          "description": "--generation-tool-seconds; requires generationToolCalls. When omitted the installer defaults to 300, or to 600 (within the generation budget) with runtimeClass kata"
         },
         "tektonCI": {
           "type": "boolean"

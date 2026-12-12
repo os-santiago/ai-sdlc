@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0069_infrastructure_stop_decision.sql" {
+	if last != "0070_tool_call_timeout.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -224,8 +224,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='delivery_effects_drill_check')
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') LIKE '%already-satisfied%'
  AND to_regclass('public.intake_backoff_resets') IS NOT NULL
- AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') NOT LIKE '%candidate-dependencies-unavailable%'
- AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='verification_stop_writer' AND pg_get_expr(polwithcheck, polrelid) NOT LIKE '%candidate-dependencies-unavailable%')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') LIKE '%candidate-dependencies-unavailable%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='tool_calls_state_check') NOT LIKE '%timeout%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

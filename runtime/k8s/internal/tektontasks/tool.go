@@ -141,8 +141,19 @@ type ToolRecord struct {
 	Revision      string
 	Tree          string
 	SummarySHA256 string
-	State         string // passed | failed | error
+	State         string // passed | failed | error | timeout
 }
+
+// ToolTimeoutError reports a tool run cancelled because its deadline passed
+// (the tool window, or the generation's remaining time) before the
+// PipelineRun finished: a run that did not finish, not a build that failed.
+// PipelineRun names the cancelled run. It is an ErrDeadline.
+type ToolTimeoutError struct {
+	PipelineRun string
+}
+
+func (e *ToolTimeoutError) Error() string { return ErrDeadline.Error() }
+func (e *ToolTimeoutError) Unwrap() error { return ErrDeadline }
 
 // ToolResult is what the generator receives: the bounded summary as
 // untrusted data, with the run's identity and what it ran.
@@ -308,6 +319,17 @@ func journaledRun(ctx context.Context, cluster Cluster, journal ToolJournal, req
 		return journal.Created(ctx, sequence, pipelineRun, configMap)
 	})
 	if err != nil {
+		// A run cancelled because the deadline passed is journaled as a
+		// timeout (#1194); a cancellation for any other reason (authority
+		// lost, the controller stopping) stays an error.
+		if errors.Is(err, ErrDeadline) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// A schema before migration 0070 refuses the timeout state;
+			// the run is then journaled as an error, as before.
+			if finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "timeout"}) != nil {
+				_ = finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "error"})
+			}
+			return journaledOutcome{}, &ToolTimeoutError{PipelineRun: name}
+		}
 		_ = finish(ToolRecord{PipelineRun: name, ConfigMap: request.CandidateConfigMap, Revision: revision, State: "error"})
 		return journaledOutcome{}, err
 	}

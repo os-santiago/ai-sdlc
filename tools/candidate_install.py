@@ -31,6 +31,11 @@ DEFAULT_ANSWER_TOKENS, MIN_ANSWER_TOKENS, MAX_ANSWER_TOKENS = 4096, 4096, 8192
 # maxSeconds). Off by default: the profile then has no tools section.
 MIN_TOOL_CALLS, MAX_TOOL_CALLS = 1, 8
 DEFAULT_TOOL_SECONDS, MIN_TOOL_SECONDS, MAX_TOOL_SECONDS = 300, 120, 900
+# Default tool window on OpenShift with a Kata (VM sandbox) RuntimeClass
+# (#1194): a Maven build_test with database sidecars inside a Kata VM over
+# CephFS caches takes about 4-5 minutes, so the kind-sized default cancels it.
+# Applies only when --generation-tool-seconds is omitted; kind is unchanged.
+SANDBOX_TOOL_SECONDS = 600
 # The runtime's per-model-call window when the profile records none.
 DEFAULT_CALL_SECONDS = 60
 # The only catalog pipeline the runtime offers as a generator tool
@@ -92,6 +97,23 @@ def tool_options(calls=None, seconds=None):
     if type(seconds) is not int or not MIN_TOOL_SECONDS <= seconds <= MAX_TOOL_SECONDS:
         raise ValueError('Generation tool seconds must be an integer from 120 to 900')
     return calls, seconds
+
+
+def vm_sandbox_runtime(platform, runtime_class):
+    """True for OpenShift with a Kata RuntimeClass (kata or kata-*), where
+    each build pod runs in its own VM and the generator tool default is
+    SANDBOX_TOOL_SECONDS."""
+    return (platform == 'openshift' and isinstance(runtime_class, str)
+            and (runtime_class == 'kata' or runtime_class.startswith('kata-')))
+
+
+def sandbox_tool_seconds(profile):
+    """The default generator tool window on a VM sandbox: SANDBOX_TOOL_SECONDS,
+    lowered to the room the generation budget leaves for one model call
+    (tool_room) but never below DEFAULT_TOOL_SECONDS, so a budget without
+    room fails the same way as the generic default."""
+    window = profile.get('callSeconds', DEFAULT_CALL_SECONDS)
+    return max(DEFAULT_TOOL_SECONDS, min(SANDBOX_TOOL_SECONDS, profile['maxSeconds'] - window))
 
 
 def manifest_tools(manifest):
@@ -272,7 +294,9 @@ def require_unchanged_tool_budget(kubectl, desired):
     # an existing installation, like every other budget field.
     if tools != expected.get('tools'):
         raise ValueError('Installed generator tool budget differs; repeat the recorded --generation-tool-calls and '
-                         '--generation-tool-seconds (none when tools are off). No runtime transition changes it: '
+                         '--generation-tool-seconds (none when tools are off; an omitted --generation-tool-seconds '
+                         'defaults to ' + str(DEFAULT_TOOL_SECONDS) + ' s, or up to ' + str(SANDBOX_TOOL_SECONDS)
+                         + ' s on OpenShift with a Kata RuntimeClass). No runtime transition changes it: '
                          'changing an installed budget requires a reinstallation')
     if config.get('model', {}).get('Limits') != json.loads(desired['candidate']['configJSON']).get('model', {}).get('Limits'):
         raise ValueError('Installed model budget differs; use a reviewed runtime transition before reconciliation')
