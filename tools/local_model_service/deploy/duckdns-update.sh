@@ -18,14 +18,11 @@
 # OK/KO answer are logged.
 set -euo pipefail
 
-endpoint="${DUCKDNS_ENDPOINT:-https://www.duckdns.org/update}"
+# Pinned: the token is only ever sent to DuckDNS.
+readonly endpoint="https://www.duckdns.org/update"
 domain="${DUCKDNS_DOMAIN:-}"
 if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(,[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$ ]]; then
   echo "duckdns: DUCKDNS_DOMAIN must be one or more subdomains (letters, digits, hyphens; comma-separated) without .duckdns.org" >&2
-  exit 2
-fi
-if [[ ! "$endpoint" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9/_-]*$ ]]; then
-  echo "duckdns: DUCKDNS_ENDPOINT must be an https URL without a query" >&2
   exit 2
 fi
 token_file="${CREDENTIALS_DIRECTORY:-}/token"
@@ -43,10 +40,11 @@ if [[ ! "$token" =~ ^[A-Za-z0-9-]{8,128}$ ]]; then
   exit 2
 fi
 
-# printf is a shell builtin: the token is never in any process's argv.
+# printf is a shell builtin: the token is never in any process's argv. -q
+# (first) ignores any .curlrc, so only this configuration applies.
 status=0
 answer="$(printf 'url = "%s?domains=%s&token=%s&ip="\n' "$endpoint" "$domain" "$token" \
-  | curl --config - --ipv4 --silent --fail --max-time 30 --proto '=https' --tlsv1.2 2>/dev/null)" || status=$?
+  | curl -q --config - --ipv4 --silent --fail --max-time 30 --proto '=https' --tlsv1.2 2>/dev/null)" || status=$?
 unset token
 if [[ "$status" -ne 0 ]]; then
   # curl's own message is discarded: it is never needed and could echo the request.

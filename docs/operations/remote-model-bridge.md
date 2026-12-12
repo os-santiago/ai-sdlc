@@ -417,9 +417,11 @@ rerun that differs from it and was therefore ignored, with the
 command that rewrites it (step 1). The kept configuration is validated
 first: if it fails, the rerun stops before anything in the set changes. Then,
 with `--model-credential-file`, a token that differs from the set's is copied
-into it (and the rerun says so), but quickstart never replaces the token
-already installed in the cluster: to rotate, follow
-[Token rotation](#token-rotation) before you rerun quickstart.
+into it, and quickstart prints a `Model service:` line saying so (paths only,
+never the token), but quickstart never replaces the token already installed
+in the cluster: restart the service and follow
+[Token rotation](#token-rotation) to refresh the cluster credential.
+Quickstart prints every such note of the preset as a `Model service:` line.
 
 ## Token rotation
 
@@ -464,7 +466,7 @@ Create the subdomain and copy the account token on duckdns.org, then, as
 root (the header of the unit has the same steps):
 
 ```bash
-install -m 0755 tools/local_model_service/deploy/duckdns-update.sh /usr/local/libexec/ai-sdlc-duckdns-update
+install -D -m 0755 tools/local_model_service/deploy/duckdns-update.sh /usr/local/libexec/ai-sdlc-duckdns-update
 install -d -m 0700 /etc/ai-sdlc-duckdns
 install -m 0600 /path/to/duckdns.token /etc/ai-sdlc-duckdns/token      # one line, the token only
 echo 'DUCKDNS_DOMAIN=ai-sdlc-model' | install -m 0644 /dev/stdin /etc/ai-sdlc-duckdns/duckdns.env

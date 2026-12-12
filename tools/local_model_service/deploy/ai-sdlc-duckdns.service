@@ -4,7 +4,7 @@
 # Guide: docs/operations/remote-model-bridge.md#optional-duckdns-updater
 #
 # Install (as root, after reviewing every path):
-#   install -m 0755 duckdns-update.sh /usr/local/libexec/ai-sdlc-duckdns-update
+#   install -D -m 0755 duckdns-update.sh /usr/local/libexec/ai-sdlc-duckdns-update
 #   install -d -m 0700 /etc/ai-sdlc-duckdns
 #   install -m 0600 /path/to/duckdns.token /etc/ai-sdlc-duckdns/token   # one line: the account token
 #   echo 'DUCKDNS_DOMAIN=ai-sdlc-model' | install -m 0644 /dev/stdin /etc/ai-sdlc-duckdns/duckdns.env
@@ -39,6 +39,9 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateIPC=yes
+# A transient user namespace: no other user's files or processes.
+PrivateUsers=yes
 ProtectProc=invisible
 ProcSubset=pid
 UMask=0077
@@ -57,6 +60,7 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
+SystemCallFilter=~@resources
 # Refuse a filtered call with an error instead of killing the process.
 SystemCallErrorNumber=EPERM
 # Network: outbound HTTPS to DuckDNS; AF_UNIX for the local resolver.

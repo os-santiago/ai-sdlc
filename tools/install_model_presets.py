@@ -595,7 +595,9 @@ def _write_remote_preset(output, force=False, *, url=None, token_file=None, rege
         if key is not None and key != candidate_install.read_upstream_credential(credential_path):
             write_credential(credential_path, key, force=True)
             notes.append('Copied the token of ' + str(token_file) + ' into ' + str(credential_path)
-                         + ': restart the service, and rotate the cluster (' + REMOTE_GUIDE + '#token-rotation).')
+                         + ': restart the service so it uses it, then refresh the cluster credential with '
+                         '--refresh-model-credential (quickstart never replaces it; ' + REMOTE_GUIDE
+                         + '#token-rotation).')
         return {'modelUpstream': upstream, 'modelCredentialFile': credential_path, 'bridgeConfig': None,
                 'serviceConfig': config_path,
                 'notes': notes + preset_notes('remote-bridge', document, config_path)}

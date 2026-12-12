@@ -541,6 +541,22 @@ class RemoteBridgeTests(unittest.TestCase):
                                              kind=install_quickstart.KIND))
 
 
+    def test_quickstart_collects_the_token_copy_note(self):
+        import install_quickstart
+        answers = {'modelPreset': 'remote-bridge', 'modelUrl': REMOTE_URL,
+                   'modelCredentialFile': str(self.token_file()), 'images': str(self.token_file(name='i'))}
+        install_quickstart.materialize(dict(answers), self.root / 'work')
+        rotated = 'fixture-rotated-line-not-real-0123456789abcdef'
+        notes = []
+        install_quickstart.materialize(dict(answers, modelCredentialFile=str(self.token_file(rotated, 'rotated'))),
+                                       self.root / 'work', notes=notes)
+        copied = [note for note in notes if note.startswith('Copied the token')]
+        self.assertEqual(len(copied), 1)
+        self.assertIn('restart the service', copied[0])
+        self.assertIn('#token-rotation', copied[0])
+        self.assertNotIn(rotated, ' '.join(notes))
+        self.assertNotIn(SERVICE_TOKEN, ' '.join(notes))
+
 class BridgeWarningTests(unittest.TestCase):
     def test_the_warning_uses_the_validated_url_also_for_ipv6(self):
         seen = []

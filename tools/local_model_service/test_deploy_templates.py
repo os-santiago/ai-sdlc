@@ -114,6 +114,12 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(section["CapabilityBoundingSet"], "")
         self.assertEqual(section["ExecStart"], "/usr/local/libexec/ai-sdlc-duckdns-update")
         self.assertNotIn("token", section.get("EnvironmentFile", ""))
+        self.assertEqual((section["PrivateUsers"], section["PrivateIPC"]), ("yes", "yes"))
+        filters = [line.split("=", 1)[1] for line in (DEPLOY / "ai-sdlc-duckdns.service").read_text().splitlines()
+                   if line.startswith("SystemCallFilter=")]
+        self.assertEqual(filters, ["@system-service", "~@privileged", "~@resources"])
+        self.assertIn("install -D -m 0755 duckdns-update.sh /usr/local/libexec/",
+                      (DEPLOY / "ai-sdlc-duckdns.service").read_text())
         timer = unit("ai-sdlc-duckdns.timer")
         self.assertEqual(timer["Timer"]["OnUnitActiveSec"], "5min")
         self.assertEqual(timer["Install"]["WantedBy"], "timers.target")
@@ -148,7 +154,9 @@ class DuckDnsUpdaterTests(unittest.TestCase):
         if token is not None:
             (self.root / "credentials" / "token").write_text(token + "\n")
         env = {"PATH": "%s:/usr/bin:/bin" % (self.root / "bin"), "FAKE_DIR": str(self.root), "FAKE_ANSWER": answer,
-               "FAKE_EXIT": str(exit_code), "DUCKDNS_DOMAIN": domain}
+               "FAKE_EXIT": str(exit_code), "DUCKDNS_DOMAIN": domain,
+               # Pinned in the script: an endpoint override is never honoured.
+               "DUCKDNS_ENDPOINT": "https://elsewhere.example/update"}
         if credentials:
             env["CREDENTIALS_DIRECTORY"] = str(self.root / "credentials")
         result = subprocess.run(["bash", str(DEPLOY / "duckdns-update.sh")], env=env, capture_output=True,
@@ -161,6 +169,7 @@ class DuckDnsUpdaterTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ai-sdlc-model updated (OK)", result.stdout)
         argv = (self.root / "argv").read_text()
+        self.assertEqual(argv.splitlines()[0], "-q")   # no .curlrc
         self.assertNotIn(FIXTURE_TOKEN, argv)
         for option in ("--config", "--ipv4", "--fail", "=https"):
             self.assertIn(option, argv)
