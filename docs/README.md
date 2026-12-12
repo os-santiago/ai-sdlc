@@ -71,6 +71,9 @@ Start here:
 - [Lightwell intake demo](operations/vulnerability-intake-lightwell-demo.md):
   the simulated Lightwell provider (CSAF 2.0 VEX) filing an armed dependency
   upgrade for the factory to deliver.
+- [CRA alignment matrix](compliance/cra-alignment.md): EU CRA requirements
+  mapped to real repository controls with honest implementation status, plus
+  the incident-reporting runbook shape.
 
 Current operational documentation lives with the Kubernetes/OpenShift runtime:
 
