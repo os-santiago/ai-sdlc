@@ -103,9 +103,9 @@ func SCCTerminationDiagnostic(err error) (scc executor.SCCTermination, ok bool) 
 }
 
 // GenerationTraceDiagnostic returns the bounded step trace summary of a
-// step-budget or livelock run that stopped without a change, or of a generation whose
-// capture was refused (the attribute form, only enumerated counts), or ""
-// when the stop carries none.
+// step-budget or livelock run that stopped without a change, or of a
+// generation whose capture was refused (the attribute form, only enumerated
+// counts), or "" when the stop carries none.
 func GenerationTraceDiagnostic(err error) string {
 	var failed workerFailure
 	if errors.As(err, &failed) {
@@ -508,15 +508,15 @@ func finishAfterModelFailure(ctx context.Context, db *store.DB, l *Lifecycle, en
 // SCC's process group before it exits, and the export requires the worker's
 // terminated state.
 //
-// A step-budget, livelock or unbuilt-final-edit run that left no change (its tree equals the
-// source, or for a repair the refused candidate) stops as the worker exit it
-// is, as before. A
-// time-budget run that left no change goes to the capture, which refuses it
-// with its named reason (capture-no-change, or repair-no-change for a repair
-// whose net tree is unchanged) and its trace counts. A time-budget run ends
-// close to the claim's end, so its export is cut to keep the capture's own
-// bound (captureBound) before the claim, or the command, ends; when no room
-// is left it stops as capture-claim-lapsed without exporting.
+// A step-budget, livelock or unbuilt-final-edit run that left no change (its
+// tree equals the source, or for a repair the refused candidate) stops as the
+// worker exit it is, as before. A time-budget run that left no change goes to
+// the capture, which refuses it with its named reason (capture-no-change, or
+// repair-no-change for a repair whose net tree is unchanged) and its trace
+// counts. A time-budget run ends close to the claim's end, so its export is
+// cut to keep the capture's own bound (captureBound) before the claim, or the
+// command, ends; when no room is left it stops as capture-claim-lapsed
+// without exporting.
 //
 // A worker the controller stopped after a failed model call (driven is a
 // modelFailureExit, from finishAfterModelFailure) goes the same way with the

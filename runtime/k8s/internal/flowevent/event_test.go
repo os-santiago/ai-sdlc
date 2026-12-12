@@ -1,7 +1,9 @@
 package flowevent
 
 import (
+	"encoding/json"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -137,11 +139,12 @@ func TestDecodeUpgradesPreviousEventsAndRefusesV3FieldsInThem(t *testing.T) {
 		t.Fatal("previous event not upgraded", events, err)
 	}
 	for name, input := range map[string]string{
-		"v3 stage in v2":     strings.Replace(strings.Replace(merge, `"merge"`, `"deploy"`, 1), `"release-manager"`, `"delivery-controller"`, 1),
-		"v3 attribute in v2": strings.Replace(merge, `"round"`, `"module"`, 1),
-		"v3 modules in v2":   strings.Replace(merge, `"round"`, `"modules"`, 1),
-		"v3 count in v2":     strings.Replace(merge, `"round"`, `"moduleCount"`, 1),
-		"v2 without work":    strings.Replace(merge, `"work":"automated",`, "", 1),
+		"v3 stage in v2":           strings.Replace(strings.Replace(merge, `"merge"`, `"deploy"`, 1), `"release-manager"`, `"delivery-controller"`, 1),
+		"v3 attribute in v2":       strings.Replace(merge, `"round"`, `"module"`, 1),
+		"v3 modules in v2":         strings.Replace(merge, `"round"`, `"modules"`, 1),
+		"v3 count in v2":           strings.Replace(merge, `"round"`, `"moduleCount"`, 1),
+		"v3 generationEnded in v2": strings.Replace(merge, `"round"`, `"generationEnded"`, 1),
+		"v2 without work":          strings.Replace(merge, `"work":"automated",`, "", 1),
 	} {
 		if _, err := Decode(strings.NewReader(input)); err == nil {
 			t.Errorf("%s accepted", name)
@@ -151,6 +154,47 @@ func TestDecodeUpgradesPreviousEventsAndRefusesV3FieldsInThem(t *testing.T) {
 	current := strings.Replace(strings.Replace(strings.Replace(merge, "flow-event/v2", "flow-event/v3", 1), `"merge"`, `"deploy"`, 1), `"release-manager"`, `"delivery-controller"`, 1)
 	if _, err := Decode(strings.NewReader(current)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// generationEnded is a v3 attribute of a captured candidate (#1028): how its
+// generation ended when it was not a clean exit. A console that predates it
+// rejects it as an unknown attribute, which is why recorded v2 lines carrying
+// it are refused above.
+func TestGenerationEndedIsAV3CandidateAttribute(t *testing.T) {
+	e := valid()
+	e.Step, e.Kind, e.Work, e.Diagnostic = "candidate", KindCompleted, WorkGenerative, ""
+	e.Attributes = map[string]string{"exitCode": "23", "trace": "n35.r22.l0.s6.q0.e5t0.b0.h0.o2.x2", "generationEnded": "livelock"}
+	if err := e.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The schema's closed attribute set (spec/flow-event.schema.json
+// attributes.propertyNames) is this package's attributeKeys: they must not
+// drift apart.
+func TestSchemaAttributeEnumMatchesAttributeKeys(t *testing.T) {
+	raw, err := os.ReadFile("../../../../spec/flow-event.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties struct {
+			Attributes struct {
+				PropertyNames struct {
+					Enum []string `json:"enum"`
+				} `json:"propertyNames"`
+			} `json:"attributes"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	got := schema.Properties.Attributes.PropertyNames.Enum
+	sort.Strings(got)
+	want := AttributeKeys()
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("schema attribute enum %v != attributeKeys %v", got, want)
 	}
 }
 

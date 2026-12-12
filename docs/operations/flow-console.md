@@ -786,6 +786,8 @@ a clean generation whose last edit no passing `build_test` run covered,
 [build check](verification-repair.md#build-before-finishing-build-check)), derived from the retained
 worker-exit observation ([executor failure diagnostics](executor-failure-diagnostics.md#livelock-exit-23),
 [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27)).
+`generationEnded` is a v3 attribute: a console that predates it rejects it as
+unknown, so a recorded v2 or v1 line carrying it does not decode.
 
 A recorded v2 line still decodes as the same fact, with the same id, in v3
 form. It must use v2 stages and attributes only, and carry `work`. The

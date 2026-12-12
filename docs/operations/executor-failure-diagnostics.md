@@ -257,11 +257,13 @@ although a step-budget run with the same edits would have been exported.
 
 Exit 23 is SCC's own code, passed through by the launcher unchanged (the
 launcher passes only 10, 20, 21 and 23 through; its own budget codes are 25 and
-26, and nothing else maps to 23). SCC stops a livelocked run between steps, so
-the workspace holds what its completed tool steps wrote; the launcher kills
-SCC's process group before it exits, and the export starts only once the worker
-container is observed terminated. On exit 23 the controller does what it does
-on the [step-budget exit 25](#step-budget-exit-25), for a first attempt and for
+26, and nothing else maps to 23). SCC stops a livelocked run between steps —
+that between-steps stop is SCC's own behaviour and is not exercised by this
+runtime's tests — so the workspace holds what its completed tool steps wrote;
+the launcher kills SCC's process group before it exits, and the export starts
+only once the worker container is observed terminated. On exit 23 the
+controller does what it does on the
+[step-budget exit 25](#step-budget-exit-25), for a first attempt and for
 a repair alike:
 
 - It retains the observation in `execution_failures` (code 23) first. Without
