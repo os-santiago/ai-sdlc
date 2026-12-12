@@ -1303,7 +1303,7 @@ class PlaybookGuards(unittest.TestCase):
                 del module['node_port']
         del self.scenario['productionNode']
         self.scenario.update({'serviceAccounts': ['ai-sdlc-delivery-pusher'], 'token': self.TOKEN,
-                              'secretFills': {'ai-sdlc-ci/ai-sdlc-delivery-pusher-token': 0},
+                              'pusherFills': {'ai-sdlc-ci/ai-sdlc-delivery-pusher-token': 0},
                               'routeHosts': {'rest-villains': 'rest-villains-ai-sdlc-production.apps.example.test'}})
         return values
 
@@ -1315,7 +1315,7 @@ class PlaybookGuards(unittest.TestCase):
     def test_production_openshift_seeds_the_base_and_renders_no_fixed_identity(self):
         values = self.openshift()
         # The token controller fills the pusher's token Secret one poll late.
-        self.scenario['secretFills']['ai-sdlc-ci/ai-sdlc-delivery-pusher-token'] = 1
+        self.scenario['pusherFills']['ai-sdlc-ci/ai-sdlc-delivery-pusher-token'] = 1
         objects = self.route_attempt(values)
         # The preflight asks only for the type and whether the token key is
         # present (never .data.token itself), once more after the first miss.
@@ -1435,11 +1435,11 @@ class PlaybookGuards(unittest.TestCase):
             ({}, lambda: self.scenario.update(pipelines=[]), 'Require the image pipeline'),
             # The pusher's token Secret (#1207): missing, never filled within
             # the bounded wait, or not a service-account token.
-            ({}, lambda: self.scenario.update(secretFills={}),
+            ({}, lambda: self.scenario.update(pusherFills={}),
              'Secret ai-sdlc-ci/ai-sdlc-delivery-pusher-token does not exist after 2s'),
-            ({}, lambda: self.scenario.update(secretFills={'ai-sdlc-ci/ai-sdlc-delivery-pusher-token': 5}),
+            ({}, lambda: self.scenario.update(pusherFills={'ai-sdlc-ci/ai-sdlc-delivery-pusher-token': 5}),
              'is not a filled kubernetes.io/service-account-token after 2s'),
-            ({}, lambda: self.scenario.update(secretFillType='Opaque'),
+            ({}, lambda: self.scenario.update(pusherFillType='Opaque'),
              'is not a filled kubernetes.io/service-account-token'),
             (dict(ai_sdlc_production_pusher_token_wait_seconds=601), None, 'Invalid production inputs'),
         )
