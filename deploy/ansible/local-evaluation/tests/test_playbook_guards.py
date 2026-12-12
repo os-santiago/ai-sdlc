@@ -1498,6 +1498,109 @@ class PlaybookGuards(unittest.TestCase):
                     self.assertIn('Remedy: rerun ./install.sh openshift up', self.output)
                 self.assert_no_openshift_write()
 
+    # -- the base image seed before the installer (#1210) ------------------
+
+    SEEDER = 'ai-sdlc-base-seeder'
+
+    def seed(self, **variables):
+        """production-seed.yml as ./install.sh openshift up runs it before
+        the installer: no installation record, no delivery pusher and no
+        image pipeline yet; the administrator kubeconfig and context, the
+        cluster UID up read and up's seeder account."""
+        values = self.openshift()
+        (self.state / 'openshift-ownership.json').unlink()
+        self.scenario.update({'serviceAccounts': [self.SEEDER], 'pipelines': [], 'pusherFills': {}})
+        admin = self.tmp / 'admin-kubeconfig'
+        admin.write_text('placeholder\n')
+        values.pop('ai_sdlc_production_project_manifest')
+        values.update(ai_sdlc_production_seed_kubeconfig=str(admin), ai_sdlc_production_seed_context='beta-admin',
+                      ai_sdlc_production_seed_cluster_uid='uid-1',
+                      ai_sdlc_production_base_pusher='ai-sdlc-production/' + self.SEEDER)
+        values.update(variables)
+        return values
+
+    def run_seed(self, values):
+        code = self.run_playbook('production-seed.yml', **values)
+        self.scenario = json.loads((self.tmp / 'scenario.json').read_text())
+        return code
+
+    def test_production_seed_pushes_as_the_seeder_with_the_administrator_kubeconfig(self):
+        values = self.seed()
+        self.assertEqual(self.run_seed(values), 0, self.output[-3000:])
+        # Every kubectl call: the administrator kubeconfig and context, never the state copy.
+        kubectl = [c['argv'] for c in self.calls if c['tool'] == 'kubectl']
+        self.assertTrue(kubectl)
+        self.assertEqual({a[a.index('--context') + 1] for a in kubectl}, {'beta-admin'})
+        self.assertEqual({a[a.index('--kubeconfig') + 1] for a in kubectl}, {values['ai_sdlc_production_seed_kubeconfig']})
+        # The token: the seeder's, from the production namespace, only to skopeo login on standard input.
+        token = [a for a in kubectl if 'token' in a]
+        self.assertEqual(len(token), 1)
+        self.assertEqual(token[0][token[0].index('token'):],
+                         ['token', self.SEEDER, '-n', 'ai-sdlc-production', '--duration', '600s'])
+        self.assertNotIn(self.TOKEN, self.output)
+        holders = [c for c in self.calls if c['stdin'] and self.TOKEN in c['stdin']]
+        self.assertEqual([(c['tool'], c['argv'][0]) for c in holders], [('skopeo', 'login')])
+        self.assertTrue(all(self.TOKEN not in ' '.join(c['argv']) for c in self.calls))
+        # The base: built, copied with its digest, recorded with the pinned image up installs.
+        self.assertEqual(len(self.scenario['builds']), 1)
+        self.assertEqual(len(self.scenario['copies']), 1)
+        record = json.loads((self.state / 'production/base-image.json').read_text())
+        self.assertEqual(record['image'], self.OPENSHIFT_REGISTRY + '/superheroes-jvm-base@' + self.BASE_DIGEST)
+        self.assertEqual(record['digest'], self.BASE_DIGEST)
+        # Nothing else of the role: no pusher check, image run, module, Route or manifest.
+        self.assertEqual(self.called('kubectl', 'get', 'serviceaccount'), [])
+        self.assertEqual(self.scenario.get('imageBuilds', []), [])
+        self.assertEqual(self.kubectl_stdin('apply') + self.kubectl_stdin('create'), [])
+        self.assertFalse((self.state / 'production/project-manifest.openshift.json').exists())
+        self.assertFalse((self.state / 'openshift-ownership.json').exists())
+
+        # A rerun copies nothing while the registry serves the recorded digest.
+        self.scenario.update({'builds': [], 'copies': []})
+        self.assertEqual(self.run_seed(values), 0, self.output[-3000:])
+        self.assertEqual((self.scenario['builds'], self.scenario['copies']), ([], []))
+        # Without the record (down removed the state directory), the digest the
+        # variant names is tried the same way: still nothing to copy.
+        (self.state / 'production/base-image.json').unlink()
+        self.assertEqual(self.run_seed(dict(values, ai_sdlc_production_base_known_digest=self.BASE_DIGEST)), 0,
+                         self.output[-3000:])
+        self.assertEqual((self.scenario['builds'], self.scenario['copies']), ([], []))
+        self.assertEqual(json.loads((self.state / 'production/base-image.json').read_text())['digest'], self.BASE_DIGEST)
+        # A known digest the registry does not serve under the tag: built and copied.
+        (self.state / 'production/base-image.json').unlink()
+        self.assertEqual(self.run_seed(dict(values, ai_sdlc_production_base_known_digest='sha256:' + '1' * 64)), 0,
+                         self.output[-3000:])
+        self.assertEqual(len(self.scenario['copies']), 1)
+
+    def test_production_seed_refuses_before_any_change(self):
+        cases = (
+            (dict(ai_sdlc_production_seed_cluster_uid='uid-9'), 'does not reach the cluster up checked'),
+            (dict(ai_sdlc_production_seed_kubeconfig='kubeconfig'), 'The base image seed runs on OpenShift'),
+            (dict(ai_sdlc_production_seed_context=''), 'The base image seed runs on OpenShift'),
+            (dict(ai_sdlc_production_base_pusher='ai-sdlc-ci/ai-sdlc-delivery-pusher'), 'The base image seed runs on OpenShift'),
+            (dict(ai_sdlc_production_base_pusher='no-namespace'), 'Invalid production inputs'),
+            (dict(ai_sdlc_production_base_known_digest='sha256:short'), 'Invalid production inputs'),
+            (dict(ai_sdlc_production_platform='kind', ai_sdlc_production_exposure='nodeport'),
+             'The base image seed runs on OpenShift'),
+        )
+        for change, message in cases:
+            with self.subTest(change=change):
+                self.setUp()
+                values = self.seed(**change)
+                if change.get('ai_sdlc_production_platform') == 'kind':
+                    for port, module in enumerate(values['ai_sdlc_production_modules']):
+                        module['node_port'] = 30090 + port
+                self.assertNotEqual(self.run_seed(values), 0)
+                if message:
+                    self.assertIn(message, self.output)
+                self.assertEqual(self.scenario.get('copies', []), [])
+                self.assertEqual(self.scenario.get('builds', []), [])
+                self.assertEqual(self.called('kubectl', 'create'), [])
+                self.assertFalse((self.state / 'production/base-image.json').exists())
+
+    def test_production_seed_refuses_check_mode(self):
+        self.assertNotEqual(self.run_playbook('production-seed.yml', check=True, **self.seed()), 0)
+        self.assertIn('production-seed.yml has no preview mode', self.output)
+
     def test_production_refuses_check_mode(self):
         self.assertNotEqual(self.run_production(self.production(), check=True), 0)
         self.assertIn('no preview mode', self.output)

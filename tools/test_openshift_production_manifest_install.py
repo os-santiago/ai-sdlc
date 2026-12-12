@@ -100,6 +100,23 @@ class OpenShiftProductionManifest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not already the integrated registry variant'):
             tool.main(['--manifest', str(plain)] + first[2:-1] + [str(plain)])
         self.assertEqual(plain.read_text(), EXAMPLE.read_text())
+    def test_the_variant_of_a_variant_is_the_variant_of_the_source(self):
+        """./install.sh openshift up validates a variant with a placeholder
+        digest before the seed and installs the variant of the seeded digest
+        (#1210); install.projectManifest may name a variant itself. Every
+        path yields the same content, so the bound manifest digest only
+        changes with the seeded base."""
+        placeholder = REGISTRY + '/superheroes-jvm-base@sha256:' + '0' * 64
+        direct = tool.render(tool.variant(self.manifest, 'ai-sdlc-production', BASE))
+        through_placeholder = tool.variant(tool.variant(self.manifest, 'ai-sdlc-production', placeholder),
+                                           'ai-sdlc-production', BASE)
+        self.assertEqual(tool.render(through_placeholder), direct)
+        twice = tool.variant(json.loads(direct), 'ai-sdlc-production', BASE)
+        self.assertEqual(tool.render(twice), direct)
+        output = self.tmp / 'variant.json'
+        self.assertTrue(tool.write(output, direct))
+        self.assertFalse(tool.write(output, tool.render(twice)), 'a rerun writes nothing')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -65,7 +65,9 @@ Three optional blocks complete the file:
 - `production` selects how the production role exposes each module
   ([production routes](#production-routes)): `exposure` is `route` (the
   example) or `nodeport`, and `appsDomain` (route only) sets the hosts. With
-  `bootstrap`, up also runs that role on OpenShift after the installer
+  `bootstrap`, up seeds the runtime base image before the installer, installs
+  the project manifest variant that names it on the same run, and runs that
+  role on OpenShift after the installer: one up, no second up and no down
   ([production bootstrap](#production-bootstrap)). Otherwise the
   installer does not run that role, so up prints its variables
   (`ai_sdlc_production_exposure`, `ai_sdlc_production_apps_domain`,
@@ -1814,9 +1816,11 @@ production namespace, and its token Secret. The role checks, in order:
   `--project-manifest` (`install.projectManifest`), so the delivery station
   builds on the seeded base. Changing the manifest changes its digest, which
   the policy binds, so this is a reinstall. The source may be that file
-  itself, as after following up's next step. The role then updates it in
-  place, and only when the seeded digest changed. A source that is not
-  already a variant (another `delivery.registry`) is never overwritten.
+  itself. The role then updates it in place, and only when the seeded digest
+  changed. A source that is not already a variant (another
+  `delivery.registry`) is never overwritten. `./install.sh openshift up`
+  does not use this step: it writes the variant itself, outside the state
+  directory, before the installer (below).
 - **Bootstrap images.** One `ai-sdlc-maven-image` run per module, with
   `tools/tekton_ci_run.py maven-image --platform openshift
   --delivery-registry internal`, the seeded base and
@@ -1851,30 +1855,113 @@ production namespace, and its token Secret. The role checks, in order:
 - **Not used.** No zot registry, push credential, containerd mapping,
   production node or `crictl` pull.
 
-`./install.sh openshift up` runs the role after the installer when the file
-sets `production.bootstrap` (an object, possibly empty). This requires
+### Production bootstrap with openshift up
+
+`./install.sh openshift up` bootstraps production when the file sets
+`production.bootstrap` (an object, possibly empty). This requires
 `production.exposure: route`, `install.tektonCI`, `install.delivery` and
 `install.deliveryRegistry.mode: internal`. The optional fields are
-`imageRegistryEndpoint`, `routeCAFile` (a path, resolved against the file)
-and `revision` (the source commit). up passes the role the configuration's
-cluster, exposure, apps domain, namespace, runtime class and
-`install.projectManifest`. It needs `ansible-playbook` on PATH, from
-`deploy/ansible/local-evaluation/requirements.txt`. When the manifest
-variant differs from `install.projectManifest`, the summary says to point
-`install.projectManifest` at the variant and rerun up. On the first
-install, the manifest's `baseImage` must already name the integrated
-registry; any digest is accepted. `--plan` lists the role run after the
-installer.
+`imageRegistryEndpoint`, `routeCAFile` (a path, resolved against the file),
+`revision` (the source commit) and `manifestOutput` (below). It needs
+`ansible-playbook` on PATH, from
+`deploy/ansible/local-evaluation/requirements.txt`.
+
+A first install is one `up` (#1210). The installer binds the project
+manifest's digest into the installed authority, so the manifest it installs
+must already name the seeded base image. up therefore splits the role:
+
+1. **Validation.** The installer's offline plan reads a temporary variant of
+   `install.projectManifest`. It names the integrated registry and the digest
+   that the existing variant names, or a placeholder digest before the first
+   seed. `install.projectManifest` can therefore stay the kind manifest
+   (zot registry, node ports).
+2. **Bootstrap tier**, as the configured administrator, as before. With the
+   installer service account this tier also creates the production
+   namespace. With `installerIdentity.mode: kubeconfig`, up applies that
+   namespace server-side when it is absent, exactly as the installer would.
+3. **Base image seed**, still as the administrator, before the installer
+   (`deploy/ansible/local-evaluation/production-seed.yml`, which runs only
+   the role's base image step, `roles/production/tasks/seed.yml`). The
+   chart's delivery pusher does not exist yet, so up uses a dedicated push
+   identity:
+   - up creates ServiceAccount `ai-sdlc-base-seeder` in the production
+     namespace and a RoleBinding there to ClusterRole `system:image-builder`.
+     That role allows pushing and pulling that namespace's image streams and
+     nothing else. Both carry up's ownership markers. An existing object of
+     that name that up did not create is refused.
+   - up waits until `kubectl auth can-i update
+     imagestreams.image.openshift.io --subresource layers --as
+     system:serviceaccount:<production>:ai-sdlc-base-seeder` answers yes,
+     three consecutive times after a create.
+   - The seed then runs with the administrator kubeconfig and context. The
+     installer has written neither its state kubeconfig nor its ownership
+     record yet, so the seed checks the live kube-system UID against the one
+     up read. The script requests a 10-minute token for the seeder
+     (TokenRequest) and passes it to `skopeo login` on standard input only,
+     as described above.
+   - Right after the seed, whether it succeeded or not, up deletes the
+     RoleBinding and the ServiceAccount, which also revokes the token. A
+     killed run can leave them behind. The next up reuses them, and `down`
+     deletes them.
+
+   Least privilege, compared with the alternatives: the installer service
+   account holds `bind` on `system:image-builder` but no registry rights of
+   its own, and pushing as the installer would give it standing push rights
+   to production images. The chart's pusher cannot be created before Helm
+   owns it.
+4. **Variant.** up writes the variant of `install.projectManifest` that names
+   the seeded base (`tools/openshift_production_manifest.py`) to
+   `production.bootstrap.manifestOutput`. By default this is `<file
+   stem>.project-manifest.openshift.json` beside the configuration file, for
+   example `ocp.project-manifest.openshift.json` for `ocp.json`. A relative
+   path resolves against the file. up refuses a `manifestOutput` or an
+   `install.projectManifest` inside the state directory
+   (`~/.local/state/ai-sdlc/<cluster>`), which `down` deletes. The
+   configuration never names a file there, and the operator never edits it
+   after up.
+5. **Installer**, with `--project-manifest` set to that variant, so the
+   first install already binds the seeded digest.
+6. **Production role** (`production.yml`) after the installer, with the
+   installer identity: the pusher checks, the base step (which finds the
+   base present), the bootstrap images, the modules, the Routes and the
+   smoke checks.
+
+Reruns are idempotent. The seed copies nothing while the registry serves the
+recorded digest under the base tag (`<state>/production/base-image.json`).
+Without that record, for example after `down` removed the state directory,
+it tries the digest that the variant names in the same way. `down` keeps the
+production namespace, its images and the variant, so the next up reuses the
+same digest. The variant is rewritten only when its content changes, so
+an unchanged digest installs the same manifest. If the seeded digest
+differs from the one the variant names while an installation exists (a new
+`Containerfile.base.j2` or base image pin, or a registry that lost the tag),
+up stops before the installer. It names both digests, leaves the variant
+unchanged, and says that rotating the installed manifest requires
+`./install.sh openshift down`, then up. `--plan` lists the seed as step
+`production-seed` before the installer, with the push identity
+(`identities.baseImagePush`) and the variant the installer installs, then
+the role run after the installer.
+
+Migrating from the earlier two-step flow: point `install.projectManifest`
+back at the source manifest, or at a variant outside the state directory. A
+variant is its own source and converges. An installation whose bound
+manifest differs from the variant up writes still needs one `down` and `up`.
 
 **State: unit-tested only.** The playbook guard tests
 (`tests/test_playbook_guards.py`) run the OpenShift mode against stub
 kubectl, podman and skopeo. They check the seeded digest, that the token is
 never printed, the rendered pods without fixed identities, the Route, the
 manifest variant, the idempotent rerun and the refusals before any change.
+They also run `production-seed.yml` as up does before the installer: the
+administrator context, the seeder's token only on `skopeo login`'s standard
+input, no re-copy with the record or the known digest, and its refusals.
 They also check that the kind render is unchanged.
 `tools/test_openshift_production_manifest_install.py`,
 `tools/test_tekton_ci_pipeline.py` and `tools/test_openshift_up_install.py`
-cover the tools. Nothing here has run against a live OpenShift cluster. In
+cover the tools; the last checks the one-up order (validation, seed as the
+seeder, installer with the variant, role), the seeder's removal, idempotent
+reruns, the refused digest change and that `down` keeps the variant.
+Nothing here has run against a live OpenShift cluster. In
 particular, the postgres image under `restricted-v2` with a read-only root
 filesystem, the port-forward push to the integrated registry, the
 TokenRequest permission and the image pipeline's push on the beta cluster

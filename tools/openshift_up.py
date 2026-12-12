@@ -8,12 +8,15 @@ examples/openshift-beta.json) describes the whole stack:
   when selected, OpenShift sandboxed containers with its KataConfig, or the
   evaluation-only crun RuntimeClass, each waited for with a bounded timeout;
   (2) with an internal delivery registry, the integrated registry's
-  read-only preflight, and the opt-in disableRedirect patch; (3) the existing
-  installer, ./install.sh local --platform openshift, with the flags the file
-  derives (storage classes and the console Route included, and, once the
-  production role has exposed it, --production-url from the admitted
-  production Route); (4) a
-  summary with the console and production URLs routers admitted.
+  read-only preflight, and the opt-in disableRedirect patch; with
+  production.bootstrap, the runtime base image seeded into the integrated
+  registry and the project manifest variant that names it (#1210); (3) the
+  existing installer, ./install.sh local --platform openshift, with the flags
+  the file derives (storage classes, the console Route and that variant
+  included, and, once the production role has exposed it, --production-url
+  from the admitted production Route), then the production role with
+  production.bootstrap; (4) a summary with the console and production URLs
+  routers admitted.
   Idempotent: an existing object is never replaced or
   adopted, so a rerun creates only what is missing. Every invalid file or
   option combination is refused before any change: the file is validated
@@ -69,6 +72,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -81,6 +85,7 @@ import install
 import install_console
 import openshift_install
 import openshift_installer_identity as installer_identity
+import openshift_production_manifest
 import repository_manager_install
 import tekton_ci_install
 
@@ -650,19 +655,45 @@ def production_role_vars(config):
 
 
 
-# --- production bootstrap (#1165) --------------------------------------------
-# production.bootstrap: up runs the production role on OpenShift
-# (deploy/ansible/local-evaluation/production.yml with
-# ai_sdlc_production_platform openshift) after the installer, which created
-# the delivery pusher and the image pipeline it needs. The role seeds the base
-# image into the integrated registry, writes the project manifest variant
-# that names it, and deploys and smoke-checks each module through its Route
+# --- production bootstrap (#1165, #1210) --------------------------------------
+# production.bootstrap: up seeds the runtime base image into the integrated
+# registry BEFORE the installer, as the administrator (the bootstrap tier has
+# created the production namespace), and installs the project manifest
+# variant that names the seeded digest (tools/openshift_production_manifest.py),
+# so the first install already binds it: one up, no down. After the installer
+# (which creates the delivery pusher and the image pipeline) it runs the
+# production role on OpenShift (deploy/ansible/local-evaluation/production.yml
+# with ai_sdlc_production_platform openshift), which finds the base present
+# and deploys and smoke-checks each module through its Route
 # (docs/operations/openshift.md#production-bootstrap).
+#
+# The seed pushes as a dedicated ServiceAccount (BASE_SEEDER) in the
+# production namespace, bound to system:image-builder there only: the
+# administrator creates both, mints its 10-minute token (TokenRequest, passed
+# to skopeo login on standard input by the role's script) and deletes both
+# right after the seed, which also revokes the token. The chart's delivery
+# pusher does not exist before the installer, and the installer service
+# account holds no registry rights of its own.
+#
+# The variant lives outside the state directory that down deletes:
+# production.bootstrap.manifestOutput, by default beside the configuration
+# file (<file stem>.project-manifest.openshift.json). install.projectManifest
+# stays the operator's source manifest.
 
 PRODUCTION_PLAYBOOK = install.ROOT / 'deploy/ansible/local-evaluation/production.yml'
-PRODUCTION_BOOTSTRAP_FIELDS = ('imageRegistryEndpoint', 'routeCAFile', 'revision')
+SEED_PLAYBOOK = install.ROOT / 'deploy/ansible/local-evaluation/production-seed.yml'
+PRODUCTION_BOOTSTRAP_FIELDS = ('imageRegistryEndpoint', 'routeCAFile', 'revision', 'manifestOutput')
 _REGISTRY_ENDPOINT = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[1-9][0-9]{0,4})?')
 _REVISION = re.compile(r'[0-9a-f]{40}')
+BASE_SEEDER = 'ai-sdlc-base-seeder'
+# The role's ai_sdlc_production_base_repository (roles/production/defaults).
+BASE_REPOSITORY = 'superheroes-jvm-base'
+IMAGE_BUILDER = 'system:image-builder'
+# Before the first seed, the installer's offline validation reads a variant
+# with this digest (the installer checks the registry, not the digest).
+PLACEHOLDER_DIGEST = 'sha256:' + '0' * 64
+SEED_ACCESS_SECONDS = 120
+MANIFEST_SUFFIX = '.project-manifest.openshift.json'
 
 
 def validate_production_bootstrap(config):
@@ -676,26 +707,107 @@ def validate_production_bootstrap(config):
         _string(bootstrap['routeCAFile'], 'production.bootstrap.routeCAFile')
     if 'revision' in bootstrap:
         _string(bootstrap['revision'], 'production.bootstrap.revision', _REVISION, 40)
+    if 'manifestOutput' in bootstrap:
+        _string(bootstrap['manifestOutput'], 'production.bootstrap.manifestOutput')
     spec = config['install']
     if config['production']['exposure'] != 'route':
         raise ValueError('production.bootstrap requires production.exposure route')
     if not (spec.get('tektonCI') and spec.get('delivery')) or (spec.get('deliveryRegistry') or {}).get('mode') != 'internal':
         raise ValueError('production.bootstrap requires install.tektonCI, install.delivery and install.deliveryRegistry.mode '
-                         'internal (the image pipeline and the delivery pusher the role uses)')
+                         'internal')
+
+
+def seeds_base(config):
+    """Whether up seeds the base image before the installer: with
+    production.bootstrap (which requires install.delivery, and so
+    install.projectManifest)."""
+    return 'bootstrap' in config.get('production', {}) and 'projectManifest' in config['install']
 
 
 def production_manifest_variant(config):
-    return install.state_dir(config['cluster']) / 'production/project-manifest.openshift.json'
+    """The project manifest variant up writes and installs (resolved by
+    load: production.bootstrap.manifestOutput, or beside the file)."""
+    return Path(config['production']['bootstrap']['manifestOutput'])
+
+
+def check_bootstrap_paths(config, path):
+    """The variant's default path and the refusals of paths that down would
+    delete: neither install.projectManifest nor the variant may lie inside
+    the state directory (down removes it, and the next up would miss them)."""
+    bootstrap = config['production']['bootstrap']
+    if 'manifestOutput' not in bootstrap:
+        bootstrap['manifestOutput'] = str(path.resolve().parent / (path.stem + MANIFEST_SUFFIX))
+    state = install.state_dir(config['cluster']).resolve()
+    for name, value in (('install.projectManifest', config['install'].get('projectManifest')),
+                        ('production.bootstrap.manifestOutput', bootstrap['manifestOutput'])):
+        if value and (Path(value) == state or state in Path(value).parents):
+            raise ValueError(name + ' must not be inside the state directory ' + str(state) + ', which down deletes: name '
+                             'the source project manifest in install.projectManifest; up writes the variant it installs '
+                             'to production.bootstrap.manifestOutput (default: beside this file)')
+
+
+def known_base_image(config):
+    """The seeded base the existing variant names (an image of the
+    production namespace's integrated registry pinned by digest), or None."""
+    try:
+        manifest = json.loads(production_manifest_variant(config).read_text())
+    except (OSError, ValueError):
+        return None
+    image = ((manifest or {}).get('delivery') or {}).get('baseImage') if isinstance(manifest, dict) else None
+    registry = delivery_registry.select('internal', platform='openshift',
+                                        namespace=installer_identity.production_namespace(config))['registry']
+    if isinstance(image, str) and re.fullmatch(re.escape(registry + '/' + BASE_REPOSITORY) + r'@sha256:[0-9a-f]{64}', image):
+        return image
+    return None
+
+
+def source_manifest(config):
+    try:
+        return json.loads(Path(config['install']['projectManifest']).read_text())
+    except (OSError, ValueError):
+        raise ValueError('Cannot read install.projectManifest: ' + config['install']['projectManifest']) from None
+
+
+def manifest_variant(config, base_image):
+    """The variant of install.projectManifest for base_image."""
+    try:
+        return openshift_production_manifest.variant(source_manifest(config),
+                                                     installer_identity.production_namespace(config), base_image)
+    except ValueError as error:
+        raise ValueError('install.projectManifest: ' + str(error)) from None
+
+
+def with_project_manifest(config, path):
+    result = dict(config, install=dict(config['install'], projectManifest=str(path)))
+    return result
+
+
+@contextmanager
+def validation_config(config):
+    """The configuration the installer's offline plan validates: with the
+    base seed, install.projectManifest becomes a variant in a private
+    temporary directory, naming the base the existing variant names or, before
+    the first seed, a placeholder digest (the seed runs after this check)."""
+    if not seeds_base(config):
+        yield config
+        return
+    registry = delivery_registry.select('internal', platform='openshift',
+                                        namespace=installer_identity.production_namespace(config))['registry']
+    image = known_base_image(config) or registry + '/' + BASE_REPOSITORY + '@' + PLACEHOLDER_DIGEST
+    text = openshift_production_manifest.render(manifest_variant(config, image))
+    with tempfile.TemporaryDirectory(prefix='ai-sdlc-plan-') as directory:
+        path = Path(directory) / 'project-manifest.json'
+        path.write_text(text)
+        yield with_project_manifest(config, path)
 
 
 def production_bootstrap_vars(config):
     """The role's variables: the platform, the route exposure, the
-    installation's runtime class and the paths the file names."""
+    installation's runtime class and the paths the file names. No project
+    manifest: up writes the variant itself (seed_production_base)."""
     bootstrap = config['production']['bootstrap']
     values = dict(production_role_vars(config), ai_sdlc_cluster=config['cluster'], ai_sdlc_production_platform='openshift',
                   ai_sdlc_production_runtime_class=runtime_class(config))
-    if 'projectManifest' in config['install']:
-        values['ai_sdlc_production_project_manifest'] = config['install']['projectManifest']
     for key, name in (('imageRegistryEndpoint', 'ai_sdlc_production_image_registry_endpoint'),
                       ('routeCAFile', 'ai_sdlc_production_route_ca_file'), ('revision', 'ai_sdlc_production_revision')):
         if key in bootstrap:
@@ -707,12 +819,196 @@ def production_bootstrap_argv(config):
     return ['ansible-playbook', str(PRODUCTION_PLAYBOOK), '-e', json.dumps(production_bootstrap_vars(config), sort_keys=True)]
 
 
+def production_seed_vars(config, cluster_uid, known_digest=''):
+    """The seed's variables: the role's, the administrator kubeconfig and
+    context (the configured ones; the installer has no state copy yet), the
+    cluster UID up read, the seeder account and the digest the variant names."""
+    values = production_bootstrap_vars(config)
+    namespace = values['ai_sdlc_production_namespace']
+    values.update(ai_sdlc_production_seed_kubeconfig=config['kubeconfig'], ai_sdlc_production_seed_context=config['context'],
+                  ai_sdlc_production_seed_cluster_uid=cluster_uid, ai_sdlc_production_base_pusher=namespace + '/' + BASE_SEEDER)
+    if known_digest:
+        values['ai_sdlc_production_base_known_digest'] = known_digest
+    return values
+
+
+def production_seed_argv(config, cluster_uid, known_digest=''):
+    return ['ansible-playbook', str(SEED_PLAYBOOK), '-e',
+            json.dumps(production_seed_vars(config, cluster_uid, known_digest), sort_keys=True)]
+
+
+def seeder_objects(config, cluster_uid='CLUSTER_UID'):
+    """(resource, owned object) of the seed's push identity, in creation
+    order: the ServiceAccount, then its RoleBinding to system:image-builder
+    in the production namespace (push and pull of that namespace's image
+    streams, nothing else)."""
+    namespace = installer_identity.production_namespace(config)
+    rbac = 'rbac.authorization.k8s.io'
+    account = {'apiVersion': 'v1', 'kind': 'ServiceAccount', 'metadata': {'name': BASE_SEEDER, 'namespace': namespace},
+               'automountServiceAccountToken': False}
+    binding = {'apiVersion': rbac + '/v1', 'kind': 'RoleBinding', 'metadata': {'name': BASE_SEEDER, 'namespace': namespace},
+               'roleRef': {'apiGroup': rbac, 'kind': 'ClusterRole', 'name': IMAGE_BUILDER},
+               'subjects': [{'kind': 'ServiceAccount', 'name': BASE_SEEDER, 'namespace': namespace}]}
+    return [('serviceaccounts', _owned(account, cluster_uid, config['cluster'])),
+            ('rolebindings.' + rbac, _owned(binding, cluster_uid, config['cluster']))]
+
+
+def seeder_identity(config):
+    namespace = installer_identity.production_namespace(config)
+    return ('system:serviceaccount:' + namespace + ':' + BASE_SEEDER + ' (' + IMAGE_BUILDER + ' in ' + namespace
+            + ' only; created by the administrator before the seed and deleted right after it, which revokes its '
+              '10-minute TokenRequest token; the token reaches only skopeo login, on standard input)')
+
+
+def seeder_access_check(config):
+    namespace = installer_identity.production_namespace(config)
+    return ['auth', 'can-i', 'update', 'imagestreams.image.openshift.io', '--subresource', 'layers', '-n', namespace,
+            '--as', 'system:serviceaccount:' + namespace + ':' + BASE_SEEDER]
+
+
+def ensure_seed_namespace(cluster, config):
+    """The production namespace: the bootstrap tier created it with the
+    installer service account; with installerIdentity.mode kubeconfig it may
+    not exist yet, so it is applied exactly as the installer would
+    (install.ensure_production_namespace: server-side, under the production
+    field manager). Returns created or present."""
+    namespace = installer_identity.production_namespace(config)
+    if cluster.get('namespaces', namespace) is not None:
+        return 'present'
+    install.ensure_production_namespace(cluster.kubectl, namespace, installer=cluster)
+    return 'applied'
+
+
+def delete_seeder(cluster, config, cluster_uid):
+    """Delete the seeder's RoleBinding, then its ServiceAccount, when they
+    are up's (re-read first)."""
+    results = {}
+    for resource, item in reversed(seeder_objects(config, cluster_uid)):
+        meta = item['metadata']
+        current = cluster.get(resource, meta['name'], meta['namespace'])
+        label = item['kind'] + ' ' + meta['namespace'] + '/' + meta['name']
+        if current is None:
+            results[label] = 'absent'
+        elif not is_up_owned(current, cluster_uid, config['cluster']):
+            results[label] = 'kept (not created by up)'
+        else:
+            cluster.delete(resource, meta['name'], meta['namespace'])
+            results[label] = 'deleted'
+    return results
+
+
+def owned_seeder(cluster, config, cluster_uid):
+    """What an interrupted seed left (down removes it): up's seeder objects,
+    in deletion order."""
+    if not seeds_base(config):
+        return []
+    found = []
+    for resource, item in reversed(seeder_objects(config, cluster_uid)):
+        meta = item['metadata']
+        current = cluster.get(resource, meta['name'], meta['namespace'])
+        if current is not None and is_up_owned(current, cluster_uid, config['cluster']):
+            found.append({'resource': resource, 'name': meta['name'], 'namespace': meta['namespace']})
+    return found
+
+
+def read_base_record(config):
+    record_path = install.state_dir(config['cluster']) / 'production/base-image.json'
+    try:
+        record = json.loads(record_path.read_text())
+    except (OSError, ValueError):
+        raise ValueError('The base image seed wrote no readable record (' + str(record_path) + ')') from None
+    image = record.get('image') if isinstance(record, dict) else None
+    if not isinstance(image, str):
+        raise ValueError('The base image record ' + str(record_path) + ' names no image')
+    return image
+
+
+def seed_production_base(cluster, config, cluster_uid, bootstrapper=None):
+    """Before the installer, as the administrator: seed the base image and
+    write the variant that names it. Idempotent: the role copies nothing
+    while the registry serves the recorded digest (or the digest the
+    existing variant names), and the variant is rewritten only when its
+    content changes. A seeded digest that differs from the one the variant
+    names while an installation exists is refused: the installed authority
+    binds the variant, and rotating it requires a reinstall."""
+    output = production_manifest_variant(config)
+    if not output.parent.is_dir():
+        raise ValueError('The directory of production.bootstrap.manifestOutput does not exist: ' + str(output.parent))
+    source = source_manifest(config)
+    registry = delivery_registry.select('internal', platform='openshift',
+                                        namespace=installer_identity.production_namespace(config))['registry']
+    if same_file(output, Path(config['install']['projectManifest'])) and (source.get('delivery') or {}).get('registry') != registry:
+        raise ValueError('production.bootstrap.manifestOutput must not replace install.projectManifest, which is not '
+                         'already the integrated registry variant')
+    known = known_base_image(config)
+    installed = helm_release(cluster) is not None
+    report = {'identity': seeder_identity(config), 'namespace': ensure_seed_namespace(cluster, config)}
+    objects = seeder_objects(config, cluster_uid)
+    for resource, item in objects:
+        current = cluster.get(resource, item['metadata']['name'], item['metadata']['namespace'])
+        if current is not None and not is_up_owned(current, cluster_uid, config['cluster']):
+            raise ValueError(item['kind'] + ' ' + item['metadata']['namespace'] + '/' + BASE_SEEDER + ' exists but up '
+                             'did not create it, so it cannot be the base image seeder. Nothing was seeded; remove it')
+    try:
+        created = [ensure(cluster, resource, item, cluster_uid)['action'] == 'created' for resource, item in objects]
+        needed = ADMIN_GROUP_CONFIRMATIONS if any(created) else 1
+        streak = []
+
+        def allowed():
+            result = cluster.run(cluster.kubectl + seeder_access_check(config), capture_output=True, check=False)
+            if (result.stdout or '').strip() != 'yes':
+                streak.clear()
+                return False, 'the seeder may not push to the production namespace yet (kubectl auth can-i exit %d)' % (
+                    result.returncode)
+            streak.append(True)
+            return len(streak) >= needed, '%d of %d consecutive checks passed' % (len(streak), needed)
+
+        cluster.wait('the base image seeder\'s ' + IMAGE_BUILDER + ' binding to take effect', SEED_ACCESS_SECONDS, allowed)
+        result = (bootstrapper or run_production_bootstrap)(
+            production_seed_argv(config, cluster_uid, known.rsplit('@', 1)[1] if known else ''))
+        if result.returncode != 0:
+            raise ValueError('The base image seed (production-seed.yml) failed (exit %d) before the installer ran; up is '
+                             'idempotent: fix the cause above and rerun' % result.returncode)
+    finally:
+        report['seeder'] = delete_seeder(cluster, config, cluster_uid)
+    image = read_base_record(config)
+    if known is not None and known != image and installed:
+        raise ValueError('The seeded base image changed: ' + str(output) + ' names ' + known + ', the registry now serves '
+                         + image + '. The installed authority binds the project manifest with the previous base, so '
+                         'rotating it requires a reinstall: ./install.sh openshift down, then up (the production '
+                         'namespace and its images are kept). ' + str(output) + ' is unchanged')
+    text = openshift_production_manifest.render(manifest_variant(config, image))
+    report.update(baseImage=image, projectManifest=str(output),
+                  changed=openshift_production_manifest.write(output, text), installationExisted=installed)
+    return report
+
+
+def production_seed_plan_step(config):
+    namespace = installer_identity.production_namespace(config)
+    known = known_base_image(config)
+    return {'step': 'production-seed', 'before': 'installer',
+            'namespace': namespace + (' (created by the installer-identity step)' if service_account_mode(config) else
+                                      ' (server-side applied as the installer would, when absent)'),
+            'createIfAbsent': [item for _, item in seeder_objects(config)],
+            'waitFor': 'kubectl ' + ' '.join(seeder_access_check(config)) + ' (consecutive yes after a create)',
+            'run': production_seed_argv(config, 'CLUSTER_UID', known.rsplit('@', 1)[1] if known else ''),
+            'pushesAs': seeder_identity(config),
+            'deleteAfter': ['RoleBinding ' + namespace + '/' + BASE_SEEDER, 'ServiceAccount ' + namespace + '/' + BASE_SEEDER],
+            'writes': str(production_manifest_variant(config)) + ' (the variant of install.projectManifest that names '
+                      'the seeded base; outside the state directory, kept by down)',
+            'skipsPushWhen': 'the registry serves, under the base tag, the digest of <state>/production/base-image.json '
+                             'or, without it, the digest the variant names' + (' (' + known + ')' if known else ''),
+            'refusedWhen': 'the seeded digest differs from the one the variant names while an installation exists: '
+                           'rotating the installed manifest requires down, then up'}
+
+
 def production_bootstrap_plan(config):
     plan = {'bootstrap': {'after': 'installer', 'run': production_bootstrap_argv(config),
-                          'does': 'seeds the base image into the integrated registry, deploys each module and smoke-checks '
-                                  'it through its Route (docs/operations/openshift.md#production-bootstrap)'},
-            'note': 'up runs the production role after the installer (production.bootstrap)'}
-    if 'projectManifest' in config['install']:
+                          'does': 'finds the seeded base image present, deploys each module and smoke-checks it '
+                                  'through its Route (docs/operations/openshift.md#production-bootstrap)'},
+            'note': 'up seeds the base image before the installer (step production-seed), installs the variant that '
+                    'names it, then runs the production role after the installer (production.bootstrap)'}
+    if seeds_base(config):
         plan['bootstrap']['projectManifest'] = str(production_manifest_variant(config))
     return plan
 
@@ -727,39 +1023,21 @@ def run_production_bootstrap(argv):
 
 
 def production_bootstrap(config, bootstrapper=None):
-    """Run the role; report the manifest variant and whether the installed
-    manifest already names the seeded base."""
-    bootstrap = config['production']['bootstrap']
-    if 'routeCAFile' in bootstrap and not Path(bootstrap['routeCAFile']).is_file():
-        raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
-    # What the installer just installed: the role may rewrite this very file
-    # (install.projectManifest naming the variant), so compare the variant
-    # with the content read before it runs.
-    installed = None
-    if 'projectManifest' in config['install']:
-        try:
-            installed = json.loads(Path(config['install']['projectManifest']).read_text())
-        except (OSError, ValueError):
-            raise ValueError('Cannot read install.projectManifest: ' + config['install']['projectManifest']) from None
+    """Run the role after the installer; report the variant it installed."""
     result = (bootstrapper or run_production_bootstrap)(production_bootstrap_argv(config))
     if result.returncode != 0:
         raise ValueError('The production bootstrap (production.yml) failed (exit %d); the installation stays in place and '
                          'up is idempotent: fix the cause above and rerun' % result.returncode)
     report = {'roleVars': production_bootstrap_vars(config)}
-    if 'projectManifest' in config['install']:
-        variant = production_manifest_variant(config)
-        report['projectManifest'] = str(variant)
-        try:
-            seeded = json.loads(variant.read_text())
-        except (OSError, ValueError):
-            raise ValueError('Cannot read the project manifest variant the production role wrote: ' + str(variant)) from None
-        if installed != seeded and Path(config['install']['projectManifest']).resolve() == variant.resolve():
-            report['next'] = ('rerun up: the seeded base digest changed and ' + str(variant) + ' now names it, so the '
-                              'installation must install it')
-        elif installed != seeded:
-            report['next'] = ('set install.projectManifest to ' + str(variant) + ' and rerun up, so the delivery station '
-                              'builds on the seeded base image')
+    if seeds_base(config):
+        report['projectManifest'] = str(production_manifest_variant(config))
     return report
+
+
+def check_route_ca(config):
+    bootstrap = config.get('production', {}).get('bootstrap', {})
+    if 'routeCAFile' in bootstrap and not Path(bootstrap['routeCAFile']).is_file():
+        raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
 
 
 def load(path):
@@ -789,6 +1067,10 @@ def load(path):
         resolved['install']['images'] = str(resolve(config['install']['images']))
     if 'routeCAFile' in config.get('production', {}).get('bootstrap', {}):
         resolved['production']['bootstrap']['routeCAFile'] = str(resolve(config['production']['bootstrap']['routeCAFile']))
+    if 'bootstrap' in config.get('production', {}):
+        if 'manifestOutput' in config['production']['bootstrap']:
+            resolved['production']['bootstrap']['manifestOutput'] = str(resolve(config['production']['bootstrap']['manifestOutput']))
+        check_bootstrap_paths(resolved, path)
     return resolved
 
 
@@ -1088,12 +1370,21 @@ def plan_up(config):
                       'timeoutSeconds': ADMIN_GROUP_SECONDS, 'confirmations': ADMIN_GROUP_CONFIRMATIONS})
     if service_account_mode(config):
         steps.append(installer_identity_plan_step(config))
+    install_base = config
+    if seeds_base(config):
+        steps.append(production_seed_plan_step(config))
+        install_base = with_project_manifest(config, production_manifest_variant(config))
     for step in steps:
         step['identity'] = 'admin'
-    install_config = dict(config, kubeconfig='INSTALLER_KUBECONFIG') if service_account_mode(config) else config
-    installer_step = {'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(config, 'plan'),
+    install_config = dict(install_base, kubeconfig='INSTALLER_KUBECONFIG') if service_account_mode(config) else install_base
+    installer_step = {'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(install_base, 'plan'),
                       'run': ['./install.sh'] + installer_args(install_config, 'local'),
                       'identity': 'installer' if service_account_mode(config) else 'admin'}
+    if seeds_base(config):
+        installer_step['projectManifest'] = (
+            str(production_manifest_variant(config)) + ': the variant of install.projectManifest with the seeded base, '
+            'written by production-seed before this step; the offline validation reads a temporary variant with the '
+            'digest the existing variant names, or a placeholder digest before the first seed')
     if 'repositoryManager' in config['install']:
         installer_step['notice'] = REPOSITORY_MANAGER_NOTICE
     warm = warm_options(config['install'])
@@ -1116,9 +1407,10 @@ def plan_up(config):
 def identities(config):
     """Who each step runs as (--plan, status)."""
     admin = 'the configured kubeconfig and context ' + config['context'] + ' (a cluster administrator)'
+    seed = {'baseImagePush': seeder_identity(config)} if seeds_base(config) else {}
     if not service_account_mode(config):
-        return {'mode': 'kubeconfig', 'admin': admin, 'installer': admin}
-    return {'mode': 'serviceaccount', 'admin': admin, 'installer': installer_identity.USERNAME,
+        return dict({'mode': 'kubeconfig', 'admin': admin, 'installer': admin}, **seed)
+    return {'mode': 'serviceaccount', 'admin': admin, 'installer': installer_identity.USERNAME, **seed,
             'token': ('minted per run with the TokenRequest API by the admin identity (%d s, refreshed before it '
                       'expires), kept in a private temporary kubeconfig (0600, tokenFile) removed on exit; never '
                       'printed, logged or passed as an argument' % token_seconds(config)),
@@ -1128,7 +1420,8 @@ def identities(config):
             'adminSteps': ['operators, KataConfig, RuntimeClass, image registry patch, administrator Group, the '
                            'installation\'s namespaces, the installer identity itself and its guard policies, the '
                            'TektonConfig patch (install.configureOpenShiftPipelines) and the verifier namespace\'s MCS '
-                           'level', 'down: operators (--remove-operators), administrator Group, the installer '
+                           'level', 'the production base image seed before the installer (production-seed.yml, with '
+                           'production.bootstrap), which pushes as baseImagePush', 'down: operators (--remove-operators), administrator Group, the installer '
                            'identity and its guard policies (last)']}
 
 
@@ -2380,8 +2673,10 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
     require_files(config)
+    check_route_ca(config)
     recover_previous_session(config)
-    validation = installer(installer_args(config, 'plan'), capture=True)
+    with validation_config(config) as checked:
+        validation = installer(installer_args(checked, 'plan'), capture=True)
     if validation.returncode != 0:
         detail = (validation.stderr or '').strip().splitlines()[-1:] or ['exit %d' % validation.returncode]
         raise ValueError('The installer refused the derived options before any change: ' + detail[0])
@@ -2413,6 +2708,12 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         # not do itself (namespace security keys, the TektonConfig).
         report['installerIdentity'] = ensure_installer_identity(cluster, identity_plan)
         report.update(bootstrap_installation_settings(cluster, config))
+    install_base = config
+    if seeds_base(config):
+        # Last of the bootstrap tier, as the administrator (#1210): the base
+        # image, then the variant the installer installs on this very run.
+        report['productionSeed'] = seed_production_base(cluster, config, cluster_uid, bootstrapper)
+        install_base = with_project_manifest(config, report['productionSeed']['projectManifest'])
     print(json.dumps({'prerequisites': report}, indent=2), file=sys.stderr, flush=True)
     production_url, link = derived_production_url(cluster, config)
 
@@ -2422,18 +2723,22 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
             argv += ['--production-url', production_url]
         result = installer(argv)
         if result.returncode != 0:
+            seed = report.get('productionSeed') or {}
+            hint = ('. up rewrote ' + seed['projectManifest'] + ' for an existing installation: if the installer refused '
+                    'because the installed authority binds a different project manifest, rotating it requires '
+                    './install.sh openshift down, then up') if seed.get('changed') and seed.get('installationExisted') else ''
             raise ValueError('./install.sh local failed (exit %d); the prerequisites stay in place and up is idempotent: '
-                             'fix the cause above and rerun' % result.returncode)
+                             'fix the cause above and rerun%s' % (result.returncode, hint))
         report['installedBy'] = record_installed_by(config, cluster_uid, installing_identity(cluster, config, report))
         if 'bootstrap' in config.get('production', {}):
             # The role uses the installer's kubeconfig copy: the same identity.
             report['productionBootstrap'] = production_bootstrap(config, bootstrapper)
 
     if identity_plan is None:
-        install_tier(config)
+        install_tier(install_base)
     else:
         with installer_session(cluster, config) as session:
-            install_config = dict(config, kubeconfig=str(session.kubeconfig))
+            install_config = dict(install_base, kubeconfig=str(session.kubeconfig))
             wait_installer_access(cluster.bound(install_config), access_checks(config, report['installerIdentity']),
                                   guards=True, guards_changed=guard_report_changed(report['installerIdentity']))
             try:
@@ -2632,11 +2937,15 @@ def plan_down(config, cluster, remove_operators=False):
                     note='no installer ownership record for this cluster name: the installer created nothing here')
     plan['adminGroups'] = owned_admin_groups(cluster, cluster_uid, config['cluster'])
     plan['installerIdentity'] = owned_installer_identity(cluster, config, cluster_uid)
+    seeder = owned_seeder(cluster, config, cluster_uid)
+    if seeder:
+        plan['baseSeeder'] = seeder
     usable = {i['resource'].split('.', 1)[0] for i in plan['installerIdentity']} >= {'serviceaccounts', 'clusterroles',
                                                                                        'clusterrolebindings'}
     installer_who = installer_identity.USERNAME if service_account_mode(config) and usable else 'admin'
     plan['identities'] = {'helmRelease': installer_who, 'clusterScoped': installer_who, 'namespaces': installer_who,
-                          'operators': 'admin', 'adminGroups': 'admin', 'installerIdentity': 'admin (last)'}
+                          'operators': 'admin', 'adminGroups': 'admin', 'installerIdentity': 'admin (last)',
+                          **({'baseSeeder': 'admin'} if seeder else {})}
     if service_account_mode(config) and not usable:
         plan['identityNote'] = ('the installer service account (or its ClusterRole or binding) up created is absent, so '
                                 'down removes the installation with the configured kubeconfig')
@@ -2659,6 +2968,9 @@ def plan_down(config, cluster, remove_operators=False):
                     'the image registry disableRedirect patch (configureImageRegistry)',
                     'operators and objects up did not create, and CRDs that OLM leaves after an operator is removed',
                     'GitHub state (labels, issues, pull requests)']
+    if seeds_base(config):
+        plan['kept'].insert(1, 'the project manifest variant ' + str(production_manifest_variant(config)) + ' (outside the '
+                            'state directory) and the seeded base image in the production namespace\'s registry')
     return plan
 
 
@@ -2748,6 +3060,8 @@ def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
                       for item in plan.get('adminGroups', [])}
     # Very last: the identity that removed the installation above.
     identity_removed = delete_installer_identity(cluster, plan.get('installerIdentity', []), cluster_uid, config['cluster'])
+    # What an interrupted base image seed left in production.
+    seeder_removed = delete_installer_identity(cluster, plan.get('baseSeeder', []), cluster_uid, config['cluster'])
     kept = [i['resource'] + ' ' + i['name'] + ' (' + i['kept'] + ')' for i in plan.get('operators', []) if i.get('kept')]
     if plan['installerRecord']:
         forget_state(config)
@@ -2756,6 +3070,7 @@ def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
     return dict({'deleted': removed, 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}),
                 **({'adminGroupResults': groups_removed} if groups_removed else {}),
                 **({'installerIdentityResults': identity_removed} if identity_removed else {}),
+                **({'baseSeederResults': seeder_removed} if seeder_removed else {}),
                 **({'removedAs': removed_as} if removed_as else {}),
                 **({'keptInUse': kept} if kept else {}))
 
@@ -3018,7 +3333,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     if args.plan:
         return 0
     if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
-            and not plan.get('installerIdentity')):
+            and not plan.get('installerIdentity') and not plan.get('baseSeeder')):
         return 0  # Nothing this installation created is listed.
     if not args.yes:
         confirm(config, plan, prompt, interactive)

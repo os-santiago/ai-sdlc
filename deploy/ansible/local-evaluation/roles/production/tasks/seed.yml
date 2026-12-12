@@ -1,0 +1,58 @@
+---
+# The runtime base image seed alone, on OpenShift, before the installer
+# (production-seed.yml): ./install.sh openshift up runs it as the cluster
+# administrator once the bootstrap tier has created the production namespace,
+# so the installer's first install already binds a project manifest that
+# names the seeded digest (#1210). The installer has written neither its
+# ownership record nor its state kubeconfig yet, so this binds kubectl to the
+# administrator kubeconfig and context up passes and checks the live cluster
+# UID against the one up read. The push identity is
+# ai_sdlc_production_base_pusher: up's short-lived seeder account with
+# system:image-builder in the production namespace, never the chart's
+# delivery pusher, which does not exist yet. The record
+# (<state>/production/base-image.json) names the pinned image; the rest of
+# the role (production.yml, after the installer) finds the base present.
+- name: Validate the production inputs and derive the paths
+  ansible.builtin.include_tasks: validate.yml
+
+- name: Validate the seed inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_production_platform == 'openshift'
+      - ai_sdlc_production_seed_kubeconfig is match('^/')
+      - ai_sdlc_production_seed_context is match('^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,252}$')
+      - ai_sdlc_production_seed_cluster_uid is match('^[A-Za-z0-9][A-Za-z0-9-]{0,63}$')
+      - ai_sdlc_production_base_pusher is match('^' + ai_sdlc_production_namespace + '/')
+    fail_msg: >-
+      The base image seed runs on OpenShift with an absolute administrator kubeconfig, its context, the cluster UID
+      it must reach and a pusher ServiceAccount in the production namespace {{ ai_sdlc_production_namespace }}
+      (./install.sh openshift up passes them).
+    quiet: true
+
+- name: Bind kubectl to the administrator kubeconfig
+  ansible.builtin.set_fact:
+    ai_sdlc_kubectl: >-
+      {{ [ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_production_seed_kubeconfig, '--context',
+          ai_sdlc_production_seed_context, '--request-timeout=30s'] }}
+
+- name: Read the live cluster identity
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'] }}"
+  register: ai_sdlc_production_seed_uid
+  changed_when: false
+  check_mode: false
+
+- name: Refuse a cluster other than the expected one
+  ansible.builtin.assert:
+    that: ai_sdlc_production_seed_uid.stdout == ai_sdlc_production_seed_cluster_uid
+    fail_msg: "The administrator context does not reach the cluster up checked ({{ ai_sdlc_cluster }}); refusing to touch it."
+    quiet: true
+
+- name: Create the production state directory
+  ansible.builtin.file:
+    path: "{{ ai_sdlc_production_state_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Seed the runtime base image
+  ansible.builtin.include_tasks: openshift-base.yml

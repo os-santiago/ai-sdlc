@@ -8,11 +8,14 @@
 # digest, and a skopeo copy that preserves that digest; the registry must
 # then serve exactly it.
 #
-# Usage: openshift-base-image.sh NAMESPACE REPOSITORY TAG RECORDED_DIGEST CONTEXT ENDPOINT CA_FILE -- KUBECTL...
+# Usage: openshift-base-image.sh NAMESPACE REPOSITORY TAG RECORDED_DIGEST CONTEXT ENDPOINT CA_FILE PUSHER -- KUBECTL...
 #
 # Authentication: a short-lived token (TokenRequest, 10 minutes) for the
-# delivery pusher ServiceAccount (ai-sdlc-ci/ai-sdlc-delivery-pusher, bound to
-# system:image-builder in the production namespace by the chart). It goes
+# PUSHER ServiceAccount (namespace/name) with system:image-builder in the
+# production namespace: the chart's delivery pusher
+# (ai-sdlc-ci/ai-sdlc-delivery-pusher) after the installer, or the dedicated
+# account ./install.sh openshift up creates and removes around its seed
+# before the installer (production-seed.yml). It goes
 # from kubectl's standard output into a shell variable and from there to
 # skopeo login on standard input, whose auth file lives in a private
 # temporary directory removed on exit. It is never printed or written
@@ -26,13 +29,15 @@
 # the registry's exposed route host, verified against the system roots or
 # CA_FILE.
 set -euo pipefail
-[ "$#" -ge 9 ] && [ "$8" = -- ] || {
-  echo 'usage: openshift-base-image.sh NAMESPACE REPOSITORY TAG RECORDED CONTEXT ENDPOINT CA_FILE -- KUBECTL...' >&2
+[ "$#" -ge 10 ] && [ "$9" = -- ] || {
+  echo 'usage: openshift-base-image.sh NAMESPACE REPOSITORY TAG RECORDED CONTEXT ENDPOINT CA_FILE PUSHER -- KUBECTL...' >&2
   exit 2
 }
 namespace="$1" repository="$2" tag="$3" recorded="$4" context="$5" endpoint="$6" ca_file="$7"
-shift 8
-pusher=ai-sdlc-delivery-pusher
+pusher_namespace="${8%%/*}" pusher="${8#*/}"
+shift 9
+printf '%s/%s' "$pusher_namespace" "$pusher" | grep -Eqx '[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?' \
+  || { echo 'PUSHER must be namespace/serviceaccount' >&2; exit 2; }
 
 work="$(mktemp -d)"
 forward=''
@@ -69,9 +74,9 @@ else
   fi
 fi
 
-token="$("$@" create token "$pusher" -n ai-sdlc-ci --duration 600s)" \
-  || { echo "cannot request a token for ai-sdlc-ci/$pusher (install with --delivery --delivery-registry internal)" >&2; exit 1; }
-[ -n "$token" ] || { echo "empty token for ai-sdlc-ci/$pusher" >&2; exit 1; }
+token="$("$@" create token "$pusher" -n "$pusher_namespace" --duration 600s)" \
+  || { echo "cannot request a token for $pusher_namespace/$pusher (install with --delivery --delivery-registry internal)" >&2; exit 1; }
+[ -n "$token" ] || { echo "empty token for $pusher_namespace/$pusher" >&2; exit 1; }
 printf '%s' "$token" | skopeo login --authfile "$work/auth.json" "${read_tls[@]}" --username "$pusher" --password-stdin "$registry" > /dev/null
 unset token
 
