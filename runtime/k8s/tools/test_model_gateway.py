@@ -971,7 +971,16 @@ class TransientRetryTests(unittest.TestCase):
                     status, answer = response.status, json.loads(response.read())
             except urllib.error.HTTPError as error:
                 status, answer = error.code, json.loads(error.read())
-        events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+        # The server thread writes the event before it writes the response, but
+        # a loaded runner can still schedule this test before that write becomes
+        # visible through the redirected stdout object. Wait for the one event
+        # rather than depending on that scheduling edge.
+        deadline = time.time() + 1
+        while True:
+            events = [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
+            if events or time.time() >= deadline:
+                break
+            threading.Event().wait(0.01)
         self.assertEqual(len(events), 1, "one event per call, retried or not")
         return status, answer, events[0]
 
