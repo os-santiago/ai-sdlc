@@ -2314,7 +2314,7 @@ class FakeRole:
 
     def __init__(self, fake, events, digest='a' * 64, seed_rc=0, role_rc=0):
         self.fake, self.events, self.digest, self.seed_rc, self.role_rc = fake, events, digest, seed_rc, role_rc
-        self.pushes = 0
+        self.pushes, self.interrupt = 0, None
 
     def __call__(self, argv):
         values = json.loads(argv[argv.index('-e') + 1])
@@ -2328,15 +2328,19 @@ class FakeRole:
                                           'name': 'system:image-builder'}, binding
             assert binding['subjects'] == [{'kind': 'ServiceAccount', 'name': up.BASE_SEEDER,
                                             'namespace': 'ai-sdlc-production'}], binding
+            if self.interrupt:
+                raise self.interrupt
             if self.seed_rc:
                 return completed(returncode=self.seed_rc)
-            digest = 'sha256:' + self.digest
-            if values.get('ai_sdlc_production_base_known_digest') != digest:
+            keep = values.get('ai_sdlc_production_base_keep_digest')
+            digest = keep or 'sha256:' + self.digest
+            if not keep and values.get('ai_sdlc_production_base_known_digest') != digest:
                 self.pushes += 1
             record = install.state_dir(values['ai_sdlc_cluster']) / 'production/base-image.json'
             record.parent.mkdir(parents=True, exist_ok=True)
             record.write_text(json.dumps({'tag': '0123456789abcdef', 'digest': digest, 'registry': INTEGRATED,
-                                          'image': INTEGRATED + '/superheroes-jvm-base@' + digest}))
+                                          'image': INTEGRATED + '/superheroes-jvm-base@' + digest, 'kept': bool(keep),
+                                          'stale': bool(keep) and keep != 'sha256:' + self.digest}))
             return completed()
         assert argv[1] == str(up.PRODUCTION_PLAYBOOK), argv
         self.events.append(('role', values))
@@ -2439,6 +2443,35 @@ class ProductionBootstrapTests(Base):
         with self.assertRaisesRegex(ValueError, 'install.projectManifest must not be inside the state directory'):
             up.load(self.write(production=self.BOOTSTRAP,
                                install={'projectManifest': str(state / 'production/project-manifest.openshift.json')}))
+
+    def test_a_symlinked_missing_directory_or_non_variant_output_is_refused_before_any_change(self):
+        production = copy.deepcopy(self.BOOTSTRAP)
+        (self.dir / 'elsewhere.json').write_text(json.dumps(self.source))
+        os.symlink(self.dir / 'elsewhere.json', self.dir / 'link.json')
+        cases = (('link.json', 'must not be a symbolic link'),
+                 ('missing/variant.json', 'directory of production.bootstrap.manifestOutput does not exist'),
+                 ('elsewhere.json', 'exists and is not a project manifest variant'),
+                 ('.', 'exists and is not a project manifest variant'))
+        for target, message in cases:
+            production['bootstrap']['manifestOutput'] = target
+            path = self.write(production=production)
+            with self.subTest(target), self.assertRaisesRegex(ValueError, message):
+                up.load(path)
+            fake = registry_cluster()
+            with self.subTest(target + ' up'), self.assertRaisesRegex(ValueError, message):
+                self.run_up(fake, production=production)
+            self.assertEqual(fake.mutations, [])
+            self.assertEqual(self.events, [])
+            # down and status never write the variant: no refusal there.
+            self.assertEqual(up.load(path, 'down')['production']['bootstrap']['manifestOutput'],
+                             str((self.dir / target).parent.resolve() / Path(target).name) if target != '.'
+                             else str(self.dir.resolve() / '.'))
+        self.assertEqual((self.dir / 'elsewhere.json').read_text(), json.dumps(self.source))
+        # An existing variant is accepted.
+        production['bootstrap']['manifestOutput'] = 'variant.json'
+        (self.dir / 'variant.json').write_text(json.dumps(dict(self.source, delivery=dict(
+            self.source['delivery'], registry=INTEGRATED, baseImage=self.base('c' * 64)))))
+        up.load(self.write(production=production))
 
     def test_the_variant_never_overwrites_the_configuration_or_a_file_it_names(self):
         for name, target in (('the configuration file', 'ocp.json'), ('kubeconfig', 'kubeconfig'),
@@ -2590,24 +2623,57 @@ class ProductionBootstrapTests(Base):
         self.assertEqual(self.variant.read_text(), written)
         self.assertFalse(json.loads(out)['productionSeed']['changed'])
 
-    def test_a_changed_digest_on_an_existing_installation_is_refused_clearly(self):
+    def test_a_base_tag_change_on_an_existing_installation_keeps_the_installed_digest(self):
+        """A new Containerfile (another tag) while an installation binds the
+        variant: the installed digest is kept (no build), both the seed and
+        the role are told so, and up warns that the base is stale."""
         fake = registry_cluster()
         self.assertEqual(self.run_up(fake)[0], 0, self.stderr)
         written = self.variant.read_text()
         fake.release = 'deployed'
-        with self.assertRaisesRegex(ValueError, r'The seeded base image changed: .* names .*sha256:a{64}, the registry now '
-                                                r'serves .*sha256:b{64}\. .*requires a reinstall: ./install.sh openshift '
-                                                r'down, then up'):
-            self.run_up(fake, digest='b' * 64)
-        self.assertEqual(self.variant.read_text(), written, 'the variant keeps naming the installed base')
-        self.assertEqual([e[0] for e in self.events], ['plan', 'seed'], 'the installer never ran')
-        self.assertNotIn(SEEDER_SA, fake.objects)
-        self.assertNotIn(SEEDER_BINDING, fake.objects)
-        # Without an installation (after down) the new digest is simply written.
-        fake.release = None
-        code, _ = self.run_up(fake, digest='b' * 64)
+        code, out = self.run_up(fake, digest='b' * 64)
         self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(self.role.pushes, 0, 'nothing built or copied')
+        self.assertEqual(self.variant.read_text(), written, 'the variant keeps naming the installed base')
+        self.assertEqual(self.events[1][1]['ai_sdlc_production_base_keep_digest'], 'sha256:' + 'a' * 64)
+        self.assertEqual(self.events[3][0], 'role')
+        self.assertEqual(self.events[3][1]['ai_sdlc_production_base_keep_digest'], 'sha256:' + 'a' * 64)
+        report = json.loads(out)
+        self.assertEqual(report['productionSeed']['keptBase'], self.base('a' * 64))
+        self.assertIn('is not the current base image', report['productionSeed']['baseWarning'])
+        self.assertIn(report['productionSeed']['baseWarning'], report['warnings'])
+        self.assertIn('down, then up', report['productionSeed']['baseWarning'])
+        # Without an installation (after down) the current base is built and written.
+        fake.release = None
+        code, out = self.run_up(fake, digest='b' * 64)
+        self.assertEqual(code, 0, self.stderr)
+        self.assertNotIn('ai_sdlc_production_base_keep_digest', self.events[1][1])
+        self.assertEqual(self.role.pushes, 1)
         self.assertEqual(json.loads(self.variant.read_text())['delivery']['baseImage'], self.base('b' * 64))
+
+    def test_an_interrupted_seed_removes_the_seeder_and_writes_no_variant(self):
+        for interrupt in (KeyboardInterrupt(), SystemExit(143)):
+            with self.subTest(type(interrupt).__name__):
+                fake = registry_cluster()
+                self.events = []
+                self.role = FakeRole(fake, self.events)
+                self.role.interrupt = interrupt
+                with patch.object(up, 'run_production_bootstrap', side_effect=self.role), \
+                        self.assertRaises(type(interrupt)):
+                    self.main(['up', '--config', str(self.write(production=self.BOOTSTRAP))], fake,
+                              RecordingInstaller(fake, self.events))
+                self.assertEqual([e[0] for e in self.events], ['plan', 'seed'])
+                self.assertNotIn(SEEDER_SA, fake.objects)
+                self.assertNotIn(SEEDER_BINDING, fake.objects)
+                self.assertFalse(self.variant.exists())
+
+    def test_a_failed_seeder_removal_never_hides_the_seed_failure(self):
+        fake = registry_cluster()
+        fake.fail_deletes = {('rolebindings.rbac.authorization.k8s.io', up.BASE_SEEDER)}
+        with self.assertRaisesRegex(ValueError, r'failed \(exit 4\) before the installer'):
+            self.run_up(fake, seed_rc=4)
+        self.assertIn('cannot remove the base image seeder', self.stderr)
+        self.assertIn('down or the next up removes it', self.stderr)
 
     def test_a_failed_seed_stops_before_the_installer_and_removes_the_seeder(self):
         fake = registry_cluster()
@@ -2689,6 +2755,21 @@ class ProductionBootstrapTests(Base):
         self.assertEqual(code, 0, self.stderr)
         self.assertEqual(self.role.pushes, 0)
         self.assertEqual(self.events[2][1], str(self.variant.resolve()))
+
+    def test_down_removes_a_leftover_seeder_after_bootstrap_is_dropped(self):
+        fake = registry_cluster()
+        self.assertEqual(self.run_up(fake)[0], 0, self.stderr)
+        config = up.load(self.dir / 'ocp.json')
+        for _, item in up.seeder_objects(config, UID):
+            fake.add(item)
+        # The file no longer selects production.bootstrap.
+        code, out = self.main(['down', '--config', str(self.write(production={'exposure': 'route'})), '--yes'], fake)
+        self.assertEqual(code, 0, self.stderr)
+        plan = json.loads(out[:out.index('\n}\n') + 2])
+        self.assertEqual([i['resource'] for i in plan['baseSeeder']],
+                         ['rolebindings.rbac.authorization.k8s.io', 'serviceaccounts'])
+        self.assertNotIn(SEEDER_SA, fake.objects)
+        self.assertNotIn(SEEDER_BINDING, fake.objects)
 
     def test_without_bootstrap_up_never_runs_the_role(self):
         with patch.object(up, 'run_production_bootstrap') as run:

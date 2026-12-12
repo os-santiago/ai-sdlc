@@ -1570,6 +1570,37 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(self.run_seed(dict(values, ai_sdlc_production_base_known_digest='sha256:' + '1' * 64)), 0,
                          self.output[-3000:])
         self.assertEqual(len(self.scenario['copies']), 1)
+        # The token is requested after the build, right before the copy.
+        order = [(c['tool'], c['argv'][0]) for c in self.calls if c['tool'] in ('podman', 'skopeo')
+                 or (c['tool'] == 'kubectl' and 'token' in c['argv'])]
+        self.assertLess(order.index(('podman', 'push')), max(i for i, o in enumerate(order) if o[0] == 'kubectl'))
+        self.assertLess(max(i for i, o in enumerate(order) if o[0] == 'kubectl'), order.index(('skopeo', 'copy')))
+
+    def test_production_seed_keeps_an_installed_base_by_digest(self):
+        values = self.seed()
+        self.assertEqual(self.run_seed(values), 0, self.output[-3000:])
+        # An installation binds this digest; the tag now serves another
+        # (another Containerfile was pushed): kept, nothing built, stale reported.
+        self.scenario.update({'builds': [], 'copies': [], 'servedBase': 'sha256:' + '7' * 64})
+        keep = dict(values, ai_sdlc_production_base_keep_digest=self.BASE_DIGEST)
+        self.assertEqual(self.run_seed(keep), 0, self.output[-3000:])
+        self.assertEqual((self.scenario['builds'], self.scenario['copies']), ([], []))
+        self.assertIn('WARNING: kept the installed base ' + self.BASE_DIGEST, self.output)
+        record = json.loads((self.state / 'production/base-image.json').read_text())
+        self.assertEqual((record['digest'], record['kept'], record['stale']), (self.BASE_DIGEST, True, True))
+        self.assertEqual(record['image'], self.OPENSHIFT_REGISTRY + '/superheroes-jvm-base@' + self.BASE_DIGEST)
+        inspected = [c['argv'][-1] for c in self.called('skopeo', 'inspect')]
+        self.assertTrue(any(i.endswith('/ai-sdlc-production/superheroes-jvm-base@' + self.BASE_DIGEST) for i in inspected))
+        self.assertNotIn(self.TOKEN, self.output)
+        # The tag serving the kept digest: current, no warning.
+        self.scenario['servedBase'] = self.BASE_DIGEST
+        self.assertEqual(self.run_seed(keep), 0, self.output[-3000:])
+        self.assertNotIn('WARNING: kept the installed base', self.output)
+        self.assertFalse(json.loads((self.state / 'production/base-image.json').read_text())['stale'])
+        # The registry no longer holds it: refused, nothing built.
+        self.assertNotEqual(self.run_seed(dict(values, ai_sdlc_production_base_keep_digest='sha256:' + '2' * 64)), 0)
+        self.assertIn('the registry no longer serves the installed base', self.output)
+        self.assertEqual((self.scenario['builds'], self.scenario['copies']), ([], []))
 
     def test_production_seed_refuses_before_any_change(self):
         cases = (
@@ -1579,6 +1610,7 @@ class PlaybookGuards(unittest.TestCase):
             (dict(ai_sdlc_production_base_pusher='ai-sdlc-ci/ai-sdlc-delivery-pusher'), 'The base image seed runs on OpenShift'),
             (dict(ai_sdlc_production_base_pusher='no-namespace'), 'Invalid production inputs'),
             (dict(ai_sdlc_production_base_known_digest='sha256:short'), 'Invalid production inputs'),
+            (dict(ai_sdlc_production_base_keep_digest='latest'), 'Invalid production inputs'),
             (dict(ai_sdlc_production_platform='kind', ai_sdlc_production_exposure='nodeport'),
              'The base image seed runs on OpenShift'),
         )

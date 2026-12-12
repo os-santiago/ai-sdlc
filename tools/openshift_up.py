@@ -733,13 +733,23 @@ def production_manifest_variant(config):
     return Path(config['production']['bootstrap']['manifestOutput'])
 
 
-def check_bootstrap_paths(config, path):
-    """The variant's default path and the refusals of paths that down would
-    delete: neither install.projectManifest nor the variant may lie inside
-    the state directory (down removes it, and the next up would miss them)."""
+def default_manifest_output(config, path):
+    """production.bootstrap.manifestOutput, absolute but with its last
+    component unresolved (a symbolic link there stays visible and is
+    refused), defaulting to <file stem>.project-manifest.openshift.json
+    beside the configuration file."""
     bootstrap = config['production']['bootstrap']
     if 'manifestOutput' not in bootstrap:
         bootstrap['manifestOutput'] = str(path.resolve().parent / (path.stem + MANIFEST_SUFFIX))
+
+
+def check_bootstrap_paths(config, path):
+    """Before any change (up only): the refusals of paths that down would
+    delete (neither install.projectManifest nor the variant may lie inside
+    the state directory), of a variant path that is a symbolic link, a
+    directory, in a missing directory, the configuration or a file it names,
+    or an existing file that is not already a variant (up overwrites it)."""
+    bootstrap = config['production']['bootstrap']
     state = install.state_dir(config['cluster']).resolve()
     for name, value in (('install.projectManifest', config['install'].get('projectManifest')),
                         ('production.bootstrap.manifestOutput', bootstrap['manifestOutput'])):
@@ -761,6 +771,22 @@ def check_bootstrap_paths(config, path):
         if value and (output == Path(value) or same_file(output, Path(value))):
             raise ValueError('production.bootstrap.manifestOutput must not be ' + name + ' (' + value + '): up overwrites '
                              'it with the project manifest variant')
+    if output.is_symlink():
+        raise ValueError('production.bootstrap.manifestOutput must not be a symbolic link: ' + str(output))
+    if not output.parent.is_dir():
+        raise ValueError('The directory of production.bootstrap.manifestOutput does not exist: ' + str(output.parent))
+    if output.exists():
+        registry = delivery_registry.select('internal', platform='openshift',
+                                            namespace=installer_identity.production_namespace(config))['registry']
+        try:
+            current = json.loads(output.read_text()) if output.is_file() else None
+        except (OSError, ValueError):
+            current = None
+        if not (isinstance(current, dict) and isinstance(current.get('delivery'), dict)
+                and current['delivery'].get('registry') == registry):
+            raise ValueError('production.bootstrap.manifestOutput exists and is not a project manifest variant of the '
+                             'integrated registry (' + registry + '), which up would overwrite: ' + str(output)
+                             + '; remove it or choose another path')
 
 
 def known_base_image(config):
@@ -844,11 +870,14 @@ def production_bootstrap_vars(config):
     return values
 
 
-def production_bootstrap_argv(config):
-    return ['ansible-playbook', str(PRODUCTION_PLAYBOOK), '-e', json.dumps(production_bootstrap_vars(config), sort_keys=True)]
+def production_bootstrap_argv(config, keep=''):
+    values = production_bootstrap_vars(config)
+    if keep:
+        values['ai_sdlc_production_base_keep_digest'] = keep
+    return ['ansible-playbook', str(PRODUCTION_PLAYBOOK), '-e', json.dumps(values, sort_keys=True)]
 
 
-def production_seed_vars(config, cluster_uid, known_digest=''):
+def production_seed_vars(config, cluster_uid, known_digest='', keep=''):
     """The seed's variables: the role's, the administrator kubeconfig and
     context (the configured ones; the installer has no state copy yet), the
     cluster UID up read, the seeder account and the digest the variant names."""
@@ -858,12 +887,14 @@ def production_seed_vars(config, cluster_uid, known_digest=''):
                   ai_sdlc_production_seed_cluster_uid=cluster_uid, ai_sdlc_production_base_pusher=namespace + '/' + BASE_SEEDER)
     if known_digest:
         values['ai_sdlc_production_base_known_digest'] = known_digest
+    if keep:
+        values['ai_sdlc_production_base_keep_digest'] = keep
     return values
 
 
-def production_seed_argv(config, cluster_uid, known_digest=''):
+def production_seed_argv(config, cluster_uid, known_digest='', keep=''):
     return ['ansible-playbook', str(SEED_PLAYBOOK), '-e',
-            json.dumps(production_seed_vars(config, cluster_uid, known_digest), sort_keys=True)]
+            json.dumps(production_seed_vars(config, cluster_uid, known_digest, keep), sort_keys=True)]
 
 
 def seeder_objects(config, cluster_uid='CLUSTER_UID'):
@@ -871,7 +902,7 @@ def seeder_objects(config, cluster_uid='CLUSTER_UID'):
     order: the ServiceAccount, then its RoleBinding to system:image-builder
     in the production namespace (push and pull of that namespace's image
     streams, nothing else)."""
-    namespace = installer_identity.production_namespace(config)
+    namespace = seed_namespace(config)
     rbac = 'rbac.authorization.k8s.io'
     account = {'apiVersion': 'v1', 'kind': 'ServiceAccount', 'metadata': {'name': BASE_SEEDER, 'namespace': namespace},
                'automountServiceAccountToken': False}
@@ -880,6 +911,12 @@ def seeder_objects(config, cluster_uid='CLUSTER_UID'):
                'subjects': [{'kind': 'ServiceAccount', 'name': BASE_SEEDER, 'namespace': namespace}]}
     return [('serviceaccounts', _owned(account, cluster_uid, config['cluster'])),
             ('rolebindings.' + rbac, _owned(binding, cluster_uid, config['cluster']))]
+
+
+def seed_namespace(config):
+    """The production namespace the seeder lives in, also when the file no
+    longer selects production.bootstrap (down still removes a leftover)."""
+    return config['install'].get('environment', installer_identity.DEFAULT_PRODUCTION_NAMESPACE)
 
 
 def seeder_identity(config):
@@ -928,9 +965,8 @@ def delete_seeder(cluster, config, cluster_uid):
 
 def owned_seeder(cluster, config, cluster_uid):
     """What an interrupted seed left (down removes it): up's seeder objects,
-    in deletion order."""
-    if not seeds_base(config):
-        return []
+    in deletion order. Looked for whatever the file selects now: a seed
+    interrupted before production.bootstrap was removed still leaves them."""
     found = []
     for resource, item in reversed(seeder_objects(config, cluster_uid)):
         meta = item['metadata']
@@ -949,7 +985,7 @@ def read_base_record(config):
     image = record.get('image') if isinstance(record, dict) else None
     if not isinstance(image, str):
         raise ValueError('The base image record ' + str(record_path) + ' names no image')
-    return image
+    return image, record.get('stale') is True
 
 
 def seed_production_base(cluster, config, cluster_uid, bootstrapper=None):
@@ -957,20 +993,20 @@ def seed_production_base(cluster, config, cluster_uid, bootstrapper=None):
     write the variant that names it. Idempotent: the role copies nothing
     while the registry serves the recorded digest (or the digest the
     existing variant names), and the variant is rewritten only when its
-    content changes. A seeded digest that differs from the one the variant
-    names while an installation exists is refused: the installed authority
-    binds the variant, and rotating it requires a reinstall."""
+    content changes. While an installation exists, the digest the variant
+    names is kept (the installed authority binds it): no build, a warning
+    when the current Containerfile would build another base, and a refusal
+    when the registry no longer serves it. Rotation is down, then up. The
+    path checks ran before any change (check_bootstrap_paths, in load)."""
     output = production_manifest_variant(config)
-    if not output.parent.is_dir():
-        raise ValueError('The directory of production.bootstrap.manifestOutput does not exist: ' + str(output.parent))
-    source = source_manifest(config)
-    registry = delivery_registry.select('internal', platform='openshift',
-                                        namespace=installer_identity.production_namespace(config))['registry']
-    if same_file(output, Path(config['install']['projectManifest'])) and (source.get('delivery') or {}).get('registry') != registry:
-        raise ValueError('production.bootstrap.manifestOutput must not replace install.projectManifest, which is not '
-                         'already the integrated registry variant')
+    source_manifest(config)  # Readable (and free of duplicate fields) before any change.
     known = known_base_image(config)
     installed = helm_release(cluster) is not None
+    # An existing installation binds the variant's base: keep that digest
+    # (looked up by digest, not by the current tag) instead of building a
+    # new one the installer would refuse. Rotation is a reinstall (down,
+    # then up), which seeds the current Containerfile.
+    keep = known.rsplit('@', 1)[1] if known is not None and installed else ''
     report = {'identity': seeder_identity(config), 'namespace': ensure_seed_namespace(cluster, config)}
     objects = seeder_objects(config, cluster_uid)
     for resource, item in objects:
@@ -994,18 +1030,36 @@ def seed_production_base(cluster, config, cluster_uid, bootstrapper=None):
 
         cluster.wait('the base image seeder\'s ' + IMAGE_BUILDER + ' binding to take effect', SEED_ACCESS_SECONDS, allowed)
         result = (bootstrapper or run_production_bootstrap)(
-            production_seed_argv(config, cluster_uid, known.rsplit('@', 1)[1] if known else ''))
+            production_seed_argv(config, cluster_uid, known.rsplit('@', 1)[1] if known else '', keep))
         if result.returncode != 0:
             raise ValueError('The base image seed (production-seed.yml) failed (exit %d) before the installer ran; up is '
                              'idempotent: fix the cause above and rerun' % result.returncode)
     finally:
-        report['seeder'] = delete_seeder(cluster, config, cluster_uid)
-    image = read_base_record(config)
-    if known is not None and known != image and installed:
-        raise ValueError('The seeded base image changed: ' + str(output) + ' names ' + known + ', the registry now serves '
-                         + image + '. The installed authority binds the project manifest with the previous base, so '
-                         'rotating it requires a reinstall: ./install.sh openshift down, then up (the production '
-                         'namespace and its images are kept). ' + str(output) + ' is unchanged')
+        # Never instead of the failure (or interruption) being reported: a
+        # failed removal is a warning, a signal during it is deferred.
+        with deferred_signals() as received:
+            try:
+                report['seeder'] = delete_seeder(cluster, config, cluster_uid)
+            except Exception as error:
+                warning = ('cannot remove the base image seeder ' + seed_namespace(config) + '/' + BASE_SEEDER + ' ('
+                           + str(error) + '); down or the next up removes it, and its token expires within 10 minutes')
+                report['seederWarning'] = warning
+                print('WARNING: ' + warning, file=sys.stderr, flush=True)
+        if received:
+            print('WARNING: signal %s received while removing the base image seeder' % ', '.join(str(n) for n in received),
+                  file=sys.stderr, flush=True)
+    if received:
+        _exit_on_signal(received[0], None)
+    image, stale = read_base_record(config)
+    if keep:
+        report['keptBase'] = known
+        if image != known:
+            raise ValueError('The base image seed did not keep the installed base ' + known + ' (record: ' + image + ')')
+        if stale:
+            warning = ('the installed base ' + known + ' is not the current base image (Containerfile.base.j2 or its '
+                       'upstream pin changed): it stays bound; rebuild it with ./install.sh openshift down, then up')
+            report['baseWarning'] = warning
+            print('WARNING: ' + warning, file=sys.stderr, flush=True)
     text = openshift_production_manifest.render(manifest_variant(config, image))
     report.update(baseImage=image, projectManifest=str(output),
                   changed=openshift_production_manifest.write(output, text), installationExisted=installed)
@@ -1027,8 +1081,10 @@ def production_seed_plan_step(config):
                       'the seeded base; outside the state directory, kept by down)',
             'skipsPushWhen': 'the registry serves, under the base tag, the digest of <state>/production/base-image.json '
                              'or, without it, the digest the variant names' + (' (' + known + ')' if known else ''),
-            'refusedWhen': 'the seeded digest differs from the one the variant names while an installation exists: '
-                           'rotating the installed manifest requires down, then up'}
+            'keepsWhen': 'an installation exists and the variant names a base: that digest is kept (checked by digest '
+                         'in the registry, no build), with a warning when the current Containerfile differs; '
+                         'rotating the installed base requires down, then up',
+            'refusedWhen': 'the registry no longer serves the kept digest'}
 
 
 def production_bootstrap_plan(config):
@@ -1051,9 +1107,10 @@ def run_production_bootstrap(argv):
     return run_process_group(argv, cwd=str(PRODUCTION_PLAYBOOK.parent))
 
 
-def production_bootstrap(config, bootstrapper=None):
-    """Run the role after the installer; report the variant it installed."""
-    result = (bootstrapper or run_production_bootstrap)(production_bootstrap_argv(config))
+def production_bootstrap(config, bootstrapper=None, keep=''):
+    """Run the role after the installer (keeping the installed base digest
+    when the seed kept it); report the variant it installed."""
+    result = (bootstrapper or run_production_bootstrap)(production_bootstrap_argv(config, keep))
     if result.returncode != 0:
         raise ValueError('The production bootstrap (production.yml) failed (exit %d); the installation stays in place and '
                          'up is idempotent: fix the cause above and rerun' % result.returncode)
@@ -1069,9 +1126,10 @@ def check_route_ca(config):
         raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
 
 
-def load(path):
+def load(path, action='up'):
     """The validated configuration with every path resolved against the
-    file's directory (and ~ expanded). Credential files are never opened."""
+    file's directory (and ~ expanded). Credential files are never opened.
+    The variant path checks run for up only (down and status never write it)."""
     path = Path(path).expanduser()
     try:
         with path.open('rb') as source:
@@ -1098,8 +1156,13 @@ def load(path):
         resolved['production']['bootstrap']['routeCAFile'] = str(resolve(config['production']['bootstrap']['routeCAFile']))
     if 'bootstrap' in config.get('production', {}):
         if 'manifestOutput' in config['production']['bootstrap']:
-            resolved['production']['bootstrap']['manifestOutput'] = str(resolve(config['production']['bootstrap']['manifestOutput']))
-        check_bootstrap_paths(resolved, path)
+            # Absolute, but the last component is not resolved: a symbolic
+            # link there must stay visible to the refusal below.
+            output = base / Path(config['production']['bootstrap']['manifestOutput']).expanduser()
+            resolved['production']['bootstrap']['manifestOutput'] = str(output.parent.resolve() / output.name)
+        default_manifest_output(resolved, path)
+        if action == 'up':
+            check_bootstrap_paths(resolved, path)
     return resolved
 
 
@@ -2748,6 +2811,9 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         # Last of the bootstrap tier, as the administrator (#1210): the base
         # image, then the variant the installer installs on this very run.
         report['productionSeed'] = seed_production_base(cluster, config, cluster_uid, bootstrapper)
+        for key in ('baseWarning', 'seederWarning'):
+            if key in report['productionSeed']:
+                report.setdefault('warnings', []).append(report['productionSeed'][key])
         install_base = with_project_manifest(config, report['productionSeed']['projectManifest'])
     print(json.dumps({'prerequisites': report}, indent=2), file=sys.stderr, flush=True)
     production_url, link = derived_production_url(cluster, config)
@@ -2767,7 +2833,9 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         report['installedBy'] = record_installed_by(config, cluster_uid, installing_identity(cluster, config, report))
         if 'bootstrap' in config.get('production', {}):
             # The role uses the installer's kubeconfig copy: the same identity.
-            report['productionBootstrap'] = production_bootstrap(config, bootstrapper)
+            kept = (report.get('productionSeed') or {}).get('keptBase')
+            report['productionBootstrap'] = production_bootstrap(config, bootstrapper,
+                                                                 kept.rsplit('@', 1)[1] if kept else '')
 
     if identity_plan is None:
         install_tier(install_base)
@@ -3364,7 +3432,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         raise ValueError('status is read-only; --plan applies to up and down')
     if args.forget_state and (args.plan or args.remove_operators):
         raise ValueError('--forget-state touches no cluster; it takes no --plan or --remove-operators')
-    config = load(args.config)
+    config = load(args.config, args.action)
     if args.action == 'up' and args.plan:
         print(json.dumps(plan_up(config), indent=2))
         return 0

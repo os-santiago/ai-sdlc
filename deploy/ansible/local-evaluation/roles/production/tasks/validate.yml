@@ -44,13 +44,16 @@
       - >-
         ai_sdlc_production_base_known_digest == ''
         or ai_sdlc_production_base_known_digest is match('^sha256:[0-9a-f]{64}$')
+      - >-
+        ai_sdlc_production_base_keep_digest == ''
+        or ai_sdlc_production_base_keep_digest is match('^sha256:[0-9a-f]{64}$')
     fail_msg: >-
       Invalid production inputs: lowercase namespaces, the registry host registry.<namespace>.svc.cluster.local,
       an IPv4 cluster IP, images pinned by digest, owner/name, a full revision (or empty), distinct modules,
       the exposure nodeport or route, a DNS apps domain (or empty) and an absolute CA file path (or empty);
       the platform kind or openshift (openshift: exposure route, a DNS registry endpoint, a RuntimeClass name
       and an absolute project manifest path, each or empty; a pusher token wait of 0 to 600 seconds;
-      the base pusher as namespace/serviceaccount and a known base digest sha256:<64 hex> or empty).
+      the base pusher as namespace/serviceaccount and known and kept base digests sha256:<64 hex> or empty).
     quiet: true
 
 - name: Validate the modules

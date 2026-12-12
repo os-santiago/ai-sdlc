@@ -1940,7 +1940,14 @@ must already name the seeded base image. up therefore splits the role:
    `install.projectManifest` inside the state directory
    (`~/.local/state/ai-sdlc/<cluster>`), which `down` deletes. The
    configuration never names a file there, and the operator never edits it
-   after up.
+   after up. Before any change, up also refuses a `manifestOutput` that is a
+   symbolic link, a directory, in a missing directory, the configuration
+   file, the kubeconfig or another file the configuration names, or an
+   existing file that is not already a variant of the integrated registry.
+   `down` and `status` skip these checks. The default file lands beside the
+   configuration (for `cp examples/openshift-beta.json ocp.json` at the
+   checkout root, `ocp.project-manifest.openshift.json` there); `.gitignore`
+   ignores `*.project-manifest.openshift.json`.
 5. **Installer**, with `--project-manifest` set to that variant, so the
    first install already binds the seeded digest.
 6. **Production role** (`production.yml`) after the installer, with the
@@ -1954,20 +1961,33 @@ Without that record, for example after `down` removed the state directory,
 it tries the digest that the variant names in the same way. `down` keeps the
 production namespace, its images and the variant, so the next up reuses the
 same digest. The variant is rewritten only when its content changes, so
-an unchanged digest installs the same manifest. If the seeded digest
-differs from the one the variant names while an installation exists (a new
-`Containerfile.base.j2` or base image pin, or a registry that lost the tag),
-up stops before the installer. It names both digests, leaves the variant
-unchanged, and says that rotating the installed manifest requires
-`./install.sh openshift down`, then up. `--plan` lists the seed as step
+an unchanged digest installs the same manifest. The script requests the
+seeder's token only when it uses the registry: for the served-digest check
+and again after the build, right before the copy, so a slow first build
+cannot outlive the 10-minute token.
+
+While an installation exists, the installed authority binds the base the
+variant names, so up keeps that digest (`ai_sdlc_production_base_keep_digest`
+for the seed and for the role after the installer). The registry must still
+serve it, looked up by digest rather than by tag. Nothing is built or copied, and the
+variant stays unchanged. If the current `Containerfile.base.j2` or base image
+pin would build another base (its tag does not serve the kept digest), up
+warns that the base is stale. If the registry no longer serves the kept
+digest, up stops before the installer. Rotating the base is the explicit
+reinstall: `./install.sh openshift down`, then up, which seeds the current
+Containerfile because no installation binds a base any more. `--plan` lists the seed as step
 `production-seed` before the installer, with the push identity
 (`identities.baseImagePush`) and the variant the installer installs, then
 the role run after the installer.
 
-Migrating from the earlier two-step flow: point `install.projectManifest`
-back at the source manifest, or at a variant outside the state directory. A
-variant is its own source and converges. An installation whose bound
-manifest differs from the variant up writes still needs one `down` and `up`.
+Migrating from the earlier two-step flow (#1165): point
+`install.projectManifest` back at the source manifest, or at a variant
+outside the state directory. A variant is its own source and converges. An
+existing installation that was installed with the source manifest (the
+placeholder base, before the operator switched to the variant) binds that
+manifest, not the variant up now writes, so it needs one
+`./install.sh openshift down`, then up; the installer refuses it otherwise
+(`Installed authority binds a different project manifest`).
 
 **State: unit-tested only.** The playbook guard tests
 (`tests/test_playbook_guards.py`) run the OpenShift mode against stub
