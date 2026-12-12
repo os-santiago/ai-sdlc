@@ -23,6 +23,13 @@ install.dependencyCacheWarm):
    sealed. A run whose task failed is requested again, at most three runs, as
    the verifier does (#1178).
 
+4. then, within the same wait, fill the repository's Tekton CI cache
+   (ai-sdlc-ci-maven-cache-<digest>) at the same revision with the reviewed
+   maven-dependencies runs (ci_fill, #1192). Generator build_test runs and
+   maven-image read that claim offline, not deps-<key>; on kind the Ansible
+   role fills or restores it, on OpenShift nothing else did, so every
+   build_test of a fresh installation failed with missing managed versions.
+
 A fill that outlasts the wait is not cancelled: it keeps running under its
 own one-hour bound and seals the cache for the first verification. The
 install reports "warming continues in background" with the run's name and
@@ -41,6 +48,7 @@ import tempfile
 import time
 
 import dependency_cache_install as cache
+import tekton_ci_install
 import tekton_ci_run
 
 # The verifier's run bound (podtransport.DependencyCacheRunSeconds); a wait
@@ -48,6 +56,13 @@ import tekton_ci_run
 MIN_SECONDS, MAX_SECONDS = 60, 3600
 # ./install.sh openshift up's default wait (install.dependencyCacheWarm).
 DEFAULT_SECONDS = 1800
+# The Tekton CI cache fill's own wait (--dependency-cache-warm-ci-seconds,
+# install.dependencyCacheWarm.ciSeconds): one or two runs per module, one
+# after the other (about 12 minutes for two browser modules on the beta). 0
+# requests every run without waiting.
+MIN_CI_SECONDS, MAX_CI_SECONDS, DEFAULT_CI_SECONDS = 0, 3600, 3600
+# The pipelines that write the shared CI cache (tekton_ci_install.PIPELINES).
+CI_WRITERS = ('ai-sdlc-maven-dependencies', 'ai-sdlc-maven-dependencies-browser')
 PIPELINE = 'ai-sdlc-maven-dependency-cache'
 SEALER_ACCOUNT = 'ai-sdlc-ci-cache-sealer'
 RUN_SECONDS = 3600
@@ -58,6 +73,14 @@ POLL_SECONDS = 10
 ATTEMPTS = 3
 FETCH_SECONDS = 600
 RUN_NAME = re.compile(r'deps-cache-[a-f0-9]{32}-[a-f0-9]{6}')
+# The Tekton CI cache fill (#1192): the maven-dependencies runs
+# tools/tekton_ci_run.py renders, with the delivery controller's refresh
+# resolution (deliveryflow.resolutionNoTests).
+CI_RESOLUTION = 'no-tests'
+CI_RUN_NAME = re.compile(r'maven-dependencies(-browser)?-[a-f0-9]{12}-[a-f0-9]{6}')
+CI_MANUAL = ('fill the cache with python3 tools/tekton_ci_run.py maven-dependencies --resolution no-tests for each tekton.modules '
+             'entry (docs/operations/dependency-cache.md#warm-at-install); until then generator build_test runs find '
+             'no dependencies')
 # podtransport.cacheRepository: the repository the verifier's runs name.
 REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
 # Every kubectl request is bounded, on the API server and as a process.
@@ -78,16 +101,23 @@ def parse(args, dependency_cache_auto):
     install does not warm the cache. Checked before any effect."""
     seconds = getattr(args, 'dependency_cache_warm_seconds', None)
     required = getattr(args, 'dependency_cache_warm_required', None)
+    ci_seconds = getattr(args, 'dependency_cache_warm_ci_seconds', None)
     if seconds is None:
         if required:
             raise ValueError('--dependency-cache-warm-required requires --dependency-cache-warm-seconds')
+        if ci_seconds is not None:
+            raise ValueError('--dependency-cache-warm-ci-seconds requires --dependency-cache-warm-seconds')
         return None
     if not dependency_cache_auto:
         raise ValueError('--dependency-cache-warm-seconds requires --dependency-cache-auto: the warm fill is the run the '
                          'verifier would request')
     if type(seconds) is not int or not MIN_SECONDS <= seconds <= MAX_SECONDS:
         raise ValueError('--dependency-cache-warm-seconds takes %d to %d seconds' % (MIN_SECONDS, MAX_SECONDS))
-    return {'seconds': seconds, 'required': bool(required)}
+    if ci_seconds is None:
+        ci_seconds = DEFAULT_CI_SECONDS
+    if type(ci_seconds) is not int or not MIN_CI_SECONDS <= ci_seconds <= MAX_CI_SECONDS:
+        raise ValueError('--dependency-cache-warm-ci-seconds takes %d to %d seconds' % (MIN_CI_SECONDS, MAX_CI_SECONDS))
+    return {'seconds': seconds, 'required': bool(required), 'ciSeconds': ci_seconds}
 
 
 def plan(options, manifest):
@@ -96,6 +126,11 @@ def plan(options, manifest):
             'revision': 'the head of ' + str(manifest.get('repository')) + ' ' + str(manifest.get('baseBranch', 'main'))
                         + ' (anonymous shallow fetch)',
             'run': PIPELINE + ' (the run the verifier requests), unless deps-<key> is already sealed',
+            'ciCache': 'then ai-sdlc-maven-dependencies (no-tests) per tekton.modules entry at the same revision into '
+                       'the repository\'s Tekton CI cache, which generator build_test runs read, unless an earlier '
+                       'run of the revision into that claim succeeded; waits up to %d s, then requests the remaining '
+                       'runs without waiting (rerun the install when the report is not filled)'
+                       % options.get('ciSeconds', DEFAULT_CI_SECONDS),
             'onTimeout': 'fail the install' if options['required'] else
                          'report the run name; warming continues in background'}
 
@@ -192,6 +227,14 @@ class Cluster:
         document = json.loads(result.stdout) if (result.stdout or '').strip() else None
         return document if name else (document or {}).get('items', [])
 
+    def list(self, resource, namespace, selector):
+        """The items of the namespace's list that match a label selector."""
+        result = self.run(self.kubectl + ['get', resource, '-n', namespace, '-l', selector, '-o', 'json'],
+                          capture_output=True, check=False, timeout=KUBECTL_SECONDS)
+        if result.returncode != 0:
+            raise ValueError('cannot list %s in %s' % (resource, namespace))
+        return (json.loads(result.stdout) if (result.stdout or '').strip() else {}).get('items', [])
+
     def create(self, item):
         result = self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item), capture_output=True, check=False,
                           timeout=KUBECTL_SECONDS)
@@ -248,12 +291,25 @@ def request(cluster, key, manifest, revision, settings, platform, workspace_clas
 
 def warm(run, kubectl, manifest, settings, options, platform='kind', workspace_class='', git=subprocess.run,
          sleep=time.sleep, clock=time.monotonic):
-    """Request the first fill of the base cache and wait for its seal, at most
-    options['seconds']. Returns the report; never raises for a slow or failed
-    fill (the caller applies options['required'])."""
-    report = {'seconds': options['seconds']}
+    """Request the first fill of the base cache and wait for its seal, then
+    fill the repository's Tekton CI cache at the same revision (ci_fill),
+    within options['seconds'] and then options['ciSeconds']. Returns the report; never raises for a slow or
+    failed fill (the caller applies options['required'], to the seal only)."""
     # The fetch counts within the wait.
     deadline = clock() + options['seconds']
+    report = seal(run, kubectl, manifest, settings, options, deadline, platform, workspace_class, git, sleep, clock)
+    if 'revision' in report:
+        # Its own wait: the seal alone can use most of options['seconds'].
+        report['ciCache'] = ci_fill(Cluster(run, kubectl), manifest, report['revision'],
+                                    clock() + options.get('ciSeconds', DEFAULT_CI_SECONDS), platform, workspace_class,
+                                    sleep, clock)
+    return report
+
+
+def seal(run, kubectl, manifest, settings, options, deadline, platform, workspace_class, git, sleep, clock):
+    """The verifier cache half of warm: deps-<key> sealed in the verifier
+    namespace."""
+    report = {'seconds': options['seconds']}
     directory = tempfile.mkdtemp(prefix='ai-sdlc-warm-')
     try:
         try:
@@ -308,6 +364,154 @@ def warm(run, kubectl, manifest, settings, options, platform='kind', workspace_c
                     else 'kubectl failed (' + type(error).__name__ + ')', **({'runs': runs} if runs else {}))
 
 
+def ci_runs(manifest, revision, platform='kind', workspace_class=''):
+    """The runs that fill the repository's Tekton CI cache at revision: for
+    each tekton.modules entry in name order, the maven-dependencies run
+    tools/tekton_ci_run.py renders (no-tests, the shared cache in its nested
+    layout, no mirror URL so the installed Task's repository-manager settings
+    apply), then its -browser variant for a browser module (render_runs'
+    order). Each is named from the revision so a rerun finds it."""
+    runs = []
+    for module in modules(manifest):
+        for browser in (False, True) if module['browser'] else (False,):
+            item = tekton_ci_run.for_platform(tekton_ci_run.maven_dependencies(
+                manifest['repository'], revision, module['name'], module['services'], module['mavenArgs'],
+                browser=browser, resolution=CI_RESOLUTION), platform)
+            meta = item['metadata']
+            meta['name'] = meta.pop('generateName') + revision[:12] + '-' + secrets.token_hex(3)
+            if not CI_RUN_NAME.fullmatch(meta['name']):
+                raise ValueError('Invalid CI cache fill run name')
+            if workspace_class:
+                item['spec']['workspaces'][0]['volumeClaimTemplate']['spec']['storageClassName'] = workspace_class
+            runs.append(item)
+    return runs
+
+
+def claim_of(run):
+    """The claim bound as a PipelineRun's maven-cache workspace, or ''."""
+    for workspace in ((run.get('spec') or {}).get('workspaces') or []):
+        if workspace.get('name') == 'maven-cache':
+            return (workspace.get('persistentVolumeClaim') or {}).get('claimName', '')
+    return ''
+
+
+def finished(run):
+    """'succeeded', 'failed' or 'pending' from a PipelineRun's status."""
+    for condition in (run.get('status') or {}).get('conditions') or []:
+        if condition.get('type') == 'Succeeded' and condition.get('status') in ('True', 'False'):
+            return 'succeeded' if condition['status'] == 'True' else 'failed'
+    return 'pending'
+
+
+def ci_previous(cluster, item, claim, since):
+    """(name, state) of an earlier run of the same pipeline, repository,
+    revision and module into the same CI claim (a rerun of the install),
+    preferring one that succeeded, then one still pending; None when there is
+    none to reuse. A run into another claim (the verifier's deps-<key> work
+    claim) or one that succeeded before the claim existed (a claim deleted
+    and recreated since) filled nothing this claim holds."""
+    labels, annotations = item['metadata']['labels'], item['metadata']['annotations']
+    selector = ','.join(k + '=' + labels[k] for k in ('ai-sdlc.io/pipeline', 'ai-sdlc.io/repository',
+                                                        'ai-sdlc.io/revision', 'ai-sdlc.io/target'))
+    found = {}
+    for previous in cluster.list('pipelinerun.tekton.dev', cache.CI_NAMESPACE, selector):
+        meta = previous.get('metadata') or {}
+        theirs = meta.get('annotations') or {}
+        if meta.get('deletionTimestamp') or claim_of(previous) != claim or \
+                (previous.get('spec') or {}).get('pipelineRef', {}).get('name') != item['spec']['pipelineRef']['name'] or \
+                any(theirs.get(k) != annotations[k] for k in ('ai-sdlc.io/repository', 'ai-sdlc.io/target')):
+            continue
+        state = finished(previous)
+        if state == 'succeeded' and since and (meta.get('creationTimestamp') or '') < since:
+            continue
+        found.setdefault(state, meta.get('name', ''))
+    for state in ('succeeded', 'pending'):
+        if found.get(state):
+            return found[state], state
+    return None
+
+
+def other_writers(cluster, claim, own):
+    """Unfinished maven-dependencies runs bound to the CI claim that this fill
+    did not create or adopt (an operator's tekton_ci_run.py fill, the delivery
+    controller's refresh)."""
+    return sorted((run.get('metadata') or {}).get('name', '')
+                  for run in cluster.get('pipelinerun.tekton.dev', None, cache.CI_NAMESPACE)
+                  if (run.get('spec') or {}).get('pipelineRef', {}).get('name') in CI_WRITERS
+                  and claim_of(run) == claim and (run.get('metadata') or {}).get('name') not in own
+                  and not (run.get('metadata') or {}).get('deletionTimestamp') and finished(run) == 'pending')
+
+
+def ci_fill(cluster, manifest, revision, deadline, platform='kind', workspace_class='', sleep=time.sleep,
+            clock=time.monotonic):
+    """Fill the repository's Tekton CI cache (tekton_ci_install.cache_claim)
+    at the base revision, one run after the other, waiting until deadline
+    (#1192).
+
+    Generator build_test runs (tektontasks.Request.PipelineRun) and
+    maven-image read that claim offline; the verifier's sealed deps-<key>
+    lives in another namespace and serves only verification. On kind the
+    Ansible role fills or restores the CI cache; nothing else does at install
+    time, so without this every build_test of a fresh installation fails
+    with missing managed versions.
+
+    Before each run it waits for other unfinished writers of the claim, so
+    two Maven processes never write it at once. Once the wait ends it stops
+    waiting and requests every remaining run at once: the CI namespace's
+    one-pod fetch quota runs their pods one at a time, and nothing is
+    cancelled. Never raises."""
+    claim = tekton_ci_install.cache_claim(str(manifest.get('repository', '')).lower())
+    report = {'claim': cache.CI_NAMESPACE + '/' + claim}
+    runs, reused, failed, pending = [], [], [], []
+    waiting = True
+    try:
+        current = cluster.get('pvc', claim, cache.CI_NAMESPACE)
+        if not current:
+            return dict(report, state='skipped', reason='the installation has no Tekton CI cache claim')
+        since = (current.get('metadata') or {}).get('creationTimestamp') or ''
+        for item in ci_runs(manifest, revision, platform, workspace_class):
+            previous = ci_previous(cluster, item, claim, since)
+            if previous and previous[1] == 'succeeded':
+                reused.append(previous[0])
+                continue
+            if previous:
+                name = previous[0]
+            else:
+                while waiting and other_writers(cluster, claim, runs):
+                    if clock() >= deadline:
+                        waiting = False
+                    else:
+                        sleep(POLL_SECONDS)
+                name = item['metadata']['name']
+                cluster.create(item)
+            runs.append(name)
+            while waiting:
+                state, reason = run_state(cluster, name)
+                if state == 'succeeded':
+                    break
+                if state == 'failed':
+                    failed.append(name + (' (' + reason + ')' if reason else ''))
+                    break
+                if clock() >= deadline:
+                    waiting = False
+                    break
+                sleep(POLL_SECONDS)
+            if not waiting:
+                pending.append(name)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        return dict(report, state='failed', reason=str(error) if isinstance(error, ValueError)
+                    else 'kubectl failed (' + type(error).__name__ + ')',
+                    **{k: v for k, v in (('runs', runs), ('pending', pending)) if v}, note=CI_MANUAL)
+    extra = {k: v for k, v in (('runs', runs), ('reused', reused), ('pending', pending)) if v}
+    if failed:
+        return dict(report, state='failed', failed=failed, note=CI_MANUAL, **extra)
+    if pending:
+        return dict(report, state='pending', note='the wait ended; PipelineRuns ' + ', '.join(
+            cache.CI_NAMESPACE + '/' + name for name in pending) + ' keep running one pod at a time; rerun the '
+            'install to confirm the fill (it reuses them), or ' + CI_MANUAL, **extra)
+    return dict(report, state='filled', **extra)
+
+
 def after_install(run, kubectl, manifest, auto_values, options, platform='kind', storage_class=None, out=None, **kwargs):
     """./install.sh local's last step with --dependency-cache-warm-seconds:
     the warm fill with the installation's claim settings (the chart's
@@ -320,6 +524,10 @@ def after_install(run, kubectl, manifest, auto_values, options, platform='kind',
     detail = report.get('note') or report.get('reason')
     print('Dependency cache warm: ' + report['state'] + (' (' + detail + ')' if detail else ''),
           file=out or sys.stderr)
+    if 'ciCache' in report:
+        ci = report['ciCache']
+        detail = ci.get('note') or ci.get('reason')
+        print('Tekton CI cache fill: ' + ci['state'] + (' (' + detail + ')' if detail else ''), file=out or sys.stderr)
     return report
 
 

@@ -130,14 +130,20 @@ each is omitted from the installer's argv when absent:
   issue finds a sealed cache. Without this, the first verification requests
   the fill itself, and the fill can take longer than that verification waits
   (`dependencies-unavailable`). `dependencyCacheWarm` configures it:
-  `{"enabled": true, "seconds": 1800, "required": false}` are the defaults.
+  `{"enabled": true, "seconds": 1800, "required": false, "ciSeconds": 3600}` are the defaults.
   `seconds` (60-3600) passes `--dependency-cache-warm-seconds`, and
   `required: true` passes `--dependency-cache-warm-required`. With
   `enabled: false`, nothing is passed and the first verification requests
   the fill. A fill that takes longer than `seconds` keeps running, and up
   still succeeds. The installer's report (`dependencyCacheWarm`) names the
   PipelineRun and says that warming continues in background, unless
-  `required` is set, in which case up fails. See
+  `required` is set, in which case up fails. Then, with its own wait
+  (`ciSeconds`, 0-3600, default 3600, `--dependency-cache-warm-ci-seconds`),
+  it fills the repository's Tekton CI cache at that revision with the
+  reviewed `maven-dependencies` runs. Generator `build_test` tool runs read
+  that cache offline (#1192). When the wait ends, it requests the runs that
+  remain without waiting for them. If the report's `ciCache.state` is not
+  `filled`, rerun up. See
   [dependency-cache.md](dependency-cache.md#warm-at-install).
 - `generationToolCalls` (1-8) and `generationToolSeconds` (120-900) pass the
   generator tool budget ([candidate-runtime.md](candidate-runtime.md#generator-tools)).
