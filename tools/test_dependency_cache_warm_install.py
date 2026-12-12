@@ -13,6 +13,7 @@ import unittest.mock
 
 import dependency_cache_install as cache
 import dependency_cache_warm_install as warm
+import tekton_ci_install
 
 GOLDEN = Path(__file__).resolve().parent.parent / 'runtime/k8s/internal/podtransport/testdata/dependency-cache-run.json'
 IMAGE = 'quay.io/example/maven@sha256:' + 'a' * 64
@@ -24,6 +25,7 @@ MANIFEST = {'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'b
                                    'rest-heroes': {'services': ['none']}}}}
 SETTINGS = {'storageSize': '8Gi', 'storageClass': '', 'accessMode': 'ReadWriteOnce'}
 KUBECTL = ['kubectl', '--kubeconfig', 'k', '--context', 'c']
+CI_CLAIM = tekton_ci_install.cache_claim('example/service')
 
 
 def completed(stdout='', returncode=0, stderr=''):
@@ -73,9 +75,9 @@ class FakeCluster:
     run's states are scripted: a list of (state, reason, seals) consumed one
     per read; the last one repeats."""
 
-    def __init__(self, sealed=False, scripts=None, refuse=None):
-        self.sealed, self.scripts, self.refuse = sealed, list(scripts or []), refuse
-        self.calls, self.created, self.runs = [], [], {}
+    def __init__(self, sealed=False, scripts=None, refuse=None, ci_claim=False):
+        self.sealed, self.scripts, self.refuse, self.ci_claim = sealed, list(scripts or []), refuse, ci_claim
+        self.calls, self.created, self.runs, self.items = [], [], {}, {}
         self.now = 0.0
 
     def sleep(self, seconds):
@@ -103,17 +105,26 @@ class FakeCluster:
             if self.refuse:
                 return completed('', 1, 'Error from server (Forbidden): ' + self.refuse)
             self.created.append(item)
+            self.items[item['metadata']['name']] = item
             self.runs[item['metadata']['name']] = self.scripts.pop(0) if self.scripts else [('pending', '', False)]
             return completed()
         assert args[0] == 'get', args
         resource, name = args[1], args[2]
+        if resource == 'pvc' and args[4] == cache.CI_NAMESPACE:
+            assert name == CI_CLAIM, name
+            return completed(json.dumps({'metadata': {'name': name}}) if self.ci_claim else '')
         if resource == 'pvc':
             assert args[4] == cache.VERIFIER_NAMESPACE and name == 'deps-' + KEY
             return completed(json.dumps(self.claim()) if self.sealed else '')
         if resource == 'pipelinerun.tekton.dev' and name == '-n':
             items = [json.loads(self(KUBECTL + ['--request-timeout', '30s', 'get', resource, run, '-n', cache.CI_NAMESPACE],
                                      timeout=warm.KUBECTL_SECONDS).stdout) for run in self.runs]
-            return completed(json.dumps({'items': items + getattr(self, 'others', [])}))
+            items += getattr(self, 'others', [])
+            if '-l' in args:
+                wanted = dict(pair.split('=') for pair in args[args.index('-l') + 1].split(','))
+                items = [i for i in items if all((i['metadata'].get('labels') or {}).get(k) == v
+                                                 for k, v in wanted.items())]
+            return completed(json.dumps({'items': items}))
         assert resource == 'pipelinerun.tekton.dev' and args[4] == cache.CI_NAMESPACE
         script = self.runs.get(name)
         if script is None:
@@ -122,7 +133,9 @@ class FakeCluster:
         if seals:
             self.sealed = True
         status = {'pending': None, 'succeeded': 'True', 'failed': 'False'}[state]
-        item = {'metadata': {'name': name}, 'status': {'conditions': [] if status is None else [
+        meta = self.items.get(name, {}).get('metadata', {})
+        item = {'metadata': {'name': name, 'labels': meta.get('labels', {}), 'annotations': meta.get('annotations', {})},
+                'status': {'conditions': [] if status is None else [
             {'type': 'Succeeded', 'status': status, 'reason': reason}]}}
         return completed(json.dumps(item))
 
@@ -344,7 +357,10 @@ class InstallStepTests(unittest.TestCase):
         spec = fake.created[0]['spec']
         self.assertEqual(spec['workspaces'][0]['volumeClaimTemplate']['spec']['storageClassName'], 'gp3-csi')
         self.assertNotIn('fsGroup', spec['taskRunTemplate']['podTemplate']['securityContext'])
-        self.assertEqual(out.getvalue(), 'Dependency cache warm: sealed\n')
+        self.assertEqual(out.getvalue(), 'Dependency cache warm: sealed\n'
+                                         'Tekton CI cache fill: skipped (the installation has no Tekton CI cache claim)\n')
+        self.assertEqual(report['ciCache'], {'claim': cache.CI_NAMESPACE + '/' + CI_CLAIM, 'state': 'skipped',
+                                             'reason': 'the installation has no Tekton CI cache claim'})
 
     def test_a_slow_fill_fails_the_install_only_when_required(self):
         report = {'state': 'warming', 'note': 'warming continues in background: PipelineRun ai-sdlc-ci/deps-cache-x'}
@@ -352,6 +368,107 @@ class InstallStepTests(unittest.TestCase):
         warm.require({'seconds': 600, 'required': True}, {'state': 'sealed'})
         with self.assertRaisesRegex(ValueError, r'within 600 s \(warming: .*deps-cache-x\).*required'):
             warm.require({'seconds': 600, 'required': True}, report)
+
+
+BROWSER_MANIFEST = dict(MANIFEST, tekton={'modules': dict(MANIFEST['tekton']['modules'], **{
+    'ui-super-heroes': {'services': ['none'], 'browser': True}})})
+
+
+def succeeded(n):
+    return [[('succeeded', 'Succeeded', False)] for _ in range(n)]
+
+
+class CiFillTests(unittest.TestCase):
+    """#1192: the repository's Tekton CI cache, which generator build_test
+    runs read offline, is filled at the warmed revision."""
+
+    def test_each_module_is_filled_after_the_seal_in_order(self):
+        fake = FakeCluster(ci_claim=True, scripts=[[('succeeded', 'Succeeded', True)]] + succeeded(4))
+        report = warm.warm(fake, KUBECTL, BROWSER_MANIFEST, SETTINGS, {'seconds': 600, 'required': False},
+                           platform='openshift', workspace_class='rbd', git=FakeGit(), sleep=fake.sleep,
+                           clock=fake.clock)
+        self.assertEqual(report['state'], 'sealed')
+        ci = report['ciCache']
+        self.assertEqual((ci['state'], ci['claim']), ('filled', cache.CI_NAMESPACE + '/' + CI_CLAIM))
+        runs = fake.created[1:]
+        self.assertEqual(ci['runs'], [r['metadata']['name'] for r in runs])
+        self.assertEqual([(r['spec']['pipelineRef']['name'], r['metadata']['annotations']['ai-sdlc.io/target'])
+                          for r in runs],
+                         [('ai-sdlc-maven-dependencies', 'rest-heroes'), ('ai-sdlc-maven-dependencies', 'rest-villains'),
+                          ('ai-sdlc-maven-dependencies', 'ui-super-heroes'),
+                          ('ai-sdlc-maven-dependencies-browser', 'ui-super-heroes')])
+        for run in runs:
+            self.assertTrue(warm.CI_RUN_NAME.fullmatch(run['metadata']['name']))
+            self.assertNotIn('generateName', run['metadata'])
+            params = {p['name']: p['value'] for p in run['spec']['params']}
+            self.assertEqual((params['revision'], params['resolution'], params['cache-layout'], params['maven-mirror-url']),
+                             (REVISION, 'no-tests', 'nested', ''))
+            workspaces = {w['name']: w for w in run['spec']['workspaces']}
+            self.assertEqual(workspaces['maven-cache']['persistentVolumeClaim'], {'claimName': CI_CLAIM})
+            self.assertEqual(workspaces['source']['volumeClaimTemplate']['spec']['storageClassName'], 'rbd')
+            self.assertNotIn('runAsUser', run['spec']['taskRunTemplate']['podTemplate']['securityContext'])
+            self.assertEqual(run['spec']['taskRunTemplate']['serviceAccountName'], 'ai-sdlc-ci-runner')
+        villains = {p['name']: p['value'] for p in runs[1]['spec']['params']}
+        self.assertEqual((villains['services'], villains['maven-args']), ('postgres', ['-Dtest=!*IT']))
+
+    def test_an_already_sealed_cache_still_fills_the_ci_cache(self):
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        report = run_warm(fake)
+        self.assertEqual((report['state'], report['ciCache']['state']), ('sealed', 'filled'))
+        self.assertEqual(len(fake.created), 2)
+
+    def test_a_rerun_reuses_succeeded_and_pending_runs_of_the_revision(self):
+        first = FakeCluster(sealed=True, ci_claim=True, scripts=succeeded(2))
+        run_warm(first)
+        done, pending = first.created
+        fake = FakeCluster(sealed=True, ci_claim=True)
+        fake.items = {r['metadata']['name']: r for r in (done, pending)}
+        fake.runs = {done['metadata']['name']: [('succeeded', 'Succeeded', False)],
+                     pending['metadata']['name']: [('pending', '', False)] * 2 + [('succeeded', 'Succeeded', False)]}
+        report = run_warm(fake)
+        self.assertEqual(fake.mutations(), [])
+        self.assertEqual(report['ciCache'], {'claim': cache.CI_NAMESPACE + '/' + CI_CLAIM, 'state': 'filled',
+                                             'runs': [pending['metadata']['name']],
+                                             'reused': [done['metadata']['name']]})
+
+    def test_a_failed_module_does_not_stop_the_others(self):
+        fake = FakeCluster(sealed=True, ci_claim=True, scripts=[[('failed', 'Failed', False)]] + succeeded(1))
+        ci = run_warm(fake)['ciCache']
+        self.assertEqual(ci['state'], 'failed')
+        self.assertEqual(len(ci['runs']), 2)
+        self.assertEqual(ci['failed'], [ci['runs'][0] + ' (Failed)'])
+        self.assertIn('tekton_ci_run.py maven-dependencies', ci['note'])
+
+    def test_the_wait_bounds_the_fill_and_never_cancels(self):
+        fake = FakeCluster(sealed=True, ci_claim=True)
+        ci = run_warm(fake, seconds=120)['ciCache']
+        self.assertEqual(ci['state'], 'filling')
+        self.assertIn(ci['runs'][0] + ' keeps running', ci['note'])
+        self.assertEqual([c[0] for c in fake.mutations()], ['create'])
+        self.assertLessEqual(fake.now, 120 + warm.POLL_SECONDS)
+
+    def test_a_slow_seal_leaves_no_time_and_requests_nothing(self):
+        fake = FakeCluster(ci_claim=True)
+        report = run_warm(fake, seconds=120)
+        self.assertEqual((report['state'], report['ciCache']['state']), ('warming', 'incomplete'))
+        self.assertEqual(len(fake.created), 1)
+        self.assertIn('rest-heroes', report['ciCache']['note'])
+
+    def test_a_refused_fill_is_reported_not_raised(self):
+        fake = FakeCluster(sealed=True, ci_claim=True, refuse='only cluster administrators')
+        ci = run_warm(fake)['ciCache']
+        self.assertEqual(ci['state'], 'failed')
+        self.assertIn('only cluster administrators', ci['reason'])
+
+    def test_no_revision_no_fill(self):
+        fake = FakeCluster(ci_claim=True)
+        report = run_warm(fake, FakeGit(fail='fetch'))
+        self.assertEqual(report['state'], 'skipped')
+        self.assertNotIn('ciCache', report)
+        self.assertEqual(fake.calls, [])
+
+    def test_plan_names_the_ci_fill(self):
+        self.assertIn('Tekton CI cache', warm.plan({'seconds': 600, 'required': False}, MANIFEST)['ciCache'])
 
 
 if __name__ == '__main__':

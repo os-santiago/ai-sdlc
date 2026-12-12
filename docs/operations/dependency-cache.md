@@ -566,6 +566,25 @@ completed:
    same key, which alone can seal the cache. The wait continues while that
    run is unfinished. Every kubectl request is bounded (30 seconds on the
    API server, 60 seconds as a process).
+4. Then, within the same wait, it fills the repository's **Tekton CI
+   cache** (`ai-sdlc-ci/ai-sdlc-ci-maven-cache-<digest>`) at the same
+   revision (issue [#1192](https://github.com/os-santiago/ai-sdlc/issues/1192)).
+   Generator `build_test` tool runs and `maven-image` read that claim
+   offline, not `deps-<key>`. On kind the Ansible role restores or fills it
+   (`ai_sdlc_tekton_cache_backup`, `ai_sdlc_tekton_cache_fill`). Before this
+   step, nothing filled it on OpenShift, so every `build_test` of a fresh
+   installation stopped with missing managed versions (`missingDependencies`,
+   `Non-resolvable import POM`). For each `tekton.modules` entry, in name
+   order, it creates the reviewed `ai-sdlc-maven-dependencies` run that
+   `tools/tekton_ci_run.py maven-dependencies --resolution no-tests` renders.
+   For a browser module it then creates the `-browser` run. The mirror URL
+   stays empty, so the installed Task's repository-manager settings apply.
+   It runs these one after the other. An earlier run of the same pipeline,
+   revision and module that succeeded is reused, and one still running is
+   awaited, so a rerun does not fill the cache again. A run that fails does
+   not stop the other modules. When the wait ends, the current run keeps
+   running and the remaining modules are not requested. Nothing is done
+   without the CI cache claim (`--tekton-ci`).
 
 The report's `dependencyCacheWarm` entry, in `installation.json` and on
 stdout, has a `state` and one line on stderr:
@@ -577,6 +596,16 @@ stdout, has a `state` and one line on stderr:
 | `unknown` | the run gave way to an older run of the key that was still running when the wait ended. That run may seal the cache; otherwise the first verification requests a new fill |
 | `failed` | the runs failed (including an older run the warm run gave way to, which ended without sealing), the request was refused, or kubectl failed. The first verification requests a new fill |
 | `skipped` | the base revision or its key could not be computed (for example a private repository, which the anonymous fetch cannot read, or a command that selects Maven reactor projects) |
+
+`dependencyCacheWarm.ciCache` reports step 4, with a second stderr line
+(`Tekton CI cache fill: <state>`). Its `state` is `filled` (its `runs`
+succeeded and the `reused` earlier runs had succeeded), `filling` (the wait
+ended while a run was still running, and that run keeps running), `incomplete`
+(the wait ended before a module was requested), `failed` (`failed` lists the
+runs, or `reason` gives the refusal or kubectl error), or `skipped` (no CI
+cache claim). Otherwise, its note gives the manual fill command. The entry is
+absent when the base revision could not be read. `--dependency-cache-warm-required`
+applies to the seal only.
 
 Only `--dependency-cache-warm-required` turns a state other than `sealed`
 into a failed install, and only after the installation is recorded. The

@@ -137,7 +137,10 @@ each is omitted from the installer's argv when absent:
   the fill. A fill that takes longer than `seconds` keeps running, and up
   still succeeds. The installer's report (`dependencyCacheWarm`) names the
   PipelineRun and says that warming continues in background, unless
-  `required` is set, in which case up fails. See
+  `required` is set, in which case up fails. In the same wait, it then fills
+  the repository's Tekton CI cache at that revision with the reviewed
+  `maven-dependencies` runs. Generator `build_test` tool runs read that
+  cache offline (#1192). See
   [dependency-cache.md](dependency-cache.md#warm-at-install).
 - `generationToolCalls` (1-8) and `generationToolSeconds` (120-900) pass the
   generator tool budget ([candidate-runtime.md](candidate-runtime.md#generator-tools)).

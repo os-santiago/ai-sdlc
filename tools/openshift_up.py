@@ -1013,7 +1013,8 @@ def plan_up(config):
             'verifier would request) and waits up to the seconds for its seal; '
             + ('the install fails when it is not sealed by then' if warm['required'] else
                'a slower fill continues in background (the report names the PipelineRun)')
-            + ' (install.dependencyCacheWarm)'))
+            + '; then, in the same wait, it fills the repository\'s Tekton CI cache, which generator build_test '
+            'runs read, at that revision (install.dependencyCacheWarm)'))
     steps.append(installer_step)
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
             'offline': True, 'files': local_files(config), 'steps': steps,
