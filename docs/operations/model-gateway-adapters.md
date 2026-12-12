@@ -881,8 +881,7 @@ again after a [transient failure](#transient-upstream-failures): its event
 then merges both attempts' guard retries.
 
 When the [rewrite guard](#rewrite-guard) refused an answer and retried, the
-event carries `"rewriteRetries": 1`, also on
-a failure of the retry. When a
+event carries `"rewriteRetries": 1`, also on a failure of the retry. When a
 refused rewrite was returned unchanged, it carries `"rewritePassed": 1`: the
 retry rewrote again, the retry failed after a complete first answer, or no
 retry fitted. Both are absent otherwise. They are counts only, never paths or

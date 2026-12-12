@@ -98,13 +98,12 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     """One bounded event per completion: outcome, duration, the call budget,
     token counts, how many edit_file patches had their hunk counts repaired,
     when the degenerate-output guard fired, how many retries it spent
-    (``degenerateRetries``, summed over the call's attempts, so 0-2),
-    whether the rewrite guard retried a
+    (``degenerateRetries``, 0 or 1), whether the rewrite guard retried a
     refused whole-file rewrite (``rewriteRetries``) or passed one through
     (``rewritePassed``), the same for a refused copy into a new file
     (``copyRetries``, ``copyPassed``) and a refused destructive edit_file
-    (``deleteRetries``, ``deletePassed``) — the retries are summed over both
-    attempts (present as 1 or 2), the passed flags only as 1 — and, when the installation
+    (``deleteRetries``, ``deletePassed``), each present only as 1, and, when the
+    installation
     narrows the tools, how many tool definitions the model did not see
     (``toolsWithheld``). A call attempted once more after a transient upstream
     failure records ``"retried": 1`` and the first attempt's bounded class
