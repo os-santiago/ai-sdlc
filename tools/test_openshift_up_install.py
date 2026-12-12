@@ -2847,6 +2847,24 @@ class InstallerIdentityTests(Base):
                     up.validate(dict(base, installerIdentity=value))
         with self.assertRaisesRegex(ValueError, 'tokenSeconds applies to mode serviceaccount only'):
             up.validate(dict(base, installerIdentity={'mode': 'kubeconfig', 'tokenSeconds': 600}))
+        # The schema says the same, so an editor never accepts what up refuses.
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(dict(base, installerIdentity={'mode': 'kubeconfig', 'tokenSeconds': 600}), schema)
+        jsonschema.validate(dict(base, installerIdentity={'tokenSeconds': 600}), schema)
+
+    def test_the_state_copy_cannot_be_the_configured_kubeconfig(self):
+        """The installer overwrites its state copy with the session's
+        kubeconfig; restoring it from itself would lose the administrator's."""
+        state = install.state_dir('ai-sdlc-beta')
+        state.mkdir(parents=True, exist_ok=True)
+        (state / 'kubeconfig').write_text('admin\n')
+        fake = FakeCluster(pipelines_ready=True)
+        with self.assertRaisesRegex(ValueError, 'kubeconfig is the installer\'s own state copy'):
+            self.main(['up', '--config', str(self.write(kubeconfig=str(state / 'kubeconfig')))], fake)
+        self.assertEqual(fake.mutations, [])
+        self.assertEqual((state / 'kubeconfig').read_text(), 'admin\n')
+        # kubeconfig mode never overwrites it with a session: allowed as before.
+        up.require_files(up.load(self.write(kubeconfig=str(state / 'kubeconfig'), installerIdentity={'mode': 'kubeconfig'})))
 
 
 class InstallerSessionTests(unittest.TestCase):

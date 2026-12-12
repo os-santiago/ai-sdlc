@@ -1295,7 +1295,9 @@ restored. A failed restore is reported next to the original error, never
 instead of it. A run killed with SIGKILL cannot clean up, so each up first
 restores a state kubeconfig copy that names a removed session token file,
 and removes session directories (`$TMPDIR/ai-sdlc-installer-*`) of the same
-user whose owner process is gone. A running session's directory is kept.
+user whose owner process is gone. A running session's directory is kept. The configured `kubeconfig` cannot be the installer's
+own state copy in this mode (up refuses before any change), because the
+installer overwrites that copy with the session's kubeconfig.
 
 **Administrator exemption.** OpenShift Group objects apply to OAuth users,
 not to service account tokens, whose groups come from the token

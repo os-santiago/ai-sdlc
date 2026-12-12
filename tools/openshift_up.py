@@ -816,10 +816,23 @@ def relative_kubeconfig_references(path):
     return sorted({m.group(1) for m in _KUBECONFIG_FILE_FIELD.finditer(text) if not m.group(2).startswith(('/', '~'))})
 
 
+def same_file(path, other):
+    try:
+        return path.exists() and other.exists() and os.path.samefile(path, other)
+    except OSError:
+        return False
+
+
 def require_files(config):
     missing = [key + ' (' + item['path'] + ')' for key, item in local_files(config).items() if not item['exists']]
     if missing:
         raise ValueError('Files named by the configuration do not exist: ' + ', '.join(missing))
+    if service_account_mode(config) and same_file(Path(config['kubeconfig']), install.state_dir(config['cluster']) / 'kubeconfig'):
+        # The installer overwrites its state copy with the installer
+        # identity's kubeconfig, and up restores the copy from the configured
+        # file: with both the same file the administrator kubeconfig is lost.
+        raise ValueError('The kubeconfig is the installer\'s own state copy (' + config['kubeconfig'] + '), which the '
+                         'installer service account mode overwrites; point kubeconfig at the original file')
     relative = relative_kubeconfig_references(config['kubeconfig'])
     if relative:
         raise ValueError('The kubeconfig references files by relative path (' + ', '.join(relative) + '). The installer '
