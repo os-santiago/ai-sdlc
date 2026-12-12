@@ -2833,9 +2833,11 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         report['installedBy'] = record_installed_by(config, cluster_uid, installing_identity(cluster, config, report))
         if 'bootstrap' in config.get('production', {}):
             # The role uses the installer's kubeconfig copy: the same identity.
-            kept = (report.get('productionSeed') or {}).get('keptBase')
+            # The installer now binds the variant's base: the role keeps that
+            # digest (checked by digest) and never rebuilds after the install.
+            installed_base = (report.get('productionSeed') or {}).get('baseImage')
             report['productionBootstrap'] = production_bootstrap(config, bootstrapper,
-                                                                 kept.rsplit('@', 1)[1] if kept else '')
+                                                                 installed_base.rsplit('@', 1)[1] if installed_base else '')
 
     if identity_plan is None:
         install_tier(install_base)

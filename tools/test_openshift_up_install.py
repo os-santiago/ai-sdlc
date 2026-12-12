@@ -2562,6 +2562,8 @@ class ProductionBootstrapTests(Base):
                          ('admin', UID))
         self.assertEqual(values['ai_sdlc_production_base_pusher'], 'ai-sdlc-production/' + up.BASE_SEEDER)
         self.assertNotIn('ai_sdlc_production_project_manifest', values)
+        # The role after the installer keeps the digest the installer just bound.
+        self.assertEqual(self.events[3][1]['ai_sdlc_production_base_keep_digest'], 'sha256:' + 'a' * 64)
         # The installer's first install already binds the seeded digest; the seeder is gone by then.
         _, installed, content, seeder_present = self.events[2]
         self.assertEqual(installed, str(self.variant.resolve()))

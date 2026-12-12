@@ -1951,9 +1951,9 @@ must already name the seeded base image. up therefore splits the role:
 5. **Installer**, with `--project-manifest` set to that variant, so the
    first install already binds the seeded digest.
 6. **Production role** (`production.yml`) after the installer, with the
-   installer identity: the pusher checks, the base step (which finds the
-   base present), the bootstrap images, the modules, the Routes and the
-   smoke checks.
+   installer identity: the pusher checks, the base step (which keeps the
+   digest the installer just bound, checked by digest, and never rebuilds),
+   the bootstrap images, the modules, the Routes and the smoke checks.
 
 Reruns are idempotent. The seed copies nothing while the registry serves the
 recorded digest under the base tag (`<state>/production/base-image.json`).
