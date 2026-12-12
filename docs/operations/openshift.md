@@ -124,6 +124,21 @@ each is omitted from the installer's argv when absent:
   cache require the verification profile, `tektonCI`, `projectManifest` and
   `repositoryManager`; the installer's plan then checks the manifest's
   `verification.dependencies` (and `overlayPath`) and `tekton.modules`.
+- With `dependencyCacheAuto`, up also **warms the dependency cache** (#1184).
+  After the install, the installer requests the first fill of the base cache
+  for the manifest's base-branch head and waits for its seal, so the first
+  issue finds a sealed cache. Without this, the first verification requests
+  the fill itself, and the fill can take longer than that verification waits
+  (`dependencies-unavailable`). `dependencyCacheWarm` configures it:
+  `{"enabled": true, "seconds": 1800, "required": false}` are the defaults.
+  `seconds` (60-3600) passes `--dependency-cache-warm-seconds`, and
+  `required: true` passes `--dependency-cache-warm-required`. With
+  `enabled: false`, nothing is passed and the first verification requests
+  the fill. A fill that takes longer than `seconds` keeps running, and up
+  still succeeds. The installer's report (`dependencyCacheWarm`) names the
+  PipelineRun and says that warming continues in background, unless
+  `required` is set, in which case up fails. See
+  [dependency-cache.md](dependency-cache.md#warm-at-install).
 - `generationToolCalls` (1-8) and `generationToolSeconds` (120-900) pass the
   generator tool budget ([candidate-runtime.md](candidate-runtime.md#generator-tools)).
   They require `tektonCI` and a manifest with `tekton.tools`.
@@ -216,6 +231,16 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      runtime, a RuntimeClass that selects no node, nodes without the runtime
      it can schedule onto, stuck nodes); any problem makes the installation
      not ready.
+
+     Only node labels and the `installed` list decide whether a waiting or
+     failed node is stuck (#1184). After an in-place selector change the
+     operator removes the `kata-oc` label from the nodes it no longer
+     selects, but it can keep them in `waitingToInstall`. A node in that list
+     that neither the KataConfig's selector nor the RuntimeClass's
+     scheduling label selects any more cannot receive a kata pod. `status`
+     lists it under `staleWaiting` and does not count it as a problem, and
+     the wait and the refusals in `up` ignore it too. A waiting node that
+     keeps the label is still stuck.
    - `crun`: the evaluation-only RuntimeClass with the `crun` handler, named
      after `install.runtimeClass`. It gives no kernel sandbox, so it requires
      `acknowledgeNoKernelSandbox: true`.
@@ -958,7 +983,23 @@ cache fill chain.
 The fetch and candidate pod quotas apply on OpenShift as on kind.
 `--tekton-ci-fetch-pods N` and `--tekton-ci-candidate-pods N` (1 to 32)
 raise them. The node pid budget check is kind-only and does not apply on
-OpenShift. `dependency_cache_install.py refresh --wait SECONDS` (60 to 7200,
+OpenShift.
+
+The OpenShift default stays at one fetch pod (#1184 evaluation). A higher
+quota would not shorten a dependency cache fill: `ai-sdlc-maven-dependency-cache`
+is a strict chain (`prepare`, `checkout`, then `fill-<n>` and
+`fill-<n>-browser` for each module, then `seal`). Each task runs after the
+previous one because every fill writes the same work claim, and Maven's local
+repository is not safe for concurrent writers. So one fill never runs more
+than one pod at a time. A higher quota only lets runs overlap: a fill next to
+an overlay fill, a delivery refresh or another catalog run. With
+`coschedule: disabled` and ReadWriteOnce block storage (the OpenShift
+default classes), overlapping pods that mount the same claim from different
+nodes fail with Multi-Attach errors. So raising the default is not safe
+without ReadWriteMany storage. The first-fill delay is handled by warming the
+cache at install instead ([dependency-cache.md](dependency-cache.md#warm-at-install)).
+On a cluster with ReadWriteMany classes (`storage.sharedStorageClass`), you
+can raise the quota with the installer flag. `dependency_cache_install.py refresh --wait SECONDS` (60 to 7200,
 default 3600) bounds how long it observes each fill: it polls the PipelineRun
 every 10 seconds, `SECONDS / 10` times. A fill that has not finished by then
 is cancelled and deleted with its pods. The cancellation, the deletion and the

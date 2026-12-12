@@ -432,6 +432,27 @@
           "type": "boolean",
           "description": "--dependency-cache-auto; requires profile verification, tektonCI, projectManifest (with verification.dependencies and 1-8 tekton.modules) and repositoryManager"
         },
+        "dependencyCacheWarm": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "With dependencyCacheAuto, up warms the base dependency cache after the install unless enabled is false (--dependency-cache-warm-seconds, docs/operations/dependency-cache.md#warm-at-install); requires dependencyCacheAuto",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Default true with dependencyCacheAuto; false skips the warm fill (the first verification requests it)"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 3600,
+              "description": "--dependency-cache-warm-seconds: how long the install waits for the seal (default 1800); a slower fill continues in background"
+            },
+            "required": {
+              "type": "boolean",
+              "description": "--dependency-cache-warm-required: fail up when the cache is not sealed within seconds (default false)"
+            }
+          }
+        },
         "verificationDependencyMaintenance": {
           "type": "boolean",
           "description": "--verification-dependency-maintenance; requires profile verification and independentReview"

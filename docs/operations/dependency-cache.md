@@ -527,6 +527,64 @@ admission policies and the verifier's settings, and the verifier's Role in
 them). Sealed caches stay and keep serving verifications; `filling` work
 claims and finished cache runs stay until you remove them.
 
+#### Warm at install
+
+Issue [#1184](https://github.com/os-santiago/ai-sdlc/issues/1184). The first
+fill of a target is a strict chain of tasks (checkout, then one or two fills
+per module, then the seal). On the live OpenShift beta it took longer than
+the first verification's wait. That verification stopped with
+`dependencies-unavailable`, and only a later run used the sealed cache. On
+kind, the Ansible role seeds the cache at install time
+(`ai_sdlc_dependency_cache_seed_from_tekton`). `--dependency-cache-warm-seconds`
+does the same on any platform, after the rest of `./install.sh local` has
+completed:
+
+```bash
+./install.sh local ... --dependency-cache-auto \
+  --dependency-cache-warm-seconds 1800 [--dependency-cache-warm-required]
+```
+
+1. The installer fetches the head of the manifest's base branch: one commit,
+   anonymously, into a temporary directory, with no credential and no
+   prompt. It computes the commit's dependency key from the archive's key
+   files, exactly as `dependency_cache_install.py key` does.
+2. If `ai-sdlc-verifiers` already holds the sealed `deps-<key>`, it reports
+   `sealed` and requests nothing.
+3. Otherwise it creates the run that the verifier would request
+   (`podtransport.DependencyCacheRun`): `ai-sdlc-maven-dependency-cache`,
+   with the manifest's `tekton.modules` in name order and the installation's
+   claim settings. A shared golden file
+   (`runtime/k8s/internal/podtransport/testdata/dependency-cache-run.json`)
+   keeps the Python and Go renderings identical. The installer then waits
+   for the seal, polling every 10 seconds. As in the verifier, it requests a
+   run whose task failed again (reason `Failed`), up to three runs, after
+   30 and then 60 seconds, as long as the wait has time left. A run that
+   succeeded without sealing gave way to an older run of the same key, so
+   the wait continues.
+
+The report's `dependencyCacheWarm` entry, in `installation.json` and on
+stdout, has a `state` and one line on stderr:
+
+| state | meaning |
+| --- | --- |
+| `sealed` | the cache is sealed (already, or by the runs listed in `runs`) |
+| `warming` | the wait ended first. The run is **not** cancelled: it keeps running under its own one-hour bound and seals the cache for the first verification. The note names the PipelineRun and says "warming continues in background" |
+| `failed` | the runs failed, or the request was refused. The first verification requests a new fill |
+| `skipped` | the base revision or its key could not be computed (for example a private repository, which the anonymous fetch cannot read, or a command that selects Maven reactor projects) |
+
+Only `--dependency-cache-warm-required` turns a state other than `sealed`
+into a failed install, and only after the installation is recorded. The
+option is off by default for `./install.sh local`, which keeps kind's
+Ansible seed as is. `./install.sh openshift up` turns it on by default with
+`install.dependencyCacheAuto` (`install.dependencyCacheWarm`,
+[openshift.md](openshift.md#quick-start-one-command)). The wait takes 60 to
+3600 seconds: past one hour, Tekton has already stopped the run. The run is
+created by the installing identity, which the CI admission policy admits as
+a cluster administrator. On OpenShift that identity comes through the
+administrator Group (`admins.group`). The run resolves dependencies through
+the repository manager, like the verifier's runs, and its cache sealer uses
+the same claim policy.
+
 #### Flow
 
 ```text
@@ -748,7 +806,8 @@ parameters default to the previous behaviour.
 
 - Pre-warming after a merge: the delivery controller refreshes the Tekton
   CI cache after a dependency merge, but the base cache is filled when the
-  first verification of the new key needs it (that verification waits).
+  first verification of the new key needs it (that verification waits). Only
+  the install-time key is warmed ([Warm at install](#warm-at-install)).
 - A manifest with more than 8 `tekton.modules` keeps the operator `refresh`.
 
 ## Dependency version updates
