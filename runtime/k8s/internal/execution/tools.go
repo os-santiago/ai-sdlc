@@ -67,9 +67,22 @@ var toolAuthorizeEvery = 10 * time.Second
 // twice. A streak of maxConsecutiveReadFailures, or one that outlasts
 // toolReadStreakBound, stops as execution-tool-read-<step>; any other read
 // failure stops at once.
+//
+// A worker exit observed before the read (podtransport.ErrWorkerExited) is
+// not a read failure: the read helper never ran, so nothing was observed and
+// no call is pending for a generator that can no longer wait for an answer.
+// It counts as "nothing pending", and the drive loop's next cycle observes
+// the exit and decides on its code exactly as for the model read (#1203): a
+// generator that finishes right after its last tool answer must not stop the
+// run as a failed tool read.
 func (d *toolDispatch) poll(ctx context.Context) error {
 	started := controllerNow()
 	request, err := d.session.ReadToolRequest(ctx)
+	if errors.Is(err, podtransport.ErrWorkerExited) {
+		d.reads.reset()
+		readLog("generator tool read deferred: step=worker-exited (the drive observes the exit next cycle)")
+		return nil
+	}
 	if err != nil && !errors.Is(err, modelmailbox.ErrPending) {
 		d.reads.path, d.reads.bound = "generator tool read", toolReadStreakBound
 		if ctx.Err() == nil && d.reads.tolerate(err, started) {
