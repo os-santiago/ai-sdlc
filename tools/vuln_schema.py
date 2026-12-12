@@ -117,17 +117,30 @@ def _maven_items(version):
     return items
 
 
+# Go releaseVersion (runtime/k8s/internal/project/pomversions.go): a literal release starts
+# with a digit and holds only letters, digits, '.', '_', '+' and '-'.
+_RELEASE_VERSION = re.compile(r'[0-9][0-9A-Za-z._+-]{0,63}')
 _TIMESTAMPED_SNAPSHOT = re.compile(r'-[0-9]{8}\.[0-9]{6}-[0-9]+$')
-_RELEASE_QUALIFIERS = {'final', 'ga', 'release', 'sp'}
+# Maven pre-release qualifiers (ComparableVersion's order below a release). Any other letter
+# token — final, ga, release, sp, or a vendor build qualifier such as redhat, jre or v — leaves
+# the version a release, the way Go's ReleaseVersion treats it.
+_PRERELEASE_QUALIFIERS = {'alpha', 'a', 'beta', 'b', 'milestone', 'm', 'rc', 'cr'}
 
 
 def maven_release(version):
-    """Whether a Maven version is a release: no qualifier, or only final, ga, release or sp. Snapshots
-    (including timestamped ones, 1.0-20260101.120000-3) and alpha, beta, milestone, RC and CR
-    pre-releases, like any other qualifier, are not."""
-    if not isinstance(version, str) or not VERSION.fullmatch(version) or _TIMESTAMPED_SNAPSHOT.search(version):
+    """Whether a Maven version is a release, aligned with Go's ReleaseVersion but still refusing
+    snapshots and pre-releases: a literal starting with a digit, not a SNAPSHOT (including a
+    timestamped one, 1.0-20260101.120000-3), not Maven's LATEST or RELEASE meta versions, and
+    holding no alpha, beta, milestone, RC or CR qualifier. Vendor build qualifiers after a
+    release — -redhat-00001, .Final-redhat-00001, -jre, .v20220622 — are releases, so the
+    fixed products a Red Hat-style CSAF feed names count."""
+    if (not isinstance(version, str) or not _RELEASE_VERSION.fullmatch(version)
+            or _TIMESTAMPED_SNAPSHOT.search(version)):
         return False
-    return all(token in _RELEASE_QUALIFIERS for token in re.findall(r'[a-z]+', version.lower()))
+    upper = version.upper()
+    if 'SNAPSHOT' in upper or upper in ('LATEST', 'RELEASE'):
+        return False
+    return all(token not in _PRERELEASE_QUALIFIERS for token in re.findall(r'[a-z]+', version.lower()))
 
 
 def maven_compare(left, right):

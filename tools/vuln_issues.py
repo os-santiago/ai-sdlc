@@ -24,6 +24,7 @@ dependencyTrigger enables it; it is off by default.
 import copy
 import fnmatch
 import json
+import posixpath
 import re
 
 import vuln_schema as schema
@@ -80,7 +81,8 @@ def maven_handoff(manifest, module):
         'or later, remove the explicit version so the BOM-managed version applies; otherwise change the literal '
         '`<version>` of the existing dependency declaration to the fixed version or later. Verification accepts '
         'only these version-only changes: adding a dependency or `<dependencyManagement>` entry, or changing a '
-        'property, plugin or parent, is refused as a harness change. Add a regression test in '
+        'plugin or parent, is refused as a harness change. Make the upgrade with a literal `<version>`: this '
+        'issue changes no property. Add a regression test in '
         f'{_code(module + "/src/test/")} that fails with the vulnerable version and passes with the fixed one. '
         'No other behavior change.',
     ]
@@ -190,6 +192,38 @@ PROJECT_SCHEMA = 'ai-sdlc.project/v1'
 # Mirrors runtime/k8s/internal/project: always-denied repository automation and Git metadata.
 ALWAYS_DENIED = ('.github/**', '**/.gitmodules', '**/.gitattributes', '**/CODEOWNERS')
 
+# The contract's conservative character sets (project pathChars and globChars): no character
+# classes, brace alternation, backslash escapes, lookalikes or shell metacharacters.
+PATH_CHARS = re.compile(r'[A-Za-z0-9._@+/-]+')
+GLOB_CHARS = re.compile(r'[A-Za-z0-9._@+/*?-]+')
+
+
+def clean_path(path):
+    """The project contract's clean, relative, slash-separated repository path (project.cleanPath):
+    bounded, in the path character set, already normalized, with no '.', '..' or '.git' segment."""
+    return (isinstance(path, str) and bool(path) and len(path) <= 1024
+            and bool(PATH_CHARS.fullmatch(path)) and not path.startswith('/') and not path.endswith('/')
+            and posixpath.normpath(path) == path
+            and all(part not in ('.', '..') and part.lower() != '.git' for part in path.split('/')))
+
+
+def valid_glob(glob):
+    """The project contract's glob validity (project.validGlob): slash-separated segments of
+    literal characters, `*` and `?` within a segment, and `**` as a whole segment matching zero
+    or more segments (at most four of them, never consecutive)."""
+    if (not isinstance(glob, str) or not glob or len(glob) > 256 or not GLOB_CHARS.fullmatch(glob)
+            or glob.startswith('/') or glob.endswith('/')):
+        return False
+    previous, doubles = '', 0
+    for part in glob.split('/'):
+        if (part in ('', '.', '..') or part.lower() == '.git'
+                or ('**' in part and part != '**') or (part == '**' and previous == '**')):
+            return False
+        if part == '**':
+            doubles += 1
+        previous = part
+    return doubles <= 4
+
 
 def match_glob(pattern, path):
     """The project contract's glob match (project.matchGlob): segment by segment, `**` matches zero or
@@ -213,10 +247,18 @@ def validate_project(project):
     if (not isinstance(project, dict) or project.get('version') != PROJECT_SCHEMA
             or not isinstance(project.get('verification'), dict) or not isinstance(project.get('publication'), dict)):
         raise PolicyError(f'Project contract must be an {PROJECT_SCHEMA} document')
-    for globs in (project['verification'].get('harnessGlobs') or [], project['publication'].get('allow') or [],
-                  project['publication'].get('deny') or []):
-        if not isinstance(globs, list) or not all(isinstance(g, str) and 0 < len(g) <= 256 for g in globs):
+    verification = project['verification']
+    dependencies = verification.get('dependencies')
+    if dependencies is not None and not isinstance(dependencies, dict):
+        raise PolicyError('Project contract globs are malformed')
+    key_globs = (dependencies or {}).get('keyGlobs')
+    for globs in (verification.get('harnessGlobs'), verification.get('testGlobs'), key_globs,
+                  project['publication'].get('allow'), project['publication'].get('deny')):
+        if globs is not None and (not isinstance(globs, list) or not all(valid_glob(g) for g in globs)):
             raise PolicyError('Project contract globs are malformed')
+    # project.Dependencies.validate: keyGlobs are unique on top of valid.
+    if key_globs is not None and len(set(key_globs)) != len(key_globs):
+        raise PolicyError('Project contract globs are malformed')
     return project
 
 
@@ -224,7 +266,20 @@ REGRESSION_TEST_PATH = '{module}/src/test/java/VulnerabilityRegressionTest.java'
 
 
 def _path_deliverable(project, path):
-    if any(match_glob(g, path) for g in project['verification'].get('harnessGlobs') or []):
+    """Go's test for one changed file: cleanPath first; then Verification.MatchesHarness —
+    harnessGlobs or dependencies.keyGlobs — except that a pom.xml matched only by keyGlobs may
+    carry a version-only change (VersionUpdatable); then Publication.Allows, deny patterns and
+    the always-denied paths winning over allow."""
+    if not clean_path(path):
+        return False
+    verification = project['verification']
+    dependencies = verification.get('dependencies')
+    if dependencies is not None and not isinstance(dependencies, dict):
+        return False
+    harness_match = any(match_glob(g, path) for g in verification.get('harnessGlobs') or [])
+    key_match = any(match_glob(g, path) for g in (dependencies or {}).get('keyGlobs') or [])
+    version_updatable = key_match and path.rsplit('/', 1)[-1] == 'pom.xml' and not harness_match
+    if (harness_match or key_match) and not version_updatable:
         return False
     publication = project['publication']
     if any(match_glob(g, path) for g in list(ALWAYS_DENIED) + list(publication.get('deny') or [])):
@@ -234,9 +289,10 @@ def _path_deliverable(project, path):
 
 def manifest_deliverable(project, manifest):
     """Whether the factory can deliver a version-only change to the manifest under the project contract:
-    it is not a test harness file (verification.harnessGlobs) and publication allows it, with deny
-    patterns and the always-denied paths winning over allow (project.Publication.Allows). A file
-    matched only by dependencies.keyGlobs may carry a version-only change. Without a contract, None.
+    it is a clean path, not a test harness file (verification.harnessGlobs) and publication allows
+    it, with deny patterns and the always-denied paths winning over allow
+    (project.Publication.Allows). A pom.xml matched only by dependencies.keyGlobs may carry a
+    version-only change; any other file matched by keyGlobs is harness. Without a contract, None.
     The armed issue also requires a regression test under the module's src/test/java, so a
     representative test path must be deliverable too."""
     if project is None:
@@ -506,8 +562,8 @@ def render_dependency_upgrade(finding, policy):
         f'- The {_code(module)} module resolves {_code(name)} to {fixed} or later through {_code(manifest)}: when '
         f'the pom pins an explicit version below {fixed} and an imported platform BOM (for example the Quarkus BOM) '
         f'manages {fixed} or later, the explicit version is removed; otherwise the literal `<version>` of the '
-        f'existing {_code(name)} declaration is {fixed} or later, with no dependency, `<dependencyManagement>` '
-        'entry or property added or changed.',
+        f'existing {_code(name)} declaration is {fixed} or later, with no dependency or `<dependencyManagement>` '
+        'entry added, and no property changed.',
         f'- {regression_criterion(finding, module)}',
         f"- The {_code(module)} module's Maven build, including its existing tests and the new regression test, "
         'succeeds with the upgraded version.',

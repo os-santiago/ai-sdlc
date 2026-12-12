@@ -183,7 +183,14 @@ class ParserTests(unittest.TestCase):
         for version, released in (('1.10.0', True), ('2.13.4.Final', True), ('1.0-ga', True), ('1.0.RELEASE', True),
                                   ('1.0-sp1', True), ('1.0-SNAPSHOT', False), ('1.0-20260101.120000-3', False),
                                   ('1.0-alpha1', False), ('1.0-beta-2', False), ('1.0-M1', False),
-                                  ('1.0.0.RC1', False), ('1.0-CR2', False), ('32.0.0-jre', False)):
+                                  ('1.0.0.RC1', False), ('1.0-CR2', False),
+                                  # Vendor build qualifiers after a release are releases, as Go
+                                  # ReleaseVersion treats them; a pre-release qualifier still is not.
+                                  ('32.0.0-jre', True), ('1.10.0-redhat-00001', True),
+                                  ('2.13.4.Final-redhat-00002', True), ('1.0.v20220622', True),
+                                  ('1.2.3+build.4', True), ('1.0-CR2-redhat-00001', False),
+                                  ('1.0.0-M1-redhat-00001', False), ('1.0-redhat-00001-SNAPSHOT', False),
+                                  ('RELEASE', False), ('LATEST', False), ('v1.0', False)):
             self.assertIs(schema.maven_release(version), released, version)
         document = sample()
         vulnerability = document['vulnerabilities'][0]
@@ -199,6 +206,20 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(observations(document)[0]['package']['fixedVersion'])
         vulnerability['product_status']['fixed'].append('quarkus-super-heroes-rest-villains:commons-text-1.10.0')
         self.assertEqual(observations(document)[0]['package']['fixedVersion'], '1.10.0')
+
+    def test_redhat_suffixed_fixed_products_are_fixed_versions(self):
+        """A Red Hat-style CSAF feed names -redhat-NNNNN fixed products; they are releases."""
+        document = sample()
+        document['product_tree']['full_product_names'] = [
+            {'name': 'rh', 'product_id': 'ct-rh',
+             'product_identification_helper': {'purl': 'pkg:maven/org.apache.commons/commons-text@1.10.0-redhat-00001'}}]
+        vulnerability = document['vulnerabilities'][0]
+        vulnerability['product_status']['fixed'] = ['ct-rh']
+        vulnerability['remediations'] = []
+        self.assertEqual(observations(document)[0]['package']['fixedVersion'], '1.10.0-redhat-00001')
+        policy = issues.load_policy(ENABLED)
+        [finding] = findings(document)['findings']
+        self.assertTrue(issues.dependency_triggers(finding, policy), 'a redhat-suffixed fixed version may arm')
 
     def test_reference_budget_is_per_document_and_charges_repeated_groups(self):
         repeated = sample()
@@ -517,7 +538,8 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('no other behavior change', bullets[3])
         self.assertIn('remove the explicit version so the BOM-managed version applies', body, 'Maven handoff')
         self.assertIn('Verification accepts only these version-only changes', body)
-        self.assertIn('no dependency, `<dependencyManagement>` entry or property added or changed', bullets[0])
+        self.assertIn('no dependency or `<dependencyManagement>` entry added, and no property changed', bullets[0])
+        self.assertIn('this issue changes no property', body, 'the Maven handoff keeps the literal-version scope')
         self.assertNotRegex(section, r'(?i)\b(TBD|TODO|should work|as appropriate)\b')
         for bullet in bullets:
             self.assertIsNone(DELIVERY_OBLIGATION.search(bullet), bullet)
@@ -626,6 +648,47 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(plan(policy=ENABLED, project=contract)['issues'][0]['armed'])
         contract['verification']['harnessGlobs'] = ['rest-villains/src/test/**']
         self.assertFalse(plan(policy=ENABLED, project=contract)['issues'][0]['armed'], 'test sources are harness')
+
+    def test_regression_test_path_must_not_be_a_dependency_key_file(self):
+        """A non-pom file matched by dependencies.keyGlobs is harness in Go (MatchesDependencies)."""
+        contract = copy.deepcopy(OPEN_CONTRACT)
+        contract['verification']['dependencies'] = {'cachePath': '/deps',
+                                                    'keyGlobs': ['**/pom.xml', 'rest-villains/src/test/**']}
+        self.assertFalse(plan(policy=ENABLED, project=contract)['issues'][0]['armed'],
+                         'the test path matched by keyGlobs is harness')
+        contract['verification']['dependencies']['keyGlobs'] = ['**/pom.xml']
+        self.assertTrue(plan(policy=ENABLED, project=contract)['issues'][0]['armed'],
+                        'only the pom.xml is a key file: it may carry a version-only change')
+
+    def test_unclean_paths_are_never_deliverable(self):
+        contract = {'verification': {}, 'publication': {'allow': ['**']}}
+        for path in ('a//pom.xml', './pom.xml', 'a/../pom.xml', '/pom.xml', 'pom.xml/', '.git/pom.xml', 'a b/pom.xml'):
+            self.assertIs(issues.manifest_deliverable(contract, path), False, path)
+        self.assertIs(issues.manifest_deliverable(contract, 'rest-villains/pom.xml'), True)
+
+    def test_validate_project_mirrors_the_runtime_glob_rules(self):
+        base = {'version': 'ai-sdlc.project/v1', 'verification': {'harnessGlobs': ['**/pom.xml']},
+                'publication': {'allow': ['**']}}
+        for good in ('**', 'a/*.xml', 'a/p?m.xml', 'a/**/b', 'a/**/b/**/c/**/d/**', 'a.b/c+d/@e', '**/CODEOWNERS'):
+            contract = copy.deepcopy(base)
+            contract['verification']['harnessGlobs'] = [good]
+            self.assertIs(issues.validate_project(contract), contract, good)
+        for bad in ('a/[bc]/d', 'a/{x,y}', 'a\\b', 'a/**/', '/a/b', 'a/**b/c', 'a/b**', '**/**/a',
+                    '**/.git/**', 'a/./b', 'a/../b', 'a/**/b/**/c/**/d/**/e/**', 'a b/c', ''):
+            for slot in (('verification', 'harnessGlobs'), ('verification', 'testGlobs'),
+                         ('publication', 'allow'), ('publication', 'deny')):
+                contract = copy.deepcopy(base)
+                contract[slot[0]][slot[1]] = [bad]
+                with self.subTest(glob=bad, slot=slot[1]), self.assertRaises(issues.PolicyError):
+                    issues.validate_project(contract)
+            contract = copy.deepcopy(base)
+            contract['verification']['dependencies'] = {'keyGlobs': [bad]}
+            with self.subTest(glob=bad, slot='keyGlobs'), self.assertRaises(issues.PolicyError):
+                issues.validate_project(contract)
+        contract = copy.deepcopy(base)
+        contract['verification']['dependencies'] = {'keyGlobs': ['**/pom.xml', '**/pom.xml']}
+        with self.assertRaises(issues.PolicyError):
+            issues.validate_project(contract)  # keyGlobs are unique in Go
 
     def test_prerelease_fixed_versions_are_never_armed(self):
         policy = issues.load_policy(ENABLED)
