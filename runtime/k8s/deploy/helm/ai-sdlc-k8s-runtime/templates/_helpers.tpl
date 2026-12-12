@@ -166,6 +166,20 @@ Without an overhead the caller renders its original quota unchanged.
 {{- join ", " $out -}}
 {{- end -}}
 
+{{/*
+configMapQuota is the ConfigMap count of a workload namespace's quota: the
+workload's own bound (.count, which already covers kube-root-ca.crt), plus,
+on OpenShift, the ConfigMaps the platform injects into every namespace:
+openshift-service-ca.crt, and OpenShift Pipelines' config-service-cabundle and
+config-trusted-cabundle. Without them a fresh namespace's quota is already
+full and every create of the workload's ConfigMap is refused (issue #1186).
+*/}}
+{{- define "ai-sdlc-k8s-runtime.configMapQuota" -}}
+{{- $n := int .count -}}
+{{- if .root.Values.openshift.enabled -}}{{- $n = add $n 3 -}}{{- end -}}
+{{- $n | toString | quote -}}
+{{- end -}}
+
 {{- define "ai-sdlc-k8s-runtime.sandboxOverheadSet" -}}
 {{- $o := .Values.sandbox.podOverhead | default dict -}}
 {{- if or $o.cpu $o.memory }}true{{ end -}}

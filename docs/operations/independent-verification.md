@@ -107,6 +107,26 @@ retries creation nor deletes by name, and blocks further claims. Operator-direct
 infrastructure recovery must establish ownership separately; it cannot manufacture
 a successful verification record.
 
+A create the API server definitively refused (403, including a ResourceQuota
+`exceeded quota`, 400, 404 or 422), or one the transport never sent (the
+namespace isolation check failed, or a pod's ConfigMap could not be read),
+provably created nothing: the controller records that effect as not sent,
+cleanup completes, and the stop names the reason, for example
+`config-refused-quota`. A timeout, a 5xx or a 409 is never such a proof
+(issue #1186).
+
+An uncertain cleanup is reconciled from observation, as merge and publication
+effects are: once the request's claim has ended and a fixed 120-second settle
+window has passed, each poll observes up to four unresolved effects by their
+deterministic name in `ai-sdlc-verifiers`. A 404 records the effect as not
+sent; an object of that exact name, kind and namespace records its UID. When
+no unresolved effect remains, the request's cleanup reopens with three fresh
+attempts, deletes every acknowledged UID and completes, and the next work is
+claimed. An observation that resolves nothing waits 60 seconds before the next
+one, and the quarantine (verifier not ready, flow `quarantined`) stays until
+an observation resolves it. Each outcome logs one bounded line, for example
+`verification cleanup reconciliation: effect=config outcome=absent`.
+
 The `verification` installation profile activates this controller through a
 separate service, database role and restricted Kubernetes service account.
 `candidate` mode retains its three operations and unvalidated-artifact boundary.
@@ -191,4 +211,5 @@ the original controller seals `not_sent_at` against its exact claim and effect
 tokens. It may record that fact after expiry, but cannot reuse the effect or
 produce a successful verification. Cleanup requires the durable no-send marker;
 a NULL UID after a crash or a lost create response remains uncertain and blocks
-new work. No operational role can delete the evidence.
+new work until the settled observation above resolves it. No operational role
+can delete the evidence.

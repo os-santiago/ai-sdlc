@@ -19,11 +19,11 @@ spec:
   {{- $memory = "6Gi" }}
   {{- end }}
   {{- if include "ai-sdlc-k8s-runtime.sandboxOverheadSet" . }}
-  hard: {pods: "4", configmaps: "8", {{ include "ai-sdlc-k8s-runtime.sandboxQuota" (dict "root" . "pods" 4 "quota" (dict "requests.cpu" "1" "requests.memory" "1Gi" "limits.cpu" "6" "limits.memory" $memory)) }}}
+  hard: {pods: "4", configmaps: {{ include "ai-sdlc-k8s-runtime.configMapQuota" (dict "root" $ "count" 8) }}, {{ include "ai-sdlc-k8s-runtime.sandboxQuota" (dict "root" . "pods" 4 "quota" (dict "requests.cpu" "1" "requests.memory" "1Gi" "limits.cpu" "6" "limits.memory" $memory)) }}}
   {{- else }}
   hard:
     pods: "4"
-    configmaps: "8"
+    configmaps: {{ include "ai-sdlc-k8s-runtime.configMapQuota" (dict "root" $ "count" 8) }}
     requests.cpu: "1"
     requests.memory: 1Gi
     limits.cpu: "6"

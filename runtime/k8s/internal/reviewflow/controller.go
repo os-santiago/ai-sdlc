@@ -202,6 +202,15 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		}
 		uid, digest, e := invoke()
 		if e != nil {
+			// A definitive refusal (quota, RBAC, admission, or never sent)
+			// created nothing: record it as not sent, so cleanup completes
+			// instead of quarantining every later review (issue #1186).
+			if _, refused := podtransport.CreateRefusal(e); refused && uid == "" {
+				cancelCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = db.CancelUnsentReviewEffect(cancelCtx, intent)
+				stop()
+				return e
+			}
 			// A pod the create response named, though a later check failed:
 			// acknowledge it so cleanup can delete exactly that object.
 			if kind == "pod" && uid != "" {

@@ -95,7 +95,9 @@ func (db *DB) AcknowledgeReviewEffect(ctx context.Context, e ReviewEffect, uid, 
 }
 
 // CancelUnsentReviewEffect is only for a caller that KNOWS it did not invoke the
-// effect after recording intent. A timeout/lost reply is never a no-send proof.
+// effect after recording intent, or that the effect provably created nothing
+// (podtransport.CreateRefusal: a definitive API refusal or a POST never sent).
+// A timeout/lost reply is never a no-send proof.
 func (db *DB) CancelUnsentReviewEffect(ctx context.Context, e ReviewEffect) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

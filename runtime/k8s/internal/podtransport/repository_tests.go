@@ -92,15 +92,21 @@ func (t *TestsRun) Names() (config, pod string) {
 }
 
 func (t *TestsRun) CreateConfig(ctx context.Context) (string, error) {
-	if t == nil || t.resources.isolation(ctx) != nil {
+	if t == nil {
 		return "", ErrTransport
+	}
+	if err := t.resources.isolation(ctx); err != nil {
+		return "", createRefusal{reason: "isolation", cause: err}
 	}
 	return t.resources.CreateConfig(ctx)
 }
 
 func (t *TestsRun) CreatePod(ctx context.Context, configUID string) (string, error) {
-	if t == nil || t.resources.isolation(ctx) != nil {
+	if t == nil {
 		return "", ErrTransport
+	}
+	if err := t.resources.isolation(ctx); err != nil {
+		return "", createRefusal{reason: "isolation", cause: err}
 	}
 	return t.resources.CreatePodObserved(ctx, configUID)
 }

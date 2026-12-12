@@ -533,7 +533,12 @@ OpenShift security API, a default StorageClass, and the selected RuntimeClass
 when the profile runs generations. It never installs a node runtime. The
 worker and the verifier repeat the RuntimeClass check before they become ready
 and before each claim. The installer sets the quota headroom for the class's
-pod overhead (Kata declares one) from the class itself, and a later reinstall
+pod overhead (Kata declares one) from the class itself, and adds three
+ConfigMaps to the executor, verifier and reviewer quotas for the ones the
+platform injects into every namespace (`openshift-service-ca.crt`, and OpenShift
+Pipelines' `config-service-cabundle` and `config-trusted-cabundle`); without
+them a fresh namespace's quota is already full and every verification is
+refused (issue #1186). A later reinstall
 must repeat `--runtime-class` to keep a non-default class (the installer
 refuses to switch back to `ai-sdlc-offline` implicitly). An
 [installation configuration](../installation.md) can record the class as

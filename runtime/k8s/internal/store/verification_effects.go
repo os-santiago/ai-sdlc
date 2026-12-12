@@ -135,9 +135,11 @@ func (db *DB) ConfirmVerificationCleanup(ctx context.Context, c VerificationClai
 	return nil
 }
 
-// CancelUnsentVerificationEffect is called only before apply has been invoked.
-// It closes an observation, not an execution lease: the exact original claim
-// token may seal this fact after expiry. No delete or effect replay is allowed.
+// CancelUnsentVerificationEffect is called only before apply has been invoked,
+// or after apply provably created nothing: the API server definitively refused
+// the POST or it was never sent (podtransport.CreateRefusal). It closes an
+// observation, not an execution lease: the exact original claim token may seal
+// this fact after expiry. No delete or effect replay is allowed.
 func (db *DB) CancelUnsentVerificationEffect(ctx context.Context, e VerificationEffect) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

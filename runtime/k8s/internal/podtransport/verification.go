@@ -120,15 +120,21 @@ func (r *Resources) isolation(ctx context.Context) error {
 }
 func (v *VerificationResources) CreateConfig(ctx context.Context) (string, error) {
 	r, e := v.resource("reference")
-	if e != nil || v.isolation(ctx) != nil {
+	if e != nil {
 		return "", ErrTransport
+	}
+	if e = v.isolation(ctx); e != nil {
+		return "", createRefusal{reason: "isolation", cause: e}
 	}
 	return r.CreateConfig(ctx)
 }
 func (v *VerificationResources) CreatePod(ctx context.Context, kind, configUID string) (string, error) {
 	r, e := v.resource(kind)
-	if e != nil || v.isolation(ctx) != nil {
+	if e != nil {
 		return "", ErrTransport
+	}
+	if e = v.isolation(ctx); e != nil {
+		return "", createRefusal{reason: "isolation", cause: e}
 	}
 	return r.CreatePodObserved(ctx, configUID)
 }
@@ -244,8 +250,63 @@ func (v *VerificationResources) ReadResults(ctx context.Context, uids map[string
 // CleanupVerification deletes only a name/UID pair acknowledged in the durable
 // verifier effect ledger. No lookup/adoption by a missing UID is permitted.
 func (client *Client) CleanupVerification(ctx context.Context, kind, name, uid string) error {
-	if client == nil || client.http == nil || client.config == nil || !resourceUID.MatchString(uid) {
+	if !resourceUID.MatchString(uid) {
 		return ErrTransport
+	}
+	r, resource, err := verificationEffectResource(client, kind, name)
+	if err != nil {
+		return err
+	}
+	return r.remove(ctx, resource, name, uid)
+}
+
+// ObserveVerification reads the deterministic resource of an unresolved
+// verification effect (begun, neither acknowledged nor known unsent) for its
+// settled reconciliation (store.VerificationReconciliations): a 404 proves
+// that nothing exists under the name (present false); a 200 names the
+// object's UID, which cleanup then deletes exactly. Any other answer is an
+// error and leaves the effect unresolved. It never writes.
+func (client *Client) ObserveVerification(ctx context.Context, kind, name string) (uid string, present bool, err error) {
+	r, resource, err := verificationEffectResource(client, kind, name)
+	if err != nil {
+		return "", false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, status, err := r.request(ctx, http.MethodGet, resource, name, nil, true)
+	if err != nil {
+		return "", false, err
+	}
+	switch status {
+	case http.StatusNotFound:
+		return "", false, nil
+	case http.StatusOK:
+	default:
+		return "", false, ErrTransport
+	}
+	var object struct {
+		Kind     string `json:"kind"`
+		Metadata struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+			UID       string `json:"uid"`
+		} `json:"metadata"`
+	}
+	expected := "Pod"
+	if resource == "configmaps" {
+		expected = "ConfigMap"
+	}
+	if json.Unmarshal(raw, &object) != nil || object.Kind != expected || object.Metadata.Name != name || object.Metadata.Namespace != VerifierNamespace || !resourceUID.MatchString(object.Metadata.UID) {
+		return "", false, ErrTransport
+	}
+	return object.Metadata.UID, true, nil
+}
+
+// verificationEffectResource binds a verification effect's kind and name to
+// its fixed resource in the verifier namespace.
+func verificationEffectResource(client *Client, kind, name string) (*Resources, string, error) {
+	if client == nil || client.http == nil || client.config == nil {
+		return nil, "", ErrTransport
 	}
 	resource := "pods"
 	suffix := kind
@@ -255,12 +316,11 @@ func (client *Client) CleanupVerification(ctx context.Context, kind, name, uid s
 		suffix = "inputs"
 	case "baseline", "candidate", "reference", "tests":
 	default:
-		return ErrTransport
+		return nil, "", ErrTransport
 	}
 	pattern := regexp.MustCompile(`^verify-[a-f0-9]{32}-` + suffix + `$`)
 	if !pattern.MatchString(name) {
-		return ErrTransport
+		return nil, "", ErrTransport
 	}
-	r := &Resources{client: client, binding: Binding{Namespace: "ai-sdlc-verifiers"}}
-	return r.remove(ctx, resource, name, uid)
+	return &Resources{client: client, binding: Binding{Namespace: VerifierNamespace}}, resource, nil
 }

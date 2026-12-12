@@ -400,6 +400,9 @@ func knownStage(stage string) bool {
 			case "fence", "ledger", "create", "acknowledge":
 				return true
 			}
+			if reason, ok := strings.CutPrefix(step, "refused-"); ok && podtransport.KnownCreateRefusal(reason) {
+				return true
+			}
 		}
 		switch base {
 		case "baseline", "candidate", "tests":
