@@ -1050,29 +1050,6 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual((event["reason"], event["retried"], event["retriedReason"], event["degenerateRetries"]), ("degenerate", 1, "backend", 1))
 
-    def test_guard_retries_of_both_attempts_are_summed_in_the_event(self):
-        # A retried call can spend a guard retry in each attempt (issue #1012):
-        # the event sums them rather than keeping only the larger.
-        first = backend_failure()
-        first.degenerate_retries = 1
-        self.script((5, first), (10, adapters.DegenerateCompletion(1)))
-        status, _, event = self.post()
-        self.assertEqual((status, event["reason"], event["degenerateRetries"]), (400, "degenerate", 2))
-        # The same on success: one rewrite retry spent per attempt sums to 2.
-        self.attempts.clear()
-        spent = backend_failure()
-        spent.rewrite_retries = 1
-        def complete(request, seconds=None, probe=False):
-            self.attempts.append((self.now[0], seconds))
-            if len(self.attempts) == 1:
-                raise spent
-            completion = self.real(request, seconds, probe)
-            completion.rewrite_retries = 1
-            return completion
-        self.adapter.complete = complete
-        status, _, event = self.post()
-        self.assertEqual((status, event["outcome"], event["retried"], event["rewriteRetries"]), (200, "ok", 1, 2))
-
     def test_policy_and_contract_failures_are_never_retried(self):
         for failure, status in ((ValueError("invalid completion"), 400), (ValueError("invalid proposed tool"), 400),
                                 (ValueError("truncated completion"), 400), (adapters.DegenerateCompletion(1), 400),

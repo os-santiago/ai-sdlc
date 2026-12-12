@@ -862,8 +862,7 @@ patches also carries `"editPatchesRecounted": N` (1 to 8, the number of repaired
 calls); the field is absent otherwise.
 
 When the degenerate-output guard fired, the event carries
-`"degenerateRetries": N`, the number of retries it spent (0 or 1, summed over
-both attempts of a retried call, so up to 2). The field is
+`"degenerateRetries": N`, the number of retries it spent (0 or 1). The field is
 present on a success after a retry, on a `degenerate` failure (0 when no
 budget was left for a retry), and on any other failure of the retry; it is
 absent otherwise:
@@ -879,10 +878,10 @@ and the [destructive-edit guard](#destructive-edit-guard) adds
 attempt spends at most one guard retry, so at most one of `rewriteRetries`,
 `copyRetries` and `deleteRetries` is present, unless the call was attempted
 again after a [transient failure](#transient-upstream-failures): its event
-then sums both attempts' guard retries (each present as 1 or 2).
+then merges both attempts' guard retries.
 
 When the [rewrite guard](#rewrite-guard) refused an answer and retried, the
-event carries `"rewriteRetries": 1` (2 when both attempts spent it), also on
+event carries `"rewriteRetries": 1`, also on
 a failure of the retry. When a
 refused rewrite was returned unchanged, it carries `"rewritePassed": 1`: the
 retry rewrote again, the retry failed after a complete first answer, or no
