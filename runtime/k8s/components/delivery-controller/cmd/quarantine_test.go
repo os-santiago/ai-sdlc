@@ -24,8 +24,8 @@ func (f *fakeQuarantines) DeliveryQuarantines(ctx context.Context, repository st
 	return f.quarantines, f.listErr
 }
 
-func (f *fakeQuarantines) ClearDeliveryQuarantine(ctx context.Context, runID, actor, note string) (store.DeliveryQuarantineClear, error) {
-	f.clears = append(f.clears, runID+"|"+actor+"|"+note)
+func (f *fakeQuarantines) ClearDeliveryQuarantine(ctx context.Context, repository, runID, actor, note string) (store.DeliveryQuarantineClear, error) {
+	f.clears = append(f.clears, repository+"|"+runID+"|"+actor+"|"+note)
 	if f.clearErr != nil {
 		return store.DeliveryQuarantineClear{}, f.clearErr
 	}
@@ -69,7 +69,7 @@ func TestOperatorListsAndClearsQuarantines(t *testing.T) {
 			t.Fatal(i, out.String(), err)
 		}
 	}
-	if len(journal.clears) != 2 || journal.clears[0] != run+"|ops-oncall|rollout verified by hand" {
+	if len(journal.clears) != 2 || journal.clears[0] != "example-org/super-heroes|"+run+"|ops-oncall|rollout verified by hand" {
 		t.Fatal(journal.clears)
 	}
 }
@@ -106,6 +106,12 @@ func TestOperatorRefusesBadArgumentsAndSanitizesErrors(t *testing.T) {
 	err = operate(context.Background(), []string{"list-quarantines"}, &fakeQuarantines{}, func() (string, error) { return "", errors.New("no policy") }, &out)
 	if err == nil || out.Len() != 0 {
 		t.Fatal("list without a scope", err, out.String())
+	}
+	journal := &fakeQuarantines{}
+	err = operate(context.Background(), []string{"clear-quarantine", "--run", run, "--actor", "ops-oncall", "--note", "x"}, journal,
+		func() (string, error) { return "", errors.New("no policy") }, &out)
+	if err == nil || out.Len() != 0 || len(journal.clears) != 0 {
+		t.Fatal("clear without a scope", err, out.String())
 	}
 	if !operatorCommand([]string{"clear-quarantine"}) || operatorCommand(nil) || operatorCommand([]string{"serve"}) {
 		t.Fatal("operator command detection")

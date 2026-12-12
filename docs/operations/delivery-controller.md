@@ -383,6 +383,14 @@ A quarantine **blocks** its module until one of these follows it:
   migration 0064, so an upgrade does not hold a module that has delivered
   successfully since.
 
+**Upgrade step.** Migration 0064 begins holding modules whose recorded
+quarantines nothing ended. Right after upgrading an installation that ran
+deliveries to the release that carries it, run `list-quarantines` once in
+the controller pod (below) and, for every held module it prints,
+investigate production — a pre-upgrade `uncertain`, `rollback-uncertain`
+or `recovery-failed` run may have left it in an unconfirmed state — then
+clear the run it names, or leave the hold until production is confirmed.
+
 ### Clear a quarantine
 
 Investigate first: compare the module's Deployment and pods with the
@@ -427,7 +435,7 @@ the run it shows.
 - **The newest one.** A clear of a run while a later quarantine of the same
   module still blocks it is refused: clear the newest run that
   `list-quarantines` shows (it covers the older ones). A run that is not
-  quarantined is refused too.
+  quarantined — or not of the installed repository — is refused too.
 
 **Why a controller subcommand, not a GitHub label.** The delivery
 controller has no forge credential and reads no issue content by design;

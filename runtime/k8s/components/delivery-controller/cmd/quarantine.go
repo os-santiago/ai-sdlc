@@ -26,7 +26,7 @@ const (
 // (*store.DB implements it).
 type quarantineJournal interface {
 	DeliveryQuarantines(ctx context.Context, repository string) ([]store.DeliveryQuarantine, error)
-	ClearDeliveryQuarantine(ctx context.Context, runID, actor, note string) (store.DeliveryQuarantineClear, error)
+	ClearDeliveryQuarantine(ctx context.Context, repository, runID, actor, note string) (store.DeliveryQuarantineClear, error)
 }
 
 type quarantineItem struct {
@@ -67,7 +67,8 @@ func operatorCommand(args []string) bool {
 }
 
 // operate runs one operator subcommand and writes its JSON answer to out.
-// repository returns the installed repository (list-quarantines only).
+// repository returns the installed repository: only its quarantines are
+// listed and only a run of it is cleared.
 func operate(ctx context.Context, args []string, journal quarantineJournal, repository func() (string, error), out io.Writer) error {
 	if !operatorCommand(args) {
 		return errUsage
@@ -102,7 +103,12 @@ func operate(ctx context.Context, args []string, journal quarantineJournal, repo
 		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *run == "" || *actor == "" || *note == "" {
 			return errUsage
 		}
-		cleared, err := journal.ClearDeliveryQuarantine(ctx, *run, *actor, *note)
+		// Only a run of the installed repository is cleared.
+		repo, err := repository()
+		if err != nil {
+			return errors.New("the installed delivery scope is unavailable")
+		}
+		cleared, err := journal.ClearDeliveryQuarantine(ctx, repo, *run, *actor, *note)
 		if errors.Is(err, store.ErrDeliveryNotQuarantined) {
 			return errors.New("the delivery run is not quarantined")
 		}
