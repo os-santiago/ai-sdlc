@@ -59,6 +59,7 @@ import time
 import candidate_install
 import console_route_options
 import delivery_registry
+import dependency_cache_warm_install as dependency_cache_warm
 import dependency_proxy_install
 import install
 import install_console
@@ -156,7 +157,7 @@ MAX_REPOSITORY_MANAGER_CIDRS = 32
 MAX_EXTERNAL_REVIEW_ACTORS = 8
 INSTALL_FIELDS = ({'repository', 'environment', 'profile', 'images', 'runtimeClass', 'githubAuth', 'tektonCINodeSelector',
                    'configureOpenShiftPipelines', 'deliveryRegistry', 'vulnerabilityIntake', 'productionUrl', 'timeout',
-                   'repositoryManager', 'dependencyProxy', 'externalReviewRepair'}
+                   'repositoryManager', 'dependencyProxy', 'externalReviewRepair', 'dependencyCacheWarm'}
                   | set(PATH_FIELDS) | {k for k, _ in BOOLEAN_FLAGS} | {k for k, _ in INTEGER_FLAGS})
 # Flags `./install.sh plan` refuses: credentials and cluster changes belong to local.
 LOCAL_ONLY = ('codexAuthFile', 'modelCredentialFile', 'configureOpenShiftPipelines', 'timeout')
@@ -472,6 +473,19 @@ def validate_dependencies_and_repairs(spec, tekton):
         if spec.get(key) and not (verification and tekton and spec.get('projectManifest') and manager):
             raise ValueError('install.' + key + ' requires install.profile verification, install.tektonCI, '
                              'install.projectManifest and install.repositoryManager')
+    if 'dependencyCacheWarm' in spec:
+        warm = spec['dependencyCacheWarm']
+        _fields(warm, 'install.dependencyCacheWarm', (), ('enabled', 'seconds', 'required'))
+        _bool(warm.get('enabled', True), 'install.dependencyCacheWarm.enabled')
+        _bool(warm.get('required', False), 'install.dependencyCacheWarm.required')
+        if 'seconds' in warm:
+            _integer(warm['seconds'], 'install.dependencyCacheWarm.seconds', dependency_cache_warm.MIN_SECONDS,
+                     dependency_cache_warm.MAX_SECONDS)
+        if not spec.get('dependencyCacheAuto'):
+            raise ValueError('install.dependencyCacheWarm requires install.dependencyCacheAuto (the warm fill is the run '
+                             'the verifier would request)')
+        if warm.get('enabled', True) is False and set(warm) != {'enabled'}:
+            raise ValueError('install.dependencyCacheWarm.seconds and required apply only when it is enabled')
     # The installer's rules for the review and verification repairs.
     for key in ('reviewRepair', 'reviewVerdictReask'):
         if spec.get(key) and not spec.get('independentReview'):
@@ -787,10 +801,20 @@ def storage_args(config):
     return [item for key, flag in STORAGE_FLAGS if key in storage for item in (flag, storage[key])]
 
 
+def warm_options(spec):
+    """install.dependencyCacheWarm with its defaults: with
+    install.dependencyCacheAuto, up warms the cache unless enabled is false
+    (#1184), waiting dependency_cache_warm.DEFAULT_SECONDS. None when off."""
+    warm = spec.get('dependencyCacheWarm', {})
+    if not spec.get('dependencyCacheAuto') or warm.get('enabled', True) is False:
+        return None
+    return {'seconds': warm.get('seconds', dependency_cache_warm.DEFAULT_SECONDS), 'required': warm.get('required', False)}
+
+
 def dependency_and_repair_args(spec):
-    """--repository-manager, --dependency-proxy and --external-review-repair
-    with their options; the boolean and integer fields are in BOOLEAN_FLAGS and
-    INTEGER_FLAGS."""
+    """--repository-manager, --dependency-proxy, --external-review-repair and
+    --dependency-cache-warm-* with their options; the boolean and integer
+    fields are in BOOLEAN_FLAGS and INTEGER_FLAGS."""
     argv = []
     manager = spec.get('repositoryManager')
     if manager is not None:
@@ -806,6 +830,11 @@ def dependency_and_repair_args(spec):
             argv += ['--external-review-actor', actor]
         if review.get('resolveNotApplicable'):
             argv.append('--external-review-resolve-not-applicable')
+    warm = warm_options(spec)
+    if warm is not None:
+        argv += ['--dependency-cache-warm-seconds', str(warm['seconds'])]
+        if warm['required']:
+            argv.append('--dependency-cache-warm-required')
     return argv
 
 
@@ -977,6 +1006,14 @@ def plan_up(config):
                       'run': ['./install.sh'] + installer_args(config, 'local')}
     if 'repositoryManager' in config['install']:
         installer_step['notice'] = REPOSITORY_MANAGER_NOTICE
+    warm = warm_options(config['install'])
+    if warm is not None:
+        installer_step['dependencyCacheWarm'] = dict(warm, note=(
+            'after the install, the installer requests the first fill of the base dependency cache (the run the '
+            'verifier would request) and waits up to the seconds for its seal; '
+            + ('the install fails when it is not sealed by then' if warm['required'] else
+               'a slower fill continues in background (the report names the PipelineRun)')
+            + ' (install.dependencyCacheWarm)'))
     steps.append(installer_step)
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
             'offline': True, 'files': local_files(config), 'steps': steps,
@@ -1424,8 +1461,7 @@ def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
         state = kata_nodes(cluster)
         if not state['runtimeClass']:
             return False, 'RuntimeClass kata absent'
-        stuck = state['waitingToInstall'] + state['failedToInstall']
-        if stuck and not state['inProgress']:
+        if state['stuck'] and not state['inProgress']:
             # A finished rollout that left nodes waiting or failed never
             # installs them; a short grace lets the operator reconcile a
             # just created or patched KataConfig first.
@@ -1499,7 +1535,15 @@ def kata_nodes(cluster, kata_config=None):
     RuntimeClass kata schedules onto (its scheduling.nodeSelector).
     scheduledWithoutRuntime lists the nodes a kata pod can land on that are
     not in status.kataNodes.installed: such a pod stays Pending with
-    "failed to find runtime handler kata"."""
+    "failed to find runtime handler kata".
+
+    stuck lists the waitingToInstall and failedToInstall nodes that still
+    matter, and stale those that do not: a node neither the KataConfig's
+    selector nor the RuntimeClass's scheduling label selects any more. After
+    an in-place selector change the operator removes the kata label from the
+    nodes it no longer selects but may keep them in its waiting list (#1184);
+    no kata pod can land there, so only the labels and the installed list
+    decide."""
     if kata_config is None:
         configs = cluster.get(KATA_CONFIG)
         kata_config = configs[0] if configs else {}
@@ -1519,14 +1563,25 @@ def kata_nodes(cluster, kata_config=None):
         state['scheduled'] = sorted(_meta(n).get('name') for n in nodes
                                     if all((_meta(n).get('labels') or {}).get(k) == v for k, v in selector.items()))
         state['scheduledWithoutRuntime'] = [n for n in state['scheduled'] if n not in state['installed']]
+    labels = {_meta(n).get('name'): _meta(n).get('labels') or {} for n in nodes}
+    pool = state['poolSelector']
+
+    def stale(name):
+        return (runtime is not None and name in labels and name not in state['scheduled']
+                and not _selects(pool, labels[name]))
+    pending = sorted(set(state['waitingToInstall'] + state['failedToInstall']))
+    state['stale'] = [n for n in pending if stale(n)]
+    state['stuck'] = [n for n in pending if n not in state['stale']]
     return state
 
 
 def stuck_message(state, config, owned):
     """Why nodes will not install kata, and the remedy for who owns the KataConfig."""
+    stuck = set(state['stuck'])
     detail = ('KataConfig ' + str(state['kataConfig']) + ' has nodes that will not install the kata runtime '
-              '(waitingToInstall: ' + (', '.join(state['waitingToInstall']) or 'none') + '; failedToInstall: '
-              + (', '.join(state['failedToInstall']) or 'none') + ') while no rollout is in progress. ')
+              '(waitingToInstall: ' + (', '.join(n for n in state['waitingToInstall'] if n in stuck) or 'none')
+              + '; failedToInstall: ' + (', '.join(n for n in state['failedToInstall'] if n in stuck) or 'none')
+              + ') while no rollout is in progress. ')
     if state['scheduledWithoutRuntime']:
         detail += ('Kata pods can still be scheduled onto ' + ', '.join(state['scheduledWithoutRuntime'])
                    + ' and fail with "failed to find runtime handler kata". ')
@@ -1545,7 +1600,7 @@ def refuse_stuck_kata_config(cluster, config, current, owned):
     progress never get the runtime, yet carry the kata scheduling label, so
     up refuses with the remedy instead of continuing."""
     state = kata_nodes(cluster, current)
-    if (state['waitingToInstall'] or state['failedToInstall']) and not state['inProgress']:
+    if state['stuck'] and not state['inProgress']:
         raise ValueError(stuck_message(state, config, owned) + '. Nothing was changed')
 
 
@@ -2135,6 +2190,9 @@ def status(config, cluster, installer=None):
             state = kata_nodes(cluster, configs[0])
             report['kata'] = {k: state[k] for k in ('kataConfig', 'poolSelector', 'inProgress', 'installed', 'installing',
                                                     'waitingToInstall', 'failedToInstall', 'scheduledWithoutRuntime')}
+            if state['stale']:
+                # Listed by the operator but no longer selected or labelled.
+                report['kata']['staleWaiting'] = state['stale']
             problems = []
             if not state['installed']:
                 problems.append('no node has the kata runtime installed')
@@ -2143,8 +2201,8 @@ def status(config, cluster, installer=None):
             if state['scheduledWithoutRuntime']:
                 problems.append('kata pods can be scheduled onto nodes without the runtime ("failed to find runtime '
                                 'handler kata"): ' + ', '.join(state['scheduledWithoutRuntime']))
-            if (state['waitingToInstall'] or state['failedToInstall']) and not state['inProgress']:
-                problems.append('nodes wait or failed to install kata with no rollout in progress')
+            if state['stuck'] and not state['inProgress']:
+                problems.append('nodes wait or failed to install kata with no rollout in progress: ' + ', '.join(state['stuck']))
             report['kata']['problems'] = problems
         elif config.get('operators', {}).get('sandbox', {}).get('mode') == 'kata':
             report['kata'] = {'kataConfig': None, 'problems': ['no KataConfig']}

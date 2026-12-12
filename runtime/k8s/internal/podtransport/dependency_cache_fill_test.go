@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -201,5 +202,53 @@ func TestDependencyCacheRunSourceClaimUsesTheWorkspaceStorageClass(t *testing.T)
 	source := run["spec"].(map[string]any)["workspaces"].([]any)[0].(map[string]any)
 	if source["name"] != "source" || !reflect.DeepEqual(source["volumeClaimTemplate"], tektontasks.WorkspaceClaimTemplateFor("4Gi", "gp3-csi")) {
 		t.Fatalf("source workspace: %v", source)
+	}
+}
+
+// testdata/dependency-cache-run.json holds the request of
+// cacheRequestFixture and the run DependencyCacheRun builds for it off and
+// on OpenShift. The installer's warm fill (tools/dependency_cache_warm_install.py,
+// issue #1184) renders the same run in Python and its test compares it with
+// this file, so the two renderings cannot drift apart. Regenerate with
+// AI_SDLC_UPDATE_GOLDEN=1.
+func TestDependencyCacheRunGolden(t *testing.T) {
+	r := cacheRequestFixture()
+	r.StorageClass = "gp3-csi"
+	name := "deps-cache-" + r.Key[:32] + "-0a1b2c"
+	modules := make([]map[string]any, len(r.Modules))
+	for i, m := range r.Modules {
+		args := m.MavenArgs
+		if args == nil {
+			args = []string{}
+		}
+		modules[i] = map[string]any{"name": m.Name, "services": m.Services, "mavenArgs": args, "browser": m.Browser}
+	}
+	runs := map[string]any{}
+	for platform, openShift := range map[string]bool{"kind": false, "openshift": true} {
+		withCatalogOpenShift(t, openShift)
+		runs[platform] = jsonRoundTrip(t, DependencyCacheRun(r, name))
+	}
+	golden := map[string]any{
+		"request": map[string]any{"key": r.Key, "repository": r.Repository, "revision": r.Revision, "modules": modules,
+			"settings": map[string]any{"storageSize": r.Size, "storageClass": r.StorageClass, "accessMode": r.AccessMode}},
+		"name": name, "runs": runs,
+	}
+	got, err := json.MarshalIndent(golden, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, '\n')
+	path := "testdata/dependency-cache-run.json"
+	if os.Getenv("AI_SDLC_UPDATE_GOLDEN") == "1" {
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("%s is stale; regenerate with AI_SDLC_UPDATE_GOLDEN=1:\n%s", path, got)
 	}
 }

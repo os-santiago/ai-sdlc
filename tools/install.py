@@ -812,6 +812,8 @@ def _main(argv, stack):
     parser.add_argument('--dependency-cache-auto', action='store_true', default=None, help='Let the verifier fill and seal a missing base dependency cache deps-<key> automatically (the manifest\'s tekton.modules at the verification\'s base revision, through the repository manager; docs/operations/dependency-cache.md#automated-refresh-and-seal) and wait for it instead of stopping with dependencies-unavailable; requires the verification profile, --project-manifest with verification.dependencies and 1-8 tekton.modules, --tekton-ci and an in-cluster or egress-pinned repository manager; off by default, and omitting it on a later install disables it')
     parser.add_argument('--dependency-cache-auto-size', help='Size of each automated cache claim (1Gi to 999Gi); default 8Gi')
     parser.add_argument('--dependency-cache-auto-wait', type=int, help='Seconds a verification waits for its sealed cache (60-3600); default 1200')
+    parser.add_argument('--dependency-cache-warm-seconds', type=int, help='After local completes, request the first automated fill of the base dependency cache (the run the verifier would request, for the manifest\'s base-branch head) and wait up to this many seconds (60-3600) for its seal, so the first verification finds it (docs/operations/dependency-cache.md#warm-at-install); requires --dependency-cache-auto; off by default (./install.sh openshift up enables it, install.dependencyCacheWarm). A slower fill keeps running in background and the install still succeeds')
+    parser.add_argument('--dependency-cache-warm-required', action='store_true', default=None, help='Fail the install (after recording it) when the warm fill has not sealed the cache within --dependency-cache-warm-seconds')
     parser.add_argument('--repository-manager-egress-cidr', action='append', help='IPv4 network the repository manager path may reach: with nexus, the upstream\'s public addresses on TCP 443; with --repository-manager-url, the external manager\'s addresses on its port (private networks allowed); repeatable, at most 32; default: any public address')
     parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install the reviewed Maven CI catalog (docs/operations/tekton-ci.md): on kind with pinned upstream Tekton Pipelines; on --platform openshift into the OpenShift Pipelines operator\'s Tekton, which a read-only preflight checks first (docs/operations/openshift.md#tekton-ci-on-openshift)')
     parser.add_argument('--tekton-ci-node-selector', action='append', metavar='KEY=VALUE', help='--platform openshift with --tekton-ci: node label the CI run template may select (repeatable; default none)')
@@ -894,6 +896,8 @@ def _main(argv, stack):
     dependency_overlay = dependency_overlay_install.parse(args, project_manifest, repository_manager)
     import dependency_cache_auto_install
     dependency_cache_auto = dependency_cache_auto_install.parse(args, project_manifest, repository_manager)
+    import dependency_cache_warm_install as dependency_cache_warm
+    dependency_cache_warm_options = dependency_cache_warm.parse(args, dependency_cache_auto)
     repository_manager_memory = None
     if in_cluster_manager and args.platform == 'kind':
         # Before any effect: the host, and a capped single node, must hold it.
@@ -1334,6 +1338,8 @@ def _main(argv, stack):
                              if dependency_overlay else {}),
                           **({'dependencyCacheAuto': dependency_cache_auto_install.values(dependency_cache_auto, storage_options.shared_class(args, bool(args.shared_storage)))}
                              if dependency_cache_auto else {}),
+                          **({'dependencyCacheWarm': dependency_cache_warm.plan(dependency_cache_warm_options, project_manifest)}
+                             if dependency_cache_warm_options else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
                              if node_resources else {}),
@@ -1858,6 +1864,16 @@ def _main(argv, stack):
                                                                                      contract=False)
     elif previous_repository_manager(state):
         repository_manager_report = {'removed': repository_manager_install.remove(run, kubectl, cluster_uid)}
+    dependency_cache_warm_report = None
+    if dependency_cache_warm_options:
+        # Last, once the chart (the verifier's cache sealer), Tekton CI (the
+        # catalog pipeline) and the repository manager's consumer contract
+        # are in place: the first fill of the base cache, so the first
+        # verification finds it sealed (#1184). A slow fill never fails the
+        # install unless --dependency-cache-warm-required.
+        dependency_cache_warm_report = dependency_cache_warm.after_install(
+            run, kubectl, project_manifest, public_values['dependencyCacheAuto'], dependency_cache_warm_options,
+            platform=args.platform, storage_class=args.storage_class)
     report = {'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE, 'provider': provider,
               'repository': args.repository, 'environment': args.environment,
               'configurationDigest': config_digest,
@@ -1890,6 +1906,7 @@ def _main(argv, stack):
               **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
               **({'dependencyCacheAuto': public_values['dependencyCacheAuto']} if dependency_cache_auto else {}),
+              **({'dependencyCacheWarm': dependency_cache_warm_report} if dependency_cache_warm_report else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
@@ -1903,6 +1920,9 @@ def _main(argv, stack):
         # admits no peer by default, so port-forward is the access path.
         print('Flow console: kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + str(kube_context)
               + ' -n ' + NAMESPACE + ' port-forward svc/' + CONSOLE_SERVICE + ' 8080:8091  (then open http://127.0.0.1:8080/)', file=sys.stderr)
+    if dependency_cache_warm_report:
+        # Recorded above: the installation itself is complete.
+        dependency_cache_warm.require(dependency_cache_warm_options, dependency_cache_warm_report)
     return 0
 
 

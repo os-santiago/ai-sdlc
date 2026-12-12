@@ -696,6 +696,51 @@ class UpTests(Base):
         for i in range(3):
             self.assertNotIn(KATA_LABEL, fake.find('nodes', 'control-plane-%d' % i)['metadata']['labels'])
 
+    def stale_waiting_cluster(self, nodes=SIX_NODES):
+        """The live beta after the in-place selector patch (#1184): the
+        operator removed the kata label from the control-plane nodes and
+        installed on the workers, but kept the control-plane nodes in
+        waitingToInstall."""
+        fake = FakeCluster(nodes=nodes)
+        kata = up.prerequisite_objects(up.validate(json.loads(EXAMPLE.read_text())), UID)['kataConfig']
+        kata['spec'] = {'kataConfigPoolSelector': up.kata_pool_selector({})}
+        fake.add(kata)
+        fake.add({'kind': 'Subscription', 'metadata': {'name': 'osc', 'namespace': 'other-osc'}, 'spec': {'name': up.OSC_PACKAGE}})
+        fake.progress()
+        masters = [n for n, roles in nodes if 'master' in roles]
+        stored = fake.find(up.KATA_CONFIG, 'cluster-kataconfig')
+        stored['status']['kataNodes']['waitingToInstall'] = list(masters)
+        return fake, masters
+
+    def test_a_stale_waiting_list_does_not_stop_a_rerun(self):
+        fake, masters = self.stale_waiting_cluster()
+        for name in masters:
+            self.assertNotIn(KATA_LABEL, fake.find('nodes', name)['metadata']['labels'])
+        state = up.kata_nodes(up.Cluster(up.load(self.write()), {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock))
+        self.assertEqual((state['stale'], state['stuck']), (masters, []))
+        code, out = self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['sandbox']['runtimeClass'],
+                         'RuntimeClass kata present; installed on worker-0, worker-1, worker-2')
+        self.assertNotIn(('patch', up.KATA_CONFIG, 'cluster-kataconfig'), fake.mutations)
+
+    def test_without_a_pool_selector_no_waiting_node_is_stale(self):
+        # No selector selects every node, as the operator reads it.
+        fake, masters = self.stale_waiting_cluster()
+        fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec'] = {}
+        state = up.kata_nodes(up.Cluster(up.load(self.write()), {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock))
+        self.assertEqual((state['stale'], state['stuck']), ([], masters))
+
+    def test_a_labelled_waiting_node_still_counts(self):
+        # Only the label and the selector decide: a waiting node that keeps
+        # the kata label (kata pods land there) is stuck, as before.
+        fake, masters = self.stale_waiting_cluster()
+        fake.find('nodes', masters[0])['metadata']['labels'][KATA_LABEL] = ''
+        state = up.kata_nodes(up.Cluster(up.load(self.write()), {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock))
+        self.assertEqual((state['stale'], state['stuck']), (masters[1:], masters[:1]))
+        with self.assertRaisesRegex(ValueError, 'waitingToInstall: ' + masters[0] + ';'):
+            self.main(['up', '--config', str(self.write())], fake)
+
     def test_a_compact_cluster_gets_no_pool_selector(self):
         # Every node is a control-plane node: the default selector would
         # match none; the operator uses the master pool there.
@@ -1190,6 +1235,18 @@ class StatusTests(Base):
         code, report = self.status(fake)
         self.assertEqual((code, report['kata']['waitingToInstall'], report['kata']['problems']), (0, [], []))
 
+    def test_status_ignores_a_stale_waiting_list(self):
+        # #1184: after the selector patch the operator kept the unlabelled
+        # control-plane node in waitingToInstall.
+        self.record()
+        fake = installed_cluster()
+        add_workloads(fake)
+        fake.progress()
+        fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['status']['kataNodes']['waitingToInstall'] = ['master-0']
+        code, report = self.status(fake)
+        self.assertEqual((code, report['kata']['problems'], report['kata']['staleWaiting']), (0, [], ['master-0']))
+        self.assertTrue(report['ready'])
+
     def test_status_is_not_ready_when_kata_can_run_nowhere(self):
         self.record()
         fake = installed_cluster()
@@ -1620,6 +1677,45 @@ class DemoOptionsTests(Base):
         for flag in NEW_FLAGS:
             self.assertNotIn(flag, argv)
 
+    def test_the_dependency_cache_is_warmed_by_default_with_auto(self):
+        # #1184: with dependencyCacheAuto, up passes the warm flags unless
+        # dependencyCacheWarm.enabled is false.
+        flags = lambda argv: argv[argv.index('--dependency-cache-warm-seconds'):] if '--dependency-cache-warm-seconds' in argv else []
+        for command in ('local', 'plan'):
+            argv = up.installer_args(up.load(self.write(install=DEMO)), command)
+            self.assertEqual(flags(argv)[:2], ['--dependency-cache-warm-seconds', '1800'])
+            self.assertNotIn('--dependency-cache-warm-required', argv)
+        argv = up.installer_args(up.load(self.write(install=dict(DEMO, dependencyCacheWarm={'seconds': 3600, 'required': True}))))
+        self.assertEqual(argv[argv.index('--dependency-cache-warm-seconds') + 1], '3600')
+        self.assertIn('--dependency-cache-warm-required', argv)
+        for install_fields in (dict(DEMO, dependencyCacheWarm={'enabled': False}), dict(DEMO, dependencyCacheAuto=False)):
+            argv = up.installer_args(up.load(self.write(install=install_fields)))
+            self.assertNotIn('--dependency-cache-warm-seconds', argv)
+        step = up.plan_up(up.load(self.write(install=DEMO)))['steps'][-1]
+        self.assertEqual(step['step'], 'installer')
+        self.assertEqual((step['dependencyCacheWarm']['seconds'], step['dependencyCacheWarm']['required']), (1800, False))
+        self.assertIn('continues in background', step['dependencyCacheWarm']['note'])
+        self.assertNotIn('dependencyCacheWarm', up.plan_up(up.load(self.write()))['steps'][-1])
+
+    def test_invalid_dependency_cache_warm_is_refused_by_both(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        for name, warm in {'short': {'seconds': 59}, 'long': {'seconds': 3601}, 'string': {'seconds': '600'},
+                           'unknown': {'wait': 600}, 'enabled string': {'enabled': 'yes'},
+                           'required string': {'required': 'yes'}}.items():
+            with self.subTest(name):
+                config = self.demo(dependencyCacheWarm=warm)
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(config, schema)
+                with self.assertRaises(ValueError):
+                    up.validate(config)
+        with self.assertRaisesRegex(ValueError, 'dependencyCacheWarm requires install.dependencyCacheAuto'):
+            up.validate(self.demo(dependencyCacheAuto=False, dependencyCacheWarm={'seconds': 600}))
+        with self.assertRaisesRegex(ValueError, 'apply only when it is enabled'):
+            up.validate(self.demo(dependencyCacheWarm={'enabled': False, 'seconds': 600}))
+        self.assertEqual(set(json.loads(up.SCHEMA.read_text())['properties']['install']['properties']['dependencyCacheWarm']
+                             ['properties']), {'enabled', 'seconds', 'required'})
+
     def test_invalid_values_are_refused_by_both(self):
         import jsonschema
         schema = json.loads(up.SCHEMA.read_text())
@@ -1757,6 +1853,8 @@ class DemoOptionsTests(Base):
         self.assertEqual(plan['repositoryManager']['mode'], 'nexus')
         self.assertIn('dependencyOverlay', plan)
         self.assertIn('dependencyCacheAuto', plan)
+        # The installer validates and plans up's default warm fill (#1184).
+        self.assertEqual((plan['dependencyCacheWarm']['seconds'], plan['dependencyCacheWarm']['required']), (1800, False))
         self.assertEqual(plan['externalReviewRepair'], {'enabled': True, 'actors': ['coderabbitai'],
                                                          'resolveNotApplicable': False})
         self.assertEqual((plan['generatorTools']['calls'], plan['generatorTools']['seconds']), (4, 240))
