@@ -40,7 +40,8 @@ created it.
 Two privilege tiers (installerIdentity, #1205): the configured kubeconfig
 and context (a cluster administrator) do the bootstrap above and create the
 dedicated installer service account ai-sdlc-system/ai-sdlc-installer with its
-ClusterRole (tools/openshift_installer_identity.py); the installer, Helm, the
+least-privilege roles and the installation's namespaces
+(tools/openshift_installer_identity.py); the installer, Helm, the
 production role and down's removal of the installation then run with a
 short-lived TokenRequest token of it, minted per run, refreshed before it
 expires and kept in a private temporary kubeconfig removed on exit.
@@ -64,8 +65,10 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 import candidate_install
@@ -1103,17 +1106,20 @@ def identities(config):
             'installerSteps': ['installer (./install.sh local: Helm release, Tekton CI catalog, namespaced changes)',
                                'production bootstrap (production.yml)', 'down: Helm uninstall, installer-owned cluster '
                                'objects and namespaces'],
-            'adminSteps': ['operators, KataConfig, RuntimeClass, image registry patch, administrator Group, the installer '
-                           'identity itself', 'down: operators (--remove-operators), administrator Group, the installer '
+            'adminSteps': ['operators, KataConfig, RuntimeClass, image registry patch, administrator Group, the '
+                           'installation\'s namespaces and the installer identity itself', 'down: operators (--remove-operators), administrator Group, the installer '
                            'identity (last)']}
 
 
 def installer_identity_plan_step(config):
     objects = installer_identity_objects(config)
-    return {'step': 'installer-identity', 'createIfAbsent': [item for _, item in objects.values()],
-            'updateIfOwned': 'the rules of the owned ClusterRole and Role, and the subjects of the owned bindings, '
+    return {'step': 'installer-identity',
+            'namespacesIfAbsent': [item['metadata']['name'] for item in prepared_namespace_objects(config)],
+            'createIfAbsent': [item for _, item in objects.values()],
+            'updateIfOwned': 'the rules of the owned ClusterRoles and Roles, and the subjects of the owned bindings, '
                              'when they differ from this version\'s',
-            'refusedWhen': 'any of these objects exists but up did not create it (nothing is changed)',
+            'refusedWhen': 'any of these objects exists but up did not create it, or one of the namespaces exists but '
+                           'is not this installation\'s (nothing is changed)',
             'escalationNote': installer_identity.ESCALATION_NOTE,
             **({'administratorExemption': 'the installer passes --admin-user ' + installer_identity.USERNAME
                 + ': the Tekton CI admission policies exempt that user name (no OpenShift Group applies to a service '
@@ -1377,17 +1383,62 @@ def delete_admin_group(cluster, item, cluster_uid, cluster_name):
 INSTALLER_ACCESS_SECONDS = 120
 
 
+def identity_objects(config):
+    """key -> (resource, unowned object) of the installer identity for this
+    configuration (its production namespace and Tekton CI)."""
+    return installer_identity.bootstrap_objects(installer_identity.production_namespace(config),
+                                                bool(config['install'].get('tektonCI')))
+
+
 def installer_identity_objects(config, cluster_uid='CLUSTER_UID'):
     """key -> (resource, owned object) of the installer identity."""
     return {key: (resource, _owned(item, cluster_uid, config['cluster']))
-            for key, (resource, item) in installer_identity.bootstrap_objects().items()}
+            for key, (resource, item) in identity_objects(config).items()}
+
+
+def prepared_namespace_objects(config, cluster_uid='CLUSTER_UID'):
+    """The installation's namespaces as the bootstrap tier creates them
+    when absent: installation-owned (the cluster UID, so the installer
+    adopts them and down deletes them as before), marked as prepared by up,
+    never with up's created-by marker. Production carries no ownership: it
+    is never deleted."""
+    production = installer_identity.production_namespace(config)
+    objects = installer_identity.prepared_namespaces(production)
+    for item in objects:
+        if item['metadata']['name'] != production:
+            item['metadata'].setdefault('annotations', {}).update({
+                OWNER_ANNOTATION: cluster_uid, installer_identity.PREPARED_ANNOTATION: installer_identity.PREPARED_BY,
+                UP_CLUSTER_ANNOTATION: config['cluster']})
+    return objects
+
+
+def installation_namespace(item, cluster_uid, production):
+    """An existing namespace the installer identity may be bound in: this
+    installation's (its cluster UID or the release's Helm metadata), the
+    runtime namespace the installer labels, or the configured production
+    namespace, which the installer writes in by design."""
+    meta = _meta(item)
+    name = meta.get('name')
+    return (name == production or installer_owned(item, cluster_uid)
+            or (name == RELEASE_NAMESPACE and (meta.get('labels') or {}).get('app.kubernetes.io/part-of') == 'ai-sdlc'))
 
 
 def plan_installer_identity(cluster, config, cluster_uid):
-    """Read-only, before any change: each object of the installer identity
-    and its current state. An object of that name up did not create is
-    refused: its owner could mint tokens of, or rebind, the identity."""
-    planned = []
+    """Read-only, before any change: each namespace and object of the
+    installer identity and its current state. A namespace that is not this
+    installation's, or an object of that name up did not create, is refused:
+    the identity would gain rights in someone else's namespace, or whoever
+    owns the object could mint tokens of, or rebind, the identity."""
+    planned = {'namespaces': [], 'objects': []}
+    production = installer_identity.production_namespace(config)
+    for item in prepared_namespace_objects(config, cluster_uid):
+        name = item['metadata']['name']
+        current = cluster.get('namespaces', name)
+        if current is not None and not installation_namespace(current, cluster_uid, production):
+            raise ValueError('Namespace ' + name + ' exists but is not this installation\'s, so the installer identity '
+                             'cannot be bound in it. Nothing was changed. Remove it, or set installerIdentity.mode to '
+                             'kubeconfig')
+        planned['namespaces'].append((item, current))
     for key, (resource, item) in installer_identity_objects(config, cluster_uid).items():
         meta = item['metadata']
         current = cluster.get(resource, meta['name'], meta.get('namespace'))
@@ -1396,16 +1447,20 @@ def plan_installer_identity(cluster, config, cluster_uid):
                              + meta['name'] + ' exists but up did not create it, so it cannot be the installer identity '
                              '(whoever owns it could mint its tokens or change its permissions). Nothing was changed. '
                              'Remove it, or set installerIdentity.mode to kubeconfig')
-        planned.append((key, resource, item, current))
+        planned['objects'].append((key, resource, item, current))
     return planned
 
 
 def ensure_installer_identity(cluster, planned):
-    """Create what is absent; bring the rules and subjects of the objects up
-    owns to this version's (kubectl replace, guarded by the resourceVersion
-    read in the plan)."""
-    report = {}
-    for key, _, item, current in planned:
+    """Create the absent namespaces, then what is absent of the identity;
+    bring the rules and subjects of the objects up owns to this version's
+    (kubectl replace, guarded by the resourceVersion read in the plan)."""
+    report, namespaces = {}, {}
+    for item, current in planned['namespaces']:
+        if current is None:
+            cluster.create(item)
+        namespaces[item['metadata']['name']] = 'created' if current is None else 'present'
+    for key, _, item, current in planned['objects']:
         if current is None:
             cluster.create(item)
             report[key] = 'created'
@@ -1419,32 +1474,58 @@ def ensure_installer_identity(cluster, planned):
             desired['metadata']['resourceVersion'] = _meta(current)['resourceVersion']
         cluster.run(cluster.kubectl + ['replace', '-f', '-'], input=json.dumps(desired, sort_keys=True), capture_output=True)
         report[key] = 'updated (' + ', '.join(drift) + ')'
+    report['namespaces'] = namespaces
     return report
 
 
-def wait_installer_access(cluster, changed):
-    """With the installer's kubeconfig: its RBAC is in effect. Each
-    kube-apiserver has its own RBAC cache, so a just created or changed
-    binding needs ADMIN_GROUP_CONFIRMATIONS consecutive answers."""
-    needed = ADMIN_GROUP_CONFIRMATIONS if changed else 1
+def access_checks(config, report):
+    """(check, changed) per binding of the identity: one kubectl auth can-i
+    each, as the service account, for a verb only that binding grants."""
+    changed = lambda *keys: any(report.get(key) != 'present' for key in keys)
+    checks = [(['create', 'validatingadmissionpolicies.admissionregistration.k8s.io'],
+               changed('clusterRole', 'clusterRoleBinding'))]
+    production = installer_identity.production_namespace(config)
+    local = installer_identity.local_rules(production)
+    for namespace in installer_identity.bound_namespaces(production):
+        checks.append((['create', 'configmaps', '-n', namespace],
+                       changed('namespacedClusterRole', 'roleBinding:' + namespace)
+                       or (report.get('namespaces') or {}).get(namespace) == 'created'))
+        if namespace in local:
+            checks.append((['create', 'secrets', '-n', namespace],
+                           changed('localRole:' + namespace, 'localRoleBinding:' + namespace)))
+    for key, namespace, _, rules in installer_identity.EXTERNAL_ROLES:
+        if key + 'Role' not in report:
+            continue
+        groups, resources, verbs, names, _ = rules[-1]
+        checks.append(([verbs[0], resources[0] + ('/' + names[0] if names else ''), '-n', namespace],
+                       changed(key + 'Role', key + 'RoleBinding')))
+    return checks
+
+
+def wait_installer_access(cluster, checks):
+    """With the installer's kubeconfig: its RBAC is in effect, every
+    binding (checks: access_checks). Each kube-apiserver has its own RBAC
+    cache, so after a binding was just created or changed every check must
+    pass ADMIN_GROUP_CONFIRMATIONS consecutive times."""
+    needed = ADMIN_GROUP_CONFIRMATIONS if any(changed for _, changed in checks) else 1
     streak = []
 
     def allowed():
-        result = cluster.run(cluster.kubectl + ['auth', 'can-i', 'create', 'clusterroles.rbac.authorization.k8s.io'],
-                             capture_output=True, check=False)
-        if (result.stdout or '').strip() != 'yes':
-            streak.clear()
-            return False, 'not yet allowed (kubectl auth can-i exit %d)' % result.returncode
+        for check, _ in checks:
+            result = cluster.run(cluster.kubectl + ['auth', 'can-i'] + check, capture_output=True, check=False)
+            if (result.stdout or '').strip() != 'yes':
+                streak.clear()
+                return False, 'not yet allowed: ' + ' '.join(check) + ' (kubectl auth can-i exit %d)' % result.returncode
         streak.append(True)
         return len(streak) >= needed, '%d of %d consecutive checks allowed' % (len(streak), needed)
 
-    return cluster.wait('the installer identity\'s ClusterRole to take effect', INSTALLER_ACCESS_SECONDS, allowed)
+    return cluster.wait('the installer identity\'s roles to take effect', INSTALLER_ACCESS_SECONDS, allowed)
 
 
 def owned_installer_identity(cluster, config, cluster_uid):
     """The installer identity's objects up created, in deletion order."""
-    objects, found = installer_identity.bootstrap_objects(), []
-    for key in installer_identity.TEARDOWN_ORDER:
+    objects, found = identity_objects(config), []
+    for key in installer_identity.teardown_order(objects):
         resource, item = objects[key]
         meta = item['metadata']
         current = cluster.get(resource, meta['name'], meta.get('namespace'))
@@ -1487,6 +1568,34 @@ def restore_state_kubeconfig(config):
         openshift_install.private_copy(Path(config['kubeconfig']), target)
 
 
+def recover_previous_session(config):
+    """What a previous run killed before its cleanup (SIGKILL, power loss)
+    left behind: the state kubeconfig copy naming a session token file that
+    no longer exists becomes the configured kubeconfig again, and session
+    directories of this user whose process is gone are removed. The copy is
+    only parsed when it is JSON (a session kubeconfig is; the configured
+    kubeconfig copied there is left alone). Returns what it did."""
+    done = {}
+    target = install.state_dir(config['cluster']) / 'kubeconfig'
+    try:
+        document = json.loads(target.read_text()) if target.is_file() and not target.is_symlink() else None
+    except (OSError, ValueError):
+        document = None
+    token_files = [((user or {}).get('user') or {}).get('tokenFile') for user in
+                   (document.get('users') or [] if isinstance(document, dict) else [])]
+    stale = [t for t in token_files if isinstance(t, str) and Path(t).parent.name.startswith(installer_identity.SESSION_PREFIX)
+             and not Path(t).exists()]
+    if stale:
+        restore_state_kubeconfig(config)
+        done['stateKubeconfig'] = 'restored (it named a removed installer token file)'
+    removed = installer_identity.sweep_stale_sessions()
+    if removed:
+        done['staleSessions'] = removed
+    if done:
+        print(json.dumps({'recovered': done}, indent=2), file=sys.stderr, flush=True)
+    return done
+
+
 def record_installed_by(config, cluster_uid, identity):
     """The installing identity in the installer's ownership record
     (installedBy); the record's cluster and context fields are unchanged."""
@@ -1518,7 +1627,7 @@ def installing_identity(cluster, config, report):
 
 def installer_identity_status(cluster, config, cluster_uid, recorded):
     objects = {}
-    for key, (resource, item) in installer_identity.bootstrap_objects().items():
+    for key, (resource, item) in identity_objects(config).items():
         meta = item['metadata']
         current = cluster.get(resource, meta['name'], meta.get('namespace'))
         objects[key] = ('absent' if current is None else 'present' if is_up_owned(current, cluster_uid, config['cluster'])
@@ -2064,22 +2173,31 @@ def console_report(cluster, config):
     return {'access': './install.sh console --cluster ' + config['cluster'], **note}
 
 
-def foreign_installation(cluster):
+def foreign_installation(cluster, cluster_uid):
     """Whether the release or its namespace exist although this cluster
-    name has no installer record (installed from elsewhere)."""
-    return helm_release(cluster) is not None or cluster.get('namespace', RELEASE_NAMESPACE) is not None
+    name has no installer record (installed from elsewhere). A namespace
+    up's bootstrap prepared for this cluster (an earlier up that failed
+    before the installer recorded it) is not foreign."""
+    if helm_release(cluster) is not None:
+        return True
+    namespace = cluster.get('namespace', RELEASE_NAMESPACE)
+    annotations = _meta(namespace or {}).get('annotations') or {}
+    return namespace is not None and not (
+        annotations.get(installer_identity.PREPARED_ANNOTATION) == installer_identity.PREPARED_BY
+        and annotations.get(OWNER_ANNOTATION) == cluster_uid)
 
 
 def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
     require_files(config)
+    recover_previous_session(config)
     validation = installer(installer_args(config, 'plan'), capture=True)
     if validation.returncode != 0:
         detail = (validation.stderr or '').strip().splitlines()[-1:] or ['exit %d' % validation.returncode]
         raise ValueError('The installer refused the derived options before any change: ' + detail[0])
     cluster_uid = cluster.identity()
-    if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster):
+    if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster, cluster_uid):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
@@ -2124,13 +2242,19 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     else:
         with installer_session(cluster, config) as session:
             install_config = dict(config, kubeconfig=str(session.kubeconfig))
-            wait_installer_access(cluster.bound(install_config),
-                                  report['installerIdentity'].get('clusterRoleBinding') != 'present'
-                                  or report['installerIdentity'].get('clusterRole') != 'present')
+            wait_installer_access(cluster.bound(install_config), access_checks(config, report['installerIdentity']))
             try:
                 install_tier(install_config)
-            finally:
-                restore_state_kubeconfig(config)
+            except BaseException:
+                # The original failure is what the operator must see: a
+                # failed restore is reported beside it, never instead of it.
+                try:
+                    restore_state_kubeconfig(config)
+                except Exception as error:
+                    print('WARNING: cannot restore the installer state kubeconfig (the next up restores it): '
+                          + str(error), file=sys.stderr, flush=True)
+                raise
+            restore_state_kubeconfig(config)
     report['console'] = console_report(cluster, config)
     if 'production' in config:
         found = production_routes(cluster, config) if production_exposure(config) == 'route' else ([], [], [])
@@ -2343,12 +2467,19 @@ def uses_installer_identity(plan):
 
 
 def down(config, cluster, plan, installer=None, installer_cluster=None):
-    """installer_cluster (the installer identity's kubeconfig) removes the
-    release, the installer's cluster-scoped objects and namespaces; cluster
-    (the configured administrator) the operators, the Group and, last, the
-    installer identity."""
+    """The whole teardown with one identity per tier: installer_cluster
+    (the installer identity's kubeconfig) or else cluster removes the
+    installation, cluster (the configured administrator) the bootstrap."""
+    namespaces = down_installation(config, installer_cluster or cluster, plan)
+    return down_bootstrap(config, cluster, plan, namespaces,
+                          installer_identity.USERNAME if installer_cluster is not None else None)
+
+
+def down_installation(config, tier, plan):
+    """The installer tier of down: the Helm release, the installer's
+    cluster-scoped objects and its namespaces (waited for). Returns the
+    namespaces deleted."""
     limits = timeouts(config)
-    tier = installer_cluster or cluster
     if plan['helmRelease'] is not None:
         tier.run(tier.helm + ['uninstall', RELEASE, '-n', RELEASE_NAMESPACE, '--wait', '--timeout',
                               '%ds' % limits['deleteSeconds']], capture_output=True)
@@ -2363,6 +2494,15 @@ def down(config, cluster, plan, installer=None, installer_cluster=None):
         remaining = lambda: sorted(set(namespaces) & {_meta(i).get('name') for i in tier.get('namespaces')})
         tier.wait('namespaces ' + ', '.join(namespaces) + ' to be deleted', limits['deleteSeconds'],
                   lambda: (not remaining(), 'remaining: ' + ', '.join(remaining())))
+    return namespaces
+
+
+def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
+    """The administrator tier of down, after the installer session is
+    closed: operators (--remove-operators), the Group and, last, the
+    installer identity."""
+    limits = timeouts(config)
+    cluster_uid = plan['clusterUID']
     leftovers = []
     operators = [i for i in plan.get('operators', []) if not i.get('kept')]
     csvs = [{'name': i['name'], 'namespace': i['namespace'], 'package': csv_package(i, operators)}
@@ -2412,7 +2552,7 @@ def down(config, cluster, plan, installer=None, installer_cluster=None):
     return dict({'deleted': removed, 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}),
                 **({'adminGroupResults': groups_removed} if groups_removed else {}),
                 **({'installerIdentityResults': identity_removed} if identity_removed else {}),
-                **({'removedAs': installer_identity.USERNAME} if installer_cluster is not None else {}),
+                **({'removedAs': removed_as} if removed_as else {}),
                 **({'keptInUse': kept} if kept else {}))
 
 
@@ -2594,8 +2734,27 @@ def cluster_tools(download):
     return binaries
 
 
+def _exit_on_signal(number, frame):
+    raise SystemExit(128 + number)
+
+
 def main(argv=None, binaries=None, runner=install.run, installer=run_installer, prompt=input, interactive=None,
          sleep=time.sleep, clock=time.monotonic):
+    """SIGTERM and SIGHUP end the run as SystemExit, like SIGINT's
+    KeyboardInterrupt: every finally and __exit__ runs, so the installer
+    session's directory is removed and the state kubeconfig restored."""
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            previous[number] = signal.signal(number, _exit_on_signal)
+    try:
+        return _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser = argparse.ArgumentParser(prog='install.sh openshift', description=__doc__.split('\n\n')[0])
     parser.add_argument('action', choices=['up', 'down', 'status'])
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration (examples/openshift-beta.json)')
@@ -2645,7 +2804,9 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
             print('WARNING: ' + warning, file=sys.stderr)
     if uses_installer_identity(plan):
         with installer_session(cluster, config) as session:
-            result = down(config, cluster, plan, installer_cluster=cluster.bound(dict(config, kubeconfig=str(session.kubeconfig))))
+            namespaces = down_installation(config, cluster.bound(dict(config, kubeconfig=str(session.kubeconfig))), plan)
+        # The installer token is gone before any administrator step.
+        result = down_bootstrap(config, cluster, plan, namespaces, installer_identity.USERNAME)
     else:
         result = down(config, cluster, plan)
     print(json.dumps(result, indent=2))

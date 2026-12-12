@@ -375,6 +375,22 @@ def production_namespace(name):
             'metadata': {'name': name, 'labels': dict(PRODUCTION_NAMESPACE_LABELS)}}
 
 
+NETWORK_PROBE_NAMESPACE = 'ai-sdlc-netcheck'
+
+
+def prepared_probe_namespace(kubectl, cluster_uid, runner=None):
+    """NETWORK_PROBE_NAMESPACE when it exists and this installation owns it:
+    ./install.sh openshift up prepares it for its installer service account,
+    which may not create namespaces (#1205). Otherwise None: the probe
+    creates a namespace of its own, as before."""
+    result = (runner or run)(kubectl + ['get', 'namespace', NETWORK_PROBE_NAMESPACE, '--ignore-not-found', '-o', 'json'],
+                             capture_output=True, check=False)
+    if result.returncode != 0 or not (result.stdout or '').strip():
+        return None
+    annotations = (json.loads(result.stdout).get('metadata') or {}).get('annotations') or {}
+    return NETWORK_PROBE_NAMESPACE if annotations.get('ai-sdlc.io/cluster-uid') == cluster_uid else None
+
+
 def ensure_production_namespace(kubectl, name, installer=None):
     """Server-side apply the delivery namespace before the chart renders the
     controller's Role and RoleBinding there (issue #946). Idempotent, under
@@ -1851,7 +1867,8 @@ def _main(argv, stack):
         # The migrator has run without the delivery entry: drop its URL Secret.
         remove_delivery_credential(kubectl, cluster_uid)
     lock = image_lock(args.images)
-    network = network_probe.verify(kubectl, lock['image']['repository'] + '@' + lock['components']['worker']['digest'])
+    network = network_probe.verify(kubectl, lock['image']['repository'] + '@' + lock['components']['worker']['digest'],
+                                   namespace=prepared_probe_namespace(kubectl, cluster_uid) if openshift else None)
     worker_network = None
     if nodes and nodes['workers']:
         # The same conformance on the workers, where sandboxed pods run.

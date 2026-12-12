@@ -1236,15 +1236,20 @@ personal token that expires mid-session:
 - **Bootstrap**, with the configured `kubeconfig` and `context` (a cluster
   administrator): the OLM Subscriptions and their operators, the KataConfig
   or crun RuntimeClass, the image registry patch, the
-  [administrator Group](#administrator-group), and the installer identity
-  itself: Namespace `ai-sdlc-system`, ServiceAccount `ai-sdlc-installer`
-  (no automounted token), ClusterRole and ClusterRoleBinding
-  `ai-sdlc-installer`, and a Role and RoleBinding
-  `ai-sdlc-installer-registry-forward` in `openshift-image-registry`. Each
+  [administrator Group](#administrator-group), the installation's
+  namespaces, and the installer identity itself: Namespace
+  `ai-sdlc-system`, ServiceAccount `ai-sdlc-installer` (no automounted
+  token), ClusterRole `ai-sdlc-installer` with its ClusterRoleBinding,
+  ClusterRole `ai-sdlc-installer-namespaced` with a RoleBinding in each
+  installation namespace, Roles `ai-sdlc-installer-local` where a namespace
+  needs more, and Roles in `openshift-image-registry`, `default` and (with
+  Tekton CI) `openshift-pipelines` (see
+  [the roles](#roles-of-the-installer-service-account)). Each identity
   object is labelled and annotated as up-owned. One that exists but that up
-  did not create is refused before any change. On a rerun, up brings the
-  rules and subjects of the objects it owns to the current version
-  (`kubectl replace`, guarded by the `resourceVersion` it read).
+  did not create is refused before any change, and so is an existing
+  installation namespace that is not this installation's. On a rerun, up
+  brings the rules and subjects of the objects it owns to the current
+  version (`kubectl replace`, guarded by the `resourceVersion` it read).
 - **Install, upgrade and teardown**, as
   `system:serviceaccount:ai-sdlc-system:ai-sdlc-installer`. Up mints a token
   with the TokenRequest API (`kubectl create token ai-sdlc-installer -n
@@ -1264,14 +1269,33 @@ personal token that expires mid-session:
 
 The token is minted per run and never printed, logged, passed as an
 argument or written anywhere else. kubectl and Helm reread a `tokenFile`,
-and a refresher thread mints a new token every third of
-`installerIdentity.tokenSeconds` (default 3600, 600 to 86400), so a phase
-longer than the token's lifetime keeps working. A failed refresh warns on
-stderr (without the token) and keeps the current token until it expires.
+and a refresher thread mints a new token after a third of the lifetime the
+server granted (the token's `exp` claim, decoded in memory, because the API
+server may grant less than `installerIdentity.tokenSeconds`; default 3600,
+600 to 86400), at least 60 seconds apart, so a phase longer than one token
+keeps working. **Each refresh is a TokenRequest by the configured
+administrator kubeconfig**: the service account cannot mint its own
+tokens. If the administrator's credential expires during the run, refreshes
+fail with a warning on stderr (without the token) and the current token
+stays valid until its own expiry. A run therefore outlives the
+administrator credential by at most one installer token, and up still needs
+a valid administrator credential when it starts.
+
 Before the installer, up checks with `kubectl auth can-i` as the service
-account that its ClusterRole is in effect. After a binding was just created
-or changed, three consecutive checks must pass, because each kube-apiserver
+account that each of its bindings is in effect: the ClusterRole, the
+namespaced role in every installation namespace, each local Role and each
+Role outside them (for example `create pods/portforward -n
+openshift-image-registry`). After a binding was just created or changed,
+every check must pass three consecutive times, because each kube-apiserver
 has its own RBAC cache.
+
+**Interruptions.** SIGINT, SIGTERM and SIGHUP end up and down through their
+cleanup: the private directory is removed and the state kubeconfig copy
+restored. A failed restore is reported next to the original error, never
+instead of it. A run killed with SIGKILL cannot clean up, so each up first
+restores a state kubeconfig copy that names a removed session token file,
+and removes session directories (`$TMPDIR/ai-sdlc-installer-*`) of the same
+user whose owner process is gone. A running session's directory is kept.
 
 **Administrator exemption.** OpenShift Group objects apply to OAuth users,
 not to service account tokens, whose groups come from the token
@@ -1302,7 +1326,9 @@ the Helm release, the cluster-scoped objects and the namespaces, and the
 administrator for the operators (`--remove-operators`), the Group and the
 installer identity. `down` removes the installer identity last, after the
 Group: bindings first, then the roles, the service account and the
-`ai-sdlc-system` namespace. When the service account, its ClusterRole or
+`ai-sdlc-system` namespace. The installer session ends before the first
+administrator step, so no installer token exists while the administrator
+removes the identity. When the service account, its ClusterRole or
 its binding is missing (for example, an installation made with
 `installerIdentity.mode: kubeconfig`), down uses the configured kubeconfig
 and says so in `identityNote`.
@@ -1317,87 +1343,129 @@ output names the identity of every step (`identity`: `admin` or
 `installer`), and the installer step's `run` shows `INSTALLER_KUBECONFIG`
 for the private kubeconfig.
 
-### ClusterRole ai-sdlc-installer
+### Roles of the installer service account
 
-The rules are `RULES` and `REGISTRY_RULES` in
-`tools/openshift_installer_identity.py`. A unit test checks that this table
-matches them, that every kind the chart and the Tekton CI catalog render is
-granted, and that no rule uses a wildcard.
+The rules are in `tools/openshift_installer_identity.py`: `RULES`
+(ClusterRole `ai-sdlc-installer`, bound cluster-wide), `NAMESPACED_RULES`
+(ClusterRole `ai-sdlc-installer-namespaced`, bound by a RoleBinding in each
+installation namespace and in production only), `LOCAL_RULES` (Role
+`ai-sdlc-installer-local`) and `EXTERNAL_ROLES`. No rule uses a wildcard or
+`escalate`. Unit tests check that this table matches them, render the chart
+with the OpenShift options (internal, zot and external delivery registry,
+console route, generator tools, dependency caches, another production
+namespace) and check that:
 
-| API groups | Resources | Verbs | Why |
-| --- | --- | --- | --- |
-| `core` | `namespaces` | get, list, watch, create, update, patch, delete | the installer creates and annotates its namespaces (ownership, SELinux MCS); down deletes those it owns |
-| `core` | `configmaps`, `services`, `serviceaccounts`, `persistentvolumeclaims`, `resourcequotas`, `limitranges` | get, list, watch, create, update, patch, delete | chart, Tekton CI catalog and production role objects |
-| `core` | `secrets` | get, list, create, update, patch, delete | Helm keeps its release in Secrets of ai-sdlc-runtime; the installer creates the credentials it is given and reads the database role Secrets on upgrade; no watch |
-| `core` | `pods` | get, list, watch, create, delete | installer probes and readiness waits |
-| `core` | `pods/log` | get | probe results |
-| `core` | `serviceaccounts/token` | create | short-lived tokens of the chart's own service accounts (the delivery pusher of the production role) |
-| `core` | `nodes`, `events`, `endpoints`, `persistentvolumes` | get, list, watch | preflights and waits (read-only) |
-| `apps` | `deployments`, `statefulsets` | get, list, watch, create, update, patch, delete | the release workloads and the production modules |
-| `apps` | `replicasets`, `daemonsets` | get, list, watch | rollout status (read-only) |
-| `batch` | `jobs`, `cronjobs` | get, list, watch, create, update, patch, delete | migrator Job and backup CronJob |
-| `networking.k8s.io` | `networkpolicies` | get, list, watch, create, update, patch, delete | chart and catalog network policies |
-| `rbac.authorization.k8s.io` | `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` | get, list, watch, create, update, patch, delete | the chart's and the catalog's RBAC |
-| `rbac.authorization.k8s.io` | `roles`, `clusterroles` | bind, escalate | to create the chart's Roles and ClusterRoles, whose permissions the installer does not hold (see the escalation note) |
-| `admissionregistration.k8s.io` | `validatingadmissionpolicies`, `validatingadmissionpolicybindings` | get, list, watch, create, update, patch, delete | the chart's and the Tekton CI catalog's admission policies |
-| `scheduling.k8s.io` | `priorityclasses` | get, list, watch, create, update, patch, delete | the Tekton CI PriorityClass |
-| `node.k8s.io` | `runtimeclasses` | get, list, watch, delete | the sandbox RuntimeClass preflight; down deletes a RuntimeClass the installer annotated (bootstrap creates kata or crun as administrator) |
-| `storage.k8s.io` | `storageclasses` | get, list, watch | storage preflight (read-only) |
-| `apiextensions.k8s.io` | `customresourcedefinitions` | get, list, watch | operator API preflights (read-only) |
-| `route.openshift.io` | `routes` | get, list, watch, create, update, patch, delete | console and production Routes |
-| `route.openshift.io` | `routes/custom-host` | create, update, patch | Routes with a configured host (console.route.host, production.appsDomain) |
-| `tekton.dev` | `tasks`, `pipelines`, `pipelineruns`, `taskruns` | get, list, watch, create, update, patch, delete | the Tekton CI catalog and the dependency cache fill |
-| `operator.tekton.dev` | `tektonconfigs` | get, list, watch, patch | the OpenShift Pipelines preflight and install.configureOpenShiftPipelines |
-| `operators.coreos.com` | `subscriptions`, `clusterserviceversions` | get, list, watch | the OpenShift Pipelines preflight (read-only) |
-| `monitoring.coreos.com` | `podmonitors` | get, list, watch, create, update, patch, delete | the chart's PodMonitor |
-| `postgresql.cnpg.io` | `clusters` | get, list, watch, create, update, patch, delete | the chart's CloudNativePG Cluster (when selected) |
-| `user.openshift.io` | `groups` | get, list | the administrator identity preflight (read-only) |
-| `config.openshift.io` | `featuregates` | get | the exec protocol check (read-only) |
-| `imageregistry.operator.openshift.io` | `configs` | get | the internal delivery registry preflight (read-only) |
-| `core` | `services`, `pods` | get, list | (openshift-image-registry only) resolve the registry Service's pod |
-| `core` | `pods/portforward` | create | (openshift-image-registry only) port-forward to the integrated registry (production bootstrap) |
+- every rule of every chart Role is held by the installer in that Role's
+  namespace, and every rule of every chart ClusterRole cluster-wide, so the
+  API server creates them without `escalate`;
+- every ClusterRole a chart binding names is the chart's own or one of
+  `BIND_CLUSTER_ROLES`, bound only by a RoleBinding;
+- every chart object lands in a namespace the installer is bound in, and
+  every cluster-scoped object the chart or the Tekton CI catalog creates is
+  named in the grants that change or delete it.
 
-The rules are cluster-wide because the installer's namespaces do not exist
-before it runs and depend on the options (repositories, delivery,
-verification). Two grants are broad on purpose:
+**Namespaces.** The installer holds no namespace `create`. Its namespaced
+writes are bound only in `ai-sdlc-runtime`, `ai-sdlc-ci`,
+`ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`,
+`ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck` and the
+production namespace (`install.environment`, with delivery or the
+production role). The bootstrap tier creates the absent ones before the
+RoleBindings. A RoleBinding needs its namespace, and an installer that
+could bind itself in namespaces it creates could bind itself anywhere. The
+prepared namespaces carry the cluster UID, so the installer adopts them as
+it adopts namespaces it created. The chart's namespaces also carry the Helm
+release metadata, so Helm adopts them. Production carries only its labels.
+`down` deletes them as before, as the service account (`namespaces`
+`delete` only on these names, never production), and their RoleBindings go
+with them. The network probe runs in the prepared `ai-sdlc-netcheck`
+namespace instead of a namespace of its own, and removes only its own pods
+and policies there. It leaves `runAsUser` to the restricted-v2 SCC, which
+assigns one from the namespace's range. An installation made earlier with
+`kubeconfig` mode may own namespaces outside this list; remove those with
+that mode.
 
-- **Secrets.** Helm keeps its release in Secrets of `ai-sdlc-runtime`. The
-  installer creates the credential Secrets it is given and reads the
-  database role Secrets on upgrade, so the role holds `get` and `list` on
-  Secrets, without `watch`.
-- **RBAC escalation.** The installer creates the chart's Roles and
-  ClusterRoles, which grant permissions it does not otherwise hold
-  (pods/exec, secrets in other namespaces, ...). Kubernetes accepts that
-  only from an identity that holds every granted permission or has escalate,
-  and a binding only from one that holds them or has bind on the role.
-  create cannot be limited by resourceNames and the chart's role names
-  follow the configured repositories, so the ClusterRole grants escalate and
-  bind on roles and clusterroles without resourceNames. A holder of the
-  installer token can therefore grant itself any permission: treat the token
-  like cluster-admin. What the service account adds is that no personal
-  token is needed or expires mid-run, every change is attributed to it, only
-  a cluster administrator can mint a token (TokenRequest in ai-sdlc-system),
-  and each token lasts installerIdentity.tokenSeconds and never leaves a
-  private temporary directory.
+| Scope | API groups | Resources | Verbs | Names | Why |
+| --- | --- | --- | --- | --- | --- |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | get, list, watch | all | the cluster UID, namespace preflights and down's wait |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | update, patch | `ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck`, `ai-sdlc-production` | labels and annotations of the installation's namespaces (Helm adoption, SELinux MCS, ownership) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | delete | `ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck` | down deletes the installation's namespaces (never production) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `nodes` | get, list, watch | all | node selection and capacity preflights |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `pods` | list | all | the in-cluster repository manager's per-node memory preflight (all namespaces) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `persistentvolumes` | get, list, watch, patch | all | the chart's dependency cache sealer ClusterRoles grant get and patch, so the installer holds them |
+| cluster (ClusterRole `ai-sdlc-installer`) | `admissionregistration.k8s.io` | `validatingadmissionpolicies`, `validatingadmissionpolicybindings` | get, list, watch, create | all | the chart's and the Tekton CI catalog's admission policies |
+| cluster (ClusterRole `ai-sdlc-installer`) | `admissionregistration.k8s.io` | `validatingadmissionpolicies`, `validatingadmissionpolicybindings` | update, patch, delete | `ai-sdlc-ci-candidate-configmap-deletes`, `ai-sdlc-ci-candidate-configmaps`, `ai-sdlc-ci-pipelinerun-labels`, `ai-sdlc-ci-pipelineruns`, `ai-sdlc-ci-taskrun-step-images`, `ai-sdlc-ci-taskrun-task-labels`, `ai-sdlc-ci-cache-sealer-claims`, `ai-sdlc-ci-cache-sealer-pods`, `ai-sdlc-ci-cache-sealer-runs`, `ai-sdlc-ci-cache-sealer-volumes`, `ai-sdlc-ci-overlay-sealer-claims`, `ai-sdlc-ci-overlay-sealer-pods`, `ai-sdlc-ci-overlay-sealer-runs`, `ai-sdlc-ci-overlay-sealer-volumes`, `ai-sdlc-delivery-controller-deployments`, `ai-sdlc-delivery-controller-pipelineruns`, `ai-sdlc-verifier-dependency-cache-runs`, `ai-sdlc-verifier-dependency-overlay-runs`, `ai-sdlc-verifier-pipelineruns` | only the policies the chart and the catalog render |
+| cluster (ClusterRole `ai-sdlc-installer`) | `scheduling.k8s.io` | `priorityclasses` | get, list, watch, create | all | the Tekton CI PriorityClass |
+| cluster (ClusterRole `ai-sdlc-installer`) | `scheduling.k8s.io` | `priorityclasses` | update, patch, delete | `ai-sdlc-ci-candidate` | only that PriorityClass |
+| cluster (ClusterRole `ai-sdlc-installer`) | `rbac.authorization.k8s.io` | `clusterroles`, `clusterrolebindings` | get, list, watch, create | all | the chart's ClusterRoles and their bindings (create is checked against the rules the installer holds) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `rbac.authorization.k8s.io` | `clusterroles`, `clusterrolebindings` | update, patch, delete | `ai-sdlc-sandbox-runtime-class`, `ai-sdlc-ci-cache-sealer`, `ai-sdlc-ci-overlay-sealer` | only the chart's |
+| cluster (ClusterRole `ai-sdlc-installer`) | `node.k8s.io` | `runtimeclasses` | get, list, watch | all | the sandbox RuntimeClass preflight (bootstrap creates it) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `storage.k8s.io` | `storageclasses` | get, list, watch | all | storage preflight |
+| cluster (ClusterRole `ai-sdlc-installer`) | `apiextensions.k8s.io` | `customresourcedefinitions` | get, list, watch | all | Tekton API preflight |
+| cluster (ClusterRole `ai-sdlc-installer`) | `operator.tekton.dev` | `tektonconfigs` | get, list, watch | all | the OpenShift Pipelines preflight |
+| cluster (ClusterRole `ai-sdlc-installer`) | `operator.tekton.dev` | `tektonconfigs` | patch | `config` | install.configureOpenShiftPipelines |
+| cluster (ClusterRole `ai-sdlc-installer`) | `config.openshift.io` | `featuregates` | get | `cluster` | the exec protocol check |
+| cluster (ClusterRole `ai-sdlc-installer`) | `imageregistry.operator.openshift.io` | `configs` | get | `cluster` | the internal delivery registry preflight |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `configmaps`, `services`, `serviceaccounts`, `persistentvolumeclaims`, `resourcequotas` | get, list, watch, create, update, patch, delete | all | chart, Tekton CI catalog and production role objects |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `endpoints` | get, list, watch | all | Helm's readiness wait |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `pods` | get, list, watch, create, delete | all | the network probe and readiness waits; the chart's controller and sealer Roles |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `pods/log` | get | all | probe results; the verification controller's Role |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `pods/exec` | get, create | all | the network probe; the execution, review and verification controllers' Roles grant it |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `apps` | `deployments`, `statefulsets` | get, list, watch, create, update, patch, delete | all | the release workloads and the production modules |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `apps` | `replicasets` | get, list, watch | all | rollout status; the delivery controller's Role |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `batch` | `jobs`, `cronjobs` | get, list, watch, create, update, patch, delete | all | migrator Job, backup and vulnerability intake CronJobs |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `networking.k8s.io` | `networkpolicies` | get, list, watch, create, update, patch, delete | all | chart, catalog and production network policies |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `rbac.authorization.k8s.io` | `roles`, `rolebindings` | get, list, watch, create, update, patch, delete | all | the chart's Roles and RoleBindings (checked against the rules the installer holds here) |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `rbac.authorization.k8s.io` | `clusterroles` | bind | `system:openshift:scc:nonroot-v2`, `system:image-builder`, `system:image-puller` | the chart's RoleBindings to these platform ClusterRoles, only in these namespaces |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `route.openshift.io` | `routes` | get, list, watch, create, update, patch, delete | all | console and production Routes |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `route.openshift.io` | `routes/custom-host` | create, update, patch | all | Routes with a configured host (console.route.host, production.appsDomain) |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `tekton.dev` | `tasks`, `pipelines`, `pipelineruns`, `taskruns` | get, list, watch, create, update, patch, delete | all | the Tekton CI catalog, the dependency cache fill and the base image build |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `monitoring.coreos.com` | `podmonitors` | get, list, watch, create, update, patch, delete | all | the chart's PodMonitor |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `postgresql.cnpg.io` | `clusters` | get, list, watch, create, update, patch, delete | all | the chart's CloudNativePG Cluster (when selected) |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `ai-sdlc.os-santiago.dev` | `flowconsoles` | get | `ai-sdlc` | the flow console viewer Role grants it (a virtual resource) |
+| ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, list, create, update, delete | all | Helm's release storage (named per revision), the credentials the installer creates and the database role Secrets it reads on upgrade; no watch |
+| ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `secrets` | patch | `ai-sdlc-codex-auth`, `ai-sdlc-model-upstream-credential` | the model credentials it refreshes |
+| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the external repository manager credential |
+| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, update, delete | `ai-sdlc-repository-manager-credential` | only that Secret |
+| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `serviceaccounts/token` | create | `ai-sdlc-delivery-pusher` | the production role's short-lived push token for the base image |
+| ai-sdlc-dependencies (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the in-cluster repository manager's administrator Secret |
+| ai-sdlc-dependencies (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, delete | `repository-manager-admin` | only that Secret |
+| production (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the production role creates the module database Secrets |
+| production (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get | `rest-villains-database`, `rest-heroes-database` | and checks they exist, by name |
+| openshift-image-registry (Role `ai-sdlc-installer-registry-forward`) | `core` | `services`, `pods` | get, list | all | resolve the registry Service's pod |
+| openshift-image-registry (Role `ai-sdlc-installer-registry-forward`) | `core` | `pods/portforward` | create, get | all | port-forward to the integrated registry (production bootstrap) |
+| default (Role `ai-sdlc-installer-api-endpoints`) | `core` | `services`, `endpoints` | get | `kubernetes` | the API server addresses for egress rules (candidate, console route, vulnerability intake) |
+| openshift-pipelines (Role `ai-sdlc-installer-pipelines`) | `apps` | `deployments` | get | `tekton-pipelines-controller`, `tekton-pipelines-remote-resolvers`, `tekton-pipelines-webhook` | the OpenShift Pipelines preflight |
+| openshift-pipelines (Role `ai-sdlc-installer-pipelines`) | `core` | `configmaps` | get | `pipelines-info`, `feature-flags`, `resolvers-feature-flags` | the OpenShift Pipelines feature preflight |
 
-The service account does not hold `pods/exec`, `pods/portforward` outside
-`openshift-image-registry`, OLM writes, CRD writes, node writes, Group
-writes, SecurityContextConstraints or KataConfig access. The bootstrap tier
-does those as the administrator.
+**Residual escalation paths.** The installer holds no escalate, no wildcard and no namespace create. It creates the chart's Roles and ClusterRoles only because it already holds every rule they grant, in the same scope, and binds without holding the rules only the platform ClusterRoles system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller, and only inside the installation's namespaces. What a holder of its token can still do, by design: run commands in and read the logs of any pod of the installation's namespaces and production (pods/exec), including the database and the controllers, and so reach their mounted credentials; create pods there that run as the chart's service accounts, or as default with the nonroot-v2 SCC it binds; read and replace every Secret of ai-sdlc-runtime (Helm's release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token of ai-sdlc-delivery-pusher (push to production's image streams); patch any PersistentVolume (the chart's sealer ClusterRoles grant it), which could rebind another workload's volume into an installation namespace; list every pod and node of the cluster; and grant any subject what it holds cluster-wide through a ClusterRoleBinding or ClusterRole it creates. Only a cluster administrator can mint its token, which lasts installerIdentity.tokenSeconds and never leaves a private temporary directory.
+
+The only pods the installer creates itself are the network probe's
+(`server-a`, `server-b` and `client` in `ai-sdlc-netcheck`). They run as the
+namespace's `default` service account under restricted-v2: non-root with the
+UID the SCC assigns, no privilege escalation, all capabilities dropped, the
+RuntimeDefault seccomp profile, a read-only root file system and no service
+account token. Every other pod comes from a Deployment, Job, CronJob or
+PipelineRun, so SCC admission judges the controller's service account, not
+the installer.
 
 **State: unit-tested only.** `tools/test_openshift_up_install.py` covers the
 split against the mocked cluster: which kubeconfig each call uses, the
 token request and its failure, the private kubeconfig's modes, its removal
-after success, after an installer failure and after a production bootstrap
-failure, that the token appears in no argv, output or other file, the
-refresher, the RBAC wait, reruns and drift, refusal of foreign objects, the
-plan, the ownership record, status and down. `tools/test_tekton_ci_install.py`
-covers the `--admin-user` rendering. Nothing here has run against a live
-cluster. In particular, the completeness of the ClusterRole for every
-option, the token duration the API server accepts and the attribution in
-the audit log and `managedFields` are unverified. A missing rule fails the
-installer with a Forbidden error that names the resource. Set
-`installerIdentity.mode` to `kubeconfig` to install as before.
+after success, after an installer failure, after a production bootstrap
+failure and on SIGTERM or SIGHUP, that the token appears in no argv, output
+or other file, the refresher's cadence from the token's expiry and its race
+with close, the recovery after a killed run, the prepared namespaces and
+the per-binding RBAC wait, reruns and drift, refusal of foreign objects and
+namespaces, the plan, the ownership record, status and down (the session
+closed before the administrator steps). The role tests render the chart as
+described above. `tools/test_tekton_ci_install.py` covers the
+`--admin-user` rendering. Nothing here has run against a live cluster. In
+particular, the completeness of the roles for every option and code path
+(the tests cover the rendered chart and the installer's known calls, not a
+live install), the token duration the API server accepts and the
+attribution in the audit log and `managedFields` are unverified. A missing
+rule fails the installer with a Forbidden error that names the resource.
+Set `installerIdentity.mode` to `kubeconfig` to install as before.
 
 ## Production routes
 

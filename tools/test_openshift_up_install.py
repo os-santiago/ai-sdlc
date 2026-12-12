@@ -27,17 +27,27 @@ KIND_RESOURCE = {'Subscription': up.SUBSCRIPTION, 'Namespace': 'namespaces', 'Op
 # What the fake TokenRequest API returns: never printed, logged or in an argv.
 FAKE_TOKEN = 'eyJhbGciOiJSUzI1NiJ9.installer-token-payload.signature_0123456789'
 FAKE_SERVER = 'https://api.beta.example:6443'
-# The installer identity's objects (#1205), as mutations name them.
-IDENTITY_NAMES = {'ai-sdlc-system', 'ai-sdlc-installer', 'ai-sdlc-installer-registry-forward'}
-IDENTITY_CREATES = [('create', 'Namespace', 'ai-sdlc-system'), ('create', 'ServiceAccount', 'ai-sdlc-installer'),
-                    ('create', 'ClusterRole', 'ai-sdlc-installer'), ('create', 'ClusterRoleBinding', 'ai-sdlc-installer'),
-                    ('create', 'Role', 'ai-sdlc-installer-registry-forward'),
-                    ('create', 'RoleBinding', 'ai-sdlc-installer-registry-forward')]
+# The installer identity's objects (#1205), as mutations name them, for the
+# example configuration (Tekton CI, delivery to ai-sdlc-production).
+def identity_creates(config=None):
+    """The bootstrap tier's identity creates on a fresh cluster: the
+    prepared namespaces, then the identity's objects, in order."""
+    config = config or dict(json.loads(EXAMPLE.read_text()))
+    return ([('create', 'Namespace', i['metadata']['name']) for i in up.prepared_namespace_objects(config)]
+            + [('create', i['kind'], i['metadata']['name']) for _, i in up.identity_objects(config).values()])
+
+
+IDENTITY_CREATES = identity_creates()
+IDENTITY_NAMES = {'ai-sdlc-system', 'ai-sdlc-installer', 'ai-sdlc-installer-namespaced', 'ai-sdlc-installer-local',
+                  'ai-sdlc-installer-registry-forward', 'ai-sdlc-installer-api-endpoints', 'ai-sdlc-installer-pipelines'}
+PREPARED_NAMESPACES = set(up.installer_identity.INSTALLATION_NAMESPACES) | {'ai-sdlc-production'}
 
 
 def without_identity(mutations):
-    """The mutations other than those of the installer identity."""
-    return [m for m in mutations if not (len(m) == 3 and m[2] in IDENTITY_NAMES)]
+    """The mutations other than those of the installer identity and the
+    namespaces the bootstrap tier prepares for it."""
+    return [m for m in mutations if not (len(m) == 3 and (m[2] in IDENTITY_NAMES or (
+        m[:2] == ('create', 'Namespace') and m[2] in PREPARED_NAMESPACES)))]
 
 
 CRD = 'customresourcedefinitions.apiextensions.k8s.io'
@@ -399,11 +409,13 @@ class Base(unittest.TestCase):
         fake = fake or FakeCluster()
         installer = installer or Installer()
         out, err = io.StringIO(), io.StringIO()
-        with patch.object(up.tekton_ci_install, 'openshift_pipelines_gaps', fake.gaps), \
-                patch.object(up.tekton_ci_install, 'observe_openshift', fake.observe), redirect_stdout(out), redirect_stderr(err):
-            code = up.main(argv, binaries={'kubectl': 'kubectl', 'helm': 'helm'}, runner=fake, installer=installer,
-                           sleep=fake.sleep, clock=fake.clock, **kwargs)
-        self.stderr = err.getvalue()
+        try:
+            with patch.object(up.tekton_ci_install, 'openshift_pipelines_gaps', fake.gaps), \
+                    patch.object(up.tekton_ci_install, 'observe_openshift', fake.observe), redirect_stdout(out), redirect_stderr(err):
+                code = up.main(argv, binaries={'kubectl': 'kubectl', 'helm': 'helm'}, runner=fake, installer=installer,
+                               sleep=fake.sleep, clock=fake.clock, **kwargs)
+        finally:
+            self.stderr = err.getvalue()
         return code, out.getvalue()
 
     def record(self, uid=UID, context='admin'):
@@ -2449,12 +2461,33 @@ class InstallerIdentityTests(Base):
             if verb in ('create', 'patch', 'replace', 'delete'):
                 self.assertEqual(kubeconfig, admin, verb)
         self.assertEqual(fake.tokens_minted, 1)
-        # Its RBAC in effect, checked as the service account, three times
-        # for a just created binding.
-        checks = [k for k, verb in fake.kubeconfigs if verb == 'auth' and k == session]
-        self.assertEqual(len(checks), up.ADMIN_GROUP_CONFIRMATIONS)
-        self.assertEqual(report['installerIdentity'], {k: 'created' for k in (
-            'namespace', 'serviceAccount', 'clusterRole', 'clusterRoleBinding', 'registryRole', 'registryRoleBinding')})
+        # Every binding in effect, checked as the service account, three
+        # times each for just created bindings.
+        config = up.load(self.write())
+        checks = [c[9:] for c in fake.calls if c[7:9] == ['auth', 'can-i'] and c[2] == session]
+        expected = [check for check, _ in up.access_checks(config, report['installerIdentity'])]
+        self.assertEqual(checks, expected * up.ADMIN_GROUP_CONFIRMATIONS)
+        self.assertIn(['create', 'pods/portforward', '-n', 'openshift-image-registry'], expected)
+        self.assertIn(['create', 'configmaps', '-n', 'ai-sdlc-production'], expected)
+        self.assertIn(['create', 'secrets', '-n', 'ai-sdlc-ci'], expected)
+        prepared = sorted(i['metadata']['name'] for i in up.prepared_namespace_objects(config))
+        self.assertEqual(report['installerIdentity'], dict({k: 'created' for k in up.identity_objects(config)},
+                                                           namespaces={n: 'created' for n in prepared}))
+        # The prepared namespaces: the installation's (cluster UID, never
+        # up's created-by marker), Helm's adoptable, production unowned.
+        for name in prepared:
+            namespace = fake.find('namespaces', name)
+            annotations = namespace['metadata'].get('annotations') or {}
+            self.assertNotIn(up.CREATED_BY_ANNOTATION, annotations, name)
+            self.assertFalse(up.is_up_owned(namespace, UID, 'ai-sdlc-beta'))
+            if name == 'ai-sdlc-production':
+                self.assertNotIn(up.OWNER_ANNOTATION, annotations)
+            else:
+                self.assertTrue(up.installer_owned(namespace, UID), name)
+        self.assertEqual(fake.find('namespaces', 'ai-sdlc-verifiers')['metadata']['labels']['app.kubernetes.io/managed-by'],
+                         'Helm')
+        self.assertLess(fake.mutations.index(('create', 'Namespace', 'ai-sdlc-ci')),
+                        fake.mutations.index(('create', 'RoleBinding', 'ai-sdlc-installer')))
         self.assertEqual(report['installedBy'], {'mode': 'serviceaccount',
                                                  'username': 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'})
         for _, (resource, item) in up.installer_identity_objects(up.load(self.write()), UID).items():
@@ -2509,7 +2542,7 @@ class InstallerIdentityTests(Base):
         self.assertEqual(installer.calls[-1][0], 'local')
         fake = FakeCluster(pipelines_ready=True)
         fake.can_i = ['no']
-        with self.assertRaisesRegex(ValueError, "Timed out .* the installer identity's ClusterRole to take effect"):
+        with self.assertRaisesRegex(ValueError, "Timed out .* the installer identity's roles to take effect"):
             self.up(fake, CopyingInstaller())
 
     def test_rerun_keeps_the_owned_identity_and_updates_drifted_rules(self):
@@ -2525,9 +2558,38 @@ class InstallerIdentityTests(Base):
         replaced = next(c for c in fake.calls if c[7:8] == ['replace'])
         self.assertEqual(replaced[2], self.admin_kubeconfig())
         role = fake.find('clusterroles.rbac.authorization.k8s.io', 'ai-sdlc-installer')
-        self.assertEqual(role['rules'], up.installer_identity.bootstrap_objects()['clusterRole'][1]['rules'])
+        self.assertEqual(role['rules'], up.identity_objects(up.load(self.write()))['clusterRole'][1]['rules'])
         self.assertEqual(role['metadata']['resourceVersion'], '7')
         self.assertEqual(fake.tokens_minted, 2, 'a token per run')
+
+    def test_a_namespace_that_is_not_the_installations_is_refused_before_any_change(self):
+        fake = FakeCluster(pipelines_ready=True)
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-dependencies', 'annotations': {up.OWNER_ANNOTATION: 'other'}}})
+        with self.assertRaisesRegex(ValueError, 'Namespace ai-sdlc-dependencies exists but is not this installation.*'
+                                                'Nothing was changed'):
+            self.up(fake)
+        self.assertEqual(fake.mutations, [])
+        # This installation's namespaces (an earlier install's) are kept as they are.
+        fake = FakeCluster(pipelines_ready=True)
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-ci', 'annotations': {up.OWNER_ANNOTATION: UID}}})
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-executors', 'annotations': {
+            'meta.helm.sh/release-name': 'ai-sdlc', 'meta.helm.sh/release-namespace': 'ai-sdlc-runtime'}}})
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-production', 'labels': {'team': 'x'}}})
+        _, _, report = self.up(fake)
+        self.assertEqual({k: v for k, v in report['installerIdentity']['namespaces'].items() if v == 'present'},
+                         {'ai-sdlc-ci': 'present', 'ai-sdlc-executors': 'present', 'ai-sdlc-production': 'present'})
+        self.assertEqual(fake.find('namespaces', 'ai-sdlc-production')['metadata']['labels'], {'team': 'x'})
+
+    def test_a_namespace_prepared_by_an_earlier_up_is_not_a_foreign_installation(self):
+        fake = FakeCluster(pipelines_ready=True)
+        config = up.load(self.write())
+        prepared = next(i for i in up.prepared_namespace_objects(config, UID) if i['metadata']['name'] == 'ai-sdlc-runtime')
+        fake.add(prepared)
+        cluster = up.Cluster(config, {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock)
+        self.assertFalse(up.foreign_installation(cluster, UID))
+        self.assertTrue(up.foreign_installation(cluster, 'another-cluster'))
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-runtime', 'annotations': {up.OWNER_ANNOTATION: UID}}})
+        self.assertTrue(up.foreign_installation(cluster, UID), 'only up\'s preparation is excused')
 
     def test_an_identity_object_up_did_not_create_is_refused_before_any_change(self):
         for kind, name, namespace in (('Namespace', 'ai-sdlc-system', None), ('ServiceAccount', 'ai-sdlc-installer', 'ai-sdlc-system'),
@@ -2592,9 +2654,11 @@ class InstallerIdentityTests(Base):
         username = 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'
         self.assertEqual(plan['identities'], {'helmRelease': username, 'clusterScoped': username, 'namespaces': username,
                                               'operators': 'admin', 'adminGroups': 'admin', 'installerIdentity': 'admin (last)'})
-        self.assertEqual([i['name'] for i in plan['installerIdentity']],
-                         ['ai-sdlc-installer', 'ai-sdlc-installer-registry-forward', 'ai-sdlc-installer-registry-forward',
-                          'ai-sdlc-installer', 'ai-sdlc-installer', 'ai-sdlc-system'])
+        objects = up.identity_objects(up.load(path))
+        order = up.installer_identity.teardown_order(objects)
+        self.assertEqual([i['name'] for i in plan['installerIdentity']], [objects[k][1]['metadata']['name'] for k in order])
+        self.assertEqual([objects[k][1]['kind'] for k in order][:2], ['ClusterRoleBinding', 'RoleBinding'])
+        self.assertEqual([objects[k][1]['kind'] for k in order][-3:], ['ClusterRole', 'ServiceAccount', 'Namespace'])
         self.assertEqual(fake.tokens_minted, 1, '--plan mints no token')
         fake.calls.clear()
         fake.kubeconfigs.clear()
@@ -2608,23 +2672,119 @@ class InstallerIdentityTests(Base):
         self.assertNotEqual(uninstall[2], admin)
         self.assertTrue(Path(uninstall[2]).parent.name.startswith('ai-sdlc-installer-'))
         self.assertFalse(Path(uninstall[2]).parent.exists())
-        runtime = next(c for c in fake.calls if c[7:10] == ['delete', 'namespace', 'ai-sdlc-runtime'])
-        self.assertEqual(runtime[2], uninstall[2])
+        # The service account deletes the installation's namespaces, the
+        # prepared ones included, never production.
+        # (The fake's helm uninstall removes the Helm-annotated ones.)
+        deleted = {c[9]: c[2] for c in fake.calls if c[7:9] == ['delete', 'namespace']}
+        self.assertEqual(set(deleted.values()), {uninstall[2]})
+        self.assertGreaterEqual(set(deleted), {'ai-sdlc-runtime', 'ai-sdlc-ci', 'ai-sdlc-netcheck', 'ai-sdlc-vuln-intake'})
+        for name in up.installer_identity.INSTALLATION_NAMESPACES:
+            self.assertIsNone(fake.find('namespaces', name), name)
+        self.assertFalse([c for c in fake.calls if c[7:10] == ['delete', 'namespace', 'ai-sdlc-production']])
+        self.assertIsNotNone(fake.find('namespaces', 'ai-sdlc-production'))
         # The administrator: the Group, then the identity, in order, last.
-        tail = fake.mutations[-7:]
-        self.assertEqual(tail, [('delete', up.GROUP, 'ai-sdlc-admins'),
-                                ('delete', 'clusterrolebindings.rbac.authorization.k8s.io', 'ai-sdlc-installer'),
-                                ('delete', 'rolebindings.rbac.authorization.k8s.io', 'ai-sdlc-installer-registry-forward'),
-                                ('delete', 'roles.rbac.authorization.k8s.io', 'ai-sdlc-installer-registry-forward'),
-                                ('delete', 'clusterroles.rbac.authorization.k8s.io', 'ai-sdlc-installer'),
-                                ('delete', 'serviceaccounts', 'ai-sdlc-installer'),
-                                ('delete', 'namespaces', 'ai-sdlc-system')])
+        tail = fake.mutations[-(len(order) + 1):]
+        self.assertEqual(tail, [('delete', up.GROUP, 'ai-sdlc-admins')]
+                         + [('delete', objects[k][0], objects[k][1]['metadata']['name']) for k in order])
         for call in fake.calls:
             if call[0] == 'kubectl' and call[7] == 'delete' and any(n in call for n in IDENTITY_NAMES | {'ai-sdlc-admins'}) \
                     or '/apis/user.openshift.io/v1/groups/ai-sdlc-admins' in call:
                 self.assertEqual(call[2], admin, call)
         self.assertIsNone(fake.find('serviceaccounts', 'ai-sdlc-installer', 'ai-sdlc-system'))
         self.assert_no_token_leak(fake, Installer(), out)
+
+    def test_down_closes_the_installer_session_before_the_administrator_steps(self):
+        fake, _, _ = self.up()
+        fake.release = 'deployed'
+        path = str(self.write(operators={'pipelines': {'install': False}, 'sandbox': {'mode': 'existing'}}))
+        seen = []
+        original = up.down_bootstrap
+
+        def bootstrap(config, cluster, plan, namespaces, removed_as=None):
+            uninstall = next(c for c in fake.calls if c[0] == 'helm' and c[5] == 'uninstall')
+            seen.append((Path(uninstall[2]).parent.exists(), removed_as, len(fake.calls)))
+            return original(config, cluster, plan, namespaces, removed_as)
+
+        with patch.object(up, 'down_bootstrap', side_effect=bootstrap):
+            code, out = self.main(['down', '--config', path, '--yes'], fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(seen[0][:2], (False, 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer'))
+        # Every call after the session closed is the administrator's.
+        for call in fake.calls[seen[0][2]:]:
+            self.assertEqual(call[2], self.admin_kubeconfig(), call)
+
+    def test_sigterm_and_sighup_end_the_run_through_the_cleanup(self):
+        import signal
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number):
+                class Killed(CopyingInstaller):
+                    def __call__(self, argv, capture=False):
+                        result = super().__call__(argv, capture)
+                        if argv[0] == 'local':
+                            os.kill(os.getpid(), number)
+                        return result
+
+                before = signal.getsignal(number)
+                installer = Killed()
+                fake = FakeCluster(pipelines_ready=True)
+                fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+                with self.assertRaises(SystemExit) as raised:
+                    self.main(['up', '--config', str(self.write(
+                        operators={'pipelines': {'install': False}, 'sandbox': {'mode': 'existing'}},
+                        install={'deliveryRegistry': {'mode': 'zot'}}))], fake, installer)
+                self.assertEqual(raised.exception.code, 128 + number)
+                self.assertFalse(installer.seen['kubeconfig'].parent.exists())
+                self.assertEqual((install.state_dir('ai-sdlc-beta') / 'kubeconfig').read_text(), 'placeholder\n')
+                self.assertEqual(signal.getsignal(number), before, 'the previous handler is restored')
+
+    def test_a_failed_restore_does_not_mask_the_installer_failure(self):
+        fake = FakeCluster(pipelines_ready=True)
+        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+        with patch.object(up, 'restore_state_kubeconfig', side_effect=OSError('disk full')), \
+                self.assertRaisesRegex(ValueError, r'./install.sh local failed \(exit 4\)'):
+            self.main(['up', '--config', str(self.write(
+                operators={'pipelines': {'install': False}, 'sandbox': {'mode': 'existing'}},
+                install={'deliveryRegistry': {'mode': 'zot'}}))], fake, CopyingInstaller(local_rc=4))
+        self.assertIn('cannot restore the installer state kubeconfig', self.stderr)
+        self.assertIn('disk full', self.stderr)
+
+    def test_up_recovers_what_a_killed_run_left(self):
+        config = up.load(self.write())
+        state = install.state_dir('ai-sdlc-beta')
+        state.mkdir(parents=True, exist_ok=True)
+        gone = Path(tempfile.gettempdir()) / (up.installer_identity.SESSION_PREFIX + 'gone-test') / 'token'
+        self.assertFalse(gone.exists())
+        stale = {'apiVersion': 'v1', 'kind': 'Config', 'users': [{'name': 'x', 'user': {'tokenFile': str(gone)}}]}
+        (state / 'kubeconfig').write_text(json.dumps(stale))
+        with patch.object(up.installer_identity, 'sweep_stale_sessions', return_value=['/tmp/ai-sdlc-installer-old']) as sweep, \
+                redirect_stderr(io.StringIO()) as err:
+            done = up.recover_previous_session(config)
+        sweep.assert_called_once_with()
+        self.assertEqual(set(done), {'stateKubeconfig', 'staleSessions'})
+        self.assertEqual((state / 'kubeconfig').read_text(), 'placeholder\n')
+        self.assertIn('recovered', err.getvalue())
+        # A live session's token file, a token file outside a session
+        # directory, or a copy that is not JSON: left alone.
+        live = self.dir / (up.installer_identity.SESSION_PREFIX + 'live')
+        live.mkdir()
+        (live / 'token').write_text('x')
+        for content in (json.dumps({'users': [{'user': {'tokenFile': str(live / 'token')}}]}),
+                        json.dumps({'users': [{'user': {'tokenFile': str(self.dir / 'other' / 'token')}}]}),
+                        'apiVersion: v1\nusers: []\n'):
+            (state / 'kubeconfig').write_text(content)
+            with patch.object(up.installer_identity, 'sweep_stale_sessions', return_value=[]):
+                self.assertEqual(up.recover_previous_session(config), {})
+            self.assertEqual((state / 'kubeconfig').read_text(), content)
+        # up recovers before anything else.
+        order = []
+        with patch.object(up, 'recover_previous_session', side_effect=lambda c: order.append('recover')), \
+                patch.object(up, 'require_files', side_effect=lambda c: order.append('files')):
+            installer = Installer(plan_rc=1)
+            installer_call = installer.__call__
+            with self.assertRaises(ValueError):
+                self.main(['up', '--config', str(self.write())], FakeCluster(), lambda a, capture=False: (
+                    order.append(a[0]), installer_call(a, capture))[1])
+        self.assertEqual(order, ['files', 'recover', 'plan'])
 
     def test_down_falls_back_to_the_administrator_without_the_identity(self):
         fake, _, _ = self.up(installerIdentity={'mode': 'kubeconfig'})
@@ -2652,9 +2812,13 @@ class InstallerIdentityTests(Base):
         self.assertEqual(by_step.pop('installer'), 'installer')
         self.assertEqual(set(by_step.values()), {'admin'})
         identity = next(s for s in plan['steps'] if s['step'] == 'installer-identity')
-        self.assertEqual([i['kind'] for i in identity['createIfAbsent']],
-                         ['Namespace', 'ServiceAccount', 'ClusterRole', 'ClusterRoleBinding', 'Role', 'RoleBinding'])
-        self.assertIn('escalate', identity['escalationNote'])
+        config = up.load(self.write())
+        self.assertEqual(identity['createIfAbsent'], [item for _, item in up.installer_identity_objects(config).values()])
+        self.assertEqual(identity['namespacesIfAbsent'], list(up.installer_identity.INSTALLATION_NAMESPACES)
+                         + ['ai-sdlc-production'])
+        self.assertEqual([i['kind'] for i in identity['createIfAbsent']][:5],
+                         ['Namespace', 'ServiceAccount', 'ClusterRole', 'ClusterRole', 'ClusterRoleBinding'])
+        self.assertIn('holds no escalate', identity['escalationNote'])
         run = next(s for s in plan['steps'] if s['step'] == 'installer')['run']
         self.assertEqual(run[run.index('--kubeconfig') + 1], 'INSTALLER_KUBECONFIG')
         self.assertEqual(run[run.index('--admin-user') + 1], 'system:serviceaccount:ai-sdlc-system:ai-sdlc-installer')
@@ -2732,6 +2896,90 @@ class InstallerSessionTests(unittest.TestCase):
         self.assertIn('Forbidden', logged[0])
         self.assertNotIn(FAKE_TOKEN, ' '.join(logged))
 
+    def test_refresh_follows_the_expiry_the_server_granted(self):
+        """The exp claim of the token, decoded in memory, sets the cadence:
+        a server that grants less than requested is refreshed sooner."""
+        import base64
+
+        def jwt(claims):
+            body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+            return 'eyJhbGciOiJSUzI1NiJ9.' + body + '.signature_0123456789'
+
+        now = 1_800_000_000
+        identity = up.installer_identity
+        self.assertEqual(identity.token_expiry(jwt({'exp': now + 900})), now + 900)
+        for token in (FAKE_TOKEN, jwt({'exp': 'soon'}), jwt({'exp': True}), 'a.b', jwt([1])):
+            self.assertIsNone(identity.token_expiry(token), token)
+        for granted, expected in ((3600, 1200), (900, 300), (120, identity.MIN_REFRESH_SECONDS)):
+            run, _ = self.runner([jwt({'exp': now + granted, 'iat': now})])
+            session = identity.Session(run, ['kubectl'], 'admin', 3600, refresher=False, clock=lambda: now)
+            with session:
+                self.assertEqual(session.next_refresh, expected, granted)
+        # No readable exp: a third of the requested duration.
+        run, _ = self.runner([FAKE_TOKEN])
+        with identity.Session(run, ['kubectl'], 'admin', 1800, refresher=False) as session:
+            self.assertEqual(session.next_refresh, 600)
+
+    def test_a_refresh_in_flight_at_close_writes_nothing(self):
+        """close() removes the directory under the lock; a TokenRequest that
+        returns after it never recreates the token file."""
+        import threading
+        started, release = threading.Event(), threading.Event()
+        state = {'mints': 0}
+
+        def run(command, **kwargs):
+            if command[1:3] == ['config', 'view']:
+                return completed(FAKE_SERVER + '\nQ0E=\n\n\n\n')
+            state['mints'] += 1
+            if state['mints'] > 1:
+                started.set()
+                release.wait(5)
+            return completed(FAKE_TOKEN + '\n')
+
+        session = up.installer_identity.Session(run, ['kubectl'], 'admin', 600, refresh_seconds=0.01)
+        session.__enter__()
+        directory, token_file = session.directory, session.token_file
+        self.assertTrue(started.wait(5))
+        closer = threading.Thread(target=session.close)
+        with patch.object(up.installer_identity, 'TOKEN_REQUEST_SECONDS', -4.9):
+            closer.start()  # The join gives up at once: the refresh is still in flight.
+            closer.join(5)
+        self.assertFalse(directory.exists())
+        release.set()
+        deadline = __import__('time').monotonic() + 5
+        while state['mints'] < 2 and __import__('time').monotonic() < deadline:
+            pass
+        __import__('time').sleep(0.05)
+        self.assertFalse(token_file.exists())
+        self.assertFalse(directory.exists())
+        self.assertEqual(session.minted, 1)
+
+    def test_stale_session_directories_are_swept_and_live_ones_kept(self):
+        identity = up.installer_identity
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            dead, live, fresh, old, link = (root / (identity.SESSION_PREFIX + n) for n in ('dead', 'live', 'fresh', 'old', 'link'))
+            for path, owner in ((dead, 111), (live, 222), (fresh, None), (old, None)):
+                path.mkdir(mode=0o700)
+                (path / 'token').write_text('x')
+                if owner is not None:
+                    (path / 'owner').write_text('%d\n' % owner)
+            os.utime(old, (1000, 1000))
+            other = root / 'elsewhere'
+            other.mkdir()
+            link.symlink_to(other)
+            removed = identity.sweep_stale_sessions(root, alive=lambda pid: pid == 222,
+                                                    now=fresh.stat().st_mtime + 1)
+            self.assertEqual(sorted(removed), sorted([str(dead), str(old)]))
+            self.assertTrue(live.exists() and fresh.exists() and other.exists() and link.is_symlink())
+            # Another user's directory is never touched.
+            self.assertEqual(identity.sweep_stale_sessions(root, uid=os.getuid() + 1, alive=lambda pid: False, now=10 ** 10), [])
+        # A session records its process as the owner.
+        run, _ = self.runner([FAKE_TOKEN])
+        with identity.Session(run, ['kubectl'], 'admin', 600, refresher=False) as session:
+            self.assertEqual((session.directory / 'owner').read_text().strip(), str(os.getpid()))
+            self.assertNotIn(str(session.directory), identity.sweep_stale_sessions(session.directory.parent))
+
     def test_the_cluster_must_be_https_and_a_failure_leaves_nothing(self):
         import tempfile as temp
         before = set(Path(temp.gettempdir()).glob('ai-sdlc-installer-*'))
@@ -2751,8 +2999,8 @@ class InstallerSessionTests(unittest.TestCase):
 
 
 class InstallerClusterRoleTests(unittest.TestCase):
-    """The ClusterRole against what the chart, the Tekton CI catalog and up's
-    installer tier create; and the documented table."""
+    """The installer identity's roles against what the chart, the Tekton CI
+    catalog and up's installer tier create; and the documented table."""
 
     KINDS = {'v1': {'ConfigMap': 'configmaps', 'Namespace': 'namespaces', 'PersistentVolumeClaim': 'persistentvolumeclaims',
                     'ResourceQuota': 'resourcequotas', 'Service': 'services', 'ServiceAccount': 'serviceaccounts',
@@ -2769,6 +3017,11 @@ class InstallerClusterRoleTests(unittest.TestCase):
              'tekton.dev': {'Task': 'tasks', 'Pipeline': 'pipelines', 'PipelineRun': 'pipelineruns'},
              'monitoring.coreos.com': {'PodMonitor': 'podmonitors'},
              'postgresql.cnpg.io': {'Cluster': 'clusters'}}
+    CLUSTER_KINDS = {'Namespace', 'ClusterRole', 'ClusterRoleBinding', 'ValidatingAdmissionPolicy',
+                     'ValidatingAdmissionPolicyBinding', 'PriorityClass'}
+    # Created by name only through the installer's own code paths, checked
+    # in test_what_the_installer_tier_does.
+    BY_NAME = {'Secret', 'Pod', 'LimitRange', 'Namespace'}
 
     def rendered_kinds(self):
         import re
@@ -2787,44 +3040,259 @@ class InstallerClusterRoleTests(unittest.TestCase):
         return kinds
 
     def test_every_kind_the_chart_and_the_catalog_render_is_covered(self):
+        covers = up.installer_identity.covers
         kinds = self.rendered_kinds()
         self.assertIn(('rbac.authorization.k8s.io', 'ClusterRole'), kinds)
         self.assertIn(('tekton.dev', 'Pipeline'), kinds)
         for group, kind in sorted(kinds):
             with self.subTest(kind=kind):
                 self.assertIn(kind, self.KINDS.get(group, {}), 'map the new kind %s/%s and grant it' % (group, kind))
-                resource = self.KINDS[group][kind]
+                if kind in self.BY_NAME:
+                    continue
+                resource, group = self.KINDS[group][kind], '' if group == 'v1' else group
+                if kind in self.CLUSTER_KINDS:
+                    for verb in ('get', 'list', 'create'):
+                        self.assertTrue(covers(group, resource, verb), (group, resource, verb))
+                    continue
                 for verb in ('get', 'list', 'create', 'update', 'patch', 'delete'):
-                    self.assertTrue(up.installer_identity.covers('' if group == 'v1' else group, resource, verb),
-                                    (group, resource, verb))
+                    for namespace in ('ai-sdlc-runtime', 'ai-sdlc-ci', 'ai-sdlc-production'):
+                        self.assertTrue(covers(group, resource, verb, namespace=namespace), (group, resource, verb, namespace))
+                    self.assertFalse(covers(group, resource, verb, namespace='kube-system'), (group, resource, verb))
 
-    def test_what_the_installer_and_the_production_role_do_besides(self):
-        covers = up.installer_identity.covers
-        for group, resource, verb in (('', 'secrets', 'create'), ('', 'serviceaccounts/token', 'create'),
-                                      ('', 'pods/log', 'get'), ('rbac.authorization.k8s.io', 'clusterroles', 'escalate'),
-                                      ('rbac.authorization.k8s.io', 'roles', 'bind'),
-                                      ('route.openshift.io', 'routes/custom-host', 'create'),
-                                      ('operator.tekton.dev', 'tektonconfigs', 'patch'), ('user.openshift.io', 'groups', 'get'),
-                                      ('', 'namespaces', 'delete'), ('node.k8s.io', 'runtimeclasses', 'delete')):
-            self.assertTrue(covers(group, resource, verb), (group, resource, verb))
-        self.assertTrue(covers('', 'pods/portforward', 'create', up.installer_identity.REGISTRY_RULES))
+    # --- the rendered chart: every Role and binding without escalate -------
 
-    def test_it_is_not_cluster_admin(self):
+    DIGEST = 'sha256:' + 'f' * 64
+
+    def chart_values(self, registry_mode='internal', production='ai-sdlc-production', console_route=True,
+                     generator_tools=True, refresh=True):
+        import hashlib
+        registry = {'internal': 'image-registry.openshift-image-registry.svc:5000/' + production,
+                    'zot': 'registry.ai-sdlc-delivery.svc.cluster.local:5000',
+                    'external': 'quay.example.net/team'}[registry_mode]
+        section = {'namespace': production, 'registry': registry, 'baseImage': registry + '/superheroes-jvm-base@' + self.DIGEST,
+                   'rolloutSeconds': 300, 'smokeSeconds': 120,
+                   'modules': [{'name': 'rest-villains', 'paths': ['rest-villains/**'], 'deployment': 'rest-villains',
+                                'container': 'rest-villains', 'port': 8084, 'smoke': ['/q/health/ready']}]}
+        manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': section,
+                               'verification': {'dependencies': {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml'],
+                                                                 'overlayPath': '/deps-overlay'}},
+                               'tekton': {'modules': {'rest-villains': {'services': ['postgres'], 'browser': True},
+                                                      'rest-heroes': {'services': ['none']}}}}, separators=(',', ':'))
+        policy = {'repository': 'example/service', 'projectSHA256': hashlib.sha256(manifest.encode()).hexdigest(),
+                  'environment': production}
+        delivery = {'enabled': True, 'digest': self.DIGEST, 'registryMode': registry_mode, 'registry': registry,
+                    'dependencyRefresh': refresh}
+        if registry_mode == 'zot':
+            delivery['registryAddress'] = '10.0.0.20:5000'
+        if registry_mode == 'external':
+            delivery.update(registryPushSecret='push-secret', registryEgressCIDRs=['198.51.100.10/32'])
+        console = {'enabled': True, 'outerLoop': True, 'productionUrl': 'https://x.apps.example.net/', 'digest': self.DIGEST}
+        if console_route:
+            console['route'] = {'enabled': True, 'group': 'ai-sdlc-console', 'apiServerCIDRs': ['10.0.0.10/32'],
+                                'proxyImage': 'registry.redhat.io/openshift4/ose-oauth-proxy@' + self.DIGEST,
+                                'oauthCIDRs': ['203.0.113.10/32']}
+        return {'runtime': {'mode': 'verification'}, 'verifier': {'digest': self.DIGEST},
+                'review': {'enabled': True, 'configJSON': '{}'}, 'publication': {'enabled': True},
+                'merge': {'enabled': True, 'configJSON': '{}'},
+                'candidate': {'apiServerCIDRs': ['10.0.0.10/32'], 'generatorTools': generator_tools},
+                'project': {'manifestJSON': manifest}, 'authority': {'policyJSON': json.dumps(policy)},
+                'openshift': {'enabled': True}, 'delivery': delivery, 'console': console,
+                'dependencyCacheAuto': {'enabled': True}, 'dependencyOverlay': {'enabled': True}, 'backup': {'enabled': True},
+                'dependencyProxy': {'enabled': True}, 'repositoryManager': {'enabled': True, 'acceptTerms': True}}
+
+    def render(self, values):
+        import shutil
+        import yaml
+        helm = os.environ.get('AI_SDLC_TEST_HELM', 'helm')
+        if not shutil.which(helm):
+            self.skipTest('helm is not available (AI_SDLC_TEST_HELM or helm on PATH)')
+        chart = install.ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime'
+        with tempfile.NamedTemporaryFile('w', suffix='.json') as file:
+            json.dump(values, file)
+            file.flush()
+            result = subprocess.run([helm, 'template', 'ai-sdlc', str(chart), '--namespace', 'ai-sdlc-runtime', '-f',
+                                     str(install.ROOT / 'runtime/k8s/deploy/local/values.yaml'), '-f', file.name],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [d for d in yaml.safe_load_all(result.stdout) if d]
+
+    VARIANTS = {'internal registry, console route, generator tools, dependency refresh': {},
+                'zot registry, no console route, no generator tools': dict(registry_mode='zot', console_route=False,
+                                                                         generator_tools=False, refresh=False),
+                'external registry': dict(registry_mode='external'),
+                'another production namespace': dict(production='shop-production')}
+
+    def test_the_chart_rbac_is_created_and_bound_without_escalate(self):
+        """Every rule of every chart Role (in its namespace) and ClusterRole
+        (cluster-wide) is held by the installer, so the API server accepts
+        them without escalate; every ClusterRole a binding names is the
+        chart's (held) or in BIND_CLUSTER_ROLES; and every object lands in a
+        namespace the installer is bound in."""
         identity = up.installer_identity
-        role = identity.bootstrap_objects()['clusterRole'][1]
-        for rule in role['rules']:
-            for key in ('apiGroups', 'resources', 'verbs'):
-                self.assertNotIn('*', rule[key])
-        for group, resource, verb in (('', 'secrets', 'watch'), ('', 'pods/exec', 'create'), ('', 'pods/portforward', 'create'),
-                                      ('', 'nodes', 'patch'), ('', 'nodes', 'delete'), ('', 'persistentvolumes', 'delete'),
-                                      ('operators.coreos.com', 'subscriptions', 'create'), ('user.openshift.io', 'groups', 'update'),
-                                      ('security.openshift.io', 'securitycontextconstraints', 'use'),
-                                      ('apiextensions.k8s.io', 'customresourcedefinitions', 'create'),
-                                      ('node.k8s.io', 'runtimeclasses', 'create'), ('config.openshift.io', 'featuregates', 'patch'),
-                                      ('imageregistry.operator.openshift.io', 'configs', 'patch'),
-                                      ('kataconfiguration.openshift.io', 'kataconfigs', 'create')):
-            self.assertFalse(identity.covers(group, resource, verb), (group, resource, verb))
-        self.assertEqual(identity.bootstrap_objects()['serviceAccount'][1]['automountServiceAccountToken'], False)
+        bound_roles = set()
+        for label, options in self.VARIANTS.items():
+            production = options.get('production', 'ai-sdlc-production')
+            docs = self.render(self.chart_values(**options))
+            namespaces = set(identity.bound_namespaces(production))
+            chart_cluster_roles = {d['metadata']['name']: d for d in docs if d['kind'] == 'ClusterRole'}
+            chart_roles = {(d['metadata']['namespace'], d['metadata']['name']): d for d in docs if d['kind'] == 'Role'}
+            for doc in docs:
+                kind, meta = doc['kind'], doc['metadata']
+                where = (label, kind, meta.get('namespace'), meta['name'])
+                with self.subTest(where=where):
+                    if kind == 'Namespace':
+                        self.assertIn(meta['name'], namespaces, 'the bootstrap tier prepares it')
+                    elif meta.get('namespace'):
+                        self.assertIn(meta['namespace'], namespaces)
+                    if kind == 'Role':
+                        for rule in doc['rules']:
+                            self.assertTrue(identity.covers_rule(rule, meta['namespace'], production), rule)
+                    elif kind == 'ClusterRole':
+                        self.assertIn(meta['name'], identity.CLUSTER_ROLES)
+                        for rule in doc['rules']:
+                            self.assertTrue(identity.covers_rule(rule, None, production), rule)
+                    elif kind in ('RoleBinding', 'ClusterRoleBinding'):
+                        ref = doc['roleRef']
+                        if ref['kind'] == 'Role':
+                            self.assertIn((meta['namespace'], ref['name']), chart_roles)
+                        elif ref['name'] in chart_cluster_roles:
+                            scope = meta.get('namespace')
+                            for rule in chart_cluster_roles[ref['name']]['rules']:
+                                self.assertTrue(identity.covers_rule(rule, scope, production), rule)
+                        else:
+                            # A platform ClusterRole: bind, only in a RoleBinding.
+                            self.assertEqual(kind, 'RoleBinding')
+                            self.assertIn(ref['name'], identity.BIND_CLUSTER_ROLES)
+                            self.assertTrue(identity.covers('rbac.authorization.k8s.io', 'clusterroles', 'bind',
+                                                            name=ref['name'], namespace=meta['namespace'],
+                                                            production=production))
+                            bound_roles.add(ref['name'])
+                    if kind in self.CLUSTER_KINDS - {'Namespace'}:
+                        group = doc['apiVersion'].split('/')[0]
+                        resource = self.KINDS[group][kind]
+                        for verb in ('create', 'get', 'patch', 'update', 'delete'):
+                            self.assertTrue(identity.covers(group, resource, verb, name=meta['name'], production=production),
+                                            (verb, resource, meta['name']))
+        self.assertEqual(bound_roles, set(identity.BIND_CLUSTER_ROLES), 'every bind grant is used')
+
+    def test_the_catalog_objects_are_named_in_the_change_grants(self):
+        import yaml
+        identity = up.installer_identity
+        for path in sorted((install.ROOT / 'runtime/k8s/deploy/tekton-ci/ci').glob('*.yaml')):
+            for doc in yaml.safe_load_all(path.read_text()):
+                if not doc:
+                    continue
+                kind, meta = doc['kind'], doc['metadata']
+                with self.subTest(kind=kind, name=meta['name']):
+                    if kind in ('ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding'):
+                        self.assertIn(meta['name'], identity.ADMISSION_POLICIES)
+                    elif kind == 'PriorityClass':
+                        self.assertIn(meta['name'], identity.PRIORITY_CLASSES)
+                    elif kind == 'Namespace':
+                        self.assertIn(meta['name'], identity.INSTALLATION_NAMESPACES)
+                    else:
+                        self.assertEqual(meta['namespace'], 'ai-sdlc-ci')
+
+    def test_the_production_secret_names_are_the_roles_modules(self):
+        import yaml
+        defaults = yaml.safe_load((install.ROOT / 'deploy/ansible/local-evaluation/roles/production/defaults/main.yml').read_text())
+        self.assertEqual(up.installer_identity.PRODUCTION_SECRETS,
+                         tuple(m['name'] + '-database' for m in defaults['ai_sdlc_production_modules']))
+
+    def test_what_the_installer_tier_does(self):
+        """The operations of ./install.sh local, the production role and
+        down's installer tier that the rendered chart does not show."""
+        covers = up.installer_identity.covers
+        rbac = 'rbac.authorization.k8s.io'
+        for group, resource, verb, name, namespace in (
+                ('', 'namespaces', 'get', 'kube-system', None), ('', 'namespaces', 'list', None, None),
+                ('', 'namespaces', 'patch', 'ai-sdlc-verifiers', None), ('', 'namespaces', 'delete', 'ai-sdlc-runtime', None),
+                ('', 'namespaces', 'delete', 'ai-sdlc-reviewers', None), ('', 'namespaces', 'patch', 'ai-sdlc-production', None),
+                ('', 'secrets', 'list', None, 'ai-sdlc-runtime'), ('', 'secrets', 'get', None, 'ai-sdlc-runtime'),
+                ('', 'secrets', 'create', None, 'ai-sdlc-runtime'), ('', 'secrets', 'update', None, 'ai-sdlc-runtime'),
+                ('', 'secrets', 'delete', None, 'ai-sdlc-runtime'),
+                ('', 'secrets', 'patch', 'ai-sdlc-codex-auth', 'ai-sdlc-runtime'),
+                ('', 'secrets', 'create', None, 'ai-sdlc-ci'),
+                ('', 'secrets', 'update', 'ai-sdlc-repository-manager-credential', 'ai-sdlc-ci'),
+                ('', 'secrets', 'get', 'repository-manager-admin', 'ai-sdlc-dependencies'),
+                ('', 'secrets', 'get', 'rest-villains-database', 'ai-sdlc-production'),
+                ('', 'secrets', 'create', None, 'ai-sdlc-production'),
+                ('', 'serviceaccounts/token', 'create', 'ai-sdlc-delivery-pusher', 'ai-sdlc-ci'),
+                ('', 'pods', 'create', None, 'ai-sdlc-netcheck'), ('', 'pods/exec', 'create', None, 'ai-sdlc-netcheck'),
+                ('', 'pods', 'list', None, None), ('', 'nodes', 'list', None, None),
+                ('', 'pods/portforward', 'create', None, 'openshift-image-registry'),
+                ('', 'services', 'get', 'image-registry', 'openshift-image-registry'),
+                ('', 'services', 'get', 'kubernetes', 'default'), ('', 'endpoints', 'get', 'kubernetes', 'default'),
+                ('apps', 'deployments', 'get', 'tekton-pipelines-controller', 'openshift-pipelines'),
+                ('', 'configmaps', 'get', 'feature-flags', 'openshift-pipelines'),
+                ('operator.tekton.dev', 'tektonconfigs', 'patch', 'config', None),
+                ('config.openshift.io', 'featuregates', 'get', 'cluster', None),
+                ('imageregistry.operator.openshift.io', 'configs', 'get', 'cluster', None),
+                ('apiextensions.k8s.io', 'customresourcedefinitions', 'get', 'pipelines.tekton.dev', None),
+                ('node.k8s.io', 'runtimeclasses', 'get', 'kata', None),
+                ('tekton.dev', 'pipelineruns', 'create', None, 'ai-sdlc-ci'),
+                ('apps', 'statefulsets', 'delete', None, 'ai-sdlc-ci'),
+                ('batch', 'cronjobs', 'get', None, 'ai-sdlc-vuln-intake'), (rbac, 'roles', 'create', None, 'ai-sdlc-vuln-intake'),
+                ('route.openshift.io', 'routes/custom-host', 'create', None, 'ai-sdlc-production')):
+            self.assertTrue(covers(group, resource, verb, name=name, namespace=namespace),
+                            (group, resource, verb, name, namespace))
+
+    def test_it_is_least_privilege(self):
+        identity = up.installer_identity
+        covers = identity.covers
+        rbac = 'rbac.authorization.k8s.io'
+        objects = identity.bootstrap_objects('ai-sdlc-production', True)
+        for _, item in objects.values():
+            for rule in item.get('rules', []):
+                for key in ('apiGroups', 'resources', 'verbs'):
+                    self.assertNotIn('*', rule[key])
+                self.assertNotIn('escalate', rule['verbs'])
+        for group, resource, verb, name, namespace in (
+                (rbac, 'clusterroles', 'escalate', None, None), (rbac, 'roles', 'escalate', None, 'ai-sdlc-runtime'),
+                (rbac, 'clusterroles', 'bind', 'system:openshift:scc:nonroot-v2', None),
+                (rbac, 'clusterroles', 'bind', 'cluster-admin', 'ai-sdlc-runtime'),
+                (rbac, 'clusterroles', 'bind', 'admin', 'ai-sdlc-ci'),
+                (rbac, 'clusterroles', 'update', 'admin', None), (rbac, 'clusterrolebindings', 'delete', 'cluster-admins', None),
+                (rbac, 'rolebindings', 'create', None, 'kube-system'), (rbac, 'roles', 'create', None, 'openshift-config'),
+                ('', 'namespaces', 'create', None, None), ('', 'namespaces', 'delete', 'ai-sdlc-production', None),
+                ('', 'namespaces', 'delete', 'kube-system', None), ('', 'namespaces', 'patch', 'openshift-config', None),
+                ('', 'secrets', 'get', None, None), ('', 'secrets', 'list', None, None),
+                ('', 'secrets', 'get', None, 'kube-system'), ('', 'secrets', 'watch', None, 'ai-sdlc-runtime'),
+                ('', 'secrets', 'patch', 'other', 'ai-sdlc-runtime'), ('', 'secrets', 'list', None, 'ai-sdlc-ci'),
+                ('', 'secrets', 'get', 'push-secret', 'ai-sdlc-ci'), ('', 'secrets', 'get', 'other', 'ai-sdlc-production'),
+                ('', 'secrets', 'get', None, 'ai-sdlc-verifiers'),
+                ('', 'serviceaccounts/token', 'create', None, None),
+                ('', 'serviceaccounts/token', 'create', 'ai-sdlc-ci-runner', 'ai-sdlc-ci'),
+                ('', 'serviceaccounts/token', 'create', 'ai-sdlc-delivery-pusher', 'ai-sdlc-runtime'),
+                ('', 'pods', 'create', None, None), ('', 'pods', 'create', None, 'kube-system'),
+                ('', 'pods/exec', 'create', None, 'openshift-image-registry'), ('', 'pods/exec', 'create', None, None),
+                ('', 'pods/portforward', 'create', None, 'ai-sdlc-runtime'),
+                ('apps', 'deployments', 'patch', None, 'openshift-pipelines'),
+                ('', 'configmaps', 'get', 'other', 'openshift-pipelines'),
+                ('admissionregistration.k8s.io', 'validatingadmissionpolicies', 'delete', 'openshift-policy', None),
+                ('scheduling.k8s.io', 'priorityclasses', 'delete', 'system-cluster-critical', None),
+                ('', 'nodes', 'patch', None, None), ('', 'persistentvolumes', 'delete', None, None),
+                ('operators.coreos.com', 'subscriptions', 'create', None, None),
+                ('user.openshift.io', 'groups', 'update', None, None),
+                ('security.openshift.io', 'securitycontextconstraints', 'use', None, None),
+                ('apiextensions.k8s.io', 'customresourcedefinitions', 'create', None, None),
+                ('node.k8s.io', 'runtimeclasses', 'create', None, None), ('node.k8s.io', 'runtimeclasses', 'delete', 'kata', None),
+                ('config.openshift.io', 'featuregates', 'patch', 'cluster', None),
+                ('imageregistry.operator.openshift.io', 'configs', 'patch', 'cluster', None),
+                ('operator.tekton.dev', 'tektonconfigs', 'patch', 'other', None),
+                ('kataconfiguration.openshift.io', 'kataconfigs', 'create', None, None)):
+            self.assertFalse(covers(group, resource, verb, name=name, namespace=namespace),
+                             (group, resource, verb, name, namespace))
+        self.assertEqual(objects['serviceAccount'][1]['automountServiceAccountToken'], False)
+        # The namespaced role is bound only by RoleBindings, in the prepared namespaces.
+        bindings = [i for _, i in objects.values() if i['kind'] in ('RoleBinding', 'ClusterRoleBinding')]
+        self.assertEqual([b['metadata']['name'] for b in bindings if b['kind'] == 'ClusterRoleBinding'], ['ai-sdlc-installer'])
+        self.assertEqual(sorted(b['metadata']['namespace'] for b in bindings
+                                if b['roleRef']['name'] == identity.NAMESPACED_ROLE),
+                         sorted(identity.bound_namespaces('ai-sdlc-production')))
+        # No Tekton CI: no Role in openshift-pipelines.
+        self.assertNotIn('pipelinesRole', identity.bootstrap_objects('ai-sdlc-production', False))
+        self.assertNotIn('roleBinding:ai-sdlc-production', identity.bootstrap_objects(None, False))
 
     def test_the_documented_table_is_the_cluster_role(self):
         text = (install.ROOT / 'docs/operations/openshift.md').read_text()
