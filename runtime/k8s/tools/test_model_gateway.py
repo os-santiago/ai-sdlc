@@ -1050,6 +1050,29 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual((event["reason"], event["retried"], event["retriedReason"], event["degenerateRetries"]), ("degenerate", 1, "backend", 1))
 
+    def test_guard_retries_of_both_attempts_are_summed_in_the_event(self):
+        # A retried call can spend a guard retry in each attempt (issue #1012):
+        # the event sums them rather than keeping only the larger.
+        first = backend_failure()
+        first.degenerate_retries = 1
+        self.script((5, first), (10, adapters.DegenerateCompletion(1)))
+        status, _, event = self.post()
+        self.assertEqual((status, event["reason"], event["degenerateRetries"]), (400, "degenerate", 2))
+        # The same on success: one rewrite retry spent per attempt sums to 2.
+        self.attempts.clear()
+        spent = backend_failure()
+        spent.rewrite_retries = 1
+        def complete(request, seconds=None, probe=False):
+            self.attempts.append((self.now[0], seconds))
+            if len(self.attempts) == 1:
+                raise spent
+            completion = self.real(request, seconds, probe)
+            completion.rewrite_retries = 1
+            return completion
+        self.adapter.complete = complete
+        status, _, event = self.post()
+        self.assertEqual((status, event["outcome"], event["retried"], event["rewriteRetries"]), (200, "ok", 1, 2))
+
     def test_policy_and_contract_failures_are_never_retried(self):
         for failure, status in ((ValueError("invalid completion"), 400), (ValueError("invalid proposed tool"), 400),
                                 (ValueError("truncated completion"), 400), (adapters.DegenerateCompletion(1), 400),
@@ -1188,10 +1211,38 @@ class UpstreamTransientRetryTests(UpstreamCase):
         self.assertEqual((status, len(FakeUpstream.seen)), (502, 2))
         self.assertEqual([(e["reason"], e.get("retried")) for e in events], [("backend", 1)])
 
+    def test_openai_upstream_busy_with_an_oversized_retry_after_is_not_retried(self):
+        """A Retry-After past the kept bound must not degrade to ``None`` and a
+        jittered retry (issue #1012): the gateway refuses the retry."""
+        url = self.gateway(adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120))
+        for header in ("601", "3600"):
+            FakeUpstream.seen = []
+            model_gateway.time.sleep.reset_mock()
+            replies = [(429, {"error": {"message": "local model service busy"}}, {"Retry-After": header}),
+                       (200, openai_reply("", READ_CALL), {})]
+            FakeUpstream.reply = lambda body: replies.pop(0)
+            status, _, events = self.post(url)
+            self.assertEqual((status, len(FakeUpstream.seen)), (502, 1), header)
+            model_gateway.time.sleep.assert_not_called()
+            self.assertEqual([(e["reason"], e.get("retried")) for e in events], [("backend", None)])
+
+    def test_a_retry_after_past_the_int_limit_fails_as_backend_not_other(self):
+        """A digit-only Retry-After longer than Python's ``int()`` digit limit
+        must not raise out of the HTTPError handler (issue #1012): it used to
+        escape as an unclassified 400 and skip ``failure.close()``."""
+        url = self.gateway(adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120))
+        FakeUpstream.reply = (429, {"error": {"message": "local model service busy"}}, {"Retry-After": "9" * 5000})
+        status, _, events = self.post(url)
+        self.assertEqual((status, len(FakeUpstream.seen)), (502, 1))
+        self.assertEqual([(e["reason"], e.get("retried")) for e in events], [("backend", None)])
+
     def test_retry_after_is_read_only_as_whole_seconds(self):
         import email.message
-        for values, expected in (([], None), (["5"], 5), ([" 12 "], 12), (["600"], 600), (["601"], None), (["-1"], None),
-                                 (["1.5"], None), (["Wed, 21 Oct 2026 07:28:00 GMT"], None), (["1", "2"], None), (["\u00b2"], None)):
+        too_long = adapters.RETRY_AFTER_TOO_LONG
+        for values, expected in (([], None), (["5"], 5), ([" 12 "], 12), (["0"], 0), (["030"], 30), (["600"], 600),
+                                 (["601"], too_long), (["999"], too_long), (["3600"], too_long), (["9" * 5000], too_long),
+                                 (["-1"], None), (["1.5"], None), (["Wed, 21 Oct 2026 07:28:00 GMT"], None),
+                                 (["1", "2"], None), (["\u00b2"], None)):
             headers = email.message.Message()
             for value in values:
                 headers["Retry-After"] = value

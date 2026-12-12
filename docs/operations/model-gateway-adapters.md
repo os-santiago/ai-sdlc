@@ -569,7 +569,9 @@ hold:
   (`TRANSIENT_RETRY_MIN_SECONDS`) of the call's `budgetSeconds` must remain
   after the wait. The wait is 1 s, except after a `429`: the upstream's
   `Retry-After` when it sends whole seconds (at least 1 s; a `Retry-After`
-  above 30 s, `BUSY_WAIT_MAX_SECONDS`, is not retried), otherwise a random
+  above 30 s, `BUSY_WAIT_MAX_SECONDS`, is not retried — one past the 600 s
+  parsing bound is still read, as `RETRY_AFTER_TOO_LONG`, so it is refused
+  rather than retried after the jitter), otherwise a random
   2-5 s so gateways sharing one upstream do not return together. The budget is the per-call `seconds` (the broker's
   `X-AI-SDLC-Call-Seconds`, capped by `upstream.seconds`). A shorter retry
   rarely finishes a real turn, and failing at once names the first cause
@@ -860,7 +862,8 @@ patches also carries `"editPatchesRecounted": N` (1 to 8, the number of repaired
 calls); the field is absent otherwise.
 
 When the degenerate-output guard fired, the event carries
-`"degenerateRetries": N`, the number of retries it spent (0 or 1). The field is
+`"degenerateRetries": N`, the number of retries it spent (0 or 1, summed over
+both attempts of a retried call, so up to 2). The field is
 present on a success after a retry, on a `degenerate` failure (0 when no
 budget was left for a retry), and on any other failure of the retry; it is
 absent otherwise:
@@ -876,10 +879,11 @@ and the [destructive-edit guard](#destructive-edit-guard) adds
 attempt spends at most one guard retry, so at most one of `rewriteRetries`,
 `copyRetries` and `deleteRetries` is present, unless the call was attempted
 again after a [transient failure](#transient-upstream-failures): its event
-then merges both attempts' guard retries.
+then sums both attempts' guard retries (each present as 1 or 2).
 
 When the [rewrite guard](#rewrite-guard) refused an answer and retried, the
-event carries `"rewriteRetries": 1`, also on a failure of the retry. When a
+event carries `"rewriteRetries": 1` (2 when both attempts spent it), also on
+a failure of the retry. When a
 refused rewrite was returned unchanged, it carries `"rewritePassed": 1`: the
 retry rewrote again, the retry failed after a complete first answer, or no
 retry fitted. Both are absent otherwise. They are counts only, never paths or

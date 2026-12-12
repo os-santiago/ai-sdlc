@@ -1253,13 +1253,22 @@ def _exchange(url, payload, headers, seconds, read):
     return result
 
 
-# The longest upstream Retry-After kept (seconds); the gateway bounds its own wait.
+# The longest upstream Retry-After kept (seconds); the gateway bounds its own
+# wait. A digit value past it is still reported, as ``RETRY_AFTER_TOO_LONG``,
+# so the gateway refuses the retry instead of falling back to a short jitter.
+# ``RETRY_AFTER_DIGITS`` bounds the ``int()`` conversion far under Python's
+# own digit limit, which a hostile upstream could otherwise trip inside the
+# HTTPError handler.
 RETRY_AFTER_MAX = 600
+RETRY_AFTER_DIGITS = 3
+RETRY_AFTER_TOO_LONG = RETRY_AFTER_MAX + 1
 
 
 def retry_after(headers):
     """An upstream ``Retry-After`` in whole seconds (0-600), or ``None`` when
-    absent, repeated or not a plain number (an HTTP date is not honoured)."""
+    absent, repeated or not a plain number (an HTTP date is not honoured). A
+    digit value past the bound reports as ``RETRY_AFTER_TOO_LONG``: present,
+    but asking for more than the gateway waits."""
     try:
         values = headers.get_all("Retry-After") or [] if headers is not None else []
     except AttributeError:
@@ -1267,7 +1276,13 @@ def retry_after(headers):
     if len(values) != 1:
         return None
     value = values[0].strip()
-    return int(value) if value.isascii() and value.isdigit() and int(value) <= RETRY_AFTER_MAX else None
+    if not value.isascii() or not value.isdigit():
+        return None
+    value = value.lstrip("0") or "0"  # leading zeros never widen the value
+    if len(value) > RETRY_AFTER_DIGITS:
+        return RETRY_AFTER_TOO_LONG
+    seconds = int(value)
+    return seconds if seconds <= RETRY_AFTER_MAX else RETRY_AFTER_TOO_LONG
 
 
 def _read_body(response, deadline):

@@ -98,11 +98,13 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     """One bounded event per completion: outcome, duration, the call budget,
     token counts, how many edit_file patches had their hunk counts repaired,
     when the degenerate-output guard fired, how many retries it spent
-    (``degenerateRetries``, 0 or 1), whether the rewrite guard retried a
+    (``degenerateRetries``, summed over the call's attempts, so 0-2),
+    whether the rewrite guard retried a
     refused whole-file rewrite (``rewriteRetries``) or passed one through
     (``rewritePassed``), the same for a refused copy into a new file
     (``copyRetries``, ``copyPassed``) and a refused destructive edit_file
-    (``deleteRetries``, ``deletePassed``), each present only as 1, and, when the installation
+    (``deleteRetries``, ``deletePassed``) — the retries are summed over both
+    attempts (present as 1 or 2), the passed flags only as 1 — and, when the installation
     narrows the tools, how many tool definitions the model did not see
     (``toolsWithheld``). A call attempted once more after a transient upstream
     failure records ``"retried": 1`` and the first attempt's bounded class
@@ -116,12 +118,12 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
         event["estimated"] = bool(estimated)
     if type(recounted) is int and 0 < recounted <= 8:
         event["editPatchesRecounted"] = recounted
-    if type(degenerate_retries) is int and 0 <= degenerate_retries <= 1 and (degenerate_retries or reason == "degenerate"):
+    if type(degenerate_retries) is int and 0 <= degenerate_retries <= 2 and (degenerate_retries or reason == "degenerate"):
         event["degenerateRetries"] = degenerate_retries
     for key, value in (("rewriteRetries", rewrite_retries), ("rewritePassed", rewrite_passed),
                        ("copyRetries", copy_retries), ("copyPassed", copy_passed),
                        ("deleteRetries", delete_retries), ("deletePassed", delete_passed)):
-        if type(value) is int and value == 1:
+        if type(value) is int and 1 <= value <= 2:
             event[key] = value
     if type(withheld) is int and 0 < withheld <= 64:
         event["toolsWithheld"] = withheld
@@ -193,9 +195,11 @@ def retry_pause(error):
 
 
 def _retries(first, second, name):
-    """A guard counter (0 or 1) over both attempts of one call."""
-    return max(getattr(first, name, 0) if type(getattr(first, name, 0)) is int else 0,
-               getattr(second, name, 0) if type(getattr(second, name, 0)) is int else 0)
+    """A guard counter summed over both attempts of one call (each attempt
+    spends at most one, so the sum is 0-2)."""
+    first_value = getattr(first, name, 0)
+    second_value = getattr(second, name, 0)
+    return (first_value if type(first_value) is int else 0) + (second_value if type(second_value) is int else 0)
 
 
 class GatewayHandler(Handler):
