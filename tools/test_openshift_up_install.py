@@ -3576,7 +3576,7 @@ class InstallerClusterRoleTests(unittest.TestCase):
         for options in self.VARIANTS.values():
             for doc in self.render(self.chart_values(**options)):
                 if doc['kind'] in ('Role', 'ClusterRole', 'RoleBinding', 'ClusterRoleBinding') or (
-                        doc['kind'] == 'Secret' and doc.get('type') == up.installer_identity.TOKEN_SECRET_TYPE):
+                        doc['kind'] == 'Secret' and doc.get('type') == up.installer_identity.ACCOUNT_REQUEST_TYPE):
                     # Without the chart version labels: a release bump is no fixture change.
                     for key in ('app.kubernetes.io/version', 'helm.sh/chart'):
                         doc['metadata'].get('labels', {}).pop(key, None)
@@ -3828,9 +3828,9 @@ class InstallerClusterRoleTests(unittest.TestCase):
                     for rule in item['rules']:
                         self.assertTrue(identity.covers_rule(rule, namespace), rule)
                 elif kind == 'Secret':
-                    self.assertEqual(item['type'], identity.TOKEN_SECRET_TYPE)
+                    self.assertEqual(item['type'], identity.ACCOUNT_REQUEST_TYPE)
                     self.assertTrue(identity.covers('', 'secrets', 'create', namespace=namespace))
-                    self.assertNotEqual(item['metadata']['annotations'][identity.TOKEN_SECRET_ANNOTATION], identity.DELIVERY_PUSHER)
+                    self.assertNotEqual(item['metadata']['annotations'][identity.ACCOUNT_ANNOTATION], identity.DELIVERY_PUSHER)
                 else:
                     self.assertTrue(identity.covers('', 'namespaces', 'patch', name=arguments[2]))
         # The installer holds every rule of the ClusterRoles the delegation
