@@ -705,6 +705,20 @@ class MultiConsumerTests(Base):
         self.assertEqual(sum(line.startswith(bridge.STATE_PREFIX) for line in self.env.read_text().splitlines()), 1)
 
 
+    def test_a_tampered_node_address_is_normalised_or_dropped(self):
+        # Only single-host networks survive as a skipped node's kept address;
+        # a non-string or a wide network reads as absent (never 0.0.0.0/0).
+        state = {'owners': {UID: {'cluster': 'c', 'entries': [], 'nodes': {
+            'a': '198.51.100.7', 'b': 5, 'c': '0.0.0.0/0', 'd': '2001:db8::1', 'e': '10.0.0.0/24'}}}}
+        owners = bridge.read_state(bridge.STATE_PREFIX + json.dumps(state) + '\n')
+        self.assertEqual(owners[UID]['nodes'], {'a': '198.51.100.7/32', 'd': '2001:db8::1/128'})
+
+    def test_transient_api_errors_are_retried(self):
+        for message in ('Internal error occurred: failed calling webhook "x"',
+                        'the server is currently unable to handle the request'):
+            self.assertTrue(any(t in message.lower() for t in bridge.TRANSIENT_ADMISSION), message)
+
+
 class SkippedNodeTests(Base):
     def test_a_skipped_node_keeps_its_last_measured_address(self):
         session, cluster, kube, _ = self.admit(admitInstallerHost=False)

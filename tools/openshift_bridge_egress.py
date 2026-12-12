@@ -114,7 +114,11 @@ CREATE_ATTEMPTS = 5
 CREATE_BACKOFF_SECONDS = 2
 TRANSIENT_ADMISSION = ('serviceaccount "default" not found', 'error looking up service account',
                        'unable to validate against any security context constraint',
-                       'no api token found for service account')  # matched lower-cased
+                       'no api token found for service account',
+                       # API and admission webhooks still settling right after operator installs.
+                       'failed calling webhook', 'internal error occurred',
+                       'the server is currently unable to handle the request',
+                       'etcdserver: request timed out', 'connection refused')  # matched lower-cased
 LOCK_SECONDS = 900
 MAX_ADDITIONAL = 32
 MAX_ENV_BYTES = 65536
@@ -349,6 +353,16 @@ def _network_list(value):
     return sorted(set(found))
 
 
+def _host_network(value):
+    """A node's kept address from the state comment, normalised; only a
+    single-host network (/32 or /128) counts, anything else reads as absent."""
+    networks = _network_list([value]) if isinstance(value, str) else []
+    if len(networks) != 1:
+        return None
+    network = ipaddress.ip_network(networks[0])
+    return networks[0] if network.num_addresses == 1 else None
+
+
 def read_state(text):
     """{cluster uid: {'cluster', 'entries', 'nodes'}} from up's state comment.
     A missing or damaged line reads as empty: every entry then counts as one
@@ -368,7 +382,7 @@ def read_state(text):
                 continue
             nodes = owner.get('nodes') if isinstance(owner.get('nodes'), dict) else {}
             owners[uid] = {'cluster': str(owner.get('cluster', ''))[:253], 'entries': _network_list(owner.get('entries')),
-                           'nodes': {str(n)[:253]: a for n, a in nodes.items() if _network_list([a])}}
+                           'nodes': {str(n)[:253]: _host_network(a) for n, a in nodes.items() if _host_network(a)}}
     return owners
 
 
@@ -915,7 +929,7 @@ class Bridge:
                 nodes = self.measure_nodes(cluster, probe)
                 report = dict(nodes=nodes, **self.apply(cluster, cluster_uid, probe, with_host=False,
                                                         always_verify=False, restore=True))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except Exception as error:  # best effort: the installation already succeeded
             return {'warning': RELEASE_INCOMPLETE, 'installerHost': {'address': address, 'released': False},
                     'detail': install_model_probe.sanitize(str(error), limit=400),
                     'remedy': 'the installation is complete and the installer host stays admitted; rerun '
