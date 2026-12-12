@@ -704,8 +704,10 @@ def write_json(path, document):
     Path(output.name).replace(path)
 
 
-def materialize(answers, workdir):
-    """Run the optional generators and return the concrete input files."""
+def materialize(answers, workdir, notes=None):
+    """Run the optional generators and return the concrete input files.
+    notes, when a list, receives the model preset's next steps (paths and
+    flags only, never a credential value)."""
     files = {key: Path(answers[key]) for key in PATHS if answers.get(key)}
     if checkout_images(answers):
         # The installer checkout's own commit (#1123): the resolver verifies it
@@ -747,6 +749,10 @@ def materialize(answers, workdir):
                         'token_file': Path(answers['modelCredentialFile']) if answers.get('modelCredentialFile') else None}
         generated = seam('model')(answers['modelPreset'], output_dir=workdir / 'model', **settings)
         files['modelUpstream'] = Path(generated['modelUpstream'])
+        if notes is not None:
+            # The preset's next steps name files and flags, never a credential
+            # value (for example: restart the service after a token copy).
+            notes.extend(str(note) for note in generated.get('notes') or ())
         if generated.get('modelCredentialFile'):
             files['modelCredentialFile'] = Path(generated['modelCredentialFile'])
     if answers.get('generateManifest'):
@@ -1110,8 +1116,9 @@ def main(argv, prompt=input, interactive=None):
 
     workdir.mkdir(parents=True, exist_ok=True)
     write_json(workdir / MARKER, {'writtenBy': 'install.sh quickstart', 'files': list(OUTPUTS)})
+    model_notes = []
     try:
-        files = materialize(answers, workdir)
+        files = materialize(answers, workdir, notes=model_notes)
     except ValueError as error:
         if not (checkout_images(answers) and hasattr(error, 'reason')):
             raise
@@ -1127,6 +1134,8 @@ def main(argv, prompt=input, interactive=None):
         print('Stopped for review: ' + stop.message + '.', file=sys.stderr)
         print('Nothing was installed. After reviewing, rerun: ' + shlex.join(rerun), file=sys.stderr)
         return REVIEW_EXIT
+    for note in model_notes:
+        print('Model service: ' + note, file=sys.stderr)
     guard_workdir(workdir, args.config, [str(path) for path in files.values()])
     manifest_path = None
     if files.get('projectManifest'):

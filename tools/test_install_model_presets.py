@@ -398,6 +398,82 @@ class RemoteBridgeTests(unittest.TestCase):
         presets.write_preset('remote-bridge', self.output, url=REMOTE_URL)
         self.assertEqual(sorted((p.name, p.read_bytes()) for p in self.output.iterdir()), before)
 
+    def test_a_rerun_names_the_ignored_service_settings(self):
+        first = presets.write_preset('remote-bridge', self.output, url=REMOTE_URL, token_file=self.token_file())
+        before = first['serviceConfig'].read_bytes()
+        same = presets.write_preset('remote-bridge', self.output, url=REMOTE_URL, binary='claude', service_port=18091)
+        self.assertFalse(any('were ignored' in note for note in same['notes']))
+        again = presets.write_preset('remote-bridge', self.output, url=REMOTE_URL, binary='/usr/local/bin/claude',
+                                     service_port=18191, environment=['CLAUDE_CODE_USE_VERTEX'],
+                                     environment_values={'CLOUD_ML_REGION': 'fixture-region'})
+        notes = [note for note in again['notes'] if 'were ignored' in note]
+        self.assertEqual(len(notes), 1)
+        for flag in ('--binary', '--bridge-port', '--pass-env', 'environmentValues', '--regenerate-service-config'):
+            self.assertIn(flag, notes[0])
+        self.assertNotIn('--cli-model', notes[0])
+        self.assertNotIn('fixture-region', notes[0])   # names only, never values
+        self.assertEqual(again['serviceConfig'].read_bytes(), before)
+
+    def test_a_rerun_validates_the_kept_configuration_before_copying_the_token(self):
+        presets.write_preset('remote-bridge', self.output, url=REMOTE_URL, token_file=self.token_file())
+        config_path = self.output / 'remote-model-service.json'
+        config = json.loads(config_path.read_text())
+        config['address'] = '0.0.0.0'
+        config.pop('tokenFile')
+        config_path.write_text(json.dumps(config))
+        rotated = 'fixture-rotated-line-not-real-0123456789abcdef'
+        with self.assertRaises(ValueError) as refused:
+            presets.write_preset('remote-bridge', self.output, url=REMOTE_URL,
+                                 token_file=self.token_file(rotated, 'rotated'))
+        self.assertNotIn(rotated, str(refused.exception))
+        self.assertEqual((self.output / 'remote-model-service.token').read_text(), SERVICE_TOKEN + '\n')
+        # A short operator token is refused before anything is read or copied.
+        with self.assertRaisesRegex(ValueError, 'at least 32 characters'):
+            presets.write_preset('remote-bridge', self.output, url=REMOTE_URL,
+                                 token_file=self.token_file('short-token', 'short'))
+        self.assertEqual((self.output / 'remote-model-service.token').read_text(), SERVICE_TOKEN + '\n')
+
+    def run_main(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(presets.sys, 'stdin', io.StringIO()), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = presets.main(argv + ['--output-dir', str(self.output)])
+        self.assertNotIn(SERVICE_TOKEN, stdout.getvalue() + stderr.getvalue())
+        return code, stdout.getvalue()
+
+    def test_command_rerun_points_to_regeneration_and_regenerates_only_the_service_config(self):
+        self.run_main(['remote-bridge', '--url', REMOTE_URL, '--token-file', str(self.token_file())])
+        config_path = self.output / 'remote-model-service.json'
+        config = json.loads(config_path.read_text())
+        config['environment'] = ['EDITED']
+        config_path.write_text(json.dumps(config))
+        upstream = (self.output / 'model-upstream.json').read_bytes()
+        with self.assertRaisesRegex(ValueError, '--regenerate-service-config'):
+            self.run_main(['remote-bridge', '--url', REMOTE_URL, '--binary', '/usr/local/bin/claude'])
+        self.assertEqual(json.loads(config_path.read_text())['environment'], ['EDITED'])
+        code, stdout = self.run_main(['remote-bridge', '--url', REMOTE_URL, '--regenerate-service-config',
+                                      '--binary', '/usr/local/bin/claude', '--bridge-port', '18191',
+                                      '--pass-env', 'CLAUDE_CODE_USE_VERTEX'])
+        self.assertEqual(code, 0)
+        config = json.loads(config_path.read_text())
+        self.assertEqual((config['binary'], config['port'], config['environment']),
+                         ('/usr/local/bin/claude', 18191, ['CLAUDE_CODE_USE_VERTEX']))
+        self.assertEqual(config['tokenFile'], str((self.output / 'remote-model-service.token').resolve()))
+        self.assertEqual(stat.S_IMODE(config_path.stat().st_mode), 0o600)
+        self.assertEqual((self.output / 'remote-model-service.token').read_text(), SERVICE_TOKEN + '\n')
+        self.assertEqual((self.output / 'model-upstream.json').read_bytes(), upstream)
+        self.assertTrue(any('Regenerated' in note for note in json.loads(stdout)['notes']))
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()),
+                         ['model-upstream.json', 'remote-model-service.json', 'remote-model-service.token'])
+        for argv in (['remote-bridge', '--url', REMOTE_URL, '--regenerate-service-config', '--force'],
+                     ['local-bridge', '--regenerate-service-config']):
+            with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, 'applies only to the remote-bridge'):
+                self.run_main(argv)
+        with self.assertRaisesRegex(ValueError, 'needs a complete earlier set'):
+            presets.main(['remote-bridge', '--url', REMOTE_URL, '--regenerate-service-config',
+                          '--output-dir', str(self.root / 'empty')])
+        self.assertFalse((self.root / 'empty').exists())
+
     def test_generate_a_random_token_and_refuse_a_short_one(self):
         summary = presets.generate('remote-bridge', self.output, url=REMOTE_URL, service_port=18191)
         token = candidate_install.read_upstream_credential(summary['credential'])
@@ -464,6 +540,22 @@ class RemoteBridgeTests(unittest.TestCase):
             install_quickstart.validate(dict(answers, modelPreset='anthropic', apiVersion=install_quickstart.API_VERSION,
                                              kind=install_quickstart.KIND))
 
+
+    def test_quickstart_collects_the_token_copy_note(self):
+        import install_quickstart
+        answers = {'modelPreset': 'remote-bridge', 'modelUrl': REMOTE_URL,
+                   'modelCredentialFile': str(self.token_file()), 'images': str(self.token_file(name='i'))}
+        install_quickstart.materialize(dict(answers), self.root / 'work')
+        rotated = 'fixture-rotated-line-not-real-0123456789abcdef'
+        notes = []
+        install_quickstart.materialize(dict(answers, modelCredentialFile=str(self.token_file(rotated, 'rotated'))),
+                                       self.root / 'work', notes=notes)
+        copied = [note for note in notes if note.startswith('Copied the token')]
+        self.assertEqual(len(copied), 1)
+        self.assertIn('restart the service', copied[0])
+        self.assertIn('#token-rotation', copied[0])
+        self.assertNotIn(rotated, ' '.join(notes))
+        self.assertNotIn(SERVICE_TOKEN, ' '.join(notes))
 
 class BridgeWarningTests(unittest.TestCase):
     def test_the_warning_uses_the_validated_url_also_for_ipv6(self):

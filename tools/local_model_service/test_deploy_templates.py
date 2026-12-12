@@ -2,8 +2,11 @@
 promises, checked statically (no network, no Caddy or systemd run)."""
 import configparser
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -54,6 +57,18 @@ class CaddyfileTests(unittest.TestCase):
         self.assertRegex(self.text, r"header \{\s*defer\s*-Server")
 
 
+    def test_the_acme_email_is_optional(self):
+        # Caddy refuses "email" without a value (#1163): the contact lives in
+        # an optional import, and the main file never requires ACME_EMAIL.
+        self.assertNotIn("ACME_EMAIL", self.text)
+        self.assertRegex(self.text, r"\n\s*import acme-email\*\.caddy\n")
+        example = (DEPLOY / "acme-email.caddy.example").read_text()
+        directives = [line.strip() for line in example.splitlines() if line.strip() and not line.startswith("#")]
+        self.assertEqual(directives, ["email {$ACME_EMAIL}"])
+        # The example itself is never matched by the import glob.
+        self.assertFalse(Path("acme-email.caddy.example").match("acme-email*.caddy"))
+
+
 class CloudflaredTests(unittest.TestCase):
     def test_only_the_api_paths_and_a_catch_all_404(self):
         text = (DEPLOY / "cloudflared.yml").read_text()
@@ -73,8 +88,8 @@ class UnitTests(unittest.TestCase):
     HARDENING = {"DynamicUser": "yes", "NoNewPrivileges": "yes", "ProtectSystem": "strict", "ProtectHome": "yes",
                  "PrivateTmp": "yes", "PrivateDevices": "yes", "RestrictSUIDSGID": "yes", "SystemCallErrorNumber": "EPERM"}
 
-    def test_both_units_are_hardened(self):
-        for name in ("ai-sdlc-remote-maas.service", "ai-sdlc-remote-caddy.service"):
+    def test_every_service_unit_is_hardened(self):
+        for name in ("ai-sdlc-remote-maas.service", "ai-sdlc-remote-caddy.service", "ai-sdlc-duckdns.service"):
             with self.subTest(unit=name):
                 section = unit(name)["Service"]
                 for key, value in self.HARDENING.items():
@@ -91,6 +106,91 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(section["CapabilityBoundingSet"], "CAP_NET_BIND_SERVICE")
         self.assertEqual(section["AmbientCapabilities"], "CAP_NET_BIND_SERVICE")
         self.assertIn("/etc/ai-sdlc-remote-caddy/Caddyfile", section["ExecStart"])
+
+    def test_duckdns_unit_reads_the_token_as_a_credential_every_five_minutes(self):
+        section = unit("ai-sdlc-duckdns.service")["Service"]
+        self.assertEqual(section["Type"], "oneshot")
+        self.assertEqual(section["LoadCredential"], "token:/etc/ai-sdlc-duckdns/token")
+        self.assertEqual(section["CapabilityBoundingSet"], "")
+        self.assertEqual(section["ExecStart"], "/usr/local/libexec/ai-sdlc-duckdns-update")
+        self.assertNotIn("token", section.get("EnvironmentFile", ""))
+        self.assertEqual((section["PrivateUsers"], section["PrivateIPC"]), ("yes", "yes"))
+        filters = [line.split("=", 1)[1] for line in (DEPLOY / "ai-sdlc-duckdns.service").read_text().splitlines()
+                   if line.startswith("SystemCallFilter=")]
+        self.assertEqual(filters, ["@system-service", "~@privileged", "~@resources"])
+        self.assertIn("install -D -m 0755 duckdns-update.sh /usr/local/libexec/",
+                      (DEPLOY / "ai-sdlc-duckdns.service").read_text())
+        timer = unit("ai-sdlc-duckdns.timer")
+        self.assertEqual(timer["Timer"]["OnUnitActiveSec"], "5min")
+        self.assertEqual(timer["Install"]["WantedBy"], "timers.target")
+
+
+FIXTURE_TOKEN = "f1x7u7e0-0000-4000-8000-000000000000"
+FAKE_CURL = """#!/usr/bin/env bash
+printf '%s\\n' "$@" > "$FAKE_DIR/argv"
+cat > "$FAKE_DIR/stdin"
+echo "curl: request with $(cat "$FAKE_DIR/stdin")" >&2
+printf '%s' "$FAKE_ANSWER"
+exit "$FAKE_EXIT"
+"""
+
+
+class DuckDnsUpdaterTests(unittest.TestCase):
+    """duckdns-update.sh with a stand-in curl: no network."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        (self.root / "bin").mkdir()
+        curl = self.root / "bin" / "curl"
+        curl.write_text(FAKE_CURL)
+        curl.chmod(0o755)
+        (self.root / "credentials").mkdir()
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def run_script(self, domain="ai-sdlc-model", token=FIXTURE_TOKEN, answer="OK", exit_code=0, credentials=True):
+        if token is not None:
+            (self.root / "credentials" / "token").write_text(token + "\n")
+        env = {"PATH": "%s:/usr/bin:/bin" % (self.root / "bin"), "FAKE_DIR": str(self.root), "FAKE_ANSWER": answer,
+               "FAKE_EXIT": str(exit_code), "DUCKDNS_DOMAIN": domain,
+               # Pinned in the script: an endpoint override is never honoured.
+               "DUCKDNS_ENDPOINT": "https://elsewhere.example/update"}
+        if credentials:
+            env["CREDENTIALS_DIRECTORY"] = str(self.root / "credentials")
+        result = subprocess.run(["bash", str(DEPLOY / "duckdns-update.sh")], env=env, capture_output=True,
+                                text=True, timeout=30, check=False)
+        self.assertNotIn(token or FIXTURE_TOKEN, result.stdout + result.stderr)
+        return result
+
+    def test_updates_without_the_token_on_a_command_line(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ai-sdlc-model updated (OK)", result.stdout)
+        argv = (self.root / "argv").read_text()
+        self.assertEqual(argv.splitlines()[0], "-q")   # no .curlrc
+        self.assertNotIn(FIXTURE_TOKEN, argv)
+        for option in ("--config", "--ipv4", "--fail", "=https"):
+            self.assertIn(option, argv)
+        self.assertEqual((self.root / "stdin").read_text(),
+                         'url = "https://www.duckdns.org/update?domains=ai-sdlc-model&token=%s&ip="\n' % FIXTURE_TOKEN)
+
+    def test_refusals_and_failures_never_print_the_token(self):
+        refused = self.run_script(answer="KO")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("refused the update", refused.stderr)
+        failed = self.run_script(answer="", exit_code=6)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("curl exit 6", failed.stderr)
+        for domain in ("", "Bad.Domain", "ai-sdlc-model.duckdns.org", "a&token=x"):
+            with self.subTest(domain=domain):
+                self.assertEqual(self.run_script(domain=domain).returncode, 2)
+        self.assertEqual(self.run_script(credentials=False).returncode, 2)
+        quoted = 'abc"defgh\nurl = "https://elsewhere'
+        result = self.run_script(token=quoted)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse((self.root / "argv").exists() and quoted in (self.root / "stdin").read_text())
 
 
 class SideBySideTests(unittest.TestCase):

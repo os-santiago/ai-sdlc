@@ -787,6 +787,26 @@ class QuickstartFlowTests(Fixture):
             quickstart.main(['--config', str(config), '--yes', '--plan-only'], interactive=False)
 
 
+    def test_the_model_preset_notes_are_printed(self):
+        # #1189 audit: a rerun that copies a new service token says to restart
+        # the service and refresh the cluster credential; quickstart shows it.
+        note = 'Copied the token of /path/token into /work/model/remote-model-service.token: restart the service'
+
+        def preset(name, output_dir, **settings):
+            return {'modelUpstream': self.upstream, 'modelCredentialFile': None, 'notes': [note]}
+        argv = ['--yes', '--plan-only', '--cluster', 'qs-eval', '--repository', 'example/service', '--profile',
+                'delivery', '--images', str(self.images), '--model-preset', 'anthropic',
+                '--project-manifest', str(self.upstream)]
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=self.installer), \
+                patch.object(quickstart, 'seam', return_value=preset), \
+                patch.object(quickstart, 'manifest_copy', return_value={'merge': {}}), \
+                patch.object(quickstart, 'installation', side_effect=ValueError('reached install.json')), \
+                contextlib.redirect_stderr(output), self.assertRaisesRegex(ValueError, 'reached install.json'):
+            quickstart.main(argv, interactive=False)
+        self.assertIn('Model service: ' + note, output.getvalue())
+
 class ConsoleTests(Fixture):
     def record(self, **values):
         state = install.state_dir('qs-eval')

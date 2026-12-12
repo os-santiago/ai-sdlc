@@ -4,7 +4,9 @@
 # Install (as root, after reviewing every path):
 #   install -d -m 0755 /etc/ai-sdlc-remote-caddy
 #   install -m 0644 Caddyfile /etc/ai-sdlc-remote-caddy/Caddyfile
-#   install -m 0644 /dev/null /etc/ai-sdlc-remote-caddy/caddy.env    # MODEL_HOST, ACME_EMAIL, CLUSTER_EGRESS
+#   install -m 0644 /dev/null /etc/ai-sdlc-remote-caddy/caddy.env    # MODEL_HOST, CLUSTER_EGRESS (ACME_EMAIL)
+#   # Optional ACME contact (then set ACME_EMAIL in caddy.env):
+#   install -m 0644 acme-email.caddy.example /etc/ai-sdlc-remote-caddy/acme-email.caddy
 #   install -m 0644 ai-sdlc-remote-caddy.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now ai-sdlc-remote-caddy.service
 #
