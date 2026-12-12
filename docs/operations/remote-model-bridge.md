@@ -261,16 +261,23 @@ single probe admitted the gateways only on some nodes (a 403 that comes and
 goes as pods are rescheduled).
 
 ```bash
-i=0
+: > egress-by-node.txt
+i=0 failed=0
 for node in $(oc get nodes -o jsonpath='{.items[*].metadata.name}'); do
   i=$((i + 1))
-  printf '%s ' "$node"
-  oc run "egress-probe-$i" -n ai-sdlc-runtime --rm -i --restart=Never \
+  # --quiet: without it, --rm prints 'pod "..." deleted' on stdout.
+  address=$(oc run "egress-probe-$i" -n ai-sdlc-runtime --rm -i --quiet --restart=Never \
     --overrides="{\"apiVersion\": \"v1\", \"spec\": {\"nodeName\": \"$node\"}}" \
-    --image=registry.access.redhat.com/ubi9/ubi-minimal -- curl -s https://api.ipify.org
-  echo
-done | tee egress-by-node.txt
-awk '{print $2 "/32"}' egress-by-node.txt | sort -u | tr '\n' ' '   # the CLUSTER_EGRESS value
+    --image=registry.access.redhat.com/ubi9/ubi-minimal -- curl -s --max-time 15 https://api.ipify.org) || address=
+  if [[ "$address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    echo "$node $address" | tee -a egress-by-node.txt
+  else
+    echo "$node: no address measured; rerun the probe for this node" >&2
+    failed=1
+  fi
+done
+# Only a complete measurement becomes the CLUSTER_EGRESS value.
+[ "$failed" -eq 0 ] && awk '{print $2 "/32"}' egress-by-node.txt | sort -u | tr '\n' ' '
 ```
 
 Add every distinct address. A cloud cluster may also leave through several
