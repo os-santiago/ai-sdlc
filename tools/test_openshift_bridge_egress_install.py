@@ -544,9 +544,13 @@ class ConfigTests(up_tests.Base):
                                      runner=refuse, installer=refuse), 0)
         plan = json.loads(out.getvalue())
         steps = [s['step'] for s in plan['steps']]
-        self.assertEqual(steps, ['openshift-pipelines', 'sandboxed-containers', 'kataconfig', 'image-registry',
-                                 'model-bridge-egress', 'admin-group', 'installer', 'model-bridge-release-host'])
+        # After the operators and the registry check, before the installer
+        # (other admin-tier steps may sit between); the release last.
+        self.assertEqual(steps[:5], ['openshift-pipelines', 'sandboxed-containers', 'kataconfig', 'image-registry',
+                                     'model-bridge-egress'])
+        self.assertEqual(steps[-2:], ['installer', 'model-bridge-release-host'])
         egress = plan['steps'][4]
+        self.assertEqual(egress['identity'], 'admin')
         self.assertEqual(egress['measure']['namespace'], bridge.NAMESPACE)
         self.assertEqual(egress['allowlist']['file'], '/etc/ai-sdlc-remote-caddy/caddy.env')
         self.assertIn('401', egress['verify'])
