@@ -69,8 +69,9 @@
 # The push Task mounts the pusher's token Secret, which the chart renders
 # without data and the cluster's token controller fills (#1207). Without it
 # the image pod hangs in Init (secret not found); refuse before the run
-# instead. The go-template prints the Secret's type and only whether the
-# token key is present, never a value; no_log keeps even that out of the log.
+# instead. The go-template prints the Secret's type, the ServiceAccount its
+# token belongs to, and only whether the token key is present, never a value;
+# no_log keeps even that out of the log.
 - name: Wait for the delivery pusher's token Secret
   ansible.builtin.command:
     argv: >-
@@ -78,19 +79,22 @@
                             '-o', ai_sdlc_production_pusher_token_template] }}
   # A kubectl go-template, not Jinja (!unsafe): ansible-lint parses it as Jinja.
   vars:
-    ai_sdlc_production_pusher_token_template: !unsafe 'go-template={{.type}}{{with .data}}{{if .token}} token{{end}}{{end}}' # noqa: jinja[invalid]
+    ai_sdlc_production_pusher_token_template: !unsafe 'go-template={{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}' # noqa: jinja[invalid]
   register: ai_sdlc_production_pusher_token
   changed_when: false
   check_mode: false
   failed_when: false
+  # Every ansible-core version moves on to the refusal below (with its remedy)
+  # when the bounded wait runs out, instead of stopping on the no_log notice.
+  ignore_errors: true
   no_log: true
-  until: ai_sdlc_production_pusher_token.stdout == 'kubernetes.io/service-account-token token'
+  until: ai_sdlc_production_pusher_token.stdout == 'kubernetes.io/service-account-token ai-sdlc-delivery-pusher token'
   retries: "{{ ((ai_sdlc_production_pusher_token_wait_seconds | int) / 2) | round(0, 'ceil') | int }}"
   delay: 2
 
 - name: Require the delivery pusher's token
   ansible.builtin.assert:
-    that: ai_sdlc_production_pusher_token.stdout == 'kubernetes.io/service-account-token token'
+    that: ai_sdlc_production_pusher_token.stdout == 'kubernetes.io/service-account-token ai-sdlc-delivery-pusher token'
     fail_msg: >-
       {{ ai_sdlc_production_pusher_token_state }} after {{ ai_sdlc_production_pusher_token_wait_seconds }}s;
       refusing to start an image run whose push step would wait for it. Remedy: rerun ./install.sh openshift up
@@ -102,7 +106,7 @@
     ai_sdlc_production_pusher_token_state: >-
       {{ 'Secret ai-sdlc-ci/ai-sdlc-delivery-pusher-token does not exist'
          if ai_sdlc_production_pusher_token.rc == 0 and ai_sdlc_production_pusher_token.stdout == '' else
-         'Secret ai-sdlc-ci/ai-sdlc-delivery-pusher-token is not a filled kubernetes.io/service-account-token'
+         'Secret ai-sdlc-ci/ai-sdlc-delivery-pusher-token is not a filled kubernetes.io/service-account-token of ai-sdlc-delivery-pusher'
          if ai_sdlc_production_pusher_token.rc == 0 else
          'Cannot read Secret ai-sdlc-ci/ai-sdlc-delivery-pusher-token' }}
 

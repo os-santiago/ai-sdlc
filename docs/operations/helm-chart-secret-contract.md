@@ -4,7 +4,8 @@ The `ai-sdlc-k8s-runtime` chart never receives a secret value through Helm
 values and never renders secret material. Every workload reads its private
 material from a Secret that exists in the release namespace before the
 chart's Pods start. The one Secret object the chart renders is an empty
-request that the cluster fills (see
+request that the cluster fills: the delivery pusher's token in `ai-sdlc-ci`,
+mounted only by the Tekton push step, not by a chart workload (see
 [Secrets the chart renders](#secrets-the-chart-renders)). This page lists
 each of those Secrets, the keys the chart and the runtime read, and who
 creates them today. It is the contract a cluster
@@ -90,7 +91,7 @@ Helm upgrades keep the filled token: the client-side three-way merge
 patches only fields that the previous or the new manifest sets, and
 server-side apply only the fields Helm's field manager owns, while `data`
 and the `kubernetes.io/service-account.uid` annotation belong to the
-controller. A replace (`helm upgrade --force`) or a recreated ServiceAccount
+controller. A replace (`helm upgrade --force-replace`, Helm 3 `--force`) or a recreated ServiceAccount
 empties or deletes the Secret; the controller then fills a new token, which
 the next image push mounts. `helm uninstall` deletes it with the
 ServiceAccount.

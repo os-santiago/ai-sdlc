@@ -204,7 +204,7 @@ automountServiceAccountToken: false
 # leaves those alone: the client-side three-way merge patches only fields
 # that the previous or the new manifest sets, and server-side apply only the
 # fields Helm's field manager owns (data belongs to the controller). A
-# replace (--force) or a recreated ServiceAccount empties or deletes it, and
+# replace (--force-replace; Helm 3: --force) or a recreated ServiceAccount empties or deletes it, and
 # the controller fills a new token, which the next push mounts. Deleting
 # the Secret rotates the token; the next helm upgrade recreates it.
 apiVersion: v1

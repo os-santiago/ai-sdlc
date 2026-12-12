@@ -110,16 +110,17 @@ def production_kubectl(s, rest):
     elif rest[:2] == ['get', 'secret'] and (option('-o') or '').startswith('go-template='):
         # The OpenShift pusher token preflight: only the role's exact
         # template, which prints the type and whether the token key is
-        # present. pusherFills maps namespace/name to the polls left until
+        # present, and the annotated ServiceAccount. pusherFills maps namespace/name to the polls left until
         # the token controller fills it (0: filled); absent: no Secret. The
         # stub holds no value: it answers with the type and a key name.
-        if option('-o') != 'go-template={{.type}}{{with .data}}{{if .token}} token{{end}}{{end}}':
+        if option('-o') != 'go-template={{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}':
             sys.exit(2)
         name = option('-n') + '/' + rest[2]
         polls = s.get('pusherFills', {})
         if name in polls:
             filled = polls[name] <= 0
-            answer = s.get('pusherFillType', 'kubernetes.io/service-account-token') + (' token' if filled else '')
+            answer = (s.get('pusherFillType', 'kubernetes.io/service-account-token') + ' '
+                      + s.get('pusherFillAccount', 'ai-sdlc-delivery-pusher') + (' token' if filled else ''))
             sys.stdout.write(answer)
             polls[name] -= 1
             save(s)

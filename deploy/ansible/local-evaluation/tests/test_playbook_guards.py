@@ -1323,7 +1323,7 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(len(checks), 2)
         self.assertEqual(checks[0][checks[0].index('get'):],
                          ['get', 'secret', 'ai-sdlc-delivery-pusher-token', '-n', 'ai-sdlc-ci', '--ignore-not-found', '-o',
-                          'go-template={{.type}}{{with .data}}{{if .token}} token{{end}}{{end}}'])
+                          'go-template={{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}'])
         self.assertNotIn('jsonpath', ' '.join(checks[0]))
         # The token reaches only skopeo login, on standard input; never an argument or the output.
         self.assertNotIn(self.TOKEN, self.output)
@@ -1438,9 +1438,12 @@ class PlaybookGuards(unittest.TestCase):
             ({}, lambda: self.scenario.update(pusherFills={}),
              'Secret ai-sdlc-ci/ai-sdlc-delivery-pusher-token does not exist after 2s'),
             ({}, lambda: self.scenario.update(pusherFills={'ai-sdlc-ci/ai-sdlc-delivery-pusher-token': 5}),
-             'is not a filled kubernetes.io/service-account-token after 2s'),
+             'is not a filled kubernetes.io/service-account-token of ai-sdlc-delivery-pusher after 2s'),
             ({}, lambda: self.scenario.update(pusherFillType='Opaque'),
              'is not a filled kubernetes.io/service-account-token'),
+            # A filled token of another ServiceAccount under the pusher's name.
+            ({}, lambda: self.scenario.update(pusherFillAccount='default'),
+             'is not a filled kubernetes.io/service-account-token of ai-sdlc-delivery-pusher'),
             (dict(ai_sdlc_production_pusher_token_wait_seconds=601), None, 'Invalid production inputs'),
         )
         for change, prepare, message in cases:
