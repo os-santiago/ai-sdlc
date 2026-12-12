@@ -122,7 +122,7 @@ test('the DORA tiles say when there is not enough data, in both languages', () =
     const open = factory.doraTiles({ deploymentFrequency: 1, deployments: 1, windowDays: 1, productionChanges: 2, changeFailures: 1, changeFailureRate: 0.5, restored: 0, openFailures: 1, mttrP50Seconds: null, leadChanges: 0 }, t);
     assert.strictEqual(open[2].value, '–');
     assert.strictEqual(open[2].note, t('fx.dora.mttr.unrestored') + t('fx.dora.mttr.open.one'));
-    assert.strictEqual(open[0].note, t('fx.dora.freq.note.one', { n: 1 }));
+    assert.strictEqual(open[0].note, t('fx.dora.freq.note.one', { d: t('fx.dora.freq.days.one') }));
     assert.strictEqual(open[2].note.endsWith(t('fx.dora.mttr.open.one')), true);
     // No failure at all: a zero rate and no open failure.
     const clean = factory.doraTiles({ deploymentFrequency: 2, deployments: 2, windowDays: 1, productionChanges: 2, changeFailures: 0, changeFailureRate: 0, restored: 0, openFailures: 0, leadChanges: 0, leadUnmeasured: 2 }, t);
@@ -150,6 +150,17 @@ test('a count of one reads in the singular in both languages', () => {
     mttrP50Seconds: 60, mttrP90Seconds: 60, leadChanges: 1, leadTimeForChangesP50Seconds: 30, leadTimeForChangesP90Seconds: 30 };
   assert.deepStrictEqual(factory.doraTiles(one, translator('en')).map((x) => x.note), ['1 production-verified in 1 day', '1 failed of 1 production change',
     'p90 1 min · 1 restored · 1 open', 'p90 30 s · 1 change']);
-  assert.deepStrictEqual(factory.doraTiles(one, translator('es')).map((x) => x.note), ['1 verificados en producción en 1 día', '1 fallidos de 1 cambio en producción',
+  assert.deepStrictEqual(factory.doraTiles(one, translator('es')).map((x) => x.note), ['1 verificado en producción en 1 día', '1 fallidos de 1 cambio en producción',
     'p90 1 min · 1 restaurado · 1 abierto', 'p90 30 s · 1 cambio']);
+});
+
+test('the deployment-frequency singular follows the deployment count, not the day count', () => {
+  const dora = { windowDays: 7, deployments: 1, deploymentFrequency: 1 / 7, productionChanges: 1, changeFailures: 0, changeFailureRate: 0,
+    restored: 0, openFailures: 0, leadChanges: 0 };
+  assert.strictEqual(factory.doraTiles(dora, translator('en'))[0].note, '1 production-verified in 7 days');
+  assert.strictEqual(factory.doraTiles(dora, translator('es'))[0].note, '1 verificado en producción en 7 días');
+  // Several deployments in a single day keep the day's singular.
+  const same = { ...dora, windowDays: 1, deployments: 3, deploymentFrequency: 3, productionChanges: 3 };
+  assert.strictEqual(factory.doraTiles(same, translator('en'))[0].note, '3 production-verified in 1 day');
+  assert.strictEqual(factory.doraTiles(same, translator('es'))[0].note, '3 verificados en producción en 1 día');
 });

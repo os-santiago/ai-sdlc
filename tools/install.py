@@ -2097,10 +2097,20 @@ def gateway_fail_fast(kubectl, helm, runner=None, interval=GATEWAY_WATCH_SECONDS
         watcher.join(interval + 5)
 
 
+# A DOCKER_HOST or CONTAINER_HOST endpoint on a local socket or descriptor.
+LOCAL_RUNTIME_ENDPOINT = ('unix://', 'fd://')
+
+
 def container_storage(provider, runner=None):
     """The container runtime's storage root, where kind node images and
-    node-local volumes live; None when the runtime does not report it.
-    runner defaults to run (the doctor passes its read-only runner)."""
+    node-local volumes live; None when the runtime does not report it, or
+    when its endpoint is remote (a DOCKER_HOST or CONTAINER_HOST that is no
+    local socket): the reported path is on the daemon's host, not on this
+    filesystem. runner defaults to run (the doctor passes its read-only
+    runner)."""
+    endpoint = os.environ.get('DOCKER_HOST' if provider == 'docker' else 'CONTAINER_HOST', '')
+    if endpoint and not endpoint.startswith(LOCAL_RUNTIME_ENDPOINT):
+        return None
     template = '{{.Store.GraphRoot}}' if provider == 'podman' else '{{.DockerRootDir}}'
     result = (runner or run)([provider, 'info', '--format', template], capture_output=True, check=False)
     root = result.stdout.strip() if result.returncode == 0 else ''
@@ -2131,7 +2141,13 @@ def resource_preflight(provider, kind, cluster, state, resources, mode, margin):
     if mode == 'off':
         return host_resources.check(resources['selection'], resources['estimate'], None, mode, margin)
     env = dict(os.environ, KIND_EXPERIMENTAL_PROVIDER=provider)
-    creating = cluster not in run([kind, 'get', 'clusters'], env=env, capture_output=True).stdout.splitlines()
+    listed = run([kind, 'get', 'clusters'], env=env, capture_output=True, check=False)
+    if listed.returncode != 0:
+        print('Warning: kind could not list clusters; the host resource check assumes a new installation',
+              file=sys.stderr)
+        creating = True
+    else:
+        creating = cluster not in listed.stdout.splitlines()
     shared = resources['selection']['sharedStorage']
     host = host_resources.observe({'containerStorage': container_storage(provider),
                                    'caches': state / 'shared' if shared else None})

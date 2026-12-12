@@ -222,19 +222,30 @@ def _existing(path):
 
 def observe(paths, meminfo=Path('/proc/meminfo'), cpu_count=None, disk_usage=shutil.disk_usage):
     """The host's memory, CPUs and free disk on each named path (the nearest
-    existing ancestor of a path that does not exist yet). A None path, or
-    memory without /proc/meminfo, is reported as not observed."""
+    existing ancestor of a path that does not exist yet). A None path, a
+    path whose disk cannot be read (diskUnreadable), or memory without
+    /proc/meminfo, is reported as not observed."""
     memory = read_meminfo(meminfo)
     if cpu_count is None:
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
     disks = {}
+    unreadable = {}
     for name, path in paths.items():
         if path is None:
             continue
         existing = _existing(path)
-        disks[name] = {'path': str(path), 'freeGiB': round(disk_usage(existing).free / GIB, 1),
-                       'device': os.stat(existing).st_dev}
+        try:
+            free = disk_usage(existing).free
+            device = os.stat(existing).st_dev
+        except OSError:
+            # For example a storage root the user cannot read: the check
+            # reports it instead of crashing.
+            unreadable[name] = str(path)
+            continue
+        disks[name] = {'path': str(path), 'freeGiB': round(free / GIB, 1), 'device': device}
     host = {'cpus': cpu_count, 'disk': disks}
+    if unreadable:
+        host['diskUnreadable'] = unreadable
     if memory is None:
         host['memory'] = 'not observed'
     else:
@@ -283,6 +294,8 @@ def remedies(chosen, kinds, node_memory=None):
                       'larger filesystem')
     if 'observation' in kinds:
         result.append('run on a Linux host with /proc/meminfo, or use --resource-check warn or off')
+    if 'unreadableDisk' in kinds:
+        result.append('make the storage path readable (check its permissions) or use --resource-check warn or off')
     return result
 
 
@@ -317,7 +330,10 @@ def check(chosen, estimated, host, mode, margin, creating=True, node_memory=None
     if 'memTotalMiB' not in host:
         kinds.add('observation')
         shortfalls.append('memory: the host memory cannot be observed (no readable /proc/meminfo)')
-    else:
+    for name, path in sorted((host.get('diskUnreadable') or {}).items()):
+        kinds.add('unreadableDisk')
+        shortfalls.append('disk: the %s path %s cannot be read' % (name, path))
+    if 'memTotalMiB' in host:
         margin_mib = host['memTotalMiB'] * margin // 100
         report['memoryMarginMiB'] = margin_mib
         available = host['memAvailableMiB']

@@ -30,8 +30,9 @@ import (
 //     rollback-uncertain, recovery-failed). ProductionChanges counts the
 //     changes that ended (verified or failed); PendingChanges the others.
 //     A run stopped safely never sent its patch (the store quarantines a
-//     run whose patch may have been sent), so it is no production change. ChangeFailureRate = ChangeFailures /
-//     ProductionChanges, null when no change ended.
+//     run whose patch may have been sent), so it is no production change.
+//     ChangeFailureRate = ChangeFailures / ProductionChanges, null when no
+//     change ended.
 //   - Time to restore: for each change failure, from its first failure
 //     event to the next production-verify verdict completed of the same
 //     repository and module (any revision). Restored counts those samples,

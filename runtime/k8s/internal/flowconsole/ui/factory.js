@@ -77,7 +77,8 @@
     // windowDays is the server's denominator (at least one day).
     const days = Math.round((d.windowDays || 0) * 10) / 10;
     let note = d.deploymentFrequency === null || d.deploymentFrequency === undefined ? t('fx.dora.freq.none')
-      : plural(t, 'fx.dora.freq.note', days, { n: d.deployments || 0, d: String(days) });
+      : plural(t, 'fx.dora.freq.note', d.deployments || 0,
+               { n: d.deployments || 0, d: plural(t, 'fx.dora.freq.days', days, { d: String(days) }) });
     tiles.push({ label: t('fx.dora.freq'), value: frequency(d.deploymentFrequency, t), note, help: t('fx.dora.freq.help') });
     note = d.changeFailureRate === null || d.changeFailureRate === undefined ? t('fx.dora.cfr.none')
       : plural(t, 'fx.dora.cfr.note', d.productionChanges, { n: d.changeFailures || 0, m: d.productionChanges || 0 });

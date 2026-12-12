@@ -272,6 +272,26 @@ class CheckTests(unittest.TestCase):
             self.run_check(chosen, host)
         self.assertIn('host memory not observed', host_resources.summary(report))
 
+    def test_an_unreadable_disk_path_is_reported_not_crashing(self):
+        chosen = host_resources.selection(profile='verification', tekton_quotas={'candidate': 1, 'fetch': 1})
+
+        def unreadable(path):
+            raise OSError('permission denied')
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'storage'
+            host = host_resources.observe({'containerStorage': path}, meminfo=meminfo(directory, 64, 48),
+                                          cpu_count=16, disk_usage=unreadable)
+        self.assertNotIn('containerStorage', host['disk'])
+        self.assertEqual(host['diskUnreadable'], {'containerStorage': str(path)})
+        report, stderr = self.run_check(chosen, host, mode='warn')
+        self.assertEqual(report['verdict'], 'exceeds')
+        self.assertIn('cannot be read', stderr)
+        self.assertIn('containerStorage', report['diskNotObserved'])
+        self.assertIn('make the storage path readable', ' '.join(report['remedies']))
+        with self.assertRaisesRegex(ValueError, 'cannot be read.*make the storage path readable'):
+            self.run_check(chosen, host)
+
     def test_paths_on_one_filesystem_share_its_free_space(self):
         chosen = host_resources.selection(workers=1, tekton_quotas={'candidate': 1, 'fetch': 1}, tekton_repositories=1,
                                           shared_storage=True)
@@ -295,6 +315,34 @@ class CheckTests(unittest.TestCase):
         for value in (-1, 51, True, '5'):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'percentage'):
                 host_resources.margin_percent(value)
+
+
+class ContainerStorageTests(unittest.TestCase):
+    """The runtime's storage root is resolved only on this filesystem
+    (install.container_storage)."""
+
+    def info(self, root='/var/lib/containers/storage', code=0):
+        def runner(args, **kwargs):
+            return subprocess.CompletedProcess([str(a) for a in args], code, root + '\n', '')
+        return runner
+
+    def never(self, *args, **kwargs):
+        raise AssertionError('a remote endpoint is never asked')
+
+    def test_a_remote_endpoint_is_not_resolved_on_this_filesystem(self):
+        for provider, variable in (('docker', 'DOCKER_HOST'), ('podman', 'CONTAINER_HOST')):
+            for endpoint in ('ssh://builder.example', 'tcp://10.0.0.2:2375'):
+                with self.subTest(provider=provider, endpoint=endpoint), \
+                     patch.dict(os.environ, {variable: endpoint}, clear=True):
+                    self.assertIsNone(install.container_storage(provider, self.never))
+
+    def test_a_local_endpoint_reads_the_storage_root(self):
+        for provider, variable in (('docker', 'DOCKER_HOST'), ('podman', 'CONTAINER_HOST')):
+            for endpoint in ('', 'unix:///run/user/1000/podman/podman.sock'):
+                with self.subTest(provider=provider, endpoint=endpoint), \
+                     patch.dict(os.environ, {variable: endpoint}, clear=True):
+                    self.assertEqual(install.container_storage(provider, self.info()),
+                                     Path('/var/lib/containers/storage'))
 
 
 class InstallerPreflightTests(unittest.TestCase):
@@ -373,6 +421,29 @@ class InstallerPreflightTests(unittest.TestCase):
         self.assertTrue(result['reached'])
         self.assertIn('Warning: The host cannot hold this installation', result['stderr'])
         self.assertIn('not enforced: --resource-check warn', result['stderr'])
+
+    def test_a_kind_listing_failure_degrades_to_a_warning(self):
+        def run(command, **kwargs):
+            command = [str(c) for c in command]
+            if command[1:3] == ['get', 'clusters']:
+                return subprocess.CompletedProcess(command, 1, '', 'error: connection refused')
+            if command[:2] == ['podman', 'info']:
+                return subprocess.CompletedProcess(command, 0, '/var/lib/containers/storage\n', '')
+            raise AssertionError('unexpected effect: %s' % command)
+
+        chosen = host_resources.selection()
+        resources = {'selection': chosen, 'estimate': host_resources.estimate(chosen), 'nodeMemory': None}
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            observe = functools.partial(host_resources.observe, meminfo=meminfo(directory, 64, 48), cpu_count=16,
+                                        disk_usage=disk(500))
+            with patch.object(install, 'run', side_effect=run), \
+                 patch.object(install.host_resources, 'observe', side_effect=observe), \
+                 contextlib.redirect_stderr(stderr):
+                report = install.resource_preflight('podman', 'kind', 'ai-sdlc', Path(directory), resources, 'warn', 5)
+        self.assertTrue(report['newCluster'])
+        self.assertEqual(report['verdict'], 'fits')
+        self.assertIn('Warning: kind could not list clusters', stderr.getvalue())
 
     def test_off_reads_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
