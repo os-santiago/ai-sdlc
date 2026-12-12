@@ -7,9 +7,17 @@
    OpenShift Route with edge TLS), and a database reachable only from its
    application. With ai_sdlc_production_platform openshift: no production
    node, no fixed UID, GID or fsGroup (restricted-v2 assigns the
-   namespace's) and a database image that runs as an arbitrary UID. #}
+   namespace's) and a database image that runs as an arbitrary UID. The
+   application waits for its database in an init container (see the
+   Deployment), so the schema generation at startup finds it. #}
 {% set m = ai_sdlc_production_module %}
 {% set kind = ai_sdlc_production_platform == 'kind' %}
+{% set postgres_image = ai_sdlc_production_postgres_image if kind else ai_sdlc_production_openshift_postgres_image %}
+{# Each wait-for-database run gives up after this many seconds, inside the
+   role's rollout wait (ai_sdlc_production_rollout_seconds, 300 by default),
+   so a database that never comes up shows as Init:Error (the kubelet then
+   retries with back-off) rather than as a silent hang. #}
+{% set database_wait_seconds = 240 %}
 {% set db = m.database_service %}
 {% set ns = ai_sdlc_production_namespace %}
 apiVersion: v1
@@ -71,7 +79,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: postgres
-          image: {{ ai_sdlc_production_postgres_image if kind else ai_sdlc_production_openshift_postgres_image }}
+          image: {{ postgres_image }}
           imagePullPolicy: IfNotPresent
           env:
             - name: POSTGRES_DB
@@ -210,6 +218,42 @@ spec:
 {% endif %}
         seccompProfile:
           type: RuntimeDefault
+      # rest-heroes (Hibernate Reactive) drops and recreates its schema only
+      # at startup and keeps running without it when the database refuses
+      # connections then (every request answers 500), so the application
+      # starts only once its database accepts TCP connections through the
+      # Service: the same path, Service and NetworkPolicy as the
+      # application (the pod's labels). pg_isready needs no password and
+      # writes nothing; the image is the database's own pinned image. The
+      # delivery controller patches only the application container's image,
+      # by name.
+      initContainers:
+        - name: wait-for-database
+          image: {{ postgres_image }}
+          imagePullPolicy: IfNotPresent
+          command: [sh, -c]
+          args:
+            - |
+              deadline=$(($(date +%s) + {{ database_wait_seconds }}))
+              until pg_isready -q -t 3 -h {{ db }} -p 5432 -d {{ m.database }} -U {{ m.database_user }}; do
+                if [ "$(date +%s)" -ge "$deadline" ]; then
+                  echo "{{ db }} did not accept connections within {{ database_wait_seconds }}s" >&2
+                  exit 1
+                fi
+                sleep 2
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
       containers:
         - name: {{ m.name }}
           image: {{ ai_sdlc_production_module_image }}

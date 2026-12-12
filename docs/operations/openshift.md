@@ -1370,6 +1370,12 @@ production namespace. The role checks, in order:
     support arbitrary UIDs. It was not chosen because it needs a pull secret
     and different variable names and data paths, and its read-only
     root-filesystem behaviour is unverified.
+  - Each application waits in the `wait-for-database` init container, from
+    the same Debian image and without a fixed UID, until `pg_isready`
+    reaches its database through the Service. The first `initdb` under an
+    arbitrary UID can take longer than the application's startup, and
+    rest-heroes then stayed up without its schema and answered 500 (#1208;
+    see [manifests](production-delivery.md#manifests)).
   - The Routes, NetworkPolicies and smoke checks through the Route are the
     ones described in [production routes](#production-routes).
 - **Not used.** No zot registry, push credential, containerd mapping,
