@@ -33,15 +33,6 @@ func (db *DB) WithTerminalController(ctx context.Context, work func(context.Cont
 	if !acquired {
 		return false, nil
 	}
-	defer func() {
-		unlock, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		var released bool
-		if e := conn.QueryRowContext(unlock, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&released); e != nil || !released {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-			err = errors.Join(err, ErrExecution)
-		}
-	}()
 	active, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	done := make(chan struct{})
 	go func() {
@@ -65,6 +56,19 @@ func (db *DB) WithTerminalController(ctx context.Context, work func(context.Cont
 		}
 	}()
 	defer func() { cancel(); <-done }()
+	// The unlock must run before the probe is cancelled: a probe query
+	// interrupted by that cancel poisons the session and would fail a clean
+	// unlock after committed work.
+	defer func() {
+		unlock, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var released bool
+		if e := conn.QueryRowContext(unlock, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&released); e != nil || !released {
+			// The lock response may have been lost. Discard the physical session.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, ErrExecution)
+		}
+	}()
 	err = work(active)
 	if active.Err() != nil {
 		err = errors.Join(err, active.Err())
