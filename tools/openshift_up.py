@@ -1830,11 +1830,11 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
     require_files(config)
-    bridge = bridge_egress.prepare(config)  # modelBridge: checked before any change (#1191)
     validation = installer(installer_args(config, 'plan'), capture=True)
     if validation.returncode != 0:
         detail = (validation.stderr or '').strip().splitlines()[-1:] or ['exit %d' % validation.returncode]
         raise ValueError('The installer refused the derived options before any change: ' + detail[0])
+    bridge = bridge_egress.prepare(config)  # modelBridge: checked before any change (#1191)
     cluster_uid = cluster.identity()
     if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '

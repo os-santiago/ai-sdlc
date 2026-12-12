@@ -81,6 +81,13 @@ Three optional blocks complete the file:
   ([storage.md](storage.md)). Set them at the first install: claims cannot
   change class.
 
+With `install.tektonCI`, up also creates the administrator Group the CI
+admission policies exempt (`admins.group`, default `ai-sdlc-admins`) and
+puts the installing user and any `admins.users` in it. Every member is a CI
+administrator. A Group that up did not create needs `admins.adoptExisting`.
+`down` removes the Group when up created it
+([administrator group](#administrator-group)).
+
 When the model upstream is the [remote model bridge](remote-model-bridge.md)
 running on the installer host itself, the optional `modelBridge` block
 (`{"mode": "local-caddy"}`; off when absent) keeps Caddy's `CLUSTER_EGRESS`
@@ -96,13 +103,6 @@ for example after a cluster restart. This needs root on the installer host
 and a cluster without an `EgressIP`. Where an `EgressIP` is available, it
 remains the stable choice
 ([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).
-
-With `install.tektonCI`, up also creates the administrator Group the CI
-admission policies exempt (`admins.group`, default `ai-sdlc-admins`) and
-puts the installing user and any `admins.users` in it. Every member is a CI
-administrator. A Group that up did not create needs `admins.adoptExisting`.
-`down` removes the Group when up created it
-([administrator group](#administrator-group)).
 
 The installer options of the documented demo (the kind evaluation's
 repository manager, dependency overlay and cache, generator tools and

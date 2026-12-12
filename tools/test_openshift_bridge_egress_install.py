@@ -597,7 +597,7 @@ class UpHookTests(up_tests.Base):
             code, out = self.main(['up', '--config', str(self.write(modelBridge={'mode': 'local-caddy'}))], fake, recording)
         self.assertEqual(code, 0)
         self.assertEqual(prepared, [0])  # before any change
-        self.assertEqual(events, ['prepare', 'installer-plan', 'admit', 'installer-local', 'release'])
+        self.assertEqual(events, ['installer-plan', 'prepare', 'admit', 'installer-local', 'release'])
         report = json.loads(out)
         self.assertEqual(report['modelBridge'], {'changed': True})
         self.assertEqual(report['modelBridgeRelease'], {'installerHost': {'released': True}})
