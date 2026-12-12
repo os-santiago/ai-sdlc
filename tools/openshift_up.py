@@ -109,6 +109,10 @@ KATA_WARNING = ('Deleting the KataConfig removes the kata runtime from the worke
 BACKUP_WARNING = ('Deleting ai-sdlc-runtime destroys the database backup PersistentVolumeClaim that Helm keeps '
                   '(helm.sh/resource-policy: keep): the installation\'s backups are lost with the namespace.')
 
+# How long a finished KataConfig rollout may leave nodes waiting or failed
+# before up stops waiting: the operator's reconcile of a just created or
+# patched KataConfig.
+KATA_STUCK_SECONDS = 120
 DEFAULT_TIMEOUTS = {'operatorSeconds': 900, 'kataSeconds': 3600, 'deleteSeconds': 900}
 # The administrator Group (#1170): its name, its members and how long up waits
 # for the API server to report the new membership.
@@ -212,6 +216,45 @@ def _integer(value, where, low, high):
     return value
 
 
+_LABEL_KEY = re.compile(r'([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?'
+                        r'[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?')
+_LABEL_VALUE = re.compile(r'([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?')
+
+
+def _pool_selector(selector):
+    """operators.sandbox.poolSelector: a Kubernetes LabelSelector, the
+    KataConfig's spec.kataConfigPoolSelector (the operator rejects an invalid
+    operator only in its logs, so up checks it here)."""
+    where = 'operators.sandbox.poolSelector'
+    _fields(selector, where, (), ('matchLabels', 'matchExpressions'))
+    labels, expressions = selector.get('matchLabels', {}), selector.get('matchExpressions', [])
+    if not isinstance(labels, dict) or not all(isinstance(k, str) and _LABEL_KEY.fullmatch(k) and len(k) <= 317
+                                               and isinstance(v, str) and _LABEL_VALUE.fullmatch(v)
+                                               for k, v in labels.items()):
+        raise ValueError(where + '.matchLabels must map label keys to label values')
+    if not isinstance(expressions, list):
+        raise ValueError(where + '.matchExpressions must be a list')
+    for expression in expressions:
+        _fields(expression, where + '.matchExpressions entry', ('key', 'operator'), ('values',))
+        _string(expression['key'], where + '.matchExpressions key', _LABEL_KEY, 317)
+        operator, values = expression['operator'], expression.get('values', [])
+        # values, when present, is a list of label values (as the schema
+        # says), whatever the operator: false or a string never passes.
+        if not isinstance(values, list) or not all(isinstance(v, str) and _LABEL_VALUE.fullmatch(v) for v in values):
+            raise ValueError(where + '.matchExpressions values must be a list of label values')
+        if operator in ('In', 'NotIn'):
+            if not values:
+                raise ValueError(where + ': operator ' + operator + ' needs a non-empty values list of label values')
+        elif operator in ('Exists', 'DoesNotExist'):
+            if values:
+                raise ValueError(where + ': operator ' + operator + ' takes no values')
+        else:
+            raise ValueError(where + ': operator must be In, NotIn, Exists or DoesNotExist')
+    if not labels and not expressions:
+        raise ValueError(where + ' must select with matchLabels or matchExpressions (without one the operator selects '
+                         'every worker, schedulable control-plane nodes included)')
+
+
 def validate(config):
     """Every structural and cross-field rule, before anything runs. The
     installer's offline plan then checks the derived flags (up only)."""
@@ -231,7 +274,7 @@ def validate(config):
         if key in pipelines:
             _string(pipelines[key], 'operators.pipelines.' + key, _NAME, 63)
     sandbox = operators.get('sandbox', {'mode': 'existing'})
-    _fields(sandbox, 'operators.sandbox', ('mode',), ('channel', 'source', 'acknowledgeNoKernelSandbox'))
+    _fields(sandbox, 'operators.sandbox', ('mode',), ('channel', 'source', 'acknowledgeNoKernelSandbox', 'poolSelector'))
     if sandbox['mode'] not in ('kata', 'crun', 'existing'):
         raise ValueError('operators.sandbox.mode must be kata, crun or existing')
     for key in ('channel', 'source'):
@@ -239,6 +282,10 @@ def validate(config):
             if sandbox['mode'] != 'kata':
                 raise ValueError('operators.sandbox.' + key + ' applies to mode kata only')
             _string(sandbox[key], 'operators.sandbox.' + key, _NAME, 63)
+    if 'poolSelector' in sandbox:
+        if sandbox['mode'] != 'kata':
+            raise ValueError('operators.sandbox.poolSelector applies to mode kata only')
+        _pool_selector(sandbox['poolSelector'])
     if 'acknowledgeNoKernelSandbox' in sandbox:
         _bool(sandbox['acknowledgeNoKernelSandbox'], 'operators.sandbox.acknowledgeNoKernelSandbox')
         if sandbox['mode'] != 'crun':
@@ -850,6 +897,7 @@ def prerequisite_objects(config, cluster_uid='CLUSTER_UID'):
             objects['pipelinesSubscription'] = _owned(subscription, cluster_uid, name)
     if sandbox['mode'] == 'kata':
         namespace, group, subscription, kata = copy.deepcopy(reference['sandbox']['kata']['objects'])
+        kata['spec']['kataConfigPoolSelector'] = kata_pool_selector(config)
         subscription['spec'].update(channel=sandbox.get('channel', subscription['spec']['channel']),
                                     source=sandbox.get('source', subscription['spec']['source']),
                                     installPlanApproval='Automatic')
@@ -860,6 +908,13 @@ def prerequisite_objects(config, cluster_uid='CLUSTER_UID'):
         runtime['metadata']['name'] = runtime_class(config)
         objects['crunRuntimeClass'] = _owned(runtime, cluster_uid, name)
     return objects
+
+
+def kata_pool_selector(config):
+    """The KataConfig's spec.kataConfigPoolSelector: the configured one, or
+    every worker that is not a control-plane node."""
+    sandbox = config.get('operators', {}).get('sandbox', {})
+    return copy.deepcopy(sandbox.get('poolSelector', tekton_ci_install.KATA_POOL_SELECTOR))
 
 
 def plan_up(config):
@@ -883,8 +938,18 @@ def plan_up(config):
                       'createIfAbsent': [objects[k] for k in ('sandboxNamespace', 'sandboxOperatorGroup', 'sandboxSubscription')],
                       'waitFor': ['ClusterServiceVersion phase Succeeded'], 'timeoutSeconds': limits['operatorSeconds']})
         steps.append({'step': 'kataconfig', 'createIfAbsent': [objects['kataConfig']],
-                      'waitFor': ['RuntimeClass kata'], 'timeoutSeconds': limits['kataSeconds'],
-                      'note': 'the KataConfig rolls a MachineConfig out to the nodes, which reboot'})
+                      'poolSelectorCheck': 'read-only, before any change: the selector must match a worker; on a cluster '
+                                           'whose nodes are all control-plane nodes the KataConfig gets no selector '
+                                           '(the operator uses the master pool)',
+                      'patchIfNeeded': 'the kataConfigPoolSelector of a KataConfig up created, when it differs (nodes that '
+                                       'join or leave the pool reboot)',
+                      'refusedWhen': 'a KataConfig up did not create (or one whose selector is already right) has nodes '
+                                     'stuck in status.kataNodes.waitingToInstall or failedToInstall',
+                      'waitFor': ['RuntimeClass kata', 'every node matching the RuntimeClass scheduling.nodeSelector in '
+                                  'KataConfig status.kataNodes.installed'],
+                      'timeoutSeconds': limits['kataSeconds'],
+                      'note': 'the KataConfig rolls a MachineConfig out to the nodes of its kataConfigPoolSelector, '
+                              'which reboot'})
     elif sandbox['mode'] == 'crun':
         steps.append({'step': 'crun-runtime-class', 'createIfAbsent': [objects['crunRuntimeClass']],
                       'warning': 'evaluation only: crun gives no kernel sandbox; candidate code shares the node kernel'})
@@ -1254,7 +1319,50 @@ def ensure_pipelines(cluster, config, cluster_uid, objects):
     return report
 
 
-def ensure_sandbox(cluster, config, cluster_uid, objects):
+def plan_kata(cluster, config, cluster_uid):
+    """Read-only, before any change (no Subscription is created first): the
+    KataConfig up creates or corrects, or a refusal. The selector is checked
+    against the nodes (desired_pool_selector); a present KataConfig with
+    stuck nodes whose selector up does not change is refused."""
+    selector, note = desired_pool_selector(cluster, config)
+    configs = cluster.get(KATA_CONFIG)
+    current = configs[0] if configs else None
+    owned = current is not None and is_up_owned(current, cluster_uid, config['cluster'])
+    current_selector = (current.get('spec') or {}).get('kataConfigPoolSelector') if current else None
+    action = 'create'
+    if current is not None:
+        action = 'patch' if owned and current_selector != selector else 'present'
+        if action == 'present':
+            refuse_stuck_kata_config(cluster, config, current, owned)
+    return {'selector': selector, 'note': note, 'current': current, 'owned': owned, 'currentSelector': current_selector,
+            'action': action}
+
+
+def patch_pool_selector(cluster, current, current_selector, selector):
+    """Replace (never merge: RFC 7386 would keep old matchLabels keys, which
+    the API then ANDs with the new ones) the KataConfig's selector with a
+    JSON patch."""
+    path = '/spec/kataConfigPoolSelector'
+    if selector is None:
+        operations = [{'op': 'remove', 'path': path}]
+    elif current_selector is None:
+        operations = [{'op': 'add', 'path': path, 'value': selector}]
+    else:
+        operations = [{'op': 'replace', 'path': path, 'value': selector}]
+    if not isinstance((current.get('spec')), dict):
+        operations = [{'op': 'add', 'path': '/spec', 'value': {} if selector is None
+                       else {'kataConfigPoolSelector': selector}}]
+    name = _meta(current)['name']
+    result = cluster.run(cluster.kubectl + ['patch', KATA_CONFIG, name, '--type', 'json', '-p',
+                                            json.dumps(operations, sort_keys=True)], capture_output=True, check=False)
+    if result.returncode != 0:
+        error = (result.stderr or '').strip().splitlines()
+        raise ValueError('Cannot change kataConfigPoolSelector of KataConfig ' + name + ' (kubectl exit %d): %s. Its nodes '
+                         'are unchanged; fix the cause and rerun up, or ./install.sh openshift down --config <file> '
+                         '--remove-operators and up again' % (result.returncode, error[-1] if error else 'no detail'))
+
+
+def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
     limits = timeouts(config)
     mode = config.get('operators', {}).get('sandbox', {'mode': 'existing'})['mode']
     name = runtime_class(config)
@@ -1281,17 +1389,164 @@ def ensure_sandbox(cluster, config, cluster_uid, objects):
         report['subscription'] = (record(as_subscription(target), 'present') if ours
                                   else ensure(cluster, SUBSCRIPTION, objects['sandboxSubscription'], cluster_uid))
     report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'])
-    configs = cluster.get(KATA_CONFIG)
-    report['kataConfig'] = ensure(cluster, KATA_CONFIG, objects['kataConfig'], cluster_uid,
-                                  existing=configs[0] if configs else None)
+    if kata_plan is None:
+        kata_plan = plan_kata(cluster, config, cluster_uid)
+    selector, note, current = kata_plan['selector'], kata_plan['note'], kata_plan['current']
+    owned, current_selector = kata_plan['owned'], kata_plan['currentSelector']
+    configs = [current] if current is not None else []
+    if note:
+        report['poolSelector'] = note
+    kata_config = objects['kataConfig']
+    if selector is None:
+        kata_config['spec'].pop('kataConfigPoolSelector', None)
+    else:
+        kata_config['spec']['kataConfigPoolSelector'] = selector
+    if kata_plan['action'] == 'patch':
+        # The 1.13 KataConfig accepts a changed selector (its webhook checks
+        # creation only) and the operator relabels the workers on its next
+        # reconcile, so up corrects the selector of the KataConfig it created.
+        print('WARNING: changing kataConfigPoolSelector of KataConfig ' + _meta(configs[0])['name'] + ' (created by up) from '
+              + json.dumps(current_selector, sort_keys=True) + ' to ' + json.dumps(selector, sort_keys=True) + ': nodes '
+              'that join or leave the kata pool install or remove the runtime, and the Machine Config Operator reboots '
+              'them one at a time.', file=sys.stderr)
+        patch_pool_selector(cluster, current, current_selector, selector)
+        report['kataConfig'] = dict(record(kata_config, 'patched'), poolSelector={'from': current_selector, 'to': selector})
+    else:
+        report['kataConfig'] = ensure(cluster, KATA_CONFIG, kata_config, cluster_uid,
+                                      existing=configs[0] if configs else None)
+        if configs and not owned and current_selector != selector:
+            print('WARNING: the present KataConfig ' + _meta(configs[0]).get('name', '') + ' (not created by up) has '
+                  'kataConfigPoolSelector ' + json.dumps(current_selector, sort_keys=True) + ', not '
+                  + json.dumps(selector, sort_keys=True) + '; up leaves it alone.', file=sys.stderr)
+    stuck_since = []
 
     def kata():
-        present = cluster.get('runtimeclass', KATA_RUNTIME_CLASS) is not None
-        return present, 'RuntimeClass kata ' + ('present' if present else 'absent')
+        state = kata_nodes(cluster)
+        if not state['runtimeClass']:
+            return False, 'RuntimeClass kata absent'
+        stuck = state['waitingToInstall'] + state['failedToInstall']
+        if stuck and not state['inProgress']:
+            # A finished rollout that left nodes waiting or failed never
+            # installs them; a short grace lets the operator reconcile a
+            # just created or patched KataConfig first.
+            if not stuck_since:
+                stuck_since.append(cluster.clock())
+            if cluster.clock() - stuck_since[0] >= KATA_STUCK_SECONDS:
+                raise ValueError(stuck_message(state, config, owned or not configs))
+        else:
+            stuck_since.clear()
+        if not state['scheduled']:
+            return False, 'no node matches the RuntimeClass kata scheduling selector yet'
+        if state['scheduledWithoutRuntime']:
+            return False, ('RuntimeClass kata present; nodes without the runtime yet: '
+                           + ', '.join(state['scheduledWithoutRuntime']) + ' (installed: '
+                           + (', '.join(state['installed']) or 'none') + ')')
+        return True, 'RuntimeClass kata present; installed on ' + ', '.join(state['installed'])
 
-    report['runtimeClass'] = cluster.wait('RuntimeClass kata (the KataConfig rollout reboots the nodes)',
-                                          limits['kataSeconds'], kata)
+    report['runtimeClass'] = cluster.wait('the kata runtime on every node the RuntimeClass kata selects '
+                                          '(the KataConfig rollout reboots the nodes)', limits['kataSeconds'], kata)
     return report
+
+
+def _selects(selector, labels):
+    """metav1.LabelSelector semantics (an empty selector selects everything)."""
+    selector = selector or {}
+    if any(labels.get(k) != v for k, v in (selector.get('matchLabels') or {}).items()):
+        return False
+    for expression in selector.get('matchExpressions') or []:
+        key, values = expression['key'], expression.get('values') or []
+        present = key in labels
+        if not {'Exists': present, 'DoesNotExist': not present, 'In': present and labels[key] in values,
+                'NotIn': not present or labels[key] not in values}[expression['operator']]:
+            return False
+    return True
+
+
+def _control_plane(labels):
+    return 'node-role.kubernetes.io/master' in labels or 'node-role.kubernetes.io/control-plane' in labels
+
+
+def desired_pool_selector(cluster, config):
+    """(selector or None, note): the kataConfigPoolSelector up wants, checked
+    against the nodes before anything changes. The operator labels the
+    workers the selector matches. On a compact or single-node cluster every
+    node is a control-plane node, the default selector would match none, and
+    the operator ignores the selector anyway (it installs on the master pool
+    of such a converged cluster), so up then sets none. A configured selector
+    that matches no worker is refused."""
+    selector = kata_pool_selector(config)
+    configured = 'poolSelector' in config.get('operators', {}).get('sandbox', {})
+    nodes = cluster.get('nodes')
+    workers = [n for n in nodes if 'node-role.kubernetes.io/worker' in (_meta(n).get('labels') or {})]
+    if any(_selects(selector, _meta(n).get('labels') or {}) for n in workers):
+        return selector, None
+    if not configured and nodes and all(_control_plane(_meta(n).get('labels') or {}) for n in nodes):
+        return None, ('none: every node is a control-plane node (compact or single-node cluster), so the KataConfig has '
+                      'no kataConfigPoolSelector and the operator installs kata on the master pool')
+    raise ValueError('kataConfigPoolSelector ' + json.dumps(selector, sort_keys=True) + ' matches no worker node ('
+                     + (', '.join(sorted(_meta(n).get('name', '') for n in workers)) or 'no worker') + '), so kata could '
+                     'run nowhere. Set operators.sandbox.poolSelector to select the workers that can run kata. Nothing '
+                     'was changed')
+
+
+def _in_progress(item):
+    return any(c.get('type') == 'InProgress' and c.get('status') == 'True'
+               for c in (item.get('status') or {}).get('conditions') or [])
+
+
+def kata_nodes(cluster, kata_config=None):
+    """Read-only: the KataConfig's per-node state against the nodes the
+    RuntimeClass kata schedules onto (its scheduling.nodeSelector).
+    scheduledWithoutRuntime lists the nodes a kata pod can land on that are
+    not in status.kataNodes.installed: such a pod stays Pending with
+    "failed to find runtime handler kata"."""
+    if kata_config is None:
+        configs = cluster.get(KATA_CONFIG)
+        kata_config = configs[0] if configs else {}
+    nodes_status = (kata_config.get('status') or {}).get('kataNodes') or {}
+    state = {'kataConfig': _meta(kata_config).get('name'),
+             'poolSelector': (kata_config.get('spec') or {}).get('kataConfigPoolSelector'),
+             'inProgress': _in_progress(kata_config)}
+    for key in ('installed', 'installing', 'waitingToInstall', 'failedToInstall'):
+        state[key] = sorted(nodes_status.get(key) or [])
+    runtime = cluster.get('runtimeclass', KATA_RUNTIME_CLASS)
+    state['runtimeClass'] = runtime is not None
+    nodes = cluster.get('nodes')
+    state['controlPlane'] = sorted(_meta(n).get('name') for n in nodes if _control_plane(_meta(n).get('labels') or {}))
+    state['scheduled'], state['scheduledWithoutRuntime'] = [], []
+    if runtime is not None:
+        selector = ((runtime.get('scheduling') or {}).get('nodeSelector')) or {}
+        state['scheduled'] = sorted(_meta(n).get('name') for n in nodes
+                                    if all((_meta(n).get('labels') or {}).get(k) == v for k, v in selector.items()))
+        state['scheduledWithoutRuntime'] = [n for n in state['scheduled'] if n not in state['installed']]
+    return state
+
+
+def stuck_message(state, config, owned):
+    """Why nodes will not install kata, and the remedy for who owns the KataConfig."""
+    detail = ('KataConfig ' + str(state['kataConfig']) + ' has nodes that will not install the kata runtime '
+              '(waitingToInstall: ' + (', '.join(state['waitingToInstall']) or 'none') + '; failedToInstall: '
+              + (', '.join(state['failedToInstall']) or 'none') + ') while no rollout is in progress. ')
+    if state['scheduledWithoutRuntime']:
+        detail += ('Kata pods can still be scheduled onto ' + ', '.join(state['scheduledWithoutRuntime'])
+                   + ' and fail with "failed to find runtime handler kata". ')
+    if owned:
+        return detail + ('up created it. Set operators.sandbox.poolSelector to select only workers that can run kata '
+                         '(up then changes the selector in place), or ./install.sh openshift down --config <file> '
+                         '--remove-operators and up again')
+    return detail + ('up did not create it, so it leaves it alone. Remedy: its owner sets spec.kataConfigPoolSelector to '
+                     'exclude those nodes (for example ' + json.dumps(kata_pool_selector(config), sort_keys=True)
+                     + '; the operator removes the kata label from the nodes it no longer selects), then run up again')
+
+
+def refuse_stuck_kata_config(cluster, config, current, owned):
+    """Before using a present KataConfig whose selector up does not change:
+    nodes in waitingToInstall (or failedToInstall) while no rollout is in
+    progress never get the runtime, yet carry the kata scheduling label, so
+    up refuses with the remedy instead of continuing."""
+    state = kata_nodes(cluster, current)
+    if (state['waitingToInstall'] or state['failedToInstall']) and not state['inProgress']:
+        raise ValueError(stuck_message(state, config, owned) + '. Nothing was changed')
 
 
 def ensure_image_registry(cluster, config):
@@ -1500,11 +1755,14 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
     planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
+    # Planned (and refused) before any Subscription, so a refusal changes nothing.
+    kata_plan = (plan_kata(cluster, config, cluster_uid)
+                 if config.get('operators', {}).get('sandbox', {}).get('mode') == 'kata' else None)
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
         report['openshiftPipelines'] = ensure_pipelines(cluster, config, cluster_uid, objects)
-    report['sandbox'] = ensure_sandbox(cluster, config, cluster_uid, objects)
+    report['sandbox'] = ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan)
     registry = ensure_image_registry(cluster, config)
     if registry is not None:
         report['imageRegistry'] = registry
@@ -1871,6 +2129,25 @@ def status(config, cluster, installer=None):
               'tektonGaps': tekton_ci_install.openshift_pipelines_gaps(cluster.run, cluster.kubectl),
               'runtimeClass': {'name': rc, 'present': runtime is not None,
                                **({'handler': runtime.get('handler')} if runtime else {})}}
+    if rc == KATA_RUNTIME_CLASS:
+        configs = cluster.get(KATA_CONFIG)
+        if configs:
+            state = kata_nodes(cluster, configs[0])
+            report['kata'] = {k: state[k] for k in ('kataConfig', 'poolSelector', 'inProgress', 'installed', 'installing',
+                                                    'waitingToInstall', 'failedToInstall', 'scheduledWithoutRuntime')}
+            problems = []
+            if not state['installed']:
+                problems.append('no node has the kata runtime installed')
+            if state['runtimeClass'] and not state['scheduled']:
+                problems.append('RuntimeClass kata selects no node')
+            if state['scheduledWithoutRuntime']:
+                problems.append('kata pods can be scheduled onto nodes without the runtime ("failed to find runtime '
+                                'handler kata"): ' + ', '.join(state['scheduledWithoutRuntime']))
+            if (state['waitingToInstall'] or state['failedToInstall']) and not state['inProgress']:
+                problems.append('nodes wait or failed to install kata with no rollout in progress')
+            report['kata']['problems'] = problems
+        elif config.get('operators', {}).get('sandbox', {}).get('mode') == 'kata':
+            report['kata'] = {'kataConfig': None, 'problems': ['no KataConfig']}
     if (config['install'].get('deliveryRegistry') or {}).get('mode') == 'internal':
         spec = (cluster.get(delivery_registry.IMAGE_REGISTRY_CONFIG, 'cluster') or {}).get('spec') or {}
         report['imageRegistry'] = {'managementState': spec.get('managementState'),
@@ -1891,7 +2168,8 @@ def status(config, cluster, installer=None):
     if production_exposure(config) == 'route':
         report['production'] = dict({'exposure': 'route'}, **production_report(*production_routes(cluster, config)))
     report['ready'] = bool(report['installer'].get('installed') and report['runtimeClass']['present']
-                           and (report.get('tektonCI', {}).get('ready', True)))
+                           and (report.get('tektonCI', {}).get('ready', True))
+                           and not report.get('kata', {}).get('problems'))
     return report
 
 

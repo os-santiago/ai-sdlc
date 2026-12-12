@@ -170,9 +170,52 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    - `kata`: the sandboxed containers Namespace, OperatorGroup, Subscription
      and a KataConfig. If a Subscription of the `sandboxed-containers-operator`
      package already exists under any name, up creates none of the first three
-     and only waits for that installation. Then up creates the KataConfig, then a wait for RuntimeClass `kata` within
-     `timeouts.kataSeconds` (3600 by default; the MachineConfig rollout reboots
-     the nodes). This mode requires `install.runtimeClass: kata`.
+     and only waits for that installation. Then up creates the KataConfig with
+     a `kataConfigPoolSelector` (`operators.sandbox.poolSelector`, a Kubernetes
+     LabelSelector; by default `node-role.kubernetes.io/master` and
+     `node-role.kubernetes.io/control-plane` `DoesNotExist`). Without a
+     selector the operator labels every worker for RuntimeClass `kata`
+     (`node-role.kubernetes.io/kata-oc`), including schedulable control-plane
+     nodes that also carry the worker role; those stay in the `master`
+     MachineConfigPool, wait in `status.kataNodes.waitingToInstall` forever,
+     and kata pods placed there fail with `failed to find runtime handler
+     kata`. Before any change, up checks the selector against the nodes: on a
+     compact or single-node cluster, where every node is a control-plane
+     node, the default would match none, so the KataConfig gets no selector
+     (the operator ignores it there and installs on the `master` pool) and
+     the report says so; a configured selector that matches no worker is
+     refused. up then waits, within `timeouts.kataSeconds` (3600 by default;
+     the MachineConfig rollout reboots the nodes), until RuntimeClass `kata`
+     exists and every node its `scheduling.nodeSelector` matches is in
+     `status.kataNodes.installed`. A finished rollout (no `InProgress`
+     condition) that still leaves any node in `waitingToInstall` or
+     `failedToInstall` for 120 seconds stops the wait at once, with the
+     remedy. This mode requires `install.runtimeClass: kata`.
+
+     The OpenShift sandboxed containers 1.13 KataConfig accepts
+     `kataConfigPoolSelector` changing after creation (its admission webhook
+     checks creation only, and the operator adds or removes the `kata-oc`
+     label on the next reconcile). So when a KataConfig up created has
+     another selector (for example one created before the pool selector
+     existed), up replaces it in place with a JSON patch (a merge patch would
+     keep old `matchLabels` keys, which the API then ANDs with the new
+     selector) and warns: nodes that join or leave the pool install or remove
+     the runtime and reboot one at a time. The selector check and every
+     KataConfig refusal below run read-only before up creates any
+     Subscription, so a refusal changes nothing. A
+     KataConfig up did not create is never changed: when it has nodes in
+     `waitingToInstall` or `failedToInstall` and no rollout in progress, up
+     refuses before changing anything, and its owner sets
+     `spec.kataConfigPoolSelector` to exclude those nodes. A KataConfig up
+     created whose selector is already right but still has such nodes is
+     refused too (fix `operators.sandbox.poolSelector`, or `./install.sh
+     openshift down --config ocp.json --remove-operators` and `up` again).
+     `status` reports the KataConfig's `installed`, `waitingToInstall` and
+     `failedToInstall` nodes, the nodes a kata pod can land on without the
+     runtime (`scheduledWithoutRuntime`) and `problems` (no node with the
+     runtime, a RuntimeClass that selects no node, nodes without the runtime
+     it can schedule onto, stuck nodes); any problem makes the installation
+     not ready.
    - `crun`: the evaluation-only RuntimeClass with the `crun` handler, named
      after `install.runtimeClass`. It gives no kernel sandbox, so it requires
      `acknowledgeNoKernelSandbox: true`.

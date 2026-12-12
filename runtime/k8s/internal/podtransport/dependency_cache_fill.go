@@ -188,3 +188,25 @@ func (client *Client) DependencyCacheRunState(ctx context.Context, name string) 
 	}
 	return client.pipelineRunState(ctx, name)
 }
+
+// DependencyCacheRunRetryable reports whether a failed fill run may be
+// requested again (issue #1178): only when Tekton reports reason "Failed",
+// one of its tasks failed. That covers transient causes (a checkout's DNS
+// or network failure, an unreachable repository manager) and also
+// deterministic ones the run's state cannot tell apart (a Maven failure),
+// which the caller's attempt bound limits. A run that no longer exists,
+// timed out, was cancelled, or that Tekton refused before running a task (a
+// missing pipeline or task, a validation, parameter or workspace failure) is
+// not retried: a new run would fail the same way.
+func (client *Client) DependencyCacheRunRetryable(ctx context.Context, name string) bool {
+	if client == nil || client.http == nil || client.config == nil || !cacheRunName.MatchString(name) {
+		return false
+	}
+	state, reason := client.pipelineRunCondition(ctx, name)
+	return state == OverlayRunFailed && RetryableRunReason(reason)
+}
+
+// RetryableRunReason is the reason rule of DependencyCacheRunRetryable.
+func RetryableRunReason(reason string) bool {
+	return reason == "Failed"
+}

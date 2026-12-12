@@ -91,6 +91,58 @@
             "acknowledgeNoKernelSandbox": {
               "type": "boolean",
               "description": "crun only; must be true"
+            },
+            "poolSelector": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "description": "kata only: the KataConfig spec.kataConfigPoolSelector (a Kubernetes LabelSelector over worker nodes). Default: matchExpressions node-role.kubernetes.io/master DoesNotExist and node-role.kubernetes.io/control-plane DoesNotExist, so schedulable control-plane nodes, which never install the runtime, are not labelled for RuntimeClass kata",
+              "properties": {
+                "matchLabels": {
+                  "type": "object",
+                  "propertyNames": {
+                    "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+                    "maxLength": 317
+                  },
+                  "additionalProperties": {
+                    "type": "string",
+                    "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+                  }
+                },
+                "matchExpressions": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "key",
+                      "operator"
+                    ],
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+                        "maxLength": 317
+                      },
+                      "operator": {
+                        "enum": [
+                          "In",
+                          "NotIn",
+                          "Exists",
+                          "DoesNotExist"
+                        ]
+                      },
+                      "values": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         }

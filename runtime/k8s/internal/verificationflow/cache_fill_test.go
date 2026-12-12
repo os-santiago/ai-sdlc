@@ -1,8 +1,10 @@
 package verificationflow
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -90,8 +92,12 @@ type fakeCacheAPI struct {
 	checks      int
 	requests    []podtransport.DependencyCacheRequest
 	requestErr  error
-	states      []podtransport.DependencyOverlayRunState
-	polls       int
+	// requestErrAfter > 0 refuses every request after that many.
+	requestErrAfter int
+	// deterministic: a failed run's cause would repeat (not retryable).
+	deterministic bool
+	states        []podtransport.DependencyOverlayRunState
+	polls         int
 }
 
 func (f *fakeCacheAPI) CheckDependencyCache(context.Context, string) error {
@@ -104,7 +110,14 @@ func (f *fakeCacheAPI) CheckDependencyCache(context.Context, string) error {
 
 func (f *fakeCacheAPI) RequestDependencyCache(_ context.Context, r podtransport.DependencyCacheRequest) (string, error) {
 	f.requests = append(f.requests, r)
+	if f.requestErrAfter > 0 && len(f.requests) > f.requestErrAfter {
+		return "", podtransport.ErrPermission
+	}
 	return "deps-cache-" + r.Key[:32] + "-000000", f.requestErr
+}
+
+func (f *fakeCacheAPI) DependencyCacheRunRetryable(context.Context, string) bool {
+	return !f.deterministic
 }
 
 func (f *fakeCacheAPI) DependencyCacheRunState(context.Context, string) podtransport.DependencyOverlayRunState {
@@ -119,43 +132,61 @@ func (f *fakeCacheAPI) DependencyCacheRunState(context.Context, string) podtrans
 	return state
 }
 
-// The verifier waits (bounded) for the fill instead of stopping at once, and
-// keeps the dependencies-unavailable stop on a failure or timeout.
+// The verifier waits (bounded) for the fill instead of stopping at once,
+// retries a failed run a bounded number of times, and keeps the
+// dependencies-unavailable stop on a failure or timeout.
 func TestFillDependencyCacheWaitsBoundedAndFailsSafe(t *testing.T) {
-	defer func(poll time.Duration) { overlayPoll = poll }(overlayPoll)
+	defer func(poll time.Duration, backoff func(int) time.Duration) {
+		overlayPoll, cacheFillBackoff = poll, backoff
+	}(overlayPoll, cacheFillBackoff)
 	overlayPoll = time.Millisecond
+	cacheFillBackoff = func(n int) time.Duration { return time.Duration(n) * 2 * time.Millisecond }
 	request, _ := cacheRequest(cacheFillFixture(), cacheManifest(), dependencyVerification(), cacheBase(), "a/b", strings.Repeat("c", 40))
 	ok := func() error { return nil }
 	stopped := func() error { return errors.New("stopped") }
-	succeeded := podtransport.OverlayRunSucceeded
+	succeeded, failed, pending := podtransport.OverlayRunSucceeded, podtransport.OverlayRunFailed, podtransport.OverlayRunPending
 	for label, c := range map[string]struct {
-		api           *fakeCacheAPI
-		budget        time.Duration
-		fence, renew  func() error
-		want          bool
-		wantRequested bool
+		api          *fakeCacheAPI
+		budget       time.Duration
+		fence, renew func() error
+		want         bool
+		wantRequests int
 	}{
 		// Sealed meanwhile (another verification's run): no new run.
-		"sealed":       {&fakeCacheAPI{sealedAfter: 0}, time.Minute, ok, ok, true, false},
-		"sealed later": {&fakeCacheAPI{sealedAfter: 3}, time.Minute, ok, ok, true, true},
-		"run failed":   {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{podtransport.OverlayRunPending, podtransport.OverlayRunFailed}}, time.Minute, ok, ok, false, true},
+		"sealed":       {&fakeCacheAPI{sealedAfter: 0}, time.Minute, ok, ok, true, 0},
+		"sealed later": {&fakeCacheAPI{sealedAfter: 3}, time.Minute, ok, ok, true, 1},
+		// A failed run is requested again (#1178), at most cacheFillAttempts
+		// runs per verification.
+		"run failed":          {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{pending, failed}}, time.Minute, ok, ok, false, cacheFillAttempts},
+		"retry seals":         {&fakeCacheAPI{sealedAfter: 6, states: []podtransport.DependencyOverlayRunState{failed, pending}}, time.Minute, ok, ok, true, 2},
+		"retry fenced":        {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{failed}}, time.Minute, fenceAfter(1), ok, false, 1},
+		"no time for a retry": {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{failed}}, 3 * time.Millisecond, ok, ok, false, 1},
+		"deterministic":       {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{failed}, deterministic: true}, time.Minute, ok, ok, false, 1},
+		"retry refused":       {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{failed}, requestErrAfter: 1}, time.Minute, ok, ok, false, 2},
 		// A run that yielded to an older run of the key succeeds without
 		// sealing: the wait goes on for the older run's seal.
-		"busy then sealed": {&fakeCacheAPI{sealedAfter: 6, states: []podtransport.DependencyOverlayRunState{succeeded}}, time.Minute, ok, ok, true, true},
-		"busy unsealed":    {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{succeeded}}, 50 * time.Millisecond, ok, ok, false, true},
-		"timeout":          {&fakeCacheAPI{sealedAfter: -1}, 50 * time.Millisecond, ok, ok, false, true},
-		"no budget":        {&fakeCacheAPI{sealedAfter: -1}, 0, ok, ok, false, false},
-		"refused":          {&fakeCacheAPI{sealedAfter: -1, requestErr: podtransport.ErrPermission}, time.Minute, ok, ok, false, true},
-		"fence":            {&fakeCacheAPI{sealedAfter: -1}, time.Minute, stopped, ok, false, false},
-		"renewal":          {&fakeCacheAPI{sealedAfter: 5}, time.Minute, ok, stopped, false, true},
+		"busy then sealed": {&fakeCacheAPI{sealedAfter: 6, states: []podtransport.DependencyOverlayRunState{succeeded}}, time.Minute, ok, ok, true, 1},
+		"busy unsealed":    {&fakeCacheAPI{sealedAfter: -1, states: []podtransport.DependencyOverlayRunState{succeeded}}, 50 * time.Millisecond, ok, ok, false, 1},
+		"timeout":          {&fakeCacheAPI{sealedAfter: -1}, 50 * time.Millisecond, ok, ok, false, 1},
+		// No time left to wait (the earlier stages used the command's
+		// validity): the run is still requested for the next verification
+		// of the key (#1178), not waited for.
+		"no budget":        {&fakeCacheAPI{sealedAfter: -1}, 0, ok, ok, false, 1},
+		"no budget sealed": {&fakeCacheAPI{sealedAfter: 0}, -time.Minute, ok, ok, true, 0},
+		"no budget fence":  {&fakeCacheAPI{sealedAfter: -1}, 0, stopped, ok, false, 0},
+		"refused":          {&fakeCacheAPI{sealedAfter: -1, requestErr: podtransport.ErrPermission}, time.Minute, ok, ok, false, 1},
+		"fence":            {&fakeCacheAPI{sealedAfter: -1}, time.Minute, stopped, ok, false, 0},
+		"renewal":          {&fakeCacheAPI{sealedAfter: 5}, time.Minute, ok, stopped, false, 1},
 	} {
 		started := time.Now()
 		got := fillDependencyCache(context.Background(), c.api, request, c.budget, c.fence, c.renew)
-		if got != c.want || (len(c.api.requests) == 1) != c.wantRequested || len(c.api.requests) > 1 {
+		if got != c.want || len(c.api.requests) != c.wantRequests {
 			t.Errorf("%s: sealed %v, requests %d", label, got, len(c.api.requests))
 		}
-		if c.wantRequested && !reflect.DeepEqual(c.api.requests[0], request) {
-			t.Error(label, "request changed", c.api.requests[0])
+		for _, r := range c.api.requests {
+			if !reflect.DeepEqual(r, request) {
+				t.Error(label, "request changed", r)
+			}
 		}
 		if label == "busy then sealed" && c.api.polls != 1 {
 			t.Error(label, "the run was read again after it finished", c.api.polls)
@@ -169,6 +200,67 @@ func TestFillDependencyCacheWaitsBoundedAndFailsSafe(t *testing.T) {
 	bad.Revision = "main"
 	if fillDependencyCache(context.Background(), api, bad, time.Minute, ok, ok) || api.checks+len(api.requests) != 0 {
 		t.Fatal("invalid request used")
+	}
+}
+
+// Every decision is logged, so a stop tells "requested, not awaited" from
+// "refused", "fence stopped", "retries exhausted" and "no time for a retry".
+func TestFillDependencyCacheLogsItsDecisions(t *testing.T) {
+	defer func(poll time.Duration, backoff func(int) time.Duration, log func() *slog.Logger) {
+		overlayPoll, cacheFillBackoff, cacheFillLog = poll, backoff, log
+	}(overlayPoll, cacheFillBackoff, cacheFillLog)
+	overlayPoll = time.Millisecond
+	cacheFillBackoff = func(int) time.Duration { return time.Millisecond }
+	var out bytes.Buffer
+	cacheFillLog = func() *slog.Logger { return slog.New(slog.NewTextHandler(&out, nil)) }
+	request, _ := cacheRequest(cacheFillFixture(), cacheManifest(), dependencyVerification(), cacheBase(), "a/b", strings.Repeat("c", 40))
+	ok := func() error { return nil }
+	stopped := func() error { return errors.New("stopped") }
+	failed := []podtransport.DependencyOverlayRunState{podtransport.OverlayRunFailed}
+	for label, c := range map[string]struct {
+		api    *fakeCacheAPI
+		budget time.Duration
+		fence  func() error
+		want   string
+	}{
+		"not awaited": {&fakeCacheAPI{sealedAfter: -1}, -time.Minute, ok, "requested, not awaited"},
+		"refused":     {&fakeCacheAPI{sealedAfter: -1, requestErr: podtransport.ErrPermission}, 0, ok, "the request was refused"},
+		"fence":       {&fakeCacheAPI{sealedAfter: -1}, 0, stopped, "fence stopped the request"},
+		"exhausted":   {&fakeCacheAPI{sealedAfter: -1, states: failed}, time.Minute, ok, "retries exhausted"},
+		"no time":     {&fakeCacheAPI{sealedAfter: -1, states: failed}, 2 * time.Millisecond, ok, "no time left for a retry"},
+		"repeatable":  {&fakeCacheAPI{sealedAfter: -1, states: failed, deterministic: true}, time.Minute, ok, "not retried"},
+	} {
+		out.Reset()
+		fillDependencyCache(context.Background(), c.api, request, c.budget, c.fence, ok)
+		if !strings.Contains(out.String(), c.want) || !strings.Contains(out.String(), "key="+request.Key) {
+			t.Errorf("%s: %s", label, out.String())
+		}
+	}
+}
+
+// The default pauses grow and stay within one verification's wait.
+func TestCacheFillBackoffIsBounded(t *testing.T) {
+	total := time.Duration(0)
+	for n := 1; n < cacheFillAttempts; n++ {
+		pause := cacheFillBackoff(n)
+		if pause <= 0 || (n > 1 && pause <= cacheFillBackoff(n-1)) {
+			t.Fatal(n, pause)
+		}
+		total += pause
+	}
+	if total > 5*time.Minute {
+		t.Fatal("pauses", total)
+	}
+}
+
+// fenceAfter allows the first n effects, then stops.
+func fenceAfter(n int) func() error {
+	return func() error {
+		if n <= 0 {
+			return errors.New("stopped")
+		}
+		n--
+		return nil
 	}
 }
 

@@ -20,11 +20,55 @@ UID = 'kube-system-uid-1'
 ALIASES = {'runtimeclass': 'runtimeclasses.node.k8s.io', 'namespace': 'namespaces', 'route': 'routes.route.openshift.io'}
 KIND_RESOURCE = {'Subscription': up.SUBSCRIPTION, 'Namespace': 'namespaces', 'OperatorGroup': up.OPERATOR_GROUP,
                  'KataConfig': up.KATA_CONFIG, 'RuntimeClass': 'runtimeclasses.node.k8s.io',
-                 'ValidatingAdmissionPolicy': 'validatingadmissionpolicies.admissionregistration.k8s.io', 'Group': up.GROUP}
+                 'ValidatingAdmissionPolicy': 'validatingadmissionpolicies.admissionregistration.k8s.io', 'Group': up.GROUP, 'Node': 'nodes'}
 
 
 CRD = 'customresourcedefinitions.apiextensions.k8s.io'
 NAMESPACED = {up.SUBSCRIPTION, up.CSV, up.OPERATOR_GROUP, 'routes.route.openshift.io', 'deployments.apps', 'statefulsets.apps'}
+
+
+KATA_LABEL = 'node-role.kubernetes.io/kata-oc'
+WORKER = 'node-role.kubernetes.io/worker'
+MASTER = 'node-role.kubernetes.io/master'
+
+
+SCHEDULABLE_MASTER = ('master', 'control-plane', 'worker')
+MIXED_NODES = (('master-0', SCHEDULABLE_MASTER), ('worker-0', ('worker',)), ('worker-1', ('worker',)))
+# The live beta: three schedulable control-plane nodes and three workers.
+SIX_NODES = tuple(('control-plane-%d' % i, SCHEDULABLE_MASTER) for i in range(3)) + tuple(
+    ('worker-%d' % i, ('worker',)) for i in range(3))
+# A compact cluster: every node is a schedulable control-plane node.
+COMPACT_NODES = tuple(('master-%d' % i, SCHEDULABLE_MASTER) for i in range(3))
+
+
+def node(name, *roles):
+    return {'kind': 'Node', 'metadata': {'name': name, 'labels': {'node-role.kubernetes.io/' + r: '' for r in roles}}}
+
+
+def selects(selector, labels):
+    """metav1.LabelSelector semantics, as the sandboxed containers operator applies them."""
+    selector = selector or {}
+    if any(labels.get(k) != v for k, v in (selector.get('matchLabels') or {}).items()):
+        return False
+    for e in selector.get('matchExpressions') or []:
+        present = e['key'] in labels
+        if not {'Exists': present, 'DoesNotExist': not present, 'In': present and labels[e['key']] in e.get('values', []),
+                'NotIn': not present or labels[e['key']] not in e.get('values', [])}[e['operator']]:
+            return False
+    return True
+
+
+def merge_patch(target, patch):
+    """RFC 7386 JSON merge patch, as the API server applies --type merge."""
+    if not isinstance(patch, dict):
+        return copy.deepcopy(patch)
+    result = copy.deepcopy(target) if isinstance(target, dict) else {}
+    for key, value in patch.items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = merge_patch(result.get(key), value)
+    return result
 
 
 def completed(stdout='', returncode=0, stderr=''):
@@ -45,12 +89,18 @@ def route(name, namespace, host, service, admitted=True, part_of=False, admitted
 class FakeCluster:
     """kubectl and helm against an in-memory OpenShift: OLM installs a
     subscribed operator after one poll, the KataConfig yields RuntimeClass
-    kata, and every mutating call is recorded."""
+    kata, and every mutating call is recorded. The KataConfig behaves as the
+    sandboxed containers operator 1.13 does: it labels every worker its
+    kataConfigPoolSelector selects for the RuntimeClass; a labelled
+    control-plane node stays in the master pool and waits to install forever."""
 
-    def __init__(self, uid=UID, operators_install=True, kata_installs=True, pipelines_ready=False, release=None):
+    def __init__(self, uid=UID, operators_install=True, kata_installs=True, pipelines_ready=False, release=None, nodes=None):
         self.uid, self.operators_install, self.kata_installs = uid, operators_install, kata_installs
         self.pipelines_ready, self.release = pipelines_ready, release
         self.objects, self.calls, self.mutations = {}, [], []
+        # Schedulable control-plane nodes next to workers (#1178).
+        for name, roles in nodes or MIXED_NODES:
+            self.add(node(name, *roles))
         self.fail_reads, self.recreate_tekton_config, self.catalog_ready = (), False, True
         self.fail_deletes = set()
         # kubectl auth whoami: an identity-provider cluster-admin, whose
@@ -97,9 +147,27 @@ class FakeCluster:
                     self.objects[('tektonconfig.operator.tekton.dev', '', 'config')] = {
                         'kind': 'TektonConfig', 'metadata': {'name': 'config'},
                         'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]}}
-            if resource == up.KATA_CONFIG and self.kata_installs:
+            if resource == up.KATA_CONFIG and self.kata_installs and 'status' not in item:
+                installed, waiting = [], []
+                nodes = [(key[2], other['metadata'].setdefault('labels', {})) for key, other in sorted(self.objects.items())
+                         if key[0] == 'nodes']
+                # A converged cluster (no worker pool): the operator ignores
+                # the selector and installs on the master pool.
+                converged = all(MASTER in labels for _, labels in nodes)
+                for name, labels in nodes:
+                    if converged:
+                        installed.append(name)
+                    elif WORKER in labels and selects((item.get('spec') or {}).get('kataConfigPoolSelector'), labels):
+                        labels[KATA_LABEL] = ''
+                        (waiting if MASTER in labels else installed).append(name)
+                    else:
+                        labels.pop(KATA_LABEL, None)
+                item['status'] = {'kataNodes': {'installed': installed, 'waitingToInstall': waiting,
+                                                'nodeCount': len(installed + waiting), 'readyNodeCount': len(installed)},
+                                  'conditions': [{'type': 'InProgress', 'status': 'False'}]}
                 self.objects.setdefault(('runtimeclasses.node.k8s.io', '', 'kata'), {
-                    'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+                    'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata',
+                    'scheduling': {'nodeSelector': {MASTER if converged else KATA_LABEL: ''}}})
 
     def __call__(self, command, **kwargs):
         argv = [str(c) for c in command]
@@ -203,6 +271,31 @@ class FakeCluster:
                 assert change['path'] == '/users'
                 item['users'] = change['value']
                 item['metadata']['resourceVersion'] = str(int(item['metadata']['resourceVersion']) + 1)
+            elif args[1] == up.KATA_CONFIG and getattr(self, 'fail_kata_patch', None):
+                return completed('', 1, self.fail_kata_patch)
+            elif args[1] == up.KATA_CONFIG:
+                # As the API server applies them; the operator reconciles anew.
+                kind = args[args.index('--type') + 1]
+                if kind == 'merge':
+                    merged = merge_patch(item, patch_body)
+                    item.clear()
+                    item.update(merged)
+                else:
+                    assert kind == 'json', kind
+                    for op in patch_body:
+                        *parents, last = op['path'].strip('/').split('/')
+                        target = item
+                        for part in parents:
+                            target = target[part]
+                        if op['op'] == 'remove':
+                            del target[last]
+                        elif op['op'] == 'replace':
+                            assert last in target, op
+                            target[last] = op['value']
+                        else:
+                            assert op['op'] == 'add', op
+                            target[last] = op['value']
+                item.pop('status', None)
             else:
                 item['spec'].update(patch_body['spec'])
             return completed()
@@ -303,6 +396,9 @@ class ConfigTests(Base):
             'bad profile': dict(base, install=dict(base['install'], profile='full')),
             'unknown install field': dict(base, install=dict(base['install'], token='x')),
             'bad sandbox': dict(base, operators={'sandbox': {'mode': 'gvisor'}}),
+            'bad pool operator': dict(base, operators={'sandbox': {'mode': 'kata', 'poolSelector': {
+                'matchExpressions': [{'key': 'a', 'operator': 'Absent'}]}}}),
+            'empty pool selector': dict(base, operators={'sandbox': {'mode': 'kata', 'poolSelector': {}}}),
             'bad timeout': dict(base, timeouts={'operatorSeconds': 5}),
             'registry mode': dict(base, install=dict(base['install'], deliveryRegistry={'mode': 'quay'})),
             'string bool': dict(base, install=dict(base['install'], merge='yes')),
@@ -465,9 +561,204 @@ class UpTests(Base):
                 self.assertTrue(up.is_up_owned(item, UID, 'ai-sdlc-beta'))
         self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
         report = json.loads(out)
-        self.assertEqual(report['sandbox']['runtimeClass'], 'RuntimeClass kata present')
+        self.assertEqual(report['sandbox']['runtimeClass'], 'RuntimeClass kata present; installed on worker-0, worker-1')
+        # #1178: the KataConfig excludes the schedulable control-plane node,
+        # so only nodes that install the runtime get the kata label.
+        kata = fake.find(up.KATA_CONFIG, 'cluster-kataconfig')
+        self.assertEqual(kata['spec']['kataConfigPoolSelector'], {'matchExpressions': [
+            {'key': 'node-role.kubernetes.io/master', 'operator': 'DoesNotExist'},
+            {'key': 'node-role.kubernetes.io/control-plane', 'operator': 'DoesNotExist'}]})
+        self.assertNotIn(KATA_LABEL, fake.find('nodes', 'master-0')['metadata']['labels'])
         self.assertEqual(report['console'], {'access': './install.sh console --cluster ai-sdlc-beta'})
         self.assertFalse(any(m[0] in ('delete', 'patch') for m in fake.mutations))
+
+    def test_configured_pool_selector_is_the_kataconfig_selector(self):
+        selector = {'matchLabels': {'example.com/kata': 'true'},
+                    'matchExpressions': [{'key': 'zone', 'operator': 'In', 'values': ['a', 'b']}]}
+        fake = FakeCluster()
+        fake.find('nodes', 'worker-0')['metadata']['labels'].update({'example.com/kata': 'true', 'zone': 'a'})
+        code, out = self.main(['up', '--config', str(self.write(operators={'sandbox': {'mode': 'kata', 'poolSelector': selector}},
+                                                              install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec']['kataConfigPoolSelector'], selector)
+        self.assertEqual(json.loads(out)['sandbox']['runtimeClass'], 'RuntimeClass kata present; installed on worker-0')
+        plan = up.plan_up(up.validate(json.loads(self.write(operators={'sandbox': {'mode': 'kata', 'poolSelector': selector}})
+                                                 .read_text())))
+        step = [s for s in plan['steps'] if s['step'] == 'kataconfig'][0]
+        self.assertEqual(step['createIfAbsent'][0]['spec']['kataConfigPoolSelector'], selector)
+
+    def test_pool_selector_rules(self):
+        cases = (({'mode': 'crun', 'acknowledgeNoKernelSandbox': True, 'poolSelector': {'matchLabels': {'a': 'b'}}},
+                  'applies to mode kata only'),
+                 ({'mode': 'kata', 'poolSelector': {}}, 'must select'),
+                 ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'In'}]}}, 'non-empty values'),
+                 ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'Exists', 'values': ['x']}]}},
+                  'takes no values'),
+                 ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'Gt'}]}}, 'must be In'),
+                 ({'mode': 'kata', 'poolSelector': {'matchLabels': {'bad key!': 'x'}}}, 'matchLabels'),
+                 ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'Exists', 'values': False}]}},
+                  'values must be a list'),
+                 ({'mode': 'kata', 'poolSelector': {'matchExpressions': [{'key': 'a', 'operator': 'DoesNotExist',
+                                                                          'values': ''}]}}, 'values must be a list'))
+        for sandbox, message in cases:
+            with self.subTest(message):
+                config = json.loads(self.write(operators={'sandbox': sandbox}).read_text())
+                if sandbox['mode'] == 'crun':
+                    config['install']['runtimeClass'] = 'ai-sdlc-offline'
+                with self.assertRaisesRegex(ValueError, message):
+                    up.validate(config)
+
+    def test_pool_selector_schema_and_loader_agree(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        good = ({'matchLabels': {'example.com/kata': 'true'}},
+                {'matchExpressions': [{'key': 'a', 'operator': 'Exists', 'values': []}]},
+                {'matchLabels': {'a' * 253 + '/' + 'b' * 63: ''}})
+        bad = ({'matchLabels': {'bad key!': 'true'}}, {'matchLabels': {'a': 'bad value!'}},
+               {'matchExpressions': [{'key': 'a', 'operator': 'Exists', 'values': False}]},
+               {'matchExpressions': [{'key': 'bad key!', 'operator': 'Exists'}]})
+        for selector, accepted in [(g, True) for g in good] + [(b, False) for b in bad]:
+            with self.subTest(selector=selector):
+                config = json.loads(self.write(operators={'sandbox': {'mode': 'kata', 'poolSelector': selector}}).read_text())
+                schema_ok = jsonschema.Draft202012Validator(schema).is_valid(config)
+                try:
+                    up.validate(config)
+                    loader_ok = True
+                except ValueError:
+                    loader_ok = False
+                self.assertEqual((schema_ok, loader_ok), (accepted, accepted))
+
+    def stuck_kata_config(self, owned):
+        """A KataConfig created before #1178 (no pool selector): the
+        control-plane node waits to install forever."""
+        fake = FakeCluster()
+        kata = up.prerequisite_objects(up.validate(json.loads(EXAMPLE.read_text())), UID)['kataConfig']
+        kata['spec'] = {}
+        if not owned:
+            kata['metadata'] = {'name': 'cluster-kataconfig'}
+        fake.add(kata)
+        fake.add({'kind': 'Subscription', 'metadata': {'name': 'osc', 'namespace': 'other-osc'}, 'spec': {'name': up.OSC_PACKAGE}})
+        return fake
+
+    def test_an_owned_kataconfig_without_the_selector_is_corrected_in_place(self):
+        # A KataConfig up created before #1178: 1.13 accepts the changed
+        # selector and the operator relabels the nodes.
+        fake = self.stuck_kata_config(owned=True)
+        code, out = self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(code, 0)
+        self.assertIn(('patch', up.KATA_CONFIG, 'cluster-kataconfig'), fake.mutations)
+        self.assertNotIn(('create', 'KataConfig', 'cluster-kataconfig'), fake.mutations)
+        self.assertEqual(fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec']['kataConfigPoolSelector'],
+                         up.kata_pool_selector({}))
+        self.assertNotIn(KATA_LABEL, fake.find('nodes', 'master-0')['metadata']['labels'])
+        report = json.loads(out)['sandbox']
+        self.assertEqual(report['kataConfig']['action'], 'patched')
+        self.assertEqual(report['kataConfig']['poolSelector'], {'from': None, 'to': up.kata_pool_selector({})})
+        self.assertIn('reboots', self.stderr)
+
+    def test_a_stale_owned_selector_is_replaced_not_merged(self):
+        # A merge patch would keep matchLabels and AND it with the new
+        # expressions; the JSON patch replaces the whole selector.
+        fake = self.stuck_kata_config(owned=True)
+        fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec'] = {'kataConfigPoolSelector': {'matchLabels': {WORKER: ''}}}
+        code, _ = self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec']['kataConfigPoolSelector'],
+                         up.kata_pool_selector({}))
+        self.assertNotIn(KATA_LABEL, fake.find('nodes', 'master-0')['metadata']['labels'])
+
+    def test_a_failed_selector_patch_is_named(self):
+        fake = self.stuck_kata_config(owned=True)
+        fake.fail_kata_patch = 'Error from server (Forbidden): kataconfigs is forbidden'
+        with self.assertRaisesRegex(ValueError, 'Cannot change kataConfigPoolSelector of KataConfig cluster-kataconfig '
+                                                r'\(kubectl exit 1\): .*Forbidden'):
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+
+    def test_an_owned_kataconfig_with_the_selector_and_stuck_nodes_is_refused(self):
+        fake = self.stuck_kata_config(owned=True)
+        kata = fake.find(up.KATA_CONFIG, 'cluster-kataconfig')
+        kata['spec'] = {'kataConfigPoolSelector': up.kata_pool_selector({})}
+        kata['status'] = {'kataNodes': {'installed': ['worker-0'], 'failedToInstall': ['worker-1']},
+                          'conditions': [{'type': 'InProgress', 'status': 'False'}]}
+        installer = Installer()
+        with self.assertRaisesRegex(ValueError, r'failedToInstall: worker-1.*up created it.*--remove-operators.*'
+                                                r'Nothing was changed'):
+            self.main(['up', '--config', str(self.write())], fake, installer)
+        self.assertEqual([c[0] for c in installer.calls], ['plan'])
+        self.assertEqual(fake.mutations, [])
+
+    def test_the_six_node_beta_labels_only_workers(self):
+        fake = FakeCluster(nodes=SIX_NODES)
+        code, out = self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['sandbox']['runtimeClass'],
+                         'RuntimeClass kata present; installed on worker-0, worker-1, worker-2')
+        for i in range(3):
+            self.assertNotIn(KATA_LABEL, fake.find('nodes', 'control-plane-%d' % i)['metadata']['labels'])
+
+    def test_a_compact_cluster_gets_no_pool_selector(self):
+        # Every node is a control-plane node: the default selector would
+        # match none; the operator uses the master pool there.
+        fake = FakeCluster(nodes=COMPACT_NODES)
+        code, out = self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(code, 0)
+        self.assertNotIn('kataConfigPoolSelector', fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec'])
+        report = json.loads(out)['sandbox']
+        self.assertIn('compact or single-node', report['poolSelector'])
+        self.assertEqual(report['runtimeClass'], 'RuntimeClass kata present; installed on master-0, master-1, master-2')
+
+    def test_a_selector_matching_no_worker_is_refused_before_any_change(self):
+        for nodes in (COMPACT_NODES, SIX_NODES):
+            with self.subTest(len(nodes)):
+                fake = FakeCluster(nodes=nodes)
+                path = str(self.write(operators={'sandbox': {'mode': 'kata', 'poolSelector': {
+                    'matchLabels': {'example.com/kata': 'true'}}}}))
+                with self.assertRaisesRegex(ValueError, 'matches no worker node.*operators.sandbox.poolSelector'):
+                    self.main(['up', '--config', path], fake)
+                self.assertEqual(fake.mutations, [])
+
+    def test_a_foreign_kataconfig_with_stuck_nodes_is_refused_and_left_alone(self):
+        fake, installer = self.stuck_kata_config(owned=False), Installer()
+        with self.assertRaisesRegex(ValueError, r'up did not create it.*its owner sets spec.kataConfigPoolSelector'):
+            self.main(['up', '--config', str(self.write())], fake, installer)
+        self.assertEqual([c[0] for c in installer.calls], ['plan'])
+        # Refused before the Pipelines Subscription (absent here) or any
+        # other change: "Nothing was changed" holds.
+        self.assertEqual(fake.mutations, [])
+
+    def test_a_rollout_in_progress_is_waited_for_not_refused(self):
+        fake = self.stuck_kata_config(owned=True)
+        fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec'] = {'kataConfigPoolSelector': up.kata_pool_selector({})}
+        fake.progress()
+        kata = fake.find(up.KATA_CONFIG, 'cluster-kataconfig')
+        kata['status']['kataNodes'] = {'installed': ['worker-0'], 'waitingToInstall': ['worker-1']}
+        kata['status']['conditions'] = [{'type': 'InProgress', 'status': 'True'}]
+        with self.assertRaisesRegex(ValueError, r'Timed out after 3600 s waiting for the kata runtime.*nodes without the '
+                                                r'runtime yet: worker-1 \(installed: worker-0\)'):
+            self.main(['up', '--config', str(self.write())], fake)
+
+    def test_a_selector_that_labels_control_plane_nodes_fails_fast(self):
+        fake = FakeCluster()
+        path = str(self.write(operators={'sandbox': {'mode': 'kata', 'poolSelector': {
+            'matchExpressions': [{'key': WORKER, 'operator': 'Exists'}]}}}))
+        with self.assertRaisesRegex(ValueError, 'waitingToInstall: master-0.*up created it'):
+            self.main(['up', '--config', path], fake)
+        self.assertLess(fake.now, up.KATA_STUCK_SECONDS + 3 * up.POLL_SECONDS, 'refused after the grace, not kataSeconds')
+
+    def test_any_node_left_failed_after_the_rollout_fails_fast(self):
+        fake = FakeCluster()
+        fake.progress()
+        original = fake.progress
+
+        def progress():
+            original()
+            kata = fake.find(up.KATA_CONFIG, 'cluster-kataconfig')
+            if kata and kata.get('status'):
+                kata['status']['kataNodes'] = {'installed': ['worker-0'], 'failedToInstall': ['worker-1']}
+        fake.progress = progress
+        with self.assertRaisesRegex(ValueError, 'failedToInstall: worker-1'):
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertLess(fake.now, up.KATA_STUCK_SECONDS + 3 * up.POLL_SECONDS)
 
     def test_rerun_is_idempotent_and_never_adopts(self):
         fake, installer = FakeCluster(), Installer()
@@ -857,7 +1148,8 @@ class StatusTests(Base):
         self.record()
         fake = installed_cluster()
         add_workloads(fake)
-        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata',
+                  'scheduling': {'nodeSelector': {KATA_LABEL: ''}}})
         fake.add(route('console', 'ai-sdlc-runtime', 'console.apps.example', 'ai-sdlc-flow-console'),
                  resource='routes.route.openshift.io')
         fake.add(route('rest-villains', 'ai-sdlc-production', 'villains.apps.example', 'rest-villains', part_of=True),
@@ -879,6 +1171,35 @@ class StatusTests(Base):
         self.assertEqual(report['production'], {'exposure': 'route', 'routes': [
             {'name': 'rest-villains', 'url': 'https://villains.apps.example/'}]})
         self.assertTrue(report['imageRegistry']['disableRedirect'])
+
+    def test_status_reports_nodes_waiting_to_install_kata(self):
+        self.record()
+        fake = installed_cluster()
+        add_workloads(fake)
+        fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec'] = {}
+        code, report = self.status(fake)
+        self.assertEqual(code, 1)
+        self.assertFalse(report['ready'])
+        kata = report['kata']
+        self.assertEqual((kata['installed'], kata['waitingToInstall'], kata['scheduledWithoutRuntime']),
+                         (['worker-0', 'worker-1'], ['master-0'], ['master-0']))
+        self.assertTrue(any('failed to find runtime handler kata' in p for p in kata['problems']))
+        # With the default selector, every scheduled node has the runtime.
+        fake = installed_cluster()
+        add_workloads(fake)
+        code, report = self.status(fake)
+        self.assertEqual((code, report['kata']['waitingToInstall'], report['kata']['problems']), (0, [], []))
+
+    def test_status_is_not_ready_when_kata_can_run_nowhere(self):
+        self.record()
+        fake = installed_cluster()
+        add_workloads(fake)
+        fake.progress()
+        fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['status']['kataNodes'] = {'installed': []}
+        fake.find('runtimeclasses.node.k8s.io', 'kata')['scheduling'] = {'nodeSelector': {'example.com/none': ''}}
+        code, report = self.status(fake)
+        self.assertEqual((code, report['ready']), (1, False))
+        self.assertEqual(report['kata']['problems'], ['no node has the kata runtime installed', 'RuntimeClass kata selects no node'])
 
     def test_a_connection_record_without_ready_workloads_is_not_ready(self):
         self.record()

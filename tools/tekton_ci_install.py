@@ -26,6 +26,7 @@ preflight prints the patch for the administrator. `plan --platform openshift`
 stays offline and also reports the OLM prerequisites (openshift_prerequisites)
 (docs/operations/openshift.md#tekton-ci-on-openshift).
 """
+import copy
 import hashlib
 import json
 import os
@@ -1090,6 +1091,14 @@ def storage_report(cache_storage_class, workspace_class, policy_digest):
 
 
 SANDBOXED_CONTAINERS_NAMESPACE = 'openshift-sandboxed-containers-operator'
+# The KataConfig's node pool (#1178): without a selector the operator labels
+# every worker for the kata RuntimeClass, including schedulable control-plane
+# nodes that also carry the worker role. Those stay in the master
+# MachineConfigPool, never install the runtime, and kata pods placed there
+# fail with "failed to find runtime handler kata".
+KATA_POOL_SELECTOR = {'matchExpressions': [
+    {'key': 'node-role.kubernetes.io/master', 'operator': 'DoesNotExist'},
+    {'key': 'node-role.kubernetes.io/control-plane', 'operator': 'DoesNotExist'}]}
 
 
 def openshift_prerequisites(runtime_class=None, config=None, kubeconfig=None, context=None):
@@ -1120,7 +1129,8 @@ def openshift_prerequisites(runtime_class=None, config=None, kubeconfig=None, co
                           'spec': {'targetNamespaces': [SANDBOXED_CONTAINERS_NAMESPACE]}},
                          subscription('sandboxed-containers-operator', SANDBOXED_CONTAINERS_NAMESPACE, 'stable'),
                          {'apiVersion': 'kataconfiguration.openshift.io/v1', 'kind': 'KataConfig',
-                          'metadata': {'name': 'cluster-kataconfig'}, 'spec': {}}]},
+                          'metadata': {'name': 'cluster-kataconfig'},
+                          'spec': {'kataConfigPoolSelector': copy.deepcopy(KATA_POOL_SELECTOR)}}]},
             'crunFallback': {'note': 'evaluation only: crun gives no kernel sandbox, candidate code then shares the node kernel. '
                                      + ('Named after --runtime-class, which the rendered admission policy admits.'
                                         if runtime_class != 'kata' else

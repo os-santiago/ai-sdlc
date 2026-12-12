@@ -156,6 +156,41 @@ func TestDependencyCacheRunState(t *testing.T) {
 	}
 }
 
+// Only a run whose task failed is retried (#1178); a vanished, timed out,
+// cancelled or refused run is not.
+func TestDependencyCacheRunRetryable(t *testing.T) {
+	name := "deps-cache-" + strings.Repeat("ab", 16) + "-0a1b2c"
+	for label, c := range map[string]struct {
+		status       int
+		cond, reason string
+		want         bool
+	}{
+		"task failed": {200, "False", "Failed", true},
+		"timeout":     {200, "False", "PipelineRunTimeout", false},
+		"cancelled":   {200, "False", "Cancelled", false},
+		"invalid":     {200, "False", "PipelineValidationFailed", false},
+		"no pipeline": {200, "False", "CouldntGetPipeline", false},
+		"running":     {200, "Unknown", "Running", false},
+		"succeeded":   {200, "True", "Succeeded", false},
+		"gone":        {404, "", "", false},
+		"error":       {500, "", "", false},
+	} {
+		client, stop := overlayClient(t, func(w http.ResponseWriter, r *http.Request) {
+			writeResource(w, c.status, map[string]any{"metadata": map[string]any{"name": name},
+				"status": map[string]any{"conditions": []any{map[string]any{"type": "Succeeded", "status": c.cond, "reason": c.reason}}}})
+		})
+		got := client.DependencyCacheRunRetryable(context.Background(), name)
+		stop()
+		if got != c.want {
+			t.Error(label, got)
+		}
+	}
+	var nilClient *Client
+	if nilClient.DependencyCacheRunRetryable(context.Background(), name) {
+		t.Fatal("nil client")
+	}
+}
+
 func TestDependencyCacheRunSourceClaimUsesTheWorkspaceStorageClass(t *testing.T) {
 	withCatalogOpenShift(t, false)
 	previous := tektontasks.WorkspaceStorageClass
