@@ -16,6 +16,8 @@ import yaml
 import install
 import tekton_ci_install as tekton
 
+GROUP_RESOURCE = 'groups.user.openshift.io'
+
 UID = '11111111-2222-3333-4444-555555555555'
 IMAGE = 'ghcr.io/tektoncd/pipeline/controller-' + 'a' * 32 + ':v9.9.9@sha256:' + 'b' * 64
 
@@ -1156,7 +1158,7 @@ class PrerequisiteTests(unittest.TestCase):
         def run(command, **kwargs):
             argv = [str(c) for c in command]
             commands.append(argv)
-            if 'whoami' in patches and ('whoami' in argv or 'groups.user.openshift.io' in argv):
+            if 'whoami' in patches and any(token in ('whoami', GROUP_RESOURCE) for token in argv):
                 return patches['whoami'](command, **kwargs)
             for key, output in run_outputs.items():
                 if key in ' '.join(argv):
