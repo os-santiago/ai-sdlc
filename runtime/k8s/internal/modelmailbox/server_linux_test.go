@@ -318,13 +318,23 @@ func TestEarlyResponseKeepsStatusAndExactBytes(t *testing.T) {
 func TestFailureAfterCommitAbortsTheBody(t *testing.T) {
 	for _, kind := range []string{"deadline", "mismatch", "status"} {
 		t.Run(kind, func(t *testing.T) {
-			s, dir, server := setupKeepaliveServer(t, 300*time.Millisecond, 50*time.Millisecond, 20*time.Millisecond)
+			// post returns when the committed headers arrive, so the
+			// exchange is already past the commit point: no sleep is
+			// needed before writing the response. A window well above
+			// that work keeps a loaded runner from firing the exchange
+			// deadline while the response is still being published;
+			// cleanup would then run before the publication lands and
+			// orphan the response file.
+			wait := 2 * time.Second
+			if kind == "deadline" {
+				wait = time.Second // the deadline itself ends this exchange
+			}
+			s, dir, server := setupKeepaliveServer(t, wait, 50*time.Millisecond, 20*time.Millisecond)
 			r, _ := post(t, server)
 			request := awaitRequest(t, s)
 			if r.StatusCode != 200 {
 				t.Fatal("headers not committed", r.StatusCode)
 			}
-			time.Sleep(100 * time.Millisecond)
 			response := testResponse(request)
 			switch kind {
 			case "mismatch":

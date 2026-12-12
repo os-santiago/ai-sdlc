@@ -369,7 +369,12 @@ func TestServerDeliversEveryAnswerWithoutASurface(t *testing.T) {
 // body is cut off like every other post-commit failure.
 func TestWithheldProposalAfterCommitAbortsTheBody(t *testing.T) {
 	s, dir := newTestStore(t)
-	handler, err := NewServer(s, testIdentity, 300*time.Millisecond)
+	// post returns when the committed headers arrive, so the exchange is
+	// already past the commit point when the answer is published. A window
+	// well above that work keeps a loaded runner from firing the exchange
+	// deadline mid-publication, which would orphan the response file after
+	// cleanup runs.
+	handler, err := NewServer(s, testIdentity, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +389,6 @@ func TestWithheldProposalAfterCommitAbortsTheBody(t *testing.T) {
 	if r.StatusCode != 200 {
 		t.Fatal("headers not committed", r.StatusCode)
 	}
-	time.Sleep(100 * time.Millisecond)
 	response := testResponse(request)
 	response.Payload = answer(`{"role":"assistant","tool_calls":[` + proposedCall("mcp_validate") + `]}`)
 	if err := s.WriteResponse(testIdentity, response); err != nil {
