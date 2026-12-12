@@ -30,6 +30,12 @@ const installerSA = "system:serviceaccount:ai-sdlc-system:ai-sdlc-installer"
 // (tools/test_openshift_up_install.py keeps it equal to helm template).
 const installerChartRBAC = "testdata/openshift-installer-chart-rbac.yaml"
 
+// Every Role and binding the installer applies outside the chart on
+// OpenShift: the vulnerability intake's (tools/test_openshift_up_install.py
+// keeps it equal to its rendering and proves no other installer applies
+// RBAC).
+const installerAppliedRBAC = "testdata/openshift-installer-applied-rbac.yaml"
+
 func namespaceObject(labels, annotations map[string]any) map[string]any {
 	meta := map[string]any{"name": "ai-sdlc-verifiers"}
 	if labels != nil {
@@ -223,6 +229,15 @@ func TestInstallerGuardsAdmitTheChartRBAC(t *testing.T) {
 	if len(documents) < 20 {
 		t.Fatal("the chart RBAC fixture is missing objects", len(documents))
 	}
+	applied := loadDocuments(t, installerAppliedRBAC)
+	kinds := map[string]bool{}
+	for _, doc := range applied {
+		kinds[doc["kind"].(string)] = true
+	}
+	if !kinds["Role"] || !kinds["RoleBinding"] {
+		t.Fatal("the installer-applied RBAC fixture is missing the vulnerability intake's Role and RoleBinding", kinds)
+	}
+	documents = append(documents, applied...)
 	// The guard that must match each kind: an unmatched guard proves nothing.
 	owner := map[string]string{"Role": "ai-sdlc-installer-guard-role-rules", "ClusterRole": "ai-sdlc-installer-guard-role-rules",
 		"RoleBinding": "ai-sdlc-installer-guard-role-references", "ClusterRoleBinding": "ai-sdlc-installer-guard-role-references",
@@ -262,7 +277,9 @@ func TestInstallerGuardRefusesBindingsOfRolesTheChartDoesNotRender(t *testing.T)
 		if object["kind"] == "ClusterRoleBinding" {
 			resource = "clusterrolebindings"
 		}
-		return verdict(t, guard, admission{operation: operation, resource: resource, username: user, object: object, oldObject: object})
+		namespace, _ := object["metadata"].(map[string]any)["namespace"].(string)
+		return verdict(t, guard, admission{operation: operation, resource: resource, username: user, namespace: namespace,
+			object: object, oldObject: object})
 	}
 	for _, operation := range []string{"CREATE", "UPDATE"} {
 		for _, refused := range []map[string]any{
@@ -281,6 +298,15 @@ func TestInstallerGuardRefusesBindingsOfRolesTheChartDoesNotRender(t *testing.T)
 			binding("ClusterRoleBinding", "", "ClusterRole", "system:openshift:scc:nonroot-v2"),
 			binding("RoleBinding", "ai-sdlc-ci", "ClusterRole", "ai-sdlc-ci-cache-sealer"),
 			binding("RoleBinding", "ai-sdlc-ci", "ClusterRole", "execution-controller"),
+			// A Role the installer applies, but in another namespace than its own.
+			binding("RoleBinding", "ai-sdlc-ci", "Role", "execution-controller"),
+			binding("RoleBinding", "ai-sdlc-runtime", "Role", "verification-controller"),
+			binding("RoleBinding", "ai-sdlc-ci", "Role", "vulnerability-intake-scheduler"),
+			binding("RoleBinding", "ai-sdlc-production", "Role", "vulnerability-intake-scheduler"),
+			binding("RoleBinding", "ai-sdlc-vuln-intake", "Role", "execution-controller"),
+			// Production's Role, but in an installation namespace.
+			binding("RoleBinding", "ai-sdlc-runtime", "Role", "ai-sdlc-delivery-controller"),
+			binding("RoleBinding", "ai-sdlc-vuln-intake", "Role", "ai-sdlc-delivery-controller"),
 		} {
 			if got := check(installerSA, operation, refused); got != "deny" {
 				t.Fatal("the installer may bind", refused["kind"], refused["roleRef"], operation, got)
@@ -288,6 +314,10 @@ func TestInstallerGuardRefusesBindingsOfRolesTheChartDoesNotRender(t *testing.T)
 		}
 		for _, admitted := range []map[string]any{
 			binding("RoleBinding", "ai-sdlc-executors", "Role", "execution-controller"),
+			binding("RoleBinding", "ai-sdlc-ci", "Role", "ai-sdlc-delivery-controller"),
+			binding("RoleBinding", "ai-sdlc-production", "Role", "ai-sdlc-delivery-controller"),
+			binding("RoleBinding", "shop-production", "Role", "ai-sdlc-delivery-controller"),
+			binding("RoleBinding", "ai-sdlc-vuln-intake", "Role", "vulnerability-intake-scheduler"),
 			binding("RoleBinding", "ai-sdlc-production", "ClusterRole", "system:image-builder"),
 			binding("RoleBinding", "ai-sdlc-runtime", "ClusterRole", "system:openshift:scc:nonroot-v2"),
 			binding("ClusterRoleBinding", "", "ClusterRole", "ai-sdlc-sandbox-runtime-class"),
@@ -356,6 +386,8 @@ func TestInstallerGuardRefusesDangerousRoleRules(t *testing.T) {
 		rule(core, list("*"), list("get")),
 		rule(list("*"), list("configmaps"), list("get")),
 		rule(core, list("pods/*"), list("get")),
+		rule(core, list("*/exec"), list("create")),
+		rule(list("apps"), list("*/scale"), list("patch")),
 	}
 	for _, kind := range []string{"Role", "ClusterRole"} {
 		for _, operation := range []string{"CREATE", "UPDATE"} {

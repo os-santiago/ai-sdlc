@@ -3293,6 +3293,57 @@ class ProcessGroupTests(unittest.TestCase):
         # A child without members left: the SIGTERM finds no group, quietly.
         self.assertEqual(up.run_process_group([sys.executable, '-c', 'pass']).returncode, 0)
 
+    def test_a_normal_return_kills_what_ignores_sigterm(self):
+        import sys
+        import time as clock
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'grandchild'
+            # The grandchild ignores SIGTERM (as a stuck helm might); the
+            # child waits until it has set that up, then exits 0.
+            script = ('import subprocess, sys, time\n'
+                      'g = subprocess.Popen([sys.executable, "-c", "import signal, sys, time; '
+                      'signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"], '
+                      'stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n'
+                      'g.stdout.readline()\n'
+                      'open(sys.argv[1], "w").write(str(g.pid))\n')
+            with patch.object(up, 'GROUP_STOP_SECONDS', 0.5):
+                started = clock.monotonic()
+                result = up.run_process_group([sys.executable, '-c', script, str(marker)], capture=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertLess(clock.monotonic() - started, 9)
+            self.assertTrue(gone(int(marker.read_text()), clock), 'the grandchild outlived the grace period')
+
+    def test_a_leftover_group_id_another_user_holds_is_left_alone(self):
+        import signal
+        sent = []
+
+        def killpg(group, number):
+            sent.append(number)
+            raise PermissionError()
+
+        # Once the leader is reaped its group id may be reused: kill says EPERM.
+        with patch.object(up.os, 'killpg', killpg):
+            up.stop_leftover_group(4242, grace=0.2)
+        self.assertEqual(sent, [signal.SIGTERM])
+        # The group survives SIGTERM, then the probe meets another user's
+        # group: nothing is killed.
+        sent.clear()
+
+        def survives_then_reused(group, number):
+            sent.append(number)
+            if number == 0:
+                raise PermissionError()
+
+        with patch.object(up.os, 'killpg', survives_then_reused):
+            up.stop_leftover_group(4242, grace=0.2)
+        self.assertEqual(sent, [signal.SIGTERM, 0])
+        # The group outlives the grace period: SIGKILL follows.
+        sent.clear()
+        with patch.object(up.os, 'killpg', lambda group, number: sent.append(number)):
+            up.stop_leftover_group(4242, grace=0.2)
+        self.assertEqual((sent[0], sent[-1]), (signal.SIGTERM, signal.SIGKILL))
+        self.assertTrue(set(sent[1:-1]) <= {0})
+
     def test_an_interrupted_run_stops_the_grandchildren(self):
         import signal
         import sys
@@ -3583,17 +3634,65 @@ class InstallerClusterRoleTests(unittest.TestCase):
                     documents.add(json.dumps(doc, indent=2, sort_keys=True))
         return documents
 
-    def test_the_role_reference_allowlist_is_what_the_chart_binds(self):
+    INSTALLER_RBAC_FIXTURE = install.ROOT / 'runtime/k8s/internal/tektontasks/testdata/openshift-installer-applied-rbac.yaml'
+    RBAC_KINDS = ('Role', 'ClusterRole', 'RoleBinding', 'ClusterRoleBinding')
+
+    def installer_applied_rbac(self):
+        """Every Role, ClusterRole and binding the installer applies outside
+        the chart on OpenShift, as the Go CEL test's fixture text: the
+        vulnerability intake's (install.vulnerabilityIntake), as
+        vulnerability_intake_install.install applies it (ownership metadata
+        aside). test_only_the_known_installers_apply_rbac keeps this the
+        complete set."""
+        import yaml
+        import vulnerability_intake_install as intake
+        text = intake.render('os-santiago/example', intake_login='intake-bot', platform='openshift')
+        return {json.dumps(doc, indent=2, sort_keys=True)
+                for doc in yaml.safe_load_all(text) if doc and doc['kind'] in self.RBAC_KINDS}
+
+    def test_only_the_known_installers_apply_rbac(self):
+        """The installer applies RBAC outside the chart only through the
+        vulnerability intake: no other installer module names an RBAC kind
+        and no other committed manifest outside the chart holds one, and
+        the Tekton CI catalog (committed and as OpenShift renders it)
+        carries none and refuses one."""
+        import re
+        import tekton_ci_install
+        kinds = re.compile(r"""['"](Cluster)?Role(Binding)?['"]|^kind: (Cluster)?Role(Binding)?$""", re.M)
+        tools = install.ROOT / 'tools'
+        modules = sorted(p.name for p in list(tools.glob('*_install.py')) + [tools / 'install.py']
+                         if not p.name.startswith('test_') and kinds.search(p.read_text()))
+        self.assertEqual(modules, ['tekton_ci_install.py', 'vulnerability_intake_install.py'])
+        deploy = install.ROOT / 'runtime/k8s/deploy'
+        manifests = sorted(str(p.relative_to(deploy)) for p in deploy.rglob('*.yaml')
+                           if 'helm' not in p.relative_to(deploy).parts and kinds.search(p.read_text()))
+        self.assertEqual(manifests, ['vulnerability-intake/serviceaccounts.yaml'])
+        for platform in ('kind', 'openshift'):
+            files, _ = tekton_ci_install.ci_manifests(platform)
+            self.assertTrue(files)
+            for name, data in files.items():
+                self.assertIsNone(kinds.search(data.decode('utf-8')), (platform, name))
+        with self.assertRaisesRegex(ValueError, 'must not grant API access'):
+            tekton_ci_install.desired_ci([{'apiVersion': 'rbac.authorization.k8s.io/v1', 'kind': 'RoleBinding',
+                                           'metadata': {'name': 'x', 'namespace': tekton_ci_install.CI_NAMESPACE}}], 'uid')
+
+    def test_the_role_reference_allowlist_is_what_the_installer_binds(self):
         """The role-references guard's allowlist is exactly the roles the
-        chart's bindings name (all supported option combinations); none of
-        them is the installer's own, cluster-admin, admin or edit. The Go CEL
-        test evaluates the guards against every rendered RBAC object
-        (CHART_RBAC_FIXTURE, kept equal to the rendering here)."""
+        chart's bindings (all supported option combinations) and the
+        installer-applied bindings name, each Role with its namespace
+        (production's as PRODUCTION_ROLES); none of them is the installer's
+        own, cluster-admin, admin or edit, and the installer holds every
+        rule of the installer-applied Roles where it creates them. The Go
+        CEL test evaluates the guards against every rendered and applied
+        RBAC object (CHART_RBAC_FIXTURE and INSTALLER_RBAC_FIXTURE, kept
+        equal to the renderings here)."""
         identity = up.installer_identity
         self.assertIn(identity.PUSHER_REQUEST, identity.CI_SECRETS)
         roles, cluster_roles, platform = set(), set(), set()
         documents = self.chart_guarded_objects()
-        for text in documents:
+        applied = self.installer_applied_rbac()
+        production = {'ai-sdlc-production', 'shop-production'}
+        for text in sorted(documents) + sorted(applied):
             doc = json.loads(text)
             if doc['kind'] == 'Secret':
                 # Only the pusher's token request; the token controller fills it.
@@ -3602,6 +3701,9 @@ class InstallerClusterRoleTests(unittest.TestCase):
                 self.assertNotIn('data', doc)
                 self.assertNotIn('stringData', doc)
                 continue
+            if doc['kind'] == 'Role' and text in applied:
+                for rule in doc['rules']:
+                    self.assertTrue(identity.covers_rule(rule, doc['metadata']['namespace']), rule)
             if doc['kind'] not in ('RoleBinding', 'ClusterRoleBinding'):
                 continue
             ref = doc['roleRef']
@@ -3609,21 +3711,31 @@ class InstallerClusterRoleTests(unittest.TestCase):
                 self.assertEqual(ref['kind'], 'ClusterRole')
                 cluster_roles.add(ref['name'])
             elif ref['kind'] == 'Role':
-                roles.add(ref['name'])
+                namespace = doc['metadata']['namespace']
+                roles.add(('PRODUCTION' if namespace in production else namespace, ref['name']))
             else:
                 platform.add(ref['name'])
-        self.assertEqual(roles, set(identity.CHART_ROLES))
+        self.assertIn((identity.VULNERABILITY_INTAKE_NAMESPACE, 'vulnerability-intake-scheduler'), roles)
+        self.assertEqual(roles, set(identity.ROLE_REFERENCES) | {('PRODUCTION', r) for r in identity.PRODUCTION_ROLES})
+        self.assertEqual(len(identity.ROLE_REFERENCES), len(set(identity.ROLE_REFERENCES)))
+        for namespace, _ in identity.ROLE_REFERENCES:
+            self.assertIn(namespace, identity.INSTALLATION_NAMESPACES)
         self.assertEqual(cluster_roles, set(identity.CLUSTER_ROLES))
         self.assertEqual(platform, set(identity.BIND_CLUSTER_ROLES))
-        for name in identity.CHART_ROLES + identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES:
+        names = tuple(r for _, r in identity.ROLE_REFERENCES) + identity.PRODUCTION_ROLES
+        for name in names + identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES:
             self.assertFalse(name.startswith(identity.NAME), name)
             self.assertNotIn(name, ('cluster-admin', 'admin', 'edit', 'view'))
         expression = identity.ROLE_REFERENCE_EXPRESSION
-        for name in identity.CHART_ROLES + identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES:
+        for namespace, name in identity.ROLE_REFERENCES:
+            self.assertIn("'" + namespace + '/' + name + "'", expression)
+        for name in identity.PRODUCTION_ROLES + identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES:
             self.assertIn("'" + name + "'", expression)
         self.assertNotIn("'" + identity.NAME + "'", expression)
         self.assertEqual(self.CHART_RBAC_FIXTURE.read_text(), ''.join('---\n' + text + '\n' for text in sorted(documents)),
                          'regenerate the fixture from chart_guarded_objects()')
+        self.assertEqual(self.INSTALLER_RBAC_FIXTURE.read_text(), ''.join('---\n' + text + '\n' for text in sorted(applied)),
+                         'regenerate the fixture from installer_applied_rbac()')
 
     def test_the_guard_policies_close_the_delegation_paths(self):
         """The third audit's path: bind what the installer holds to another
@@ -3820,7 +3932,8 @@ class InstallerClusterRoleTests(unittest.TestCase):
                     ref = item['roleRef']['name']
                     if ref in bootstrap:
                         # The delegation path: the installer's own ClusterRoles.
-                        self.assertNotIn(ref, identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES + identity.CHART_ROLES)
+                        self.assertNotIn(ref, identity.CLUSTER_ROLES + identity.BIND_CLUSTER_ROLES + identity.PRODUCTION_ROLES
+                                         + tuple(r for _, r in identity.ROLE_REFERENCES))
                         self.assertEqual(item['subjects'][0]['kind'], 'ServiceAccount')
                     else:
                         self.assertTrue(identity.covers(rbac, 'clusterroles', 'bind', name=ref, namespace=namespace))
@@ -3855,6 +3968,8 @@ class InstallerClusterRoleTests(unittest.TestCase):
         text = (install.ROOT / 'docs/operations/openshift.md').read_text()
         for row in up.installer_identity.rules_table():
             self.assertIn(row, text)
+        # The residual paths, as the plan prints them (escalationNote).
+        self.assertIn('**Residual escalation paths.** ' + up.installer_identity.ESCALATION_NOTE + '\n', text)
         self.assertIn('State: unit-tested only', text)
 
 

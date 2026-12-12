@@ -2123,11 +2123,33 @@ def run_process_group(argv, capture=False, **kwargs):
         raise
     # The child is done; a member it left behind (a detached helm or kubectl
     # that kept the installer's kubeconfig) stops too. None left: nothing to do.
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+    stop_leftover_group(process.pid)
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+
+def stop_leftover_group(group, grace=None):
+    """SIGTERM to the members a reaped child left in its process group, and
+    SIGKILL to those still there after the grace period, as
+    stop_process_group does. With the leader reaped the group id is no
+    longer held by a process of ours: once the group is gone it may name
+    another user's group, which kill refuses (PermissionError); either way
+    nothing of ours is left to stop."""
+    grace = GROUP_STOP_SECONDS if grace is None else grace
+    try:
+        os.killpg(group, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(group, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def stop_process_group(process, grace=None):

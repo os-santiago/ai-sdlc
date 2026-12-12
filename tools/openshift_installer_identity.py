@@ -32,7 +32,7 @@ accepts them without escalate, and bind only on the platform ClusterRoles
 the chart binds (BIND_CLUSTER_ROLES) and only inside those namespaces.
 Admin-owned guard policies (GUARDS), matched only for its user name, deny it
 the namespace security keys and the delegation of what it holds to another
-identity (bindings of roles the chart does not bind, roles with RBAC,
+identity (bindings of roles it does not apply in that namespace, roles with RBAC,
 namespace, admission, Secret or token rights, token Secrets but the
 pusher's). The residual paths a stolen token still has are ESCALATION_NOTE
 (docs/operations/openshift.md#installer-service-account).
@@ -75,6 +75,7 @@ RUNTIME_NAMESPACE = 'ai-sdlc-runtime'
 CI_NAMESPACE = 'ai-sdlc-ci'
 DEPENDENCIES_NAMESPACE = 'ai-sdlc-dependencies'
 NETWORK_PROBE_NAMESPACE = 'ai-sdlc-netcheck'
+VULNERABILITY_INTAKE_NAMESPACE = 'ai-sdlc-vuln-intake'
 DEFAULT_PRODUCTION_NAMESPACE = 'ai-sdlc-production'
 # The chart's namespaces: Helm adopts them only with its release metadata.
 HELM_NAMESPACES = ('ai-sdlc-executors', 'ai-sdlc-verifiers', 'ai-sdlc-reviewers', DEPENDENCIES_NAMESPACE)
@@ -82,7 +83,7 @@ HELM_NAMESPACES = ('ai-sdlc-executors', 'ai-sdlc-verifiers', 'ai-sdlc-reviewers'
 # bootstrap tier creates them (prepared_namespaces), the installer holds no
 # namespace create, and down deletes them as before (installation-owned).
 INSTALLATION_NAMESPACES = (RUNTIME_NAMESPACE, CI_NAMESPACE) + HELM_NAMESPACES + (
-    'ai-sdlc-vuln-intake', NETWORK_PROBE_NAMESPACE)
+    VULNERABILITY_INTAKE_NAMESPACE, NETWORK_PROBE_NAMESPACE)
 PREPARED_ANNOTATION = 'ai-sdlc.io/prepared-by'
 PREPARED_BY = 'openshift-up'
 
@@ -263,17 +264,34 @@ BROAD_GROUPS = ('system:authenticated', 'system:authenticated:oauth', 'system:un
                 'system:serviceaccounts')
 BROAD_USERS = ('system:anonymous',)
 # The only roles an installer binding may name (the role-references guard):
-# the Roles and ClusterRoles the chart renders and binds, and the platform
-# ClusterRoles it binds in its namespaces (BIND_CLUSTER_ROLES). Never
-# ClusterRole ai-sdlc-installer or ai-sdlc-installer-namespaced, cluster-admin,
-# admin, edit or any other: the installer could otherwise bind what it holds to
-# another service account, mint that account's token, and act as an identity
-# no guard matches. InstallerClusterRoleTests keeps CHART_ROLES equal to the
-# Roles the chart's RoleBindings name, and CLUSTER_ROLES to the ClusterRoles
-# its ClusterRoleBindings name, across the supported option combinations.
-CHART_ROLES = ('ai-sdlc-ci-cache-sealer', 'ai-sdlc-ci-overlay-sealer', 'ai-sdlc-delivery-controller',
-               'ai-sdlc-flow-console-viewer', 'ai-sdlc-generator-tools', 'ai-sdlc-verification-controller',
-               'execution-controller', 'review-controller', 'verification-controller')
+# the Roles a RoleBinding the installer applies names, each in its
+# namespace; the ClusterRoles the chart renders and binds cluster-wide; and
+# the platform ClusterRoles the chart binds in its namespaces
+# (BIND_CLUSTER_ROLES). Never ClusterRole ai-sdlc-installer or
+# ai-sdlc-installer-namespaced, cluster-admin, admin, edit or any other role,
+# and never a Role of another namespace: the installer could otherwise bind
+# what it holds to another service account, mint that account's token, and
+# act as an identity no guard matches. The Roles are (namespace, name): the
+# chart's in its render namespaces, and those the installer applies outside
+# the chart (the vulnerability intake's scheduler, install.vulnerabilityIntake;
+# the Tekton CI catalog refuses RBAC kinds). The production namespace is
+# configurable, so PRODUCTION_ROLES are admitted in any namespace outside the
+# installation's: RBAC binds the installer in production alone among those
+# (bound_namespaces), so nowhere else can it create a RoleBinding.
+# InstallerClusterRoleTests keeps ROLE_REFERENCES and PRODUCTION_ROLES equal
+# to the Roles the chart's and the installer-applied RoleBindings name, and
+# CLUSTER_ROLES to the ClusterRoles the chart's ClusterRoleBindings name,
+# across the supported option combinations.
+ROLE_REFERENCES = (
+    (RUNTIME_NAMESPACE, 'ai-sdlc-flow-console-viewer'),
+    (CI_NAMESPACE, 'ai-sdlc-ci-cache-sealer'), (CI_NAMESPACE, 'ai-sdlc-ci-overlay-sealer'),
+    (CI_NAMESPACE, 'ai-sdlc-delivery-controller'), (CI_NAMESPACE, 'ai-sdlc-generator-tools'),
+    (CI_NAMESPACE, 'ai-sdlc-verification-controller'),
+    ('ai-sdlc-executors', 'execution-controller'), ('ai-sdlc-reviewers', 'review-controller'),
+    ('ai-sdlc-verifiers', 'ai-sdlc-ci-cache-sealer'), ('ai-sdlc-verifiers', 'ai-sdlc-ci-overlay-sealer'),
+    ('ai-sdlc-verifiers', 'verification-controller'),
+    (VULNERABILITY_INTAKE_NAMESPACE, 'vulnerability-intake-scheduler'))
+PRODUCTION_ROLES = ('ai-sdlc-delivery-controller',)
 # What no Role or ClusterRole the installer creates or changes may grant (the
 # role-rules guard), as (apiGroups, resources or None for every resource of
 # the groups, verbs or None for every verb, why). A resource also stands for
@@ -357,9 +375,11 @@ REFUSED_CLUSTER_EXPRESSION = ("object.kind != 'ClusterRole' || !has(object.rules
                               % _grants('r', REFUSED_CLUSTER_GRANTS))
 ROLE_REFERENCE_EXPRESSION = (
     "(object.kind == 'ClusterRoleBinding' && object.roleRef.kind == 'ClusterRole' && object.roleRef.name in %s)"
-    " || (object.kind == 'RoleBinding' && ((object.roleRef.kind == 'Role' && object.roleRef.name in %s)"
+    " || (object.kind == 'RoleBinding' && ((object.roleRef.kind == 'Role' && ((request.namespace + '/'"
+    " + object.roleRef.name) in %s || (!(request.namespace in %s) && object.roleRef.name in %s)))"
     " || (object.roleRef.kind == 'ClusterRole' && object.roleRef.name in %s)))"
-    % (_quoted(CLUSTER_ROLES), _quoted(CHART_ROLES), _quoted(BIND_CLUSTER_ROLES)))
+    % (_quoted(CLUSTER_ROLES), _quoted(namespace + '/' + name for namespace, name in ROLE_REFERENCES),
+       _quoted(INSTALLATION_NAMESPACES), _quoted(PRODUCTION_ROLES), _quoted(BIND_CLUSTER_ROLES)))
 PUSHER_REQUEST_EXPRESSION = (
     "!has(object.type) || object.type != '%(type)s' || (request.namespace == '%(namespace)s'"
     " && object.metadata.name == '%(name)s' && has(object.metadata.annotations)"
@@ -401,7 +421,7 @@ GUARDS = {
     'role-references': (
         (((RBAC,), ('rolebindings', 'clusterrolebindings'), ('CREATE', 'UPDATE')),),
         ((ROLE_REFERENCE_EXPRESSION,
-          'the installer may bind only the chart\'s roles and ' + ', '.join(BIND_CLUSTER_ROLES)
+          'the installer may bind only the roles it applies, each in its namespace, and ' + ', '.join(BIND_CLUSTER_ROLES)
           + ' (never its own ClusterRoles, cluster-admin, admin, edit or any other role)'),)),
     'role-rules': (
         (((RBAC,), ('roles', 'clusterroles'), ('CREATE', 'UPDATE')),),
@@ -488,34 +508,42 @@ def guard_checks():
 
 
 ESCALATION_NOTE = (
-    'The installer holds no escalate, no wildcard and no namespace create. It creates the chart\'s Roles and '
-    'ClusterRoles only because it already holds every rule they grant, in the same scope, and binds without '
+    'The installer holds no escalate, no wildcard and no namespace create. It creates the Roles and ClusterRoles '
+    'it applies (the chart\'s, and the vulnerability intake scheduler\'s Role) only because it already holds every rule they grant, in the same scope, and binds without '
     'holding the rules only the platform ClusterRoles ' + ', '.join(BIND_CLUSTER_ROLES) + ', and only inside the '
     'installation\'s namespaces. The bootstrap tier applies the TektonConfig patch and the verifier namespace\'s '
     'MCS level, and its guard policies (' + ', '.join(GUARD_POLICIES) + ') deny the installer any change of the '
     'SCC, Pipelines SCC, node selector and Pod Security keys of a namespace, any binding of '
-    + ', '.join(BROAD_GROUPS + BROAD_USERS) + ', any aggregated ClusterRole, any binding of a role the chart '
-    'does not bind (its own ClusterRoles ' + NAME + ' and ' + NAMESPACED_ROLE + ', cluster-admin, admin, edit and '
-    'every other role), any Role or ClusterRole that grants wildcards, namespace, RBAC, admission policy or '
+    + ', '.join(BROAD_GROUPS + BROAD_USERS) + ', any aggregated ClusterRole, any binding of a role it does not '
+    'apply (its own ClusterRoles ' + NAME + ' and ' + NAMESPACED_ROLE + ', cluster-admin, admin, edit and '
+    'every other role) or of a Role outside the namespace it applies that Role in, any Role or ClusterRole that grants wildcards, namespace, RBAC, admission policy or '
     'PersistentVolume changes, Secrets, service account tokens or impersonation (beyond the chart\'s sealer '
     'rule) or command execution cluster-wide, and any service account token Secret but ' + CI_NAMESPACE + '/'
     + PUSHER_REQUEST + ' of ' + DELIVERY_PUSHER + '. So it cannot hand what it holds to another '
-    'identity that no guard matches: a role it binds to another subject is a chart role (whose rules it can '
-    'only change within what it holds and those guards allow) or a platform role above. What a holder of its '
+    'identity that no guard matches: a role it binds to another subject is one it applies, the chart\'s or the vulnerability intake '
+    'scheduler\'s (whose rules it can only change within what it holds and those guards allow) or a platform role above. What a holder of its '
     'token can still do, by design: run commands in and read the logs of any pod of the installation\'s '
     'namespaces and production (pods/exec), including the database and the controllers, and so act with their '
     'mounted credentials and their service accounts\' rights; create pods there, directly or through a '
     'Deployment, Job, CronJob, TaskRun or PipelineRun, that run as any service account of those namespaces: the '
-    'chart\'s, default with the nonroot-v2 SCC it binds, or the pipeline service account OpenShift Pipelines '
-    'creates in ai-sdlc-ci with its pipelines-scc (non-root, SETFCAP) and whatever namespace role OpenShift '
-    'Pipelines grants it there; exempt from the Tekton CI admission policies (--admin-user), create TaskRuns, '
+    'chart\'s, default with the nonroot-v2 SCC it binds, or the pipeline service account. OpenShift Pipelines '
+    'creates pipeline in every namespace it does not exclude, the installation\'s and production included, '
+    'with the pipelines-scc (non-root, SETFCAP) and a RoleBinding of ClusterRole edit; so through pods that run '
+    'as pipeline a holder reaches edit in each of those namespaces: every Secret there (not only the named ones '
+    'below), the token Secret of any of their service accounts (a request of pipeline, which the '
+    + GUARD_PREFIX + 'service-account-tokens guard, matched only for the installer, never sees), the '
+    'impersonation of their service accounts, and every namespaced write edit grants. That stays inside those '
+    'namespaces: edit grants no RBAC, and nothing grants cluster-wide RBAC. An administrator can close it with '
+    'the TektonConfig parameter createRbacResource set to false, which stops those RoleBindings in every '
+    'namespace of the cluster (ai-sdlc\'s PipelineRuns name their own service accounts, but other PipelineRuns '
+    'of the cluster that rely on pipeline lose its rights), so up does not set it. Also: exempt from the Tekton CI admission policies (--admin-user), create TaskRuns, '
     'PipelineRuns and pods in ai-sdlc-ci with any step image and seal or overwrite the dependency caches the '
     'verifiers read (dependency cache poisoning); read and replace every Secret of ai-sdlc-runtime (Helm\'s '
-    'release storage), and the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token '
+    'release storage), and as itself the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token '
     'of ' + DELIVERY_PUSHER + ' (push to production\'s image streams); patch any PersistentVolume (the chart\'s '
     'sealer ClusterRoles grant it), which could rebind another workload\'s volume into an installation '
     'namespace; list every pod and node of the cluster, and so read every pod\'s inline environment values; bind '
-    'the chart\'s roles and ' + ', '.join(BIND_CLUSTER_ROLES) + ' to any other named user, group or service '
+    'the roles it applies and ' + ', '.join(BIND_CLUSTER_ROLES) + ' to any other named user, group or service '
     'account, after changing those roles within the limits above; and create a ValidatingAdmissionPolicy and '
     'binding, or rewrite one of the chart\'s, that denies requests cluster-wide with failurePolicy Fail (an '
     'availability risk, not an escalation: admission policies never apply to admission policies, so an '
