@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	core "k8s.io/api/core/v1"
 	protocol "k8s.io/apimachinery/pkg/util/remotecommand"
 )
 
@@ -150,5 +151,43 @@ func TestTransientReadNeedsANamedTransportStep(t *testing.T) {
 	}
 	if !errors.Is(errPodUnavailable, ErrTransport) {
 		t.Fatal("an unreadable pod must stay ErrTransport for every other caller")
+	}
+}
+
+// A worker that exits between the controller's exit check and a tool read
+// (live on the SPDY fallback: zero exit right after the last tool answer) is
+// observed by the read's before-observation: the read helper never runs, no
+// exec is opened, and the result is ErrWorkerExited itself, not a read
+// failure with a step. The controller decides on the exit code (#1203).
+func TestToolReadObservesAWorkerExitBeforeAnyExec(t *testing.T) {
+	binding, pod, _ := bindingFixture(t)
+	var exited atomic.Bool
+	f := &fallbackServer{
+		observe: func(p *core.Pod, _ int32) {
+			if !exited.Load() {
+				return
+			}
+			for i := range p.Status.ContainerStatuses {
+				if status := &p.Status.ContainerStatuses[i]; status.Name == "worker" {
+					status.State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0, ContainerID: status.ContainerID}}
+				}
+			}
+		},
+		spdy: func(e *spdyExchange) {
+			e.status.Write([]byte(kubeletExit("3")))
+		},
+	}
+	session := f.session(t, binding, pod)
+	if _, err := session.ReadToolRequest(context.Background()); !errors.Is(err, modelmailbox.ErrPending) {
+		t.Fatalf("running worker: %v", err)
+	}
+	execs := f.spdyCalls.Load()
+	exited.Store(true)
+	_, err := session.ReadToolRequest(context.Background())
+	if !errors.Is(err, ErrWorkerExited) || ReadStep(err) != "" || TransientRead(err) {
+		t.Fatalf("got %v (step %q transient %v), want the observed exit", err, ReadStep(err), TransientRead(err))
+	}
+	if f.spdyCalls.Load() != execs {
+		t.Fatal("the read helper ran after the worker exited")
 	}
 }
