@@ -187,5 +187,67 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse([c for c in run.calls if 'runtimeclass' in c])
 
 
+class VerifierMCSTests(unittest.TestCase):
+    """The verifier namespace reads caches the CI namespace fills (#1141)."""
+
+    @staticmethod
+    def namespace(level=None):
+        annotations = {'openshift.io/sa.scc.uid-range': '1000840000/10000'}
+        if level is not None:
+            annotations[openshift_install.MCS_ANNOTATION] = level
+        return (0, json.dumps({'metadata': {'annotations': annotations}}))
+
+    def align(self, ci, verifiers, **kwargs):
+        run = FakeRun({'get namespace ai-sdlc-ci ': ci, 'get namespace ai-sdlc-verifiers ': verifiers,
+                       'patch namespace ai-sdlc-verifiers': (0, '')})
+        sleeps = []
+        return openshift_install.align_verifier_mcs(run, ['kubectl'], sleep=sleeps.append, **kwargs), run, sleeps
+
+    def test_gives_the_verifier_namespace_the_ci_level_with_a_tested_patch(self):
+        report, run, _ = self.align(self.namespace('s0:c29,c14'), self.namespace('s0:c30,c0'))
+        self.assertEqual(report, {'changed': True, 'level': 's0:c29,c14', 'previous': 's0:c30,c0'})
+        patches = [c for c in run.calls if 'patch' in c]
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(patches[0][:6], ['kubectl', 'patch', 'namespace', 'ai-sdlc-verifiers', '--type', 'json'])
+        path = '/metadata/annotations/openshift.io~1sa.scc.mcs'
+        self.assertEqual(json.loads(patches[0][7]), [{'op': 'test', 'path': path, 'value': 's0:c30,c0'},
+                                                     {'op': 'replace', 'path': path, 'value': 's0:c29,c14'}])
+        # Only the two namespaces are read, and only the verifier one changes.
+        self.assertFalse([c for c in run.calls if 'patch' in c and 'ai-sdlc-ci' in c])
+
+    def test_a_matching_level_is_left_alone_in_either_category_order(self):
+        for verifiers in ('s0:c29,c14', 's0:c14,c29'):
+            report, run, _ = self.align(self.namespace('s0:c29,c14'), self.namespace(verifiers))
+            self.assertEqual(report, {'changed': False, 'level': verifiers})
+            self.assertFalse([c for c in run.calls if 'patch' in c])
+
+    def test_without_either_namespace_nothing_changes(self):
+        report, run, _ = self.align((0, ''), self.namespace('s0:c30,c0'))
+        self.assertEqual(report, {'changed': False, 'reason': 'namespace-absent', 'namespace': 'ai-sdlc-ci'})
+        report, run, _ = self.align(self.namespace('s0:c29,c14'), (0, ''))
+        self.assertEqual(report['namespace'], 'ai-sdlc-verifiers')
+        self.assertFalse([c for c in run.calls if 'patch' in c])
+
+    def test_waits_for_the_allocator_then_uses_its_level(self):
+        answers = iter([self.namespace(), self.namespace('s0:c30,c0')])
+        fixed = FakeRun({'get namespace ai-sdlc-ci ': self.namespace('s0:c29,c14'), 'patch namespace ai-sdlc-verifiers': (0, '')})
+
+        def run(command, **kwargs):
+            if command[1:4] == ['get', 'namespace', 'ai-sdlc-verifiers']:
+                return SimpleNamespace(returncode=0, stdout=next(answers)[1])
+            return fixed(command, **kwargs)
+        sleeps = []
+        report = openshift_install.align_verifier_mcs(run, ['kubectl'], sleep=sleeps.append)
+        self.assertEqual(report, {'changed': True, 'level': 's0:c29,c14', 'previous': 's0:c30,c0'})
+        self.assertEqual(sleeps, [openshift_install.MCS_WAIT_SECONDS])
+
+    def test_refuses_an_unannotated_or_malformed_level(self):
+        with self.assertRaisesRegex(ValueError, 'security allocator'):
+            self.align(self.namespace('s0:c29,c14'), self.namespace(), attempts=3)
+        for bad in ('s0', 's0:c1', 's0:c1,c1', 's0-s0:c0.c1023', 's0:c1,c2,c3', 'SystemLow'):
+            with self.subTest(level=bad), self.assertRaisesRegex(ValueError, 'unsupported'):
+                self.align(self.namespace(bad), self.namespace('s0:c30,c0'))
+
+
 if __name__ == '__main__':
     unittest.main()

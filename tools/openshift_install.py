@@ -12,6 +12,7 @@ import math
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 MARKER = 'openshift-ownership.json'
@@ -167,3 +168,75 @@ def pod_overhead(run, kubectl, runtime_class):
     if any(int(v[:-1] if v.endswith('m') else v[:-2]) > 999999 for v in headroom.values()):
         raise ValueError('RuntimeClass ' + runtime_class + ' declares a pod overhead above the supported bound')
     return {k: v for k, v in headroom.items() if v not in ('0m', '0Mi')}
+
+
+# Verifier dependency caches on OpenShift (#1141): the sealed dependency cache
+# and overlay claims (deps-<key>, deps-overlay-<key>) are filled in the CI
+# namespace and rebound, read-only, to the verifier namespace. Every pod gets
+# its namespace's SELinux MCS level (openshift.io/sa.scc.mcs, enforced by the
+# SCC's seLinuxContext MustRunAs), CRI-O labels a read-write volume with the
+# writing pod's level, and a read-only volume is never relabelled. With the
+# allocator's distinct levels per namespace, the verification pods are denied
+# every file of the cache, whatever its mode, under runc and Kata alike.
+MCS_ANNOTATION = 'openshift.io/sa.scc.mcs'
+CI_NAMESPACE = 'ai-sdlc-ci'
+VERIFIER_NAMESPACE = 'ai-sdlc-verifiers'
+VERIFIER_MCS_PLAN = ('after the chart and Tekton CI, ' + VERIFIER_NAMESPACE + ' gets the ' + MCS_ANNOTATION
+                     + ' level of ' + CI_NAMESPACE + ' (when both exist), so verification pods can read the '
+                     'dependency caches filled there')
+MCS_LEVEL = re.compile(r's0:c([0-9]{1,4}),c([0-9]{1,4})')
+# How long to wait for the namespace security allocator to annotate a
+# namespace the install has just created.
+MCS_WAIT_ATTEMPTS = 30
+MCS_WAIT_SECONDS = 2
+
+
+def _mcs_categories(level):
+    match = MCS_LEVEL.fullmatch(level or '')
+    return frozenset(match.groups()) if match and match.group(1) != match.group(2) else None
+
+
+def _namespace_annotations(run, kubectl, name):
+    """The namespace's annotations, or None when it does not exist."""
+    out = run(kubectl + ['get', 'namespace', name, '--ignore-not-found', '-o', 'json'], capture_output=True).stdout
+    if not out.strip():
+        return None
+    return json.loads(out).get('metadata', {}).get('annotations') or {}
+
+
+def align_verifier_mcs(run, kubectl, sleep=time.sleep, attempts=MCS_WAIT_ATTEMPTS):
+    """Give the verifier namespace the CI namespace's MCS level, so the
+    verification pods can read the dependency caches the CI namespace fills
+    (docs/operations/openshift.md#dependency-caches-and-selinux).
+
+    Only the openshift.io/sa.scc.mcs annotation of ai-sdlc-verifiers changes,
+    with a test of its current value; no SCC, relabel permission or writable
+    attachment of a sealed claim is granted. Pods created afterwards get the
+    new level; sealed claims keep their labels and become readable. Idempotent:
+    a level that already matches (categories in either order) is left alone.
+    Without the CI namespace (no Tekton CI, so no filled cache) nothing
+    changes."""
+    for attempt in range(attempts):
+        ci = _namespace_annotations(run, kubectl, CI_NAMESPACE)
+        verifiers = _namespace_annotations(run, kubectl, VERIFIER_NAMESPACE)
+        if ci is None or verifiers is None:
+            return {'changed': False, 'reason': 'namespace-absent',
+                    'namespace': CI_NAMESPACE if ci is None else VERIFIER_NAMESPACE}
+        if MCS_ANNOTATION in ci and MCS_ANNOTATION in verifiers:
+            break
+        if attempt + 1 < attempts:
+            sleep(MCS_WAIT_SECONDS)
+    else:
+        raise ValueError('The namespaces ' + CI_NAMESPACE + ' and ' + VERIFIER_NAMESPACE + ' carry no ' + MCS_ANNOTATION
+                         + ' annotation; the OpenShift namespace security allocator has not run')
+    level, current = ci[MCS_ANNOTATION], verifiers[MCS_ANNOTATION]
+    for name, value in ((CI_NAMESPACE, level), (VERIFIER_NAMESPACE, current)):
+        if _mcs_categories(value) is None:
+            raise ValueError('Namespace ' + name + ' has an unsupported ' + MCS_ANNOTATION + ' level (expected s0:cN,cM)')
+    if _mcs_categories(level) == _mcs_categories(current):
+        return {'changed': False, 'level': current}
+    path = '/metadata/annotations/' + MCS_ANNOTATION.replace('~', '~0').replace('/', '~1')
+    run(kubectl + ['patch', 'namespace', VERIFIER_NAMESPACE, '--type', 'json', '-p',
+                   json.dumps([{'op': 'test', 'path': path, 'value': current},
+                               {'op': 'replace', 'path': path, 'value': level}])])
+    return {'changed': True, 'level': level, 'previous': current}

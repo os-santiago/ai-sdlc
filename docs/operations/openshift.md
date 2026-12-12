@@ -421,6 +421,79 @@ the FeatureGate configuration after its preflight (`{"execProtocol":
 read, 15 s, and `unknown` when it fails or times out). It is not a probe
 exec, is informational and never stops the install.
 
+### Dependency caches and SELinux
+
+The sealed dependency caches (`deps-<key>`, and the candidate overlays
+`deps-overlay-<key>`) are filled in `ai-sdlc-ci` and their volumes are then
+rebound, read-only, to claims in `ai-sdlc-verifiers`
+([dependency-cache.md](dependency-cache.md)). SCC admission gives every pod
+its namespace's MCS level (`openshift.io/sa.scc.mcs`; `MustRunAs` in
+`pipelines-scc` and `nonroot-v2`). CRI-O labels a read-write volume with the
+level of the pod that mounts it, so the fill writes every file as
+`container_file_t:s0:<ci categories>`. It never relabels a read-only volume.
+Because the namespace allocator gives each namespace different categories, a
+verification pod is denied every file of the cache. This happens under runc
+and Kata alike, even though the files are world-readable (`0664`, directories
+`2775`). Maven then reports
+`Non-resolvable import POM: ... (absent)` for the first import it reads from
+the tail repository. kind has no SELinux, so the problem never shows there.
+
+Measured on OpenShift 4.21 with CephFS: a `nonroot-v2` pod in
+`ai-sdlc-verifiers` (`s0:c30,c0`) got `Permission denied` on `/deps` with
+both runtimes. The same pod at the CI level (`s0:c29,c14`) read all 6,964
+files, including `io/quarkus/platform/quarkus-bom/3.40.1/quarkus-bom-3.40.1.pom`.
+
+`./install.sh local --platform openshift --profile verification` therefore
+gives `ai-sdlc-verifiers` the `openshift.io/sa.scc.mcs` level of `ai-sdlc-ci`.
+It does this after the chart and Tekton CI, and before the warm fill, with a
+JSON patch that tests the current value first. The report records the change
+as `verifierMCS` (`changed`, `level`, `previous`). Pods created afterwards get
+the new level, and claims sealed earlier become readable without a refill.
+When the levels already match, nothing changes, and without `ai-sdlc-ci`
+there is no filled cache to read.
+
+Other fixes were considered and not chosen, because each needs more privilege:
+
+- an SCC with `seLinuxContext: RunAsAny`, or a fixed level for the
+  verifier or the fill pods;
+- attaching the sealed claim read-write so that CRI-O relabels it, which
+  changes every sealed claim on each mount;
+- a relabel pod in `ai-sdlc-verifiers` at seal time.
+
+There is a narrower alternative still to evaluate
+([#1202](https://github.com/os-santiago/ai-sdlc/issues/1202)). When the
+sealer rebinds a cache to `ai-sdlc-verifiers`, it would set PV
+`spec.mountOptions: ["context=\"system_u:object_r:container_ro_file_t:<verifier level>\""]`.
+Verification would then see the cache read-only at its own level, and the two
+namespaces would keep distinct categories. It depends on CephFS honouring
+`context=` (under runc and Kata) and on `mountOptions` being changeable on a
+bound PV, neither of which is measured yet.
+
+The trade-off is that pods in the two namespaces share MCS categories. In
+`ai-sdlc-ci`, only build-test runs under the sandbox RuntimeClass (Kata). The
+checkout, apply, `maven-dependencies` fill and dependency-cache prepare/seal
+pods run under runc (`restricted-v2`). They have egress to the repository
+manager and run third-party build plugins and tests. For these pods, MCS is
+the main barrier after a container escape, not a second one.
+
+**Residual risk, accepted for the beta:** an escaped container in either
+namespace can read and write the other namespace's files on the same node.
+This covers:
+
+- the fill work claims, which allows cache poisoning before the seal;
+- the shared Tekton CI Maven cache;
+- build-test workspaces;
+- projected ServiceAccount tokens, including the cache and overlay sealers';
+- a verification running on the same node, which an escape from CI can
+  tamper with.
+
+Before this change, an escape from a verification pod could not reach CI
+files, and an escape from CI could not reach verification files.
+
+A cache filled manually into a namespace other than `ai-sdlc-ci`
+(`dependency_cache_install.py --namespace`) still carries that namespace's
+level.
+
 ## The profile
 
 Set `openshift.enabled: true` in the chart values. Then:

@@ -1332,6 +1332,8 @@ def _main(argv, stack):
                               tekton_ci_install.installer_openshift_options(args)['runtime_class'],
                               kubeconfig=args.kubeconfig, context=args.context)}
                              if tekton_plan and args.platform == 'openshift' else {}),
+                          **({'verifierMCS': openshift_install.VERIFIER_MCS_PLAN}
+                             if args.platform == 'openshift' and args.profile == 'verification' else {}),
                           **({'vulnerabilityIntake': intake_plan} if intake_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
                           # Only with --model-upstream: what local probes
@@ -1886,16 +1888,17 @@ def _main(argv, stack):
                                                                                      contract=False)
     elif previous_repository_manager(state):
         repository_manager_report = {'removed': repository_manager_install.remove(run, kubectl, cluster_uid)}
-    dependency_cache_warm_report = None
-    if dependency_cache_warm_options:
-        # Last, once the chart (the verifier's cache sealer), Tekton CI (the
-        # catalog pipeline) and the repository manager's consumer contract
-        # are in place: the first fill of the base cache, so the first
-        # verification finds it sealed (#1184). A slow fill never fails the
-        # install unless --dependency-cache-warm-required.
-        dependency_cache_warm_report = dependency_cache_warm.after_install(
+    # Last, once the chart (the verifier's cache sealer), Tekton CI (the
+    # catalog pipeline) and the repository manager's consumer contract are in
+    # place: the verifier namespace's MCS level, then the first fill of the
+    # base cache, so the first verification finds it sealed (#1184) and
+    # readable (#1200). A slow fill never fails the install unless
+    # --dependency-cache-warm-required.
+    verifier_mcs, dependency_cache_warm_report = verifier_mcs_then_warm(
+        openshift, args.profile, lambda: openshift_install.align_verifier_mcs(run, kubectl),
+        (lambda: dependency_cache_warm.after_install(
             run, kubectl, project_manifest, public_values['dependencyCacheAuto'], dependency_cache_warm_options,
-            platform=args.platform, storage_class=args.storage_class)
+            platform=args.platform, storage_class=args.storage_class)) if dependency_cache_warm_options else None)
     report = {'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE, 'provider': provider,
               'repository': args.repository, 'environment': args.environment,
               'configurationDigest': config_digest,
@@ -1929,6 +1932,7 @@ def _main(argv, stack):
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
               **({'dependencyCacheAuto': public_values['dependencyCacheAuto']} if dependency_cache_auto else {}),
               **({'dependencyCacheWarm': dependency_cache_warm_report} if dependency_cache_warm_report else {}),
+              **({'verifierMCS': verifier_mcs} if verifier_mcs else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
@@ -1946,6 +1950,16 @@ def _main(argv, stack):
         # Recorded above: the installation itself is complete.
         dependency_cache_warm.require(dependency_cache_warm_options, dependency_cache_warm_report)
     return 0
+
+
+def verifier_mcs_then_warm(openshift, profile, align, warm):
+    """The installer's last two cluster steps, in order: on OpenShift with the
+    verification profile, give ai-sdlc-verifiers the MCS level of ai-sdlc-ci
+    (openshift_install.align_verifier_mcs, #1200), so the sealed caches filled
+    there are readable; then the warm fill when requested (warm, or None).
+    Returns (verifier MCS report or None, warm report or None)."""
+    verifier_mcs = align() if openshift and profile == 'verification' else None
+    return verifier_mcs, (warm() if warm is not None else None)
 
 
 @contextmanager
