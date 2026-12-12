@@ -69,17 +69,15 @@
 # The push Task mounts the pusher's token Secret, which the chart renders
 # without data and the cluster's token controller fills (#1207). Without it
 # the image pod hangs in Init (secret not found); refuse before the run
-# instead. The go-template prints the Secret's type, the ServiceAccount its
+# instead. The go-template (files/pusher-token.gotmpl, a file so that
+# Jinja never parses it) prints the Secret's type, the ServiceAccount its
 # token belongs to, and only whether the token key is present, never a value;
 # no_log keeps even that out of the log.
 - name: Wait for the delivery pusher's token Secret
   ansible.builtin.command:
     argv: >-
       {{ ai_sdlc_kubectl + ['get', 'secret', 'ai-sdlc-delivery-pusher-token', '-n', 'ai-sdlc-ci', '--ignore-not-found',
-                            '-o', ai_sdlc_production_pusher_token_template] }}
-  # A kubectl go-template, not Jinja (!unsafe): ansible-lint parses it as Jinja.
-  vars:
-    ai_sdlc_production_pusher_token_template: !unsafe 'go-template={{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}' # noqa: jinja[invalid]
+                            '-o', 'go-template-file=' + role_path + '/files/pusher-token.gotmpl'] }}
   register: ai_sdlc_production_pusher_token
   changed_when: false
   check_mode: false

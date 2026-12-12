@@ -1321,9 +1321,11 @@ class PlaybookGuards(unittest.TestCase):
         # present (never .data.token itself), once more after the first miss.
         checks = [c['argv'] for c in self.calls if c['tool'] == 'kubectl' and 'ai-sdlc-delivery-pusher-token' in c['argv']]
         self.assertEqual(len(checks), 2)
-        self.assertEqual(checks[0][checks[0].index('get'):],
-                         ['get', 'secret', 'ai-sdlc-delivery-pusher-token', '-n', 'ai-sdlc-ci', '--ignore-not-found', '-o',
-                          'go-template={{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}'])
+        argv = checks[0][checks[0].index('get'):]
+        self.assertEqual(argv[:-1], ['get', 'secret', 'ai-sdlc-delivery-pusher-token', '-n', 'ai-sdlc-ci', '--ignore-not-found', '-o'])
+        self.assertTrue(argv[-1].startswith('go-template-file=') and argv[-1].endswith('/roles/production/files/pusher-token.gotmpl'))
+        with open(argv[-1].split('=', 1)[1]) as template:
+            self.assertEqual(template.read(), '{{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}')
         self.assertNotIn('jsonpath', ' '.join(checks[0]))
         # The token reaches only skopeo login, on standard input; never an argument or the output.
         self.assertNotIn(self.TOKEN, self.output)

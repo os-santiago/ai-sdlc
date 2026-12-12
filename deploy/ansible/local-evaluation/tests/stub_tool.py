@@ -107,14 +107,15 @@ def production_kubectl(s, rest):
         print('pipeline.tekton.dev/' + rest[2] if rest[2] in s.get('pipelines', []) else '')
     elif rest[:3] == ['get', 'service', 'registry']:
         print(s.get('registryIP', ''), end='')
-    elif rest[:2] == ['get', 'secret'] and (option('-o') or '').startswith('go-template='):
+    elif rest[:2] == ['get', 'secret'] and (option('-o') or '').startswith('go-template-file='):
         # The OpenShift pusher token preflight: only the role's exact
         # template, which prints the type and whether the token key is
         # present, and the annotated ServiceAccount. pusherFills maps namespace/name to the polls left until
         # the token controller fills it (0: filled); absent: no Secret. The
         # stub holds no value: it answers with the type and a key name.
-        if option('-o') != 'go-template={{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}':
-            sys.exit(2)
+        with open(option('-o').split('=', 1)[1]) as template:
+            if template.read() != '{{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}':
+                sys.exit(2)
         name = option('-n') + '/' + rest[2]
         polls = s.get('pusherFills', {})
         if name in polls:
