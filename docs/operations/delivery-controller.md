@@ -185,8 +185,12 @@ poll does these things:
    line on every poll while the freeze lasts. The freeze is checked before
    the dependency-refresh readiness, so a frozen controller reads nothing
    from the cluster. The first poll after the policy is unfrozen claims the
-   oldest queued run as usual. A run claimed before the freeze is not
-   interrupted: it finishes or rolls back as it would have. The flow console
+   oldest queued run as usual. A run claimed before the freeze builds and
+   releases, but the freeze is checked again at the deploy boundary: the
+   policy is reloaded right before the production patch, and a freeze set
+   since the claim stops the run there (`policy-frozen`, the patch effect
+   `not-sent`): nothing is patched, rolled out or probed. An approved hold
+   resumed under the gate takes the same boundary. The flow console
    derives delivery events from the journal rows, not from poll states, so
    during a freeze a run shows its plan with no build started, as any queued
    run does.
@@ -218,7 +222,7 @@ A run moves through four stages:
 | --- | --- | --- |
 | `build` | `dependency-refresh` and, for a browser module, `dependency-refresh-browser` (only for a merge that changed dependency key files, [below](#dependency-refresh)); then `pipeline-run`: a PipelineRun named after the run (see the shape below) | `dependency-refresh-failed`, `dependency-refresh-timeout` (the refresh, before any image is built); `build-failed` (Maven failed, another commit, another run), `image-push-failed` (the build packaged but returned no image of this module in the pinned registry), `build-timeout` (70 minutes; the pipeline's own timeout is one hour), `registry-unavailable` (the registry Service address cannot be resolved) |
 | `release` | `release`: checks, then the unsigned release record (below) | `digest-mismatch`, `revision-mismatch`, `registry-unavailable` |
-| `deploy` | with the [approval gate](#approval-gate), first `approval`: the hold until an operator approves; then `patch`: the conditional JSON Patch (below), then `rollout` | `approval-expired` (no approval before the deadline; nothing patched); `patch-precondition` (also when the running image's digest cannot be identified); an unknown patch outcome, including a read-back of the old image after a lost response, quarantines as `uncertain` with the intent left open |
+| `deploy` | with the [approval gate](#approval-gate), first `approval`: the hold until an operator approves; then `patch`: the conditional JSON Patch (below), then `rollout` | `approval-expired` (no approval before the deadline; nothing patched); `policy-frozen` (the authority freeze was set after the run was claimed or resumed; the patch effect is completed `not-sent` and nothing is patched); `patch-precondition` (also when the running image's digest cannot be identified); an unknown patch outcome, including a read-back of the old image after a lost response, quarantines as `uncertain` with the intent left open |
 | `production-verify` | `smoke`: HTTP smoke checks (below); then, with `delivery.soakSeconds` above 0, `soak`: the [soak window](#soak-window) | `smoke-failed`; `soak-smoke-failed`, `soak-restart`, `soak-unready` |
 
 The `build` PipelineRun has this shape:
@@ -936,7 +940,7 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 (`tools/dependency_cache_install.py refresh`, see
 [dependency cache](dependency-cache.md#refreshing-after-a-merge)).
 
-## Journal (migrations 0052, 0062, 0063, 0064, 0065 and 0066)
+## Journal (migrations 0052, 0062, 0063, 0064, 0065, 0066 and 0071)
 
 `delivery_runs`:
 
@@ -948,7 +952,8 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   (open, at stage `deploy`, no claim) and is claimed again under a fresh
   token or superseded;
 - every terminal state other than `succeeded` carries a closed reason, and a
-  rollback also carries its cause;
+  rollback also carries its cause; 0071 adds the `policy-frozen` reason (the
+  freeze re-check before the production patch);
 - terminal rows are immutable (row policy);
 - a trigger (`delivery_run_transition`) enforces the lifecycle for every
   writer:
@@ -1152,7 +1157,8 @@ The rules a consumer can rely on:
     (the claimed row does not match its re-verified merged record),
     `deployment-unavailable` (the Deployment could not be read; nothing
     was patched), `expired`, `approval-expired` (no approval before the
-    deadline; nothing was patched);
+    deadline; nothing was patched), `policy-frozen` (the authority freeze
+    was set after the run was claimed or resumed; nothing was patched);
   - kind `quarantined`: `uncertain`.
 - **No retries.** Nothing is `started` or `waiting` after a stop: the
   controller never retries a run.

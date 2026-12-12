@@ -312,6 +312,82 @@ func TestFrozenPolicyClaimsNothingUntilUnfrozen(t *testing.T) {
 	}
 }
 
+// A freeze set after a run was claimed is read again at the deploy
+// boundary: the policy is reloaded right before the production patch, so
+// the run stops with the patch recorded not-sent and nothing is patched,
+// rolled out or probed. The same boundary stops an approved hold resumed
+// under a freeze set since the poll's read.
+func TestFreezeSetAfterClaimStopsBeforeThePatch(t *testing.T) {
+	h := newHarness(t)
+	h.pipelines.status = func(name string) map[string]any {
+		// The freeze lands while the build is observed.
+		h.installed.Frozen = true
+		return finishedRun(name, "True", testSHA, newImage, 0)
+	}
+	state, run := h.deliverVillains(t)
+	if state != "delivery-stopped-policy-frozen" || run == nil || run.State != store.DeliveryStopped ||
+		run.Reason != "policy-frozen" || run.Stage != store.StageDeploy {
+		t.Fatal(state, run)
+	}
+	if got := h.order(); got != releasedOrder+",patch,patch=not-sent" {
+		t.Fatal("effects", got)
+	}
+	if len(h.cluster.patches) != 0 || len(h.prober.urls) != 0 {
+		t.Fatal("a frozen policy sent the production patch", h.cluster.patches, h.prober.urls)
+	}
+	// The stop is terminal: nothing claims the run again, frozen or not.
+	h.installed.Frozen = false
+	if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-idle" {
+		t.Fatal(state, err)
+	}
+
+	// An approved run resumed while the poll read an unfrozen policy hits
+	// the same boundary when the freeze lands before the patch.
+	h = newHarness(t).gated()
+	_, run = h.deliverVillains(t)
+	if !h.journal.approve(run.ID) {
+		t.Fatal("not held")
+	}
+	reads := 0
+	h.c.Load = func() (Installed, error) {
+		reads++
+		inst := h.installed
+		inst.Frozen = reads > 1 // frozen on every re-read after the poll's
+		return inst, nil
+	}
+	state, err := h.c.PollOnce(context.Background())
+	if err != nil || state != "delivery-stopped-policy-frozen" || run.State != store.DeliveryStopped || run.Reason != "policy-frozen" {
+		t.Fatal(state, err, run)
+	}
+	if len(h.cluster.patches) != 0 || !strings.HasSuffix(h.order(), ",patch,patch=not-sent") {
+		t.Fatal("resume under freeze", h.order(), h.cluster.patches)
+	}
+}
+
+// A freeze longer than the delivery window loses no merge: the run
+// recorded while frozen is still claimed and delivered once the policy is
+// unfrozen, however old the merge is by then.
+func TestFreezeLongerThanTheWindowLosesNoMerge(t *testing.T) {
+	h := newHarness(t)
+	h.c.Settings.Window = time.Hour
+	h.installed.Frozen = true
+	state, run := h.deliverVillains(t)
+	if state != "delivery-policy-frozen" || run == nil || run.State != store.DeliveryQueued {
+		t.Fatal(state, run)
+	}
+	// The freeze outlasts the window.
+	h.clock = h.clock.Add(2 * time.Hour)
+	if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-policy-frozen" ||
+		h.journal.run("rest-villains").State != store.DeliveryQueued {
+		t.Fatal(state, err)
+	}
+	h.installed.Frozen = false
+	if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-succeeded" ||
+		h.journal.run("rest-villains").State != store.DeliverySucceeded {
+		t.Fatal("a freeze longer than the window lost the merge", state, err)
+	}
+}
+
 func TestBuildOutcomes(t *testing.T) {
 	for name, c := range map[string]struct {
 		status func(name string) map[string]any

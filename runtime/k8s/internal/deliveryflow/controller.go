@@ -44,7 +44,9 @@ type Installed struct {
 	// (project.Manifest.DependencyKeyGlobs).
 	DependencyGlobs []string
 	// Frozen is the authority policy's freeze: while set, nothing is
-	// claimed (new merges are still recorded and their runs stay queued).
+	// claimed (new merges are still recorded and their runs stay queued),
+	// and a claimed or resumed run's deploy stage stops before its
+	// production patch (the policy is re-read at that effect boundary).
 	Frozen bool
 }
 
@@ -215,10 +217,11 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 		return "", ErrDeliveryFlow
 	}
 	// A frozen authority policy claims nothing, as intake observes nothing.
-	// The freeze stops no run: queued runs stay queued (a newer merge of the
-	// same module still supersedes them, as always) and recording new merges
-	// goes on, so a freeze longer than the delivery window loses no merge. A
-	// run claimed before the freeze is not interrupted by it.
+	// The freeze stops no queued run: queued runs stay queued (a newer merge
+	// of the same module still supersedes them, as always) and recording new
+	// merges goes on, so a freeze longer than the delivery window loses no
+	// merge. A run claimed before the freeze is stopped at the deploy
+	// boundary instead: deploy re-reads the policy right before the patch.
 	if inst.Frozen {
 		return "delivery-policy-frozen", nil
 	}
@@ -1071,6 +1074,23 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 	// anyway leaves the intent open, and recovery quarantines the run).
 	if c.renew(ctx, run) != nil {
 		return "claim-lost", ErrDeliveryFlow
+	}
+	// The freeze was last read by the poll that claimed or resumed the
+	// run; read it again here, at the last boundary before the production
+	// patch is sent (the authority rule checks the freeze at every effect
+	// boundary). A freeze set since stops the run with the patch recorded
+	// not-sent: nothing is patched, rolled out or probed.
+	fresh, err := c.Load()
+	if err != nil {
+		// A failed read: nothing was sent; the claim lapses and recovery
+		// stops the run (expired).
+		return "claim-lost", ErrDeliveryFlow
+	}
+	if fresh.Frozen {
+		if c.complete(ctx, run, store.EffectPatch, store.DeliveryOutcome{Outcome: store.OutcomeNotSent}) != nil {
+			return "claim-lost", ErrDeliveryFlow
+		}
+		return c.finish(ctx, run, store.DeliveryStopped, "policy-frozen", "")
 	}
 	generation, err := c.patch(ctx, namespace, module, o, image)
 	if c.renew(ctx, run) != nil {
