@@ -121,6 +121,15 @@ func (p *Provider) observedInvoke(ctx context.Context, role string, request []by
 // never retried. Only the independent reviewer's confirmation of an
 // already-satisfied verification decision uses it
 // (reviewflow.AlreadySatisfiedReviewer, issue #1102).
+//
+// The call is deliberately outside the ledger's reservation and call cap
+// (Dispatcher.Deliver): a reservation binds a generation allocation — work
+// item, pod UID, request sequence and byte bounds — that a verifier-side
+// confirmation has none of. It is bounded by construction instead: at most
+// one call per already-satisfied verification, inside the caller's own
+// deadline, through the same loopback gateway whose single model slot
+// serializes every model call (a busy gateway answers 429, which reads as
+// a failed call, never a queued one).
 func (p *Provider) CompleteOnce(ctx context.Context, role string, request []byte, responseLimit int) ([]byte, error) {
 	return p.observedInvoke(ctx, role, request, responseLimit)
 }

@@ -30,8 +30,11 @@ var Loops = []string{
 // Unclassified is the stop stage of a loop that has no bounded diagnostic.
 const Unclassified = "unclassified"
 
-// ModelRoles are the broker paths that call the model gateway.
-var ModelRoles = []string{"generator", "reviewer"}
+// ModelRoles are the broker paths that call the model gateway. The
+// one-call reviewer confirmation of an already-satisfied decision
+// (reviewflow.AlreadySatisfiedReviewer) counts under its own role so it
+// never mixes into the review calls' "reviewer" series.
+var ModelRoles = []string{"generator", "reviewer", "reviewer-confirmation"}
 
 // Model call outcome classes, from the broker's view of one gateway call.
 const (

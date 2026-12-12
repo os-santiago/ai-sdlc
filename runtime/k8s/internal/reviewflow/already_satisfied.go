@@ -23,12 +23,21 @@ import (
 //	Do the new tests exercise the issue's acceptance criteria against the
 //	existing code?
 //
-// The answer is read as exactly one "ANSWER: YES" or "ANSWER: NO" line.
-// YES confirms the decision, NO disagrees, and anything else (no
-// configuration, an unavailable gateway, a failed call, no such line, both,
-// or more than one) is uncertain. The model's text is never logged, stored
-// or passed on: only the outcome leaves this function, and the verifier
-// uses it only to disagree (verificationflow.AlreadySatisfiedConfirmer).
+// The answer is read as exactly one "ANSWER: YES" or "ANSWER: NO" line, and
+// only as the reply's last non-empty line, as the answer rule requires. YES
+// confirms the decision, NO disagrees, and anything else (no configuration,
+// an unavailable gateway, a failed call, no such line at the end, an answer
+// line earlier in the reply, or more than one) is uncertain. The model's
+// text is never logged, stored or passed on: only the outcome leaves this
+// function, and the verifier uses it only to disagree
+// (verificationflow.AlreadySatisfiedConfirmer).
+//
+// The one call is outside the model ledger's reservation and call cap,
+// which bind a generation allocation (pod UID, sequence, byte bounds) the
+// verifier does not hold. It is bounded by construction instead: at most
+// one call per already-satisfied verification, under the reviewer profile's
+// call window, through the same loopback gateway whose single model slot
+// serializes every model call (modelbroker.Provider.CompleteOnce).
 type AlreadySatisfiedReviewer struct {
 	Load Loader
 }
@@ -37,12 +46,15 @@ type AlreadySatisfiedReviewer struct {
 // UTF-8 boundary with a visible marker; files beyond the total are named but
 // not shown. The whole request stays well within the gateway's request bound.
 const (
-	maxQuestionBody      = 16 * 1024
-	maxQuestionFile      = 24 * 1024
-	maxQuestionFiles     = 64 * 1024
-	maxQuestionCriteria  = 4 * 1024
-	maxAnswerTokens      = 1024
-	alreadySatisfiedRole = "reviewer"
+	maxQuestionBody     = 16 * 1024
+	maxQuestionFile     = 24 * 1024
+	maxQuestionFiles    = 64 * 1024
+	maxQuestionCriteria = 4 * 1024
+	maxAnswerTokens     = 1024
+	// alreadySatisfiedRole is the confirmation call's own metrics role, so
+	// its ai_sdlc_model_call* series never mix into the review calls'
+	// "reviewer" role (metrics.ModelRoles).
+	alreadySatisfiedRole = "reviewer-confirmation"
 )
 
 // alreadySatisfiedSystem is the fixed system prompt of the question.
@@ -164,14 +176,39 @@ func cut(s string, max int) string {
 }
 
 // neutralize keeps untrusted text from closing or opening the question's
-// data blocks.
+// data blocks, matching the block tags case-insensitively so no casing
+// variant can forge a delimiter.
 func neutralize(s string) string {
-	return strings.NewReplacer("<untrusted-", "<untrusted_", "</untrusted-", "</untrusted_").Replace(s)
+	if strings.IndexByte(s, '<') < 0 {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if rest := s[i:]; len(rest) >= len("<untrusted-") && strings.EqualFold(rest[:len("<untrusted-")], "<untrusted-") {
+			b.WriteString("<untrusted_")
+			i += len("<untrusted-")
+		} else if len(rest) >= len("</untrusted-") && strings.EqualFold(rest[:len("</untrusted-")], "</untrusted-") {
+			b.WriteString("</untrusted_")
+			i += len("</untrusted-")
+		} else {
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+// answerLine is a reply line without its surrounding whitespace and
+// markdown emphasis or code marks, so "```" or "***" read as empty.
+func answerLine(line string) string {
+	return strings.Trim(strings.TrimSpace(line), "*`_ ")
 }
 
 // alreadySatisfiedAnswer reads the outcome from a completion response: the
-// first choice's message content must hold exactly one answer line, YES or
-// NO. Markdown emphasis or code marks around the line are ignored.
+// first choice's message content must end with exactly one answer line, YES
+// or NO, as its last non-empty line (lines that hold only markdown marks
+// count as empty). An answer line anywhere earlier, or none at the end, is
+// uncertain, as is more than one.
 func alreadySatisfiedAnswer(raw []byte) string {
 	var completion struct {
 		Choices []struct {
@@ -183,16 +220,23 @@ func alreadySatisfiedAnswer(raw []byte) string {
 	if json.Unmarshal(raw, &completion) != nil || len(completion.Choices) == 0 || completion.Choices[0].Message.Content == nil {
 		return verificationflow.ReviewUncertain
 	}
-	answer := ""
-	for _, line := range strings.Split(*completion.Choices[0].Message.Content, "\n") {
-		line = strings.Trim(strings.TrimSpace(line), "*`_ ")
-		switch line {
-		case "ANSWER: YES", "ANSWER: NO":
-			if answer != "" {
-				return verificationflow.ReviewUncertain
-			}
-			answer = line
+	lines := strings.Split(*completion.Choices[0].Message.Content, "\n")
+	last := -1
+	for i := len(lines) - 1; i >= 0 && last < 0; i-- {
+		if answerLine(lines[i]) != "" {
+			last = i
 		}
+	}
+	answer := ""
+	for i, line := range lines[:last+1] {
+		line = answerLine(line)
+		if line != "ANSWER: YES" && line != "ANSWER: NO" {
+			continue
+		}
+		if i != last || answer != "" {
+			return verificationflow.ReviewUncertain
+		}
+		answer = line
 	}
 	switch answer {
 	case "ANSWER: YES":
