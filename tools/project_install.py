@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 
+import dependency_cache_install
 import install_container_run
 
 REFERENCES = ('os-santiago/homedir', 'os-santiago/saferus')
@@ -123,6 +124,26 @@ def delivery_scope(manifest, environment, registry=None):
         # pipeline builds on lies in the same registry.
         raise ValueError('The project manifest delivery.baseImage must be an image of the delivery registry (' + registry + '/...)')
     return {'namespace': delivery['namespace']}
+
+
+def poms_protected(manifest):
+    """project.Manifest.ProtectsPOMs: the manifest's verification guards every
+    pom.xml a merge can carry when one of its verification.harnessGlobs or
+    verification.dependencies.keyGlobs matches a POM at the root and nested —
+    only a '**' segment spans directories, so one glob matching both probes
+    reaches pom.xml at every depth. The delivery dependency refresh compiles
+    and packages the merged POMs outside the sandbox (egress to the
+    repository manager only), so it is safe only then
+    (docs/operations/delivery-controller.md#dependency-refresh)."""
+    verification = manifest.get('verification') if isinstance(manifest, dict) else None
+    if not isinstance(verification, dict):
+        return False
+    globs = [g for g in (verification.get('harnessGlobs') or []) if isinstance(g, str)]
+    dependencies = verification.get('dependencies')
+    if isinstance(dependencies, dict):
+        globs += [g for g in (dependencies.get('keyGlobs') or []) if isinstance(g, str)]
+    return any(dependency_cache_install.match_glob(g, 'pom.xml')
+               and dependency_cache_install.match_glob(g, 'mod/pom.xml') for g in globs)
 
 
 # The Kubernetes default service node port range (project.MinDeliveryNodePort

@@ -744,7 +744,11 @@ networks. Its settings come from the `ai-sdlc-maven-settings` ConfigMap.
 Without a repository manager the controller never writes the cache, as
 before.
 
-**Readiness, before any claim.** With `delivery.dependencyRefresh`, every
+**Readiness, before any claim.** With `delivery.dependencyRefresh`, a
+manifest whose verification protects no POM is refused first: the poll
+claims nothing (`delivery-refresh-unprotected`) and reads nothing from the
+cluster, so a merge's run stays queued until the manifest or the setting
+is fixed ([trust decision](#dependency-refresh)). Otherwise every
 poll first reads the installed `maven-dependencies` Task and the
 `ai-sdlc-maven-settings` ConfigMap (`get`s limited by `resourceNames`, granted
 only with the setting). Until the Task's egress label is `repository-manager`
@@ -755,9 +759,10 @@ in-cluster manager's URL is its Service's cluster IP), so a merge waiting
 during an install is delivered once they exist instead of failing. This
 also holds deliveries that would not refresh; a Task re-applied in the
 public-HTTPS mode, or removed settings, stops all deliveries until fixed.
-The same check runs again after the claim, before the first fill, and a
-change in between fails the run with `dependency-refresh-failed` before any
-effect.
+The same check runs again after the claim, before the first fill — read up
+to three times, with the poll interval and a claim renewal between
+attempts (below) — and a change, or a read still failing, in between fails
+the run with `dependency-refresh-failed` before any effect.
 
 **Trigger.** After the source is re-verified, and before `pipeline-run`, when
 a verified changed path of the merge matches a dependency key glob: the
@@ -815,8 +820,12 @@ after verification and review; any other build change is refused as
 `harness-changed`. A manifest that declares neither gives the verifier no
 such guard: a candidate could then change plugins in a POM, and the refresh
 would run them. The refresh's own default globs (below) only decide when to
-refresh; they add no protection to verification. Enable the refresh only for
-manifests that protect their POMs. The
+refresh; they add no protection to verification. The installer therefore
+refuses the refresh for a manifest that does not protect its POMs, and a
+controller the setting reaches anyway claims nothing
+(`delivery-refresh-unprotected`, before the readiness check, so it reads
+nothing from the cluster): merges stay queued until the manifest or the
+setting is fixed. The
 revision is a verified merge, and the admission policy pins the module's
 reviewed services and Maven arguments and the no-tests mode. This narrows,
 but does not change, the trust of an operator fill of the base head, which

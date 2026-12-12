@@ -27,6 +27,7 @@ func refreshHarness(t *testing.T) *harness {
 		"rest-heroes":   {Services: []string{"postgres"}, Browser: true},
 	}
 	h.installed.DependencyGlobs = project.DefaultDependencyKeyGlobs
+	h.installed.ProtectsPOMs = true
 	h.c.TaskEgress = func(context.Context) (string, error) { return RepositoryManagerEgress, nil }
 	h.c.RefreshSettings = func(context.Context) error { return nil }
 	// A fill publishes a commit and a Maven summary, never an image.
@@ -306,6 +307,28 @@ func TestNothingIsClaimedUntilTheRefreshCanRun(t *testing.T) {
 	off.c.TaskEgress = nil
 	if state, _ := off.deliverMerge(t, "rest-villains", "rest-villains/pom.xml"); state != "delivery-succeeded" {
 		t.Fatal(state)
+	}
+}
+
+// The fill compiles and packages the merged POMs outside the sandbox, so
+// the installer enables the refresh only for a manifest whose verification
+// protects them (project.Manifest.ProtectsPOMs). If the setting still
+// reaches the controller, nothing is claimed — as for the readiness — and
+// nothing is read from the cluster; a merge's run stays queued until the
+// manifest or the setting is fixed, then it delivers.
+func TestTheRefreshIsRefusedForAManifestThatProtectsNoPOM(t *testing.T) {
+	h := refreshHarness(t)
+	h.installed.ProtectsPOMs = false
+	reads := 0
+	h.c.TaskEgress = func(context.Context) (string, error) { reads++; return RepositoryManagerEgress, nil }
+	state, run := h.deliverMerge(t, "rest-villains", "rest-villains/pom.xml")
+	if state != "delivery-refresh-unprotected" || run == nil || run.State != store.DeliveryQueued || reads != 0 ||
+		h.order() != "" || len(h.pipelines.created) != 0 {
+		t.Fatal(state, run, reads, h.order())
+	}
+	h.installed.ProtectsPOMs = true
+	if state, err := h.c.PollOnce(context.Background()); err != nil || state != "delivery-succeeded" {
+		t.Fatal("the queued run is not delivered once the manifest protects its POMs", state, err)
 	}
 }
 
