@@ -75,6 +75,12 @@ SANDBOXED_TASKS = {'ai-sdlc-maven-build-test': 'build-test', 'ai-sdlc-maven-buil
                    'ai-sdlc-maven-image': 'build-test'}
 # Candidate-code pods carry this class; a ResourceQuota allows one at a time.
 CANDIDATE_PRIORITY = 'ai-sdlc-ci-candidate'
+# Loopback-only name resolution of the sandboxed build-test pod, as the
+# controller renders it (tektontasks.SandboxedPodTemplate, issue 1198):
+# every lookup fails at once instead of waiting on the cluster resolver,
+# which the CI namespace's default-deny policy drops under a sandbox with a
+# pod network (Kata on OpenShift).
+SANDBOX_DNS = {'dnsPolicy': 'None', 'dnsConfig': {'nameservers': ['127.0.0.1']}}
 POD_SECURITY = {'runAsNonRoot': True, 'runAsUser': 65532, 'runAsGroup': 65532, 'fsGroup': 65532,
                 'seccompProfile': {'type': 'RuntimeDefault'}}
 PLATFORMS = ('kind', 'openshift')
@@ -197,7 +203,8 @@ def pipeline_run(pipeline, repository, revision, params, workspaces, target, run
             raise ValueError('Invalid runtime class name')
         spec['taskRunSpecs'] = [{'pipelineTaskName': SANDBOXED_TASKS[pipeline],
                                  'podTemplate': dict(pod, runtimeClassName=runtime_class,
-                                                     priorityClassName=CANDIDATE_PRIORITY)}]
+                                                     priorityClassName=CANDIDATE_PRIORITY,
+                                                     **json.loads(json.dumps(SANDBOX_DNS)))}]
     return {'apiVersion': 'tekton.dev/v1', 'kind': 'PipelineRun',
             'metadata': {'generateName': pipeline.removeprefix('ai-sdlc-') + '-', 'namespace': tekton_ci_install.CI_NAMESPACE,
                          'labels': {'app.kubernetes.io/part-of': 'ai-sdlc', 'ai-sdlc.io/pipeline': pipeline,

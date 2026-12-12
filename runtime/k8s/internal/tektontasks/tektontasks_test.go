@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"os"
@@ -105,8 +106,13 @@ func TestToolRequestsRenderInstalledPipelinesWithManifestInputs(t *testing.T) {
 	}
 	sandbox := spec["taskRunSpecs"].([]any)[0].(map[string]any)
 	if template := sandbox["podTemplate"].(map[string]any); sandbox["pipelineTaskName"] != "build-test" || template["runtimeClassName"] != "ai-sdlc-offline" ||
-		template["priorityClassName"] != "ai-sdlc-ci-candidate" {
+		template["priorityClassName"] != "ai-sdlc-ci-candidate" || template["dnsPolicy"] != "None" ||
+		fmt.Sprint(template["dnsConfig"]) != "map[nameservers:[127.0.0.1]]" || template["automountServiceAccountToken"] != false {
 		t.Fatal("sandbox not applied to build-test", sandbox)
+	}
+	// The run template keeps the cluster resolver: the fetch tasks need it.
+	if _, set := spec["taskRunTemplate"].(map[string]any)["podTemplate"].(map[string]any)["dnsPolicy"]; set {
+		t.Fatal("loopback name resolution would cut the fetch tasks off")
 	}
 	npmObject, _ := npm.PipelineRun("ai-sdlc-offline")
 	if npmObject["spec"].(map[string]any)["taskRunSpecs"] != nil {

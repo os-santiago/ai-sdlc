@@ -223,6 +223,13 @@ func TestPodsWithoutAnalysisRenderExactlyAsBefore(t *testing.T) {
 			t.Fatal(run, "diagnose argument", command)
 		}
 		container["command"] = command[:7]
+		// Loopback-only name resolution (issue 1198); removing it
+		// reproduces main.
+		if spec["dnsPolicy"] != "None" || fmt.Sprint(spec["dnsConfig"]) != "map[nameservers:[127.0.0.1]]" {
+			t.Fatal(run, "name resolution", spec["dnsPolicy"], spec["dnsConfig"])
+		}
+		delete(spec, "dnsPolicy")
+		delete(spec, "dnsConfig")
 		raw, _ := json.Marshal(w)
 		if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != want[run] {
 			t.Fatalf("%s pod changed: %s", run, got)

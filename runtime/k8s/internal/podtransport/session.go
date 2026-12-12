@@ -103,7 +103,11 @@ func Bind(ctx context.Context, c *Client, b Binding) (*Session, error) {
 func PodDefaultsForTest(s *core.PodSpec) { applyDefaults(s) }
 
 func applyDefaults(s *core.PodSpec) {
-	s.DNSPolicy = core.DNSClusterFirst
+	// The API server defaults only an unset policy: a pod that states one
+	// (the repository-tests and browser pods' None) keeps it.
+	if s.DNSPolicy == "" {
+		s.DNSPolicy = core.DNSClusterFirst
+	}
 	s.SchedulerName = "default-scheduler"
 	s.ServiceAccountName = "default"
 	s.DeprecatedServiceAccount = "default"
