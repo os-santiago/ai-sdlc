@@ -44,7 +44,9 @@ current bindings before implementing that transition.
 A known unsent intent may be durably sealed only when its owner knows the external
 call was never made. Lost replies cannot be converted to no-send records. Cleanup
 uses only acknowledged resource UIDs. An unknown ConfigMap/Pod create outcome
-quarantines the run and blocks subsequent claims; it is never adopted by name.
+quarantines the run and blocks subsequent claims; it is never adopted by name
+alone: only a settled observation of an object carrying the run's identity, or of
+its absence, resolves it (see the controller's recovery section).
 Expired/failed claims have at most three cleanup attempts, spaced by 30 seconds.
 The runtime controller and actual UID-removal observer remain to be connected.
 

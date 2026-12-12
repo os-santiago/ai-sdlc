@@ -8,6 +8,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
+	"log"
 	"time"
 )
 
@@ -51,6 +52,9 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.DB.ExpireReviews(ctx) != nil {
 		return "", ControllerError{Stage: "expiry"}
 	}
+	// A quarantined cleanup is resolved from observation once settled
+	// (issue #1188); its run's cleanup then reopens and completes below.
+	reconcileEffects(ctx, r.DB, r.Client)
 	cleanup, e := r.DB.NextReviewCleanup(ctx)
 	if e != nil {
 		return "", ControllerError{Stage: "cleanup"}
@@ -154,4 +158,59 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		return "stopped", e
 	}
 	return "review-passed", nil
+}
+
+// reconcileEffectsLimit bounds the observations of one poll.
+const reconcileEffectsLimit = 4
+
+// reconcileLedger is the part of the review ledger that reconciliation uses
+// (*store.DB).
+type reconcileLedger interface {
+	ReviewReconciliations(context.Context, int) ([]store.ReviewReconciliation, int, error)
+	ResolveReviewEffect(context.Context, store.ReviewReconciliation, string) error
+	PaceReviewReconciliation(context.Context, store.ReviewClaim) error
+}
+
+// effectObserver reads a review effect's deterministic resource
+// (*podtransport.Client).
+type effectObserver interface {
+	ObserveReview(ctx context.Context, kind, name, workItem, assignment string) (string, bool, error)
+}
+
+// reconcileEffects resolves settled, unresolved create effects of
+// quarantined reviews (store.ReviewReconciliations) as the verifier does
+// (verificationflow): from a read-only observation of each effect's
+// deterministic name, absent proves nothing remains and present (an object
+// carrying the run's identity) names the UID cleanup then deletes. An
+// observation that resolves nothing paces that run's next observation; the
+// quarantine stays until an observation resolves it. Each outcome is one
+// bounded line, as is a count of skipped malformed rows.
+func reconcileEffects(ctx context.Context, ledger reconcileLedger, observer effectObserver) {
+	pending, skipped, err := ledger.ReviewReconciliations(ctx, reconcileEffectsLimit)
+	if skipped > 0 {
+		log.Printf("review cleanup reconciliation: skipped=%d malformed", skipped)
+	}
+	if err != nil {
+		return
+	}
+	for _, item := range pending {
+		effect := item.Effect
+		outcome := "unresolved"
+		uid, present, err := observer.ObserveReview(ctx, effect.Kind, effect.Name, item.WorkItem, item.Assignment)
+		if err == nil {
+			if !present {
+				uid = ""
+			}
+			if ledger.ResolveReviewEffect(ctx, item, uid) == nil {
+				outcome = "absent"
+				if present {
+					outcome = "observed"
+				}
+			}
+		}
+		if outcome == "unresolved" {
+			_ = ledger.PaceReviewReconciliation(ctx, effect.Claim)
+		}
+		log.Print("review cleanup reconciliation: effect=" + effect.Kind + " outcome=" + outcome)
+	}
 }

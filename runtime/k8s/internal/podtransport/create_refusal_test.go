@@ -129,18 +129,21 @@ func TestACreateNeverSentIsARefusal(t *testing.T) {
 }
 
 func TestObserveVerificationProvesAbsenceOrNamesTheObject(t *testing.T) {
+	command := "verification-" + strings.Repeat("a", 32) + strings.Repeat("0", 32)
 	name := "verify-" + strings.Repeat("a", 32) + "-inputs"
 	ctx := context.Background()
 	client, _ := refusalServer(t, true, 0, "", 404, `{"kind":"Status","code":404}`)
-	if uid, present, err := client.ObserveVerification(ctx, "config", name); err != nil || present || uid != "" {
+	if uid, present, err := client.ObserveVerification(ctx, command, "config", name); err != nil || present || uid != "" {
 		t.Fatal("absence", uid, present, err)
 	}
-	object := `{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"` + name + `","namespace":"ai-sdlc-verifiers","uid":"55555555-5555-4555-8555-555555555555"}}`
+	object := `{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"` + name + `","namespace":"ai-sdlc-verifiers","uid":"55555555-5555-4555-8555-555555555555","annotations":{"ai-sdlc.io/command":"` + command + `"}}}`
 	client, _ = refusalServer(t, true, 0, "", 200, object)
-	if uid, present, err := client.ObserveVerification(ctx, "config", name); err != nil || !present || uid != "55555555-5555-4555-8555-555555555555" {
+	if uid, present, err := client.ObserveVerification(ctx, command, "config", name); err != nil || !present || uid != "55555555-5555-4555-8555-555555555555" {
 		t.Fatal("present", uid, present, err)
 	}
-	// Another object, kind or namespace, or any other answer, resolves nothing.
+	// Another object, kind, namespace or request, or any other answer,
+	// resolves nothing (issue #1188: adoption requires the command
+	// annotation).
 	for _, c := range []struct {
 		status int
 		body   string
@@ -149,15 +152,51 @@ func TestObserveVerificationProvesAbsenceOrNamesTheObject(t *testing.T) {
 		{200, strings.Replace(object, `"ConfigMap"`, `"Pod"`, 1)},
 		{200, strings.Replace(object, `ai-sdlc-verifiers`, `default`, 1)},
 		{200, strings.Replace(object, `55555555-5555-4555-8555-555555555555`, `x`, 1)},
+		{200, strings.Replace(object, `"`+command+`"`, `"verification-`+strings.Repeat("f", 64)+`"`, 1)},
+		{200, strings.Replace(object, `,"annotations":{"ai-sdlc.io/command":"`+command+`"}`, ``, 1)},
 		{403, ``}, {500, ``}, {410, ``},
 	} {
 		client, _ = refusalServer(t, true, 0, "", c.status, c.body)
-		if _, _, err := client.ObserveVerification(ctx, "config", name); err == nil {
+		if _, _, err := client.ObserveVerification(ctx, command, "config", name); err == nil {
 			t.Fatal("unresolved answer accepted", c.status, c.body)
 		}
 	}
-	for _, bad := range [][2]string{{"config", "verify-" + strings.Repeat("a", 32) + "-baseline"}, {"secret", name}, {"config", "kube-root-ca.crt"}} {
-		if _, _, err := client.ObserveVerification(ctx, bad[0], bad[1]); err == nil {
+	other := "verification-" + strings.Repeat("c", 64)
+	for _, bad := range [][3]string{{command, "config", "verify-" + strings.Repeat("a", 32) + "-baseline"}, {command, "secret", name}, {command, "config", "kube-root-ca.crt"}, {other, "config", name}, {"not-a-command", "config", name}} {
+		if _, _, err := client.ObserveVerification(ctx, bad[0], bad[1], bad[2]); err == nil {
+			t.Fatal("unbound name observed", bad)
+		}
+	}
+}
+
+func TestObserveReviewProvesAbsenceOrNamesTheRunsObject(t *testing.T) {
+	work, assignment := "11111111-1111-4111-8111-111111111111", strings.Repeat("d", 64)
+	config, pod := "assignment-"+strings.Repeat("d", 32), "executor-"+work+"-1"
+	ctx := context.Background()
+	client, _ := refusalServer(t, true, 0, "", 404, `{"kind":"Status","code":404}`)
+	for _, c := range [][2]string{{"config", config}, {"pod", pod}} {
+		if uid, present, err := client.ObserveReview(ctx, c[0], c[1], work, assignment); err != nil || present || uid != "" {
+			t.Fatal("absence", c, uid, present, err)
+		}
+	}
+	object := `{"kind":"Pod","apiVersion":"v1","metadata":{"name":"` + pod + `","namespace":"ai-sdlc-reviewers","uid":"55555555-5555-4555-8555-555555555555","labels":{"ai-sdlc.io/work-item":"` + work + `"},"annotations":{"ai-sdlc.io/assignment-sha256":"` + assignment + `"}}}`
+	client, _ = refusalServer(t, true, 0, "", 200, object)
+	if uid, present, err := client.ObserveReview(ctx, "pod", pod, work, assignment); err != nil || !present || uid != "55555555-5555-4555-8555-555555555555" {
+		t.Fatal("present", uid, present, err)
+	}
+	for _, body := range []string{
+		strings.Replace(object, `"ai-sdlc-reviewers"`, `"ai-sdlc-executors"`, 1),
+		strings.Replace(object, `"Pod"`, `"ConfigMap"`, 1),
+		strings.Replace(object, `"`+assignment+`"`, `"`+strings.Repeat("e", 64)+`"`, 1),
+		strings.Replace(object, `"ai-sdlc.io/work-item":"`+work+`"`, `"ai-sdlc.io/work-item":"other"`, 1),
+	} {
+		client, _ = refusalServer(t, true, 0, "", 200, body)
+		if _, _, err := client.ObserveReview(ctx, "pod", pod, work, assignment); err == nil {
+			t.Fatal("foreign object adopted", body)
+		}
+	}
+	for _, bad := range [][4]string{{"pod", "executor-" + work + "-2", work, assignment}, {"config", "assignment-" + strings.Repeat("e", 32), work, assignment}, {"import", pod, work, assignment}, {"pod", pod, "x", assignment}, {"config", config, work, "x"}} {
+		if _, _, err := client.ObserveReview(ctx, bad[0], bad[1], bad[2], bad[3]); err == nil {
 			t.Fatal("unbound name observed", bad)
 		}
 	}

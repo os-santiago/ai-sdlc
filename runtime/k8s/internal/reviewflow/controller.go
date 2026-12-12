@@ -186,54 +186,25 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}()
 	auth := currentAuthority{db: db, policy: policy, load: load, expected: p}
 	fence := func(ctx context.Context) error { _, e := auth.AuthorizeReview(ctx, p.run, claim); return e }
-	effect := func(kind string, invoke func() (string, string, error)) error {
-		if fence(ctx) != nil {
-			return ErrReview
-		}
-		intent, e := db.BeginReviewEffect(ctx, claim, kind)
-		if e != nil {
-			return e
-		}
-		if fence(ctx) != nil {
-			cancelCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-			defer stop()
-			_ = db.CancelUnsentReviewEffect(cancelCtx, intent)
-			return ErrReview
-		}
-		uid, digest, e := invoke()
-		if e != nil {
-			// A definitive refusal (quota, RBAC, admission, or never sent)
-			// created nothing: record it as not sent, so cleanup completes
-			// instead of quarantining every later review (issue #1186).
-			if _, refused := podtransport.CreateRefusal(e); refused && uid == "" {
-				cancelCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = db.CancelUnsentReviewEffect(cancelCtx, intent)
-				stop()
-				return e
-			}
-			// A pod the create response named, though a later check failed:
-			// acknowledge it so cleanup can delete exactly that object.
-			if kind == "pod" && uid != "" {
-				ackCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = db.AcknowledgeReviewEffect(ackCtx, intent, uid, digest)
-				stop()
-			}
-			return e
-		}
-		if db.AcknowledgeReviewEffect(ctx, intent, uid, digest) != nil {
-			return ErrReview
-		}
-		return fence(ctx)
+	effect := func(kind string, invoke func(context.Context) (string, string, error)) error {
+		return runEffect(ctx, db, claim, kind, fence, invoke)
 	}
 	stage = "config"
-	if effect("config", func() (string, string, error) { configUID, e = resources.CreateConfig(ctx); return configUID, "", e }) != nil {
+	if e := effect("config", func(ctx context.Context) (string, string, error) {
+		var e error
+		configUID, e = resources.CreateConfig(ctx)
+		return configUID, "", e
+	}); e != nil {
+		stage = refusedStage(stage, e)
 		return proof, ControllerError{Stage: stage}
 	}
 	stage = "pod"
-	if effect("pod", func() (string, string, error) {
+	if e := effect("pod", func(ctx context.Context) (string, string, error) {
+		var e error
 		podUID, e = resources.CreatePodObserved(ctx, configUID)
 		return podUID, "", e
-	}) != nil {
+	}); e != nil {
+		stage = refusedStage(stage, e)
 		return proof, ControllerError{Stage: stage}
 	}
 	stage = "readiness"
@@ -243,7 +214,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	stage = "import"
 	var importErr error
-	if effect("import", func() (string, string, error) {
+	if effect("import", func(ctx context.Context) (string, string, error) {
 		importErr = session.ImportSource(ctx, p.source)
 		return podUID, p.tree, importErr
 	}) != nil {
@@ -254,7 +225,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return proof, ControllerError{Stage: stage}
 	}
 	stage = "start"
-	if effect("start", func() (string, string, error) { return podUID, "", session.Start(ctx) }) != nil {
+	if effect("start", func(ctx context.Context) (string, string, error) { return podUID, "", session.Start(ctx) }) != nil {
 		return proof, ControllerError{Stage: stage}
 	}
 	dispatcher := modelbroker.ReviewDispatcher{DB: db, Provider: provider, Mailbox: session, Authority: auth, ConfigurationDigest: p.run.ConfigurationDigest, Changes: p.changes}
@@ -275,7 +246,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	stage = "export"
 	var summary podtransport.Review
-	if effect("export", func() (string, string, error) {
+	if effect("export", func(ctx context.Context) (string, string, error) {
 		exported, e := session.ExportCandidate(ctx)
 		if e != nil {
 			return "", "", e

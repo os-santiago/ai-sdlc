@@ -119,7 +119,13 @@ An uncertain cleanup is reconciled from observation, as merge and publication
 effects are: once the request's claim has ended and a fixed 120-second settle
 window has passed, each poll observes up to four unresolved effects by their
 deterministic name in `ai-sdlc-verifiers`. A 404 records the effect as not
-sent; an object of that exact name, kind and namespace records its UID. When
+sent; an object of that exact name, kind and namespace whose
+`ai-sdlc.io/command` annotation names the request records its UID. A row whose
+name is not its request's deterministic name is skipped and counted
+(`skipped=N malformed`) without blocking the rest of the batch; its request
+stays quarantined. Every create is bounded by the claim's deadline, including
+the repository-tests creates after the claim starts renewing, so no create can
+reach the API server after the claim ended (issue #1188). When
 no unresolved effect remains, the request's cleanup reopens with three fresh
 attempts, deletes every acknowledged UID and completes, and the next work is
 claimed. An observation that resolves nothing waits 60 seconds before the next

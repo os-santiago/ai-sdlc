@@ -21,40 +21,50 @@ const verificationSettle = `interval '120 seconds'`
 // unresolved, so a lasting API failure is not read every poll.
 const verificationReconcilePace = `interval '60 seconds'`
 
+// reconcileScanFactor bounds the rows a reconciliation listing reads per
+// effect it may return, so malformed rows are skipped without starving it.
+const reconcileScanFactor = 4
+
 // VerificationReconciliations lists up to limit unresolved effects of failed
 // requests whose cleanup is uncertain and whose original attempt has
-// settled, oldest first. It grants no write.
-func (db *DB) VerificationReconciliations(ctx context.Context, limit int) ([]VerificationEffect, error) {
+// settled, oldest first, and how many malformed rows it skipped (a row whose
+// resource name is not its request's deterministic name, or that cannot be
+// read). A malformed row never blocks the rest of the batch; its caller logs
+// the count. It reads up to reconcileScanFactor rows per listed effect, so a
+// few malformed rows cannot starve the batch either. It grants no write.
+func (db *DB) VerificationReconciliations(ctx context.Context, limit int) ([]VerificationEffect, int, error) {
 	if limit < 1 || limit > 16 {
-		return nil, ErrExecution
+		return nil, 0, ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if AssertComponent(ctx, db.Pool, "verifier") != nil {
-		return nil, ErrExecution
+		return nil, 0, ErrExecution
 	}
 	rows, err := db.Pool.QueryContext(ctx, `SELECT r.id,r.claim_token,r.claim_until,e.kind,e.token,e.resource_name
  FROM verification_effects e JOIN verification_requests r ON r.id=e.request_id
  WHERE r.state='failed' AND r.cleanup_state='uncertain' AND r.claim_token IS NOT NULL AND r.claim_until IS NOT NULL
  AND r.claim_until+`+verificationSettle+`<clock_timestamp() AND r.cleanup_next_at<=clock_timestamp()
  AND e.resource_uid IS NULL AND e.not_sent_at IS NULL
- ORDER BY e.created_at,r.id,e.kind LIMIT $1`, limit)
+ ORDER BY e.created_at,r.id,e.kind LIMIT $1`, limit*reconcileScanFactor)
 	if err != nil {
-		return nil, ErrExecution
+		return nil, 0, ErrExecution
 	}
 	defer rows.Close()
 	var result []VerificationEffect
-	for rows.Next() {
+	skipped := 0
+	for rows.Next() && len(result) < limit {
 		var e VerificationEffect
-		if rows.Scan(&e.Claim.ID, &e.Claim.Token, &e.Claim.Until, &e.Kind, &e.Token, &e.Name) != nil || e.Name != verificationResourceName(e.Claim.ID, e.Kind) {
-			return nil, ErrExecution
+		if rows.Scan(&e.Claim.ID, &e.Claim.Token, &e.Claim.Until, &e.Kind, &e.Token, &e.Name) != nil || e.Name == "" || e.Name != verificationResourceName(e.Claim.ID, e.Kind) || !lifecycleUUID.MatchString(e.Token) {
+			skipped++
+			continue
 		}
 		result = append(result, e)
 	}
 	if rows.Err() != nil {
-		return nil, ErrExecution
+		return nil, 0, ErrExecution
 	}
-	return result, nil
+	return result, skipped, nil
 }
 
 // ResolveVerificationEffect records the observed outcome of one settled,
