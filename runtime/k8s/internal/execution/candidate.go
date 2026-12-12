@@ -271,7 +271,10 @@ func stopRefusedCapture(db *store.DB, claim store.ExecutionClaim, reason string)
 // traceRecord encodes a read trace with the number of test files the delta
 // changes, by the test globs of the manifest the authorizing policy binds
 // (steptrace.UnknownTestFiles without one). Paths are only matched here,
-// never kept. No trace, or one that cannot be encoded, is "".
+// never kept. No trace, or one that cannot be encoded, is "". A trace the
+// previous release's transfer helper cut at steptrace.LegacyMaxSteps during
+// a rolling upgrade is stored verbatim (EncodeStored): the store and the
+// database admit exactly that readable record (#1005).
 func traceRecord(trace *steptrace.Trace, repository, projectSHA256 string, delta candidate.Delta) string {
 	if trace == nil {
 		return ""
@@ -285,7 +288,7 @@ func traceRecord(trace *steptrace.Trace, repository, projectSHA256 string, delta
 			}
 		}
 	}
-	encoded, err := steptrace.Record{Trace: *trace, TestFiles: tests}.Encode()
+	encoded, err := steptrace.Record{Trace: *trace, TestFiles: tests}.EncodeStored()
 	if err != nil {
 		return ""
 	}

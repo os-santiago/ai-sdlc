@@ -138,9 +138,17 @@ func TestEncodingRoundTripsAndRejectsEverythingElse(t *testing.T) {
 	if back, err := DecodeRecord(unknown); err != nil || back.TestFiles != UnknownTestFiles || !strings.HasPrefix(unknown, "7:-:") {
 		t.Fatal("unknown test files", unknown, err)
 	}
-	for _, bad := range []Record{{Trace: trace, TestFiles: 65}, {Trace: trace, TestFiles: -2}, {Trace: Trace{Total: 0, Steps: []Step{{ClassRead, true, 0, 0}}}}} {
+	// EncodeStored is the same stored form for a record a reader holds; for a
+	// record a writer produces it is byte-identical to Encode (#1005).
+	if stored, err := record.EncodeStored(); err != nil || stored != "7:2:sk23rk14ef10ef00ek11bk12ok10" || len(stored) > MaxRecordBytes {
+		t.Fatal("stored record", stored, err)
+	}
+	for _, bad := range []Record{{Trace: trace, TestFiles: 65}, {Trace: trace, TestFiles: -2}, {Trace: Trace{Total: 60, Steps: make([]Step, 47)}, TestFiles: 0}, {Trace: Trace{Total: 0, Steps: []Step{{ClassRead, true, 0, 0}}}}} {
 		if _, err := bad.Encode(); err == nil {
 			t.Fatal("encoded", bad)
+		}
+		if _, err := bad.EncodeStored(); err == nil {
+			t.Fatal("stored", bad)
 		}
 	}
 	for _, bad := range []string{"7:sk23", "1:65:rk00", "1:x:rk00", "0:0:rk00", "1:01:rk00"} {
@@ -185,6 +193,12 @@ func TestEncodingRoundTripsAndRejectsEverythingElse(t *testing.T) {
 		t.Fatal("historical attribute refused", back.Counts().Attribute())
 	} else if _, err := back.Encode(); err == nil {
 		t.Fatal("encoded a 48-step cut of a 60-step trace")
+	} else if stored, err := back.EncodeStored(); err != nil || stored != "60:2:"+legacy {
+		// A decoded legacy record is stored verbatim (#1005): the same wire
+		// grammar DecodeRecord and the database check admit.
+		t.Fatal("legacy record not stored verbatim", stored, err)
+	} else if again, err := DecodeRecord(stored); err != nil || fmt.Sprint(again) != fmt.Sprint(back) {
+		t.Fatal("stored legacy record round trip", err)
 	}
 	if back, err := Decode("9999:" + legacy); err != nil || len(back.Steps) != LegacyMaxSteps {
 		t.Fatal("48-step historical trace refused", err)
