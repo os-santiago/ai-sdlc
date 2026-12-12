@@ -42,12 +42,14 @@
         or ai_sdlc_production_image_registry_endpoint is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[0-9]{1,5})?$')
       - ai_sdlc_production_runtime_class == '' or ai_sdlc_production_runtime_class is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
       - ai_sdlc_production_project_manifest == '' or ai_sdlc_production_project_manifest is match('^/')
+      - ai_sdlc_production_pusher_token_wait_seconds | string is match('^[0-9]{1,3}$')
+      - ai_sdlc_production_pusher_token_wait_seconds | int <= 600
     fail_msg: >-
       Invalid production inputs: lowercase namespaces, the registry host registry.<namespace>.svc.cluster.local,
       an IPv4 cluster IP, images pinned by digest, owner/name, a full revision (or empty), distinct modules,
       the exposure nodeport or route, a DNS apps domain (or empty) and an absolute CA file path (or empty);
       the platform kind or openshift (openshift: exposure route, a DNS registry endpoint, a RuntimeClass name
-      and an absolute project manifest path, each or empty).
+      and an absolute project manifest path, each or empty; a pusher token wait of 0 to 600 seconds).
     quiet: true
 
 - name: Validate the modules

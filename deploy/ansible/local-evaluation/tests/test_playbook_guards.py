@@ -1339,6 +1339,7 @@ class PlaybookGuards(unittest.TestCase):
                 del module['node_port']
         del self.scenario['productionNode']
         self.scenario.update({'serviceAccounts': ['ai-sdlc-delivery-pusher'], 'token': self.TOKEN,
+                              'pusherFills': {'ai-sdlc-ci/ai-sdlc-delivery-pusher-token': 0},
                               'routeHosts': {'rest-villains': 'rest-villains-ai-sdlc-production.apps.example.test'}})
         return values
 
@@ -1349,7 +1350,19 @@ class PlaybookGuards(unittest.TestCase):
 
     def test_production_openshift_seeds_the_base_and_renders_no_fixed_identity(self):
         values = self.openshift()
+        # The token controller fills the pusher's token Secret one poll late.
+        self.scenario['pusherFills']['ai-sdlc-ci/ai-sdlc-delivery-pusher-token'] = 1
         objects = self.route_attempt(values)
+        # The preflight asks only for the type and whether the token key is
+        # present (never .data.token itself), once more after the first miss.
+        checks = [c['argv'] for c in self.calls if c['tool'] == 'kubectl' and 'ai-sdlc-delivery-pusher-token' in c['argv']]
+        self.assertEqual(len(checks), 2)
+        argv = checks[0][checks[0].index('get'):]
+        self.assertEqual(argv[:-1], ['get', 'secret', 'ai-sdlc-delivery-pusher-token', '-n', 'ai-sdlc-ci', '--ignore-not-found', '-o'])
+        self.assertTrue(argv[-1].startswith('go-template-file=') and argv[-1].endswith('/roles/production/files/pusher-token.gotmpl'))
+        with open(argv[-1].split('=', 1)[1]) as template:
+            self.assertEqual(template.read(), '{{.type}} {{with .metadata.annotations}}{{index . "kubernetes.io/service-account.name"}}{{end}}{{with .data}}{{if .token}} token{{end}}{{end}}')
+        self.assertNotIn('jsonpath', ' '.join(checks[0]))
         # The token reaches only skopeo login, on standard input; never an argument or the output.
         self.assertNotIn(self.TOKEN, self.output)
         holders = [c for c in self.calls if c['stdin'] and self.TOKEN in c['stdin']]
@@ -1460,15 +1473,29 @@ class PlaybookGuards(unittest.TestCase):
              'is not the cluster its OpenShift installation record names'),
             ({}, lambda: self.scenario.update(serviceAccounts=[]), 'Require the delivery pusher'),
             ({}, lambda: self.scenario.update(pipelines=[]), 'Require the image pipeline'),
+            # The pusher's token Secret (#1207): missing, never filled within
+            # the bounded wait, or not a service-account token.
+            ({}, lambda: self.scenario.update(pusherFills={}),
+             'Secret ai-sdlc-ci/ai-sdlc-delivery-pusher-token does not exist after 2s'),
+            ({}, lambda: self.scenario.update(pusherFills={'ai-sdlc-ci/ai-sdlc-delivery-pusher-token': 5}),
+             'is not a filled kubernetes.io/service-account-token of ai-sdlc-delivery-pusher after 2s'),
+            ({}, lambda: self.scenario.update(pusherFillType='Opaque'),
+             'is not a filled kubernetes.io/service-account-token'),
+            # A filled token of another ServiceAccount under the pusher's name.
+            ({}, lambda: self.scenario.update(pusherFillAccount='default'),
+             'is not a filled kubernetes.io/service-account-token of ai-sdlc-delivery-pusher'),
+            (dict(ai_sdlc_production_pusher_token_wait_seconds=601), None, 'Invalid production inputs'),
         )
         for change, prepare, message in cases:
             with self.subTest(change=change, message=message):
                 self.setUp()
-                values = self.openshift(**change)
+                values = self.openshift(**dict({'ai_sdlc_production_pusher_token_wait_seconds': 2}, **change))
                 if prepare:
                     prepare()
                 self.assertNotEqual(self.run_production(values), 0)
                 self.assertIn(message, self.output)
+                if 'pusher-token' in message:
+                    self.assertIn('Remedy: rerun ./install.sh openshift up', self.output)
                 self.assert_no_openshift_write()
 
     def test_production_refuses_check_mode(self):

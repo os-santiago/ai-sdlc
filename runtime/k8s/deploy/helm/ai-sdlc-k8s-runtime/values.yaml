@@ -451,9 +451,10 @@ delivery:
   # before); internal, the OpenShift integrated registry, with registry set
   # to image-registry.openshift-image-registry.svc:5000/<delivery namespace>
   # (a dedicated ai-sdlc-delivery-pusher ServiceAccount in ai-sdlc-ci bound
-  # to system:image-builder, whose operator-created token Secret only the
-  # push Task mounts, and system:image-puller for the production namespace;
-  # requires openshift.enabled); or external, an operator registry
+  # to system:image-builder, whose token Secret the chart renders without
+  # data for the cluster to fill and only the push Task mounts, and
+  # system:image-puller for the production namespace; requires
+  # openshift.enabled); or external, an operator registry
   # (host[:port][/path]) reached on registryEgressCIDRs, pushed to with the
   # operator's dockerconfigjson Secret registryPushSecret in ai-sdlc-ci (only
   # its name is referenced). TLS is verified for internal and external

@@ -79,7 +79,12 @@ class SelectionTests(unittest.TestCase):
                                              'secret': 'ai-sdlc-delivery-pusher-token', 'clusterRole': 'system:image-builder'})
         self.assertEqual(registry.push_identity(selection), [{
             'apiVersion': 'v1', 'kind': 'ServiceAccount', 'metadata': {'name': 'ai-sdlc-delivery-pusher', 'namespace': 'ai-sdlc-ci'},
-            'automountServiceAccountToken': False}])
+            'automountServiceAccountToken': False}, {
+            # The token Secret is a request only (#1207): no data or
+            # stringData; the cluster's token controller fills it.
+            'apiVersion': 'v1', 'kind': 'Secret', 'type': 'kubernetes.io/service-account-token',
+            'metadata': {'name': 'ai-sdlc-delivery-pusher-token', 'namespace': 'ai-sdlc-ci',
+                         'annotations': {'kubernetes.io/service-account.name': 'ai-sdlc-delivery-pusher'}}}])
         self.assertEqual(registry.push_identity(external()), [])
         self.assertEqual(registry.select('internal', platform='openshift', namespace='team-prod')['registry'],
                          'image-registry.openshift-image-registry.svc:5000/team-prod')
@@ -350,7 +355,8 @@ class InstallerTests(unittest.TestCase):
             names = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']) for d in docs}
             self.assertLessEqual({('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-builder'),
                                   ('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-puller'),
-                                  ('ServiceAccount', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher')}, names)
+                                  ('ServiceAccount', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher'),
+                                  ('Secret', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher-token')}, names)
 
     def test_external_plan_renders_its_values_on_openshift(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -580,7 +586,8 @@ class ChartTests(unittest.TestCase):
                       pod['containers'][0]['volumeMounts'])
         self.assertFalse([v for v in pod['volumes'] if 'secret' in v])
         bindings = [d for d in docs if d['kind'] == 'RoleBinding' and 'image' in d['metadata']['name']]
-        pusher = [d for d in docs if d['kind'] == 'ServiceAccount' and d['metadata']['name'] == 'ai-sdlc-delivery-pusher']
+        pusher = [d for d in docs if (d['kind'], d['metadata']['name']) in (
+            ('ServiceAccount', 'ai-sdlc-delivery-pusher'), ('Secret', 'ai-sdlc-delivery-pusher-token'))]
         for doc in bindings + pusher:
             doc['metadata'].pop('labels')
         self.assertEqual(bindings, registry.role_bindings(selection, NAMESPACE))
@@ -588,6 +595,7 @@ class ChartTests(unittest.TestCase):
         added = sorted(set(map(tuple, surfaces['documents'])) - set(map(tuple, self.ZOT_GOLDEN['documents'])))
         self.assertEqual(added, [('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-builder'),
                                  ('RoleBinding', NAMESPACE, 'ai-sdlc-delivery-image-puller'),
+                                 ('Secret', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher-token'),
                                  ('ServiceAccount', 'ai-sdlc-ci', 'ai-sdlc-delivery-pusher')])
         # No rendered binding grants the CI runner (or all of ai-sdlc-ci) anything in production.
         for binding in (d for d in docs if d['kind'] in ('RoleBinding', 'ClusterRoleBinding')):
@@ -595,7 +603,12 @@ class ChartTests(unittest.TestCase):
             if binding['metadata'].get('namespace') == NAMESPACE or binding['kind'] == 'ClusterRoleBinding':
                 self.assertNotIn('ai-sdlc-ci-runner', subjects)
                 self.assertNotIn('system:serviceaccounts:ai-sdlc-ci', subjects)
-        self.assertFalse([d for d in docs if d['kind'] in ('ClusterRoleBinding', 'Secret') and 'delivery' in d['metadata']['name']])
+        self.assertFalse([d for d in docs if d['kind'] == 'ClusterRoleBinding' and 'delivery' in d['metadata']['name']])
+        # The only rendered Secret is the pusher's token request: no data, no
+        # stringData, and no immutable flag (the controller must fill it).
+        secrets = [d for d in docs if d['kind'] == 'Secret']
+        self.assertEqual([(d['metadata']['name'], sorted(d)) for d in secrets],
+                         [('ai-sdlc-delivery-pusher-token', ['apiVersion', 'kind', 'metadata', 'type'])])
 
     def test_external_references_the_secret_name_without_reading_it(self):
         selection = external()

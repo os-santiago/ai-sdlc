@@ -127,3 +127,7 @@ ai_sdlc_production_runtime_class: ""
 # is dropped (Routes, not node ports). Written to
 # <state>/production/project-manifest.openshift.json; empty: no manifest.
 ai_sdlc_production_project_manifest: ""
+# openshift only: how long the role waits for the cluster's token controller
+# to fill the pusher's token Secret (ai-sdlc-ci/ai-sdlc-delivery-pusher-token,
+# which the chart renders) before it refuses to start an image run; 0 to 600.
+ai_sdlc_production_pusher_token_wait_seconds: 60

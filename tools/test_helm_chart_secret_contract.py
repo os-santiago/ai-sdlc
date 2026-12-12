@@ -12,8 +12,10 @@ import unittest
 
 import yaml
 
+import delivery_registry
 import install
 # Module imports, so unittest does not collect those test classes again here.
+import test_delivery_registry_install
 import test_helm
 import test_release_helm
 from test_helm import CHART, HELM
@@ -74,6 +76,12 @@ def mounted_contract():
             raise AssertionError('malformed contract row: ' + cells[0])
         result[name] = (set(keys), set(re.findall(r'`([^`]+)`', kept)))
     return result
+
+
+def chart_contract():
+    """(Secret name, namespace, type) of every Secret object the chart renders."""
+    return {tuple(re.match(r'`([^`]+)`', cell).group(1) for cell in cells[:3])
+            for cells in contract_table('secret-chart-contract')}
 
 
 def api_contract():
@@ -171,6 +179,11 @@ class SecretContractTests(unittest.TestCase):
         source = copy.deepcopy(maximal)
         source['verifier']['sourceCredential'] = True
         cls.renderings = {}
+        # The OpenShift internal delivery registry (#1207): the chart renders
+        # the pusher's service-account-token Secret, without data.
+        internal = test_delivery_registry_install.internal()
+        delivery_internal = test_delivery_registry_install.ChartTests().values(
+            delivery_registry.chart_values(internal), prefix=internal['registry'], openshift=True)
         backup = dict(copy.deepcopy(maximal), backup={'enabled': True})
         console = dict(copy.deepcopy(maximal), console={'enabled': True})
         # The OpenShift console Route behind its oauth-proxy sidecar.
@@ -181,7 +194,8 @@ class SecretContractTests(unittest.TestCase):
                              ('backup', backup), ('console', console), ('console-route', console_route),
                              ('repository-manager', dict(copy.deepcopy(maximal), repositoryManager={'enabled': True})),
                              # The delivery controller with a bound manifest delivery section.
-                             ('delivery', test_helm.ProjectManifestChartTests().delivery_values({'enabled': True}))]:
+                             ('delivery', test_helm.ProjectManifestChartTests().delivery_values({'enabled': True})),
+                             ('delivery-internal', delivery_internal)]:
             result = chart.render_build(values)
             if result.returncode != 0:
                 raise AssertionError(name + ': ' + result.stderr)
@@ -205,6 +219,20 @@ class SecretContractTests(unittest.TestCase):
                 if key is not None:
                     self.assertIn(key, contract[rows[0]][0], '%s: undocumented key %s of %s' % (rendering, key, secret))
         self.assertEqual(used, set(contract), 'documented Secrets that no rendering uses')
+
+    def test_rendered_secret_objects_are_documented_and_carry_no_data(self):
+        """The chart renders a Secret object only when the cluster fills it:
+        never data, stringData or immutable, so no secret value goes through
+        Helm values or the release record."""
+        found = set()
+        for rendering, docs in self.renderings.items():
+            for doc in docs:
+                if doc['kind'] != 'Secret':
+                    continue
+                self.assertEqual(sorted(doc), ['apiVersion', 'kind', 'metadata', 'type'], rendering)
+                found.add((doc['metadata']['name'], doc['metadata']['namespace'], doc['type']))
+        self.assertEqual(found, chart_contract())
+        self.assertFalse([d for d in self.renderings['delivery'] if d['kind'] == 'Secret'], 'zot delivery renders a Secret')
 
     def test_source_credential_is_read_only_by_the_verifier_controller(self):
         """The read credential is rendered only with its setting, and only into
