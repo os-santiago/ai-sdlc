@@ -170,21 +170,49 @@ var VerificationDecisions = []string{"incomplete-evidence", "invalid-delta", "ha
 	"candidate-failed", "no-cross-report", "regression", "no-failing-test", "baseline-failing", "candidate-secret", "candidate-analysis",
 	project.OutOfPublicationScope, project.DeltaTooLarge, project.AlreadySatisfied}
 
+// VerificationInfrastructureDecisions is the closed set of decide reasons an
+// uncertain stop may record (verification_stops.decision, migration 0069,
+// issue #1092): the repository-tests infrastructure outcomes, which stop the
+// verification without refusing the candidate. verificationflow keeps the
+// same set (repositorytests.InfrastructureReason) and a test holds them
+// equal. None of them is ever recorded with a refusal, and no refusal
+// decision is ever recorded with an uncertain stop.
+var VerificationInfrastructureDecisions = []string{project.CandidateDependenciesUnavailable}
+
+// verificationStopDecision reports whether a stop with reason may record
+// decision: none, a refusal's decision on "comparison-failed", or an
+// infrastructure decision on "uncertain".
+func verificationStopDecision(reason, decision string) bool {
+	switch {
+	case decision == "":
+		return true
+	case reason == "comparison-failed":
+		return slices.Contains(VerificationDecisions, decision)
+	case reason == "uncertain":
+		return slices.Contains(VerificationInfrastructureDecisions, decision)
+	}
+	return false
+}
+
 // StopVerificationWithDecision is StopVerification that also names the decide
-// reason of a decision refusal: decision must be empty, or one of
-// VerificationDecisions with reason "comparison-failed". The stop and its
+// reason of a decision refusal: decision must be empty, one of
+// VerificationDecisions with reason "comparison-failed", or one of
+// VerificationInfrastructureDecisions with reason "uncertain" (an
+// infrastructure stop, recorded like a refusal only under a live claim, so a
+// lapsed claim records a plain uncertain stop instead). The stop and its
 // stop record (verification_stops: the database time of the stop and the
 // decision) commit together; recording the stop record is best effort inside
 // the transaction (a savepoint), so it can never block the stop itself.
 func (db *DB) StopVerificationWithDecision(ctx context.Context, c VerificationClaim, reason, decision string) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if !verificationStopReason(reason) || (decision != "" && (reason != "comparison-failed" || !slices.Contains(VerificationDecisions, decision))) {
+	if !verificationStopReason(reason) || !verificationStopDecision(reason, decision) {
 		return ErrExecution
 	}
 	query := `UPDATE verification_requests SET state='failed',reason=$3 WHERE id=$1 AND claim_token=$2 AND state='claimed'`
-	if reason == "comparison-failed" {
-		// A refusal is a decision; it is recorded only under a live claim.
+	if reason == "comparison-failed" || decision != "" {
+		// A refusal is a decision, and so is an infrastructure stop that
+		// names one; each is recorded only under a live claim.
 		query += ` AND claim_until>clock_timestamp() AND expires_at>clock_timestamp()`
 	}
 	return db.WithTx(ctx, func(tx *sql.Tx) error {

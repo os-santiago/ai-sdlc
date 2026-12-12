@@ -217,7 +217,7 @@ func TestManifestDigestsWithoutGenerationAreUnchanged(t *testing.T) {
 	homedir, _ := Builtin(Homedir)
 	saferus, _ := Builtin(Saferus)
 	for name, c := range map[string]struct{ got, want string }{
-		"sample":  {sample.Digest(), "7a7ea92f7c14d88e67bef18ed32e73a8e17552d70c3f0cafd1f1005a75e249a4"},
+		"sample":  {sample.Digest(), "c9abcac215ab52940e0b7299130c0e547c741c2441113a3b053b2c01406284f9"},
 		"generic": {generic().Digest(), "130030f755518f0193dfcc67a1b5dd9cad34658086af0829d0ba3db64599b7f1"},
 		"homedir": {homedir.Digest(), "03be9eb19d21eae907e037ece521db6dd2e3eabd88d5e73ce5f5893bbc4e1375"},
 		"saferus": {saferus.Digest(), "300190706040b21a35e924c79ad30891ad74381d1174511a9247605d494276c5"},

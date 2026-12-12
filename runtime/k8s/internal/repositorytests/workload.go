@@ -46,6 +46,9 @@ const (
 	emptyOverlayVolume = "1Mi"
 	// MarginSeconds covers tree verification, the report and termination.
 	MarginSeconds = 60
+	// OfflineNameserver is a run pod's only nameserver: loopback, where
+	// nothing answers, so name lookups fail at once (see CompilePod).
+	OfflineNameserver = "127.0.0.1"
 )
 
 var (
@@ -308,6 +311,13 @@ func CompilePod(p Pod) (Workload, error) {
 		"runtimeClassName": p.RuntimeClass, "automountServiceAccountToken": false, "enableServiceLinks": false, "restartPolicy": "Never",
 		"activeDeadlineSeconds": DeadlineSeconds(p.Run, p.Verification), "terminationGracePeriodSeconds": 1,
 		"hostNetwork": false, "hostPID": false, "hostIPC": false, "shareProcessNamespace": false,
+		// Loopback-only name resolution (issue 1198): nothing listens on
+		// 127.0.0.1:53, so every lookup fails at once, as it does under a
+		// no-network sandbox. A sandbox with a pod network (Kata on
+		// OpenShift) would otherwise keep the cluster resolver, which the
+		// namespace's deny-all policy silently drops, and a browser test
+		// page with a remote image would wait past its load timeout.
+		"dnsPolicy": "None", "dnsConfig": map[string]any{"nameservers": []any{OfflineNameserver}},
 		"securityContext": map[string]any{"runAsNonRoot": true, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000, "seccompProfile": map[string]any{"type": "RuntimeDefault"}},
 		"volumes":         append(volumes, serviceVolumes...),
 		"initContainers":  append([]any{install, transfer}, services...),

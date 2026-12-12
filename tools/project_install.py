@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import re
 
+import install_container_run
+
 REFERENCES = ('os-santiago/homedir', 'os-santiago/saferus')
 MAX_BYTES = 16384
 MERGE_NAME = 'AI-SDLC low-risk merge protection'
@@ -68,9 +70,9 @@ def reviewed(repository, manifest):
 
 def compile_installation(run, provider, image, policy, manifest):
     """Compile with the pinned migrator; it refuses references and mismatches."""
-    result = run([provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
-                  'compile-project-installation'], input=json.dumps({'policy': policy, 'manifest': manifest}),
-                 capture_output=True)
+    result = install_container_run.run(run, [provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
+                                             'compile-project-installation'],
+                                       input=json.dumps({'policy': policy, 'manifest': manifest}), capture_output=True)
     if len(result.stdout) > 4 * MAX_BYTES:
         raise ValueError('Project installation output exceeded its bound')
     compiled = json.loads(result.stdout)
@@ -94,7 +96,7 @@ def bind(policy, compiled):
     return values
 
 
-def delivery_scope(manifest, environment):
+def delivery_scope(manifest, environment, registry=None):
     """The delivery section an installation enables with --delivery.
 
     The pinned migrator validates the section strictly when it compiles the
@@ -109,10 +111,17 @@ def delivery_scope(manifest, environment):
         raise ValueError('The project manifest delivery.namespace must equal the authority environment ('
                          + environment + ')')
     # The delivery controller builds for, and reads from, only the pinned
-    # registry (the chart's delivery.registry); a manifest naming another is
-    # refused here, by the chart and by the controller.
-    if delivery.get('registry') != DELIVERY_REGISTRY:
-        raise ValueError('The project manifest delivery.registry must be the pinned delivery registry (' + DELIVERY_REGISTRY + ')')
+    # registry (the chart's delivery.registry: the zot registry, or the
+    # --delivery-registry selection of tools/delivery_registry.py); a
+    # manifest naming another is refused here, by the chart and by the
+    # controller.
+    registry = DELIVERY_REGISTRY if registry is None else registry
+    if delivery.get('registry') != registry:
+        raise ValueError('The project manifest delivery.registry must be the pinned delivery registry (' + registry + ')')
+    if registry != DELIVERY_REGISTRY and not str(delivery.get('baseImage') or '').startswith(registry + '/'):
+        # As the chart checks for a selected registry: the base the image
+        # pipeline builds on lies in the same registry.
+        raise ValueError('The project manifest delivery.baseImage must be an image of the delivery registry (' + registry + '/...)')
     return {'namespace': delivery['namespace']}
 
 
@@ -174,8 +183,18 @@ def ruleset_body(manifest):
                                            for c in merge.get('required', [])]}}]})
 
 
+class RulesetIDRequired(ValueError):
+    """The manifest names another ruleset than the one the installer created
+    or adopted. ruleset_id carries that ID, so a caller such as
+    `./install.sh quickstart` can record it and rerun without parsing text."""
+
+    def __init__(self, ruleset_id):
+        super().__init__('Set merge.rulesetID to %d in the project manifest, then rerun the installation'
+                         % ruleset_id)
+        self.ruleset_id = ruleset_id
+
+
 def require_ruleset(manifest, native):
     """The manifest must name the ruleset the installer created or adopted."""
     if manifest['merge'].get('rulesetID') != native['RulesetID']:
-        raise ValueError('Set merge.rulesetID to %d in the project manifest, then rerun the installation'
-                         % native['RulesetID'])
+        raise RulesetIDRequired(native['RulesetID'])

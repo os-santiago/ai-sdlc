@@ -154,6 +154,10 @@ spec:
           command: [python3, /opt/ai-sdlc/model/codex_gateway.py]
           {{- end }}
           workingDir: /opt/ai-sdlc/model
+          {{- /* A gateway whose startup benchmark fails exits with a one-line
+                 reason (model-upstream-unavailable or model-benchmark-failed);
+                 an older image's last log lines stand in for it (#1103). */}}
+          terminationMessagePolicy: FallbackToLogsOnError
           env:
             - {name: TMPDIR, value: /model-home/tmp}
             - {name: PYTHONDONTWRITEBYTECODE, value: "1"}

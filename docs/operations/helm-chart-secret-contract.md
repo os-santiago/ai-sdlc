@@ -1,10 +1,14 @@
 # Helm chart Secret contract
 
-The `ai-sdlc-k8s-runtime` chart never creates a Secret and never receives a
-secret value through Helm values. Every workload reads its private material
-from a Secret that exists in the release namespace before the chart's Pods
-start. This page lists each of those Secrets, the keys the chart and the
-runtime read, and who creates them today. It is the contract a cluster
+The `ai-sdlc-k8s-runtime` chart never receives a secret value through Helm
+values and never renders secret material. Every workload reads its private
+material from a Secret that exists in the release namespace before the
+chart's Pods start. The one Secret object the chart renders is an empty
+request that the cluster fills: the delivery pusher's token in `ai-sdlc-ci`,
+mounted only by the Tekton push step, not by a chart workload (see
+[Secrets the chart renders](#secrets-the-chart-renders)). This page lists
+each of those Secrets, the keys the chart and the runtime read, and who
+creates them today. It is the contract a cluster
 administrator follows to install the chart without `install.sh`, and the
 contract the installer already satisfies.
 
@@ -60,12 +64,37 @@ needed only when its workload renders: the six core Deployments always, the
 | `ai-sdlc-provenance-registry` (`provenance.registryCredentialSecret`, which must equal `<release fullname>-provenance-registry`) | `credential.json` | `provenance.enabled` | provenance verifier | installer (`provenance_runtime_install.py`) | supplied |
 | `ai-sdlc-flow-console-database` (`console.databaseSecret`) | `uri`; installer also keeps `password` | `console.enabled` | the read-only flow console (`DATABASE_URL`: the `aisdlc_flow_console` role's `postgresql://` URL; see [flow console](flow-console.md)) | installer with `--flow-console` (`password` kept for its consistency checks), or the administrator | generated once and adopted; removed when a later install omits the option; its password is also the optional `flow-console` entry of `passwords.json` |
 | `ai-sdlc-delivery-database` (`delivery.databaseSecret`) | `uri`; installer also keeps `password` | `delivery.enabled` | the delivery controller (`DATABASE_URL`: the `aisdlc_delivery_controller` role's `postgresql://` URL; see [delivery controller](delivery-controller.md)) | installer with `--delivery` (`password` kept for its consistency checks), or the administrator | generated once and adopted; removed when a later install omits the option; its password is also the optional `delivery-controller` entry of `passwords.json` |
+| `ai-sdlc-flow-console-tls` (`<release fullname>-flow-console-tls`) | `tls.crt`, `tls.key` | `console.route.enabled` (OpenShift) | the flow console's oauth-proxy sidecar only (`/etc/tls/private`), its serving certificate for the Route's reencrypt TLS; never the console container | the OpenShift service CA operator, from the console Service's `service.beta.openshift.io/serving-cert-secret-name` annotation | issued and rotated by the service CA operator |
+| `ai-sdlc-flow-console-proxy` (`console.route.cookieSecret`) | `session_secret` | `console.route.enabled` (OpenShift) | the flow console's oauth-proxy sidecar only (`/etc/proxy/cookie/session_secret`), which encrypts its session cookie; never the console container (see [OpenShift](openshift.md#flow-console-route)) | administrator; the chart only references it by name | supplied; replacing it signs every user out |
 | `repository-manager-admin` | `password` | `repositoryManager.enabled` | the repository manager's provisioning sidecar only (`/var/run/ai-sdlc/repository-manager-admin/password`, namespace `ai-sdlc-dependencies`), which sets it as the Nexus admin password; never the Nexus container or a consumer (see [repository manager](repository-manager.md)) | installer with `--repository-manager nexus`, before the chart | generated once and adopted; removed when a later install omits the option |
 <!-- secret-contract:end -->
 
 `modelProvider.apiKeySecret` is accepted by the values schema but no template
 mounts it. The chart only refuses to reuse its name for the provenance
 registry credential. It is not part of the contract.
+
+## Secrets the chart renders
+
+The chart renders a Secret object only when the cluster itself fills it: no
+`data`, no `stringData` and no `immutable` flag, so no value passes through
+Helm values, the rendered manifest or the Helm release record.
+`tools/test_helm_chart_secret_contract.py` fails when a rendering contains
+any other Secret, or one of these with any of those fields.
+
+<!-- secret-chart-contract:begin -->
+| Secret | Namespace | Type | Rendered when | Filled by |
+|---|---|---|---|---|
+| `ai-sdlc-delivery-pusher-token` | `ai-sdlc-ci` | `kubernetes.io/service-account-token` | `delivery.enabled` with `delivery.registryMode=internal` (OpenShift) | the Kubernetes token controller, for the `ai-sdlc-delivery-pusher` ServiceAccount named in its `kubernetes.io/service-account.name` annotation; only the push step of the image pipeline mounts it (see [OpenShift](openshift.md#delivery-registry)) |
+<!-- secret-chart-contract:end -->
+
+Helm upgrades keep the filled token: the client-side three-way merge
+patches only fields that the previous or the new manifest sets, and
+server-side apply only the fields Helm's field manager owns, while `data`
+and the `kubernetes.io/service-account.uid` annotation belong to the
+controller. A replace (`helm upgrade --force-replace`, Helm 3 `--force`) or a recreated ServiceAccount
+empties or deletes the Secret; the controller then fills a new token, which
+the next image push mounts. `helm uninstall` deletes it with the
+ServiceAccount.
 
 ## Secrets read through the Kubernetes API
 

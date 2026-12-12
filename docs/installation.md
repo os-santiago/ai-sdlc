@@ -289,6 +289,96 @@ The installer does not implement automatic database rollback, production
 backup or destructive uninstall. Helm history/rollback is available for
 compatible manifests; database downgrade safety is not implied (#441).
 
+## Automatic image lock
+
+`./install.sh local` (and `plan`) accept `--images auto`: the installer finds
+and verifies the image lock of its own checkout, so you never pass a workflow
+run ID, a commit SHA or a lock path by hand:
+
+```bash
+./install.sh local --cluster my-eval --repository OWNER/REPO --images auto --flow-console ...
+```
+
+The same resolver is a command of its own when you want the lock first, or the
+images of a release instead of the checkout:
+
+```bash
+python3 tools/install_images_auto.py --include-console              # this checkout
+python3 tools/install_images_auto.py --tag latest --include-console # newest v* release
+python3 tools/install_images_auto.py --tag v0.1.0-alpha.2           # one release
+python3 tools/install_images_auto.py --revision FULL_COMMIT_SHA     # one main commit
+```
+
+It prints the lock path and the publication it came from. How it decides:
+
+1. **Revision.** The checkout's `HEAD` commit (default), the commit of a
+   release tag (annotated tags are followed; `latest` is the newest
+   non-draft release whose tag starts with `v`), or the given full SHA.
+2. **Publication.** The successful `containers` push run on `main` of that
+   commit. A `main` commit without a run of its own (it changed no
+   `runtime/k8s/**`, `tools/**`, `install.sh` or `containers.yml`, the
+   workflow's path filter) uses the nearest earlier publication whose Git
+   objects at those paths are identical, so it installs images built from
+   exactly the same inputs. The lock then records that publication's commit
+   as its tag.
+3. **Verification.** That run is resolved by
+   [`tools/install_images.py`](operations/image-lock-upgrades.md) itself:
+   the same identity checks as `--run RUN_ID --revision SHA`, and strict
+   keyless signature verification of every image (the unsigned-legacy
+   exception is never used). The files written are the same, plus
+   `resolution.json` (requested commit or tag, image commit, run, match).
+4. **Cache.** The verified set is stored per requested commit and image set
+   under `$XDG_STATE_HOME/ai-sdlc/_image-locks/<commit>-<core|console|...>`
+   (default `~/.local/state`), in a private directory. A re-run validates
+   the cached set (lock, pins and evidence must agree and record every
+   signature as verified) and reads no network; `--refresh` resolves it
+   again. `--output DIR` writes the set to another directory instead.
+
+**Cache trust model.** The cache is trusted as same-user state: a reused set
+is checked for completeness and self-consistency, but its signatures are
+**not** re-verified with cosign (only `--refresh` verifies them again). The
+resolver therefore checks the default cache location before any network
+read. The state base (`$XDG_STATE_HOME`, default `~/.local/state`; created
+with its parents when missing; it may be a symbolic link) must be owned by
+you or root and not writable by others. Group-writable is accepted, because
+with a private user group and umask 002 it is the norm. `ai-sdlc/` and
+`_image-locks/` below it must be real directories owned by you. They are
+created with mode 0700, and if one is group- or other-writable it is
+tightened to 0700, with a notice. Anything owned by another user, a
+foreign-writable base, or a symbolic link below the base is refused. Each resolution
+stages its files in a private directory of its own, so concurrent runs never
+share a partial set, and a freshly written set is validated like a cached one
+before its path is returned. For the checkout's own commit, the container
+inputs compared in step 2 are read from the local Git checkout, not from the
+GitHub API. Only a full commit SHA (or the checkout default) is reused from
+the cache without network access: `--tag vX.Y.Z` and `--tag latest` always
+call the GitHub API to resolve the tag to a commit first, and `latest` is the
+newest non-draft `v*` release in the API's creation order, prereleases
+included. `--images ./auto` also selects the resolver (the path normalizes to
+`auto`); pass an absolute path to use a lock file named `auto`.
+
+It refuses by name and writes nothing when it cannot produce a verified lock:
+
+| Refusal | Meaning |
+|---|---|
+| `InstallerRevisionUnknown` | The installer is not a Git checkout; pass `--tag` or `--revision` |
+| `TagNotFound` | The tag does not exist, is not a `v*` tag, or names no commit |
+| `RevisionNotOnMain` | The commit is not on `main` (local or branch work publishes no signed images) |
+| `RunPending` | The commit's `containers` run has not completed; retry later |
+| `NoSignedRun` | The run failed, or no publication built from the same inputs exists |
+| `GitHubAuthenticationRequired` | Run `gh auth login`: GitHub serves workflow artifacts only to authenticated clients, even for this public repository |
+| `VerificationFailed` | The publication or an image signature did not verify |
+| `CachedLockInvalid` | An existing set is incomplete or altered; remove it or pass `--refresh` |
+
+An authenticated `gh` CLI is used when available; otherwise the lookup runs
+anonymously against the public API and stops at the artifact download with
+`GitHubAuthenticationRequired`. `cosign` comes from the installer's pinned,
+checksum-verified tool cache. In a configuration file, `images` stays a lock
+path; `auto` applies to the command-line option. Library callers use
+`install_images_auto.resolve_image_lock(revision=None, include_console=False,
+output_dir=None, *, include_delivery=False, refresh=False)`, which returns the
+lock path or raises one of the refusals above.
+
 ## Installation readiness versus autonomous delivery
 
 The default profile installs **maintenance mode**. Helm readiness means the six
@@ -340,7 +430,7 @@ attestations and a per-component image identity artifact. On pushes to `main`,
 the build job also generates a CycloneDX SBOM of each pushed digest. A separate
 `sign` job, the only one that can request an OIDC token, signs each digest
 keyless with cosign (Fulcio and Rekor) and attests the SBOM to it. `tools/install_images.py` verifies those signatures before writing
-an image lock; see [reviewed image-lock upgrades](operations/image-lock-upgrades.md#signature-verification). Publication uses
+an image lock ([automatically](#automatic-image-lock) with `--images auto`); see [reviewed image-lock upgrades](operations/image-lock-upgrades.md#signature-verification). Publication uses
 repository secrets `QUAY_ROBOT_USERNAME` and `QUAY_ROBOT_TOKEN`, configured
 with `gh secret set`; their values must never be written into this chart.
 Do not allow untrusted collaborators to push publishing branches or edit
@@ -361,6 +451,13 @@ AI_SDLC_TEST_HELM=<verified-helm-path> python3 -m unittest discover -s tools -p 
 python3 tools/verify_local_install.py --provider podman
 ./install.sh status --provider podman
 ```
+
+`./install.sh quickstart` runs the prerequisite checks, `plan`, `local` and
+the doctor for a first evaluation installation from a few answers;
+`./install.sh console --cluster <name>` port-forwards its flow console and
+`./install.sh uninstall --cluster <name>` removes an installer-owned kind
+cluster and its local state (a dry run until `--yes`). See
+[Quickstart in one command](quickstart.md).
 
 `./install.sh doctor --cluster <name>` checks an existing installation
 read-only and prints a JSON report with a stable reason code and a remedy per
@@ -411,9 +508,19 @@ continue retrying pods after the installer exits with failure.
   digest exists. Never put the publishing robot token in the image values.
 - **Database startup failure:** inspect PVC/storage and the database Secret;
   components refuse to silently switch to stateless operation.
-- **Helm timeout:** inspect the dedicated context's pods/events and rerun
-  after resolving the cause. A failed install exits nonzero and retains
-  diagnostic state instead of deleting the cluster or data.
+- **Helm timeout:** the installer prints the containers that are not ready,
+  with their waiting and termination reasons, read from
+  `kubectl get pods`. Resolve the cause and rerun. A failed install exits nonzero
+  and keeps its diagnostic state instead of deleting the cluster or data.
+- **Model upstream unavailable (`model-upstream-unavailable`):** with
+  `--model-upstream`, `./install.sh local` probes the model service once from
+  the host before any cluster change. It refuses when the upstream does not
+  answer, for example HTTP 502 from a retired model. A rollout whose model
+  gateways fail their startup benchmark is named the same way. Fix the
+  upstream or select another model. On a host that cannot reach an upstream
+  the cluster can, pass `--skip-model-probe`. See
+  [model upstream availability](operations/model-gateway-adapters.md#model-upstream-availability)
+  and the doctor's [`model-upstream`](operations/doctor.md#model-upstream) check.
 
 Chart 0.2 changes the previous single-pod layout to separate Deployments and
 Services. Existing 0.1 adopters must review a rendered diff and preserve

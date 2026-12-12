@@ -23,10 +23,28 @@ The doctor never changes the host or the cluster, and never reads a
 credential:
 
 - Every command it runs passes a guard (`tools/install_doctor.py`,
-  `readonly`). The guard admits only three kinds of command:
+  `readonly`). The guard admits only these commands:
   - `kubectl get` with the doctor's own kubeconfig and context;
+  - two pinned `kubectl logs` commands. The first is `logs -n ai-sdlc-runtime
+    --tail=300 --timestamps deployment/ai-sdlc-intake`; the intake logs only
+    bounded scan steps, never a URL, credential or issue content
+    ([intake-cursor](#intake-cursor)). The second is `logs -n
+    ai-sdlc-runtime pod/<ai-sdlc-...> -c model-gateway --limit-bytes=65536`,
+    the beginning of a restarted gateway's current log, read only to find
+    its passed-benchmark event ([model-upstream](#model-upstream)). No other
+    workload, container, namespace, size or `--follow` is admitted;
   - `kind get clusters` and `kind get nodes --name <cluster>`;
-  - `docker` or `podman` `info` and `stats`.
+  - `docker` or `podman` `info` and `stats`;
+  - `docker` or `podman` `inspect --format '{{json .NetworkSettings.Networks}}'
+    <node>`, only for this cluster's own kind node containers: the read the
+    installer recorded their addresses with ([node-addresses](#node-addresses));
+  - exactly two `exec` commands, only in this cluster's own kind node
+    containers (`<cluster>-control-plane`, `<cluster>-worker[N]`):
+    `getent hosts api.github.com`, and `curl -sS -o /dev/null -w %{http_code}
+    --max-time 10 https://api.github.com/zen`. Both are read-only: one name
+    lookup, and one unauthenticated HTTPS request whose body is discarded.
+    No other command, option, container or URL is admitted
+    ([cluster-egress](#cluster-egress)).
 
   It refuses everything else before it runs. That includes any argument
   containing `secret` (case-insensitive), `--raw`, a second `--kubeconfig` or
@@ -42,6 +60,12 @@ credential:
 It cannot advance a delivery stage and has no resume, approve or dispatch
 capability.
 
+The one exception to "commands only" is opt-in. With
+`--probe-model-upstream`, the doctor sends one bounded completion request from
+the host to the model upstream that the gateways use (see
+[model-upstream](#model-upstream)). That request goes to the model service, never
+to the cluster. Its only credential is a `--model-credential-file` that you pass.
+
 ## Report
 
 ```json
@@ -50,7 +74,7 @@ capability.
   "cluster": "ai-sdlc-quarkus",
   "inspected": true,
   "healthy": true,
-  "summary": {"ok": 14, "warn": 0, "fail": 0},
+  "summary": {"ok": 17, "warn": 0, "fail": 0},
   "checks": [
     {"id": "nodes", "status": "ok", "reason": "nodes-ready", "detail": {"nodes": 3}, "remedy": null}
   ]
@@ -78,14 +102,18 @@ installation report that is unreadable or names another cluster fails
 | `host-resources` | host memory, CPUs and disk, the node containers' memory, against the recorded planning peak | `host-resources-fit`, `host-resources-no-estimate` | `host-memory-short`, `host-disk-low`, `host-cpus-short`, `host-memory-not-observed` | |
 | `kind-cluster` | `kind get clusters`, the `kube-system` UID against `ownership.json` | `cluster-owned` | `platform-not-supported` | `cluster-missing`, `kubeconfig-missing`, `cluster-unreachable`, `cluster-ownership-mismatch`, `cluster-not-inspectable` |
 | `nodes` | node `Ready` conditions | `nodes-ready` | | `nodes-not-ready` |
+| `node-addresses` | each kind node container's address on the kind network (`<provider> inspect`), against `nodeResources.nodeAddresses` in `installation.json` | `node-addresses-match` | `node-addresses-changed` (nothing depends on them), `node-addresses-not-recorded` | `node-addresses-changed` (the local model service allowlist or the production link depends on them) |
+| `cluster-egress` | from each kind node container: `getent hosts api.github.com` and one bounded HTTPS request to `https://api.github.com/zen` | `egress-ok` | `egress-not-checked` | `egress-dns-failed`, `egress-blocked` |
 | `runtime-workloads` | Deployments and StatefulSets in `ai-sdlc-runtime` | `runtime-workloads-available` | | `runtime-workloads-unavailable`, `runtime-not-installed` |
 | `runtime-images` | the six component Deployments against the recorded image lock digests | `image-digests-match` | `image-lock-not-recorded` | `image-digest-drift` |
+| `model-upstream` | the `model-gateway` containers' configuration (plain env values in the worker and verifier Deployments) and their state in `kubectl get pods`; with `--probe-model-upstream`, one request from the host | `model-gateway-running`, `model-gateway-recovered`, `model-upstream-reachable`, `model-gateway-not-installed` | `model-gateway-restarted`, `model-upstream-credential-unavailable`, `model-upstream-ambiguous`, `model-upstream-not-configured` | `model-upstream-unavailable`, `model-benchmark-failed`, `model-gateway-not-ready`, `model-upstream-target-mismatch`, `model-upstream-target-unsafe` |
 | `flow-console` | its Deployment and ready EndpointSlice endpoints, when installed | `console-serving`, `console-not-enabled` | | `console-missing`, `console-not-ready`, `console-no-endpoints` |
 | `tekton-ci` | the Tekton controllers, hardened flags, pipelines and tasks (the same observation as `status --tekton-ci`), when installed | `tekton-ready`, `tekton-not-enabled` | | `tekton-not-ready` |
 | `repository-manager` | the in-cluster Nexus Deployment and the consumer contract ConfigMap name, when configured | `repository-manager-ready`, `repository-manager-not-enabled` | | `repository-manager-missing`, `repository-manager-not-ready`, `repository-manager-contract-missing` |
 | `dependency-caches` | `deps-<key>` claims in `ai-sdlc-verifiers`: name, `ai-sdlc.io/dependency-state` label and phase | `dependency-cache-sealed`, `dependency-cache-not-enabled` | `dependency-cache-unsealed`, `dependency-cache-none-sealed` | |
 | `delivery` | workloads in the delivery namespace, when the delivery station is installed | `production-workloads-available`, `delivery-not-enabled` | `production-not-deployed` | `production-workloads-unavailable`, `delivery-namespace-unknown` |
 | `production-url` | the console's configured production link; otherwise the installer's derivation rule ([A6](project-manifest-installation.md#delivery)) | `production-url-configured`, `production-url-not-applicable` | `production-url-derivable`, `production-url-unset`, `production-url-no-node-port`, `production-url-not-kind` | |
+| `intake-cursor` | the newest 300 lines of the intake's log (`kubectl logs`), when the intake runs | `intake-scanning`, `intake-inactive` | `intake-backing-off`, `intake-log-unavailable`, `intake-not-installed` | |
 
 Any check whose read-only command fails reports `fail` with reason
 `check-error`.
@@ -94,10 +122,159 @@ Any check whose read-only command fails reports `fail` with reason
 recorded (see [kind node resources](kind-node-resources.md#host-resource-budget)),
 crediting the memory the cluster uses now, as a reinstall does. It only warns.
 
+### model-upstream
+
+This check answers whether the model gateways can call the configured model
+(issue [#1103](https://github.com/os-santiago/ai-sdlc/issues/1103)). It
+reports the adapter, the upstream `url` and `model`, and every `model-gateway`
+container that is not ready or has restarted. For each one it gives the
+waiting reason, the restarts, and the last termination reason, exit code and
+message:
+
+- `model-upstream-unavailable`: a gateway exited because its startup benchmark
+  could not call the model. The message names the upstream class, for example
+  `model unavailable (upstream HTTP 502)` for a retired model. The doctor also
+  recognizes an older gateway image's `model-benchmark-failed` log events
+  (`FallbackToLogsOnError`).
+- `model-benchmark-failed`: the model answers but fails the benchmark (too
+  slow for the installation ceiling, or no valid tool call).
+- `model-gateway-not-ready`: the gateway is not ready for another reason (for
+  example `ImagePullBackOff`), or fewer pods report a gateway container than
+  the Deployments want (a `Pending` pod has not started it; `gatewayPods`).
+- `model-gateway-restarted` (warning): the gateway runs again after an earlier
+  exit. It may still be benchmarking. With `--probe-model-upstream` and a
+  reachable model, the check is `ok` (`model-upstream-reachable`), and the
+  earlier restarts stay in the detail.
+- `model-gateway-recovered` (ok): every gateway that restarted started again
+  after its last exit, and the beginning of its current log holds the
+  `model-benchmark` event it writes once its startup benchmark passed, for
+  example after the model upstream was fixed. The gateway container has no
+  readiness probe, so a running container alone is not enough; without that
+  event, or with a later `model-benchmark-recheck-failed` event, the check
+  stays `model-gateway-restarted`. Only these events are looked for; nothing
+  from the log is reported. The earlier terminations stay in
+  the detail.
+- `model-gateway-running`: every gateway container runs without restarts.
+  The gateways have no Kubernetes readiness probe, so a running gateway may
+  still be benchmarking. Rerun the doctor after a few minutes, or add
+  `--probe-model-upstream`.
+
+With `--probe-model-upstream`, the doctor also sends the installer's preflight
+request (see
+[model upstream availability](model-gateway-adapters.md#model-upstream-availability))
+from the host, and records the result as `hostProbe`. An unavailable answer
+fails with `model-upstream-unavailable`. A reachable one gives
+`model-upstream-reachable`. If the gateways mount a credential, the probe needs
+`--model-credential-file`. Without it the probe is skipped with
+`model-upstream-credential-unavailable`, because the doctor never reads the
+Secret.
+
+The probe target comes from the live Deployment, which anyone able to patch it
+could redirect. The doctor therefore probes only the reviewed endpoint forms
+(HTTPS to a DNS name on 443, or plain HTTP to a private address). Any other
+target fails with `model-upstream-target-unsafe` and is never contacted. It
+sends your credential only when the url and model also equal the ones the
+installation recorded (`modelUpstreamProbe` in `installation.json`). Otherwise
+it fails with `model-upstream-target-mismatch` and sends nothing. An
+installation made before this check records no target, so rerun
+`./install.sh local` before probing with a credential. When the host reaches the upstream but the gateways do not, the remedy
+points to the document's `cidr` and `port` (the gateway egress rule).
+
+```bash
+./install.sh doctor --cluster ai-sdlc-quarkus --probe-model-upstream
+```
+
 `production-url-derivable` means the console was installed without a link
 that the installer can now derive: rerun `./install.sh local` with the same
 options to configure it. The production-url check needs `--project-manifest`
 to tell a derivable link from a missing node port.
+
+### node-addresses
+
+This check answers whether the kind nodes still have the addresses the
+installation recorded (issue
+[#1129](https://github.com/os-santiago/ai-sdlc/issues/1129)). A kind node
+container that is stopped or paused and started again can come back with a
+new address on the kind network. Things the installer configured for the old
+addresses then go stale: the local model service admits clients by address
+(`allowedClients`, see [local model bridge](../quickstart.md#local-model-bridge)),
+and the console's production link is derived from the control-plane address.
+
+`./install.sh local` records each node's address under
+`nodeResources.nodeAddresses`. The doctor lists the nodes with `kind get
+nodes` and reads each address with the pinned `inspect`.
+
+- `node-addresses-changed`: a node's address differs from the recorded one, or
+  a node was added or is gone. `detail.changed` names each node with its
+  `recorded` and `current` address, and `detail.affected` names what depends
+  on the old addresses: `model-bridge-allowlist` (the installation updated a
+  local model service, `modelBridge` in `installation.json`) and
+  `production-url` (the console's link points at an old address). The check
+  fails when something is affected, otherwise it only warns.
+- `node-addresses-not-recorded` (warning): the installation predates the
+  record. Rerun `./install.sh local` with the same options.
+- `node-addresses-match`: every node has its recorded address. A single node
+  recorded without an address (not on the kind network) is not compared.
+
+The remedy: rerun `./install.sh local` with the same options, or
+`./install.sh quickstart --config` with the same file. Either reconciles the
+runtime and records the new addresses; with `--bridge-config` it also adds
+them to the local model service. Otherwise add them to `allowedClients`
+yourself. See
+[local evaluation troubleshooting](local-evaluation-troubleshooting.md#kind-node-addresses-changed).
+
+### cluster-egress
+
+This check answers whether the cluster itself can reach GitHub (issue
+[#1108](https://github.com/os-santiago/ai-sdlc/issues/1108)). The host can be
+online while the kind nodes have no egress at all. On a podman host this
+happens when a firewalld reload, for example on a VPN connect, drops
+netavark's forwarding rules for the kind network. The intake then logs
+`intake scan incomplete at list-dns` or `list-transport` on every scan, and no
+issue is picked up.
+
+For each node container, the doctor resolves `api.github.com` and then sends
+one HTTPS request. Any HTTP status counts as egress, even a rate limit.
+
+- `egress-dns-failed`: at least one node could not resolve the name (the
+  `dnsFailed` nodes). That node is not sent the HTTPS request.
+- `egress-blocked`: the name resolves, but no HTTPS answer came back within 10
+  seconds (the `blocked` nodes).
+- `egress-not-checked` (warning): kind listed no node container.
+
+Both failures name the restore command in their remedy:
+`sudo podman network reload <node containers>`. They also describe the lasting
+fix: put the kind network's bridge in a firewalld zone. On Docker, restart the
+daemon. See
+[local evaluation troubleshooting](local-evaluation-troubleshooting.md#cluster-lost-egress-after-a-firewall-or-vpn-change).
+
+### intake-cursor
+
+After a failed scan, the intake retries with exponential backoff: 1, 2, 4, 8
+and 16 minutes, then every 32 minutes. A GitHub `Retry-After` can make the
+wait longer. Each incomplete scan logs one bounded line:
+
+```text
+intake scan incomplete at list-dns; cursor retained (failures 6, next scan in 32m0s)
+```
+
+The first complete scan after failures logs `intake scan complete; backoff
+cleared`. The doctor reads the newest 300 log lines of the intake Deployment.
+It never execs into the pod and never reads the database.
+
+- `intake-backing-off` (warning): the newest incomplete scan has no complete
+  scan after it. The detail gives the `step` and `lastIncompleteScanAt` and,
+  when the intake logged them, the `failures` and `nextScanIn`. The step says
+  why the scan stopped. `list-dns` and `list-transport` mean the cluster has
+  no egress (see `cluster-egress`), `list-bound` means a response exceeded a
+  size or page bound, `list-invalid-response` means a response did not decode
+  or validate, and `list-status-<class>` means GitHub refused the request.
+  Once you have fixed the cause, the remedy's
+  [reset-backoff](intake-backoff.md) command makes the next scan due now. Use
+  it instead of waiting out the backoff.
+- `intake-scanning`: no incomplete scan since the newest complete one. A pod
+  restart starts a new log, so this check sees only the current pod.
+- `intake-inactive`: the intake is scaled to zero (maintenance).
 
 ## Scope and limits
 
@@ -107,6 +284,9 @@ to tell a derivable link from a missing node port.
 - Quarantined delivery modules are not reported: they live in the runtime
   database and need an exec into the delivery controller
   (`delivery-controller list-quarantines`), which the doctor does not do.
+- The intake cursor is read from the intake's log, not from the database, so
+  it covers the current intake pod only.
 - Not part of this slice (still open in #435): database migrations, GitHub App
-  scopes, intake and model connectivity, issue-correlated status, metrics and
-  support bundles.
+  scopes, issue-correlated status, metrics and support bundles. Model
+  connectivity is covered by `model-upstream`, and cluster egress to GitHub by
+  `cluster-egress`.

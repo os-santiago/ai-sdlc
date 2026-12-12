@@ -51,12 +51,19 @@ type Installed struct {
 // Settings are the controller's installation values (chart or installer),
 // never taken from the manifest.
 type Settings struct {
-	// Registry is the pinned delivery registry (host:port). A manifest whose
+	// Registry is the pinned delivery registry (host:port for zot,
+	// host[:port][/path] for internal and external). A manifest whose
 	// delivery.registry differs is refused: the controller builds, pushes
 	// (through the CI task's credential) and reads only this registry.
 	Registry string
-	// RegistryAddress, when set, is the registry's IPv4:port for CI pods;
-	// otherwise Registry's host is resolved.
+	// RegistryMode is the pinned registry's mode (zero value: zot).
+	RegistryMode project.RegistryMode
+	// RegistryInsecure admits plain HTTP or unverified TLS to an external
+	// registry (chart delivery.registryInsecure, explicit).
+	RegistryInsecure bool
+	// RegistryAddress, when set, is the zot registry's IPv4:port for CI
+	// pods; otherwise Registry's host is resolved. Internal and external
+	// registries are named by host, never resolved.
 	RegistryAddress string
 	RuntimeClass    string
 	// Window bounds how old a merge may be to be delivered.
@@ -180,6 +187,10 @@ func (c *Controller) guard(inst Installed) string {
 	}
 	// An unset pinned registry never equals a valid manifest registry.
 	if inst.Delivery.Registry != c.Settings.Registry {
+		return "registry-mismatch"
+	}
+	// The integrated registry holds only the delivery namespace's images.
+	if c.Settings.RegistryMode == project.RegistryInternal && c.Settings.Registry != project.OpenShiftRegistry+"/"+inst.Environment {
 		return "registry-mismatch"
 	}
 	return ""
@@ -503,7 +514,9 @@ func (c *Controller) verifySource(ctx context.Context, inst Installed, run *stor
 func (c *Controller) build(ctx context.Context, inst Installed, module project.DeliveryModule, run *store.DeliveryRun) (string, string, error) {
 	s := c.settings()
 	address := s.RegistryAddress
-	if address == "" {
+	if s.RegistryMode == project.RegistryInternal || s.RegistryMode == project.RegistryExternal {
+		address = project.RegistryHost(s.Registry)
+	} else if address == "" {
 		lookup := c.Lookup
 		if lookup == nil {
 			return "", "claim-lost", ErrDeliveryFlow
@@ -516,7 +529,7 @@ func (c *Controller) build(ctx context.Context, inst Installed, module project.D
 		address = resolved
 	}
 	request := ImageRequest{Name: PipelineRunName(run.ID), RunID: run.ID, Repository: run.Repository, Revision: run.SourceSHA, Module: module.Name,
-		BaseImage: inst.Delivery.BaseImage, Registry: s.Registry, RegistryAddress: address, RuntimeClass: s.RuntimeClass}
+		BaseImage: inst.Delivery.BaseImage, Registry: s.Registry, RegistryMode: s.RegistryMode, RegistryAddress: address, RuntimeClass: s.RuntimeClass}
 	object, err := request.PipelineRun()
 	if err != nil {
 		state, err := c.finish(ctx, run, store.DeliveryFailed, "build-failed", "")
@@ -651,9 +664,16 @@ func (c *Controller) release(ctx context.Context, inst Installed, module project
 		call, cancel := bounded(ctx)
 		facts, err = c.Registry.Inspect(call, image, run.SourceSHA)
 		cancel()
-		if err == nil {
+		if err == nil || errors.Is(err, ErrRegistryRedirect) {
+			// A refused redirect is configuration: retrying cannot help.
 			break
 		}
+	}
+	if errors.Is(err, ErrRegistryRedirect) {
+		// The journal keeps its reason (registry-unavailable); the log line
+		// names the cause and its fix, never the redirect URL.
+		c.log("delivery-registry-redirect-refused module=" + module.Name + " revision=" + run.SourceSHA[:12] +
+			" hint=set spec.disableRedirect=true on configs.imageregistry.operator.openshift.io/cluster")
 	}
 	if err != nil {
 		return stop("registry-unavailable")

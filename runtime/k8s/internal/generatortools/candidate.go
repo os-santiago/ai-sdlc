@@ -26,9 +26,12 @@ const EmptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 // GitHardening are the leading git options of every trusted git call on a
 // generation's workspace: no hooks, no fsmonitor, no attributes from the
 // repository (EmptyTree), and diffs that always name both sides a/ and b/
-// (SectionPath).
+// (SectionPath), and path, line-ending and mode handling that the
+// generation's Git config cannot change (core.ignorecase=true would hide a
+// case-variant file from the staged view while the export still ships it).
 var GitHardening = []string{"--attr-source=" + EmptyTree, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-	"-c", "core.attributesFile=/dev/null", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"}
+	"-c", "core.attributesFile=/dev/null", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+	"-c", "core.ignorecase=false", "-c", "core.autocrlf=false", "-c", "core.fileMode=true"}
 
 // ErrGitAttributes refuses a candidate while the Git directory holds an
 // info/attributes file: Git always reads it (--attr-source and

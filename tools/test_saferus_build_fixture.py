@@ -8,7 +8,7 @@ class SaferusBuildRecipeTests(unittest.TestCase):
         step=build['tasks'][0]['taskSpec']['steps'][0]
         script=step['script']
         self.assertIn('export GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly',script)
-        self.assertIn('test "$(go env GOVERSION)" = go1.27.4',script)
+        self.assertIn('test "$(go env GOVERSION)" = go1.27.5',script)
         self.assertIn('go test -race ./...',script)
         self.assertIn('CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build',script)
         self.assertNotIn('export HOME=',script)

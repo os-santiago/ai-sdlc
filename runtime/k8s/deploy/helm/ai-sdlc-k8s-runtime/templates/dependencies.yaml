@@ -254,8 +254,8 @@ metadata:
   namespace: ai-sdlc-dependencies
   labels: {app.kubernetes.io/part-of: ai-sdlc, app.kubernetes.io/component: dependency-proxy}
 spec:
-  accessModes: [ReadWriteOnce]
-  {{- with .storageClass }}
+  accessModes: [{{ .accessMode }}]
+  {{- with include "ai-sdlc-k8s-runtime.storageClass" (list $ .storageClass) }}
   storageClassName: {{ . | quote }}
   {{- end }}
   resources: {requests: {storage: {{ .storageSize }}}}
@@ -294,7 +294,9 @@ spec:
     metadata:
       labels: {app.kubernetes.io/part-of: ai-sdlc, app.kubernetes.io/component: dependency-proxy}
       annotations:
-        checksum/config: {{ toJson . | sha256sum }}
+        {{- /* accessMode (a claim setting, added later) is left out, so the
+               checksum and the pod template stay as before. */}}
+        checksum/config: {{ toJson (omit . "accessMode") | sha256sum }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false

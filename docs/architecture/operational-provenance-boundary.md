@@ -91,7 +91,7 @@ Trust explicitly restricts this version to Saferus in `ai-sdlc-production` in ki
 It pins cluster/namespace, publisher/compiler/verifier identities, registry CA,
 ECDSA P-256 public key fingerprint, format and a validity window of at most 24
 hours. The pinned Sigstore 1.11.3 library requires Go 1.27; all eleven component
-build stages and local validation use the same immutable Go 1.27.4 image.
+build stages and local validation use the same immutable Go 1.27.5 image.
 
 A single-use verifier permits five GET requests within one 60-second deadline:
 image manifest by immutable digest, Cosign signature manifest and blob, and DSSE

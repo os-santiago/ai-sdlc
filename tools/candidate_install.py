@@ -31,6 +31,11 @@ DEFAULT_ANSWER_TOKENS, MIN_ANSWER_TOKENS, MAX_ANSWER_TOKENS = 4096, 4096, 8192
 # maxSeconds). Off by default: the profile then has no tools section.
 MIN_TOOL_CALLS, MAX_TOOL_CALLS = 1, 8
 DEFAULT_TOOL_SECONDS, MIN_TOOL_SECONDS, MAX_TOOL_SECONDS = 300, 120, 900
+# Default tool window on OpenShift with a Kata (VM sandbox) RuntimeClass
+# (#1194): a Maven build_test with database sidecars inside a Kata VM over
+# CephFS caches takes about 4-5 minutes, so the kind-sized default cancels it.
+# Applies only when --generation-tool-seconds is omitted; kind is unchanged.
+SANDBOX_TOOL_SECONDS = 600
 # The runtime's per-model-call window when the profile records none.
 DEFAULT_CALL_SECONDS = 60
 # The only catalog pipeline the runtime offers as a generator tool
@@ -92,6 +97,47 @@ def tool_options(calls=None, seconds=None):
     if type(seconds) is not int or not MIN_TOOL_SECONDS <= seconds <= MAX_TOOL_SECONDS:
         raise ValueError('Generation tool seconds must be an integer from 120 to 900')
     return calls, seconds
+
+
+def vm_sandbox_runtime(platform, runtime_class):
+    """True for OpenShift with a Kata RuntimeClass (kata or kata-*), where
+    each build pod runs in its own VM and the generator tool default is
+    SANDBOX_TOOL_SECONDS."""
+    return (platform == 'openshift' and isinstance(runtime_class, str)
+            and (runtime_class == 'kata' or runtime_class.startswith('kata-')))
+
+
+def sandbox_tool_seconds(profile):
+    """The default generator tool window on a VM sandbox: SANDBOX_TOOL_SECONDS,
+    lowered to the room the generation budget leaves for one model call
+    (tool_room) but never below DEFAULT_TOOL_SECONDS, so a budget without
+    room fails the same way as the generic default."""
+    window = profile.get('callSeconds', DEFAULT_CALL_SECONDS)
+    return max(DEFAULT_TOOL_SECONDS, min(SANDBOX_TOOL_SECONDS, profile['maxSeconds'] - window))
+
+
+def recorded_tool_seconds(kubectl):
+    """The installed generator tool window (profile tools.seconds), or None
+    without an installed configuration or tools. A malformed configuration
+    returns None here; require_unchanged_tool_budget refuses it."""
+    config = installed_execution_config(kubectl)
+    try:
+        seconds = config['profile']['tools']['seconds']
+    except (KeyError, TypeError):
+        return None
+    return seconds if type(seconds) is int and MIN_TOOL_SECONDS <= seconds <= MAX_TOOL_SECONDS else None
+
+
+def keep_recorded_tool_seconds(kubectl, values, tools):
+    """Reconciliation with the computed VM-sandbox default (#1194): an
+    installed tool window is kept, so omitting --generation-tool-seconds never
+    changes it; the values are re-rendered with it. Returns the window used:
+    the recorded one, or tools' computed default on a first installation."""
+    recorded = recorded_tool_seconds(kubectl)
+    if recorded is None or recorded == tools[1]:
+        return tools[1]
+    apply_generation_tools(values, tools[0], recorded)
+    return recorded
 
 
 def manifest_tools(manifest):

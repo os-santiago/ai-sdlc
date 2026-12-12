@@ -3,6 +3,7 @@ package verificationflow
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"time"
 
@@ -51,6 +52,12 @@ type Runtime struct {
 	// repositorytests.DecideWith); off by default, so decisions stay as
 	// before.
 	DependencyMaintenance bool
+	// AlreadySatisfiedReview asks the independent reviewer to confirm an
+	// already-satisfied decision before it is recorded (issue #1102). It
+	// applies only with VerificationRepair, the only installation in which
+	// the reviewer's disagreement changes anything (the decision becomes the
+	// repairable "no-failing-test"); nil records the decision as before.
+	AlreadySatisfiedReview AlreadySatisfiedConfirmer
 }
 
 // DependencyMaintenanceInstalled reports whether this process's installation
@@ -109,6 +116,9 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.DB.ExpireVerifications(ctx) != nil {
 		return "", ControllerError{"expiry"}
 	}
+	// A quarantined cleanup is resolved from observation once settled
+	// (issue #1186); its request's cleanup then reopens and completes below.
+	r.reconcileEffects(ctx)
 	cleanup, err := r.DB.NextVerificationCleanup(ctx)
 	if err != nil {
 		return "", ControllerError{"cleanup"}
@@ -176,7 +186,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if r.Source.Check(command.Repository) != nil {
 		return "source-credential-invalid", ControllerError{"source-credential-invalid"}
 	}
-	proof, err := runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay, r.DependencyCacheAuto, repositorytests.Policy{DependencyMaintenance: r.DependencyMaintenance})
+	proof, err := runWithMailbox(ctx, r.DB, r.Load, id, r.Client, r.Image, r.MailboxImage, r.RuntimeClass, admission, r.Source, r.FailureSummary, r.FailureSummary && r.VerificationRepair, r.DependencyOverlay, r.DependencyCacheAuto, repositorytests.Policy{DependencyMaintenance: r.DependencyMaintenance}, r.AlreadySatisfiedReview)
 	if err != nil {
 		return "stopped", err
 	}
@@ -185,4 +195,64 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		return "behavior-verified " + mode, nil
 	}
 	return "behavior-verified", nil
+}
+
+// reconcileEffectsLimit bounds the observations of one poll.
+const reconcileEffectsLimit = 4
+
+// reconcileLedger is the part of the verifier's ledger that reconciliation
+// uses (*store.DB).
+type reconcileLedger interface {
+	VerificationReconciliations(context.Context, int) ([]store.VerificationEffect, []string, error)
+	ResolveVerificationEffect(context.Context, store.VerificationEffect, string) error
+	PaceVerificationReconciliation(context.Context, store.VerificationClaim) error
+}
+
+// effectObserver reads an effect's deterministic resource (*podtransport.Client).
+type effectObserver interface {
+	ObserveVerification(ctx context.Context, command, kind, name string) (string, bool, error)
+}
+
+// reconcileEffects resolves settled, unresolved effects of quarantined
+// verifications (store.VerificationReconciliations) from a read-only
+// observation of each effect's deterministic name: absent proves nothing
+// remains, present (an object of that request) names the UID cleanup then
+// deletes. An observation that resolves nothing paces that request's next
+// observation; the quarantine stays until an observation resolves it. Each
+// outcome is one bounded line; skipped malformed rows are logged at most
+// once per SkipLogWindow per request.
+func (r Runtime) reconcileEffects(ctx context.Context) {
+	reconcileEffects(ctx, r.DB, r.Client, &malformedLog)
+}
+
+// malformedLog paces this process's malformed-row log.
+var malformedLog SkipPacer
+
+func reconcileEffects(ctx context.Context, ledger reconcileLedger, observer effectObserver, pacer *SkipPacer) {
+	effects, skipped, err := ledger.VerificationReconciliations(ctx, reconcileEffectsLimit)
+	for _, line := range pacer.LogSkipped("verification", skipped, time.Now()) {
+		log.Print(line)
+	}
+	if err != nil {
+		return
+	}
+	for _, effect := range effects {
+		outcome := "unresolved"
+		uid, present, err := observer.ObserveVerification(ctx, effect.Claim.ID, effect.Kind, effect.Name)
+		if err == nil {
+			if !present {
+				uid = ""
+			}
+			if ledger.ResolveVerificationEffect(ctx, effect, uid) == nil {
+				outcome = "absent"
+				if present {
+					outcome = "observed"
+				}
+			}
+		}
+		if outcome == "unresolved" {
+			_ = ledger.PaceVerificationReconciliation(ctx, effect.Claim)
+		}
+		log.Print("verification cleanup reconciliation: effect=" + effect.Kind + " outcome=" + outcome)
+	}
 }

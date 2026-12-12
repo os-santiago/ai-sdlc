@@ -242,6 +242,9 @@ func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords
 			for _, table := range tables {
 				statements = append(statements, `GRANT SELECT, INSERT, UPDATE ON `+table+` TO `+role)
 			}
+			if component == "intake" {
+				statements = append(statements, intakePrivileges...)
+			}
 			if component == "worker" && (mode == "candidate" || mode == "verification") {
 				statements = append(statements, executionPrivileges...)
 			}

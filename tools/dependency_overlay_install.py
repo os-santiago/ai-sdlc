@@ -58,10 +58,15 @@ def parse(args, project_manifest, repository_manager):
 
 
 def values(options, shared_storage):
-    """The chart's dependencyOverlay values. On a kind cluster with shared
-    storage the work claim, like the dependency caches, uses the shared
-    ReadWriteMany class, so the sealed volume has no node affinity."""
+    """The chart's dependencyOverlay values. With shared storage the work claim, like
+    the dependency caches, uses the shared ReadWriteMany class, so the sealed
+    volume has no node affinity: True selects kind's ai-sdlc-shared (a kind
+    cluster created with --shared-storage), a string names the class
+    (--shared-storage-class). Otherwise the claim is ReadWriteOnce, with the
+    chart's storage.storageClass or the default class."""
+    shared_class = shared_storage if isinstance(shared_storage, str) and shared_storage else (
+        kind_nodes.SHARED_CLASS if shared_storage else '')
     return {'enabled': True, 'storageSize': options['storageSize'],
-            'storageClass': kind_nodes.SHARED_CLASS if shared_storage else '',
-            'accessMode': 'ReadWriteMany' if shared_storage else 'ReadWriteOnce',
+            'storageClass': shared_class,
+            'accessMode': 'ReadWriteMany' if shared_class else 'ReadWriteOnce',
             'waitSeconds': options['waitSeconds']}

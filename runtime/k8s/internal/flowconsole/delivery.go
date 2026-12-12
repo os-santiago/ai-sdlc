@@ -156,6 +156,13 @@ func (d *deriver) deliveries(runs []store.FlowDelivery, effects []store.FlowDeli
 	}
 }
 
+// runID is a delivery run's id in an event: the first 12 hex characters of
+// its hash (delivery-<64 hex>), enough to tell the runs of one module and
+// revision apart.
+func runID(id string) string {
+	return short(strings.TrimPrefix(id, "delivery-"))
+}
+
 func laneOf(r store.FlowDelivery) link {
 	return link{repository: r.Repository, issue: r.Issue, workItem: r.WorkItem, attempt: 1}
 }
@@ -193,7 +200,7 @@ func (d *deriver) emitRun(l link, plan journalOuterEvent, r store.FlowDelivery, 
 			e.at = last.Add(time.Millisecond)
 		}
 		last = e.at
-		pairs := append([]string{"module", r.Module, "revision", short(r.Revision)}, e.attributes...)
+		pairs := append([]string{"module", r.Module, "revision", short(r.Revision), AttributeRun, runID(r.ID)}, e.attributes...)
 		d.emit(l, e.stage, e.step, e.kind, e.diagnostic, e.at, e.duration, 0, attrs(pairs...), append(append([]string{}, key...), e.step, e.kind)...)
 	}
 }

@@ -177,7 +177,7 @@ mkdir -p /slot/workspace/cache /slot/workspace/modcache /slot/workspace/tmp /slo
 export GOCACHE=/slot/workspace/cache GOMODCACHE=/slot/workspace/modcache TMPDIR=/slot/workspace/tmp
 export GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
-test "$(go env GOVERSION)" = go1.27.4
+test "$(go env GOVERSION)" = go1.27.5
 git -c core.hooksPath=/dev/null init /slot/workspace/source
 cd /slot/workspace/source
 git -c core.hooksPath=/dev/null -c protocol.file.allow=never fetch --no-tags --depth=1 https://github.com/os-santiago/saferus "$AI_SDLC_SOURCE_SHA"

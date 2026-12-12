@@ -20,6 +20,8 @@ func TestToolCallRecordValidation(t *testing.T) {
 		"failed without tree": {PipelineRun: "run", Revision: strings.Repeat("a", 40), SummarySHA256: strings.Repeat("c", 64), State: "failed"},
 		"error before run":    {Revision: strings.Repeat("a", 40), State: "error"},
 		"error empty":         {State: "error"},
+		"timeout with run":    {PipelineRun: "run", Revision: strings.Repeat("a", 40), State: "timeout"},
+		"timeout empty":       {State: "timeout"},
 	} {
 		if err := accepted.Validate(); err != nil {
 			t.Fatal(name, err)
@@ -117,7 +119,11 @@ func TestToolCallJournalSequencesAndFinishesOnce(t *testing.T) {
 			t.Fatal("second call admitted while one is started", err)
 		}
 		record := validToolRecord()
-		if sequence%2 == 0 {
+		switch {
+		case sequence == 3:
+			// A run cancelled at its deadline (migration 0070, #1194).
+			record = ToolCallRecord{PipelineRun: "run-3", Revision: strings.Repeat("a", 40), State: "timeout"}
+		case sequence%2 == 0:
 			record = ToolCallRecord{Revision: strings.Repeat("a", 40), State: "error"}
 		}
 		if err = worker.FinishToolCall(ctx, a.ID, sequence, record); err != nil {
@@ -226,6 +232,8 @@ func TestToolCallTableChecksBindFieldsToState(t *testing.T) {
 		"passed without summary": {"passed", "run", strings.Repeat("a", 40), "", now},
 		"failed without run":     {"failed", "", strings.Repeat("a", 40), strings.Repeat("c", 64), now},
 		"error unfinished":       {"error", "", "", "", nil},
+		"timeout unfinished":     {"timeout", "run", "", "", nil},
+		"unknown state":          {"cancelled", "run", "", "", now},
 		"bad run name":           {"error", "Run_1", "", "", now},
 	} {
 		t.Run(name, func(t *testing.T) {

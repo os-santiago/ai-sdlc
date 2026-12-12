@@ -56,14 +56,25 @@ func readStep(err error) string {
 	return ""
 }
 
+// readLogStep names a failed read for the stop diagnostic: its bounded step,
+// worker-exited for an exit observed before the read (which carries no step:
+// callers handle it), or unclassified for any other error, so the log always
+// says which case stopped the run.
+func readLogStep(err error) string {
+	switch step := readStep(err); {
+	case step != "":
+		return step
+	case errors.Is(err, podtransport.ErrWorkerExited):
+		return "worker-exited"
+	}
+	return "unclassified"
+}
+
 // tolerate reports whether the failed read that started at started may be
 // treated as not observed. It logs the step and the consecutive count, both
 // for a tolerated failure and for the one that stops.
 func (t *readTolerance) tolerate(err error, started time.Time) bool {
-	step := readStep(err)
-	if step == "" {
-		step = "unnamed"
-	}
+	step := readLogStep(err)
 	var failed mailboxReadFailure
 	if !errors.As(err, &failed) || !failed.TransientRead() || !podtransport.KnownReadStep(failed.ReadStep()) {
 		readLog("%s stopping: step=%s transient=false consecutive=%d", t.path, step, t.failures+1)

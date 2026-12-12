@@ -945,3 +945,44 @@ func TestRunnerConditionAcceptsOnlyEnumeratedCodes(t *testing.T) {
 		}
 	}
 }
+
+// A repository-tests pod resolves names only through loopback (issue
+// 1198). The API server keeps a stated DNS policy, so the exact
+// comparison must expect None and the loopback nameserver, and refuse a pod
+// that would use the cluster resolver.
+func TestTestsPodComparisonKeepsLoopbackNameResolution(t *testing.T) {
+	p, _ := testsFixturePod()
+	w, err := repositorytests.CompilePod(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(w.Pod)
+	var template core.Pod
+	if json.Unmarshal(raw, &template) != nil {
+		t.Fatal("template")
+	}
+	if template.Spec.DNSPolicy != core.DNSNone || template.Spec.DNSConfig == nil ||
+		len(template.Spec.DNSConfig.Nameservers) != 1 || template.Spec.DNSConfig.Nameservers[0] != repositorytests.OfflineNameserver ||
+		len(template.Spec.DNSConfig.Searches) != 0 || len(template.Spec.DNSConfig.Options) != 0 {
+		t.Fatal("compiled pod name resolution", template.Spec.DNSPolicy, template.Spec.DNSConfig)
+	}
+	// The live pod as the API server returns it: the defaults the transport
+	// expects, with the stated policy and nameserver unchanged.
+	live := admittedPod(template, RuntimeClassAdmission{}, testsPodUID)
+	live.Spec.DNSPolicy = core.DNSNone
+	live.Spec.DNSConfig = &core.PodDNSConfig{Nameservers: []string{"127.0.0.1"}}
+	if !exactPodTemplate(live, template, testsPodUID, RuntimeClassAdmission{}) {
+		t.Fatal("the live pod with its stated DNS policy is refused")
+	}
+	for label, mutate := range map[string]func(*core.Pod){
+		"cluster resolver": func(p *core.Pod) { p.Spec.DNSPolicy = core.DNSClusterFirst; p.Spec.DNSConfig = nil },
+		"other nameserver": func(p *core.Pod) { p.Spec.DNSConfig = &core.PodDNSConfig{Nameservers: []string{"172.30.0.10"}} },
+		"added search":     func(p *core.Pod) { p.Spec.DNSConfig.Searches = []string{"svc.cluster.local"} },
+	} {
+		changed := *live.DeepCopy()
+		mutate(&changed)
+		if exactPodTemplate(changed, template, testsPodUID, RuntimeClassAdmission{}) {
+			t.Fatal("accepted a pod with", label)
+		}
+	}
+}

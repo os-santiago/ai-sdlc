@@ -173,6 +173,10 @@ With generator tools, a clean generation whose last edit no passing
 `build_test` run covered exits 28 when it had no budget left to build it, and
 is exported the same way
 ([unbuilt-final-edit exit 28](executor-failure-diagnostics.md#unbuilt-final-edit-exit-28)).
+With generator tools, the launcher also removes, before any exported exit,
+every new file the candidate's ignore rules ignore, so the export holds
+exactly what `build_test` and the build check see; a clean exit whose removal
+fails exits 28 ([ignored files are not exported](verification-repair.md#ignored-files-are-not-exported)).
 
 The offline regression runs the actual SCC process from an immutable executor
 image against a deterministic loopback provider, with no credentials or external
@@ -438,7 +442,24 @@ Tools are off by default. Enable them at installation:
 - `--generation-tool-calls N` (1-8) allows up to N tool calls per generation.
   `--generation-tool-seconds S` (120-900, default 300) is the longest wait for
   one call: the mailbox answers 504 after it, and the controller stops the run
-  ten seconds before. The two set the executor profile's
+  ten seconds before. The generator then reads a `timeout` result with the
+  elapsed time and the budget, distinct from a build `failure` or an `error`,
+  and the flow console's tool event carries status `timeout`. On
+  `--platform openshift` with a Kata RuntimeClass (`kata` or `kata-*`), an
+  omitted `--generation-tool-seconds` defaults to 600 instead on a first
+  installation (#1194), lowered to the room the generation budget leaves for
+  one model call but never below 300: builds inside a VM sandbox over network
+  storage are slower than on kind. kind plans are unchanged. With a typical
+  model upstream (`callSeconds` 600) the room is `--generation-seconds` minus
+  600, so the default stays at 300 unless the generation budget is at least
+  1200 s (900 s leaves 300). On Kata, set `--generation-tool-seconds`
+  explicitly (the OpenShift beta uses 600 with `--generation-seconds 1800`).
+  A timeout answer names the deadline the call actually had: the tool window
+  less the controller's ten-second margin, or less when the generation had
+  less time left. When the controller could not cancel the PipelineRun, the
+  answer says the deadline was reached and the cancellation is not
+  confirmed (`"cancellation":"unconfirmed"`); the status is still
+  `timeout`. The two set the executor profile's
   `tools: {calls, seconds}`, which is part of the profile digest every signed
   command binds. Without the options the profile has no `tools` section, and
   the configuration, the chart render and every workload stay byte-identical.
@@ -503,6 +524,13 @@ Tools are off by default. Enable them at installation:
   denies every command). With a toolchain `run_shell` stays for the local
   test command. See
   [minimal generator space](../architecture/tekton-task-integration.md#minimal-generator-space-issue-879).
+- **The export is the tools' candidate.** `build_test` and the build check
+  stage the candidate with Git's ignore rules, so before an exported exit the
+  launcher removes the new files those rules ignore (build output such as
+  `target/`, and also a new source file a `.gitignore` rule matches). Files of
+  the imported source stay whatever the rules say. A candidate that must add
+  an ignored file has to change the rule too. See
+  [ignored files are not exported](verification-repair.md#ignored-files-are-not-exported).
 - **Git is pinned in every generation.** SCC runs with its Git directory,
   work tree and safe configuration overrides fixed in its environment, and its
   file tools cannot touch `.git`, so a planted `.git` cannot make Git run a
@@ -546,7 +574,17 @@ Reinstall rules follow the other budget fields: repeat the recorded
 `--generation-tool-calls` and `--generation-tool-seconds` on every
 reconciliation. Omitting them on an installation with tools, or adding them to
 one without, is refused like a changed step or time budget; changing the tool
-budget of an existing installation requires a reinstallation.
+budget of an existing installation requires a reinstallation. The Kata
+default applies only to a first installation: a reconciliation that omits
+`--generation-tool-seconds` keeps the recorded window (for example 300 s from
+before the default existed), and an explicit value is still checked against
+it. To adopt a longer window, reinstall.
+
+Tuning on sandboxed runtimes: when generator tool results end in `timeout`,
+time one `tools/tekton_ci_run.py maven-build-test` run of the target module on
+the same nodes and choose a window above it with margin (checkout and patch
+apply add about a minute), keeping the tool window plus one model call window
+within `--generation-seconds`.
 
 ### Existing installations
 

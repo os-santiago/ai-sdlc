@@ -19,6 +19,16 @@ pipeline, so the cache holds both Mavens' default lifecycle plugins.
 
 Inputs are validated before any cluster access, and each PipelineRun
 references an installed pipeline (Tekton refuses inline specifications).
+
+With --platform openshift (an installation of ./install.sh local --platform
+openshift --tekton-ci) the run's pods set no fixed UID, GID or fsGroup (the
+restricted-v2 SCC assigns the namespace's), the build-test pod takes the
+installation's --runtime-class (for example kata, which the rendered
+admission policy admits), and the kind node checks are skipped. There,
+maven-image also takes --delivery-registry internal: the base image and the
+pushed image are in the OpenShift integrated registry under
+--delivery-namespace, and registry-address is that registry's host, as the
+installation's rewritten push Task requires (tools/delivery_registry.py).
 """
 import argparse
 import ipaddress
@@ -30,6 +40,7 @@ import subprocess
 import sys
 import time
 
+import delivery_registry
 import tekton_ci_install
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +59,9 @@ DELIVERY_REGISTRY = 'registry.ai-sdlc-delivery.svc.cluster.local:5000'
 IMAGE_NAME = r'[a-z0-9]+(?:[._-][a-z0-9]+)*'
 IMAGE_MODULE = re.compile(IMAGE_NAME)
 BASE_IMAGE = re.compile(re.escape(DELIVERY_REGISTRY) + '/' + IMAGE_NAME + '(?:/' + IMAGE_NAME + r')*@sha256:[0-9a-f]{64}')
+# maven-image registries: zot (the default, kind) or the OpenShift integrated
+# registry of the delivery namespace (--platform openshift only).
+IMAGE_REGISTRIES = ('zot', 'internal')
 MAVEN_ARG = re.compile(r'-[A-Za-z][A-Za-z0-9_.:=,!*/@+-]{0,199}')
 # npm update takes package names only and stays within package.json ranges.
 NPM_PACKAGE = re.compile(r'(?:@[a-z0-9][a-z0-9._-]{0,100}/)?[a-z0-9][a-z0-9._-]{0,100}')
@@ -61,8 +75,32 @@ SANDBOXED_TASKS = {'ai-sdlc-maven-build-test': 'build-test', 'ai-sdlc-maven-buil
                    'ai-sdlc-maven-image': 'build-test'}
 # Candidate-code pods carry this class; a ResourceQuota allows one at a time.
 CANDIDATE_PRIORITY = 'ai-sdlc-ci-candidate'
+# Loopback-only name resolution of the sandboxed build-test pod, as the
+# controller renders it (tektontasks.SandboxedPodTemplate, issue 1198):
+# every lookup fails at once instead of waiting on the cluster resolver,
+# which the CI namespace's default-deny policy drops under a sandbox with a
+# pod network (Kata on OpenShift).
+SANDBOX_DNS = {'dnsPolicy': 'None', 'dnsConfig': {'nameservers': ['127.0.0.1']}}
 POD_SECURITY = {'runAsNonRoot': True, 'runAsUser': 65532, 'runAsGroup': 65532, 'fsGroup': 65532,
                 'seccompProfile': {'type': 'RuntimeDefault'}}
+PLATFORMS = ('kind', 'openshift')
+FIXED_IDENTITY = ('runAsUser', 'runAsGroup', 'fsGroup')
+
+
+def for_platform(rendered, platform):
+    """The rendered PipelineRun for the platform: kind returns it unchanged;
+    openshift returns a copy whose pod templates carry no fixed identity
+    (runAsNonRoot and the seccomp profile stay)."""
+    if platform == 'kind':
+        return rendered
+    if platform != 'openshift':
+        raise ValueError('Tekton CI runs target the kind or openshift platform only')
+    rendered = json.loads(json.dumps(rendered))
+    spec = rendered['spec']
+    templates = [spec['taskRunTemplate']['podTemplate']] + [t['podTemplate'] for t in spec.get('taskRunSpecs', [])]
+    for template in templates:
+        template['securityContext'] = {k: v for k, v in template['securityContext'].items() if k not in FIXED_IDENTITY}
+    return rendered
 
 
 def run(args, **kwargs):
@@ -165,7 +203,8 @@ def pipeline_run(pipeline, repository, revision, params, workspaces, target, run
             raise ValueError('Invalid runtime class name')
         spec['taskRunSpecs'] = [{'pipelineTaskName': SANDBOXED_TASKS[pipeline],
                                  'podTemplate': dict(pod, runtimeClassName=runtime_class,
-                                                     priorityClassName=CANDIDATE_PRIORITY)}]
+                                                     priorityClassName=CANDIDATE_PRIORITY,
+                                                     **json.loads(json.dumps(SANDBOX_DNS)))}]
     return {'apiVersion': 'tekton.dev/v1', 'kind': 'PipelineRun',
             'metadata': {'generateName': pipeline.removeprefix('ai-sdlc-') + '-', 'namespace': tekton_ci_install.CI_NAMESPACE,
                          'labels': {'app.kubernetes.io/part-of': 'ai-sdlc', 'ai-sdlc.io/pipeline': pipeline,
@@ -203,15 +242,38 @@ def validate_registry_address(value):
     return value
 
 
-def maven_image(repository, revision, module, base_image, registry_address, runtime_class=None):
+def image_selection(mode='zot', namespace='ai-sdlc-production', platform='kind'):
+    """The maven-image registry selection (tools/delivery_registry.py): zot,
+    or the integrated registry of the delivery namespace on openshift."""
+    if mode not in IMAGE_REGISTRIES:
+        raise ValueError('maven-image --delivery-registry must be zot or internal')
+    return delivery_registry.select(mode, platform=platform, namespace=namespace)
+
+
+def maven_image(repository, revision, module, base_image, registry_address, runtime_class=None, selection=None):
+    """selection None is zot: a base image there and the registry Service's
+    IPv4:port. internal: a base image under the delivery namespace's
+    integrated registry and registry-address equal to its host."""
     if not IMAGE_MODULE.fullmatch(module):
         raise ValueError('maven-image modules are one lowercase path segment (the image repository name)')
-    if not BASE_IMAGE.fullmatch(base_image):
-        raise ValueError('Base image must be a delivery registry image pinned by digest: ' + DELIVERY_REGISTRY + '/<name>@sha256:<digest>')
+    if selection is None or selection['mode'] == 'zot':
+        if not BASE_IMAGE.fullmatch(base_image):
+            raise ValueError('Base image must be a delivery registry image pinned by digest: ' + DELIVERY_REGISTRY + '/<name>@sha256:<digest>')
+        address = validate_registry_address(registry_address)
+    elif selection['mode'] == 'internal':
+        registry = selection['registry']
+        if not re.fullmatch(re.escape(registry) + '/' + IMAGE_NAME + '(?:/' + IMAGE_NAME + r')*@sha256:[0-9a-f]{64}', base_image):
+            raise ValueError('Base image must be an image of the delivery registry pinned by digest: ' + registry
+                             + '/<name>@sha256:<digest>')
+        if registry_address != selection['host']:
+            raise ValueError('Registry address must be the integrated registry host ' + selection['host'])
+        address = registry_address
+    else:
+        raise ValueError('maven-image pushes to the zot or the internal registry only')
     return pipeline_run('ai-sdlc-maven-image', repository, revision,
                         [{'name': 'module', 'value': module},
                          {'name': 'base-image', 'value': base_image},
-                         {'name': 'registry-address', 'value': validate_registry_address(registry_address)}],
+                         {'name': 'registry-address', 'value': address}],
                         [{'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': tekton_ci_install.cache_claim(repository.lower()), 'readOnly': True}}],
                         module, runtime_class)
 
@@ -294,17 +356,18 @@ def base_head(repository, branch):
     return lines[0]
 
 
-def passed(observed, revision):
+def passed(observed, revision, registry=DELIVERY_REGISTRY):
     """A run passes only when the pipeline succeeded, checked out the requested
     commit and its tool reported exit code 0. The tasks publish a summary even
-    when the tool fails, so the pipeline's own verdict is not enough."""
+    when the tool fails, so the pipeline's own verdict is not enough. An image
+    run must report its module's image in registry (the zot by default)."""
     summary = observed.get('summary') or {}
     if 'image' in observed:
         # An image run passes only with the pushed image of its own module.
         module = summary.get('module')
         image = observed.get('image')
         built = (type(module) is str and IMAGE_MODULE.fullmatch(module) is not None and isinstance(image, str)
-                 and re.fullmatch(re.escape(DELIVERY_REGISTRY + '/' + module) + r'@sha256:[0-9a-f]{64}', image) is not None)
+                 and re.fullmatch(re.escape(registry + '/' + module) + r'@sha256:[0-9a-f]{64}', image) is not None)
         code = summary.get('mavenExitCode')
         return (observed.get('succeeded') is True and observed.get('commit') == revision and built
                 and type(code) is int and code == 0)
@@ -367,10 +430,21 @@ def wait(kubectl, name, seconds, poll=10, sleep=time.sleep, clock=time.monotonic
         sleep(poll)
 
 
-def connect(cluster):
+def connect(cluster, platform='kind'):
     """Kubectl for the owned cluster; refuses a cluster whose identity differs from its record."""
     import install
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / cluster
+    if platform == 'openshift':
+        import openshift_install
+        marker = json.loads((state / openshift_install.MARKER).read_text())
+        if marker.get('platform') != 'openshift' or marker.get('cluster') != cluster:
+            raise ValueError('The OpenShift installation record does not match --cluster')
+        kubectl = [install.tools(install.tool_cache(), ['kubectl'])['kubectl'], '--kubeconfig', state / 'kubeconfig',
+                   '--context', marker['context']]
+        uid = run(kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'], capture_output=True).stdout.strip()
+        if not uid or uid != marker.get('clusterUID'):
+            raise ValueError('The selected OpenShift cluster differs from the installation record')
+        return kubectl
     marker = json.loads((state / 'ownership.json').read_text())
     kubectl = [install.tools(install.tool_cache(), ['kubectl'])['kubectl'], '--kubeconfig', state / 'kubeconfig',
                '--context', 'kind-' + cluster]
@@ -409,7 +483,8 @@ def sandbox_ready(cluster, minimum, run=run, kubectl=None):
 
 def require_runtime_class(kubectl, name):
     if run(kubectl + ['get', 'runtimeclass', name, '-o', 'name'], capture_output=True, check=False).returncode != 0:
-        raise ValueError('RuntimeClass ' + name + ' is absent; install it with ./install.sh sandbox')
+        raise ValueError('RuntimeClass ' + name + ' is absent; install it with ./install.sh sandbox (kind) or provide it '
+                         'as the cluster administrator (OpenShift)')
 
 
 def module_entry(project, module, allow_unverified):
@@ -453,8 +528,13 @@ def render_from_args(args, project, browser=None):
     if args.pipeline == 'maven-image':
         if args.services or args.maven_arg is not None:
             raise ValueError('maven-image packages with fixed arguments and no services')
-        return maven_image(repository, args.revision, args.module, args.base_image or '', args.registry_address or '',
-                           runtime_class)
+        selection = image_selection(getattr(args, 'delivery_registry', 'zot'),
+                                    getattr(args, 'delivery_namespace', 'ai-sdlc-production'), getattr(args, 'platform', 'kind'))
+        address = args.registry_address
+        if address is None and selection['mode'] == 'internal':
+            address = selection['host']
+        return maven_image(repository, args.revision, args.module, args.base_image or '', address or '',
+                           runtime_class, selection)
     return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url, browser,
                               resolution=getattr(args, 'resolution', 'verify'))
 
@@ -495,8 +575,14 @@ def main(argv=None):
     parser.add_argument('--registry-url', default='', help='npm-lock-update: registry or proxy URL')
     parser.add_argument('--allow-unverified', action='store_true', help='Run a catalog module whose status is unverified')
     parser.add_argument('--base-image', help='maven-image: runtime base, ' + DELIVERY_REGISTRY + '/<name>@sha256:<digest>')
-    parser.add_argument('--registry-address', help='maven-image: delivery registry Service cluster IP and port (IPv4:port)')
-    parser.add_argument('--runtime-class', default=SANDBOX, help='maven-build-test, maven-image: sandbox RuntimeClass (default ai-sdlc-offline)')
+    parser.add_argument('--registry-address', help='maven-image: delivery registry Service cluster IP and port (IPv4:port); '
+                                                   'internal: the integrated registry host (the default)')
+    parser.add_argument('--delivery-registry', choices=IMAGE_REGISTRIES, default='zot',
+                        help='maven-image: zot (default) or internal, the OpenShift integrated registry (--platform openshift)')
+    parser.add_argument('--delivery-namespace', default='ai-sdlc-production',
+                        help='maven-image internal: the delivery namespace whose integrated registry repositories hold the images')
+    parser.add_argument('--runtime-class', default=SANDBOX, help='maven-build-test, maven-image: sandbox RuntimeClass (default ai-sdlc-offline; on openshift the installation\'s --runtime-class)')
+    parser.add_argument('--platform', choices=PLATFORMS, default='kind', help='kind (default) or openshift: an installation of ./install.sh local --platform openshift --tekton-ci')
     parser.add_argument('--wait', type=int, default=0, metavar='SECONDS', help='Wait up to SECONDS for completion (0: do not wait)')
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[a-z][a-z0-9-]{0,35}', args.cluster) or not 0 <= args.wait <= 7200:
@@ -510,6 +596,8 @@ def main(argv=None):
         args.revision = args.revision or head
         if args.revision != head:
             raise ValueError('maven-dependencies must use the current base-branch head')
+    if args.pipeline != 'maven-image' and (args.delivery_registry != 'zot' or args.delivery_namespace != 'ai-sdlc-production'):
+        raise ValueError('--delivery-registry and --delivery-namespace apply to maven-image only')
     if args.pipeline == 'maven-image' and not args.revision:
         if project is None:
             raise ValueError('maven-image needs --revision or the project catalog to name its base branch')
@@ -520,16 +608,24 @@ def main(argv=None):
         raise ValueError('--directory is required')
     if args.pipeline == 'dependency-audit' and not args.ecosystem:
         raise ValueError('--ecosystem is required')
-    runs = render_runs(args, project)
+    runs = [for_platform(r, args.platform) for r in render_runs(args, project)]
     if len(runs) > 1 and not args.wait:
         # The fills write one cache: the second starts only after the first passed.
         raise ValueError('A browser module fills the cache twice (plain, then browser); pass --wait')
-    kubectl = connect(args.cluster)
+    kubectl = connect(args.cluster, args.platform) if args.platform != 'kind' else connect(args.cluster)
     if 'taskRunSpecs' in runs[0]['spec']:
         require_runtime_class(kubectl, args.runtime_class)
-        # The scope limit must reach the pod limit, so the pod bound is what holds.
-        pods = json.loads((ROOT / 'runtime/k8s/deploy/local/offline-runtime/kubelet-pods.json').read_text())
-        sandbox_ready(args.cluster, pods['podPidsLimit'], kubectl=kubectl)
+        if args.platform == 'kind':
+            # The scope limit must reach the pod limit, so the pod bound is what holds.
+            pods = json.loads((ROOT / 'runtime/k8s/deploy/local/offline-runtime/kubelet-pods.json').read_text())
+            sandbox_ready(args.cluster, pods['podPidsLimit'], kubectl=kubectl)
+    # The installation's --storage-class (docs/operations/storage.md): the
+    # source claims take it, as the controllers' runs do, so a cluster
+    # without a default StorageClass still binds them.
+    import install
+    import storage_options
+    runs = [storage_options.with_workspace_class(r, storage_options.installed_class(run, kubectl, install.NAMESPACE))
+            for r in runs]
     if len(runs) == 1:
         return create_and_report(kubectl, runs[0], args)
     observations = []
@@ -555,9 +651,17 @@ def create(kubectl, rendered):
     return created
 
 
+def image_registry(args):
+    """The registry an image run must report its image in."""
+    if getattr(args, 'pipeline', None) != 'maven-image':
+        return DELIVERY_REGISTRY
+    return image_selection(getattr(args, 'delivery_registry', 'zot'), getattr(args, 'delivery_namespace', 'ai-sdlc-production'),
+                           getattr(args, 'platform', 'kind'))['registry']
+
+
 def create_and_wait(kubectl, rendered, args):
     observed = wait(kubectl, create(kubectl, rendered)['metadata']['name'], args.wait)
-    observed['passed'] = passed(observed, args.revision)
+    observed['passed'] = passed(observed, args.revision, image_registry(args))
     return observed
 
 

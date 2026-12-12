@@ -293,3 +293,37 @@ func TestGitCandidateRunsNoGeneratorDriversAndKeepsPrefixes(t *testing.T) {
 		t.Fatal("a generator driver ran", err)
 	}
 }
+
+// A generation can set core.ignorecase in its own Git config; the staged view
+// must still see a case-variant new file, as the export ships it (#1132 audit).
+func TestGitCandidateSeesCaseVariantsDespiteIgnoreCaseConfig(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	repo, scratch := t.TempDir(), t.TempDir()
+	run := func(args ...string) {
+		command := exec.Command(git, args...)
+		command.Dir = repo
+		command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+scratch)
+		if out, err := command.CombinedOutput(); err != nil {
+			t.Fatal(args, string(out))
+		}
+	}
+	os.WriteFile(filepath.Join(repo, "README.md"), []byte("readme\n"), 0o644)
+	run("init", "-q", "--initial-branch=ai-sdlc-baseline")
+	run("add", "-A")
+	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
+	run("update-ref", BaselineRef, "HEAD")
+	run("config", "core.ignorecase", "true")
+	if err := os.WriteFile(filepath.Join(repo, "readme.md"), []byte("variant\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "README.md")); err != nil {
+		t.Skip("case-insensitive filesystem")
+	}
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
+	if err != nil || !strings.Contains(diff, "diff --git a/readme.md b/readme.md") {
+		t.Fatal("case-variant new file missing from the staged view", err, diff)
+	}
+}

@@ -153,7 +153,7 @@ func TestAbsentDeliveryKeepsCanonicalFormAndDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	sample, err := ParseManifest(raw)
-	if err != nil || sample.Digest() != "7a7ea92f7c14d88e67bef18ed32e73a8e17552d70c3f0cafd1f1005a75e249a4" {
+	if err != nil || sample.Digest() != "c9abcac215ab52940e0b7299130c0e547c741c2441113a3b053b2c01406284f9" {
 		t.Fatal("sample digest changed", err)
 	}
 	// An explicit null is the absent section, and is not re-encoded.
@@ -331,6 +331,16 @@ func TestReservedDeliveryNamespacesAreRefused(t *testing.T) {
 	}
 }
 
+// externalRegistries are refused zot registries that are valid external
+// registries (host[:port][/path], any routable address).
+var externalRegistries = map[string]bool{
+	"registry.ns.svc": true, "registry.ns.svc:5000/ns": true, "registry:5000": true, "registry.example:5000": true,
+	"registry.svc:5000": true, "a.b.c.svc:5000": true, "registry.ns.svc.cluster:5000": true,
+	"registry.ns.svc.cluster.local.evil.example:5000": true, "registry.ns.svc.example:5000": true,
+	"svc.cluster.local:5000": true, "8.8.8.8:5000": true, "100.64.0.1:5000": true, "172.32.0.1:5000": true,
+	"192.169.0.1:5000": true, "11.0.0.1:5000": true,
+}
+
 func TestInvalidDeliveryRegistriesAreRefused(t *testing.T) {
 	long := strings.Repeat("a", 64)
 	for _, registry := range []string{
@@ -351,6 +361,14 @@ func TestInvalidDeliveryRegistriesAreRefused(t *testing.T) {
 		t.Run(registry, func(t *testing.T) {
 			if ValidRegistry(registry) {
 				t.Fatal("valid")
+			}
+			if externalRegistries[registry] {
+				// Not a zot registry, but a valid external one, which the
+				// manifest admits (the controller pins its own mode).
+				if !ValidRegistryFor(RegistryExternal, registry) {
+					t.Fatal("external refused")
+				}
+				return
 			}
 			m := withDelivery()
 			m.Delivery.Registry = registry

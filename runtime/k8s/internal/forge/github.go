@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -83,6 +84,45 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("GitHub request rejected (status %d)", e.Status)
 }
 
+// Typed classes of a non-API forge failure. Each sentinel's text is fixed
+// and bounded: a classified error never carries a URL, a query, a response
+// body or a credential, so the intake log can name the cause of an
+// incomplete scan (#1108) without string matching or leaking the request.
+var (
+	// ErrTransport: the request did not complete (connection refused, reset,
+	// unreachable network, TLS failure, client timeout).
+	ErrTransport = errors.New("GitHub transport unavailable")
+	// ErrDNS: the forge host name did not resolve, which on a local cluster
+	// usually means the node has lost egress entirely.
+	ErrDNS = errors.New("GitHub name resolution unavailable")
+	// ErrBound: a response or page exceeded the reviewed size or page bound.
+	ErrBound = errors.New("GitHub response exceeds bound")
+	// ErrInvalidResponse: a response did not decode or failed validation.
+	ErrInvalidResponse = errors.New("invalid GitHub response")
+)
+
+// classified keeps a specific bounded message while unwrapping to one of the
+// sentinel classes above.
+type classified struct {
+	message string
+	class   error
+}
+
+func (e classified) Error() string { return e.message }
+func (e classified) Unwrap() error { return e.class }
+
+func classify(message string, class error) error { return classified{message: message, class: class} }
+
+// transportClass maps an http.Client failure to a sentinel without keeping
+// the original error, whose text includes the request URL.
+func transportClass(err error) error {
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return ErrDNS
+	}
+	return ErrTransport
+}
+
 func (c *Client) get(ctx context.Context, suffix string, query url.Values, out any) error {
 	endpoint := c.base + "/repos/" + c.repository + suffix
 	if len(query) > 0 {
@@ -97,7 +137,7 @@ func (c *Client) get(ctx context.Context, suffix string, query url.Values, out a
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	response, err := c.http.Do(req)
 	if err != nil {
-		return errors.New("GitHub transport unavailable")
+		return transportClass(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
@@ -114,11 +154,15 @@ func (c *Client) get(ctx context.Context, suffix string, query url.Values, out a
 		return &APIError{Status: response.StatusCode, RetryAfter: delay}
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024+1))
-	if err != nil || len(raw) > 2*1024*1024 {
-		return errors.New("GitHub response exceeds bound")
+	// A body read cut short is a transport failure, not an exceeded bound.
+	if err != nil {
+		return transportClass(err)
+	}
+	if len(raw) > 2*1024*1024 {
+		return ErrBound
 	}
 	if json.Unmarshal(raw, out) != nil {
-		return errors.New("invalid GitHub response")
+		return ErrInvalidResponse
 	}
 	return nil
 }
@@ -153,7 +197,7 @@ func (i Issue) HasLabel(label string) bool {
 }
 func (i Issue) Validate() error {
 	if i.ID <= 0 || i.Number <= 0 || i.User.ID <= 0 || i.User.Login == "" || i.UpdatedAt.IsZero() || len(i.Title) > 1024 || len(i.Body) > 128*1024 || len(i.Labels) > 100 || (i.State != "open" && i.State != "closed") {
-		return errors.New("invalid issue snapshot")
+		return classify("invalid issue snapshot", ErrInvalidResponse)
 	}
 	return nil
 }
@@ -178,7 +222,7 @@ func (c *Client) Issues(ctx context.Context, since time.Time, page int) ([]Issue
 		return nil, err
 	}
 	if issues == nil || len(issues) > 100 {
-		return nil, errors.New("issue page exceeds bound")
+		return nil, classify("issue page exceeds bound", ErrBound)
 	}
 	for _, issue := range issues {
 		if err := issue.Validate(); err != nil {
@@ -196,7 +240,7 @@ func (c *Client) Issue(ctx context.Context, number int) (Issue, error) {
 		return issue, err
 	}
 	if issue.Number != number || issue.IsPR() {
-		return Issue{}, errors.New("issue identity mismatch")
+		return Issue{}, classify("issue identity mismatch", ErrInvalidResponse)
 	}
 	return issue, issue.Validate()
 }
@@ -211,7 +255,7 @@ func (c *Client) LabelActor(ctx context.Context, number int, label string) (Acto
 			return Actor{}, 0, err
 		}
 		if events == nil || len(events) > 100 {
-			return Actor{}, 0, errors.New("event page exceeds bound")
+			return Actor{}, 0, classify("event page exceeds bound", ErrBound)
 		}
 		for _, event := range events {
 			if event.Label.Name == label && (event.Event == "labeled" || event.Event == "unlabeled") && event.ID > latest.ID {
@@ -225,7 +269,7 @@ func (c *Client) LabelActor(ctx context.Context, number int, label string) (Acto
 			return latest.Actor, latest.ID, nil
 		}
 	}
-	return Actor{}, 0, errors.New("event pagination bound exceeded")
+	return Actor{}, 0, classify("event pagination bound exceeded", ErrBound)
 }
 
 func (c *Client) BaseSHA(ctx context.Context, branch string) (string, error) {
@@ -241,7 +285,7 @@ func (c *Client) BaseSHA(ctx context.Context, branch string) (string, error) {
 		return "", err
 	}
 	if !shaPattern.MatchString(commit.SHA) {
-		return "", errors.New("invalid base revision")
+		return "", classify("invalid base revision", ErrInvalidResponse)
 	}
 	return commit.SHA, nil
 }

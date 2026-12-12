@@ -24,9 +24,11 @@ Use the same entry point and cluster as the [local installation](../installation
 ```
 
 `--tekton-ci` combines with any profile and is accepted only by `plan`, `local`
-and `status` on the kind platform. The Konflux platform already runs Tekton
-through its operator, and OpenShift provides OpenShift Pipelines; neither is
-modified. Tekton is installed after the runtime is ready, so a Tekton failure
+and `status` on the kind and OpenShift platforms. The Konflux platform already
+runs Tekton through its operator and is not supported. On OpenShift the
+OpenShift Pipelines operator provides Tekton: the installer applies only the
+catalog's OpenShift rendering, after a read-only preflight of the operator
+([openshift.md](openshift.md#tekton-ci-on-openshift)). Tekton is installed after the runtime is ready, so a Tekton failure
 leaves the runtime intact and the owned Tekton state in place to reapply. The
 installation report gains a `tektonCI` section only when the option is given.
 
@@ -38,6 +40,13 @@ Everything lives in `runtime/k8s/deploy/tekton-ci/`:
   long-term-support line), the release manifest URL, its SHA-256, size and a
   size bound, and the eight controller, webhook and helper images, each pinned
   by digest. The required namespaces, CRDs and Deployments form the inventory.
+  When bumping the release, check that the controller still writes a Task's
+  labels to the TaskRun before the status that stores `status.taskSpec`, in
+  the same reconcile: `ai-sdlc-ci-taskrun-task-labels` refuses that status
+  otherwise, and no TaskRun would start. Verify with a smoke run of any
+  catalog pipeline (its TaskRuns carry `tekton.dev/task` and the fetch pods
+  `ai-sdlc.io/ci-egress`). OpenShift Pipelines brings its own controller,
+  so check the same after an operator upgrade.
 - `configuration.json`: reviewed overrides of upstream ConfigMaps. Only keys
   that already exist upstream can be set.
 - `ci/`: the CI namespace, ServiceAccount, Maven cache claim, NetworkPolicies,
@@ -87,6 +96,7 @@ its history, so removal is a deliberate operator action
 | `disable-inline-spec` | `pipeline,pipelinerun,taskrun` | Runs can reference only installed, reviewed Tasks and Pipelines. |
 | remote resolvers (`git`, `http`, `hub`, `bundles`, `cluster`) | disabled | No run can fetch an unreviewed definition. |
 | `enable-api-fields` | `stable` | No alpha or beta behavior. |
+| `enable-kubernetes-sidecar` | `false` | Classic sidecars: the catalog's service sidecars exit at once when not selected or when stopped, and Tekton counts a terminated classic sidecar as ready (#1172). |
 | `disable-creds-init` | `true` | No credential initialization; the CI carries no credentials. |
 | `coschedule` | `disabled` | No affinity-assistant pods: they would hold CI pod quota (see the node limits) and deadlock concurrent runs. A task can still bind both the source and cache claims. Without an assistant, Tekton does not keep a run's pods on one node, so on a multi-node cluster the source and cache volumes must be reachable from any node (ReadWriteMany storage); node-local storage such as local-path works only on a single-node cluster, or on a local kind cluster with `--workers`, where every task pod runs on the one CI worker. With `--shared-storage` the caches are ReadWriteMany and runs spread over the workers, each following its own node-local source claim. |
 | `send-cloudevents-for-runs` | `false` | No event sink is configured. |
@@ -142,6 +152,19 @@ for the Playwright driver, which unpacks into `/tmp`, and the Chromium
 profile. Playwright launches Chromium with `--no-sandbox` and
 `--disable-dev-shm-usage`, so no `/dev/shm` volume or extra privilege is
 needed.
+
+The build-test pod resolves names only through loopback. Its `taskRunSpecs`
+pod template sets `dnsPolicy: None` with `127.0.0.1` as the only
+nameserver, and the run template and fetch tasks keep the cluster resolver.
+`ai-sdlc-ci-pipelineruns` admits only these values. The setting matters
+when the sandbox has a pod network, as Kata on OpenShift does. The
+namespace's default-deny policy drops cluster DNS queries without a reply,
+so a UI test page that links a remote image, such as the
+quarkus-super-heroes villains table, would wait for resolver timeouts.
+Playwright's 30-second navigation timeout would expire before the page's
+`load` event. With nothing listening on `127.0.0.1:53`, a lookup fails at
+once, as it does under kind's no-network gVisor class
+(docs/operations/project-manifest-installation.md, browser UI tests).
 
 The image is pinned by the reviewed Pipelines, never by a run: no pipeline
 declares `step-image`, `ai-sdlc-ci-pipelineruns` refuses a run that passes it,
@@ -576,9 +599,25 @@ code, so the build and test phases are equally untrusted; they run only in
   changing on update (labels propagate to pods created later); cancellation
   stays allowed. A third, `ai-sdlc-ci-taskrun-step-images`, admits a TaskRun
   only when its `step-image` parameter, if any, is one of the two reviewed
-  digests (see [browser variants](#the-catalog)). **RBAC must never grant create, update or patch on TaskRuns,
+  digests (see [browser variants](#the-catalog)). A fourth,
+  `ai-sdlc-ci-taskrun-task-labels`, refuses the TaskRun status update that
+  first stores the resolved Task (`status.taskSpec`) while the TaskRun lacks
+  `tekton.dev/task`: Tekton merges a Task's labels, including the egress
+  label, only in that reconcile and rebuilds the Task from the status
+  afterwards (tektoncd/pipeline#4477), so a lost label update (on OpenShift
+  Pipelines, Chains and Results write every new TaskRun at the same moment)
+  followed by a quota-deferred pod would create the pod without its egress
+  label. Refused, Tekton resolves the Task again on the next reconcile. A run
+  may not set `tekton.dev/task` itself, neither at creation nor by a later
+  update (`ai-sdlc-ci-pipelinerun-labels` compares it like the egress label).
+  If a TaskRun stays without status and its events show `UpdateFailed` with
+  `ai-sdlc-ci-taskrun-task-labels`, Tekton keeps failing to write the Task's
+  labels: check why the TaskRun label Update fails (the controller's
+  `Operation cannot be fulfilled` events, another writer in `managedFields`,
+  an admission webhook refusing TaskRun updates), not the policy.
+  **RBAC must never grant create, update or patch on TaskRuns,
   CustomRuns or Pods in `ai-sdlc-ci`**: the policies cover PipelineRuns (and,
-  for the step image, TaskRuns), the
+  for the step image, TaskRuns and their status), the
   Tekton controller creates TaskRuns and Pods itself, and a label patched onto
   a pod changes its egress at once.
 - **Restricted pods.** The namespace enforces restricted Pod Security. Every

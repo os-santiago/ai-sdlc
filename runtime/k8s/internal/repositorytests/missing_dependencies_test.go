@@ -38,9 +38,8 @@ func TestCollectorReportsMissingDependenciesWithoutCompilerErrors(t *testing.T) 
 	for name, lines := range map[string][]string{
 		"quarkus bootstrap": {"[INFO] Building rest-villains", quarkusMissing, "[ERROR] -> [Help 1]"},
 		"maven resolver":    {mavenMissing},
-		// The capture keeps the first maxCapturedLine bytes; a marker in
-		// them still counts.
-		"cut line": {mavenMissing + strings.Repeat(" x", maxCapturedLine)},
+		// A whole marker line counts next to a long line without one.
+		"cut line without a marker": {strings.Repeat("x", 2*maxCapturedLine), mavenMissing},
 	} {
 		if !missingDependencies(lines...) {
 			t.Fatal(name)
@@ -53,6 +52,11 @@ func TestCollectorReportsMissingDependenciesWithoutCompilerErrors(t *testing.T) 
 		"unrecognized error":  {mavenMissing, "/w/src/A.java:12: error: cannot find symbol"},
 		"glued error marker":  {mavenMissing, "output[ERROR] /w/A.java:[1,1] x"},
 		"marker beyond a cut": {strings.Repeat("x", maxCapturedLine) + mavenMissing},
+		// Issue #1092: the capture keeps the first maxCapturedLine bytes of
+		// a line. A marker line cut there lost its tail, which could name
+		// anything, so the evidence is incomplete, even next to a whole one.
+		"cut marker line":            {mavenMissing + strings.Repeat(" x", maxCapturedLine)},
+		"whole and cut marker lines": {mavenMissing, quarkusMissing + strings.Repeat(" x", maxCapturedLine)},
 	} {
 		if missingDependencies(lines...) {
 			t.Fatal(name)
@@ -127,6 +131,14 @@ func TestMissingDependencyStopsInsteadOfRefusing(t *testing.T) {
 	}
 }
 
+// exitAll sets every candidate repetition's exit code.
+func exitAll(e Evidence, code int) Evidence {
+	for i := range e.Candidate {
+		e.Candidate[i].ExitCode = code
+	}
+	return e
+}
+
 // Each condition of the rule is required: without it the refusal stays
 // "candidate-failed", repairable as before.
 func TestMissingDependencyRuleRequiresEachCondition(t *testing.T) {
@@ -170,7 +182,13 @@ func TestMissingDependencyRuleRequiresEachCondition(t *testing.T) {
 			}
 			return e
 		}, report: true},
-		"no report": {v: unavailable},
+		// Issue #1092 (decide/v8): a signal ended the run after the line,
+		// so it may have failed for that reason (137: SIGKILL, for example
+		// the OOM killer; 143: SIGTERM; 128 is the first signal code).
+		"killed by SIGKILL": {v: func() Evidence { return exitAll(unavailable(), 137) }, report: true},
+		"killed by SIGTERM": {v: func() Evidence { return exitAll(unavailable(), 143) }, report: true},
+		"exit 128":          {v: func() Evidence { return exitAll(unavailable(), 128) }, report: true},
+		"no report":         {v: unavailable},
 	} {
 		manifest := v
 		if !tc.report {
@@ -185,6 +203,10 @@ func TestMissingDependencyRuleRequiresEachCondition(t *testing.T) {
 	e.Changes = append(e.Changes, Change{Path: "go.mod"})
 	if d := Decide(v, e); d.Reason != "harness-changed" {
 		t.Fatalf("harness: %+v", d)
+	}
+	// Exit codes below 128 other than 124 and 125 still qualify.
+	if d := Decide(v, exitAll(unavailable(), 127)); d.Reason != CandidateDependenciesUnavailable {
+		t.Fatalf("exit 127: %+v", d)
 	}
 	// Disagreeing repetitions stay uncertain.
 	e = unavailable()

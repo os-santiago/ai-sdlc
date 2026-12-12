@@ -36,6 +36,14 @@ func DiagnosticStage(err error) string {
 			"preparation", "preparation-source-rate-limited", "preparation-source-credential-rejected", "preparation-source-credential-invalid", "queue", "readiness", "rejection", "rejection-commit", "request-changes", "sandbox-runtime-class", "start", "template":
 			return stopped.Stage
 		}
+		if detail, ok := strings.CutPrefix(stopped.Stage, "import-"); ok && podtransport.KnownImportStep(detail) {
+			return stopped.Stage
+		}
+		for _, step := range []string{"config-refused-", "pod-refused-"} {
+			if reason, ok := strings.CutPrefix(stopped.Stage, step); ok && podtransport.KnownCreateRefusal(reason) {
+				return stopped.Stage
+			}
+		}
 		for _, step := range []string{"cleanup-pod-", "cleanup-config-"} {
 			if detail, ok := strings.CutPrefix(stopped.Stage, step); ok && podtransport.KnownRemovalStep(detail) {
 				return stopped.Stage

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
 // The trusted resolution stage of a candidate's dependency overlay (epic
@@ -99,12 +100,10 @@ func DependencyOverlayRun(r DependencyOverlayRequest, name string) map[string]an
 			"timeouts": map[string]any{"pipeline": (time.Duration(DependencyOverlayRunSeconds) * time.Second).String()},
 			// The catalog's restricted pod security, as every catalog run
 			// sets it (fsGroup lets the non-root resolve step write the
-			// claim on any storage); Tekton merges it into the sealer
-			// tasks' templates.
+			// claim on any storage; on OpenShift the SCC assigns it);
+			// Tekton merges it into the sealer tasks' templates.
 			"taskRunTemplate": map[string]any{"serviceAccountName": ciRunnerAccount,
-				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{
-					"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
-					"seccompProfile": map[string]any{"type": "RuntimeDefault"}}}},
+				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}},
 			"taskRunSpecs": []any{sealer("prepare"), sealer("seal")},
 			"workspaces": []any{
 				map[string]any{"name": "overlay", "persistentVolumeClaim": map[string]any{"claimName": project.DependencyOverlayClaimName(r.Key)}},
@@ -154,14 +153,21 @@ func (client *Client) DependencyOverlayRunState(ctx context.Context, name string
 // pipelineRunState reads the Succeeded condition of a CI PipelineRun the
 // caller named and validated.
 func (client *Client) pipelineRunState(ctx context.Context, name string) DependencyOverlayRunState {
+	state, _ := client.pipelineRunCondition(ctx, name)
+	return state
+}
+
+// pipelineRunCondition reads a run's state and its Succeeded condition's
+// reason ("" when absent, unreadable or the run no longer exists).
+func (client *Client) pipelineRunCondition(ctx context.Context, name string) (DependencyOverlayRunState, string) {
 	status, raw, err := client.ciRequest(ctx, http.MethodGet, name, nil)
 	switch {
 	case err != nil:
-		return OverlayRunPending
+		return OverlayRunPending, ""
 	case status == http.StatusNotFound:
-		return OverlayRunFailed
+		return OverlayRunFailed, ""
 	case status != http.StatusOK:
-		return OverlayRunPending
+		return OverlayRunPending, ""
 	}
 	var run struct {
 		Metadata struct {
@@ -171,11 +177,12 @@ func (client *Client) pipelineRunState(ctx context.Context, name string) Depende
 			Conditions []struct {
 				Type   string `json:"type"`
 				Status string `json:"status"`
+				Reason string `json:"reason"`
 			} `json:"conditions"`
 		} `json:"status"`
 	}
 	if json.Unmarshal(raw, &run) != nil || run.Metadata.Name != name {
-		return OverlayRunPending
+		return OverlayRunPending, ""
 	}
 	for _, c := range run.Status.Conditions {
 		if c.Type != "Succeeded" {
@@ -183,12 +190,12 @@ func (client *Client) pipelineRunState(ctx context.Context, name string) Depende
 		}
 		switch c.Status {
 		case "True":
-			return OverlayRunSucceeded
+			return OverlayRunSucceeded, c.Reason
 		case "False":
-			return OverlayRunFailed
+			return OverlayRunFailed, c.Reason
 		}
 	}
-	return OverlayRunPending
+	return OverlayRunPending, ""
 }
 
 // ciRequest is one bounded request for the CI namespace's PipelineRuns with

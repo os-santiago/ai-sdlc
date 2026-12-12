@@ -307,14 +307,21 @@ tooltips and the *Definitions* panel).
   (the candidate only added tests that already pass on the base code, issue
   #1100) is the one decision refusal shown as stopped: its verdict is
   `stopped-safely`, so the flow reads `verification-stopped` with cause
-  `already-satisfied`, and it raises no andon incident. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
+  `already-satisfied`, and it raises no andon incident. When the independent
+  reviewer disagrees with that decision (issue #1102) the verification is
+  recorded as the `no-failing-test` refusal instead, and the flow shows that
+  refusal and its repair. An infrastructure stop (uncertain, decision
+  `candidate-dependencies-unavailable`, migration 0069, issue #1092) reads
+  `verification-stopped` with that cause instead of `uncertain`; like every
+  uncertain stop it raises the andon, since an operator must complete the
+  dependency overlay before a retry. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
   that no later reconciliation or work followed, while no other work item of
   the flow runs, makes the flow failed with category `quarantined`, with the
   stop before it as its trigger. A stop at a step
   that is not a stage's terminal step is `unclassified`. The cause is taken
-  only from the deciding event: for a verification refusal its decide reason
-  (attribute `decision`, for example `candidate-failed`,
-  `no-test-change` or `already-satisfied`), else `reason-not-recorded` when the event carries only
+  only from the deciding event: for a verification refusal or stop its decide
+  reason (attribute `decision`, for example `candidate-failed`,
+  `no-test-change`, `already-satisfied` or `candidate-dependencies-unavailable`), else `reason-not-recorded` when the event carries only
   `reason=comparison-failed`; otherwise its diagnostic, `reason` or `status`
   attribute, else `unknown`. A failed repair names the refusal it was
   repairing (its trigger), for example *Repair refused ·
@@ -442,7 +449,11 @@ tooltips and the *Definitions* panel).
     rollback **failed** (the rollback step `quarantined`:
     `rollback-uncertain`, `recovery-failed`) is a real production incident:
     it is not excluded, it counts as a change failure from that failed
-    rollback, and it is restored or open like any other failure.
+    rollback, and it is restored or open like any other failure. The same
+    holds when another run of the same module and revision (attribute
+    `run`), such as a later delivery of the same commit, fails: that failure
+    is real, and the change counts as a change failure from the earlier of
+    it and a failed drill rollback.
 
   Percentiles are nearest-rank, in whole seconds (rounded down).
 
@@ -467,7 +478,7 @@ tooltips and the *Definitions* panel).
   at a fault (`capture-internal`, `capture-store`, `capture-prepared-input`,
   `capture-proof-phase`, `capture-bundle`; see
   [capture stops](executor-failure-diagnostics.md#candidate-capture-stops)),
-  `tool-error` and `tool-abandoned`,
+  `tool-error`, `tool-abandoned` and `tool-timeout`,
   `reply-uncertain` and `resolve-uncertain`, stale waits, `model-status-5xx`
   and uncertain or ambiguous model calls. Each is listed with its time,
   station, flow and attempt. It is *resolved* once a later event of the same
@@ -505,7 +516,10 @@ tooltips and the *Definitions* panel).
   `drill-smoke-failed`) is a real production incident: its incidents carry
   `drillRollbackFailed: true` instead of `drill`, the page says it is a real
   failed rollback during a drill, and it blocks its module like any
-  quarantine. A real failure is never labelled as injected.
+  quarantine. Both labels apply only to the incidents of the drilled run
+  (its attribute `run`): a later run of the same module and revision that
+  fails is a real incident and carries neither. A real failure is never
+  labelled as injected.
 - **Runs awaiting a production approval.** With the delivery controller's
   optional [approval gate](delivery-controller.md#approval-gate), a run
   that released its image waits before its patch for an operator's approval:
@@ -753,7 +767,8 @@ the first attempt.
 
 Version 3 adds the outer loop. The stages `build`, `release`, `deploy` and
 `production-verify` are owned by component `delivery-controller`, and the
-attributes are `module`, `revision`, `image`, `rollout` and `rollback`. The
+attributes are `module`, `revision`, `run`, `image`, `rollout` and
+`rollback`. The
 console derives these events from the delivery journal (migrations 0052,
 0064, 0065 and 0066). Their
 steps, kinds and diagnostics are pinned in
@@ -834,11 +849,11 @@ ids it has not published before.
 | `execution_candidates` | `changes` and `modelCalls` of the candidate, and `trace`, the counts of its [generation step trace](generation-step-trace.md) when it has one (column `generation_trace`, migration 0056) |
 | `execution_models`, `model_calls` | generator model calls: `progressed` with latency, `degraded` for a non-200 status or an `ambiguous` or `stopped` call |
 | `verification_requests`, `verification_effects` | verification `waiting`, `started`, `progressed`, `completed`, `failed` (`comparison-failed`, `rejected`) or `stopped-safely` (`expired`, `revoked`, `uncertain`), `quarantined` (`cleanup-uncertain`) |
-| `verification_stops` | the verifier's stop record of a verification (migration 0050): the stop's database time, used as the `failed` or `stopped-safely` verdict time, and, for a decision refusal (`comparison-failed`), the attribute `decision` naming the repository-tests or candidate rule that refused it: `candidate-failed`, `no-test-change`, `regression`, `test-deleted`, `harness-changed`, `invalid-delta`, `no-failing-test`, `baseline-failing`, `no-cross-report`, `incomplete-evidence`, `candidate-analysis`, `candidate-secret`, `out-of-publication-scope`, `delta-too-large` (the candidate is outside the manifest's publication scope, refused before any pod; migration 0058), `already-satisfied` (a test-only candidate whose new tests already pass on the base code, migration 0067; its verdict is `stopped-safely`, not `failed`) or `uncertain` (the rules' own uncertain decision, distinct from an uncertain stop). Optional: read only when the console holds its column grant; a refusal recorded before 0050, an expiry and a rejection have no stop record and keep the times below |
+| `verification_stops` | the verifier's stop record of a verification (migration 0050): the stop's database time, used as the `failed` or `stopped-safely` verdict time, and, for a decision refusal (`comparison-failed`), the attribute `decision` naming the repository-tests or candidate rule that refused it: `candidate-failed`, `no-test-change`, `regression`, `test-deleted`, `harness-changed`, `invalid-delta`, `no-failing-test`, `baseline-failing`, `no-cross-report`, `incomplete-evidence`, `candidate-analysis`, `candidate-secret`, `out-of-publication-scope`, `delta-too-large` (the candidate is outside the manifest's publication scope, refused before any pod; migration 0058), `already-satisfied` (a test-only candidate whose new tests already pass on the base code, migration 0067; its verdict is `stopped-safely`, not `failed`) or `uncertain` (the rules' own uncertain decision, distinct from an uncertain stop); and, for an uncertain stop, only `candidate-dependencies-unavailable` (an infrastructure stop: the offline cache lacks an artifact the candidate's dependency update needs, migration 0069; the reader keeps a decision only on the stop reason that may carry it). Optional: read only when the console holds its column grant; a refusal recorded before 0050, an expiry and a rejection have no stop record and keep the times below |
 | `review_runs`, `review_effects`, `review_model_calls` | the same for review (`request-changes` is a verdict), with reviewer model call latency. A review that reached its step budget without a verdict stops `stopped-safely` with reason `review-budget-exhausted` ([forced verdict](review-model-guard.md#step-budget-forced-verdict)), so the bar reads *stopped at reviewed: review-budget-exhausted* instead of *uncertain* |
 | `publication_requests`, `publication_effects`, `published_records` | publication. A request refused at once before its claim ([terminal refusals](publication-controller.md#terminal-refusals-before-the-claim), migration 0058) is a `failed` verdict with reason `out-of-publication-scope`, `delta-too-large` or `tree-plan-refused`, so the bar reads *stopped at pr-published: out-of-publication-scope* instead of `expired`; `source-unavailable` (the pinned source stayed unreadable within the bounded attempts) is `stopped-safely` like an expiry. Also `quarantined` (`unresolved-effect`) when a failed publication has an effect that was neither acknowledged nor sealed as not sent: the same condition that blocks the release manager. An effect of a failed publication that was resolved more than 120 s after its claim ended was resolved by [reconciliation](publication-reconciliation.md). It is shown as `progressed`, step `reconciled`, diagnostic `completed` or `not-sent`, with attributes `effect` and `reason`. A reconciliation that keeps the quarantine changes no row, so it stays the `quarantined` event. |
 | `merge_requests`, `merge_effects` | merge, with the same quarantine rule, and step `reconciled` (attribute `effect=merge`) for an effect resolved by [merge reconciliation](merge-reconciliation.md) more than 120 s after its claim ended. A merge stopped because a required check on the pull request's head concluded as failed is a `failed` verdict (`required-check-failed`, [merge controller](merge-controller.md#a-required-check-failed)), so the bar reads *stopped at merged: required-check-failed*; `expired`, `revoked`, `uncertain` and `not-sent` stay `stopped-safely` |
-| `tool_calls` (through `execution_models`) | each finished generator tool run (a catalog Tekton pipeline the generator requested): execution `progressed`, step `tool-call`, with its run time as `durationMs` and attributes `sequence` and `status` (`passed`, `failed`, `error`, `abandoned`). Failed builds or tests are a result the generator reads, not a stage failure; an `error` or `abandoned` run is also `degraded` (`tool-error`, `tool-abandoned`). A started run has no event until it finishes. The journal keeps no tool kind, target module or test counts (the run summary is stored by digest only), so none are shown; today `maven-build-test` is the only offered tool |
+| `tool_calls` (through `execution_models`) | each finished generator tool run (a catalog Tekton pipeline the generator requested): execution `progressed`, step `tool-call`, with its run time as `durationMs` and attributes `sequence` and `status` (`passed`, `failed`, `error`, `timeout`, `abandoned`). Failed builds or tests are a result the generator reads, not a stage failure; an `error`, `timeout` or `abandoned` run is also `degraded` (`tool-error`, `tool-timeout`, `tool-abandoned`). `timeout` (migration 0070, #1194) is a run the controller cancelled because its deadline passed (the tool window, or the generation's remaining time) before the PipelineRun finished; repeated timeouts mean the window is too short for the platform ([generator tools](candidate-runtime.md#generator-tools)). Before 0070 such a run is journaled as `error`. A started run has no event until it finishes. The journal keeps no tool kind, target module or test counts (the run summary is stored by digest only), so none are shown; today `maven-build-test` is the only offered tool |
 | `external_review_rounds`, `external_repair_executions` | external review `started` (step `round`, attribute `round`) when a round is planned; `progressed` (step `child`, attribute `childAttempt`) when the orchestrator derives its child generation; `completed` when pushed, `stopped-safely` (`expired`, `stopped`) or `blocked` (`deadline-passed`) for a round still planned past its deadline, with attribute `status`. On the lane and attempt of the published candidate the round repairs |
 | `execution_repairs`, `verification_repair_handoffs` | the attribute `repair` (`verification` or `review`) on a repair child's `execution` `retried` event; a verification repair decision as `verification` step `repair` on the refused attempt: `progressed` when forwarded, `failed` for `terminal-rejection`, `stopped-safely` for any other outcome (diagnostic and attribute `status` name it), with attribute `repair` ([verification-repair](verification-repair.md)). Optional: read only when the console holds their column grants |
 | `external_review_replies` | external review `progressed` (step `reply`, attributes `reply` = `addressed` or `not-applicable`, `reason` = its code, `round` when addressed by a round) for each sent reply and (step `resolve`) each resolved thread, `degraded` (`reply-uncertain`, `resolve-uncertain`) for an unknown outcome; an intent has no event yet. The opaque thread ID only keys the event id and is never shown; thread content, comment and reply body are never read |
@@ -927,21 +942,23 @@ as HTML.
 
 ### With the installer
 
-1. Resolve the image pins with the console included. The console image comes
-   from the same signed `containers` run on `main` as the installation's image
-   lock, and its signature is verified with the others:
+1. Install with the flag and `--images auto`. The installer resolves the
+   image lock of its checkout from the signed `containers` run on `main`,
+   with the console included and its signature verified with the others
+   (see [automatic image lock](../installation.md#automatic-image-lock)):
 
    ```bash
-   python3 tools/install_images.py --run RUN_ID --revision FULL_COMMIT_SHA \
-     --include-console --output /tmp/reviewed-ai-sdlc-images
+   ./install.sh local --images auto --flow-console ...
    ```
 
-   Besides the unchanged `images.lock.json` this writes
-   `console-images.json` (`ai-sdlc.console-images/v1`: the revision and the
-   console digest).
-2. Install with the flag; the installer reads `console-images.json` beside
-   the image lock (or `--console-images PATH`) and refuses a pin from a
-   different revision:
+   To pin a lock you resolved yourself, pass its path instead. Resolve it
+   with `python3 tools/install_images_auto.py --include-console` (or by hand
+   with `python3 tools/install_images.py --run RUN_ID --revision
+   FULL_COMMIT_SHA --include-console --output DIR`). Besides the unchanged
+   `images.lock.json` this writes `console-images.json`
+   (`ai-sdlc.console-images/v1`: the revision and the console digest). The
+   installer reads `console-images.json` beside the image lock (or
+   `--console-images PATH`) and refuses a pin from a different revision:
 
    ```bash
    ./install.sh local --images /tmp/reviewed-ai-sdlc-images/images.lock.json --flow-console ...
@@ -954,7 +971,7 @@ as HTML.
    `console.enabled` and `console.digest` in the Helm values. No credential
    reaches the values, a command line or the output. At the end it prints a
    one-line `kubectl port-forward` hint (see [Reach it](#reach-it)).
-3. Running a later install **without** `--flow-console` disables the
+2. Running a later install **without** `--flow-console` disables the
    console: the entry leaves `passwords.json`, the migrator sets the role
    `NOLOGIN` and revokes its privileges, and the installer then deletes the
    console's Secret.
@@ -1045,6 +1062,11 @@ kubectl -n ai-sdlc-runtime port-forward svc/ai-sdlc-flow-console 8080:8091
 To expose it further, add explicit `console.accessFrom` peers (for example an
 authenticating proxy's namespace) and put authentication in front of it. The
 console itself has no login: anyone who reaches it can read the timeline.
+
+On OpenShift, `console.route` exposes it through a Route behind the
+OpenShift oauth-proxy sidecar, restricted to one group, and `./install.sh
+console` then prints the Route URL
+([openshift.md](openshift.md#flow-console-route)).
 
 ## Development and demo mode
 

@@ -207,6 +207,13 @@ func main() {
 		sealed, _ := json.Marshal(config)
 		r := verificationflow.Runtime{DB: c.DB, Load: newLoader(workspacebundle.Digest(sealed)), Client: client, Image: config.Placement.WorkerImage, MailboxImage: config.Placement.MailboxImage, RuntimeClass: config.Placement.SandboxRuntimeClass(), Source: source,
 			FailureSummary: os.Getenv("AI_SDLC_VERIFICATION_FAILURE_SUMMARY") == "true", VerificationRepair: verificationRepair, DependencyOverlay: overlays, DependencyCacheAuto: caches, DependencyMaintenance: maintenance}
+		if verificationRepair {
+			// The independent reviewer confirms an already-satisfied
+			// decision before it is recorded (issue #1102); only its
+			// disagreement changes the stop, into the repairable
+			// no-failing-test refusal.
+			r.AlreadySatisfiedReview = reviewflow.AlreadySatisfiedReviewer{Load: loadReview}.Confirm
+		}
 		var reviewPoll queuePoll
 		if reviewEnabled {
 			review := reviewflow.Runtime{DB: c.DB, Policy: r.Load, Load: loadReview, Client: client, Source: source}

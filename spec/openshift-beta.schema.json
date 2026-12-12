@@ -1,0 +1,684 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AI-SDLC OpenShift beta v1 (./install.sh openshift up|down|status --config FILE)",
+  "description": "Credential-free: credential files are named by path only. tools/openshift_up.py validates the same rules plus cross-field rules (docs/operations/openshift.md#quick-start-one-command).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "cluster",
+    "kubeconfig",
+    "context",
+    "install"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "ai-sdlc.io/openshift-beta/v1"
+    },
+    "kind": {
+      "const": "OpenShiftBeta"
+    },
+    "cluster": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,35}$",
+      "description": "Installer state name (./install.sh --cluster)"
+    },
+    "kubeconfig": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Kubeconfig path, relative to this file or ~-prefixed; never read by up beyond passing it to kubectl, helm and the installer"
+    },
+    "context": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    },
+    "operators": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pipelines": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "install": {
+              "type": "boolean",
+              "description": "Subscribe to OpenShift Pipelines when no installation exists. Defaults to true only when install.tektonCI is set; without Tekton CI the Pipelines step runs only when this is explicitly true"
+            },
+            "channel": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "Default latest"
+            },
+            "source": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "Default redhat-operators"
+            }
+          }
+        },
+        "sandbox": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "kata",
+                "crun",
+                "existing"
+              ],
+              "description": "kata: OpenShift sandboxed containers + KataConfig; crun: evaluation-only RuntimeClass without a kernel sandbox; existing: the RuntimeClass is provided (default)"
+            },
+            "channel": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "kata only; default stable"
+            },
+            "source": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63,
+              "description": "kata only; default redhat-operators"
+            },
+            "acknowledgeNoKernelSandbox": {
+              "type": "boolean",
+              "description": "crun only; must be true"
+            },
+            "poolSelector": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "description": "kata only: the KataConfig spec.kataConfigPoolSelector (a Kubernetes LabelSelector over worker nodes). Default: matchExpressions node-role.kubernetes.io/master DoesNotExist and node-role.kubernetes.io/control-plane DoesNotExist, so schedulable control-plane nodes, which never install the runtime, are not labelled for RuntimeClass kata",
+              "properties": {
+                "matchLabels": {
+                  "type": "object",
+                  "propertyNames": {
+                    "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+                    "maxLength": 317
+                  },
+                  "additionalProperties": {
+                    "type": "string",
+                    "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+                  }
+                },
+                "matchExpressions": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "key",
+                      "operator"
+                    ],
+                    "properties": {
+                      "key": {
+                        "type": "string",
+                        "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+                        "maxLength": 317
+                      },
+                      "operator": {
+                        "enum": [
+                          "In",
+                          "NotIn",
+                          "Exists",
+                          "DoesNotExist"
+                        ]
+                      },
+                      "values": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "configureImageRegistry": {
+      "type": "boolean",
+      "description": "Opt-in, cluster-wide: set the integrated registry's spec.disableRedirect when its storage redirects (internal delivery registry only)"
+    },
+    "timeouts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "operatorSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        },
+        "kataSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        },
+        "deleteSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 14400
+        }
+      }
+    },
+    "admins": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "With install.tektonCI: the OpenShift Group the CI admission policies exempt as administrator besides system:masters, kubeadm:cluster-admins and system:cluster-admins (#1170). up creates it (owned) with the installing identity (kubectl auth whoami) and users, passes it to the installer as --admin-group, and down removes it when up created it. Every member, and whoever can write the Group, is a CI administrator. Two configurations on one cluster need distinct group names.",
+      "properties": {
+        "group": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+          "default": "ai-sdlc-admins"
+        },
+        "users": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9]([-A-Za-z0-9@._+]{0,251}[A-Za-z0-9])?$"
+          }
+        },
+        "adoptExisting": {
+          "type": "boolean",
+          "default": false,
+          "description": "Select an existing Group that up did not create, unchanged (its members are printed); without it up refuses such a Group."
+        }
+      }
+    },
+    "install": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "profile"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}/)(?![^/]+/\\.{1,2}$)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "maxLength": 201
+        },
+        "environment": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+        },
+        "profile": {
+          "enum": [
+            "maintenance",
+            "shadow",
+            "candidate",
+            "verification"
+          ]
+        },
+        "images": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Image lock path, or auto: the verified signed lock of this checkout's commit, with the console and delivery pins that install.flowConsole and install.delivery need (docs/installation.md#automatic-image-lock)"
+        },
+        "runtimeClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+          "maxLength": 253
+        },
+        "independentReview": {
+          "type": "boolean"
+        },
+        "publication": {
+          "type": "boolean"
+        },
+        "merge": {
+          "type": "boolean"
+        },
+        "reviewRepair": {
+          "type": "boolean"
+        },
+        "reviewVerdictReask": {
+          "type": "boolean"
+        },
+        "verificationRepair": {
+          "type": "boolean"
+        },
+        "admissionFeedback": {
+          "type": "boolean"
+        },
+        "skipModelProbe": {
+          "type": "boolean"
+        },
+        "githubAuth": {
+          "enum": [
+            "none",
+            "gh-cli"
+          ]
+        },
+        "codexAuthFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "modelUpstream": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "modelCredentialFile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "projectManifest": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "generationSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "generationSteps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "generationAnswerTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "generationToolCalls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "--generation-tool-calls; requires tektonCI and projectManifest with tekton.tools"
+        },
+        "generationToolSeconds": {
+          "type": "integer",
+          "minimum": 120,
+          "maximum": 900,
+          "description": "--generation-tool-seconds; requires generationToolCalls. When omitted the installer defaults to 300, or to 600 (within the generation budget) with runtimeClass kata"
+        },
+        "tektonCI": {
+          "type": "boolean"
+        },
+        "configureOpenShiftPipelines": {
+          "type": "boolean"
+        },
+        "tektonCINodeSelector": {
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1,
+            "pattern": "^[^=]+$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "delivery": {
+          "type": "boolean"
+        },
+        "deliveryApproval": {
+          "type": "boolean"
+        },
+        "deliveryRegistry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "zot",
+                "internal",
+                "external"
+              ]
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "pushSecret": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 253
+            },
+            "egressCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+              }
+            },
+            "insecure": {
+              "type": "boolean"
+            }
+          }
+        },
+        "vulnerabilityIntake": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "login"
+          ],
+          "properties": {
+            "login": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\\[bot\\])?$"
+            }
+          }
+        },
+        "repositoryManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "acceptTerms"
+          ],
+          "description": "The in-cluster repository manager (--repository-manager nexus, docs/operations/repository-manager.md): the single controlled egress to Maven Central",
+          "properties": {
+            "mode": {
+              "enum": [
+                "nexus"
+              ]
+            },
+            "acceptTerms": {
+              "const": true,
+              "description": "--repository-manager-accept-terms: accept the Sonatype Nexus Repository Community Edition EULA and its mandatory usage telemetry on the operator's behalf"
+            },
+            "egressCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+              },
+              "description": "--repository-manager-egress-cidr: the upstream's public networks on TCP 443; default any public address"
+            }
+          }
+        },
+        "dependencyProxy": {
+          "enum": [
+            "maven",
+            "npm",
+            "maven,npm"
+          ],
+          "description": "--dependency-proxy (docs/operations/dependency-cache.md)"
+        },
+        "dependencyOverlay": {
+          "type": "boolean",
+          "description": "--dependency-overlay; requires profile verification, tektonCI, projectManifest (with verification.dependencies.overlayPath) and repositoryManager"
+        },
+        "dependencyCacheAuto": {
+          "type": "boolean",
+          "description": "--dependency-cache-auto; requires profile verification, tektonCI, projectManifest (with verification.dependencies and 1-8 tekton.modules) and repositoryManager"
+        },
+        "dependencyCacheWarm": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "With dependencyCacheAuto, up warms the base dependency cache after the install unless enabled is false (--dependency-cache-warm-seconds, docs/operations/dependency-cache.md#warm-at-install); requires dependencyCacheAuto",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Default true with dependencyCacheAuto; false skips the warm fill (the first verification requests it)"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 3600,
+              "description": "--dependency-cache-warm-seconds: how long the install waits for the seal (default 1800); a slower fill continues in background"
+            },
+            "required": {
+              "type": "boolean",
+              "description": "--dependency-cache-warm-required: fail up when the cache is not sealed within seconds (default false)"
+            },
+            "ciSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600,
+              "description": "--dependency-cache-warm-ci-seconds: how long the install then waits for the fill of the repository's Tekton CI cache that generator build_test runs read (default 3600); runs still unrequested then are requested without waiting (#1192)"
+            }
+          }
+        },
+        "verificationDependencyMaintenance": {
+          "type": "boolean",
+          "description": "--verification-dependency-maintenance; requires profile verification and independentReview"
+        },
+        "externalReviewRepair": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "actors"
+          ],
+          "description": "--external-review-repair (docs/operations/external-review-repair.md); requires publication, merge and independentReview",
+          "properties": {
+            "actors": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\\[bot\\])?$"
+              },
+              "description": "--external-review-actor: reviewer logins whose threads repair may address, for example coderabbitai"
+            },
+            "resolveNotApplicable": {
+              "type": "boolean",
+              "description": "--external-review-resolve-not-applicable"
+            }
+          }
+        },
+        "flowConsole": {
+          "type": "boolean"
+        },
+        "productionUrl": {
+          "type": "string",
+          "pattern": "^https?://\\S+$",
+          "maxLength": 2048
+        },
+        "timeout": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,4}[sm]$",
+          "description": "The installer's --timeout: seconds or minutes, such as 20m"
+        }
+      }
+    },
+    "console": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route"
+      ],
+      "description": "The flow console's authenticated OpenShift Route (oauth-proxy, OpenShift login) as the installer's --console-route flags; requires install.flowConsole (docs/operations/openshift.md#flow-console-route). Patterns are the chart schema's.",
+      "properties": {
+        "route": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "group",
+            "proxyImage",
+            "oauthCIDRs"
+          ],
+          "properties": {
+            "group": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^([A-Za-z0-9]([A-Za-z0-9._@-]{0,251}[A-Za-z0-9])?)?$",
+              "description": "OpenShift group granted the console"
+            },
+            "proxyImage": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^([a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64})?$",
+              "description": "oauth-proxy image pinned by digest"
+            },
+            "cookieSecret": {
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+              "description": "Name of the administrator-created Secret (key session_secret) in ai-sdlc-runtime; referenced by name only, never created or read. Default ai-sdlc-flow-console-proxy"
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+)?$",
+              "description": "Route host; default router-assigned"
+            },
+            "oauthCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"
+              },
+              "description": "Networks the OAuth server's route host resolves to (proxy egress on 443)"
+            },
+            "apiServerCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"
+              },
+              "description": "Kubernetes API endpoint addresses (policy matches after DNAT, so the Service IP alone never matches); default candidate.apiServerCIDRs, or the kubernetes Service IP and endpoint addresses that the installer reads"
+            },
+            "cookieExpireHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24,
+              "description": "Session lifetime, default 8"
+            }
+          }
+        }
+      }
+    },
+    "production": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exposure"
+      ],
+      "description": "How the production role (deploy/ansible/local-evaluation/roles/production) exposes each module: ai_sdlc_production_exposure and ai_sdlc_production_apps_domain. The installer does not run that role; up prints its variables, and with route derives the console's --production-url from the admitted production Route (docs/operations/openshift.md#production-routes).",
+      "properties": {
+        "exposure": {
+          "enum": [
+            "route",
+            "nodeport"
+          ]
+        },
+        "appsDomain": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+$",
+          "description": "route only: the cluster's apps domain; default router-assigned hosts"
+        },
+        "linkModule": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+([._-][a-z0-9]+)*$",
+          "description": "route only, with install.flowConsole: the module whose admitted Route the console links; required when several module Routes exist"
+        },
+        "bootstrap": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "route only, with install.tektonCI, install.delivery and install.deliveryRegistry.mode internal: up runs the production role on OpenShift after the installer. It seeds the base image into the integrated registry, writes the project manifest variant that names it, and deploys and smoke-checks each module through its Route (docs/operations/openshift.md#production-bootstrap)",
+          "properties": {
+            "imageRegistryEndpoint": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[1-9][0-9]{0,4})?$",
+              "description": "The integrated registry's exposed route host[:port] this host seeds through; default a kubectl port-forward to the registry Service"
+            },
+            "routeCAFile": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "A PEM bundle that verifies the router's certificate (smoke checks, registry route), by path; default the host's trust store"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The source commit to bootstrap from; default the base-branch head"
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "exposure": {
+                "const": "nodeport"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "appsDomain"
+                  ]
+                },
+                {
+                  "required": [
+                    "linkModule"
+                  ]
+                },
+                {
+                  "required": [
+                    "bootstrap"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The installer's --storage-class and --shared-storage-class (docs/operations/storage.md); set at first install",
+      "properties": {
+        "storageClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+          "description": "StorageClass of every claim the platform creates; default the cluster default class"
+        },
+        "sharedStorageClass": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+          "description": "ReadWriteMany StorageClass for the claims several nodes mount (for example ODF CephFS)"
+        }
+      }
+    }
+  }
+}

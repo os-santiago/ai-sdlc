@@ -29,6 +29,11 @@ Reference measurements on the sample repositories are in
 
 ## 1. Install with delivery and the console
 
+The primary path is [quickstart](quickstart.md): `./install.sh quickstart`
+(or its one-line bootstrap) runs the commands below for you, including the
+image lock and the merge rule ID. What follows is the **manual installation
+(advanced)**, for full control over every installer option.
+
 ```bash
 ./install.sh local --cluster my-eval --repository OWNER/REPO \
   --environment ai-sdlc-production --profile verification \

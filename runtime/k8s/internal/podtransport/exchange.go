@@ -23,11 +23,16 @@ import (
 	upgrade "k8s.io/client-go/transport/websocket"
 )
 
-// exchange implements only the V5 channels needed by two fixed helper modes.
-// client-go owns verified upgrade/authentication; its generic remotecommand
-// reader is intentionally not used because its status channel is unbounded and
-// accepts clean EOF without an explicit status. No fallback or retry exists
-// here; only ReadRequest repeats a failed read exchange (see readExchange).
+// exchange implements only the channels needed by fixed helper modes, over
+// WebSocket V5 first and SPDY V4 when the WebSocket upgrade is refused (see
+// exchangeFixed). client-go owns authentication, and gorilla (WebSocket) and
+// client-go's SPDY round tripper own the verified upgrades; the WebSocket
+// round tripper is client-go's plus the handshake status (websocketUpgrade).
+// client-go's generic remotecommand executors are intentionally not used
+// because their status channel is unbounded, they accept clean EOF without an
+// explicit status and they discard an output writer's overflow error. Apart from that one SPDY
+// attempt after a refused WebSocket upgrade, no fallback or retry exists here;
+// only ReadRequest repeats a failed read exchange (see readExchange).
 func (s *Session) exchange(ctx context.Context, mode string, input []byte) ([]byte, int, error) {
 	limit := modelmailbox.MaxEnvelopeBytes
 	if mode == "respond" {
@@ -50,6 +55,13 @@ type helperOperation struct {
 
 // Private callers construct fixed helpers. No exported API accepts commands,
 // containers, destinations, byte limits or transport settings.
+//
+// WebSocket V5 is the first choice. Only when its upgrade is refused without
+// a Kubernetes Status (nothing ran) does the same exchange make exactly one
+// SPDY V4 attempt, within the same deadline, as kubectl's fallback does; once
+// SPDY has opened a stream after such a refusal, this Client (and every
+// session bound through it) goes straight to SPDY. A failure after a stream opened is never repeated on either
+// protocol: the helpers are not idempotent.
 func (s *Session) exchangeFixed(ctx context.Context, operation helperOperation, input []byte) ([]byte, int, error) {
 	if len(input) > operation.inputLimit || (!operation.stdin && len(input) != 0) {
 		return nil, 0, ErrTransport
@@ -68,36 +80,74 @@ func (s *Session) exchangeFixed(ctx context.Context, operation helperOperation, 
 	if operation.stdin {
 		query.Set("stdin", "true")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, s.podURL()+"/exec?"+query.Encode(), nil)
-	if err != nil {
-		return nil, 0, ErrTransport
+	target := s.podURL() + "/exec?" + query.Encode()
+	if !s.client.websocketRefused.Load() {
+		raw, code, refused, err := s.exchangeWebSocket(ctx, operation, target, input)
+		if !refused {
+			return raw, code, err
+		}
 	}
-	roundTripper, holder, err := upgrade.RoundTripperFor(s.client.config)
+	return s.exchangeSPDY(ctx, operation, target, input)
+}
+
+// exchangeWebSocket runs one helper over WebSocket V5. refused reports that
+// the upgrade itself was refused without a Kubernetes Status body (a status
+// other than 101, a bad handshake, from the kubelet or container runtime):
+// nothing ran, so exchangeFixed may make its single SPDY attempt. A Status refusal is the API server's own protocol-independent
+// decision (permission, a vanished Pod, throttling) and is never retried.
+func (s *Session) exchangeWebSocket(ctx context.Context, operation helperOperation, target string, input []byte) (_ []byte, _ int, refused bool, _ error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, 0, ErrTransport
+		return nil, 0, false, ErrTransport
+	}
+	roundTripper, holder, err := websocketRoundTripper(s.client.config)
+	if err != nil {
+		return nil, 0, false, ErrTransport
 	}
 	conn, err := upgrade.Negotiate(roundTripper, holder, request, protocol.StreamProtocolV5Name)
 	if err != nil {
 		var failure *httpstream.UpgradeFailureError
 		if errors.As(err, &failure) {
 			var status apierrors.APIStatus
+			if !errors.As(failure.Cause, &status) {
+				if !errors.Is(failure.Cause, websocket.ErrBadHandshake) || !holder.refusedBeforeSwitching() {
+					// A 101 with an empty or unoffered subprotocol ("invalid
+					// protocol"), a 101 with wrong upgrade headers (also a bad
+					// handshake to gorilla) or any other failure without a
+					// Status: the helper may have started, so never fall back.
+					return nil, 0, false, ErrTransport
+				}
+				// OpenShift 4.21 (Kubernetes 1.34) disables the API server's
+				// stream translator (feature gate
+				// TranslateStreamCloseWebsocketRequests), so the WebSocket
+				// reaches the container runtime, which refuses V5 with a plain
+				// 403: a bad handshake without a Status (#1168). Only such a
+				// refusal (no 101) may fall back; a 101 with another
+				// subprotocol may already have started the helper.
+				return nil, 0, true, nil
+			}
 			if apierrors.IsForbidden(failure.Cause) {
-				return nil, 0, ErrPermission
+				return nil, 0, false, ErrPermission
 			}
 			// A throttled or unavailable API server is transient; any other
 			// refused upgrade (for example a vanished Pod) is not.
-			if errors.As(failure.Cause, &status) && transientStatus(int(status.Status().Code)) {
-				return nil, 0, s.interrupted(ctx)
+			if transientStatus(int(status.Status().Code)) {
+				return nil, 0, false, s.interrupted(ctx)
 			}
-			return nil, 0, ErrTransport
+			return nil, 0, false, ErrTransport
 		}
 		// A certificate or TLS verification failure is a configuration fault,
 		// not a transient one; the controller only ever dials https.
 		if tlsRefusal(err) {
-			return nil, 0, ErrTransport
+			return nil, 0, false, ErrTransport
 		}
-		return nil, 0, s.interrupted(ctx)
+		return nil, 0, false, s.interrupted(ctx)
 	}
+	raw, code, err := s.streamWebSocket(ctx, operation, conn, input)
+	return raw, code, false, err
+}
+
+func (s *Session) streamWebSocket(ctx context.Context, operation helperOperation, conn *websocket.Conn, input []byte) ([]byte, int, error) {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
@@ -191,6 +241,14 @@ func (s *Session) exchangeFixed(ctx context.Context, operation helperOperation, 
 	if !closed {
 		return nil, 0, ErrTransport
 	}
+	return helperResult(stdout, stderr, status)
+}
+
+// helperResult interprets one completed exchange: its explicit, strictly
+// decoded status, the helper's stdout and its stderr (which must be empty on
+// success). Both protocols carry the same metav1.Status on their error
+// channel.
+func helperResult(stdout, stderr, status *frames) ([]byte, int, error) {
 	var result meta.Status
 	if status.Len() == 0 || authority.DecodeStrict(status.Bytes(), &result) != nil {
 		return nil, 0, ErrTransport
@@ -207,9 +265,11 @@ func (s *Session) exchangeFixed(ctx context.Context, operation helperOperation, 
 			return stdout.Bytes(), int(code), nil
 		}
 	}
-	// From Kubernetes 1.30 the API server upgrades the client's WebSocket
-	// before it dials the kubelet (its stream translator). A failed relay hop
-	// arrives as this well-formed status after a 101, not as a refused upgrade.
+	// From Kubernetes 1.30 the API server's stream translator (when enabled)
+	// upgrades the client's WebSocket before it dials the kubelet. A failed
+	// relay hop arrives as this well-formed status after a 101, not as a
+	// refused upgrade. Over SPDY the API server proxies the upgrade itself, so
+	// a failed hop is a refused upgrade instead.
 	if result.Status == meta.StatusFailure && result.Reason == meta.StatusReasonInternalError && result.Code == http.StatusInternalServerError {
 		return nil, 0, transportError{"relay"}
 	}
@@ -278,8 +338,8 @@ func (s *Session) ReadRequest(ctx context.Context) (modelmailbox.Envelope, error
 // until minReadAttempts were made, and only while a whole attempt plus the
 // after-observation still fit before the session expiry and ctx's deadline.
 // A session expiry, a permission refusal, another refused upgrade (including
-// a 5xx without a Status body), a certificate failure, a protocol violation
-// or a cancelled ctx stops at once.
+// a 5xx without a Status body, refused on both protocols), a certificate
+// failure, a protocol violation or a cancelled ctx stops at once.
 func (s *Session) readExchange(ctx context.Context) ([]byte, int, error) {
 	last := time.Now().Add(observeRetryWindow)
 	for attempts := 1; ; attempts++ {
@@ -304,8 +364,10 @@ func (s *Session) readExchange(ctx context.Context) ([]byte, int, error) {
 // a 429/5xx Status), "relay" (the API server accepted the upgrade but its hop
 // to the kubelet failed: an InternalError 500 status), "deadline" (the
 // exchange's own deadline or the caller's ended first) or "expired" (the
-// session's assignment expired). It unwraps to ErrTransport, so every caller
-// decides exactly as before.
+// session's assignment expired) or "upgrade" (both the WebSocket and the SPDY
+// upgrade were refused without a Kubernetes Status, so no exec stream could be
+// opened to the helper; it is not transient). It unwraps to ErrTransport, so
+// every caller decides exactly as before.
 type transportError struct{ cause string }
 
 func (e transportError) Error() string { return "helper exchange failed: " + e.cause }
@@ -342,8 +404,8 @@ func (s *Session) interrupted(ctx context.Context) error {
 }
 
 // transportStep is the read step of a failed read exchange: its cause when
-// it has one, otherwise the plain helper-transport (a refused upgrade, a
-// permission refusal, a protocol violation or a cancelled ctx).
+// it has one, otherwise the plain helper-transport (a Status refusal of the
+// upgrade, a permission refusal, a protocol violation or a cancelled ctx).
 func transportStep(err error) string {
 	var failed transportError
 	if errors.As(err, &failed) {
@@ -387,8 +449,9 @@ func (e readError) TransientRead() bool {
 //
 // Everything else is not transient and must stop the caller at once: an
 // invalid or misbound envelope, any other helper exit, a permission refusal,
-// a refused upgrade or protocol violation (plain helper-transport), an
-// expired session, a cancelled ctx, and a pod observation that was read but
+// a refused upgrade or protocol violation (plain helper-transport, or
+// helper-transport-upgrade when both protocols refused it), an expired
+// session, a cancelled ctx, and a pod observation that was read but
 // failed validation (identity, spec, restarts or images). An observed worker
 // exit is not a read failure at all (ErrWorkerExited).
 func TransientRead(err error) bool {
@@ -415,7 +478,7 @@ func readFailure(step string, err error) error {
 	return readError{step: step, cause: err}
 }
 
-var readSteps = regexp.MustCompile(`^(before-observation|helper-transport(-(exec|relay|deadline|expired))?|envelope|after-observation|helper-exit-([1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5]))$`)
+var readSteps = regexp.MustCompile(`^(before-observation|helper-transport(-(exec|relay|deadline|expired|upgrade))?|envelope|after-observation|helper-exit-([1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5]))$`)
 
 // ReadStep returns the failed mailbox read step, or "" for any other error.
 func ReadStep(err error) string {
@@ -562,4 +625,15 @@ func (f *frames) Bytes() []byte {
 	}
 	f.parts = nil
 	return joined
+}
+
+// helperStep names a failed helper exchange for a stage's step list:
+// helper-upgrade when no exec stream could be opened on either protocol
+// (#1168), otherwise helper-transport.
+func helperStep(err error) string {
+	var failed transportError
+	if errors.As(err, &failed) && failed.cause == "upgrade" {
+		return "helper-upgrade"
+	}
+	return "helper-transport"
 }

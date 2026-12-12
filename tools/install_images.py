@@ -341,6 +341,49 @@ def pinned_cosign():
     return install.tools(install.tool_cache(), ('cosign',))['cosign']
 
 
+def write_outputs(output, lock, evidence, revision, *, include_console=False, include_delivery=False,
+                  include_toolchain=False, include_browser=False, include_release=False, include_build=False):
+    """Write a resolved image set into a new directory (it must not exist).
+
+    The CLI and tools/install_images_auto.py write the same files, so a lock
+    resolved automatically is byte-for-byte the shape of a hand-resolved one.
+    """
+    output.mkdir(parents=True, mode=0o700, exist_ok=False)
+    (output / 'images.lock.json').write_text(json.dumps(lock, indent=2) + '\n')
+    evidence_json = json.dumps(evidence, indent=2) + '\n'
+    (output / 'evidence.json').write_text(evidence_json)
+    # Execution installation consumes this sibling of images.lock.json.
+    (output / 'images.evidence.json').write_text(evidence_json)
+    if include_console:
+        # Its signature was verified with every other image above.
+        console = {'version': 'ai-sdlc.console-images/v1', 'revision': revision,
+                   'digest': evidence['images']['flow-console']['digest']}
+        (output / 'console-images.json').write_text(json.dumps(console, indent=2) + '\n')
+    if include_delivery:
+        # Its signature was verified with every other image above.
+        delivery = {'version': 'ai-sdlc.delivery-images/v1', 'revision': revision,
+                    'digest': evidence['images']['delivery-controller']['digest']}
+        (output / 'delivery-images.json').write_text(json.dumps(delivery, indent=2) + '\n')
+    if include_toolchain:
+        # verification.image references, verified with every other image above.
+        toolchain = {'version': 'ai-sdlc.toolchain-images/v1', 'revision': revision,
+                     'images': {name: REGISTRY + '@' + evidence['images'][name]['digest']
+                                for name in sorted(TOOLCHAIN_COMPONENTS)}}
+        (output / 'toolchain-images.json').write_text(json.dumps(toolchain, indent=2) + '\n')
+    if include_browser:
+        browser={'version':'ai-sdlc.browser-images/v1','revision':revision,
+                 'image':REGISTRY+'@'+evidence['images']['browser-verifier']['digest']}
+        (output/'browser-images.json').write_text(json.dumps(browser,indent=2)+'\n')
+    if include_release:
+        release={'version':'ai-sdlc.release-images/v1','revision':revision,'deployerDigest':evidence['images']['deployer']['digest']}
+        (output/'release-images.json').write_text(json.dumps(release,indent=2)+'\n')
+    if include_build:
+        build = {'version': 'ai-sdlc.build-images/v1', 'revision': revision,
+                 'publisherImage': REGISTRY+'@'+evidence['images']['artifact-builder']['digest'],
+                 'controllerDigest': evidence['images']['build-controller']['digest']}
+        (output / 'build-images.json').write_text(json.dumps(build, indent=2)+'\n')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--include-release', action='store_true', help='Also require the exact-main deployer image; requires --include-build')
@@ -367,40 +410,10 @@ def main(argv=None):
         lock, evidence = resolve(api, args.run, args.revision, args.include_build, args.include_release, args.include_browser,
                                  verify=verify, include_console=args.include_console, include_delivery=args.include_delivery,
                                  include_toolchain=args.include_toolchain)
-        args.output.mkdir(parents=True, mode=0o700, exist_ok=False)
-        (args.output / 'images.lock.json').write_text(json.dumps(lock, indent=2) + '\n')
-        evidence_json = json.dumps(evidence, indent=2) + '\n'
-        (args.output / 'evidence.json').write_text(evidence_json)
-        # Execution installation consumes this sibling of images.lock.json.
-        (args.output / 'images.evidence.json').write_text(evidence_json)
-        if args.include_console:
-            # Its signature was verified with every other image above.
-            console = {'version': 'ai-sdlc.console-images/v1', 'revision': args.revision,
-                       'digest': evidence['images']['flow-console']['digest']}
-            (args.output / 'console-images.json').write_text(json.dumps(console, indent=2) + '\n')
-        if args.include_delivery:
-            # Its signature was verified with every other image above.
-            delivery = {'version': 'ai-sdlc.delivery-images/v1', 'revision': args.revision,
-                        'digest': evidence['images']['delivery-controller']['digest']}
-            (args.output / 'delivery-images.json').write_text(json.dumps(delivery, indent=2) + '\n')
-        if args.include_toolchain:
-            # verification.image references, verified with every other image above.
-            toolchain = {'version': 'ai-sdlc.toolchain-images/v1', 'revision': args.revision,
-                         'images': {name: REGISTRY + '@' + evidence['images'][name]['digest']
-                                    for name in sorted(TOOLCHAIN_COMPONENTS)}}
-            (args.output / 'toolchain-images.json').write_text(json.dumps(toolchain, indent=2) + '\n')
-        if args.include_browser:
-            browser={'version':'ai-sdlc.browser-images/v1','revision':args.revision,
-                     'image':REGISTRY+'@'+evidence['images']['browser-verifier']['digest']}
-            (args.output/'browser-images.json').write_text(json.dumps(browser,indent=2)+'\n')
-        if args.include_release:
-            release={'version':'ai-sdlc.release-images/v1','revision':args.revision,'deployerDigest':evidence['images']['deployer']['digest']}
-            (args.output/'release-images.json').write_text(json.dumps(release,indent=2)+'\n')
-        if args.include_build:
-            build = {'version': 'ai-sdlc.build-images/v1', 'revision': args.revision,
-                     'publisherImage': REGISTRY+'@'+evidence['images']['artifact-builder']['digest'],
-                     'controllerDigest': evidence['images']['build-controller']['digest']}
-            (args.output / 'build-images.json').write_text(json.dumps(build, indent=2)+'\n')
+        write_outputs(args.output, lock, evidence, args.revision, include_console=args.include_console,
+                      include_delivery=args.include_delivery, include_toolchain=args.include_toolchain,
+                      include_browser=args.include_browser, include_release=args.include_release,
+                      include_build=args.include_build)
     except SignatureError as exc:
         # Component names come from the fixed publication set.
         parser.exit(1, 'Image signature verification failed: ' + type(exc).__name__ + ' (' + exc.component + ')\n')

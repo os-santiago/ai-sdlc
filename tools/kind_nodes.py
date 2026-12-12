@@ -577,6 +577,21 @@ def tekton_pod_template(shared=False):
     return {'nodeSelector': {CI_LABEL: CI}, 'tolerations': [toleration()]}
 
 
+NETWORKS_FORMAT = '{{json .NetworkSettings.Networks}}'
+
+
+def network_address(provider, raw):
+    """A node container's address on kind's network, from `<provider> inspect
+    --format NETWORKS_FORMAT`: the network kind uses
+    (KIND_EXPERIMENTAL_<PROVIDER>_NETWORK, default kind), or the node's only
+    network; None when it has none (the doctor reads it the same way)."""
+    import os
+    network = os.environ.get('KIND_EXPERIMENTAL_%s_NETWORK' % str(provider).upper(), 'kind')
+    networks = json.loads(raw or 'null') or {}
+    entry = networks.get(network) or (next(iter(networks.values())) if len(networks) == 1 else {})
+    return (entry or {}).get('IPAddress') or None
+
+
 def node_addresses(run, provider, names, required=True):
     """The node IPs on kind's network. Pods leave the node through SNAT to
     these addresses, so a host service that allowlists clients (the local
@@ -584,14 +599,9 @@ def node_addresses(run, provider, names, required=True):
     uses (KIND_EXPERIMENTAL_<PROVIDER>_NETWORK, default kind), or a node's
     only network. A node whose address cannot be read is reported as None
     unless required (a cluster with workers)."""
-    import os
-    network = os.environ.get('KIND_EXPERIMENTAL_%s_NETWORK' % str(provider).upper(), 'kind')
     result = {}
     for name in names:
-        raw = _command(run, [provider, 'inspect', '--format', '{{json .NetworkSettings.Networks}}', name]).stdout
-        networks = json.loads(raw or 'null') or {}
-        entry = networks.get(network) or (next(iter(networks.values())) if len(networks) == 1 else {})
-        address = (entry or {}).get('IPAddress')
+        address = network_address(provider, _command(run, [provider, 'inspect', '--format', NETWORKS_FORMAT, name]).stdout)
         if not address and required:
             raise ValueError('Cannot read the kind network address of ' + name)
         result[name] = address or None

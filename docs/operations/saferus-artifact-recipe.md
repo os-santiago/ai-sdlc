@@ -4,7 +4,7 @@
 Linux/amd64 executable in a scratch OCI image. OpenBao remains a separately
 pinned upstream container; this recipe does not rebuild vault cryptography.
 
-The reviewed Go build uses the pinned Go 1.27.4 image recorded in
+The reviewed Go build uses the pinned Go 1.27.5 image recorded in
 `runtime/k8s/deploy/konflux/saferus/inputs.json`. It fetches the exact public source
 commit, runs `go vet` and race tests, then builds with CGO disabled, a local
 (non-downloading) toolchain, fixed target platform and trimmed paths. Source

@@ -100,9 +100,7 @@ func (r RefreshRequest) PipelineRun() (map[string]any, error) {
 	if r.validate() != nil {
 		return nil, ErrPipeline
 	}
-	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{
-		"runAsNonRoot": true, "runAsUser": int64(65532), "runAsGroup": int64(65532), "fsGroup": int64(65532),
-		"seccompProfile": map[string]any{"type": "RuntimeDefault"}}}
+	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}
 	param := func(name string, value any) map[string]any { return map[string]any{"name": name, "value": value} }
 	args := make([]any, len(r.MavenArgs))
 	for i, arg := range r.MavenArgs {
@@ -129,8 +127,7 @@ func (r RefreshRequest) PipelineRun() (map[string]any, error) {
 			"timeouts":        map[string]any{"pipeline": pipelineTimeout},
 			"taskRunTemplate": map[string]any{"serviceAccountName": tektontasks.ServiceAccount, "podTemplate": pod},
 			"workspaces": []any{
-				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
-					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": sourceClaimSize}}}}},
+				map[string]any{"name": "source", "volumeClaimTemplate": tektontasks.WorkspaceClaimTemplate(sourceClaimSize)},
 				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{
 					"claimName": tektontasks.CacheClaim(strings.ToLower(r.Repository))}},
 			},

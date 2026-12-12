@@ -34,6 +34,10 @@ var ErrJournal = errors.New("tekton tool run could not be journaled")
 
 var ErrDeadline = errors.New("tekton run did not finish within its bound")
 
+// ErrCancelUnconfirmed accompanies ErrDeadline when the request to cancel
+// the PipelineRun failed: the deadline passed, but the run may still be going.
+var ErrCancelUnconfirmed = errors.New("tekton run cancellation not confirmed")
+
 var pipelineRuns = schema.GroupVersionResource{Group: "tekton.dev", Version: "v1", Resource: "pipelineruns"}
 
 // MavenSummary is the bounded result of maven-build-test and maven-dependencies.
@@ -461,6 +465,9 @@ func RunReporting(ctx context.Context, cluster Cluster, r Request, runtimeClass 
 			cancelCtx, cancel := cleanupContext()
 			err := cluster.Cancel(cancelCtx, name)
 			cancel()
+			if err != nil {
+				err = errors.Join(ErrCancelUnconfirmed, err)
+			}
 			return Outcome{Name: name}, errors.Join(ErrDeadline, err)
 		case <-ticker.C:
 		}

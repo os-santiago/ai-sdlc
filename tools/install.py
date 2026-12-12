@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install the committed Helm desired state; never advance delivery work."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import base64
 import copy
 import hashlib
@@ -13,16 +13,20 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import urllib.request
 
 import github_client
 import network_probe
 import install_config
+import install_container_run
 import project_install
 import github_merge_policy
 import konflux_runtime_install
@@ -30,7 +34,12 @@ import openshift_install
 import build_runtime_install
 import kind_nodes
 import host_resources
+import install_model_bridge
+import install_model_probe
 import tekton_ci_install
+import delivery_registry
+import storage_options
+import console_route_options
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
@@ -104,6 +113,17 @@ def host_prerequisites(configure=False, proc_root=Path('/proc/sys/fs/inotify')):
 # Cluster tools every installation needs. cosign is pinned in the same lock but
 # fetched only by `./install.sh tools` and the image-lock resolver.
 CLUSTER_TOOLS = ('kind', 'helm', 'kubectl')
+
+
+CLUSTER_NAME = re.compile(r'[a-z][a-z0-9-]{0,35}')
+
+
+def state_dir(cluster):
+    """The installer's local state of one named cluster (kubeconfig,
+    ownership record, installation report, merge receipt)."""
+    if not CLUSTER_NAME.fullmatch(cluster or ''):
+        raise ValueError('Invalid cluster name: use 1-36 lowercase letters, digits or hyphens, starting with a letter')
+    return Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / cluster
 
 
 def tool_cache():
@@ -398,9 +418,9 @@ def remove_console_credential(kubectl, cluster_uid, installer=None):
 def identity_material(provider, image, repository, environment):
     # Disable the container log driver: private bootstrap stdout must exist only
     # in this captured pipe, never the host journal or container log files.
-    result = run([provider, 'run', '--rm', '--network=none', '--log-driver=none',
-                  image, 'bootstrap-identities', '--repository', repository,
-                  '--environment', environment], capture_output=True)
+    result = install_container_run.run(run, [provider, 'run', '--rm', '--network=none', '--log-driver=none',
+                                             image, 'bootstrap-identities', '--repository', repository,
+                                             '--environment', environment], capture_output=True)
     if len(result.stdout) > 128 * 1024:
         raise ValueError('Identity bootstrap exceeded its output bound')
     return json.loads(result.stdout)
@@ -558,8 +578,8 @@ def configure_identities(kubectl, provider, lock, cluster_uid, repository, envir
         raise ValueError('Installed authority binds a project manifest; supply it with --project-manifest')
     # Validate all key pairs and policy before creating any of this bootstrap's
     # resources. Neither subprocess output nor private input is printed.
-    api.run([provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
-         'validate-bootstrap'], input=json.dumps(material), capture_output=True)
+    install_container_run.run(api.run, [provider, 'run', '--rm', '-i', '--network=none', '--log-driver=none', image,
+                                        'validate-bootstrap'], input=json.dumps(material), capture_output=True)
     outer_policy = None
     if build:
         outer_policy = dict(material['policy'], autonomy='auto-deploy',
@@ -685,10 +705,43 @@ def _main(argv, stack):
     if selected and selected[0] == 'supply-chain':
         import supply_chain_install
         return supply_chain_install.main(selected[1:])
+    if selected and selected[0] == 'quickstart':
+        # The guided first install (docs/quickstart.md): prerequisites,
+        # reviewed configuration, plan, local, doctor, next steps.
+        import install_quickstart
+        return install_quickstart.main(selected[1:])
+    if selected and selected[0] == 'console':
+        # Port-forward the flow console of one installation (docs/quickstart.md#console).
+        import install_console
+        return install_console.main(selected[1:])
+    if selected and selected[0] == 'uninstall':
+        # Delete one installer-owned kind cluster and its local state;
+        # a dry run unless --yes (docs/quickstart.md#uninstall).
+        import install_uninstall
+        return install_uninstall.main(selected[1:])
+    if selected and selected[0] == 'openshift':
+        # The OpenShift beta in one command: up, down, status --config FILE
+        # (docs/operations/openshift.md#quick-start-one-command).
+        import openshift_up
+        return openshift_up.main(selected[1:])
     if selected and selected[0] == 'doctor':
         # Read-only diagnosis of an existing installation (docs/operations/doctor.md).
         import install_doctor
         return install_doctor.main(selected[1:])
+    if selected and selected[0] == 'model-upstream':
+        # Model upstream presets: document and credential file (epic #1113 Q4).
+        import install_model_presets
+        return install_model_presets.main(selected[1:])
+    if selected and selected[0] == 'init-manifest':
+        # Proposed project manifest from a checkout (epic #1113 Q5).
+        import install_init_manifest
+        return install_init_manifest.main(selected[1:])
+    if selected and selected[0] in ('sample-target', 'first-issue'):
+        # A known-good first target and a first issue; dry runs unless --yes
+        # (docs/sample-target.md, epic #1113 Q7).
+        import install_sample_target
+        entry = install_sample_target.main_sample if selected[0] == 'sample-target' else install_sample_target.main_first_issue
+        return entry(selected[1:])
     if selected and selected[0] == 'eval':
         # The evaluation kit: its front end is standard library, but the run
         # itself drives the local-evaluation Ansible playbooks.
@@ -731,12 +784,19 @@ def _main(argv, stack):
     parser.add_argument('--codex-auth-file', type=Path, help='Explicit local Codex authentication source for the candidate sidecar Secret; not required with --model-upstream')
     parser.add_argument('--refresh-model-credential', action='store_true', help='Replace the installed Codex authentication or model service credential with the given file')
     parser.add_argument('--model-upstream', type=Path, help='Reviewed OpenAI-compatible model service document: plain HTTP to a private address or HTTPS to a DNS name (see docs/operations/model-gateway-adapters.md)')
+    parser.add_argument('--skip-model-probe', action='store_true', default=None, help='Do not probe the --model-upstream from this host before applying the chart (docs/operations/model-gateway-adapters.md#model-upstream-availability); for a host that cannot reach an upstream the cluster can, such as an air-gapped host; local then applies the chart even when the upstream does not answer')
+    parser.add_argument('--bridge-config', type=Path, help='Local model service configuration (tools/local_model_service/README.md) that the installer may update: after the kind cluster exists and before the chart, the node addresses are added to its allowedClients (a regular file you own, serving the --model-upstream address and port; docs/quickstart.md#local-model-bridge); requires local with --model-upstream on kind')
     parser.add_argument('--model-credential-file', type=Path, help='File with the model service bearer token (one line); stored in the installer-owned Secret ai-sdlc-model-upstream-credential and sent only by the gateways; requires --model-upstream on a local candidate or verification installation')
     parser.add_argument('--runtime-class', help='Existing sandbox RuntimeClass for executor, reviewer and verification pods (for example kata); --platform openshift with the candidate or verification profile. kind installs and uses ai-sdlc-offline')
     parser.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest for a repository that is not a built-in reference')
     parser.add_argument('--delivery', action='store_true', default=None, help='Enable the delivery station for the project manifest\'s delivery section (build, release, deploy and production verification of merged changes; docs/operations/project-manifest-installation.md#delivery); off by default, and omitting it on a later install disables it; requires --project-manifest with a delivery section whose namespace equals --environment, --merge and --tekton-ci')
     parser.add_argument('--delivery-approval', action='store_true', default=None, help='Hold every delivery after its image is built and released, before the production patch, until an operator approves the run (delivery-controller approve-delivery, run in the controller pod; docs/operations/delivery-controller.md#approval-gate); a hold no approval answers is stopped safely after --delivery-approval-timeout-hours; requires --delivery; off by default, and omitting it on a later install disables it')
     parser.add_argument('--delivery-approval-timeout-hours', type=int, help='Hours a delivery waits for its approval before it is stopped safely without a patch (1 to 168, default 24); requires --delivery-approval')
+    parser.add_argument('--delivery-registry', choices=delivery_registry.MODES, help='Registry the delivery station pushes release images to and production pulls them from (docs/operations/openshift.md#delivery-registry): zot, the in-cluster registry of the production role (default, unchanged); internal, the OpenShift integrated registry of the delivery namespace (requires --platform openshift); external, --delivery-registry-host with the operator\'s --delivery-registry-push-secret. the Tekton CI install applies the mode\'s push Task and egress, and local refuses internal before any change when the integrated registry redirects blob reads (spec.disableRedirect); requires --delivery')
+    parser.add_argument('--delivery-registry-host', help='--delivery-registry external: the registry as host[:port][/path] (no scheme); images are <host>/<module>@sha256:<digest>')
+    parser.add_argument('--delivery-registry-push-secret', help='--delivery-registry external: name of the kubernetes.io/dockerconfigjson Secret the operator created in ai-sdlc-ci for the push; the installer references the name only and never reads or creates the Secret')
+    parser.add_argument('--delivery-registry-insecure', action='store_true', default=None, help='--delivery-registry external: reach the registry over plain HTTP or unverified TLS (TLS is verified otherwise)')
+    parser.add_argument('--delivery-registry-egress-cidr', action='append', help='--delivery-registry external: IPv4 network the registry host resolves to (repeatable, at least one); the push Task and the controller reach the registry only there')
     parser.add_argument('--delivery-images', type=Path, help='Reviewed delivery-images.json from tools/install_images.py --include-delivery; default: beside the image lock')
     parser.add_argument('--flow-console', action='store_true', default=None, help='Enable the read-only flow console (docs/operations/flow-console.md); omitting it on a later install disables it')
     parser.add_argument('--production-url', help='Production address the flow console links from its per-flow view (absolute http or https URL, the chart\'s console.productionUrl grammar); requires --flow-console. With --delivery on kind and unset, derived as http://<control-plane address>:<nodePort>/ from the first project manifest delivery module that declares a nodePort')
@@ -752,8 +812,17 @@ def _main(argv, stack):
     parser.add_argument('--dependency-cache-auto', action='store_true', default=None, help='Let the verifier fill and seal a missing base dependency cache deps-<key> automatically (the manifest\'s tekton.modules at the verification\'s base revision, through the repository manager; docs/operations/dependency-cache.md#automated-refresh-and-seal) and wait for it instead of stopping with dependencies-unavailable; requires the verification profile, --project-manifest with verification.dependencies and 1-8 tekton.modules, --tekton-ci and an in-cluster or egress-pinned repository manager; off by default, and omitting it on a later install disables it')
     parser.add_argument('--dependency-cache-auto-size', help='Size of each automated cache claim (1Gi to 999Gi); default 8Gi')
     parser.add_argument('--dependency-cache-auto-wait', type=int, help='Seconds a verification waits for its sealed cache (60-3600); default 1200')
+    parser.add_argument('--dependency-cache-warm-seconds', type=int, help='After local completes, request the first automated fill of the base dependency cache (the run the verifier would request, for the manifest\'s base-branch head) and wait up to this many seconds (60-3600) for its seal, so the first verification finds it (docs/operations/dependency-cache.md#warm-at-install); requires --dependency-cache-auto; off by default (./install.sh openshift up enables it, install.dependencyCacheWarm). A slower fill keeps running in background and the install still succeeds')
+    parser.add_argument('--dependency-cache-warm-ci-seconds', type=int, help='With --dependency-cache-warm-seconds: how long (0-3600, default 3600) to wait, after the seal, for the fill of the repository\'s Tekton CI cache that generator build_test runs read (#1192); runs still unrequested then are requested without waiting')
+    parser.add_argument('--dependency-cache-warm-required', action='store_true', default=None, help='Fail the install (after recording it) when the warm fill has not sealed the cache within --dependency-cache-warm-seconds')
     parser.add_argument('--repository-manager-egress-cidr', action='append', help='IPv4 network the repository manager path may reach: with nexus, the upstream\'s public addresses on TCP 443; with --repository-manager-url, the external manager\'s addresses on its port (private networks allowed); repeatable, at most 32; default: any public address')
-    parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install pinned Tekton Pipelines and the reviewed Maven CI pipeline (docs/operations/tekton-ci.md); kind only')
+    parser.add_argument('--tekton-ci', action='store_true', default=None, help='Install the reviewed Maven CI catalog (docs/operations/tekton-ci.md): on kind with pinned upstream Tekton Pipelines; on --platform openshift into the OpenShift Pipelines operator\'s Tekton, which a read-only preflight checks first (docs/operations/openshift.md#tekton-ci-on-openshift)')
+    parser.add_argument('--tekton-ci-node-selector', action='append', metavar='KEY=VALUE', help='--platform openshift with --tekton-ci: node label the CI run template may select (repeatable; default none)')
+    parser.add_argument('--tekton-ci-pipelines-operator-user', help='--platform openshift with --tekton-ci: the OpenShift Pipelines operator service account user, as system:serviceaccount:NAMESPACE:NAME (default system:serviceaccount:openshift-operators:openshift-pipelines-operator)')
+    parser.add_argument('--admin-group', action='append', metavar='NAME', help='--platform openshift with --tekton-ci: an OpenShift Group the CI admission policies exempt as administrator, besides system:masters, kubeadm:cluster-admins and system:cluster-admins, which an identity-provider cluster-admin never carries (repeatable, up to 8; none by default). Every member, and whoever can write that Group, becomes a CI administrator for these policies. local refuses before any change unless the installing identity (kubectl auth whoami) is in one of the administrator groups; ./install.sh openshift up creates, fills and selects its own Group (docs/operations/openshift.md#administrator-group)')
+    parser.add_argument('--configure-openshift-pipelines', action='store_true', default=None, help='local --platform openshift with --tekton-ci: set the reviewed Tekton feature flags in the operator\'s TektonConfig with one idempotent merge patch, after the other preflights and before any change of the installation (off by default: the preflight then names the gaps and prints the patch for the administrator). The patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code), disables the cluster, bundles, git, http and hub resolvers and credential initialization, and makes TaskRun root filesystems read-only; use it only on a cluster dedicated to ai-sdlc. It is not rolled back if a later step fails')
+    parser.add_argument('--vulnerability-intake', action='store_true', default=None, help='Apply the vulnerability intake pipeline for --repository into ai-sdlc-vuln-intake after Tekton CI (docs/architecture/vulnerability-intake.md), rendered for the platform; requires plan or local, --tekton-ci and --vulnerability-intake-login; its two operator Secrets are created by the operator, never by the installer')
+    parser.add_argument('--vulnerability-intake-login', help='--vulnerability-intake: the account behind the issues credential (de-duplication trusts only its issues)')
     parser.add_argument('--tekton-ci-repository', action='append', help='Repository (owner/name) that gets its own Tekton CI Maven cache; repeatable; default: --repository')
     parser.add_argument('--tekton-ci-candidate-pods', type=int, help='Tekton CI candidate-code (build-test) pods that may run at once (1-32, default 1); checked against the node pid budget')
     parser.add_argument('--tekton-ci-fetch-pods', type=int, help='Tekton CI fetch pods that may run at once (1-32, default 1); checked against the node pid budget')
@@ -769,7 +838,10 @@ def _main(argv, stack):
     parser.add_argument('--generation-steps', type=int, help='Generation SCC tool-step budget (24-64, default 24; above 24 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-answer-tokens', type=int, help='Requested output tokens per generator model answer (4096-8192, default 4096; above 4096 requires --model-upstream); candidate or verification only, recorded in the execution configuration')
     parser.add_argument('--generation-tool-calls', type=int, help='Let the generator call the project manifest\'s tekton.tools (maven-build-test) up to N times per generation (1-8; off by default); requires --tekton-ci and --project-manifest with a tekton.tools section, recorded in the execution configuration (docs/operations/candidate-runtime.md#generator-tools)')
-    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300; the tool window plus one model call window must fit --generation-seconds, and a warning is reported when two do not); requires --generation-tool-calls')
+    parser.add_argument('--generation-tool-seconds', type=int, help='Longest wait for one generator tool call in seconds (120-900, default 300, or 600 within the generation budget on --platform openshift with a kata RuntimeClass; the tool window plus one model call window must fit --generation-seconds, and a warning is reported when two do not); requires --generation-tool-calls')
+    parser.add_argument('--storage-class', help='StorageClass of every claim the platform creates: the chart\'s (database, dependency proxy, repository manager, backup), the per-run Tekton workspaces, the Tekton CI caches, the dependency cache and overlay work claims and the vulnerability intake runs (default: the cluster default class); set at first install, claims cannot change class (docs/operations/storage.md)')
+    parser.add_argument('--shared-storage-class', help='ReadWriteMany StorageClass for the claims several nodes mount (Tekton CI caches, dependency cache and overlay work claims), for example ODF CephFS, EFS or Azure Files; without it they are ReadWriteOnce and their pods share one node; not on kind, where --shared-storage creates one (docs/operations/storage.md)')
+    console_route_options.add_arguments(parser)
     args = parser.parse_args(argv)
     if args.command not in ('plan','local','status','tools','host','credentials','sandbox'):
         raise ValueError('Delegated installer subcommands must be the first argument')
@@ -809,6 +881,8 @@ def _main(argv, stack):
         raise ValueError('--shared-storage requires plan or local on the kind platform')
     if args.shared_storage and (args.workers == 0 or (args.command == 'plan' and not args.workers)):
         raise ValueError('--shared-storage needs workers')
+    storage_options.validate(args)
+    console_route = console_route_options.validate(args, ROOT)
     if (args.resource_check is not None or args.resource_margin is not None) and (
             args.platform != 'kind' or args.command not in ('plan', 'local')):
         raise ValueError('--resource-check and --resource-margin require plan or local on the kind platform')
@@ -823,6 +897,8 @@ def _main(argv, stack):
     dependency_overlay = dependency_overlay_install.parse(args, project_manifest, repository_manager)
     import dependency_cache_auto_install
     dependency_cache_auto = dependency_cache_auto_install.parse(args, project_manifest, repository_manager)
+    import dependency_cache_warm_install as dependency_cache_warm
+    dependency_cache_warm_options = dependency_cache_warm.parse(args, dependency_cache_auto)
     repository_manager_memory = None
     if in_cluster_manager and args.platform == 'kind':
         # Before any effect: the host, and a capped single node, must hold it.
@@ -861,8 +937,12 @@ def _main(argv, stack):
     if args.runtime_class is not None:
         import candidate_install
         candidate_install.validate_runtime_class(args.runtime_class)
-        if args.command not in ('plan', 'local') or args.profile not in ('candidate', 'verification'):
-            raise ValueError('--runtime-class requires plan or local with the candidate or verification profile')
+        # On OpenShift the Tekton CI catalog admits the class for build-test
+        # pods (tekton_ci_install.openshift_ci_files) in any profile.
+        if args.command not in ('plan', 'local') or (args.profile not in ('candidate', 'verification')
+                                                      and not (args.tekton_ci and args.platform == 'openshift')):
+            raise ValueError('--runtime-class requires plan or local with the candidate or verification profile, '
+                             'or --tekton-ci on --platform openshift')
     runtime_class = args.runtime_class or 'ai-sdlc-offline'
     if args.merge and not args.publication:
         raise ValueError('Merge requires explicit verified publication')
@@ -914,8 +994,20 @@ def _main(argv, stack):
         raise ValueError('--delivery-approval-timeout-hours requires --delivery-approval')
     if args.delivery_approval_timeout_hours is not None and not 1 <= args.delivery_approval_timeout_hours <= 168:
         raise ValueError('--delivery-approval-timeout-hours must be 1 to 168')
+    registry_options = {name: getattr(args, 'delivery_registry' + name, None)
+                        for name in ('', '_host', '_push_secret', '_insecure', '_egress_cidr')}
+    if any(option is not None for option in registry_options.values()) and not args.delivery:
+        raise ValueError('--delivery-registry and its options require --delivery')
+    registry_selection = None
     if args.delivery:
-        delivery = project_install.delivery_scope(project_manifest, args.environment)
+        registry_selection = delivery_registry.select(
+            registry_options[''], args.platform, args.environment, host=registry_options['_host'],
+            push_secret=registry_options['_push_secret'], insecure=bool(registry_options['_insecure']),
+            egress_cidrs=registry_options['_egress_cidr'])
+        delivery = project_install.delivery_scope(project_manifest, args.environment, registry_selection['registry'])
+        if registry_selection['mode'] != 'zot':
+            # Only with the option: the zot plan output is unchanged.
+            delivery['registry'] = delivery_registry.summary(registry_selection)
         if not args.merge:
             raise ValueError('Delivery acts on merged changes: --delivery requires --merge')
         if not args.tekton_ci:
@@ -925,6 +1017,11 @@ def _main(argv, stack):
             # cannot turn off its own approval gate.
             delivery['approval'] = {'required': True, **({'timeoutHours': args.delivery_approval_timeout_hours}
                                                          if args.delivery_approval_timeout_hours is not None else {})}
+    intake_plan = None
+    if args.vulnerability_intake or args.vulnerability_intake_login is not None:
+        # Offline and before any effect: the options and the rendering.
+        import vulnerability_intake_install
+        intake_plan = vulnerability_intake_install.installer_plan(args)
     # Derived when the console links production and none was given; refused
     # before any effect when it cannot be.
     production_source = production_reason = None
@@ -970,6 +1067,11 @@ def _main(argv, stack):
         raise ValueError('Model credentials are only accepted by an explicit local candidate installation')
     if args.model_credential_file is not None and (args.model_upstream is None or args.configure_prepared):
         raise ValueError('--model-credential-file requires --model-upstream (not a prepared configuration)')
+    if args.bridge_config is not None and (args.model_upstream is None or args.command != 'local'
+                                           or args.platform != 'kind' or args.configure_prepared):
+        raise ValueError('--bridge-config requires local with --model-upstream on the kind platform')
+    if args.skip_model_probe and (args.model_upstream is None or args.command not in ('plan', 'local') or args.configure_prepared):
+        raise ValueError('--skip-model-probe requires plan or local with --model-upstream (not a prepared configuration)')
     if args.generation_seconds is not None or args.generation_steps is not None:
         if args.command not in ('plan', 'local') or args.profile not in ('candidate', 'verification'):
             raise ValueError('A generation budget requires plan or local with the candidate or verification profile')
@@ -981,6 +1083,7 @@ def _main(argv, stack):
         import candidate_install
         candidate_install.answer_tokens(args.generation_answer_tokens, args.model_upstream is not None)
     generation_tools = None
+    sandbox_tool_default = False
     if args.generation_tool_calls is not None or args.generation_tool_seconds is not None:
         import candidate_install
         generation_tools = candidate_install.tool_options(args.generation_tool_calls, args.generation_tool_seconds)
@@ -1017,6 +1120,10 @@ def _main(argv, stack):
             or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', args.environment)):
         raise ValueError('Invalid authority repository or environment scope')
     cache = tool_cache()
+    if args.command != 'tools' and str(args.images) == 'auto':
+        # The verified lock of this checkout's signed publication (docs/installation.md#automatic-image-lock).
+        import install_images_auto
+        args.images = install_images_auto.resolve_image_lock(include_console=bool(args.flow_console), include_delivery=delivery is not None)
     if args.command != 'tools':
         image_lock(args.images)
     build_bundle = build_runtime_install.load_bundle(args.build_bundle, image_lock(args.images)) if args.build_bundle is not None and not args.configure_prepared else None
@@ -1025,7 +1132,9 @@ def _main(argv, stack):
         print(json.dumps(binaries, indent=2))
         return 0
     helm_args = [binaries['helm'], 'template', 'ai-sdlc', CHART, '--namespace', NAMESPACE,
-                 '-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images]
+                 '-f', LOCAL / 'values.yaml', '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
+                 # The preview renders the OpenShift profile as local does.
+                 *(['--set', 'openshift.enabled=true'] if args.platform == 'openshift' else [])]
     execution_values = None
     if args.profile in ('candidate', 'verification'):
         import candidate_install
@@ -1038,6 +1147,13 @@ def _main(argv, stack):
             candidate_install.apply_model_upstream(execution_values, args.model_upstream,
                                                    credential=args.model_credential_file is not None)
         if generation_tools is not None:
+            sandbox_tool_default = (args.generation_tool_seconds is None
+                                    and candidate_install.vm_sandbox_runtime(args.platform, runtime_class))
+            if sandbox_tool_default:
+                # Builds inside a Kata VM need a longer tool window (#1194);
+                # an explicit --generation-tool-seconds always wins.
+                generation_tools = (generation_tools[0], candidate_install.sandbox_tool_seconds(
+                    json.loads(execution_values['candidate']['configJSON'])['profile']))
             # After the model upstream: its call window and call ledger decide
             # whether the tool budget leaves room for model calls.
             candidate_install.apply_generation_tools(execution_values, *generation_tools)
@@ -1078,6 +1194,7 @@ def _main(argv, stack):
     if not args.configure_prepared:
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as preview:
             preview_values = copy.deepcopy(execution_values or {})
+            preview_values.update(storage_options.chart_values(args))
             if args.merge:
                 # The native rule is reconciled only by local; the preview needs
                 # a placeholder for the chart's mandatory installed policy.
@@ -1097,7 +1214,9 @@ def _main(argv, stack):
                 preview_values['delivery'] = {'enabled': True, **({'digest': delivery_digest} if delivery_digest else {}),
                                               **({'dependencyRefresh': True}
                                                  if repository_manager_install.refresh_allowed(repository_manager) else {}),
-                                              **({'approval': delivery['approval']} if 'approval' in delivery else {})}
+                                              **({'approval': delivery['approval']} if 'approval' in delivery else {}),
+                                              **({'runtimeClass': runtime_class} if runtime_class != 'ai-sdlc-offline' else {}),
+                                              **delivery_registry.chart_values(registry_selection)}
                 # Local reads the API server addresses from the cluster
                 # (candidate.apiServerCIDRs); the preview needs a placeholder
                 # (TEST-NET-1) for the controller's egress rule only.
@@ -1108,7 +1227,7 @@ def _main(argv, stack):
             if in_cluster_manager:
                 preview_values['repositoryManager'] = repository_manager_install.values(repository_manager)
             if dependency_overlay:
-                preview_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, bool(args.shared_storage))
+                preview_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, storage_options.shared_class(args, bool(args.shared_storage)))
                 # The chart reads overlayPath from the manifest, which the
                 # preview binds above only with publication.
                 if 'project' not in preview_values:
@@ -1119,7 +1238,7 @@ def _main(argv, stack):
                 if not preview_values.get('candidate', {}).get('apiServerCIDRs'):
                     preview_values.setdefault('candidate', {})['apiServerCIDRs'] = ['192.0.2.1/32']
             if dependency_cache_auto:
-                preview_values['dependencyCacheAuto'] = dependency_cache_auto_install.values(dependency_cache_auto, bool(args.shared_storage))
+                preview_values['dependencyCacheAuto'] = dependency_cache_auto_install.values(dependency_cache_auto, storage_options.shared_class(args, bool(args.shared_storage)))
                 if 'project' not in preview_values:
                     preview_values['project'] = {'manifestJSON': json.dumps(project_manifest, sort_keys=True, separators=(',', ':'))}
                 if not preview_values.get('candidate', {}).get('apiServerCIDRs'):
@@ -1131,9 +1250,17 @@ def _main(argv, stack):
                     if production_source else None))
                 if console_digest is not None:
                     preview_values['console']['digest'] = console_digest
+                # Only with --console-route: the API addresses that local reads
+                # from the cluster render as a placeholder (TEST-NET-1).
+                preview_values['console'].update(console_route_options.chart_values(
+                    console_route, None if preview_values.get('candidate', {}).get('apiServerCIDRs')
+                    else [console_route_options.PREVIEW_API_CIDR]))
             json.dump(preview_values, preview); preview.flush()
             run(helm_args + ['-f', preview.name], stdout=subprocess.DEVNULL)
-    tekton_plan = tekton_ci_install.plan() if args.tekton_ci else None
+    tekton_plan = None
+    if args.tekton_ci:
+        tekton_plan = (tekton_ci_install.plan('openshift', **tekton_ci_install.installer_openshift_options(args))
+                       if args.platform == 'openshift' else tekton_ci_install.plan())
     generator_tools_report = None
     if generation_tools:
         generator_tools_report = {'calls': generation_tools[0], 'seconds': generation_tools[1],
@@ -1143,6 +1270,8 @@ def _main(argv, stack):
         if warning:
             generator_tools_report['warning'] = warning
             print('Warning: ' + warning, file=sys.stderr)
+    # The reviewed model upstream the gateways will call (--model-upstream).
+    model_gateway = (execution_values or {}).get('modelGateway') if args.model_upstream is not None else None
     resources = None
     if args.platform == 'kind' and args.command in ('plan', 'local') and not args.configure_prepared:
         # The whole selected feature set against the host, before any effect
@@ -1197,24 +1326,66 @@ def _main(argv, stack):
                              if getattr(args, 'verification_dependency_maintenance', None) else {}),
                           **({'deliveryStation': dict(delivery, enabled=True)} if delivery else {}),
                           **({'tektonCI': dict(tekton_plan, podQuotas=tekton_quotas)} if tekton_plan else {}),
+                          # Only on OpenShift with the outer loop: what the
+                          # administrator installs through OLM beforehand.
+                          **({'openshiftPrerequisites': tekton_ci_install.openshift_prerequisites(
+                              tekton_ci_install.installer_openshift_options(args)['runtime_class'],
+                              kubeconfig=args.kubeconfig, context=args.context)}
+                             if tekton_plan and args.platform == 'openshift' else {}),
+                          **({'verifierMCS': openshift_install.VERIFIER_MCS_PLAN}
+                             if args.platform == 'openshift' and args.profile == 'verification' else {}),
+                          **({'vulnerabilityIntake': intake_plan} if intake_plan else {}),
                           **({'generatorTools': generator_tools_report} if generation_tools else {}),
+                          # Only with --model-upstream: what local probes
+                          # before the chart; the plan sends no request.
+                          **({'modelUpstream': install_model_probe.plan_report(execution_values['modelGateway'],
+                                                                               bool(args.skip_model_probe))}
+                             if model_gateway else {}),
                           **({'repositoryManager': dict(repository_manager_install.plan(repository_manager),
                                                         **({'memoryBudget': repository_manager_memory}
                                                            if repository_manager_memory else {}))}
                              if repository_manager else {}),
-                          **({'dependencyOverlay': dependency_overlay_install.values(dependency_overlay, bool(args.shared_storage))}
+                          **({'dependencyOverlay': dependency_overlay_install.values(dependency_overlay, storage_options.shared_class(args, bool(args.shared_storage)))}
                              if dependency_overlay else {}),
-                          **({'dependencyCacheAuto': dependency_cache_auto_install.values(dependency_cache_auto, bool(args.shared_storage))}
+                          **({'dependencyCacheAuto': dependency_cache_auto_install.values(dependency_cache_auto, storage_options.shared_class(args, bool(args.shared_storage)))}
                              if dependency_cache_auto else {}),
+                          **({'dependencyCacheWarm': dependency_cache_warm.plan(dependency_cache_warm_options, project_manifest)}
+                             if dependency_cache_warm_options else {}),
                           **({'nodeResources': dict(node_resources, pidBudget=node_budget,
                                                     **({'workers': args.workers} if args.workers else {}))}
                              if node_resources else {}),
                           **({'resourceBudget': resource_budget} if resource_budget else {}),
+                          **storage_options.report(args),
+                          **console_route_options.report(console_route),
                           'githubAuth': args.github_auth, 'repository': args.repository,
                           'environment': args.environment, 'configurationDigest': config_digest}, indent=2))
         return 0
+    model_probe_report = None
+    if model_gateway and args.command == 'local' and not args.configure_prepared:
+        # One bounded request from the host before any cluster, Secret or
+        # chart effect (#1103): a retired or unreachable model would
+        # otherwise surface only as crash-looping gateways at the rollout
+        # timeout. Only the operator's --model-credential-file is sent.
+        import candidate_install
+        if args.platform == 'kind' and not args.skip_model_probe:
+            # A bridge address whose interface is gone never answers: name it
+            # with its remedy instead of waiting for the probe timeout (#1125).
+            install_model_bridge.require_bridge(
+                (model_gateway.get('upstream') or {}).get('url'),
+                args.provider if args.provider not in (None, 'auto')
+                else next((p for p in ('docker', 'podman') if shutil.which(p)), None), run)
+        model_probe_report = install_model_probe.preflight(model_gateway, args.model_credential_file,
+                                                           bool(args.skip_model_probe),
+                                                           candidate_install.read_upstream_credential)
+        warning = install_model_probe.credential_warning(model_probe_report)
+        if warning:
+            print(warning, file=sys.stderr)
+        print(json.dumps({'modelUpstreamProbe': model_probe_report}), file=sys.stderr, flush=True)
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'ai-sdlc' / args.cluster
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # ai-sdlc/ itself is private too (mkdir applies mode only to the leaf), so
+    # the image lock cache beside the cluster states needs no tightening.
+    state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state.mkdir(exist_ok=True, mode=0o700)
     if args.platform != 'openshift':
         openshift_install.refuse_other_platform(state)
     provider = args.provider
@@ -1378,8 +1549,24 @@ def _main(argv, stack):
               + ', '.join(str(addresses[n]) + ' (' + n + ')' for n in sorted(addresses)), file=sys.stderr)
         return {'nodes': report, 'addresses': addresses}
     node_report = None
+    storage_options.check_reinstall(run, kubectl, NAMESPACE, args, created)
+    if args.command == 'local' and not openshift and args.storage_class:
+        storage_options.require_classes(run, kubectl, [('--storage-class', args.storage_class)])
     if args.command == 'local' and execution_values is not None:
         candidate_install.require_runtime_class(kubectl, args.runtime_class)
+        if sandbox_tool_default:
+            # The Kata default (#1194) applies to a first installation; a
+            # reconciliation that omits --generation-tool-seconds keeps the
+            # recorded window, as every omitted budget field does.
+            seconds = candidate_install.keep_recorded_tool_seconds(kubectl, execution_values, generation_tools)
+            if seconds != generation_tools[1]:
+                generation_tools = (generation_tools[0], seconds)
+                generator_tools_report['seconds'] = seconds
+                generator_tools_report.pop('warning', None)
+                warning = candidate_install.tool_room_warning(
+                    json.loads(execution_values['candidate']['configJSON'])['profile'], seconds)
+                if warning:
+                    generator_tools_report['warning'] = warning
         candidate_install.require_unchanged_tool_budget(kubectl, execution_values)
     if not created and args.platform == 'konflux':
         konflux_runtime_install.namespace(run, kubectl, state, cluster_uid, create=args.command == 'local')
@@ -1391,7 +1578,8 @@ def _main(argv, stack):
         mode = (config or {}).get('data', {}).get('AI_SDLC_RUNTIME_MODE', 'unknown')
         print('Installation mode: ' + mode + '. Autonomous issue-to-production delivery: unavailable.')
         if args.tekton_ci:
-            observation = tekton_ci_install.observe(run, kubectl)
+            observation = (tekton_ci_install.observe_openshift(run, kubectl) if openshift
+                           else tekton_ci_install.observe(run, kubectl))
             print(json.dumps({'tektonCI': observation}, indent=2))
             return 0 if observation['ready'] else 1
         return 0
@@ -1423,8 +1611,44 @@ def _main(argv, stack):
         return 0
     # kind's node readiness alone does not establish service networking or
     # dynamic storage. Fail here before consuming the bounded migration window.
+    pipelines_configuration = None
+    intake_endpoints = None
+    if args.vulnerability_intake:
+        # Read-only and before any change: the intake namespace is absent or
+        # ours, and the scheduler's API endpoints.
+        import vulnerability_intake_install
+        intake_endpoints = vulnerability_intake_install.preflight(run, kubectl, cluster_uid)
     if openshift:
-        openshift_install.preflight(run, kubectl, sandbox=args.profile in ('candidate', 'verification'), runtime_class=runtime_class)
+        openshift_install.preflight(run, kubectl, sandbox=args.profile in ('candidate', 'verification'), runtime_class=runtime_class,
+                                    **{k: v for k, v in (('storage_class', args.storage_class),
+                                                         ('shared_storage_class', args.shared_storage_class)) if v})
+        # Informational (#1168): either answer works, the controller falls
+        # back to SPDY when the API server cannot translate WebSocket exec.
+        print(json.dumps({'execProtocol': openshift_install.exec_protocol(run, kubectl)}), file=sys.stderr)
+        if args.tekton_ci and args.command == 'local':
+            # Before any change (#1170): the installer's own writes into
+            # ai-sdlc-ci pass the CI admission policies only as an
+            # administrator they exempt.
+            admin_identity = tekton_ci_install.require_admin_identity(
+                run, kubectl, tekton_ci_install.installer_openshift_options(args)['admin_groups'],
+                kubeconfig=args.kubeconfig, context=args.context)
+            print(json.dumps({'administratorIdentity': admin_identity}), file=sys.stderr)
+        if args.tekton_ci:
+            # Before any change of the installation: the catalog's RuntimeClass
+            # and placement, then the OpenShift Pipelines operator's Tekton
+            # (installed and hardened; the gaps are named). The TektonConfig
+            # is patched only with --configure-openshift-pipelines, as the last
+            # check, and is not rolled back if a later step fails.
+            catalog_options = tekton_ci_install.installer_openshift_options(args)
+            tekton_ci_install.openshift_ci_preflight(run, kubectl, catalog_options['runtime_class'],
+                                                     catalog_options['node_selector'])
+        if registry_selection and registry_selection['mode'] == 'internal':
+            # The delivery controller never follows a blob redirect.
+            delivery_registry.internal_preflight(run, kubectl)
+        if args.tekton_ci:
+            if args.configure_openshift_pipelines:
+                pipelines_configuration = tekton_ci_install.configure_openshift_pipelines(run, kubectl)
+            tekton_ci_install.openshift_pipelines_preflight(run, kubectl, kubeconfig=args.kubeconfig, context=args.context)
         if execution_values is not None:
             # Quota headroom for the class's pod overhead (Kata declares one).
             overhead = openshift_install.pod_overhead(run, kubectl, runtime_class)
@@ -1437,6 +1661,20 @@ def _main(argv, stack):
                        '-n', 'local-path-storage', '--timeout', args.timeout])
         if node_resources is not None:
             node_report = reconcile_nodes()
+    bridge_report = None
+    if args.command == 'local' and model_gateway and node_report and not args.configure_prepared:
+        # The local bridge service must admit the new node addresses before
+        # the gateways start (#1125): update its allowlist when the operator
+        # passed --bridge-config, and check from each node either way.
+        import candidate_install
+        upstream = model_gateway.get('upstream') or {}
+        bridge_report = install_model_bridge.reconcile_clients(
+            run, provider, node_report['addresses'], upstream.get('url'),
+            candidate_install.read_upstream_credential(args.model_credential_file)
+            if args.model_credential_file is not None else None,
+            args.bridge_config, needs_credential=bool(upstream.get('credentialSecret')))
+        if bridge_report is not None:
+            print(json.dumps({'modelBridge': bridge_report}), file=sys.stderr, flush=True)
     if args.platform != 'konflux':
         run(kubectl + ['apply', '-f', LOCAL / 'namespace.yaml'])
     repository_manager_report = None
@@ -1478,20 +1716,27 @@ def _main(argv, stack):
                                          freeze=args.profile == 'maintenance', candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
                                          project_manifest=project_manifest, flow_console=bool(args.flow_console), external_review=bool(args.external_review_repair),
                                          delivery_namespace=delivery['namespace'] if delivery else None)
+    # Only with --storage-class: default values, and so renders, are unchanged.
+    public_values.update(storage_options.chart_values(args))
     if dependency_proxy is not None:
         public_values['dependencyProxy'] = dependency_proxy
     if in_cluster_manager:
         public_values['repositoryManager'] = repository_manager_install.values(repository_manager)
     if dependency_overlay:
         # Only with the option: default values, and so renders, are unchanged.
-        public_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, bool(nodes and nodes.get('shared')))
+        public_values['dependencyOverlay'] = dependency_overlay_install.values(dependency_overlay, storage_options.shared_class(args, bool(nodes and nodes.get('shared'))))
     if dependency_cache_auto:
         # Only with the option: default values, and so renders, are unchanged.
-        public_values['dependencyCacheAuto'] = dependency_cache_auto_install.values(dependency_cache_auto, bool(nodes and nodes.get('shared')))
+        public_values['dependencyCacheAuto'] = dependency_cache_auto_install.values(dependency_cache_auto, storage_options.shared_class(args, bool(nodes and nodes.get('shared'))))
     if delivery:
         # Only with the option: default values, and so renders, are unchanged.
         # Values name the image only; the credential stays in its Secret.
-        public_values['delivery'] = {'enabled': True, 'digest': delivery_digest}
+        public_values['delivery'] = {'enabled': True, 'digest': delivery_digest, **delivery_registry.chart_values(registry_selection),
+                                     # The image pipeline's build-test runs in the
+                                     # class the CI admission policy admits: the
+                                     # installation's (#1172); kind keeps the
+                                     # chart default, so its renders are unchanged.
+                                     **({'runtimeClass': runtime_class} if runtime_class != 'ai-sdlc-offline' else {})}
         if repository_manager_install.refresh_allowed(repository_manager):
             # With a repository manager the controller refreshes the shared
             # Maven cache (maven-dependencies through the manager) before it
@@ -1529,15 +1774,33 @@ def _main(argv, stack):
                                     lock['image']['repository'] + '@' + lock['components']['worker']['digest'])
         execution_values['candidate']['apiServerCIDRs'] = candidate_install.api_cidrs(kubectl)
         public_values.update(execution_values)
+    if console_route is not None:
+        # Only with --console-route; the cookie Secret is named, never read.
+        import candidate_install
+        public_values['console'].update(console_route_options.local_values(
+            console_route, public_values, lambda: candidate_install.api_cidrs(kubectl)))
     if build_bundle is not None:
         public_values['build'] = build_runtime_install.values(provider, image_lock(args.images), build_bundle, public_values, intake_values)
     def install_tekton_ci():
+        if openshift:
+            # The OpenShift Pipelines operator provides Tekton: nothing
+            # upstream is downloaded or applied (#1141 O10).
+            return tekton_ci_install.install_openshift(
+                run, kubectl, cluster_uid, args.tekton_ci_repository or [args.repository.lower()], tekton_quotas,
+                **tekton_ci_install.installer_openshift_options(args),
+                repository_manager=repository_manager_install.task_selection(repository_manager),
+                delivery_registry_selection=registry_selection, kubeconfig=args.kubeconfig, context=args.context,
+                **({'cache_storage_class': args.shared_storage_class} if args.shared_storage_class else {}),
+                **({'workspace_class': args.storage_class} if args.storage_class else {}))
         return tekton_ci_install.install(run, kubectl, cluster_uid, tekton_ci_install.cache_dir(), args.timeout,
                                          args.tekton_ci_repository or [args.repository.lower()],
                                          tekton_quotas,
                                          kind_nodes.tekton_pod_template(nodes['shared']) if nodes and nodes['workers'] else None,
                                          kind_nodes.SHARED_CLASS if nodes and nodes.get('shared') else None,
-                                         repository_manager_install.task_selection(repository_manager))
+                                         repository_manager_install.task_selection(repository_manager),
+                                         **({'delivery_registry_selection': registry_selection}
+                                            if registry_selection and registry_selection['mode'] != 'zot' else {}),
+                                         **({'workspace_class': args.storage_class} if args.storage_class else {}))
     tekton_ci = None
     if generation_tools is not None or delivery or dependency_overlay or dependency_cache_auto:
         # The chart grants the execution controller (generator tools), the
@@ -1558,19 +1821,21 @@ def _main(argv, stack):
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as values:
         json.dump(public_values, values)
         values.flush()
-        run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
-             '--kubeconfig', kubeconfig, '--kube-context', kube_context,
-             '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
-             '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
-             # Poll readiness during recovery rather than failing immediately
-             # on a Deployment's stale ProgressDeadlineExceeded condition.
-             '-f', values.name, *(['--set', 'openshift.enabled=true'] if openshift else []),
-             '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
-    run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
-                   '--timeout', args.timeout])
-    for name in list(COMPONENT_NAMES.values()) + (["verifier"] if args.profile == "verification" else []) + (["build-controller"] if build_bundle is not None else []):
-        run(kubectl + ['rollout', 'status', 'deployment/ai-sdlc-' + name, '-n', NAMESPACE,
+        with explained_rollout(kubectl), gateway_fail_fast(kubectl, binaries['helm']):
+            run([binaries['helm'], 'upgrade', '--install', 'ai-sdlc', CHART,
+                 '--kubeconfig', kubeconfig, '--kube-context', kube_context,
+                 '--namespace', NAMESPACE, '-f', LOCAL / 'values.yaml',
+                 '-f', LOCAL / 'profiles' / (args.profile + '.json'), '-f', args.images,
+                 # Poll readiness during recovery rather than failing immediately
+                 # on a Deployment's stale ProgressDeadlineExceeded condition.
+                 '-f', values.name, *(['--set', 'openshift.enabled=true'] if openshift else []),
+                 '--wait=legacy', '--wait-for-jobs', '--timeout', args.timeout])
+    with explained_rollout(kubectl):
+        run(kubectl + ['rollout', 'status', 'statefulset/ai-sdlc-postgres', '-n', NAMESPACE,
                        '--timeout', args.timeout])
+        for name in list(COMPONENT_NAMES.values()) + (["verifier"] if args.profile == "verification" else []) + (["build-controller"] if build_bundle is not None else []):
+            run(kubectl + ['rollout', 'status', 'deployment/ai-sdlc-' + name, '-n', NAMESPACE,
+                           '--timeout', args.timeout])
     if args.flow_console:
         run(kubectl + ['rollout', 'status', 'deployment/' + CONSOLE_SERVICE, '-n', NAMESPACE,
                        '--timeout', args.timeout])
@@ -1598,6 +1863,17 @@ def _main(argv, stack):
     # reapplication.
     if args.tekton_ci and tekton_ci is None:
         tekton_ci = install_tekton_ci()
+    if pipelines_configuration is not None:
+        tekton_ci['openshiftPipelinesConfiguration'] = pipelines_configuration
+    vulnerability_intake = None
+    if args.vulnerability_intake:
+        # After Tekton CI: its Tasks and Pipeline need the Tekton CRDs.
+        import vulnerability_intake_install
+        vulnerability_intake = vulnerability_intake_install.install(run, kubectl, cluster_uid, args.repository,
+                                                                    args.vulnerability_intake_login, args.platform,
+                                                                    intake_endpoints,
+                                                                    **({'storage_class': args.storage_class}
+                                                                       if args.storage_class else {}))
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).
@@ -1612,6 +1888,17 @@ def _main(argv, stack):
                                                                                      contract=False)
     elif previous_repository_manager(state):
         repository_manager_report = {'removed': repository_manager_install.remove(run, kubectl, cluster_uid)}
+    # Last, once the chart (the verifier's cache sealer), Tekton CI (the
+    # catalog pipeline) and the repository manager's consumer contract are in
+    # place: the verifier namespace's MCS level, then the first fill of the
+    # base cache, so the first verification finds it sealed (#1184) and
+    # readable (#1200). A slow fill never fails the install unless
+    # --dependency-cache-warm-required.
+    verifier_mcs, dependency_cache_warm_report = verifier_mcs_then_warm(
+        openshift, args.profile, lambda: openshift_install.align_verifier_mcs(run, kubectl),
+        (lambda: dependency_cache_warm.after_install(
+            run, kubectl, project_manifest, public_values['dependencyCacheAuto'], dependency_cache_warm_options,
+            platform=args.platform, storage_class=args.storage_class)) if dependency_cache_warm_options else None)
     report = {'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE, 'provider': provider,
               'repository': args.repository, 'environment': args.environment,
               'configurationDigest': config_digest,
@@ -1637,10 +1924,15 @@ def _main(argv, stack):
               'networkPolicyVerification': network,
               **({'workerNetworkPolicyVerification': worker_network} if worker_network else {}),
               **({'tektonCI': tekton_ci} if tekton_ci else {}),
+              **({'vulnerabilityIntake': vulnerability_intake} if vulnerability_intake else {}),
               **({'generatorTools': generator_tools_report} if generation_tools else {}),
+              **({'modelUpstreamProbe': model_probe_report} if model_probe_report else {}),
+              **({'modelBridge': bridge_report} if bridge_report else {}),
               **({'repositoryManager': repository_manager_report} if repository_manager_report else {}),
               **({'dependencyOverlay': public_values['dependencyOverlay']} if dependency_overlay else {}),
               **({'dependencyCacheAuto': public_values['dependencyCacheAuto']} if dependency_cache_auto else {}),
+              **({'dependencyCacheWarm': dependency_cache_warm_report} if dependency_cache_warm_report else {}),
+              **({'verifierMCS': verifier_mcs} if verifier_mcs else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
@@ -1654,7 +1946,136 @@ def _main(argv, stack):
         # admits no peer by default, so port-forward is the access path.
         print('Flow console: kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + str(kube_context)
               + ' -n ' + NAMESPACE + ' port-forward svc/' + CONSOLE_SERVICE + ' 8080:8091  (then open http://127.0.0.1:8080/)', file=sys.stderr)
+    if dependency_cache_warm_report:
+        # Recorded above: the installation itself is complete.
+        dependency_cache_warm.require(dependency_cache_warm_options, dependency_cache_warm_report)
     return 0
+
+
+def verifier_mcs_then_warm(openshift, profile, align, warm):
+    """The installer's last two cluster steps, in order: on OpenShift with the
+    verification profile, give ai-sdlc-verifiers the MCS level of ai-sdlc-ci
+    (openshift_install.align_verifier_mcs, #1200), so the sealed caches filled
+    there are readable; then the warm fill when requested (warm, or None).
+    Returns (verifier MCS report or None, warm report or None)."""
+    verifier_mcs = align() if openshift and profile == 'verification' else None
+    return verifier_mcs, (warm() if warm is not None else None)
+
+
+@contextmanager
+def explained_rollout(kubectl, runner=None):
+    """A failed rollout (helm --wait or kubectl rollout status) is followed by
+    the failing pods' waiting and termination reasons, read-only, instead of
+    only Helm's "context deadline exceeded"; a model gateway whose startup
+    benchmark failed is named (model-upstream-unavailable or
+    model-benchmark-failed, #1103)."""
+    try:
+        yield
+    except subprocess.CalledProcessError:
+        states, reason = install_model_probe.rollout_failure(runner or run, kubectl, NAMESPACE)
+        if states:
+            print('Rollout failed; containers not ready in ' + NAMESPACE + ':', file=sys.stderr)
+            for line in install_model_probe.rollout_summary(states, reason):
+                print(line, file=sys.stderr)
+        if reason is not None:
+            raise ValueError('Rollout failed (' + reason + '): a model gateway never became ready; see the '
+                             'container states above and ' + install_model_probe.DOCS) from None
+        raise
+
+
+GATEWAY_WATCH_SECONDS = 10
+HELM_STOP_SECONDS = 60
+HELM_RECOVERY_DOCS = 'docs/operations/model-gateway-adapters.md#model-upstream-availability'
+
+
+def _children(binary, proc=Path('/proc')):
+    """PIDs of this process's direct children running binary (read from
+    /proc: never a process-name pattern that could match another process)."""
+    found = []
+    for entry in proc.iterdir() if proc.is_dir() else ():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / 'stat').read_text()
+            parent = int(stat[stat.rindex(')') + 2:].split()[1])
+            argv0 = (entry / 'cmdline').read_bytes().split(b'\0', 1)[0].decode(errors='replace')
+        except (OSError, ValueError, IndexError):
+            continue
+        if parent == os.getpid() and argv0 == str(binary):
+            found.append(int(entry.name))
+    return found
+
+
+def stop_helm(binary, children=_children, kill=os.kill, sleep=time.sleep, grace=HELM_STOP_SECONDS):
+    """Interrupt the running Helm child like Ctrl-C: Helm cancels the wait and
+    records the release as failed, so the rerun upgrades it normally. Killed
+    only when it has not exited after grace seconds."""
+    pids = children(binary)
+    for pid in pids:
+        try:
+            kill(pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+    waited = 0
+    while waited < grace and any(pid in children(binary) for pid in pids):
+        sleep(1)
+        waited += 1
+    for pid in pids:
+        if pid in children(binary):
+            try:
+                kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            print(('Helm did not stop within %d s and was killed: the release may stay pending-upgrade. If the rerun '
+                   'reports "another operation (install/upgrade/rollback) is in progress", roll back to the last '
+                   'deployed revision first (%s)') % (grace, HELM_RECOVERY_DOCS), file=sys.stderr)
+    return pids
+
+
+@contextmanager
+def gateway_fail_fast(kubectl, helm, runner=None, interval=GATEWAY_WATCH_SECONDS, clock=time.time, stop=None):
+    """While helm --wait runs, read the pods every interval seconds
+    (read-only); when a model gateway terminates with model-upstream-unavailable
+    after the wait started, interrupt Helm and report the gateway states at
+    once instead of at the rollout deadline (#1125)."""
+    since = clock()
+    done = threading.Event()
+    found = []
+
+    def watch():
+        while not done.wait(interval):
+            try:
+                result = (runner or run)(kubectl + ['get', 'pods', '-n', NAMESPACE, '-o', 'json'],
+                                         capture_output=True, check=False, timeout=30)
+                pods = (json.loads(result.stdout).get('items', [])
+                        if result.returncode == 0 and (result.stdout or '').strip() else [])
+            except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+                continue
+            failing = install_model_probe.fresh_unavailable(pods, since)
+            if failing and not done.is_set():
+                found.extend(failing)
+                (stop or stop_helm)(helm)
+                return
+
+    watcher = threading.Thread(target=watch, name='gateway-fail-fast', daemon=True)
+    watcher.start()
+    try:
+        yield found
+    except subprocess.CalledProcessError:
+        done.set()
+        if not found:
+            raise
+        states, reason = install_model_probe.rollout_failure(runner or run, kubectl, NAMESPACE)
+        print('Rollout stopped early: model gateway ' + ', '.join(sorted(set(found))) + ' cannot call the model ('
+              + install_model_probe.REASON + '); containers not ready in ' + NAMESPACE + ':', file=sys.stderr)
+        for line in install_model_probe.rollout_summary(states, reason or install_model_probe.REASON):
+            print(line, file=sys.stderr)
+        raise ValueError('Rollout failed (' + install_model_probe.REASON + '): a model gateway could not call the '
+                         'configured model, so the installer stopped waiting; see the container states above and '
+                         + install_model_probe.DOCS) from None
+    finally:
+        done.set()
+        watcher.join(interval + 5)
 
 
 def container_storage(provider, runner=None):

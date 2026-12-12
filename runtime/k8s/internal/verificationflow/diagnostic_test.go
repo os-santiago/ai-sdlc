@@ -58,6 +58,23 @@ func TestDiagnosticNamesTheFailedCreateStep(t *testing.T) {
 	}
 }
 
+// A definitive create refusal names its bounded reason (issue #1186): the
+// beta's quota refusal reads config-refused-quota, not a bare stop.
+func TestDiagnosticNamesTheCreateRefusalReason(t *testing.T) {
+	for _, reason := range []string{"quota", "forbidden", "invalid", "not-found", "isolation", "config-unverified"} {
+		stage := createStage("config", createStop{"refused-" + reason})
+		if DiagnosticStage(ControllerError{stage}) != "config-refused-"+reason {
+			t.Fatal(stage)
+		}
+		if DiagnosticStage(cleanupAfter{cause: ControllerError{"cleanup"}, stage: "tests-refused-" + reason}) != "cleanup-after-tests-refused-"+reason {
+			t.Fatal("cleanup after", reason)
+		}
+	}
+	if DiagnosticStage(ControllerError{"config-refused-sensitive"}) != "unknown" || DiagnosticStage(ControllerError{"queue-refused-quota"}) != "unknown" {
+		t.Fatal("unbounded refusal reason")
+	}
+}
+
 func TestDiagnosticKeepsTheRefinedStepAfterAFailedCleanup(t *testing.T) {
 	stage := createStage("config", createStop{"acknowledge"})
 	if got := DiagnosticStage(cleanupAfter{cause: ControllerError{"cleanup"}, stage: stage}); got != "cleanup-after-config-acknowledge" {

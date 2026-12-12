@@ -9,6 +9,8 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
@@ -53,10 +55,16 @@ type ImageRequest struct {
 	Module     string
 	// BaseImage is the manifest's runtime base, pinned by digest in Registry.
 	BaseImage string
-	// Registry is the pinned delivery registry (host:port, cluster DNS).
+	// Registry is the pinned delivery registry (host:port, cluster DNS, for
+	// zot; host[:port][/path] for internal and external).
 	Registry string
-	// RegistryAddress is the registry Service's cluster IP and port: CI
-	// pods have no DNS, so the push task dials it directly.
+	// RegistryMode is the registry's mode (zero value: zot).
+	RegistryMode project.RegistryMode
+	// RegistryAddress is, for zot, the registry Service's cluster IP and
+	// port: CI pods have no DNS for it, so the push task dials it directly.
+	// For internal and external it is the registry's host[:port] itself,
+	// which the rewritten push task requires exactly
+	// (tools/delivery_registry.py tekton_params).
 	RegistryAddress string
 	// RuntimeClass is the sandbox class of the offline build-test task.
 	RuntimeClass string
@@ -68,17 +76,29 @@ func PipelineRunName(runID string) string {
 }
 
 func (r ImageRequest) validate() error {
-	address, err := netip.ParseAddrPort(r.RegistryAddress)
 	if !dnsLabel.MatchString(r.Name) || len(r.Name) > 40 || !strings.HasPrefix(r.RunID, "delivery-") || !repoPattern.MatchString(r.Repository) ||
 		!sha40.MatchString(r.Revision) || !dnsLabel.MatchString(r.Module) || r.Registry == "" || !strings.HasPrefix(r.BaseImage, r.Registry+"/") ||
-		!strings.Contains(r.BaseImage, "@sha256:") || err != nil || !address.Addr().Is4() || address.Port() == 0 || !dnsLabel.MatchString(r.RuntimeClass) {
+		!strings.Contains(r.BaseImage, "@sha256:") || !r.validAddress() || !executor.ValidRuntimeClass(r.RuntimeClass) {
 		return ErrPipeline
 	}
 	return nil
 }
 
+// validAddress: zot dials an IPv4 address and port; internal and external
+// name the registry host of their valid pinned registry.
+func (r ImageRequest) validAddress() bool {
+	switch r.RegistryMode {
+	case "", project.RegistryZot:
+		address, err := netip.ParseAddrPort(r.RegistryAddress)
+		return err == nil && address.Addr().Is4() && address.Port() != 0
+	case project.RegistryInternal, project.RegistryExternal:
+		return project.ValidRegistryFor(r.RegistryMode, r.Registry) && r.RegistryAddress == project.RegistryHost(r.Registry)
+	}
+	return false
+}
+
 // PipelineRun renders the request: the reviewed pipeline by reference,
-// the token-free runner account, restricted pods, the offline sandbox and
+// the token-free runner account, restricted pods, the offline sandbox (no name resolution) and
 // the candidate quota class on build-test, a fresh source claim and the
 // repository's own Maven cache read-only. Admission in ai-sdlc-ci refuses
 // any other shape.
@@ -86,13 +106,8 @@ func (r ImageRequest) PipelineRun() (map[string]any, error) {
 	if r.validate() != nil {
 		return nil, ErrPipeline
 	}
-	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{
-		"runAsNonRoot": true, "runAsUser": int64(65532), "runAsGroup": int64(65532), "fsGroup": int64(65532),
-		"seccompProfile": map[string]any{"type": "RuntimeDefault"}}}
-	sandboxed := map[string]any{"runtimeClassName": r.RuntimeClass, "priorityClassName": tektontasks.CandidatePriorityClass}
-	for key, value := range pod {
-		sandboxed[key] = value
-	}
+	pod := map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}
+	sandboxed := tektontasks.SandboxedPodTemplate(r.RuntimeClass, pod)
 	param := func(name, value string) map[string]any { return map[string]any{"name": name, "value": value} }
 	label := strings.Trim(strings.ReplaceAll(strings.ToLower(r.Repository), "/", "."), "._-")
 	if len(label) > 63 {
@@ -115,8 +130,7 @@ func (r ImageRequest) PipelineRun() (map[string]any, error) {
 			"taskRunTemplate": map[string]any{"serviceAccountName": tektontasks.ServiceAccount, "podTemplate": pod},
 			"taskRunSpecs":    []any{map[string]any{"pipelineTaskName": sandboxedTask, "podTemplate": sandboxed}},
 			"workspaces": []any{
-				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
-					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": sourceClaimSize}}}}},
+				map[string]any{"name": "source", "volumeClaimTemplate": tektontasks.WorkspaceClaimTemplate(sourceClaimSize)},
 				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{
 					"claimName": tektontasks.CacheClaim(strings.ToLower(r.Repository)), "readOnly": true}},
 			},

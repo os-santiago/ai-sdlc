@@ -38,7 +38,7 @@ It renders the chart's `dependencyProxy` values:
 | `npm.upstreamHost` | `registry.npmjs.org` | npm requests go to `https://<host>/` |
 | `npm.allowedPackages` | `[]` | Optional allowlist of package names and scopes (`react`, `@types/*`) |
 | `npm.audit` | `false` | Pass `npm audit` advisory requests (POST, never cached) upstream |
-| `storageSize`, `storageClass` | `20Gi`, default class | The proxy cache claim |
+| `storageSize`, `storageClass`, `accessMode` | `20Gi`, `storage.storageClass` or the default class, `ReadWriteOnce` | The proxy cache claim ([storage classes](storage.md)) |
 
 The chart creates:
 - the `ai-sdlc-dependencies` namespace (restricted Pod Security) with a
@@ -527,6 +527,130 @@ admission policies and the verifier's settings, and the verifier's Role in
 them). Sealed caches stay and keep serving verifications; `filling` work
 claims and finished cache runs stay until you remove them.
 
+#### Warm at install
+
+Issue [#1184](https://github.com/os-santiago/ai-sdlc/issues/1184). The first
+fill of a target is a strict chain of tasks (checkout, then one or two fills
+per module, then the seal). On the live OpenShift beta it took longer than
+the first verification's wait. That verification stopped with
+`dependencies-unavailable`, and only a later run used the sealed cache. On
+kind, the Ansible role seeds the cache at install time
+(`ai_sdlc_dependency_cache_seed_from_tekton`). `--dependency-cache-warm-seconds`
+does the same on any platform, after the rest of `./install.sh local` has
+completed:
+
+```bash
+./install.sh local ... --dependency-cache-auto \
+  --dependency-cache-warm-seconds 1800 [--dependency-cache-warm-required]
+```
+
+1. The installer fetches the head of the manifest's base branch: one commit,
+   anonymously, into a temporary directory. The fetch ignores the
+   operator's global and system git configuration (no `insteadOf` and no
+   `http.extraHeader`), credential helpers and askpass programs, never
+   prompts, and allows https only. Its time counts within the warm
+   seconds. It computes the commit's dependency key from the archive's key
+   files, exactly as `dependency_cache_install.py key` does.
+2. If `ai-sdlc-verifiers` already holds the sealed `deps-<key>`, it reports
+   `sealed` and requests nothing.
+3. Otherwise it creates the run that the verifier would request
+   (`podtransport.DependencyCacheRun`): `ai-sdlc-maven-dependency-cache`,
+   with the manifest's `tekton.modules` in name order and the installation's
+   claim settings. A shared golden file
+   (`runtime/k8s/internal/podtransport/testdata/dependency-cache-run.json`)
+   keeps the Python and Go renderings identical. The installer then waits
+   for the seal, polling every 10 seconds. As in the verifier, it requests a
+   run whose task failed again (reason `Failed`), up to three runs, after
+   30 and then 60 seconds, as long as the wait has time left. A run that
+   succeeded without sealing gave way to an older, unfinished run of the
+   same key, which alone can seal the cache. The wait continues while that
+   run is unfinished. Every kubectl request is bounded (30 seconds on the
+   API server, 60 seconds as a process).
+4. Then, with its own wait (`--dependency-cache-warm-ci-seconds`, 0-3600,
+   default 3600), it fills the repository's **Tekton CI
+   cache** (`ai-sdlc-ci/ai-sdlc-ci-maven-cache-<digest>`) at the same
+   revision (issue [#1192](https://github.com/os-santiago/ai-sdlc/issues/1192)).
+   Generator `build_test` tool runs and `maven-image` read that claim
+   offline, not `deps-<key>`. On kind the Ansible role restores or fills it
+   (`ai_sdlc_tekton_cache_backup`, `ai_sdlc_tekton_cache_fill`). Before this
+   step, nothing filled it on OpenShift, so every `build_test` of a fresh
+   installation stopped with missing managed versions (`missingDependencies`,
+   `Non-resolvable import POM`). For each `tekton.modules` entry, in name
+   order, it creates the reviewed `ai-sdlc-maven-dependencies` run that
+   `tools/tekton_ci_run.py maven-dependencies --resolution no-tests` renders.
+   For a browser module it then creates the `-browser` run. The mirror URL
+   stays empty, so the installed Task's repository-manager settings apply.
+   It runs these one after the other. Before each run it waits for any
+   unfinished `maven-dependencies` run bound to the same claim (an
+   operator's fill, the delivery controller's refresh), so two Maven
+   processes never write the cache at once. An earlier run of the same
+   pipeline, repository, revision and module **into that claim** is reused:
+   if it succeeded, nothing new is created, and if it is still running, the
+   step waits for it. So a rerun does not fill the cache again. A run into
+   another claim (a verifier `deps-<key>` work claim) is never reused. A
+   success older than the claim (a claim deleted and recreated since) is
+   never reused either. A run that fails does not stop the other modules.
+   When the wait ends, nothing is cancelled, and the step stops waiting: it
+   requests every remaining run at once. The CI namespace's one-pod fetch
+   quota then runs their pods one at a time. Nothing is done without the CI
+   cache claim (`--tekton-ci`). On kind, passing the warm flags also fills
+   the CI cache, overlapping the Ansible role's fill. Reuse avoids a second
+   fill when the role ran `tekton_ci_run.py` at the same revision, but not
+   after a restore from a backup, which leaves no run to reuse.
+
+The report's `dependencyCacheWarm` entry, in `installation.json` and on
+stdout, has a `state` and one line on stderr:
+
+| state | meaning |
+| --- | --- |
+| `sealed` | the cache is sealed (already, or by the runs listed in `runs`) |
+| `warming` | the wait ended first. The run is **not** cancelled: it keeps running under its own one-hour bound and seals the cache for the first verification. The note names the PipelineRun and says "warming continues in background" |
+| `unknown` | the run gave way to an older run of the key that was still running when the wait ended. That run may seal the cache; otherwise the first verification requests a new fill |
+| `failed` | the runs failed (including an older run the warm run gave way to, which ended without sealing), the request was refused, or kubectl failed. The first verification requests a new fill |
+| `skipped` | the base revision or its key could not be computed (for example a private repository, which the anonymous fetch cannot read, or a command that selects Maven reactor projects) |
+
+`dependencyCacheWarm.ciCache` reports step 4, with a second stderr line
+(`Tekton CI cache fill: <state>`). Its `state` is one of:
+
+- `filled`: its `runs` succeeded, and the `reused` earlier runs had succeeded.
+- `pending`: the wait ended. `pending` lists the runs still running or
+  queued.
+- `failed`: `failed` lists the runs, or `reason` gives the refusal or the
+  kubectl error.
+- `skipped`: there is no CI cache claim.
+
+`runSeconds` maps each run this install waited for and saw succeed to its
+duration in seconds (Tekton `startTime` to `completionTime`), with a fixed
+`runSecondsHint` (#1194). Each run is a `verify -DskipTests` build plus
+`quarkus:go-offline` against a cold cache, so it measures the nodes and
+storage, not a generator `build_test`: that also runs the tests and their
+service sidecars. Use it to choose `--generation-tool-seconds`
+([generator tools](candidate-runtime.md#generator-tools)). Nothing is changed
+automatically, and changing the tool window of an existing installation
+requires a reinstallation.
+
+When the state is not `filled`, **rerun the install**. The rerun reuses
+the runs that succeeded and waits for the ones still running. You can also
+run the manual fill command that the note gives. The entry is
+absent when the base revision could not be read. `--dependency-cache-warm-required`
+applies to the seal only.
+
+Only `--dependency-cache-warm-required` turns a state other than `sealed`
+into a failed install, and only after the installation is recorded. The
+option is off by default for `./install.sh local`, which keeps kind's
+Ansible seed as is. `./install.sh openshift up` turns it on by default with
+`install.dependencyCacheAuto` (`install.dependencyCacheWarm`,
+[openshift.md](openshift.md#quick-start-one-command)). The wait takes 60 to
+3600 seconds: past one hour, Tekton has already stopped the run. The run is
+created by the installing identity. The CI admission policy admits it only
+through its administrator exemption: `system:masters` or
+`kubeadm:cluster-admins` on kind, and on OpenShift `system:cluster-admins`
+or the administrator Group (`admins.group`, which up creates and joins).
+An identity outside those groups is refused. The warm fill then reports
+`failed` with the admission message, and the install continues. The run resolves dependencies through
+the repository manager, like the verifier's runs, and its cache sealer uses
+the same claim policy.
+
 #### Flow
 
 ```text
@@ -600,6 +724,37 @@ verifier (ai-sdlc-runtime)               ai-sdlc-ci                             
    own bound is 3600 seconds) keeps going and seals for the next
    verification; that one finds the cache sealed, or yields to the run in
    progress and waits for it.
+7. **Retry and recovery** (issue #1178). Nothing records a failed fill: no
+   database row, ConfigMap or claim annotation blocks a later one, and every
+   verification that finds the cache unsealed requests a fresh run. Within
+   one verification a run whose task failed (Tekton reason `Failed`: a
+   checkout, repository manager or Maven failure) is requested again after
+   30 seconds, then 60 seconds, at most 3 runs, and only while the wait
+   still covers the pause; each request passes the verification fence
+   first. The run's state cannot tell a transient task failure (DNS, an
+   unreachable manager) from a deterministic one (an unresolvable artifact),
+   so the attempt bound limits the latter. A run that Tekton refused before
+   any task (a missing pipeline or task, a validation, parameter or
+   workspace failure), timed out, was cancelled or no longer exists is not
+   retried, and a refused request (admission) ends the wait. When the
+   command leaves no time to wait (the execution stage used most of its
+   validity), the verifier still requests one run without waiting for it,
+   so the next verification of the key finds the cache sealed or in
+   progress, instead of no fill being requested at all. The verifier logs
+   each decision (stage `dependency-cache-fill`, with the key, the run, the
+   attempt and the budget): requested, requested but not awaited, refused,
+   stopped by the fence, retried, not retried, retries exhausted, no time
+   for a retry, sealed, wait ended.
+
+   Failed fill runs stay in `ai-sdlc-ci` until something removes them; their
+   checkout claims (`volumeClaimTemplate`) go with them, and the work claim
+   `deps-<key>` is reused by the next run. The next successful seal collects
+   finished cache runs older than an hour. On OpenShift, the OpenShift
+   Pipelines pruner also bounds them (TektonConfig `spec.pruner`, by default
+   the newest 100 PipelineRuns per namespace, daily). Upstream Tekton on kind
+   has no pruner: the next successful seal collects them, or remove a failed
+   run by name (`kubectl -n ai-sdlc-ci delete pipelinerun
+   deps-cache-<...>`).
 
 The verifier waits for the base cache before it resolves a candidate
 overlay; both waits share the command's remaining time.
@@ -717,7 +872,8 @@ parameters default to the previous behaviour.
 
 - Pre-warming after a merge: the delivery controller refreshes the Tekton
   CI cache after a dependency merge, but the base cache is filled when the
-  first verification of the new key needs it (that verification waits).
+  first verification of the new key needs it (that verification waits). Only
+  the install-time key is warmed ([Warm at install](#warm-at-install)).
 - A manifest with more than 8 `tekton.modules` keeps the operator `refresh`.
 
 ## Dependency version updates
@@ -806,8 +962,9 @@ A new release that is not in it has to come from a **candidate overlay**:
   `candidate-dependencies-unavailable`
   ([missing-dependency rule](../architecture/generic-inner-loop.md#missing-dependency-rule-decidev6-issue-1082)).
   That is an infrastructure stop that is not repaired and can be retried
-  once the overlay holds the artifact. Any other failure is refused as
-  `candidate-failed`. Both are the safe side.
+  once the overlay holds the artifact
+  ([retry or close](verification-repair.md#retry-or-close-after-an-infrastructure-stop)).
+  Any other failure is refused as `candidate-failed`. Both are the safe side.
 
 The verifier only reads (`get`) the overlay claim with the permission it
 already has for caches. It never creates, writes or deletes one. Candidate

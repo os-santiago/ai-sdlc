@@ -93,6 +93,16 @@ spec:
         if git apply --numstat "$diff" | cut -f3- | grep -Eq '(^/|(^|/)\.\.(/|$)|(^|/)\.git(/|$))'; then
           echo 'candidate diff touches a path outside the tree' >&2; exit 2
         fi
+        # The checkout ran in another pod. Remounting the source volume can
+        # change every file's ctime (the kubelet's recursive fsGroup ownership
+        # change on block storage such as Ceph RBD under OpenShift's
+        # restricted-v2, or an SELinux relabel), so the index's stat data no
+        # longer matches and apply --index reports "does not match index"
+        # for unchanged files. Refresh it first: an entry whose content still
+        # matches the index only gets its stat data updated; a file whose
+        # content differs stays modified, so apply --index still refuses it
+        # and the status check below still catches anything else.
+        git update-index -q --refresh
         # --index applies to the work tree and the index together, so every
         # changed path is in the published tree, including paths a
         # .gitignore in the diff would hide from git add.

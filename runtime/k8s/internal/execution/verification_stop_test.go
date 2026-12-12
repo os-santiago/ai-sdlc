@@ -191,3 +191,83 @@ func TestVerificationUncertainStopRecordsItsTime(t *testing.T) {
 		t.Fatal("uncertain stop without its record", n, decision, err)
 	}
 }
+
+// Issue #1092 (0069): an infrastructure stop (uncertain, decision
+// candidate-dependencies-unavailable) records its decision so the flow
+// console can name it. It is recorded only under a live claim, never with a
+// refusal, and the policy admits no other decision on an uncertain stop.
+func TestVerificationInfrastructureStopRecordsItsDecision(t *testing.T) {
+	f, db, r := verificationClaimFixture(t)
+	ctx := context.Background()
+	if _, err := f.Admin.Pool.Exec(store.VerificationStopGrant); err != nil {
+		t.Fatal(err)
+	}
+	c, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const infrastructure = "candidate-dependencies-unavailable"
+	// Never on a refusal, a revocation or an expiry.
+	for _, reason := range []string{"comparison-failed", "revoked", "expired"} {
+		if db.StopVerificationWithDecision(ctx, c, reason, infrastructure) == nil {
+			t.Fatal("an infrastructure decision was recorded on", reason)
+		}
+	}
+	if err = db.StopVerificationWithDecision(ctx, c, "uncertain", infrastructure); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	var decision, state string
+	if err = f.Admin.Pool.QueryRow(`SELECT count(*),COALESCE(max(s.decision),'-'),max(v.state||':'||v.reason) FROM verification_requests v LEFT JOIN verification_stops s ON s.verification_id=v.id WHERE v.id=$1`, r.ID).Scan(&n, &decision, &state); err != nil ||
+		n != 1 || decision != infrastructure || state != "failed:uncertain" {
+		t.Fatal("infrastructure stop and its decision not committed together", n, decision, state, err)
+	}
+	// The policy itself: in a transaction that wrote the request row, an
+	// uncertain stop admits the infrastructure decision and no refusal's,
+	// and a refusal admits no infrastructure decision.
+	if _, err = f.Admin.Pool.Exec(`DELETE FROM verification_stops WHERE verification_id=$1`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	inStop := func(reason, decision string) error {
+		tx, err := db.Pool.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET reason=$2 WHERE id=$1`, r.ID, reason); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE verification_requests SET reason=reason WHERE id=$1`, r.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, r.ID, decision); err != nil {
+			return err
+		}
+		return tx.Rollback()
+	}
+	if err = inStop("uncertain", infrastructure); err != nil {
+		t.Fatal("the policy refused the infrastructure decision on an uncertain stop", err)
+	}
+	if inStop("uncertain", "already-satisfied") == nil || inStop("comparison-failed", infrastructure) == nil {
+		t.Fatal("the policy admitted a decision on the wrong stop")
+	}
+	if err = inStop("comparison-failed", "already-satisfied"); err != nil {
+		t.Fatal("the policy refused a refusal's decision", err)
+	}
+
+	// A lapsed claim records a plain uncertain stop instead (the caller's
+	// fallback), never the decision.
+	f, db, r = verificationClaimFixture(t)
+	if _, err = f.Admin.Pool.Exec(store.VerificationStopGrant); err != nil {
+		t.Fatal(err)
+	}
+	if c, err = db.ClaimVerification(ctx, r.ID, r.PayloadDigest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Admin.Pool.Exec(`UPDATE verification_requests SET claim_until=clock_timestamp()-interval '1 second' WHERE id=$1`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if db.StopVerificationWithDecision(ctx, c, "uncertain", infrastructure) == nil {
+		t.Fatal("an infrastructure decision was recorded under a lapsed claim")
+	}
+}

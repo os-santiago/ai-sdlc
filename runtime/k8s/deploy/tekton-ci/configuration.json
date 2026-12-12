@@ -6,6 +6,7 @@
       "disable-creds-init": "true",
       "disable-inline-spec": "pipeline,pipelinerun,taskrun",
       "enable-api-fields": "stable",
+      "enable-kubernetes-sidecar": "false",
       "send-cloudevents-for-runs": "false",
       "set-security-context": "true",
       "set-security-context-read-only-root-filesystem": "true"

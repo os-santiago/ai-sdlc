@@ -70,6 +70,117 @@ the Codex authentication document. An existing Codex
 Secret from an earlier installation is kept, and a given file is still imported,
 but the `openai` adapter never mounts it.
 
+### Model upstream availability
+
+A configured upstream that does not answer (a retired backing model, a
+stopped relay, a wrong port) makes every gateway fail its startup benchmark
+(below). Before issue #1103 that surfaced only when `helm upgrade --wait`
+timed out, 25 minutes later. Three read-only checks now name it as
+`model-upstream-unavailable`:
+
+1. **Preflight.** `./install.sh local` with `--model-upstream` sends one
+   completion request from the host to the upstream before it creates or
+   changes the cluster, any Secret or the chart. The request uses the shape
+   of the benchmark's minimal call: one user message, `max_tokens` 1,
+   temperature 0, the document's `model`, no streaming. The window is 30
+   seconds (or the document's `seconds`, if shorter), a total deadline that
+   also cuts a body dripped slowly. Like the gateway, it
+   uses no proxy and follows no redirect. HTTPS is verified against the host's
+   system trust store. Only an HTTP 200 answer with a `choices` list passes.
+   Anything else refuses the installation, for example:
+
+   ```text
+   Installation failed: Model upstream unavailable (model-upstream-unavailable): http-status: HTTP 502: model ... retired ...;
+   the model gateways would fail their startup benchmark and the rollout would time out. ...
+   ```
+
+   The error class is one of `http-status` (with the status and the upstream's
+   own error message, at most 160 characters, token-like words redacted),
+   `timeout`, `connection-refused`, `name-resolution`, `tls`,
+   `connection-failed` or `invalid-response`. Redaction covers bearer and
+   basic tokens, JWTs, URL userinfo, `key`/`token`/`secret`/`password`/`authorization`
+   values (also in query strings) and common provider key shapes. The request and response
+   bodies, headers and the credential are never printed. A reachable upstream
+   is recorded as `modelUpstreamProbe` in the installation report and on
+   standard error.
+
+   *Credentials.* The probe sends a bearer token only when you pass
+   `--model-credential-file` to this run. When the document names the
+   installed `ai-sdlc-model-upstream-credential` Secret and no file is
+   given, the token exists only in the cluster. The installer never reads it,
+   so the probe is skipped with the warning reason
+   `model-upstream-credential-unavailable`.
+
+   *Air-gapped or segmented hosts.* The probe runs on the host, which may not
+   reach an upstream that the cluster can, or the reverse. When the host
+   cannot reach it, pass `--skip-model-probe`; the installation then
+   continues as before (the report records `probe-skipped-by-operator`).
+   `./install.sh plan` sends no request. With `--model-upstream` it reports
+   what `local` will do as `modelUpstream`: `probe: before-chart` (with its
+   window, and `credential: model-credential-file` when the document names the
+   credential Secret) or `probe: skipped`.
+
+2. **Gateway exit reason.** When its five benchmark attempts fail, the gateway
+   writes one line to its termination message before it exits. The line is
+   `model-upstream-unavailable: model unavailable (upstream HTTP 502) after 5
+   startup benchmark attempts` when the model could not be called, and
+   `model-benchmark-failed: <reason> ...` otherwise (too slow, or no valid tool
+   call). The upstream class is `upstream HTTP <status>`, `upstream timeout`,
+   `upstream connection failed` or `invalid upstream answer`. It never contains
+   request or response content. Each `model-benchmark-failed` log event
+   carries the same class as `upstream`. The chart sets
+   `terminationMessagePolicy: FallbackToLogsOnError` on both gateway
+   containers, so a gateway image without this line still shows its last
+   benchmark events. `kubectl describe pod` shows the line under the
+   `model-gateway` container's last state.
+
+3. **Rollout failure report.** When `helm upgrade --wait` or a `kubectl rollout
+   status` fails, the installer reads `kubectl get pods -n ai-sdlc-runtime`
+   (read-only) and prints each container that is not ready, with its waiting
+   reason, restarts, and last termination reason and exit code. For a
+   gateway it also prints the termination line. When a gateway names a
+   benchmark reason and is not ready now (a gateway that recovered is shown
+   but never named as the cause), the installation fails with `Rollout failed
+   (model-upstream-unavailable)` (or `model-benchmark-failed`) instead of only
+   Helm's `context deadline exceeded`. Other containers' termination messages
+   are never printed.
+
+   *Fail fast (#1125).* While `helm upgrade --wait` runs, the installer reads
+   the same pod list every 10 seconds (read-only). When a gateway that is not
+   ready has terminated with `model-upstream-unavailable` after the wait
+   started, it interrupts Helm like Ctrl-C (Helm records the release as
+   failed, so the rerun upgrades it normally) and prints the same report at
+   once, with `Rollout failed (model-upstream-unavailable)`, instead of
+   waiting for the rollout deadline. Only a gateway container instance that
+   both started and terminated after the wait started counts: on a rerun
+   after the fix, a pod of the earlier rollout that started its benchmark
+   against the old upstream and fails during the wait never stops it.
+   `model-benchmark-failed` still waits: a slow model can pass a later
+   attempt.
+
+   If Helm does not exit within 60 seconds of the interrupt, it is killed,
+   and the installer says so. A killed Helm can leave the release
+   `pending-upgrade` (or `pending-install` on a first install), and the
+   rerun then fails with `another operation (install/upgrade/rollback) is in
+   progress`. Recover with the installation's own kubeconfig, then rerun the
+   same command:
+
+   ```bash
+   KUBE="--kubeconfig ~/.local/state/ai-sdlc/CLUSTER/kubeconfig --kube-context kind-CLUSTER -n ai-sdlc-runtime"
+   helm $KUBE history ai-sdlc                 # find the last "deployed" revision
+   helm $KUBE rollback ai-sdlc REVISION       # pending-upgrade: back to that revision
+   helm $KUBE uninstall ai-sdlc               # pending-install only (no deployed revision yet)
+   ```
+
+For a model service on this host's kind bridge (the `local-bridge` preset),
+the installer also checks that the bridge interface is up before the probe
+(`model-bridge-network-down`) and that the service admits the new kind node
+addresses before the chart (`model-bridge-client-denied`); see
+[local model bridge](../quickstart.md#local-model-bridge).
+
+The doctor's `model-upstream` check reads the same pod state, and it can probe
+from the host on request. See [Installation doctor](doctor.md#model-upstream).
+
 ### Two endpoint forms
 
 | Form | `url` | `cidr` | `port` | Egress opened |
@@ -125,6 +236,10 @@ public address: the public 443 rule excludes private, loopback, link-local and
 CGNAT ranges. A name that resolves to a private address (for example an internal
 gateway with a certificate from a public CA) needs that one address in `cidr`.
 A private CA is not supported: the gateway image trusts only the system CAs.
+
+To publish the local agent-CLI model service this way for a remote cluster
+(the `remote-bridge` preset, Caddy with ACME or a tunnel), see
+[Expose the local model service to a remote cluster](remote-model-bridge.md).
 
 ### Host relay alternative
 
@@ -264,7 +379,9 @@ If the derived timeout exceeds `upstream.seconds`, or no valid tool call is
 proposed, the benchmark fails. Attempts are retried with randomized backoff,
 so gateways sharing one upstream stop measuring each other's load. After
 five attempts the gateway exits, and the
-restarting container is the signal. Until it passes, `/readyz` returns 503 and
+restarting container is the signal. Its termination message names the reason
+(`model-upstream-unavailable` or `model-benchmark-failed`; see
+[Model upstream availability](#model-upstream-availability)). Until it passes, `/readyz` returns 503 and
 completions return 503. The worker checks `/readyz` before every claim, so no
 work is claimed against an unmeasured model. Adapters that do not report token
 usage are bounded by their measured tool-call latency instead.

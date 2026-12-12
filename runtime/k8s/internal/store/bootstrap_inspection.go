@@ -21,7 +21,7 @@ var bootstrapTables = []string{
 	"deployment_handoffs", "deployment_health", "deployment_intents", "deployment_receipts", "deployment_requests", "deployment_sends",
 	"execution_candidates", "execution_effects", "execution_failures", "execution_lifecycles", "execution_models", "execution_repairs", "execution_requests",
 	"external_repair_executions", "external_repair_model_budgets", "external_review_replies", "external_review_rounds",
-	"intake_cursors", "intake_heads", "intake_observations", "intake_revisions",
+	"intake_backoff_resets", "intake_cursors", "intake_heads", "intake_observations", "intake_revisions",
 	"managed_component_roles", "merge_effects", "merge_requests", "merged_records", "model_allocations", "model_budgets", "model_calls",
 	"outbox", "planning_heads", "plans", "production_handoffs", "production_records", "promotion_handoffs", "promotion_records", "promotion_requests", "provenance_handoffs", "provenance_records", "provenance_requests",
 	"publication_effects", "publication_handoffs", "publication_requests", "published_records", "release_gates",

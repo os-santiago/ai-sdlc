@@ -153,7 +153,42 @@ func TestRunWithMailboxWiresSummarizeAndForwardsTheDecision(t *testing.T) {
 					t.Error("compareRuns' error must be checked right after the call")
 					continue
 				}
-				check, ok := n.List[i+1].(*ast.IfStmt)
+				next := i + 1
+				// Issue #1102: the only step allowed in between is the
+				// reviewer's confirmation of an already-satisfied refusal,
+				// gated on verification repair, which may only replace the
+				// error with the one reviewAlreadySatisfied returns.
+				if review, ok := n.List[next].(*ast.IfStmt); ok && review.Init != nil && next+1 < len(n.List) {
+					init, _ := review.Init.(*ast.AssignStmt)
+					var gate *ast.CallExpr
+					if init != nil && len(init.Rhs) == 1 {
+						gate, _ = init.Rhs[0].(*ast.CallExpr)
+					}
+					if gate == nil || !isIdent(gate.Fun, "alreadySatisfiedRefusal") || len(gate.Args) != 1 || !isIdent(gate.Args[0], errName.Name) {
+						t.Error("only the already-satisfied review may follow compareRuns")
+						continue
+					}
+					gated := false
+					ast.Inspect(review.Cond, func(m ast.Node) bool {
+						if id, ok := m.(*ast.Ident); ok && id.Name == "repairable" {
+							gated = true
+						}
+						return true
+					})
+					if !gated {
+						t.Error("the already-satisfied review must apply only with verification repair")
+					}
+					last, _ := review.Body.List[len(review.Body.List)-1].(*ast.AssignStmt)
+					var reviewed *ast.CallExpr
+					if last != nil && len(last.Lhs) == 1 && isIdent(last.Lhs[0], errName.Name) && len(last.Rhs) == 1 {
+						reviewed, _ = last.Rhs[0].(*ast.CallExpr)
+					}
+					if reviewed == nil || !isIdent(reviewed.Fun, "reviewAlreadySatisfied") {
+						t.Error("the already-satisfied review must end by replacing the error with its outcome")
+					}
+					next++
+				}
+				check, ok := n.List[next].(*ast.IfStmt)
 				if !ok || check.Init != nil || len(check.Body.List) != 1 {
 					t.Error("compareRuns' error must be checked right after the call")
 					continue

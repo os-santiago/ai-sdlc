@@ -241,14 +241,17 @@
               "type": "string"
             },
             "storageClass": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
+            },
+            "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
           },
           "required": [
             "enabled",
             "image",
             "storageSize",
-            "storageClass"
+            "storageClass",
+            "accessMode"
           ]
         },
         "cloudNativePG": {
@@ -268,13 +271,18 @@
             },
             "storageSize": {
               "type": "string"
+            },
+            "storageClass": {
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
             }
           },
           "required": [
             "enabled",
             "clusterName",
             "instances",
-            "storageSize"
+            "storageSize",
+            "storageClass"
           ]
         },
         "databaseURLSecret": {
@@ -342,13 +350,16 @@
               "minLength": 1
             },
             "storageClass": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"
+            },
+            "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
           },
           "required": [
             "existingClaim",
             "size",
-            "storageClass"
+            "storageClass",
+            "accessMode"
           ]
         },
         "startingDeadlineSeconds": {
@@ -538,6 +549,23 @@
           "type": "string",
           "maxLength": 512,
           "pattern": "^$|^https?://[A-Za-z0-9.-]+(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/([-A-Za-z0-9._~!$&()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)?$"
+        },
+        "route": {
+          "description": "OpenShift only: Route to the console behind the oauth-proxy sidecar (docs/operations/openshift.md#flow-console-route); off renders nothing.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "host": {"type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+)?$"},
+            "group": {"description": "OpenShift group granted the console (required when enabled).", "type": "string", "maxLength": 253, "pattern": "^([A-Za-z0-9]([A-Za-z0-9._@-]{0,251}[A-Za-z0-9])?)?$"},
+            "proxyImage": {"description": "oauth-proxy image pinned by digest (required when enabled).", "type": "string", "maxLength": 512, "pattern": "^([a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64})?$"},
+            "cookieSecret": {"description": "Operator-created Secret with key session_secret; referenced by name only.", "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+            "cookieExpireHours": {"description": "Session lifetime; the group check runs only at login.", "type": "integer", "minimum": 1, "maximum": 24},
+            "proxyPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
+            "apiServerCIDRs": {"description": "Kubernetes API endpoint addresses for the proxy egress (after DNAT: not the Service IP); empty uses candidate.apiServerCIDRs.", "type": "array", "maxItems": 8, "items": {"type": "string", "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"}},
+            "oauthCIDRs": {"description": "Networks the OAuth server's route host resolves to (proxy egress on 443), prefix 1 to 32.", "type": "array", "maxItems": 8, "items": {"type": "string", "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"}},
+            "proxyResources": {"type": "object"}
+          }
         },
         "resources": {
           "type": "object"
@@ -1043,6 +1071,15 @@
         "route"
       ]
     },
+    "storage": {
+      "description": "StorageClass of every claim whose own storageClass is empty, including the per-run Tekton workspace claims; empty uses the cluster default. See docs/operations/storage.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["storageClass"],
+      "properties": {
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"}
+      }
+    },
     "authority": {
       "type": "object",
       "additionalProperties": false,
@@ -1256,9 +1293,9 @@
           "pattern": "^(sha256:[0-9a-f]{64})?$"
         },
         "registry": {
-          "description": "The pinned delivery registry, host:port.",
+          "description": "The pinned delivery registry: host:port for zot; the image prefix host[:port][/path] for internal and external (see registryMode).",
           "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?:[1-9][0-9]{0,4}$"
+          "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?(:[1-9][0-9]{0,4})?(/[a-z0-9]+([._-][a-z0-9]+)*)*$"
         },
         "registryAddress": {
           "description": "IPv4:port of the registry Service for CI pods; empty resolves registry.",
@@ -1269,9 +1306,33 @@
           "type": "string",
           "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
         },
-        "runtimeClass": {
+        "registryMode": {
+          "description": "Delivery registry: zot (in-cluster, the default), internal (OpenShift integrated registry) or external (operator registry). See docs/operations/openshift.md#delivery-registry.",
+          "enum": ["zot", "internal", "external"]
+        },
+        "registryPushSecret": {
+          "description": "external only: name of the operator's kubernetes.io/dockerconfigjson push Secret in ai-sdlc-ci (referenced by name, never read).",
           "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9.]{0,61}[a-z0-9])?$"
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+        },
+        "registryInsecure": {
+          "description": "external only: reach the registry over plain HTTP or unverified TLS.",
+          "type": "boolean"
+        },
+        "registryEgressCIDRs": {
+          "description": "external only: IPv4 networks the registry host resolves to (push and controller egress), prefix 1 to 32 (never 0.0.0.0/0; the installer also requires canonical form).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$"
+          }
+        },
+        "runtimeClass": {
+          "description": "Kubernetes RuntimeClass (DNS-1123 subdomain) of the image pipeline's build-test pod: the installation's sandbox class.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
         },
         "databaseSecret": {
           "description": "Secret with the aisdlc_delivery_controller role's postgresql:// URL under key uri.",
@@ -1659,7 +1720,7 @@
       "description": "Optional in-cluster Nexus Repository Community Edition. See docs/operations/repository-manager.md.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "image", "provisionerImage", "clientNamespace", "upstreamURL", "upstreamCIDRs", "contentMaxAgeMinutes", "metadataMaxAgeMinutes", "negativeCacheMinutes", "acceptTerms", "heapMiB", "directMemoryMiB", "memoryMiB", "storageSize", "storageClass"],
+      "required": ["enabled", "image", "provisionerImage", "clientNamespace", "upstreamURL", "upstreamCIDRs", "contentMaxAgeMinutes", "metadataMaxAgeMinutes", "negativeCacheMinutes", "acceptTerms", "heapMiB", "directMemoryMiB", "memoryMiB", "storageSize", "storageClass", "accessMode"],
       "properties": {
         "enabled": {"type": "boolean"},
         "image": {"type": "string", "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$"},
@@ -1675,14 +1736,15 @@
         "directMemoryMiB": {"type": "integer", "minimum": 256, "maximum": 2048},
         "memoryMiB": {"type": "integer", "minimum": 1280, "maximum": 8192},
         "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,3}Gi$"},
-        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"}
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
+        "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
       }
     },
     "dependencyProxy": {
       "description": "Optional in-cluster Maven and npm dependency proxy. See docs/operations/dependency-cache.md.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "image", "clientNamespace", "maven", "npm", "storageSize", "storageClass"],
+      "required": ["enabled", "image", "clientNamespace", "maven", "npm", "storageSize", "storageClass", "accessMode"],
       "properties": {
         "enabled": {"type": "boolean"},
         "image": {"type": "string", "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$"},
@@ -1709,7 +1771,8 @@
           }
         },
         "storageSize": {"type": "string", "pattern": "^[1-9][0-9]{0,3}Gi$"},
-        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"}
+        "storageClass": {"type": "string", "pattern": "^(|[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)$"},
+        "accessMode": {"description": "Access mode of a claim one pod writes (docs/operations/storage.md).", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}
       }
     }
   },

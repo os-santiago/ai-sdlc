@@ -226,9 +226,11 @@ The `build` PipelineRun has this shape:
 - named after the run, in `ai-sdlc-ci`;
 - parameters: `repository` (the policy repository), `revision` (the merge
   commit), `module`, `base-image` (the manifest's) and `registry-address`;
-- the registry address is the pinned registry's Service IPv4 and port,
-  resolved by the controller (CI pods have no DNS), or the chart's
-  `delivery.registryAddress`;
+- the registry address is, for the zot registry, its Service IPv4 and
+  port, resolved by the controller (CI pods have no DNS), or the chart's
+  `delivery.registryAddress`; for an `internal` or `external` registry
+  ([openshift.md](openshift.md#delivery-registry)), the registry host
+  itself, never resolved;
 - the token-free runner account, restricted pods, build-test under the
   offline sandbox and the candidate quota class, and the repository's Maven
   cache mounted read-only.
@@ -1085,9 +1087,13 @@ Every event:
 - is on the merged issue's lane (repository and issue, with the merged
   candidate's work item and attempt when readable);
 - carries the attribute `revision`, the first 12 hex characters of the merge
-  commit, which identifies the delivery run;
-- carries `module` (except the run start), and `image`, the released
-  digest's first 12 hex characters, once the module's image exists.
+  commit, which identifies the delivered change;
+- carries `module` and `run` (except the run start), and `image`, the
+  released digest's first 12 hex characters, once the module's image
+  exists. `run` is the module's delivery run, the first 12 hex characters
+  of the hash in its id (`delivery-<hash>`): it tells apart two runs of the
+  same module and revision, for example a drilled run and a later delivery
+  of the same revision.
 
 **Run start.** Each run (one merge's revision) starts with stage `build`,
 step `plan`, kind `started`. It carries `revision`, `modules` (the run's

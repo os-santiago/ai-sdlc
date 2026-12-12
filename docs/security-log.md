@@ -82,7 +82,10 @@ rewrite is invisible. Two controls close the gap:
   verifies the chain (`--strict`), then signs the whole file with cosign
   keyless signing (workflow OIDC identity → Fulcio → Rekor) and uploads
   the bundle `SECURITY_LOG-<YYYY-MM-DD>.sig.json` to the rolling
-  `security-log-signatures` release. Verify a published signature:
+  `security-log-signatures` release. Verify a published signature with
+  cosign 3.1.6 or later (earlier releases are affected by
+  [GHSA-fx35-mq7g-6g98](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98),
+  a `verify-blob` identity bypass through a legacy bundle):
 
   ```bash
   cosign verify-blob --bundle SECURITY_LOG-<YYYY-MM-DD>.sig.json \

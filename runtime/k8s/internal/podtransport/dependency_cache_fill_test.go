@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
 func cacheRequestFixture() DependencyCacheRequest {
@@ -24,6 +27,7 @@ func cacheRequestFixture() DependencyCacheRequest {
 // the token-free runner for every task but the two sealer tasks, a fresh
 // source claim and the key's work claim.
 func TestDependencyCacheRunShape(t *testing.T) {
+	withCatalogOpenShift(t, false)
 	r := cacheRequestFixture()
 	name := "deps-cache-" + r.Key[:32] + "-0a1b2c"
 	got, _ := json.Marshal(DependencyCacheRun(r, name))
@@ -150,5 +154,101 @@ func TestDependencyCacheRunState(t *testing.T) {
 		if got != c.want {
 			t.Error(label, got)
 		}
+	}
+}
+
+// Only a run whose task failed is retried (#1178); a vanished, timed out,
+// cancelled or refused run is not.
+func TestDependencyCacheRunRetryable(t *testing.T) {
+	name := "deps-cache-" + strings.Repeat("ab", 16) + "-0a1b2c"
+	for label, c := range map[string]struct {
+		status       int
+		cond, reason string
+		want         bool
+	}{
+		"task failed": {200, "False", "Failed", true},
+		"timeout":     {200, "False", "PipelineRunTimeout", false},
+		"cancelled":   {200, "False", "Cancelled", false},
+		"invalid":     {200, "False", "PipelineValidationFailed", false},
+		"no pipeline": {200, "False", "CouldntGetPipeline", false},
+		"running":     {200, "Unknown", "Running", false},
+		"succeeded":   {200, "True", "Succeeded", false},
+		"gone":        {404, "", "", false},
+		"error":       {500, "", "", false},
+	} {
+		client, stop := overlayClient(t, func(w http.ResponseWriter, r *http.Request) {
+			writeResource(w, c.status, map[string]any{"metadata": map[string]any{"name": name},
+				"status": map[string]any{"conditions": []any{map[string]any{"type": "Succeeded", "status": c.cond, "reason": c.reason}}}})
+		})
+		got := client.DependencyCacheRunRetryable(context.Background(), name)
+		stop()
+		if got != c.want {
+			t.Error(label, got)
+		}
+	}
+	var nilClient *Client
+	if nilClient.DependencyCacheRunRetryable(context.Background(), name) {
+		t.Fatal("nil client")
+	}
+}
+
+func TestDependencyCacheRunSourceClaimUsesTheWorkspaceStorageClass(t *testing.T) {
+	withCatalogOpenShift(t, false)
+	previous := tektontasks.WorkspaceStorageClass
+	t.Cleanup(func() { tektontasks.WorkspaceStorageClass = previous })
+	tektontasks.WorkspaceStorageClass = "gp3-csi"
+	r := cacheRequestFixture()
+	run := DependencyCacheRun(r, "deps-cache-"+r.Key[:32]+"-0a1b2c")
+	source := run["spec"].(map[string]any)["workspaces"].([]any)[0].(map[string]any)
+	if source["name"] != "source" || !reflect.DeepEqual(source["volumeClaimTemplate"], tektontasks.WorkspaceClaimTemplateFor("4Gi", "gp3-csi")) {
+		t.Fatalf("source workspace: %v", source)
+	}
+}
+
+// testdata/dependency-cache-run.json holds the request of
+// cacheRequestFixture and the run DependencyCacheRun builds for it off and
+// on OpenShift. The installer's warm fill (tools/dependency_cache_warm_install.py,
+// issue #1184) renders the same run in Python and its test compares it with
+// this file, so the two renderings cannot drift apart. Regenerate with
+// AI_SDLC_UPDATE_GOLDEN=1.
+func TestDependencyCacheRunGolden(t *testing.T) {
+	r := cacheRequestFixture()
+	r.StorageClass = "gp3-csi"
+	name := "deps-cache-" + r.Key[:32] + "-0a1b2c"
+	modules := make([]map[string]any, len(r.Modules))
+	for i, m := range r.Modules {
+		args := m.MavenArgs
+		if args == nil {
+			args = []string{}
+		}
+		modules[i] = map[string]any{"name": m.Name, "services": m.Services, "mavenArgs": args, "browser": m.Browser}
+	}
+	runs := map[string]any{}
+	for platform, openShift := range map[string]bool{"kind": false, "openshift": true} {
+		withCatalogOpenShift(t, openShift)
+		runs[platform] = jsonRoundTrip(t, DependencyCacheRun(r, name))
+	}
+	golden := map[string]any{
+		"request": map[string]any{"key": r.Key, "repository": r.Repository, "revision": r.Revision, "modules": modules,
+			"settings": map[string]any{"storageSize": r.Size, "storageClass": r.StorageClass, "accessMode": r.AccessMode}},
+		"name": name, "runs": runs,
+	}
+	got, err := json.MarshalIndent(golden, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, '\n')
+	path := "testdata/dependency-cache-run.json"
+	if os.Getenv("AI_SDLC_UPDATE_GOLDEN") == "1" {
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("%s is stale; regenerate with AI_SDLC_UPDATE_GOLDEN=1:\n%s", path, got)
 	}
 }

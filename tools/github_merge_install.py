@@ -137,26 +137,39 @@ def reconcile(state, repository=floor.REPOSITORY):
         os.close(fd)
 
 
+def read_receipt(path):
+    """The native protection receipt, or None when absent: an owned regular
+    file (never through a link) of at most 4 KiB."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_size > 4096:
+            raise ValueError('Invalid native protection receipt')
+        raw = os.read(fd, 4097)
+        if len(raw) > 4096:
+            raise ValueError('Native protection receipt exceeds limit')
+        receipt = json.loads(raw)
+    finally:
+        os.close(fd)
+    if not isinstance(receipt, dict):
+        raise ValueError('Invalid native protection receipt')
+    return receipt
+
+
+def body_sha256(body):
+    """The receipt's manifestSHA256 of a ruleset body (configuration())."""
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
 def _reconcile(path, repository):
     _, body, base, manifest_hash = configuration(repository)
     # Validate the reviewed manifest itself against the runtime floor before I/O.
     validate(dict(body, id=1, source=repository, source_type='Repository'), repository)
-    receipt = None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        fd = None
-    if fd is not None:
-        try:
-            metadata = os.fstat(fd)
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_size > 4096:
-                raise ValueError('Invalid native protection receipt')
-            raw = os.read(fd, 4097)
-            if len(raw) > 4096:
-                raise ValueError('Native protection receipt exceeds limit')
-            receipt = json.loads(raw)
-        finally:
-            os.close(fd)
+    receipt = read_receipt(path)
+    if receipt is not None:
         if (set(receipt) != {'repository', 'manifestSHA256', 'state', 'id'}
                 or receipt['repository'] != repository or receipt['manifestSHA256'] != manifest_hash
                 or receipt['state'] != 'ready' or type(receipt['id']) is not int or receipt['id'] <= 0):

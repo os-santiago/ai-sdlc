@@ -11,8 +11,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
+
 import install
 import tekton_ci_install as tekton
+
+GROUP_RESOURCE = 'groups.user.openshift.io'
 
 UID = '11111111-2222-3333-4444-555555555555'
 IMAGE = 'ghcr.io/tektoncd/pipeline/controller-' + 'a' * 32 + ':v9.9.9@sha256:' + 'b' * 64
@@ -83,9 +87,12 @@ class DesiredStateTests(unittest.TestCase):
         config = json.loads((tekton.DESIRED / 'configuration.json').read_text())
         for key, value in (('set-security-context', 'false'),
                            ('set-security-context-read-only-root-filesystem', 'false'),
-                           ('disable-inline-spec', 'pipelinerun')):
+                           ('disable-inline-spec', 'pipelinerun'),
+                           ('enable-kubernetes-sidecar', 'true'), ('enable-kubernetes-sidecar', None)):
             changed = copy.deepcopy(config)
             changed['configMaps']['tekton-pipelines/feature-flags'][key] = value
+            if value is None:
+                del changed['configMaps']['tekton-pipelines/feature-flags'][key]
             with tempfile.TemporaryDirectory() as directory, patch.object(tekton, 'DESIRED', Path(directory)):
                 (Path(directory) / 'configuration.json').write_text(json.dumps(changed))
                 with self.assertRaises(ValueError):
@@ -350,10 +357,12 @@ class AssistantTests(unittest.TestCase):
 
 
 class InstallerOptionTests(unittest.TestCase):
-    def test_option_is_limited_to_kind_installation_scopes(self):
+    def test_option_is_limited_to_kind_and_openshift_installation_scopes(self):
         tekton.validate_options(SimpleNamespace(tekton_ci=None, command='tools', platform='konflux'))
         tekton.validate_options(SimpleNamespace(tekton_ci=True, command='local', platform='kind'))
-        for command, platform in (('credentials', 'kind'), ('sandbox', 'kind'), ('local', 'konflux'), ('plan', 'openshift')):
+        for command in ('plan', 'local', 'status'):
+            tekton.validate_options(SimpleNamespace(tekton_ci=True, command=command, platform='openshift'))
+        for command, platform in (('credentials', 'kind'), ('sandbox', 'kind'), ('local', 'konflux'), ('credentials', 'openshift')):
             with self.assertRaises(ValueError):
                 tekton.validate_options(SimpleNamespace(tekton_ci=True, command=command, platform=platform))
         with self.assertRaisesRegex(ValueError, 'requires --tekton-ci'):
@@ -460,6 +469,897 @@ class InstallerOptionTests(unittest.TestCase):
              patch.object(tekton, 'observe', return_value={'ready': False}), \
              self.assertRaisesRegex(ValueError, 'not ready'):
             tekton.install(Mock(), ['kubectl'], UID, Path('/nonexistent'), '5m', ['a/b'])
+
+
+IDENTITY = {'runAsUser', 'runAsGroup', 'fsGroup'}
+
+
+def parsed(texts):
+    return {name: [d for d in yaml.safe_load_all(text) if d] for name, text in texts.items()}
+
+
+def without_identity(value):
+    if isinstance(value, dict):
+        return {k: without_identity(v) for k, v in value.items() if k not in IDENTITY}
+    if isinstance(value, list):
+        return [without_identity(v) for v in value]
+    return value
+
+
+def committed_texts():
+    return {name: (tekton.CI_DIR / name).read_text() for name in tekton.CI_FILES}
+
+
+def keys_in(value):
+    if isinstance(value, dict):
+        return set(value) | set().union(*(keys_in(v) for v in value.values()))
+    if isinstance(value, list):
+        return set().union(set(), *(keys_in(v) for v in value))
+    return set()
+
+
+class KindDefaultTests(unittest.TestCase):
+    """The kind platform stays the committed bytes: nothing in the OpenShift
+    rendering reaches the default path."""
+
+    def test_kind_catalog_is_the_committed_bytes(self):
+        raw, digest = tekton.ci_manifests()
+        self.assertEqual(raw, {name: (tekton.CI_DIR / name).read_bytes() for name in tekton.CI_FILES})
+        self.assertEqual((raw, digest), tekton.ci_manifests('kind'))
+        self.assertEqual(digest, hashlib.sha256(b''.join(n.encode() + b'\0' + raw[n] for n in tekton.CI_FILES)).hexdigest())
+
+    def test_kind_plan_is_unchanged(self):
+        plan = tekton.plan()
+        self.assertEqual(plan, tekton.plan('kind'))
+        self.assertEqual(set(plan), {'release', 'lockSHA256', 'configurationSHA256', 'ciSHA256', 'namespace', 'pipelines'})
+        self.assertEqual(plan['ciSHA256'], tekton.ci_manifests()[1])
+        self.assertEqual(plan, tekton.plan(runtime_class='ai-sdlc-offline'))
+
+    def test_kind_refuses_openshift_options(self):
+        for options in ({'runtime_class': 'kata'}, {'node_selector': {'a': 'b'}},
+                        {'pipelines_operator_user': tekton.OPENSHIFT_PIPELINES_OPERATOR_USER},
+                        {'admin_groups': ['ai-sdlc-admins']}, {'admin_groups': []}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                tekton.plan('kind', **options)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tekton.main(['render', '--admin-group', 'ai-sdlc-admins']), 1)
+        with self.assertRaises(ValueError):
+            tekton.ci_manifests('kind', runtime_class='kata')
+        for platform in ('konflux', 'OpenShift'):
+            with self.assertRaises(ValueError):
+                tekton.ci_manifests(platform)
+            with self.assertRaises(ValueError):
+                tekton.plan(platform)
+
+    def test_kind_render_prints_the_committed_stream(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tekton.main(['render']), 0)
+        self.assertEqual(out.getvalue(), '---\n'.join(t.strip() + '\n' for t in committed_texts().values()))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tekton.main(['render', '--runtime-class', 'kata']), 1)
+
+
+class OpenShiftCatalogTests(unittest.TestCase):
+    def render(self, **options):
+        return parsed(tekton.openshift_ci_files(committed_texts(), **options))
+
+    def policy(self, docs, name):
+        return next(d for d in docs['admission-policy.yaml'] if d['kind'] == 'ValidatingAdmissionPolicy'
+                    and d['metadata']['name'] == name)
+
+    def test_tasks_carry_no_fixed_identity_and_keep_the_rest(self):
+        committed, rendered = parsed(committed_texts()), self.render(runtime_class='kata')
+        removed = 0
+        for name in tekton.CI_FILES:
+            self.assertFalse(IDENTITY & keys_in(rendered[name]), name)
+            removed += len(IDENTITY & keys_in(committed[name]))
+            if name not in ('admission-policy.yaml', 'network-policy.yaml'):
+                self.assertEqual(rendered[name], without_identity(committed[name]), name)
+        self.assertGreater(removed, 0)
+        for task in (d for docs in rendered.values() for d in docs if d['kind'] == 'Task'):
+            spec = task['spec']
+            contexts = [spec.get('stepTemplate', {}).get('securityContext')]
+            contexts += [c.get('securityContext') for c in spec['steps'] + spec.get('sidecars', [])]
+            for context in filter(None, contexts):
+                self.assertTrue(context['runAsNonRoot'], task['metadata']['name'])
+                self.assertIs(context.get('allowPrivilegeEscalation', False), False)
+            template = spec.get('stepTemplate', {}).get('securityContext')
+            if template:
+                self.assertEqual(template['capabilities'], {'drop': ['ALL']})
+                self.assertEqual(template['seccompProfile'], {'type': 'RuntimeDefault'})
+
+    def test_fetch_dns_targets_openshift_dns(self):
+        committed, rendered = parsed(committed_texts()), self.render()
+        policies = {d['metadata']['name']: d for d in rendered['network-policy.yaml']}
+        self.assertEqual(policies['ai-sdlc-ci-fetch-dns']['spec']['egress'], [{
+            'to': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'openshift-dns'}},
+                    'podSelector': {'matchLabels': {'dns.operator.openshift.io/daemonset-dns': 'default'}}}],
+            'ports': [{'protocol': 'UDP', 'port': 5353}, {'protocol': 'TCP', 'port': 5353}]}])
+        for doc in committed['network-policy.yaml']:
+            if doc['metadata']['name'] != 'ai-sdlc-ci-fetch-dns':
+                self.assertEqual(policies[doc['metadata']['name']], doc)
+        self.assertNotIn('kube-dns', tekton.openshift_ci_files(committed_texts())['network-policy.yaml'])
+
+    def test_admission_admits_the_platform_runtime_class_and_placement(self):
+        docs = self.render(runtime_class='kata')
+        text = tekton.openshift_ci_files(committed_texts(), runtime_class='kata')['admission-policy.yaml']
+        self.assertNotIn('ai-sdlc-offline', text)
+        self.assertNotIn('ai-sdlc.io/ci-node', text)
+        self.assertNotIn('ai-sdlc.io/sandbox', text)
+        expressions = [v['expression'] for v in self.policy(docs, 'ai-sdlc-ci-pipelineruns')['spec']['validations']]
+        joined = '\n'.join(expressions)
+        self.assertEqual(joined.count("runtimeClassName in ['kata']"), 2)
+        self.assertIn("s.podTemplate.runtimeClassName == 'kata'", joined)
+        self.assertIn('podTemplate.nodeSelector.size() == 0', joined)
+        self.assertIn('podTemplate.tolerations.size() == 0', joined)
+        committed = parsed(committed_texts())['admission-policy.yaml']
+        self.assertEqual([d['metadata']['name'] for d in docs['admission-policy.yaml']], [d['metadata']['name'] for d in committed])
+        self.assertEqual(len(expressions), len(next(d for d in committed if d['metadata']['name'] == 'ai-sdlc-ci-pipelineruns')['spec']['validations']))
+        placed = self.render(runtime_class='kata', node_selector={'node-role.kubernetes.io/worker': '', 'zone': 'a'})
+        joined = '\n'.join(v['expression'] for v in self.policy(placed, 'ai-sdlc-ci-pipelineruns')['spec']['validations'])
+        self.assertIn("podTemplate.nodeSelector == {'node-role.kubernetes.io/worker': '', 'zone': 'a'}", joined)
+        # The step images, labels and binding objects are unchanged.
+        self.assertEqual(self.policy(docs, 'ai-sdlc-ci-taskrun-step-images'), next(
+            d for d in committed if d['metadata']['name'] == 'ai-sdlc-ci-taskrun-step-images'))
+        self.assertEqual(tekton.openshift_ci_files(committed_texts())['admission-policy.yaml'].count("'ai-sdlc-offline'"), 3)
+
+    def test_openshift_administrators_and_ca_publishers(self):
+        docs = self.render()
+        runs = '\n'.join(v['expression'] for v in self.policy(docs, 'ai-sdlc-ci-pipelineruns')['spec']['validations'])
+        self.assertEqual(runs.count("g == 'system:cluster-admins'"), 5)
+        for name, subject in (('ai-sdlc-ci-candidate-configmaps', 'object'), ('ai-sdlc-ci-candidate-configmap-deletes', 'oldObject')):
+            conditions = {c['name']: c['expression'] for c in self.policy(docs, name)['spec']['matchConditions']}
+            self.assertIn("'system:cluster-admins'", conditions['not-cluster-admin'])
+            exemption = conditions['not-openshift-ca-publisher']
+            # One clause per bundle, each naming only that bundle's publishers.
+            clauses = re.findall(r"\(" + subject + r"\.metadata\.name == '([^']+)' && request\.userInfo\.username in \[([^\]]*)\]\)",
+                                 exemption)
+            self.assertEqual({name: tuple(re.findall(r"'([^']*)'", users)) for name, users in clauses}, {
+                'config-service-cabundle': (tekton.OPENSHIFT_PIPELINES_OPERATOR_USER, tekton.SERVICE_CA_INJECTOR),
+                'config-trusted-cabundle': (tekton.OPENSHIFT_PIPELINES_OPERATOR_USER, tekton.CLUSTER_NETWORK_OPERATOR),
+                'openshift-service-ca.crt': (tekton.SERVICE_CA_PUBLISHER, tekton.SERVICE_CA_INJECTOR)})
+            self.assertIn('system:serviceaccount:openshift-network-operator:cluster-network-operator', exemption)
+            # The validations themselves are the committed ones.
+            committed = next(d for d in parsed(committed_texts())['admission-policy.yaml'] if d['metadata']['name'] == name)
+            self.assertEqual(self.policy(docs, name)['spec']['validations'], committed['spec']['validations'])
+        other = self.render(pipelines_operator_user='system:serviceaccount:openshift-pipelines:openshift-pipelines-operator')
+        self.assertIn('system:serviceaccount:openshift-pipelines:openshift-pipelines-operator',
+                      {c['name']: c['expression'] for c in self.policy(other, 'ai-sdlc-ci-candidate-configmaps')['spec']['matchConditions']}['not-openshift-ca-publisher'])
+
+    def test_administrator_groups_extend_every_admin_exemption(self):
+        # #1170: an identity-provider cluster-admin carries only its Group
+        # objects; a selected Group is exempt wherever the built-in
+        # administrator groups are, in all seven places. None by default:
+        # writing a selected Group grants CI administration.
+        def counts(text, group):
+            return text.count("g == '" + group + "'"), text.count("'" + group + "']")
+
+        def render(**options):
+            return tekton.openshift_ci_files(committed_texts(), **options)['admission-policy.yaml']
+        default = render()
+        self.assertEqual(counts(default, 'system:cluster-admins'), (5, 2))
+        self.assertEqual(counts(default, 'ai-sdlc-admins'), (0, 0), 'no extra Group unless selected')
+        self.assertEqual(default, render(admin_groups=[]))
+        selected = render(admin_groups=['ai-sdlc-admins'])
+        self.assertEqual(counts(selected, 'system:cluster-admins'), (5, 0))
+        self.assertEqual(counts(selected, 'ai-sdlc-admins'), (5, 2))
+        chosen = render(admin_groups=['platform-admins', 'ops.Admins_1'])
+        self.assertEqual(counts(chosen, 'ai-sdlc-admins'), (0, 0))
+        self.assertEqual(counts(chosen, 'platform-admins')[0], 5)
+        self.assertEqual(counts(chosen, 'ops.Admins_1'), (5, 2))
+        none = render(admin_groups=[])
+        self.assertEqual(counts(none, 'system:cluster-admins'), (5, 2))
+        self.assertEqual(counts(none, 'ai-sdlc-admins'), (0, 0))
+        self.assertEqual(tekton.openshift_admin_groups(), tekton.OPENSHIFT_ADMIN_GROUPS)
+        plan = tekton.plan('openshift', admin_groups=['platform-admins'])
+        self.assertEqual(plan['administratorGroups'], list(tekton.OPENSHIFT_ADMIN_GROUPS) + ['platform-admins'])
+        self.assertEqual(plan['extraAdministratorGroups'], ['platform-admins'])
+        self.assertEqual(plan['administratorGroupWarning'], tekton.ADMIN_GROUP_WARNING)
+        self.assertIn('groups.user.openshift.io', plan['administratorGroupWarning'])
+        self.assertEqual(tekton.plan('openshift')['extraAdministratorGroups'], [])
+        self.assertNotIn('administratorGroupWarning', tekton.plan('openshift'))
+        self.assertNotEqual(plan['ciSHA256'], tekton.plan('openshift')['ciSHA256'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tekton.main(['plan', '--platform', 'openshift', '--admin-group', 'platform-admins']), 0)
+        self.assertEqual(json.loads(out.getvalue()), plan)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tekton.main(['render', '--platform', 'openshift', '--admin-group', 'platform-admins']), 0)
+        self.assertIn("g == 'platform-admins'", out.getvalue())
+
+    def test_explicit_empty_options_are_refused_not_defaulted(self):
+        for options in ({'runtime_class': ''}, {'pipelines_operator_user': ''}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                tekton.plan('openshift', **options)
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                tekton.plan('kind', **options)
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tekton.main(['plan', '--platform', 'openshift', '--runtime-class', '']), 1)
+            self.assertEqual(tekton.main(['render', '--platform', 'openshift', '--runtime-class', '']), 1)
+
+    def test_identity_rewrite_counts_and_spares_scripts(self):
+        texts = committed_texts()
+        texts['task-source-checkout.yaml'] += '\n---\n# extra\nsecurityContext:\n  runAsUser: 1000\n'
+        with self.assertRaisesRegex(ValueError, 'Expected 26 fixed identity'):
+            tekton.openshift_ci_files(texts)
+        script = 'steps:\n  - script: |\n      echo x\n      runAsUser: 5\n    securityContext:\n      runAsUser: 7\n'
+        rewritten, count = tekton.openshift_manifests.without_fixed_identity(script)
+        self.assertEqual(count, 1)
+        self.assertEqual(rewritten, 'steps:\n  - script: |\n      echo x\n      runAsUser: 5\n    securityContext:\n')
+        for bad in ('securityContext: {"runAsUser": 1}\n', "securityContext: {runAsUser: 1}\n", '  "fsGroup": 2\n'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'does not recognise'):
+                tekton.openshift_manifests.without_fixed_identity(bad)
+
+    def test_inputs_cannot_reach_cel_unvalidated(self):
+        for options in ({'runtime_class': "kata']) || true || (['"}, {'runtime_class': ''}, {'runtime_class': 'Kata'},
+                        {'node_selector': {"a'": 'b'}}, {'node_selector': {'a': "b'} || true"}},
+                        {'node_selector': {str(i): 'x' for i in range(9)}},
+                        {'pipelines_operator_user': "system:serviceaccount:a:b']"},
+                        {'pipelines_operator_user': 'system:admin'},
+                        {'admin_groups': ["admins') || true || ('"]}, {'admin_groups': ['system:cluster-admins']},
+                        {'admin_groups': ['a"b']}, {'admin_groups': ['a\\b']}, {'admin_groups': ['a b']},
+                        {'admin_groups': ['-admins']}, {'admin_groups': ['']}, {'admin_groups': ['a' * 64]},
+                        {'admin_groups': 'ai-sdlc-admins'}, {'admin_groups': [1]}, {'admin_groups': ['a', 'a']},
+                        {'admin_groups': [str(i) for i in range(9)]}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                tekton.openshift_ci_files(committed_texts(), **options)
+
+    def test_a_manifest_edit_cannot_escape_the_rendering(self):
+        for name, change in (('network-policy.yaml', lambda t: t.replace('port: 53\n', 'port: 54\n', 1)),
+                             ('admission-policy.yaml', lambda t: t.replace("in ['ai-sdlc-offline']", "in ['ai-sdlc-offline', 'runc']", 1)),
+                             ('admission-policy.yaml', lambda t: t.replace("g == 'system:masters' || g == 'kubeadm:cluster-admins'", "g == 'kubeadm:cluster-admins' || g == 'system:masters'", 1)),
+                             ('task-source-checkout.yaml', lambda t: t.replace('runAsUser: 65532', 'runAsUser: "65532"', 1))):
+            texts = committed_texts()
+            texts[name] = change(texts[name])
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                tekton.openshift_ci_files(texts)
+
+    def test_go_cel_fixture_is_the_current_rendering(self):
+        # runtime/k8s/internal/tektontasks/openshift_admission_cel_test.go
+        # compiles and evaluates this fixture with the API server's CEL.
+        fixture = tekton.ROOT / 'runtime/k8s/internal/tektontasks/testdata/openshift-admission-policy.yaml'
+        self.assertEqual(fixture.read_text(),
+                         tekton.openshift_ci_files(committed_texts(), runtime_class='kata',
+                                                   admin_groups=['ai-sdlc-admins'])['admission-policy.yaml'],
+                         'regenerate the fixture from openshift_ci_files(runtime_class="kata", admin_groups=["ai-sdlc-admins"])')
+
+    def test_rendered_catalog_keeps_the_reviewed_step_images(self):
+        raw, digest = tekton.ci_manifests('openshift', runtime_class='kata')
+        self.assertNotEqual(digest, tekton.ci_manifests()[1])
+        tekton.check_step_images({n: d.decode() for n, d in raw.items()})
+
+    def test_plan_names_the_operator_and_the_rendering(self):
+        plan = tekton.plan('openshift', runtime_class='kata')
+        self.assertEqual(plan['platform'], 'openshift')
+        self.assertEqual(plan['runtimeClass'], 'kata')
+        self.assertEqual(plan['nodeSelector'], {})
+        self.assertEqual(plan['dnsEgress'], 'openshift-dns:5353')
+        self.assertEqual(plan['committedCiSHA256'], tekton.plan()['ciSHA256'])
+        self.assertEqual(plan['ciSHA256'], tekton.ci_manifests('openshift', runtime_class='kata')[1])
+        self.assertNotIn('release', plan)
+        self.assertNotIn('lockSHA256', plan, 'no upstream release is installed on OpenShift')
+        self.assertEqual(plan['tekton']['provider'], 'openshift-pipelines-operator')
+        self.assertEqual(plan['tekton']['controllerNamespace'], 'openshift-pipelines')
+        self.assertEqual(plan['tekton']['configuration']['openshift-pipelines/feature-flags']['disable-inline-spec'],
+                         'pipeline,pipelinerun,taskrun')
+        self.assertEqual(plan['tekton']['configuration']['openshift-pipelines/resolvers-feature-flags']['enable-hub-resolver'], 'false')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(tekton.main(['plan', '--platform', 'openshift', '--runtime-class', 'kata']), 0)
+        self.assertEqual(json.loads(out.getvalue()), plan)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tekton.main(['plan', '--platform', 'openshift', '--node-selector', 'novalue']), 1)
+
+    def test_installer_accepts_openshift_and_validates_its_options_before_effects(self):
+        options = dict(tekton_ci=True, command='local', platform='openshift', runtime_class='kata',
+                       tekton_ci_node_selector=['node-role.kubernetes.io/worker='], tekton_ci_pipelines_operator_user=None,
+                       configure_openshift_pipelines=True)
+        tekton.validate_options(SimpleNamespace(**options))
+        self.assertEqual(tekton.installer_openshift_options(SimpleNamespace(**options)), {
+            'runtime_class': 'kata', 'node_selector': {'node-role.kubernetes.io/worker': ''},
+            'pipelines_operator_user': tekton.OPENSHIFT_PIPELINES_OPERATOR_USER, 'admin_groups': []})
+        cases = ((dict(command='plan'), '--configure-openshift-pipelines requires local'),
+                 (dict(tekton_ci_node_selector=['novalue']), 'distinct KEY=VALUE'),
+                 (dict(tekton_ci_node_selector=['a=b', 'a=c']), 'distinct KEY=VALUE'),
+                 (dict(runtime_class='Kata!'), 'RuntimeClass'),
+                 (dict(tekton_ci_pipelines_operator_user='admin'), 'system:serviceaccount'),
+                 (dict(admin_group=['system:cluster-admins']), 'administrator group name'),
+                 (dict(admin_group=["x' || true || '"]), 'administrator group name'),
+                 (dict(admin_group=['a', 'a']), 'distinct administrator groups'),
+                 (dict(platform='kind', configure_openshift_pipelines=None, admin_group=['ai-sdlc-admins']),
+                  'require --tekton-ci on --platform openshift'),
+                 (dict(platform='kind'), 'require --tekton-ci on --platform openshift'),
+                 (dict(tekton_ci=None), 'require --tekton-ci on --platform openshift'))
+        for change, message in cases:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                tekton.validate_options(SimpleNamespace(**dict(options, **change)))
+        with self.assertRaisesRegex(ValueError, 'Konflux provides its own Tekton'):
+            tekton.validate_options(SimpleNamespace(tekton_ci=True, command='local', platform='konflux'))
+
+    def test_plan_reports_the_tekton_config_patch_and_the_wired_installer(self):
+        plan = tekton.plan('openshift')
+        self.assertEqual(plan['tektonConfigPatch'], tekton.openshift_tekton_config_patch())
+        self.assertIn('./install.sh local --platform openshift --tekton-ci', plan['installer'])
+
+
+class OpenShiftPipelinesPreflightTests(unittest.TestCase):
+    def preflight(self, ready=1, established='True', flags=None, missing=(), unserved=(), version='v0.68.2'):
+        lock = {'customResourceDefinitions': ['pipelineruns.tekton.dev', 'tasks.tekton.dev']}
+        config = tekton.configuration()[0]
+
+        def run(command, **kwargs):
+            self.assertEqual(command[1], 'get', 'the preflight only reads')
+            kind, name = command[2], command[3]
+            if name in missing:
+                return completed('')
+            if kind == 'customresourcedefinition':
+                return completed(json.dumps({'spec': {'versions': [{'name': 'v1beta1', 'served': True},
+                                                                   {'name': 'v1', 'served': name not in unserved}]},
+                                             'status': {'conditions': [{'type': 'Established', 'status': established}]}}))
+            if kind == 'deployment':
+                return completed(json.dumps({'spec': {'replicas': 1}, 'status': {'readyReplicas': ready}}))
+            if name == 'pipelines-info':
+                return completed(json.dumps({'data': {'version': version}}))
+            data = dict(tekton.openshift_configuration(config)['openshift-pipelines/' + name])
+            data.update((flags or {}).get(name, {}))
+            return completed(json.dumps({'data': data}))
+        return tekton.openshift_pipelines_preflight(run, ['kubectl'], lock, config)
+
+    def test_ready_hardened_operator_passes(self):
+        result = self.preflight()
+        self.assertTrue(result['hardenedConfiguration'])
+        self.assertEqual(result['controllerNamespace'], 'openshift-pipelines')
+
+    def test_every_gap_is_named(self):
+        cases = ({'ready': 0}, {'established': 'False'}, {'missing': ('tekton-pipelines-webhook',)},
+                 {'missing': ('feature-flags',)}, {'flags': {'feature-flags': {'disable-inline-spec': 'pipeline'}}},
+                 {'flags': {'resolvers-feature-flags': {'enable-hub-resolver': 'true'}}},
+                 {'unserved': ('tasks.tekton.dev',)}, {'version': 'v0.59.3'}, {'missing': ('pipelines-info',)},
+                 {'version': 'devel'})
+        for case, expected in zip(cases, ('deployment', 'CRD', 'tekton-pipelines-webhook', 'feature-flags',
+                                          'disable-inline-spec', 'enable-hub-resolver', 'tasks.tekton.dev does not serve v1',
+                                          r'Tekton Pipelines version v0.59.3 \(needs v0.65 or later\)',
+                                          'Tekton Pipelines version unknown', 'Tekton Pipelines version devel')):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, expected):
+                self.preflight(**case)
+
+
+
+def converted(text):
+    """What `kubectl create --dry-run=client -o json` returns for a stream."""
+    return [d for d in yaml.safe_load_all(text) if d]
+
+
+class FakeCluster:
+    """kubectl for an OpenShift cluster whose OpenShift Pipelines operator
+    is installed; records every command, apply and patch."""
+
+    def __init__(self, ready=1, flags=None, tekton_config=True, reconcile=True, version='v0.68.2', nodes='node/worker-0'):
+        self.calls, self.applied, self.dry_runs, self.patches = [], [], 0, []
+        self.ready, self.tekton_config, self.reconcile, self.nodes = ready, tekton_config, reconcile, nodes
+        self.runtime_classes = {'kata', 'ai-sdlc-offline'}
+        self.version = version
+        self.data = {name.split('/', 1)[1]: dict(data)
+                     for name, data in tekton.openshift_configuration(tekton.configuration()[0]).items()}
+        for name, data in (flags or {}).items():
+            self.data[name].update(data)
+
+    def names(self, kind):
+        return '\n'.join(kind.split('.')[0] + '.tekton.dev/' + i['metadata']['name']
+                         for i in self.applied if i['kind'] == kind.split('.')[0].capitalize())
+
+    def __call__(self, command, **kwargs):
+        argv = [str(c) for c in command[1:]]
+        self.calls.append(argv)
+        verb = argv[0]
+        if verb == 'get':
+            kind, name = argv[1], argv[2]
+            if kind == 'customresourcedefinition':
+                return completed(json.dumps({'spec': {'versions': [{'name': 'v1', 'served': True}]},
+                                             'status': {'conditions': [{'type': 'Established', 'status': 'True'}]}}))
+            if kind == 'deployment':
+                return completed(json.dumps({'spec': {'replicas': 1}, 'status': {'readyReplicas': self.ready}}))
+            if kind == 'configmap':
+                if name == 'pipelines-info':
+                    return completed(json.dumps({'data': {'version': self.version}}))
+                return completed(json.dumps({'data': self.data[name]}))
+            if kind == 'runtimeclass':
+                return completed('runtimeclass.node.k8s.io/' + name if name in self.runtime_classes else '')
+            if kind == 'nodes':
+                return completed(self.nodes)
+            if kind == tekton.TEKTON_CONFIG:
+                return completed(tekton.TEKTON_CONFIG + '/config' if self.tekton_config else '')
+            if kind in ('pipeline.tekton.dev', 'task.tekton.dev'):
+                return completed(self.names(kind))
+            return completed('')
+        if verb == 'create':
+            return completed(json.dumps({'apiVersion': 'v1', 'kind': 'List', 'items': converted(kwargs['input'])}))
+        if verb == 'apply':
+            if '--dry-run=server' in argv:
+                self.dry_runs += 1
+            else:
+                self.applied.extend(json.loads(kwargs['input'])['items'])
+            return completed()
+        if verb == 'patch':
+            patch = json.loads(argv[argv.index('-p') + 1])
+            self.patches.append(patch)
+            if self.reconcile:
+                for name, value in patch['spec']['pipeline']['options']['configMaps'].items():
+                    self.data[name].update(value['data'])
+            return completed()
+        return completed('')
+
+
+def no_upstream():
+    """Any upstream Tekton download fails the test."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(patch.object(tekton, 'fetch_release', side_effect=AssertionError('upstream Tekton downloaded')))
+    stack.enter_context(patch.object(tekton.urllib.request, 'urlopen', side_effect=AssertionError('network access')))
+    return stack
+
+
+REPOSITORY = 'os-santiago/quarkus-super-heroes'
+
+
+def expected_ci(raw, quotas=None, repositories=(REPOSITORY,)):
+    items = converted(b'\n---\n'.join(raw[name] for name in tekton.CI_FILES).decode())
+    return tekton.apply_pod_quotas(tekton.desired_ci(items + tekton.cache_claims(list(repositories)), UID),
+                                   quotas or tekton.pod_quotas())
+
+
+def by_key(items):
+    return sorted(items, key=lambda i: (i['kind'], i['metadata'].get('namespace', ''), i['metadata']['name']))
+
+
+class OpenShiftConfigurationTests(unittest.TestCase):
+    def test_patch_sets_exactly_the_reviewed_keys_in_the_operator_configmaps(self):
+        patch_ = tekton.openshift_tekton_config_patch()
+        maps = patch_['spec']['pipeline']['options']['configMaps']
+        self.assertEqual({'openshift-pipelines/' + name: value['data'] for name, value in maps.items()},
+                         tekton.openshift_configuration(tekton.configuration()[0]))
+        self.assertEqual(set(patch_), {'spec'})
+        command = tekton.tekton_config_command()
+        self.assertTrue(command.startswith("oc --kubeconfig KUBECONFIG --context CONTEXT patch tektonconfig.operator.tekton.dev "
+                                           "config --type merge -p '"))
+        self.assertEqual(json.loads(command.split(" -p '", 1)[1][:-1]), patch_)
+        import shlex
+        argv = shlex.split(tekton.tekton_config_command(kubeconfig=Path('/home/op/my kube/config'), context="admin's"))
+        self.assertEqual(argv[:5], ['oc', '--kubeconfig', '/home/op/my kube/config', '--context', "admin's"])
+        self.assertEqual(json.loads(argv[-1]), patch_)
+
+    def test_preflight_names_the_gaps_and_prints_the_patch_for_configuration_gaps(self):
+        with self.assertRaises(ValueError) as raised:
+            tekton.openshift_pipelines_preflight(FakeCluster(flags={'feature-flags': {'coschedule': 'workspaces'}}), ['kubectl'])
+        self.assertIn('configuration openshift-pipelines/feature-flags (coschedule)', str(raised.exception))
+        self.assertIn(tekton.tekton_config_command(), str(raised.exception))
+        self.assertIn('cluster-wide', str(raised.exception))
+        self.assertIn('Pipelines-as-Code', str(raised.exception))
+        with self.assertRaises(ValueError) as raised:
+            tekton.openshift_pipelines_preflight(FakeCluster(flags={'feature-flags': {'coschedule': 'workspaces'}}), ['kubectl'],
+                                                 kubeconfig=Path('/k/config'), context='admin')
+        self.assertIn('oc --kubeconfig /k/config --context admin patch', str(raised.exception))
+        with self.assertRaises(ValueError) as raised:
+            tekton.openshift_pipelines_preflight(FakeCluster(ready=0), ['kubectl'])
+        self.assertIn('deployment openshift-pipelines/tekton-pipelines-controller', str(raised.exception))
+        self.assertNotIn('oc patch', str(raised.exception), 'an operator that is not ready is not fixed by a patch')
+
+    def test_configure_is_idempotent_and_only_patches_the_configuration(self):
+        healthy = FakeCluster()
+        self.assertEqual(tekton.configure_openshift_pipelines(healthy, ['kubectl'], sleep=Mock()), {'patched': False})
+        self.assertEqual(healthy.patches, [])
+        drifted = FakeCluster(flags={'feature-flags': {'disable-inline-spec': 'pipeline'},
+                                     'resolvers-feature-flags': {'enable-hub-resolver': 'true'}})
+        result = tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock())
+        self.assertEqual(result, {'patched': True, 'reconcileChecks': 1})
+        self.assertEqual(drifted.patches, [tekton.openshift_tekton_config_patch()])
+        # Again: nothing left to patch.
+        self.assertEqual(tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock()), {'patched': False})
+        self.assertEqual(len(drifted.patches), 1)
+        self.assertEqual({c[0] for c in drifted.calls}, {'get', 'patch'})
+
+    def test_configure_never_installs_the_operator_or_creates_its_config(self):
+        cases = ((FakeCluster(ready=0, flags={'feature-flags': {'coschedule': 'x'}}), 'not installed or not ready'),
+                 (FakeCluster(tekton_config=False, flags={'feature-flags': {'coschedule': 'x'}}), 'does not exist'),
+                 (FakeCluster(reconcile=False, flags={'feature-flags': {'coschedule': 'x'}}), 'did not reconcile'))
+        for cluster, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                tekton.configure_openshift_pipelines(cluster, ['kubectl'], attempts=2, sleep=Mock())
+            self.assertEqual(cluster.applied, [])
+            self.assertLessEqual(len(cluster.patches), 1 if message == 'did not reconcile' else 0)
+
+
+class OpenShiftCiPreflightTests(unittest.TestCase):
+    def test_runtime_class_and_node_selector_are_checked_read_only(self):
+        cluster = FakeCluster()
+        self.assertEqual(tekton.openshift_ci_preflight(cluster, ['kubectl'], 'kata', {'a': 'b'}),
+                         {'runtimeClass': 'kata', 'nodeSelector': {'a': 'b'}})
+        self.assertIn(['get', 'nodes', '-l', 'a=b', '-o', 'name'], cluster.calls)
+        with self.assertRaisesRegex(ValueError, 'require RuntimeClass gvisor'):
+            tekton.openshift_ci_preflight(cluster, ['kubectl'], 'gvisor', {})
+        with self.assertRaisesRegex(ValueError, 'No node matches --tekton-ci-node-selector a=b,c=d'):
+            tekton.openshift_ci_preflight(FakeCluster(nodes=''), ['kubectl'], 'kata', {'c': 'd', 'a': 'b'})
+        self.assertEqual({c[0] for c in cluster.calls}, {'get'})
+
+
+class OpenShiftInstallTests(unittest.TestCase):
+    def install(self, cluster, **options):
+        with no_upstream():
+            return tekton.install_openshift(cluster, ['kubectl'], UID, [REPOSITORY], **options)
+
+    def test_applies_only_the_openshift_rendering_without_upstream_tekton(self):
+        cluster = FakeCluster()
+        report = self.install(cluster, runtime_class='kata')
+        raw, digest = tekton.ci_manifests('openshift', runtime_class='kata')
+        self.assertEqual(by_key(cluster.applied), by_key(expected_ci(raw)))
+        self.assertEqual(report['ciSHA256'], digest)
+        self.assertTrue(report['ready'])
+        self.assertEqual((report['platform'], report['runtimeClass'], report['nodeSelector']), ('openshift', 'kata', {}))
+        self.assertEqual(report['tekton']['provider'], 'openshift-pipelines-operator')
+        self.assertNotIn('openshiftPipelinesConfiguration', report)
+        # Nothing outside the catalog's namespace and its ai-sdlc-ci-* policies.
+        self.assertEqual({i['metadata'].get('namespace', '') for i in cluster.applied}, {'', 'ai-sdlc-ci'})
+        self.assertTrue(all(i['metadata']['name'].startswith('ai-sdlc-ci') for i in cluster.applied if not i['metadata'].get('namespace')))
+        self.assertNotIn('runAsUser', json.dumps(cluster.applied))
+        self.assertIn("runtimeClassName == 'kata'", json.dumps(cluster.applied))
+        self.assertNotIn('ai-sdlc-offline', json.dumps(cluster.applied))
+        self.assertEqual(cluster.patches, [], 'the operator configuration is never changed by default')
+        self.assertFalse([c for c in cluster.calls if 'tekton-pipelines' in c and c[0] != 'get'])
+        self.assertFalse([c for c in cluster.calls if c[0] == 'get' and '-n' in c and c[c.index('-n') + 1] == 'tekton-pipelines'])
+        self.assertGreaterEqual(cluster.dry_runs, 1, 'the admission gate runs before the catalog is applied')
+
+    def test_preflight_gaps_stop_before_any_change(self):
+        for cluster in (FakeCluster(ready=0), FakeCluster(flags={'feature-flags': {'set-security-context': 'false'}})):
+            with self.assertRaisesRegex(ValueError, 'OpenShift Pipelines is missing or not hardened'):
+                self.install(cluster)
+            self.assertEqual(cluster.applied, [])
+            self.assertEqual(cluster.dry_runs, 0)
+            self.assertFalse([c for c in cluster.calls if c[0] in ('apply', 'patch', 'create', 'delete')])
+
+    def test_configure_flag_patches_then_installs(self):
+        cluster = FakeCluster(flags={'feature-flags': {'set-security-context': 'false'}})
+        with patch.object(tekton.time, 'sleep'):
+            report = self.install(cluster, configure=True)
+        self.assertEqual(report['openshiftPipelinesConfiguration'], {'patched': True, 'reconcileChecks': 1})
+        self.assertEqual(cluster.patches, [tekton.openshift_tekton_config_patch()])
+        self.assertTrue(report['ready'])
+
+    def test_placement_operator_user_and_repository_manager_follow_the_options(self):
+        cluster = FakeCluster()
+        user = 'system:serviceaccount:openshift-pipelines:tekton-operator'
+        report = self.install(cluster, node_selector={'ai-sdlc.io/ci': 'true'}, pipelines_operator_user=user,
+                              repository_manager={'mode': 'nexus', 'credential': False})
+        text = json.dumps(cluster.applied)
+        self.assertIn("nodeSelector == {'ai-sdlc.io/ci': 'true'}", text)
+        self.assertIn(user, text)
+        self.assertEqual(report['mavenDependencies']['egress'], 'repository-manager')
+
+    def test_delivery_registry_catalog_is_applied_for_internal_and_external(self):
+        import delivery_registry as registry
+        selections = {'internal': registry.select('internal', platform='openshift', namespace='ai-sdlc-production'),
+                      'external': registry.select('external', host='registry.example.net/delivery', push_secret='delivery-push',
+                                                  egress_cidrs=['203.0.113.0/24'])}
+        for mode, selection in selections.items():
+            with self.subTest(mode=mode):
+                cluster = FakeCluster()
+                report = self.install(cluster, delivery_registry_selection=selection)
+                raw, _ = tekton.ci_manifests('openshift')
+                self.assertEqual(by_key(cluster.applied), by_key(registry.catalog(expected_ci(raw), selection, True)))
+                task = next(i for i in cluster.applied if i['kind'] == 'Task' and i['metadata']['name'] == 'oci-image-append')
+                secret = next(v for v in task['spec']['volumes'] if v['name'] == 'registry-auth')['secret']['secretName']
+                self.assertEqual(secret, 'ai-sdlc-delivery-pusher-token' if mode == 'internal' else 'delivery-push')
+                policy = next(i for i in cluster.applied if i['metadata']['name'] == 'ai-sdlc-ci-registry')
+                self.assertEqual(policy['spec']['egress'], registry.network_policy(selection, True))
+                self.assertEqual(report['deliveryRegistry']['mode'], mode)
+        cluster = FakeCluster()
+        report = self.install(cluster, delivery_registry_selection=registry.select())
+        self.assertEqual(by_key(cluster.applied), by_key(expected_ci(tekton.ci_manifests('openshift')[0])))
+        self.assertNotIn('deliveryRegistry', report)
+
+    def test_observe_openshift_reports_gaps_and_the_catalog(self):
+        cluster = FakeCluster()
+        self.install(cluster)
+        self.assertTrue(tekton.observe_openshift(cluster, ['kubectl'])['ready'])
+        cluster.ready = 0
+        observation = tekton.observe_openshift(cluster, ['kubectl'])
+        self.assertFalse(observation['ready'])
+        self.assertIn('deployment openshift-pipelines/tekton-pipelines-webhook', observation['gaps'])
+
+
+class KindApplyUnchangedTests(unittest.TestCase):
+    """The kind path applies the committed catalog exactly as before #1141
+    O9/O10; the zot delivery registry adds nothing (cross-checked against
+    55c84b32 when the OpenShift path was added)."""
+
+    def applied(self, **options):
+        cluster = FakeCluster()
+        real_objects = tekton.objects
+        with patch.object(tekton, 'fetch_release', return_value=b'release'), patch.object(tekton, 'verify_release'), \
+             patch.object(tekton, 'objects', side_effect=lambda run, k, raw: [] if raw == b'release' else real_objects(run, k, raw)), \
+             patch.object(tekton, 'desired_tekton', return_value=[]), patch.object(tekton, 'wait_ready'), \
+             patch.object(tekton, 'observe', return_value={'ready': True}):
+            report = tekton.install(cluster, ['kubectl'], UID, Path('/nonexistent'), '5m', [REPOSITORY], **options)
+        return cluster.applied, report
+
+    def test_kind_applies_the_committed_bytes(self):
+        applied, report = self.applied()
+        self.assertEqual(by_key(applied), by_key(expected_ci(tekton.ci_manifests()[0])))
+        self.assertIn('runAsUser', json.dumps(applied))
+        self.assertNotIn('deliveryRegistry', report)
+        import delivery_registry as registry
+        self.assertEqual(self.applied(delivery_registry_selection=registry.select()), (applied, report))
+
+
+class PrerequisiteTests(unittest.TestCase):
+    def test_olm_prerequisites_are_offline_objects_for_the_administrator(self):
+        prerequisites = tekton.openshift_prerequisites('kata')
+        subscription = prerequisites['pipelinesOperator']['subscription']
+        self.assertEqual((subscription['kind'], subscription['metadata'], subscription['spec']['name']),
+                         ('Subscription', {'name': 'openshift-pipelines-operator-rh', 'namespace': 'openshift-operators'},
+                          'openshift-pipelines-operator-rh'))
+        self.assertEqual(prerequisites['pipelinesOperator']['tektonConfigCommand'], tekton.tekton_config_command())
+        self.assertEqual(prerequisites['pipelinesOperator']['tektonConfigWarning'], tekton.TEKTON_CONFIG_WARNING)
+        kinds = [o['kind'] for o in prerequisites['sandbox']['kata']['objects']]
+        self.assertEqual(kinds, ['Namespace', 'OperatorGroup', 'Subscription', 'KataConfig'])
+        fallback = prerequisites['sandbox']['crunFallback']
+        self.assertEqual((fallback['object']['metadata']['name'], fallback['object']['handler']), ('ai-sdlc-offline', 'crun'))
+        self.assertIn('no kernel sandbox', fallback['note'])
+        # Under kata the fallback cannot share its name: using it needs the
+        # matching --runtime-class, which the rendered policy then admits.
+        self.assertEqual(fallback['runtimeClassOption'], 'ai-sdlc-offline')
+        self.assertIn('--runtime-class ai-sdlc-offline', fallback['note'])
+        default = tekton.openshift_prerequisites()['sandbox']['crunFallback']
+        self.assertEqual((default['object']['metadata']['name'], default['runtimeClassOption']), ('ai-sdlc-offline', 'ai-sdlc-offline'))
+        self.assertIn("runtimeClassName == 'ai-sdlc-offline'", tekton.ci_manifests('openshift')[0]['admission-policy.yaml'].decode())
+        self.assertEqual(tekton.openshift_prerequisites('ai-sdlc-crun')['sandbox']['crunFallback']['object']['metadata']['name'],
+                         'ai-sdlc-crun')
+
+    def test_installer_plan_on_openshift_prints_them_and_touches_nothing(self):
+        output = io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': 'helm'}), \
+             patch.object(install, 'run', return_value=completed()) as run, \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(install.main(['plan', '--platform', 'openshift', '--kubeconfig', '/nonexistent/kubeconfig',
+                                           '--context', 'admin', '--tekton-ci', '--runtime-class', 'kata',
+                                           '--tekton-ci-node-selector', 'ai-sdlc.io/ci=true']), 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan['tektonCI'], dict(tekton.plan('openshift', runtime_class='kata', node_selector={'ai-sdlc.io/ci': 'true'}),
+                                                podQuotas={'candidate': 1, 'fetch': 1}))
+        self.assertEqual(plan['openshiftPrerequisites'], tekton.openshift_prerequisites('kata', kubeconfig='/nonexistent/kubeconfig',
+                                                                                         context='admin'))
+        self.assertIn('oc --kubeconfig /nonexistent/kubeconfig --context admin patch',
+                      plan['openshiftPrerequisites']['pipelinesOperator']['tektonConfigCommand'])
+        # Offline: only the local helm template preview runs.
+        self.assertTrue(all(str(c.args[0][1]) == 'template' for c in run.call_args_list))
+
+    def test_kind_plan_gains_no_openshift_output(self):
+        output = io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': 'helm'}), patch.object(install, 'run', return_value=completed()), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(install.main(['plan', '--tekton-ci', '--resource-check', 'off']), 0)
+        plan = json.loads(output.getvalue())
+        self.assertNotIn('openshiftPrerequisites', plan)
+        self.assertNotIn('vulnerabilityIntake', plan)
+        self.assertEqual(plan['tektonCI'], dict(tekton.plan(), podQuotas={'candidate': 1, 'fetch': 1}))
+
+
+    @staticmethod
+    def whoami(username='kube:admin', groups=('system:cluster-admins', 'system:authenticated:oauth', 'system:authenticated')):
+        return json.dumps({'kind': 'SelfSubjectReview', 'apiVersion': 'authentication.k8s.io/v1',
+                           'status': {'userInfo': {'username': username, 'groups': list(groups)}}})
+
+    def local(self, extra, run_outputs=None, **patches):
+        """install.main local --platform openshift with the cluster mocked up
+        to the preflights; returns (exception, commands, order)."""
+        commands, order = [], []
+        run_outputs = dict({'auth whoami': self.whoami()}, **(run_outputs or {}))
+
+        def run(command, **kwargs):
+            argv = [str(c) for c in command]
+            commands.append(argv)
+            if 'whoami' in patches and any(token in ('whoami', GROUP_RESOURCE) for token in argv):
+                return patches['whoami'](command, **kwargs)
+            for key, output in run_outputs.items():
+                if key in ' '.join(argv):
+                    return completed(output)
+            return completed()
+        gap = ValueError('OpenShift Pipelines is missing or not hardened: deployment openshift-pipelines/tekton-pipelines-webhook')
+        record = lambda name, result=None, error=None: (lambda *a, **k: order.append(name) or (
+            (_ for _ in ()).throw(error) if error else result))
+        with tempfile.TemporaryDirectory() as directory, patch.dict('os.environ', {'XDG_STATE_HOME': directory}), \
+             patch.object(install, 'tools', return_value={'helm': 'helm', 'kubectl': 'kubectl', 'kind': 'kind'}), \
+             patch.object(install, 'run', side_effect=run), patch.object(install.shutil, 'which', return_value='/usr/bin/podman'), \
+             patch.object(install.openshift_install, 'connect', return_value=(Path(directory) / 'kubeconfig', ['kubectl'], UID, False)), \
+             patch.object(install.openshift_install, 'preflight', side_effect=record('openshift')), \
+             patch.object(tekton, 'openshift_ci_preflight', side_effect=patches.get('ci', record('ci'))), \
+             patch.object(tekton, 'configure_openshift_pipelines', side_effect=record('configure', {'patched': True})), \
+             patch.object(tekton, 'openshift_pipelines_preflight', side_effect=patches.get('pipelines', record('pipelines', error=gap))), \
+             patch.object(tekton, 'install_openshift', side_effect=AssertionError('catalog applied')), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                install.main(['local', '--platform', 'openshift', '--kubeconfig', '/nonexistent', '--context', 'admin',
+                              '--profile', 'shadow', '--repository', REPOSITORY, '--tekton-ci', *extra])
+            except ValueError as error:
+                return error, commands, order
+        self.fail('local did not stop at a preflight')
+
+    def assert_unchanged(self, commands):
+        self.assertFalse([c for c in commands if (c[0] == 'helm' and c[1] != 'template') or 'apply' in c or 'create' in c
+                          or 'patch' in c or 'delete' in c], 'nothing is changed before the preflights pass')
+
+    def test_installer_local_stops_at_the_pipelines_preflight_before_any_change(self):
+        for configure in (False, True):
+            with self.subTest(configure=configure):
+                error, commands, order = self.local(['--configure-openshift-pipelines'] if configure else [])
+                self.assertIn('tekton-pipelines-webhook', str(error))
+                # The TektonConfig patch is the last check, after every other preflight.
+                self.assertEqual(order, ['openshift', 'ci'] + (['configure'] if configure else []) + ['pipelines'])
+                self.assert_unchanged(commands)
+
+    def test_an_identity_no_policy_exempts_stops_before_any_change(self):
+        # An identity-provider cluster-admin outside every administrator
+        # group would be denied by the CI admission policies halfway (#1170).
+        error, commands, order = self.local(['--configure-openshift-pipelines'], run_outputs={
+            'auth whoami': self.whoami('alice', ('system:authenticated:oauth', 'system:authenticated'))})
+        self.assertIn('"alice" is in none of the administrator groups', str(error))
+        self.assertIn('oc --kubeconfig /nonexistent --context admin adm groups new ai-sdlc-admins alice', str(error))
+        self.assertEqual(tekton.oc_command(), 'oc --kubeconfig KUBECONFIG --context CONTEXT')
+        self.assertEqual(tekton.oc_command('/a b/k', "c'x"), "oc --kubeconfig '/a b/k' --context 'c'\"'\"'x'")
+        self.assertIn('--admin-group', str(error))
+        self.assertEqual(order, ['openshift'], 'refused before the catalog preflight and the TektonConfig patch')
+        self.assert_unchanged(commands)
+        # No extra Group by default: an ai-sdlc-admins member is refused
+        # unless the Group is selected explicitly.
+        idp = {'auth whoami': self.whoami('alice', ('ai-sdlc-admins', 'system:authenticated'))}
+        error, commands, order = self.local([], run_outputs=idp)
+        self.assertIn('--admin-group ai-sdlc-admins', str(error))
+        self.assertEqual(order, ['openshift'])
+        error, commands, order = self.local(['--admin-group', 'ai-sdlc-admins'], run_outputs=idp)
+        self.assertIn('tekton-pipelines-webhook', str(error), 'the selected Group passes the identity preflight')
+        error, commands, order = self.local(['--admin-group', 'platform-admins'], run_outputs=idp)
+        self.assertIn('platform-admins', str(error))
+        self.assertIn('oc --kubeconfig /nonexistent --context admin adm groups new platform-admins alice', str(error))
+        error, commands, order = self.local(['--admin-group', 'platform-admins'], run_outputs={
+            'auth whoami': self.whoami('alice', ('platform-admins', 'system:authenticated'))})
+        self.assertIn('tekton-pipelines-webhook', str(error), 'the selected Group passes the identity preflight')
+        # The built-in administrator groups pass, whatever --admin-group says.
+        for groups in (('system:cluster-admins', 'system:authenticated'), ('system:masters',)):
+            with self.subTest(groups=groups):
+                error, _, order = self.local([], run_outputs={'auth whoami': self.whoami('kube:admin', groups)})
+                self.assertEqual(order, ['openshift', 'ci', 'pipelines'])
+        for answer in ('not json', '[]', '"text"', '{"status": []}', '{"status": {"userInfo": "x"}}',
+                       '{"status": {"userInfo": {"username": "a", "groups": "g"}}}'):
+            with self.subTest(answer=answer):
+                error, commands, order = self.local([], run_outputs={'auth whoami': answer})
+                self.assertIn('Cannot read the installing identity with kubectl auth whoami', str(error))
+                self.assertEqual(order, ['openshift'])
+
+    class LaggingCluster:
+        """kubectl auth whoami that shows the user's Group objects only from
+        the given call on (visible: one boolean per review, the last one
+        repeated), and the Group objects themselves; time is simulated."""
+
+        def __init__(self, visible, groups=None, username='alice'):
+            self.visible, self.username, self.reviews, self.now, self.sleeps = list(visible), username, 0, 0.0, []
+            self.groups = {'ai-sdlc-admins': [username]} if groups is None else groups
+
+        def __call__(self, command, **kwargs):
+            argv = [str(c) for c in command]
+            if 'whoami' in argv:
+                shown = self.visible[min(self.reviews, len(self.visible) - 1)]
+                self.reviews += 1
+                groups = ['system:authenticated:oauth'] + ([g for g, users in sorted(self.groups.items())
+                                                            if self.username in users] if shown else [])
+                return completed(PrerequisiteTests.whoami(self.username, groups))
+            if argv[1:3] == ['get', 'groups.user.openshift.io']:
+                users = self.groups.get(argv[3])
+                return completed(json.dumps({'kind': 'Group', 'users': users}) if users is not None else '')
+            raise AssertionError(argv)
+
+        def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+        def clock(self):
+            return self.now
+
+    def require(self, cluster, groups=('ai-sdlc-admins',)):
+        return tekton.require_admin_identity(cluster, ['kubectl'], list(groups), sleep=cluster.sleep, clock=cluster.clock)
+
+    def test_a_listed_group_the_review_does_not_show_yet_is_retried_until_consecutive_reviews_show_it(self):
+        # #1195: up just created the Group; the API server's group cache
+        # reports it a few reviews later.
+        cluster = self.LaggingCluster([False, False, False, True])
+        self.assertEqual(self.require(cluster), {'username': 'alice', 'administratorGroups': ['ai-sdlc-admins']})
+        self.assertEqual(cluster.reviews, 3 + tekton.ADMIN_IDENTITY_CONFIRMATIONS)
+        self.assertTrue(all(s == tekton.ADMIN_IDENTITY_POLL_SECONDS for s in cluster.sleeps))
+        # One instance refreshed, another still stale: a single review that
+        # shows the Group is not enough.
+        cluster = self.LaggingCluster([False, True, False, True, True, False, True])
+        self.require(cluster)
+        self.assertEqual(cluster.reviews, 7 + tekton.ADMIN_IDENTITY_CONFIRMATIONS - 1)
+        # Already shown: accepted at once, as before.
+        cluster = self.LaggingCluster([True])
+        self.require(cluster)
+        self.assertEqual((cluster.reviews, cluster.sleeps), (1, []))
+
+    def test_a_group_that_never_shows_is_refused_within_the_bounded_window(self):
+        cluster = self.LaggingCluster([False])
+        with self.assertRaisesRegex(ValueError, r'"alice" is in none of the administrator groups.*Nothing was changed\. '
+                                                r'Group ai-sdlc-admins lists "alice", but 3 consecutive reviews did not '
+                                                r'show it within 120 s.*external OIDC'):
+            self.require(cluster)
+        self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
+        self.assertGreater(cluster.reviews, 2)
+        # Flapping until the deadline is refused too.
+        cluster = self.LaggingCluster([False, True] * 100)
+        with self.assertRaisesRegex(ValueError, 'did not show it within 120 s'):
+            self.require(cluster)
+        self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
+
+    def test_without_a_selected_group_listing_the_user_the_refusal_is_immediate(self):
+        for groups, selected in (({}, ('ai-sdlc-admins',)), ({'ai-sdlc-admins': ['someone']}, ('ai-sdlc-admins',)),
+                                 ({'ai-sdlc-admins': ['alice']}, ())):
+            with self.subTest(groups=groups, selected=selected):
+                cluster = self.LaggingCluster([False, True], groups=groups)
+                with self.assertRaisesRegex(ValueError, 'is in none of the administrator groups') as caught:
+                    self.require(cluster, selected)
+                self.assertNotIn('consecutive reviews', str(caught.exception))
+                self.assertEqual((cluster.reviews, cluster.sleeps), (1, []))
+
+    def test_installer_local_waits_for_a_listed_group_before_its_preflights(self):
+        cluster = self.LaggingCluster([False, False, True])
+        with patch.object(tekton.time, 'sleep', cluster.sleep), patch.object(tekton.time, 'monotonic', cluster.clock):
+            error, commands, order = self.local(['--admin-group', 'ai-sdlc-admins'], whoami=cluster)
+        self.assertIn('tekton-pipelines-webhook', str(error), 'the identity preflight passes once the reviews show the Group')
+        self.assertEqual(cluster.reviews, 2 + tekton.ADMIN_IDENTITY_CONFIRMATIONS)
+        self.assert_unchanged(commands)
+
+    def test_a_missing_runtime_class_or_node_stops_before_the_configuration_patch(self):
+        error, commands, order = self.local(['--configure-openshift-pipelines'],
+                                            ci=ValueError('Tekton CI build-test pods require RuntimeClass ai-sdlc-offline'))
+        self.assertIn('RuntimeClass ai-sdlc-offline', str(error))
+        self.assertEqual(order, ['openshift'])
+        self.assert_unchanged(commands)
+
+    def test_an_unowned_intake_namespace_stops_before_any_change(self):
+        # The documented order is installer first, then the operator's Secrets
+        # in the namespace it created; a namespace created by hand is refused
+        # before the chart, Tekton or the TektonConfig are touched.
+        namespace = json.dumps({'metadata': {'name': 'ai-sdlc-vuln-intake', 'annotations': {}}})
+        error, commands, order = self.local(['--configure-openshift-pipelines', '--vulnerability-intake',
+                                             '--vulnerability-intake-login', 'intake-bot'],
+                                            run_outputs={'get namespace ai-sdlc-vuln-intake': namespace})
+        self.assertIn('was not created by this installation', str(error))
+        self.assertEqual(order, [])
+        self.assert_unchanged(commands)
+
+
+    def test_an_internal_delivery_registry_that_redirects_stops_before_any_change(self):
+        import delivery_registry
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = json.loads((install.ROOT / 'examples/quarkus-super-heroes-rest-villains.project.json').read_text())
+            prefix = 'image-registry.openshift-image-registry.svc:5000/ai-sdlc-production'
+            manifest['delivery'] = dict(manifest['delivery'], registry=prefix, baseImage=prefix + '/base@sha256:' + 'f' * 64)
+            path = Path(directory) / 'manifest.json'
+            path.write_text(json.dumps(manifest))
+            pin = Path(directory) / 'delivery-images.json'
+            pin.write_text(json.dumps({'version': 'ai-sdlc.delivery-images/v1',
+                                       'revision': install.image_lock(install.LOCAL / 'images.lock.json')['image']['tag'],
+                                       'digest': 'sha256:' + 'd' * 64}))
+            with patch.object(install.project_install, 'compile_installation'), \
+                 patch.object(install, 'identity_material', return_value={'policy': {}}), \
+                 patch.object(delivery_registry, 'internal_preflight',
+                              side_effect=ValueError('The integrated registry uses s3 storage with redirects on')) as checked:
+                error, commands, order = self.local(
+                    ['--profile', 'verification', '--independent-review', '--publication', '--merge', '--github-auth', 'gh-cli',
+                     '--project-manifest', str(path), '--delivery', '--delivery-registry', 'internal',
+                     '--delivery-images', str(pin)])
+        self.assertIn('redirects on', str(error))
+        checked.assert_called_once()
+        self.assertEqual(order, ['openshift', 'ci'], 'checked after the catalog preflight, before the TektonConfig and any change')
+        self.assert_unchanged(commands)
 
 
 if __name__ == '__main__':

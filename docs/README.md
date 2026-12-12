@@ -2,6 +2,16 @@
 
 Start here:
 
+- **[Quickstart in one command](quickstart.md)**: the primary way to try
+  AI-SDLC. A pinned, verified one-line bootstrap (`get.sh`), then
+  `./install.sh quickstart` checks the host, writes a reviewed configuration,
+  plans, installs, records the merge rule ID and prints the next steps;
+  `./install.sh console` and `./install.sh uninstall` reach and remove an
+  installation. With prerequisites, prompts, estimated timings and
+  troubleshooting.
+- [Sample target](sample-target.md): `./install.sh sample-target` copies a
+  small sample repository with its manifest and label, and
+  `./install.sh first-issue` prints (or with `--yes` files) a ready first issue.
 - [Strategic principles](architecture/strategic-principles.md): the five
   architectural commitments every component and change is judged against, and
   the [principles audit and development plan](architecture/principles-audit-2026-11-24.md).
@@ -17,12 +27,24 @@ Start here:
   fresh per-run repositories and clusters and writes the joined report, from
   one configuration file.
 - [Runtime upgrades and installation details](operations/runtime-upgrades.md).
+- [Quickstart timed run](operations/quickstart-timed-run.md): the A14
+  checklist for timing the quickstart on a clean machine (not yet run).
+- [Expose the local model service to a remote cluster](operations/remote-model-bridge.md):
+  publish the agent-CLI model service on a public HTTPS name for a remote
+  (OpenShift) cluster, with router, firewall, CGNAT, rotation and teardown steps.
 - [Installation doctor](operations/doctor.md): `./install.sh doctor`, a
   read-only JSON health report of a local installation with stable reason codes.
+- [Local evaluation troubleshooting](operations/local-evaluation-troubleshooting.md):
+  a kind cluster that lost egress after a firewall or VPN change, how the doctor
+  detects it and how to restore it.
+- [Intake backoff](operations/intake-backoff.md): why an incomplete intake scan
+  waits before the next one, the named failure steps, and the audited
+  `reset-backoff`.
 - [Runtime metrics](operations/metrics.md): queue depth, safe stops, model
   calls and deliveries, and how to scrape them.
 - [Try it](try-it.md) ([detailed](try-it-detailed.md)): label one issue and
-  watch it become a merged pull request in the flow console.
+  watch it become a merged pull request in the flow console. The detailed
+  guide also keeps the manual, multi-step installation (advanced).
 - [Dependency proxy and cache](operations/dependency-cache.md): the in-cluster
   Maven and npm proxy, proxy-only dependency tasks and the read-only cache
   offline verification mounts.
@@ -35,6 +57,9 @@ Start here:
   autonomous flow, derived from the journal, and its event contract.
 - [Database backup and restore](operations/backup-and-restore.md): the
   opt-in scheduled backup, checking a backup, and restoring it.
+- [Storage classes](operations/storage.md): every claim the platform creates,
+  selecting its class (`--storage-class`, `--shared-storage-class`), and the
+  scheduling consequences without ReadWriteMany storage.
 - [Large repositories](operations/large-repositories.md): the workspace size
   bounds, where a repository's size matters, and its memory and storage cost.
 - [Tekton CI](operations/tekton-ci.md): opt-in, pinned Tekton Pipelines and a

@@ -230,6 +230,9 @@ func DiagnosticStage(err error) string {
 	if detail, ok := strings.CutPrefix(stopped.Stage, "export-"); ok && podtransport.KnownExportStep(detail) {
 		return stopped.Stage
 	}
+	if detail, ok := strings.CutPrefix(stopped.Stage, "source-"); ok && podtransport.KnownImportStep(detail) {
+		return stopped.Stage
+	}
 	// A refused capture names its reason; an unchanged repair tree is
 	// repair-no-change above, never capture-repair-unchanged-tree.
 	if detail, ok := strings.CutPrefix(stopped.Stage, "capture-"); ok && candidate.KnownCaptureRefusal(detail) && detail != candidate.RefusalRepairUnchangedTree {
@@ -332,10 +335,17 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 		return record, ControllerError{stage}
 	}
 	stage = "source"
+	// RunEffect returns ErrAuthority for any operation error, so the import's
+	// own named step is kept from inside the operation, for example
+	// source-helper-upgrade when the exec upgrade was refused (#1168).
+	var importErr error
 	if err = l.RunEffect(ctx, stage, func(ctx context.Context, in EffectInput) (store.LifecycleResult, error) {
-		e := session.ImportSource(ctx, in.Source)
-		return store.LifecycleResult{UID: in.PodUID, Digest: workspacebundle.Digest(in.Source), Bytes: len(in.Source)}, e
+		importErr = session.ImportSource(ctx, in.Source)
+		return store.LifecycleResult{UID: in.PodUID, Digest: workspacebundle.Digest(in.Source), Bytes: len(in.Source)}, importErr
 	}); err != nil {
+		if step := podtransport.ImportStep(importErr); podtransport.KnownImportStep(step) {
+			stage = "source-" + step
+		}
 		return record, ControllerError{stage}
 	}
 	stage = "model"

@@ -182,11 +182,14 @@ archive_complete() {
 
 # --- One backup or restore at a time on this volume. ---
 # concurrencyPolicy: Forbid does not cover a Job created by hand from the
-# CronJob. The owner records its own deadline (start + its Job's
-# activeDeadlineSeconds) in the lock. No run outlives its deadline, so a lock
-# past its deadline plus a margin was left by a killed run. A lock without a
-# readable deadline (written by an older script, or a run killed right after
-# mkdir) is reclaimed only after a conservative day.
+# CronJob. The owner's token carries its own deadline (start + its Job's
+# activeDeadlineSeconds), so the deadline is in the lock from the moment the
+# run owns it: no kill can leave an owned lock without one. No run outlives
+# its deadline, so a lock past its deadline plus a margin was left by a
+# killed run. Older scripts wrote the deadline to a separate deadline file,
+# which is still read. A lock without a readable deadline (from an even older
+# script, or a run killed between mkdir and its claim) is reclaimed only
+# after a conservative day.
 #
 # Reclaiming is serialised with flock(1) on a separate file, held only while
 # the lock is checked and replaced: two runs that find the same stale lock
@@ -197,11 +200,66 @@ archive_complete() {
 # with POSIX locks, which need a writable descriptor for an exclusive lock),
 # and read-only otherwise, so a run with another UID in the volume's group
 # can still reclaim on local storage.
+#
+# mkdir alone does not make a run the owner: some mkdir implementations
+# (uutils coreutils, the default on Ubuntu 26.04) report success to every
+# run that races to create the same directory. The owner is the one run
+# whose token file is then hard-linked as the lock's owner file. link(2) is
+# atomic and fails if the name exists, also on NFS, and the token is written
+# outside the lock first, so a full volume fails that write, visibly,
+# before the lock is touched. The volume must support hard links: on one
+# that does not (SMB/CIFS, some FUSE file systems) every claim fails with
+# "cannot take the volume lock" and no run proceeds. Whatever ln reports,
+# the owner file's content decides: a run that finds another run's token
+# fails without touching the lock. The exit handler removes the lock only
+# while the owner file holds this run's token, so a run that has lost its
+# lock never removes another run's lock. $$ is the same in every pod, so the
+# token is random.
+#
+# A lock is removed by renaming it to a name only this run uses, then
+# removing that: rm -rf is not atomic, and a run that takes the volume while
+# the files are being removed must never lose its new lock to it.
 lock="$dir/.ai-sdlc-backup.lock"
 margin=300
 legacy=86400
 now="$(date +%s)"
-if ! mkdir "$lock" 2> /dev/null; then
+random="$(od -An -N8 -tx1 /dev/urandom 2> /dev/null | tr -d ' \n')"
+[ "${#random}" -eq 16 ] || fail "cannot read a random lock token from /dev/urandom"
+token="until-$((now + stale))-$random"
+# Not a .partial name: the owner removes partial files, and a run that is
+# still writing its token must not lose it. A token file outlives a run only
+# if the run is killed between writing it and linking it, and holds no data.
+tokenfile="$dir/.ai-sdlc-backup.owner-$random"
+removing="$dir/.ai-sdlc-backup.removing-$random"
+trap 'rm -f -- "$tokenfile"' EXIT
+printf '%s\n' "$token" > "$tokenfile" || true
+[ "$(cat "$tokenfile" 2> /dev/null)" = "$token" ] ||
+  fail "cannot write the lock token to the backup volume; check that it is writable and not full"
+owned() {
+  [ "$(cat "$lock/owner" 2> /dev/null)" = "$token" ]
+}
+release() {
+  rm -f -- "$tokenfile"
+  if owned; then
+    if mv -- "$lock" "$removing" 2> /dev/null; then
+      rm -rf -- "$removing" 2> /dev/null || true
+    elif owned; then
+      rm -rf -- "$lock" 2> /dev/null || true
+    fi
+  fi
+}
+# Creates the lock directory. Returns 1 when it already exists, and fails
+# when it cannot be created for another reason, such as a full volume: no
+# lock is then held by anyone, and saying so would mislead.
+make_lock() {
+  mkdir_error="$(mkdir -- "$lock" 2>&1)" && return 0
+  [ ! -d "$lock" ] || return 1
+  # The owner may have released it between the two: try once more.
+  mkdir_error="$(mkdir -- "$lock" 2>&1)" && return 0
+  [ ! -d "$lock" ] || return 1
+  fail "cannot create the volume lock: ${mkdir_error:-mkdir failed}"
+}
+if ! make_lock; then
   reclaim="$dir/.ai-sdlc-backup.reclaim"
   if [ ! -e "$reclaim" ] || [ -w "$reclaim" ]; then
     exec 9>> "$reclaim"
@@ -210,7 +268,14 @@ if ! mkdir "$lock" 2> /dev/null; then
     exec 9< "$reclaim"
   fi
   flock -n 9 || fail "another backup or restore holds the volume lock"
-  deadline="$(cat "$lock/deadline" 2> /dev/null || true)"
+  owner="$(cat "$lock/owner" 2> /dev/null || true)"
+  case "$owner" in
+    until-[0-9]*-*)
+      deadline="${owner#until-}"
+      deadline="${deadline%%-*}"
+      ;;
+    *) deadline="$(cat "$lock/deadline" 2> /dev/null || true)" ;;
+  esac
   case "$deadline" in
     '' | *[!0-9]*)
       since="$(stat -c %Y "$lock" 2> /dev/null || echo "$now")"
@@ -219,19 +284,37 @@ if ! mkdir "$lock" 2> /dev/null; then
   esac
   if [ "$now" -gt $((deadline + margin)) ]; then
     echo "backup: removing a lock whose owner's deadline has passed"
-    rm -rf -- "$lock"
-    mkdir "$lock" 2> /dev/null || fail "another backup or restore holds the volume lock"
+    if mv -- "$lock" "$removing" 2> /dev/null; then
+      # A run that takes the volume meanwhile may remove it too.
+      rm -rf -- "$removing" 2> /dev/null || true
+    else
+      rm -rf -- "$lock"
+    fi
+    make_lock || fail "another backup or restore holds the volume lock"
   else
     fail "another backup or restore holds the volume lock"
   fi
   exec 9>&-
 fi
-trap 'rm -rf -- "$lock"' EXIT
+claim_error="$(ln -- "$tokenfile" "$lock/owner" 2>&1)" || true
+rm -f -- "$tokenfile"
+if ! owned; then
+  [ ! -s "$lock/owner" ] || fail "another backup or restore holds the volume lock"
+  # No owner file: the claim failed for another reason, such as a full
+  # volume or one without hard links. Remove the directory this run
+  # created, only while it is empty.
+  rmdir -- "$lock" 2> /dev/null || true
+  fail "cannot take the volume lock: ${claim_error:-no owner file was created}"
+fi
+trap 'release' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf '%s\n' "$((now + stale))" > "$lock/deadline.tmp"
-mv -- "$lock/deadline.tmp" "$lock/deadline"
+# A run killed while removing a lock leaves the renamed directory behind.
+for leftover in "$dir"/.ai-sdlc-backup.removing-*; do
+  [ -e "$leftover" ] || continue
+  rm -rf -- "$leftover" 2> /dev/null || true
+done
 
 if [ "$mode" = restore ]; then
   # Restore: replace the database's objects and rows with the archive's, in

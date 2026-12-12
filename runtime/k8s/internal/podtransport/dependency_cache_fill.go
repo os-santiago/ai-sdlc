@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
 // The automated refresh and seal of a base dependency cache (issue #1057,
@@ -141,13 +142,10 @@ func DependencyCacheRun(r DependencyCacheRequest, name string) map[string]any {
 			// sets it; the checkout and the fills run as the token-free
 			// runner.
 			"taskRunTemplate": map[string]any{"serviceAccountName": ciRunnerAccount,
-				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": map[string]any{
-					"runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
-					"seccompProfile": map[string]any{"type": "RuntimeDefault"}}}},
+				"podTemplate": map[string]any{"automountServiceAccountToken": false, "securityContext": tektontasks.PodSecurityContext()}},
 			"taskRunSpecs": []any{sealer("prepare"), sealer("seal")},
 			"workspaces": []any{
-				map[string]any{"name": "source", "volumeClaimTemplate": map[string]any{"spec": map[string]any{
-					"accessModes": []any{"ReadWriteOnce"}, "resources": map[string]any{"requests": map[string]any{"storage": dependencyCacheSourceSize}}}}},
+				map[string]any{"name": "source", "volumeClaimTemplate": tektontasks.WorkspaceClaimTemplate(dependencyCacheSourceSize)},
 				map[string]any{"name": "maven-cache", "persistentVolumeClaim": map[string]any{"claimName": project.DependencyClaimName(r.Key)}},
 			},
 		},
@@ -189,4 +187,26 @@ func (client *Client) DependencyCacheRunState(ctx context.Context, name string) 
 		return OverlayRunFailed
 	}
 	return client.pipelineRunState(ctx, name)
+}
+
+// DependencyCacheRunRetryable reports whether a failed fill run may be
+// requested again (issue #1178): only when Tekton reports reason "Failed",
+// one of its tasks failed. That covers transient causes (a checkout's DNS
+// or network failure, an unreachable repository manager) and also
+// deterministic ones the run's state cannot tell apart (a Maven failure),
+// which the caller's attempt bound limits. A run that no longer exists,
+// timed out, was cancelled, or that Tekton refused before running a task (a
+// missing pipeline or task, a validation, parameter or workspace failure) is
+// not retried: a new run would fail the same way.
+func (client *Client) DependencyCacheRunRetryable(ctx context.Context, name string) bool {
+	if client == nil || client.http == nil || client.config == nil || !cacheRunName.MatchString(name) {
+		return false
+	}
+	state, reason := client.pipelineRunCondition(ctx, name)
+	return state == OverlayRunFailed && RetryableRunReason(reason)
+}
+
+// RetryableRunReason is the reason rule of DependencyCacheRunRetryable.
+func RetryableRunReason(reason string) bool {
+	return reason == "Failed"
 }

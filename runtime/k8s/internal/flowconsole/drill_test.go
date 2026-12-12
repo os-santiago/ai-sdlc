@@ -1,6 +1,7 @@
 package flowconsole
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -206,6 +207,81 @@ func TestDrilledRunRecoveredAsUncertainIsARealIncident(t *testing.T) {
 				t.Fatal("quarantine", quarantine, doc.Incidents.Blocked)
 			}
 			if d := doc.DORA; d.Drills != 0 || d.ChangeFailures != 1 || d.ProductionChanges != 1 {
+				t.Fatal("dora", d)
+			}
+		})
+	}
+}
+
+// The drill labels follow the drilled run, not its module and revision: a
+// later run of the same revision (another merge of the same commit) that
+// fails for real is a real incident, carries neither label, does not turn
+// the earlier drill into a failed drill rollback, and makes the change a
+// change failure from its own failure.
+func TestDrillLabelsFollowTheDrilledRunOnly(t *testing.T) {
+	base := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	for name, quarantined := range map[string]bool{"rolled back": false, "quarantined": true} {
+		t.Run(name, func(t *testing.T) {
+			j := drillJournal(base, store.DeliveryFailed, "rolled-back", store.EffectRecovery)
+			state, reason, recovery := store.DeliveryFailed, "rolled-back", store.EffectRecovery
+			if quarantined {
+				state, reason, recovery = store.DeliveryQuarantined, "recovery-failed", store.EffectRecovery+":smoke-failed"
+			}
+			later, effects := deliveryRun(base.Add(time.Hour), 72, "rest-villains", villainsSHA, villainsImg, state, store.StageProductionVerify,
+				reason, "smoke-failed", store.EffectPipelineRun, store.EffectRelease, store.EffectPatch, store.EffectRollout,
+				store.EffectSmoke+":smoke-failed", store.EffectRollback, recovery)
+			later.MergeID = "merge-" + strings.Repeat("e", 64)
+			later.ID = store.DeliveryRunID(later.MergeID, later.Module)
+			for i := range effects {
+				effects[i].Run = later.ID
+			}
+			if later.ID == j.Deliveries[0].ID {
+				t.Fatal("the later run reuses the drilled run's id")
+			}
+			later.WorkItem = j.Deliveries[0].WorkItem
+			j.Merges = append(j.Merges, store.FlowVerdict{ID: later.MergeID, State: "merged", CreatedAt: later.MergedAt.Add(-time.Second),
+				ExpiresAt: later.MergedAt.Add(time.Hour), FinishedAt: &later.MergedAt, FlowLink: j.Merges[0].FlowLink})
+			j.Deliveries, j.DeliveryEffects = append(j.Deliveries, later), append(j.DeliveryEffects, effects...)
+			events := Derive(j, DeriveOptions{})
+			runs := map[string]bool{}
+			var laterFailed time.Time
+			for _, e := range events {
+				if e.Attributes[AttributeModule] == "rest-villains" && e.Attributes[AttributeRevision] == short(villainsSHA) {
+					runs[e.Attributes[AttributeRun]] = true
+					if e.Time.After(base.Add(time.Hour)) && changeFailure(e) && laterFailed.IsZero() {
+						laterFailed = e.Time
+					}
+				}
+			}
+			if len(runs) != 2 || runs[""] || laterFailed.IsZero() {
+				t.Fatal("run attributes", runs, laterFailed)
+			}
+			doc := FactoryFor(events, Status{}, base.Add(4*time.Hour), DeriveOptions{OuterLoop: true})
+			var drill, quarantine *FactoryIncident
+			for i, item := range doc.Incidents.Items {
+				if item.Module != "rest-villains" {
+					continue
+				}
+				switch {
+				case item.Diagnostic == DiagnosticDrillSmokeFailed && item.Kind == flowevent.KindProgressed:
+					drill = &doc.Incidents.Items[i]
+				case item.Kind == flowevent.KindQuarantined:
+					quarantine = &doc.Incidents.Items[i]
+				}
+				if item.Time.After(base.Add(time.Hour)) && (item.Drill || item.DrillRollbackFailed) {
+					t.Fatal("the later run's real failure carries a drill label", item)
+				}
+			}
+			if drill == nil || !drill.Drill || drill.DrillRollbackFailed {
+				t.Fatal("drill incident", drill)
+			}
+			if quarantined != (quarantine != nil) || (quarantine != nil && !quarantine.Blocking) {
+				t.Fatal("the later run's quarantine", quarantine)
+			}
+			// Both modules' changes failed: rest-heroes' real smoke failure, and
+			// rest-villains' revision through its later run, from that run's
+			// first failure (open: no later verification).
+			if d := doc.DORA; d.Drills != 0 || d.ChangeFailures != 2 || d.ProductionChanges != 2 || d.OpenFailures != 2 {
 				t.Fatal("dora", d)
 			}
 		})

@@ -1,0 +1,551 @@
+"""Model upstream availability (#1103): the host probe, the installer's
+preflight and plan report, the gateway state in pod status and the rollout
+failure report (tools/install_model_probe.py)."""
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import install
+import install_model_bridge
+import install_model_probe as probe
+
+CREDENTIAL = 'fixture-not-a-real-token-0123456789'
+UPSTREAM = {'adapter': 'openai', 'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'claude-sonnet',
+            'cidr': '10.89.0.1/32', 'port': 18090, 'seconds': 300, 'directAnswers': False,
+            'callSeconds': 330, 'reviewCallSeconds': 170, 'credentialSecret': ''}
+
+
+class Stub(BaseHTTPRequestHandler):
+    """A stub upstream: the path selects the behavior."""
+    seen = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        Stub.seen.append({'path': self.path, 'body': body, 'authorization': self.headers.get('Authorization')})
+        if self.path == '/slow/v1/chat/completions':
+            time.sleep(3)
+        if self.path == '/drip/v1/chat/completions':
+            # Headers at once, then one body byte every 0.4 s: each read
+            # stays under the socket timeout, the total does not.
+            try:
+                self.send_response(200)
+                self.send_header('Content-Length', '100')
+                self.end_headers()
+                for _ in range(100):
+                    self.wfile.write(b' ')
+                    self.wfile.flush()
+                    time.sleep(0.4)
+            except OSError:
+                pass
+            return
+        if self.path == '/retired/v1/chat/completions':
+            # A retired backing model; the message echoes a credential.
+            payload = {'error': {'message': 'model claude-sonnet-x retired on 2026-11-30 (auth Bearer '
+                                 + CREDENTIAL + ')\n\x1b[31m', 'type': 'upstream_error'}}
+            self.reply(502, json.dumps(payload).encode())
+        elif self.path == '/redirect/v1/chat/completions':
+            self.send_response(302)
+            self.send_header('Location', '/v1/chat/completions')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/plain/v1/chat/completions':
+            self.reply(503, b'Service Unavailable')
+        elif self.path == '/invalid/v1/chat/completions':
+            self.reply(200, b'{"object": "list"}')
+        else:
+            self.reply(200, json.dumps({'choices': [{'message': {'role': 'assistant', 'content': 'OK'},
+                                                     'finish_reason': 'length'}]}).encode())
+
+    def reply(self, status, data):
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass  # the client gave up (timeout case)
+
+
+class ProbeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(('127.0.0.1', 0), Stub)
+        cls.server.daemon_threads = True
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = 'http://127.0.0.1:%d' % cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        Stub.seen = []
+
+    def upstream(self, prefix=''):
+        return dict(UPSTREAM, url=self.base + prefix + '/v1/chat/completions')
+
+    def test_a_200_answer_is_reachable_with_the_benchmark_request_shape(self):
+        result = probe.probe(self.upstream())
+        self.assertEqual(result['status'], 'reachable')
+        self.assertEqual(result['httpStatus'], 200)
+        [seen] = Stub.seen
+        self.assertEqual(seen['body']['model'], 'claude-sonnet')
+        self.assertEqual((seen['body']['max_tokens'], seen['body']['temperature'], seen['body']['stream']), (1, 0, False))
+        self.assertIn('Reply with the single word OK.', seen['body']['messages'][0]['content'])
+        self.assertIsNone(seen['authorization'])
+
+    def test_a_502_names_the_status_and_a_sanitized_truncated_upstream_message(self):
+        result = probe.probe(self.upstream('/retired'), CREDENTIAL)
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertEqual((result['errorClass'], result['httpStatus']), ('http-status', 502))
+        self.assertIn('retired on 2026-11-30', result['message'])
+        self.assertNotIn(CREDENTIAL, json.dumps(result))
+        self.assertNotIn('\x1b', result['message'])
+        self.assertLessEqual(len(result['message']), probe.MESSAGE_LIMIT)
+        # The credential is sent only as the bearer header.
+        self.assertEqual(Stub.seen[0]['authorization'], 'Bearer ' + CREDENTIAL)
+        self.assertEqual(probe.describe(result).split(': ')[:2], ['http-status', 'HTTP 502'])
+
+    def test_a_plain_text_error_and_an_invalid_answer(self):
+        result = probe.probe(self.upstream('/plain'))
+        self.assertEqual((result['httpStatus'], result['message']), (503, 'Service Unavailable'))
+        self.assertEqual(probe.probe(self.upstream('/invalid'))['errorClass'], 'invalid-response')
+
+    def test_a_timeout_is_bounded(self):
+        started = time.monotonic()
+        result = probe.probe(self.upstream('/slow'), seconds=1)
+        self.assertEqual(result['errorClass'], 'timeout')
+        self.assertLess(time.monotonic() - started, 2.9)
+
+    def test_a_dripped_body_is_cut_at_the_total_deadline(self):
+        started = time.monotonic()
+        result = probe.probe(self.upstream('/drip'), seconds=1)
+        self.assertEqual((result['status'], result['errorClass']), ('unavailable', 'timeout'))
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_a_refused_connection(self):
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+        result = probe.probe(dict(UPSTREAM, url='http://127.0.0.1:%d/v1/chat/completions' % port), seconds=5)
+        self.assertEqual(result, {'status': 'unavailable', 'errorClass': 'connection-refused',
+                                  'seconds': result['seconds']})
+
+    def test_a_redirect_is_refused_and_never_followed(self):
+        result = probe.probe(self.upstream('/redirect'), CREDENTIAL)
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'http-status', 302))
+        self.assertEqual([s['path'] for s in Stub.seen], ['/redirect/v1/chat/completions'])
+
+    def test_proxy_environment_is_ignored(self):
+        with socket.socket() as closed:
+            closed.bind(('127.0.0.1', 0))
+            dead = 'http://127.0.0.1:%d' % closed.getsockname()[1]
+        with patch.dict('os.environ', {'HTTP_PROXY': dead, 'http_proxy': dead, 'HTTPS_PROXY': dead,
+                                       'https_proxy': dead, 'NO_PROXY': '', 'no_proxy': ''}):
+            self.assertEqual(probe.probe(self.upstream())['status'], 'reachable')
+        self.assertEqual(len(Stub.seen), 1)
+
+    def test_an_unexpected_error_is_an_invalid_response_not_a_timeout(self):
+        class Broken:
+            def open(self, *args, **kwargs):
+                raise RuntimeError('unexpected')
+        started = time.monotonic()
+        result = probe.probe(self.upstream(), opener=Broken(), seconds=5)
+        self.assertEqual(result['errorClass'], 'invalid-response')
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_safe_target_admits_only_the_reviewed_endpoint_forms(self):
+        for url in ('http://10.89.0.1:18090/v1/chat/completions', 'https://models.example.com/v1/chat/completions',
+                    'https://models.example.com:443/v1/chat/completions'):
+            self.assertTrue(probe.safe_target(url), url)
+        for url in ('http://8.8.8.8:80/v1/chat/completions', 'http://models.example.com:80/v1/chat/completions',
+                    'http://10.89.0.1/v1/chat/completions', 'https://1.2.3.4/v1/chat/completions',
+                    'https://models.example.com:8443/v1/chat/completions', 'https://u:p@models.example.com/v1/chat/completions',
+                    'https://models.example.com/v1/chat/completions?x=1', 'http://10.89.0.1:18090/other',
+                    'ftp://10.89.0.1:21/v1/chat/completions', None):
+            self.assertFalse(probe.safe_target(url), url)
+
+    def test_sanitize_redacts_token_like_words_and_bounds_the_line(self):
+        # The header name's value and the scheme's token are both cut.
+        self.assertEqual(probe.sanitize('Authorization: Bearer abc.def key-0123456789abcdef'),
+                         'Authorization: [redacted] [redacted] [redacted]')
+        # Synthetic fixtures built from parts so no secret detector matches
+        # this source (.gitleaksignore lists the first commit's literals).
+        jwt = '.'.join(('ey' + 'JhbGciOiJIUzI1NiJ9', 'ey' + 'JzdWIiOiIxMjM0NTY3ODkwIn0', 'dozjgNryP4J3jVmNHl0w5N'))
+        stripe = 'sk' + '_live_' + '51Habcdefghijklmnop'
+        groq = 'gsk' + '_abcdefghijklmnopqrstu'
+        google = 'AI' + 'zaSyA1234567890abcdefghijklmnopq'
+        cases = {
+            'token ' + jwt + ' rejected': 'token [redacted] rejected',
+            'GET /v1?api_key=abcd1234efgh&model=x': 'GET /v1?api_key=[redacted]&model=x',
+            'bad key ' + stripe: 'bad key [redacted]',
+            'groq ' + groq + ' failed': 'groq [redacted] failed',
+            'google ' + google + ' invalid': 'google [redacted] invalid',
+            'upstream https://user:hunter2@models.example.com/v1 down': 'upstream https://[redacted]@models.example.com/v1 down',
+            'password=hunter2 secret: s3cr3t token="abc123"': 'password=[redacted] secret: [redacted] token="[redacted]"',
+            'the token expired; key rotation failed': 'the token expired; key rotation failed',
+            'authorization=Basic dXNlcjpwYXNz': 'authorization=[redacted] [redacted]',
+            'model claude-sonnet retired': 'model claude-sonnet retired',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(probe.sanitize(text), expected)
+        self.assertEqual(len(probe.sanitize('x' * 500)), probe.MESSAGE_LIMIT)
+        self.assertEqual(probe.sanitize(None), '')
+
+
+def gateway_values(credential_secret=''):
+    return {'adapter': 'openai', 'upstream': dict({k: UPSTREAM[k] for k in ('url', 'model', 'cidr', 'port', 'seconds',
+                                                                           'directAnswers')},
+                                                  credentialSecret=credential_secret)}
+
+
+class PreflightTests(unittest.TestCase):
+    def test_an_unavailable_upstream_is_refused_with_the_named_reason(self):
+        result = {'status': 'unavailable', 'errorClass': 'http-status', 'httpStatus': 502, 'message': 'model retired'}
+        with self.assertRaisesRegex(ValueError, r'model-upstream-unavailable\): http-status: HTTP 502: model retired.*'
+                                    r'--skip-model-probe'):
+            probe.preflight(gateway_values(), None, False, None, probe_fn=lambda upstream, credential: result)
+
+    def test_a_reachable_upstream_is_reported(self):
+        calls = []
+        report = probe.preflight(gateway_values(), None, False, None,
+                                 probe_fn=lambda u, c: calls.append((u['url'], c)) or
+                                 {'status': 'reachable', 'httpStatus': 200, 'seconds': 0.4})
+        self.assertEqual(report, {'url': UPSTREAM['url'], 'model': 'claude-sonnet', 'result': 'reachable',
+                                  'httpStatus': 200, 'seconds': 0.4})
+        self.assertEqual(calls, [(UPSTREAM['url'], None)])
+
+    def test_skip_and_a_cluster_only_credential_send_nothing(self):
+        def never(*args):
+            raise AssertionError('no probe expected')
+        self.assertEqual(probe.preflight(gateway_values(), None, True, never, probe_fn=never)['reason'],
+                         'probe-skipped-by-operator')
+        report = probe.preflight(gateway_values('ai-sdlc-model-upstream-credential'), None, False, never, probe_fn=never)
+        self.assertEqual((report['result'], report['reason']), ('skipped', probe.CREDENTIAL_UNAVAILABLE))
+        self.assertIn('--model-credential-file', probe.credential_warning(report))
+
+    def test_the_operator_credential_file_is_read_and_sent(self):
+        sent = []
+        probe.preflight(gateway_values('ai-sdlc-model-upstream-credential'), Path('/operator/token'), False,
+                        lambda path: CREDENTIAL, probe_fn=lambda u, c: sent.append(c) or {'status': 'reachable'})
+        self.assertEqual(sent, [CREDENTIAL])
+
+    def test_the_plan_report_sends_nothing(self):
+        self.assertEqual(probe.plan_report(gateway_values(), False),
+                         {'url': UPSTREAM['url'], 'model': 'claude-sonnet', 'probe': 'before-chart', 'seconds': 30})
+        self.assertEqual(probe.plan_report(gateway_values('ai-sdlc-model-upstream-credential'), False)['credential'],
+                         'model-credential-file')
+        self.assertEqual(probe.plan_report(gateway_values(), True)['probe'], 'skipped')
+
+
+def gateway_pod(name, ready=False, restarts=3, message=None, waiting='CrashLoopBackOff', component='worker'):
+    status = {'name': 'model-gateway', 'ready': ready, 'restartCount': restarts, 'state': {}}
+    if waiting:
+        status['state'] = {'waiting': {'reason': waiting, 'message': 'back-off restarting failed container'}}
+    elif ready:
+        status['state'] = {'running': {}}
+    if message is not None:
+        status['lastState'] = {'terminated': {'reason': 'Error', 'exitCode': 1, 'message': message}}
+    main = {'name': component, 'ready': True, 'restartCount': 0, 'state': {'running': {}}}
+    return {'metadata': {'name': name, 'labels': {'app.kubernetes.io/component': component}},
+            'status': {'containerStatuses': [main, status]}}
+
+
+NEW_MESSAGE = ('model-upstream-unavailable: model unavailable (upstream HTTP 502) after 5 startup benchmark attempts')
+OLD_LOGS = '\n'.join(json.dumps({'event': 'model-benchmark-failed', 'attempt': n, 'reason': 'model unavailable'})
+                     for n in range(1, 6))
+
+
+class GatewayStateTests(unittest.TestCase):
+    def test_the_gateway_line_and_old_image_logs_are_classified(self):
+        for message in (NEW_MESSAGE, OLD_LOGS):
+            with self.subTest(message=message[:30]):
+                [state] = probe.gateway_states([gateway_pod('ai-sdlc-worker-1', message=message)])
+                self.assertEqual(state['reason'], probe.REASON)
+                self.assertEqual(state['waiting'], 'CrashLoopBackOff')
+                self.assertTrue(state['terminated']['message'].startswith('model-upstream-unavailable: model unavailable'))
+        [slow] = probe.gateway_states([gateway_pod('p', message='model-benchmark-failed: model too slow for the '
+                                                                 'installation ceiling (600s > 300s) after 5 startup '
+                                                                 'benchmark attempts')])
+        self.assertEqual(slow['reason'], probe.BENCHMARK_REASON)
+
+    def test_ready_gateways_without_restarts_are_not_reported(self):
+        self.assertEqual(probe.gateway_states([gateway_pod('p', ready=True, restarts=0, waiting=None)]), [])
+
+    def test_other_containers_never_show_their_message(self):
+        pod = gateway_pod('ai-sdlc-intake-1', ready=True, restarts=0, waiting=None)
+        pod['status']['containerStatuses'][0] = {'name': 'intake', 'ready': False, 'restartCount': 2,
+                                                 'state': {'waiting': {'reason': 'CrashLoopBackOff'}},
+                                                 'lastState': {'terminated': {'reason': 'Error', 'exitCode': 2,
+                                                                              'message': 'postgresql://user:secret@db'}}}
+        states, reason = probe.rollout_failure(lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps({'items': [pod]}), ''),
+                                               ['kubectl'], install.NAMESPACE)
+        self.assertIsNone(reason)
+        self.assertNotIn('secret', json.dumps(states))
+        self.assertEqual(states[0]['terminated'], {'reason': 'Error', 'exitCode': 2})
+
+    def test_rollout_failure_reads_pods_only_and_names_the_reason(self):
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, json.dumps({'items': [
+                gateway_pod('ai-sdlc-worker-1', message=NEW_MESSAGE),
+                gateway_pod('ai-sdlc-verifier-1', message=OLD_LOGS, component='verifier')]}), '')
+        states, reason = probe.rollout_failure(run, ['kubectl'], install.NAMESPACE)
+        self.assertEqual(calls, [['kubectl', 'get', 'pods', '-n', install.NAMESPACE, '-o', 'json']])
+        self.assertEqual(reason, probe.REASON)
+        lines = probe.rollout_summary(states, reason)
+        self.assertIn('ai-sdlc-worker-1/model-gateway restarts=3 waiting=CrashLoopBackOff', lines[0])
+        self.assertIn('model-upstream-unavailable', lines[-1])
+        # A gateway that recovered is not the cause of another failure.
+        recovered = gateway_pod('ai-sdlc-worker-1', ready=True, waiting=None, restarts=1, message=NEW_MESSAGE)
+        states, reason = probe.rollout_failure(
+            lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps({'items': [recovered]}), ''),
+            ['kubectl'], install.NAMESPACE)
+        self.assertEqual((len(states), reason), (1, None))
+        # An unreadable API reports nothing and never raises.
+        self.assertEqual(probe.rollout_failure(lambda *a, **k: subprocess.CompletedProcess(a, 1, '', 'x'),
+                                               ['kubectl'], install.NAMESPACE), ([], None))
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.upstream = Path(directory.name) / 'upstream.json'
+        self.upstream.write_text(json.dumps(UPSTREAM))
+        self.calls = []
+
+    def run_main(self, command, *extra, probe_result=None, bridge_up=True, network=''):
+        def run(args, **kwargs):
+            self.calls.append([str(a) for a in args])
+            return subprocess.CompletedProcess(args, 0, network if 'network' in args else '', '')
+
+        def fake_probe(upstream, credential=None, *args, **kwargs):
+            if probe_result is None:
+                raise AssertionError('the plan sends no request')
+            return probe_result
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(install, 'tools', return_value={'helm': 'helm', 'kind': 'kind', 'kubectl': 'kubectl'}), \
+                patch.object(install, 'run', side_effect=run), \
+                patch.object(install.host_resources, 'observe', return_value={'cpus': 16, 'memTotalMiB': 65536,
+                                                                              'memAvailableMiB': 60000, 'disk': {}}), \
+                patch.object(probe, 'probe', side_effect=fake_probe), \
+                patch.object(install_model_bridge, 'address_present', return_value=bridge_up), \
+                patch.object(install.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = install.main([command, '--profile', 'candidate', '--model-upstream', str(self.upstream), *extra])
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_plan_reports_the_probe_without_any_request(self):
+        result, stdout, _ = self.run_main('plan')
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(stdout)['modelUpstream'],
+                         {'url': UPSTREAM['url'], 'model': 'claude-sonnet', 'probe': 'before-chart', 'seconds': 30})
+        _, stdout, _ = self.run_main('plan', '--skip-model-probe')
+        self.assertEqual(json.loads(stdout)['modelUpstream']['probe'], 'skipped')
+
+    def test_local_refuses_before_any_cluster_effect(self):
+        unavailable = {'status': 'unavailable', 'errorClass': 'http-status', 'httpStatus': 502, 'message': 'retired'}
+        with self.assertRaisesRegex(ValueError, r'model-upstream-unavailable\): http-status: HTTP 502: retired'):
+            self.run_main('local', probe_result=unavailable)
+        # Only the offline chart render ran: no container runtime, kind or kubectl.
+        self.assertTrue(self.calls)
+        self.assertEqual({c[0] for c in self.calls}, {'helm'})
+        self.assertTrue(all(c[1] == 'template' for c in self.calls))
+
+    def test_a_down_kind_bridge_is_named_before_the_probe_and_any_cluster_effect(self):
+        network = json.dumps([{'name': 'kind', 'subnets': [{'subnet': '10.89.0.0/24', 'gateway': '10.89.0.1'}]}])
+        with self.assertRaisesRegex(ValueError, r'model-bridge-network-down\).*ai-sdlc-bridge-keeper'):
+            self.run_main('local', '--provider', 'podman', probe_result={'status': 'reachable'}, bridge_up=False,
+                          network=network)
+        self.assertIn(['podman', 'network', 'inspect', 'kind'], self.calls)
+        self.assertFalse([c for c in self.calls if c[0] in ('kind', 'kubectl') or c[1:2] in (['info'], ['run'])])
+        # --skip-model-probe skips this host-side check too.
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, 'stop after the checks'), \
+                patch.object(install_model_bridge, 'require_bridge', side_effect=AssertionError('checked')), \
+                patch.object(install, 'host_prerequisites', side_effect=ValueError('stop after the checks')):
+            self.run_main('local', '--provider', 'podman', '--skip-model-probe', bridge_up=False, network=network)
+
+    def test_bridge_config_needs_local_with_a_model_upstream(self):
+        with patch.object(install, 'tools') as tools:
+            for argv in (['local', '--profile', 'candidate', '--bridge-config', '/x.json'],
+                         ['plan', '--profile', 'candidate', '--model-upstream', str(self.upstream),
+                          '--bridge-config', '/x.json']):
+                with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, '--bridge-config requires'):
+                    install.main(argv)
+            tools.assert_not_called()
+
+    def test_skip_model_probe_needs_a_model_upstream(self):
+        with patch.object(install, 'tools') as tools:
+            for argv in (['local', '--profile', 'candidate', '--skip-model-probe'],
+                         ['status', '--skip-model-probe']):
+                with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, '--skip-model-probe requires'):
+                    install.main(argv)
+            tools.assert_not_called()
+
+    def test_a_failed_rollout_names_the_gateway_reason(self):
+        pods = json.dumps({'items': [gateway_pod('ai-sdlc-worker-1', message=NEW_MESSAGE)]})
+
+        def run(args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, pods, '')
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), \
+                self.assertRaisesRegex(ValueError, r'Rollout failed \(model-upstream-unavailable\)'):
+            with install.explained_rollout(['kubectl'], runner=run):
+                raise subprocess.CalledProcessError(1, ['helm', 'upgrade'])
+        self.assertIn('ai-sdlc-worker-1/model-gateway', stderr.getvalue())
+        self.assertIn('upstream HTTP 502', stderr.getvalue())
+
+    def test_a_failed_rollout_without_a_gateway_cause_reraises(self):
+        def run(args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, json.dumps({'items': []}), '')
+        with self.assertRaises(subprocess.CalledProcessError):
+            with install.explained_rollout(['kubectl'], runner=run):
+                raise subprocess.CalledProcessError(1, ['helm', 'upgrade'])
+
+
+def stamped_pod(name, message, finished, ready=False, started=None, key='lastState', began='auto'):
+    pod = gateway_pod(name, ready=ready, message=None, waiting=None if ready else 'CrashLoopBackOff')
+    status = pod['status']['containerStatuses'][1]
+    status[key] = {'terminated': {'reason': 'Error', 'exitCode': 1, 'message': message, 'finishedAt': finished,
+                                  'startedAt': finished if began == 'auto' else began}}
+    if ready:
+        status['state'] = {'running': {'startedAt': started}}
+    return pod
+
+
+class FailFastTests(unittest.TestCase):
+    SINCE = 1765292400.0   # 2025-12-09T15:00:00Z
+
+    def test_an_instance_started_before_the_wait_never_stops_it(self):
+        # The rerun after the fix: an old pod started its benchmark against the
+        # pre-fix upstream before Helm ran and fails after the wait started.
+        old = stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:40Z', began='2025-12-09T14:59:50Z')
+        self.assertEqual(probe.fresh_unavailable([old], self.SINCE), [])
+        no_start = stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:40Z', began=None)
+        self.assertEqual(probe.fresh_unavailable([no_start], self.SINCE), [])
+        new = stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:40Z', began='2025-12-09T15:00:02Z')
+        self.assertEqual(probe.fresh_unavailable([new], self.SINCE), ['a'])
+
+    def test_the_wait_start_is_compared_with_full_precision(self):
+        # A termination in the same second before the wait started never counts.
+        self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:00Z')],
+                                                 self.SINCE + 0.9), [])
+        self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:01Z')],
+                                                 self.SINCE + 0.9), ['a'])
+
+    def test_only_a_fresh_unavailable_termination_of_an_unready_gateway_counts(self):
+        fresh, stale = '2025-12-09T15:00:05Z', '2025-12-09T14:59:00Z'
+        self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, fresh)], self.SINCE), ['a'])
+        self.assertEqual(probe.fresh_unavailable([stamped_pod('a', NEW_MESSAGE, fresh, key='state')], self.SINCE),
+                         ['a'])
+        for pod in (stamped_pod('a', NEW_MESSAGE, stale),                       # an earlier rollout's pod
+                    stamped_pod('a', 'model-benchmark-failed: too slow', fresh),  # another reason
+                    stamped_pod('a', NEW_MESSAGE, fresh, ready=True, started='2025-12-09T15:00:09Z'),
+                    stamped_pod('a', NEW_MESSAGE, None),
+                    gateway_pod('a', message=NEW_MESSAGE)):                     # no timestamp
+            with self.subTest(pod=pod['status']['containerStatuses'][1]):
+                self.assertEqual(probe.fresh_unavailable([pod], self.SINCE), [])
+
+    def test_a_ready_gateway_started_after_its_exit_is_recovered(self):
+        [state] = probe.gateway_states([stamped_pod('a', NEW_MESSAGE, '2025-12-09T15:00:05Z', ready=True,
+                                                    started='2025-12-09T15:00:09Z')])
+        self.assertTrue(state['startedAfterExit'])
+        [state] = probe.gateway_states([gateway_pod('a', ready=True, waiting=None, restarts=1, message=NEW_MESSAGE)])
+        self.assertNotIn('startedAfterExit', state)
+
+    def test_a_fresh_gateway_failure_interrupts_helm_and_reports_at_once(self):
+        pods = [stamped_pod('ai-sdlc-worker-1', NEW_MESSAGE.replace('HTTP 502', 'HTTP 401'), '2025-12-09T15:00:30Z')]
+        stopped, polls = [], []
+        events = threading.Event()
+
+        def run(args, **kwargs):
+            polls.append(args)
+            return subprocess.CompletedProcess(args, 0, json.dumps({'items': pods}), '')
+
+        def stop(binary):
+            stopped.append(binary)
+            events.set()
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output), \
+                self.assertRaisesRegex(ValueError, r'Rollout failed \(model-upstream-unavailable\).*stopped waiting'):
+            with install.gateway_fail_fast(['kubectl'], '/cache/helm', runner=run, interval=0.01,
+                                           clock=lambda: self.SINCE, stop=stop):
+                events.wait(5)
+                raise subprocess.CalledProcessError(130, ['helm', 'upgrade'])
+        self.assertEqual(stopped, ['/cache/helm'])
+        self.assertTrue(all(p[:4] == ['kubectl', 'get', 'pods', '-n'] for p in polls))
+        self.assertIn('Rollout stopped early: model gateway ai-sdlc-worker-1', output.getvalue())
+        self.assertIn('upstream HTTP 401', output.getvalue())
+
+    def test_without_a_fresh_failure_helm_errors_and_successes_pass_through(self):
+        stale = [stamped_pod('w', NEW_MESSAGE, '2025-12-09T14:00:00Z')]
+        with self.assertRaises(subprocess.CalledProcessError):
+            with install.gateway_fail_fast(['kubectl'], 'helm', runner=lambda a, **k: subprocess.CompletedProcess(
+                    a, 0, json.dumps({'items': stale}), ''), interval=0.01, clock=lambda: self.SINCE,
+                    stop=lambda b: self.fail('stopped')):
+                time.sleep(0.05)
+                raise subprocess.CalledProcessError(1, ['helm'])
+        # A quick success never polls.
+        with install.gateway_fail_fast(['kubectl'], 'helm', runner=lambda a, **k: self.fail('polled'),
+                                       stop=lambda b: self.fail('stopped')):
+            pass
+
+    def test_stop_helm_interrupts_only_its_own_child_then_kills_after_the_grace(self):
+        signals = []
+        alive = {4242}
+
+        def children(binary):
+            self.assertEqual(binary, '/cache/helm')
+            return sorted(alive)
+
+        def kill(pid, number):
+            signals.append((pid, number))
+            if number == install.signal.SIGINT:
+                alive.discard(pid)
+        self.assertEqual(install.stop_helm('/cache/helm', children=children, kill=kill, sleep=lambda s: None), [4242])
+        self.assertEqual(signals, [(4242, install.signal.SIGINT)])
+        signals.clear()
+        alive.add(4243)
+        stubborn = lambda pid, number: signals.append((pid, number))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            install.stop_helm('/cache/helm', children=lambda b: [4243], kill=stubborn, sleep=lambda s: None, grace=3)
+        self.assertEqual(signals, [(4243, install.signal.SIGINT), (4243, install.signal.SIGKILL)])
+        self.assertIn('killed: the release may stay pending-upgrade', stderr.getvalue())
+        self.assertIn(install.HELM_RECOVERY_DOCS, stderr.getvalue())
+
+    def test_children_reads_this_process_children_from_proc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            for pid, parent, argv0 in ((10, os.getpid(), '/cache/helm'), (11, os.getpid() + 1, '/cache/helm'),
+                                       (12, os.getpid(), '/usr/bin/kubectl')):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / 'stat').write_text('%d (he lm) S %d 1 1' % (pid, parent))
+                (proc / str(pid) / 'cmdline').write_bytes(argv0.encode() + b'\0upgrade\0')
+            (proc / 'self').mkdir()
+            self.assertEqual(install._children('/cache/helm', proc=proc), [10])
+
+
+if __name__ == '__main__':
+    unittest.main()

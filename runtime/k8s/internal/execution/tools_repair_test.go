@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -28,6 +29,12 @@ import (
 type candidateCluster struct {
 	countingCluster
 	candidates []string
+	runs       []map[string]any
+}
+
+func (c *candidateCluster) Create(ctx context.Context, object map[string]any) (string, string, error) {
+	c.runs = append(c.runs, object)
+	return c.countingCluster.Create(ctx, object)
 }
 
 func (c *candidateCluster) CreateConfigMap(ctx context.Context, object map[string]any) error {
@@ -202,11 +209,17 @@ func sortBundle(b *workspacebundle.Bundle) {
 // hook and returns the published answer, the cluster and the journal.
 func callTool(t *testing.T, g toolGeneration, m project.Manifest, diff string) (modelmailbox.Envelope, *candidateCluster, *digestJournal, tektontasks.ToolCall) {
 	t.Helper()
+	return callToolIn(t, g, m, diff, Placement{})
+}
+
+// callToolIn is callTool under an installation's executor placement.
+func callToolIn(t *testing.T, g toolGeneration, m project.Manifest, diff string, placement Placement) (modelmailbox.Envelope, *candidateCluster, *digestJournal, tektontasks.ToolCall) {
+	t.Helper()
 	call := tektontasks.ToolCall{Tool: "build_test", Target: "rest-heroes", Diff: diff}
 	payload, _ := json.Marshal(call)
 	digest := m.Digest()
 	load := func(context.Context) (PreparationInputs, Placement, error) {
-		return PreparationInputs{Policy: authority.Policy{Repository: "fixture/product", ProjectSHA256: digest}}, Placement{}, nil
+		return PreparationInputs{Policy: authority.Policy{Repository: "fixture/product", ProjectSHA256: digest}}, placement, nil
 	}
 	request := toolRequest(1, string(payload))
 	// The fixture's runs never finish: the call ends at its deadline.
@@ -323,5 +336,59 @@ func TestFirstAttemptToolCallsSendTheGeneratorDiffUnchanged(t *testing.T) {
 	}
 	if candidate.MaxGitDiffBytes != tektontasks.MaxCandidateBytes {
 		t.Fatal("the tool diff bound differs from the catalog's candidate bound")
+	}
+}
+
+// A generator build_test PipelineRun runs build-test under the installation's
+// configured sandbox class, the one the CI admission policy is templated
+// with: ai-sdlc-offline on kind (no class configured), the platform class on
+// OpenShift (#1172: a hardcoded ai-sdlc-offline was refused there).
+func TestGeneratorToolRunsUnderTheConfiguredSandboxRuntimeClass(t *testing.T) {
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	m := buildTestManifest()
+	project.SetInstalled(&m)
+	for _, tc := range []struct {
+		name      string
+		placement Placement
+		want      string
+	}{
+		{"kind", Placement{}, executor.DefaultRuntimeClass},
+		{"kind explicit", Placement{RuntimeClass: "ai-sdlc-offline"}, "ai-sdlc-offline"},
+		{"openshift", Placement{RuntimeClass: "kata"}, "kata"},
+	} {
+		g := toolGenerationFixture(t, "first", m)
+		_, cluster, _, _ := callToolIn(t, g, m, generatorDiff(t, g.start, repairedFiles), tc.placement)
+		if len(cluster.runs) == 0 {
+			t.Fatal(tc.name, "no PipelineRun")
+		}
+		for _, run := range cluster.runs {
+			specs, _ := run["spec"].(map[string]any)["taskRunSpecs"].([]any)
+			if len(specs) != 1 {
+				t.Fatal(tc.name, "taskRunSpecs", specs)
+			}
+			spec := specs[0].(map[string]any)
+			pod := spec["podTemplate"].(map[string]any)
+			if spec["pipelineTaskName"] != "build-test" || pod["runtimeClassName"] != tc.want {
+				t.Fatal(tc.name, "build-test runtime class", spec["pipelineTaskName"], pod["runtimeClassName"], "want", tc.want)
+			}
+		}
+	}
+	if executor.DefaultRuntimeClass != "ai-sdlc-offline" {
+		t.Fatal("the kind default class changed", executor.DefaultRuntimeClass)
+	}
+}
+
+// A placement whose class is not a valid RuntimeClass name offers no tools.
+func TestGeneratorToolsRefuseAnInvalidSandboxRuntimeClass(t *testing.T) {
+	t.Cleanup(func() { project.SetInstalled(nil) })
+	m := buildTestManifest()
+	project.SetInstalled(&m)
+	g := toolGenerationFixture(t, "first", m)
+	digest := m.Digest()
+	load := func(context.Context) (PreparationInputs, Placement, error) {
+		return PreparationInputs{Policy: authority.Policy{Repository: "fixture/product", ProjectSHA256: digest}}, Placement{RuntimeClass: "Not_A_Class"}, nil
+	}
+	if _, err := generatorTools(context.Background(), g.prepared, load, &fakeToolSession{}, func() (tektontasks.Cluster, error) { return &candidateCluster{}, nil }, &digestJournal{}, nil); !errors.Is(err, ErrAuthority) {
+		t.Fatal("invalid runtime class", err)
 	}
 }

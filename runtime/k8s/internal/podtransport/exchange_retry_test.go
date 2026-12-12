@@ -171,8 +171,10 @@ func TestMailboxReadNamesTheTransportCauseAndStopsWithinItsBounds(t *testing.T) 
 		}, observeRetryWindow + 3*time.Second, 40 * time.Second},
 		// A cancelled controller is not a transport cause and is not retried.
 		"cancelled": {"helper-transport", ErrTransport, once, 3 * time.Second, 40 * time.Second},
-		// A 5xx without a Status body cannot be told from a misrouted answer.
-		"plain-5xx": {"helper-transport", ErrTransport, once, time.Second, 40 * time.Second},
+		// A 5xx without a Status body cannot be told from a misrouted answer:
+		// it is a refused upgrade, so the single SPDY attempt is made (#1168),
+		// and it is refused the same way.
+		"plain-5xx": {"helper-transport-upgrade", ErrTransport, func(n int32) bool { return n == 2 }, time.Second, 40 * time.Second},
 		// No retry starts when a whole attempt and the after-observation no
 		// longer fit before the caller's deadline.
 		"drop-near-deadline": {"helper-transport-exec", ErrTransport, once, time.Second, 9 * time.Second},

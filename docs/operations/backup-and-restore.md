@@ -38,11 +38,37 @@ Each run is safe to interrupt:
 
 1. It takes a lock on the volume (a `.ai-sdlc-backup.lock` directory). If
    another backup or restore holds it, the run fails and touches nothing.
-   The owner writes its own deadline into the lock: its start time plus its
-   Job's `backup.activeDeadlineSeconds`. No run outlives its deadline, so a
-   lock five minutes past it was left by a killed run, and the next run
-   removes it. A lock without a readable deadline is removed only when it is
-   a day old. Runs that find a lock to remove take turns: each takes an
+   If the directory cannot be created for another reason, such as a full
+   volume, the run fails with `cannot create the volume lock` and the
+   error, not with a held lock. Creating the directory is not enough to own
+   it: some `mkdir`
+   implementations, such as uutils coreutils (the default on Ubuntu 26.04),
+   report success to every run that races to create it. Each run first
+   writes a random token to a file beside the lock; on a full or read-only
+   volume that write fails with `cannot write the lock token to the backup
+   volume` before the lock is touched. The owner is the one run whose token
+   file is then hard-linked as the lock's `owner` file. A hard link is
+   atomic and fails if the name exists, also on NFS (including NFSv2, where
+   an exclusive create is not). The others fail with `another backup or
+   restore holds the volume lock`. A claim that fails for another reason
+   removes the empty lock directory and reports the error. **The backup
+   volume must support hard links.** On one that does not, such as SMB/CIFS
+   or some FUSE file systems, every run fails safely with `cannot take the
+   volume lock: ln: …` and no backup is taken; use a volume with POSIX
+   semantics (block storage, NFS). On exit, a run removes the lock only
+   while the `owner` file still holds its own token, so a run that lost its
+   lock never removes another run's lock. It first renames the lock to
+   `.ai-sdlc-backup.removing-<random>` and then deletes that, so a run that
+   takes the volume meanwhile never loses its new lock; the owner of the
+   lock deletes such a directory if a killed run left one.
+   The owner's token carries its own deadline: its start time plus its
+   Job's `backup.activeDeadlineSeconds`. A run killed at any point after it
+   owns the lock therefore leaves a lock with its deadline. No run
+   outlives its deadline, so a lock five minutes past it was left by a
+   killed run, and the next run removes it. A lock written by an older
+   chart version keeps its deadline in a `deadline` file, which is still
+   read. A lock without a readable deadline (a run killed between creating
+   the directory and claiming it) is removed only when it is a day old. Runs that find a lock to remove take turns: each takes an
    exclusive `flock` on `.ai-sdlc-backup.reclaim` first, so only one of them
    can remove it and take the volume, and none removes another run's new
    lock. A run that cannot take that `flock` fails and touches nothing. On
@@ -99,7 +125,8 @@ backup:
   storage:
     existingClaim: ""      # or the name of a claim you created
     size: 5Gi
-    storageClass: ""       # empty uses the cluster default
+    storageClass: ""       # empty uses storage.storageClass, else the cluster default
+    accessMode: ReadWriteOnce  # see storage.md
 ```
 
 Other settings, with their defaults:
@@ -539,8 +566,13 @@ These tests render the chart and run the backup script against stub
 
 - the atomic write, the checksum, the file mode and the retention;
 - that a truncated archive is refused;
-- the volume lock: concurrent runs, the owner's recorded deadline, legacy
-  locks, and runs that find the same stale lock at once;
+- the volume lock: concurrent runs, the deadline in the owner's token
+  (also after the owner is killed), older locks with a `deadline` file,
+  legacy locks, runs that find the same stale lock at once, a `mkdir` that
+  reports success to every racing run, a lock taken by another run while
+  this run removes its released lock, a run that loses its lock, a full
+  volume when the token or the claim is written, and a lock directory that
+  cannot be created;
 - that a restore compares the file's own hash with its `.sha256` file;
 - the query parameter allowlist and the explicit `BACKUP_MODE`;
 - the refusal while a component is connected;

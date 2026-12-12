@@ -43,3 +43,7 @@ e230101d596e7639432a8198639f74cc6dd656f0:tools/verify_build_admission.py:generic
 # Dependency-overlay-key test vector (a sha256 of two synthetic keys) inline in
 # an assertion on `key` (PR #1039); current sources name it GO_OVERLAY_VECTOR.
 67558915e74494ca0c043b9701b86fb91f77dffc:tools/test_dependency_cache_install.py:generic-api-key:72
+# Synthetic JWT and Stripe-shaped strings in the model probe redaction tests
+# (PR #1105); current sources build them from parts so no detector matches.
+e543fb990be01544d281d420bb776230acbc115e:tools/test_install_model_probe.py:jwt:186
+e543fb990be01544d281d420bb776230acbc115e:tools/test_install_model_probe.py:stripe-access-token:190

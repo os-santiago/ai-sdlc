@@ -1,4 +1,5 @@
 """Render and validate the reviewed Tekton task catalog and its run tool."""
+import argparse
 import contextlib
 import copy
 import hashlib
@@ -123,6 +124,8 @@ class ManifestTests(unittest.TestCase):
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-candidate-configmap-deletes'),
             ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-taskrun-step-images'),
             ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-taskrun-step-images'),
+            ('ValidatingAdmissionPolicy', 'ai-sdlc-ci-taskrun-task-labels'),
+            ('ValidatingAdmissionPolicyBinding', 'ai-sdlc-ci-taskrun-task-labels'),
             ('NetworkPolicy', 'ai-sdlc-ci-fetch-dns'), ('NetworkPolicy', 'ai-sdlc-ci-fetch-https'),
             ('NetworkPolicy', 'ai-sdlc-ci-dependency-proxy'), ('NetworkPolicy', 'ai-sdlc-ci-registry'),
             ('NetworkPolicy', 'ai-sdlc-ci-repository-manager'),
@@ -143,11 +146,17 @@ class ManifestTests(unittest.TestCase):
         for pipeline in tekton.PIPELINES:
             self.assertIn(pipeline, rules)
         self.assertIn("'ai-sdlc-ci-runner'", rules)
-        self.assertIn("'ai-sdlc.io/ci-egress' in object.metadata.labels", rules, 'labels propagate to pods')
+        self.assertIn("object.metadata.labels.exists(k, k in ['ai-sdlc.io/ci-egress', 'tekton.dev/task'])", rules,
+                      'labels propagate to pods; tekton.dev/task marks the Task label merge')
         self.assertIn('s.metadata.labels', rules)
         self.assertIn('request.userInfo.groups', rules, 'cache writers are administrators')
         self.assertIn("['accessModes', 'resources']", rules, 'source claims allow no selector, class, data source or volume')
-        self.assertIn("['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName']", rules, 'pod template allowlist')
+        self.assertIn("['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName', 'dnsPolicy', 'dnsConfig']", rules,
+                      'pod template allowlist')
+        # Per-task name resolution is loopback only (issue 1198).
+        self.assertIn("s.podTemplate.dnsPolicy == 'None'", rules)
+        self.assertIn("s.podTemplate.dnsConfig == {'nameservers': ['127.0.0.1']}", rules)
+        self.assertIn('has(s.podTemplate.dnsPolicy) == has(s.podTemplate.dnsConfig)', rules)
         self.assertIn("['name', 'computeResources']", rules, 'step and sidecar overrides')
         self.assertIn('readOnly == true', rules)
         namespace = by_kind('Namespace')['ai-sdlc-ci']['metadata']['labels']
@@ -157,7 +166,8 @@ class ManifestTests(unittest.TestCase):
     def test_egress_label_cannot_change_on_update(self):
         policy = by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelinerun-labels']['spec']
         self.assertEqual(policy['matchConstraints']['resourceRules'][0]['operations'], ['UPDATE'])
-        self.assertEqual([v['expression'] for v in policy['validations']], ['variables.egress == variables.oldEgress'])
+        self.assertEqual([v['expression'] for v in policy['validations']],
+                         ['variables.egress == variables.oldEgress', 'variables.task == variables.oldTask'])
         binding = by_kind('ValidatingAdmissionPolicyBinding')['ai-sdlc-ci-pipelinerun-labels']['spec']
         self.assertEqual((binding['policyName'], binding['validationActions']), ('ai-sdlc-ci-pipelinerun-labels', ['Deny']))
 
@@ -452,9 +462,74 @@ class ManifestTests(unittest.TestCase):
     def test_sidecars_start_only_when_requested_and_bind_loopback(self):
         for sidecar in by_kind('Task')['maven-build-test']['spec']['sidecars']:
             self.assertIn('127.0.0.1', sidecar['script'], sidecar['name'])
-            self.assertIn('exec sleep', sidecar['script'], sidecar['name'])
             self.assertIn('readinessProbe', sidecar)
             self.assertFalse(any('PASSWORD' in e['name'] for e in sidecar.get('env', [])))
+
+    def test_sidecar_scripts_have_no_long_running_idle_branch(self):
+        # Issue #1172: Tekton stops a sidecar by swapping in its nop image; a
+        # nop image with a shell (OpenShift Pipelines) reruns the script, and an
+        # idle branch (sleep) then held the pod Running, and its CI pod quota,
+        # until activeDeadlineSeconds. Every sidecar of every catalog Task must
+        # exit at once when its service is not selected, and when its service
+        # is selected but the service binary is absent (the nop image).
+        sidecars = [(name, s) for name, task in by_kind('Task').items() for s in task['spec'].get('sidecars', [])]
+        self.assertTrue(sidecars)
+        with tempfile.TemporaryDirectory() as directory:
+            empty = str(Path(directory, 'empty-bin'))
+            os.mkdir(empty)
+            for task, sidecar in sidecars:
+                label = task + '/' + sidecar['name']
+                script = sidecar['script']
+                self.assertNotRegex(script, r'\bsleep\b|\bwhile\b|\buntil\b|\btail\s+-f\b|\bwait\b', label)
+                self.assertIn('SERVICES', script, label)
+                # A probe on a sidecar that does not run its service passes.
+                probe = sidecar['readinessProbe']['exec']['command']
+                for services in ('', 'other', sidecar['name'] + 'x'):
+                    env = {'SERVICES': services, 'HOME': directory}
+                    started = time.monotonic()
+                    result = execute(script, env)
+                    self.assertEqual(result.returncode, 0, (label, services, result.stderr))
+                    self.assertLess(time.monotonic() - started, 5, label)
+                    self.assertEqual(subprocess.run(probe, env=dict(env, PATH='/usr/bin:/bin'),
+                                                    capture_output=True, timeout=10).returncode, 0, label)
+                # Selected, but on a nop image without the service binary.
+                result = subprocess.run([shutil.which('sh'), '-c', script],
+                                        env={'SERVICES': 'a,' + sidecar['name'] + ',b', 'PATH': empty},
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, (label, result.stderr))
+                self.assertIn('sidecar stopped', result.stderr, label)
+
+    def test_selected_sidecar_execs_its_service(self):
+        # The nop-image guard must not weaken a normal start: with the service
+        # binary on PATH, the selected branch execs it with the reviewed
+        # loopback arguments (the stub's own exit status comes back, not the
+        # guard's exit 0).
+        services = {'postgres': 'docker-entrypoint.sh', 'mongodb': 'mongod'}
+        sidecars = [(name, s) for name, task in by_kind('Task').items() for s in task['spec'].get('sidecars', [])]
+        self.assertEqual({s['name'] for _, s in sidecars}, set(services))
+        with tempfile.TemporaryDirectory() as directory:
+            stubs = Path(directory, 'bin')
+            stubs.mkdir()
+            record = Path(directory, 'args')
+            for binary in services.values():
+                stub = stubs / binary
+                stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" > "$RECORD"\nexit 7\n')
+                stub.chmod(0o755)
+            for task, sidecar in sidecars:
+                label = task + '/' + sidecar['name']
+                record.unlink(missing_ok=True)
+                result = execute(sidecar['script'], {'SERVICES': 'a,' + sidecar['name'] + ',b', 'RECORD': str(record)},
+                                 path_prefix=str(stubs) + ':')
+                self.assertEqual(result.returncode, 7, (label, result.stderr))
+                self.assertNotIn('sidecar stopped', result.stderr, label)
+                argv = record.read_text().splitlines()
+                self.assertEqual(Path(argv[0]).name, services[sidecar['name']], label)
+                self.assertTrue(any('127.0.0.1' in a for a in argv[1:]), (label, argv))
+                if sidecar['name'] == 'postgres':
+                    self.assertEqual(argv[1:3], ['postgres', '-c'], label)
+                    self.assertIn('listen_addresses=127.0.0.1', argv, label)
+                else:
+                    self.assertEqual(argv[1:3], ['--bind_ip', '127.0.0.1'], label)
 
 
 class ScriptTests(unittest.TestCase):
@@ -541,6 +616,56 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         listed = subprocess.run(['git', '-C', str(source), 'ls-tree', '--name-only', tree], capture_output=True, text=True, check=True).stdout.split()
         self.assertEqual(sorted(listed), ['.gitignore', 'A.java', 'Helper.java'], 'the tree must describe what the build compiles')
+
+    def apply_after_remount(self, diff, touch):
+        """The checkout and apply run in different pods; remounting the
+        source volume can rewrite every file's ctime (fsGroup ownership
+        change, SELinux relabel). touch(source) emulates that between the
+        checkout's index and the apply step."""
+        text = step('apply-candidate', 'apply')['script']
+        directory = tempfile.mkdtemp()
+        source = Path(directory, 'source')
+        source.mkdir()
+        env = {'HOME': directory, 'GIT_CONFIG_NOSYSTEM': '1', 'PATH': '/usr/bin:/bin'}
+        source.joinpath('A.java').write_text('class A {}\n')
+        source.joinpath('B.java').write_text('class B {}\n')
+        for args in (['init', '-q'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base']):
+            subprocess.run(['git', '-C', str(source), *args], check=True, capture_output=True, env=env)
+        time.sleep(1.1)  # past the index's racy-git window, so stat data decides
+        touch(source)
+        candidate = Path(directory, 'candidate')
+        candidate.mkdir()
+        candidate.joinpath('candidate.diff').write_bytes(diff)
+        candidate.joinpath('candidate.sha256').write_text(hashlib.sha256(diff).hexdigest())
+        result = execute(text, {'SOURCE': str(source), 'CANDIDATE': str(candidate), 'RESULT': directory + '/tree',
+                                'DIGEST_RESULT': directory + '/digest', 'HOME': directory, 'GIT_CONFIG_NOSYSTEM': '1'})
+        return result, source
+
+    def test_apply_candidate_tolerates_a_remount_that_changes_only_stat_data(self):
+        diff = b'--- a/A.java\n+++ b/A.java\n@@ -1 +1 @@\n-class A {}\n+class A { int x; }\n'
+
+        def remount(source):
+            # chmod and a same-content rewrite change ctime (and mtime, inode
+            # for the rewrite) but not content: what a new pod's mount does.
+            for name in ('A.java', 'B.java'):
+                path = source / name
+                path.chmod(0o664)
+                content = path.read_bytes()
+                path.unlink()
+                path.write_bytes(content)
+        result, source = self.apply_after_remount(diff, remount)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(source.joinpath('A.java').read_text(), 'class A { int x; }\n')
+
+        # A real content change after the checkout is still refused, even on
+        # a path the diff does not touch: the refresh keeps it modified.
+        def tamper(source, name):
+            remount(source)
+            source.joinpath(name).write_text('class Tampered {}\n')
+        for name, message in (('A.java', 'does not apply'), ('B.java', 'differs from the applied index')):
+            result, _ = self.apply_after_remount(diff, lambda s: tamper(s, name))
+            self.assertEqual(result.returncode, 2, (name, result.stderr))
+            self.assertIn(message, result.stderr, name)
 
     def test_apply_candidate_refuses_a_work_tree_the_index_does_not_describe(self):
         diff = b'--- a/A.java\n+++ b/A.java\n@@ -1 +1 @@\n-class A {}\n+class A { int x; }\n'
@@ -2481,7 +2606,8 @@ class RunToolTests(unittest.TestCase):
         self.assertEqual(template['serviceAccountName'], 'ai-sdlc-ci-runner')
         self.assertIs(template['podTemplate']['automountServiceAccountToken'], False)
         self.assertEqual(spec['taskRunSpecs'], [{'pipelineTaskName': 'build-test', 'podTemplate': dict(
-            template['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate')}])
+            template['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate',
+            dnsPolicy='None', dnsConfig={'nameservers': ['127.0.0.1']})}])
         for name, task in runner.SANDBOXED_TASKS.items():
             self.assertIn(task, {t['name'] for t in by_kind('Pipeline')[name]['spec']['tasks']})
         self.assertNotIn('taskRunSpecs', runner.maven_build_test('a/b', SHA, '.', ['none'], [])['spec'], 'sandbox is opt-in')
@@ -2501,7 +2627,8 @@ class RunToolTests(unittest.TestCase):
         self.assertEqual(spec['workspaces'][1], {'name': 'maven-cache', 'persistentVolumeClaim': {
             'claimName': tekton.cache_claim('os-santiago/quarkus-super-heroes'), 'readOnly': True}})
         self.assertEqual(spec['taskRunSpecs'], [{'pipelineTaskName': 'build-test', 'podTemplate': dict(
-            spec['taskRunTemplate']['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate')}])
+            spec['taskRunTemplate']['podTemplate'], runtimeClassName='ai-sdlc-offline', priorityClassName='ai-sdlc-ci-candidate',
+            dnsPolicy='None', dnsConfig={'nameservers': ['127.0.0.1']})}])
         build = next(t for t in pipeline['tasks'] if t['name'] == 'build-test')
         self.assertEqual({p['name']: p['value'] for p in build['params']},
                          {'module': '$(params.module)', 'services': 'none', 'maven-args': ['-DskipTests', '-DskipITs']})
@@ -2541,6 +2668,54 @@ class RunToolTests(unittest.TestCase):
             runner.main(cli + ['--revision', SHA, '--maven-arg=-DskipTests=false'])
         with self.assertRaisesRegex(ValueError, 'fixed arguments'):
             runner.main(cli + ['--revision', SHA, '--services', 'postgres'])
+
+    def test_image_run_on_the_internal_registry_takes_its_base_and_host_only_on_openshift(self):
+        selection = runner.image_selection('internal', 'ai-sdlc-production', 'openshift')
+        registry = 'image-registry.openshift-image-registry.svc:5000/ai-sdlc-production'
+        self.assertEqual(selection['registry'], registry)
+        base = registry + '/superheroes-jvm-base@sha256:' + 'b' * 64
+        run = runner.maven_image('a/b', SHA, 'rest-villains', base, 'image-registry.openshift-image-registry.svc:5000',
+                                 selection=selection)
+        self.assertEqual({p['name']: p['value'] for p in run['spec']['params'] if p['name'] in ('base-image', 'registry-address')},
+                         {'base-image': base, 'registry-address': 'image-registry.openshift-image-registry.svc:5000'})
+        for bad_base, bad_address in ((runner.DELIVERY_REGISTRY + '/superheroes-jvm-base@sha256:' + 'b' * 64,
+                                       'image-registry.openshift-image-registry.svc:5000'),
+                                      (registry.replace('ai-sdlc-production', 'other') + '/base@sha256:' + 'b' * 64,
+                                       'image-registry.openshift-image-registry.svc:5000'),
+                                      (registry + '/base:1', 'image-registry.openshift-image-registry.svc:5000'),
+                                      (base, '10.96.200.50:5000'), (base, '')):
+            with self.assertRaises(ValueError, msg=(bad_base, bad_address)):
+                runner.maven_image('a/b', SHA, 'rest-villains', bad_base, bad_address, selection=selection)
+        with self.assertRaisesRegex(ValueError, 'requires --platform openshift'):
+            runner.image_selection('internal', 'ai-sdlc-production', 'kind')
+        with self.assertRaises(ValueError):
+            runner.image_selection('external')
+        # The zot selection is the default, unchanged.
+        zot_base = runner.DELIVERY_REGISTRY + '/superheroes-jvm-base@sha256:' + 'b' * 64
+        self.assertEqual(runner.maven_image('a/b', SHA, 'rest-villains', zot_base, '10.96.200.50:5000'),
+                         runner.maven_image('a/b', SHA, 'rest-villains', zot_base, '10.96.200.50:5000',
+                                            selection=runner.image_selection()))
+        good = registry + '/rest-villains@sha256:' + 'c' * 64
+        observed = {'succeeded': True, 'commit': SHA, 'image': good, 'summary': {'module': 'rest-villains', 'mavenExitCode': 0}}
+        self.assertTrue(runner.passed(observed, SHA, registry))
+        self.assertFalse(runner.passed(observed, SHA), 'the zot run refuses an integrated registry image')
+        self.assertFalse(runner.passed(dict(observed, image=runner.DELIVERY_REGISTRY + '/rest-villains@sha256:' + 'c' * 64),
+                                       SHA, registry))
+        cli = ['maven-image', '--project', str(PROJECT), '--module', 'rest-villains', '--base-image', base, '--revision', SHA,
+               '--delivery-registry', 'internal', '--platform', 'openshift']
+        args = argparse.Namespace(pipeline='maven-image', delivery_registry='internal', delivery_namespace='ai-sdlc-production',
+                                  platform='openshift')
+        self.assertEqual(runner.image_registry(args), registry)
+        with patch.object(runner, 'connect', side_effect=ValueError('connect')) as connect:
+            with self.assertRaisesRegex(ValueError, 'connect'):
+                runner.main(cli)
+            connect.assert_called_once_with('ai-sdlc', 'openshift')
+        with self.assertRaisesRegex(ValueError, 'requires --platform openshift'):
+            runner.main(cli[:-2])
+        with self.assertRaisesRegex(ValueError, 'integrated registry host'):
+            runner.main(cli + ['--registry-address', '10.96.200.50:5000'])
+        with self.assertRaisesRegex(ValueError, 'maven-image only'):
+            runner.main(['maven-build-test', '--revision', SHA, '--delivery-registry', 'internal'])
 
     def test_audit_run_binds_its_pipeline_inputs_and_passes_when_complete(self):
         run = runner.dependency_audit('a/b', SHA, 'maven', 'rest-villains')
@@ -2677,6 +2852,8 @@ class RunToolTests(unittest.TestCase):
             created, names = [], iter(['run-1', 'run-2'])
 
             def fake_run(argv, **kwargs):
+                if 'configmap' in argv:  # the installed storage class: none
+                    return Mock(returncode=0, stdout='', stderr='')
                 created.append(json.loads(kwargs['input']))
                 return Mock(returncode=0 if created_ok else 1, stdout=json.dumps({'metadata': {'name': next(names)}}), stderr='refused')
             outcomes = iter(passes)
@@ -2824,7 +3001,8 @@ class RunToolTests(unittest.TestCase):
             {'key': 'ai-sdlc.io/sandbox', 'operator': 'Equal', 'value': 'true', 'effect': 'NoSchedule'}]},
             'the installer template and the admitted values must stay identical')
         # Per-task overrides still allow no placement fields.
-        self.assertIn("s.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName'])", rules)
+        self.assertIn("s.podTemplate.all(k, k in ['automountServiceAccountToken', 'securityContext', 'runtimeClassName', 'priorityClassName', "
+                      "'dnsPolicy', 'dnsConfig'])", rules)
 
     def test_admission_requires_the_sandbox_for_build_test(self):
         rules = ' '.join(v['expression'] for v in by_kind('ValidatingAdmissionPolicy')['ai-sdlc-ci-pipelineruns']['spec']['validations'])
@@ -2838,6 +3016,61 @@ class RunToolTests(unittest.TestCase):
         for bad in (dict(ok, succeeded=False), dict(ok, commit='0' * 40), dict(ok, commit=None),
                     dict(ok, summary={'mavenExitCode': 1}), dict(ok, summary=None), dict(ok, summary={'mavenExitCode': '0'})):
             self.assertFalse(runner.passed(bad, SHA), bad)
+
+
+
+class RunToolPlatformTests(unittest.TestCase):
+    """tools/tekton_ci_run.py --platform openshift (#1141 O10)."""
+
+    def test_kind_runs_are_unchanged_and_openshift_runs_carry_no_fixed_identity(self):
+        rendered = runner.maven_build_test('os-santiago/quarkus-super-heroes', SHA, 'rest-villains', ['none'], [], 'kata')
+        self.assertIs(runner.for_platform(rendered, 'kind'), rendered)
+        self.assertEqual(rendered['spec']['taskRunTemplate']['podTemplate']['securityContext'], runner.POD_SECURITY)
+        openshift = runner.for_platform(rendered, 'openshift')
+        templates = [openshift['spec']['taskRunTemplate']['podTemplate']] + [t['podTemplate'] for t in openshift['spec']['taskRunSpecs']]
+        for template in templates:
+            self.assertEqual(template['securityContext'], {'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}})
+        self.assertEqual(openshift['spec']['taskRunSpecs'][0]['podTemplate']['runtimeClassName'], 'kata')
+        self.assertEqual(rendered['spec']['taskRunTemplate']['podTemplate']['securityContext'], runner.POD_SECURITY,
+                         'the kind rendering is not modified in place')
+        with self.assertRaises(ValueError):
+            runner.for_platform(rendered, 'konflux')
+
+    def test_openshift_main_uses_the_openshift_record_and_skips_kind_node_checks(self):
+        created = []
+
+        def fake_run(command, **kwargs):
+            if 'configmap' in command:  # the installed storage class: none
+                return Mock(returncode=0, stdout='', stderr='')
+            created.append(json.loads(kwargs['input']))
+            return Mock(returncode=0, stdout=json.dumps({'metadata': {'name': 'run-1'}}), stderr='')
+        with patch.object(runner, 'connect', return_value=['kubectl']) as connect, \
+             patch.object(runner, 'require_runtime_class') as runtime_class, \
+             patch.object(runner, 'sandbox_ready', side_effect=AssertionError('kind node check on OpenShift')), \
+             patch.object(runner, 'run', side_effect=fake_run), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(runner.main(['maven-build-test', '--cluster', 'c', '--platform', 'openshift', '--runtime-class', 'kata',
+                                          '--repository', 'os-santiago/quarkus-super-heroes', '--revision', SHA, '--module', 'rest-villains']), 0)
+        self.assertEqual(connect.call_args.args, ('c', 'openshift'))
+        self.assertEqual(runtime_class.call_args.args, (['kubectl'], 'kata'))
+        self.assertNotIn('runAsUser', json.dumps(created))
+
+    def test_openshift_connect_refuses_a_different_cluster(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory, 'ai-sdlc/c')
+            state.mkdir(parents=True)
+            state.joinpath('openshift-ownership.json').write_text(json.dumps(
+                {'cluster': 'c', 'platform': 'openshift', 'context': 'admin', 'clusterUID': 'uid-1'}))
+            import install
+            with patch.dict('os.environ', {'XDG_STATE_HOME': directory}), \
+                 patch.object(install, 'tools', return_value={'kubectl': 'kubectl'}):
+                with patch.object(runner, 'run', return_value=Mock(stdout='uid-1\n')) as run:
+                    kubectl = runner.connect('c', 'openshift')
+                self.assertEqual(kubectl[-2:], ['--context', 'admin'])
+                self.assertIn('kube-system', run.call_args.args[0])
+                with patch.object(runner, 'run', return_value=Mock(stdout='uid-2\n')), \
+                     self.assertRaisesRegex(ValueError, 'differs from the installation record'):
+                    runner.connect('c', 'openshift')
 
 
 if __name__ == '__main__':

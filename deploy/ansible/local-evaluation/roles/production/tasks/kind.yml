@@ -1,0 +1,42 @@
+---
+# kind: the production node, the image pipeline, the zot registry and its
+# push credential, the node's containerd mapping and the podman-built base
+# image.
+- name: Read the production node
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'node', ai_sdlc_production_node_name, '-o', 'json'] }}"
+  register: ai_sdlc_production_node_raw
+  changed_when: false
+  check_mode: false
+
+- name: Record the production node address
+  ansible.builtin.set_fact:
+    ai_sdlc_production_node_ip: >-
+      {{ (ai_sdlc_production_node_raw.stdout | from_json).status.addresses
+         | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address') | first | default('') }}
+    ai_sdlc_production_node_taints: "{{ (ai_sdlc_production_node_raw.stdout | from_json).spec.taints | default([]) }}"
+
+- name: Require a schedulable production node with an address
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_production_node_ip is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
+      - ai_sdlc_production_node_taints | selectattr('effect', 'in', ['NoSchedule', 'NoExecute']) | list | length == 0
+    fail_msg: >-
+      {{ ai_sdlc_production_node_name }} has no IPv4 InternalIP or is tainted; the production workloads carry no
+      tolerations. Set ai_sdlc_production_node to an untainted node.
+    quiet: true
+
+- name: Check the image pipeline
+  ansible.builtin.include_tasks: pipeline.yml
+
+- name: Prepare the push credential
+  ansible.builtin.include_tasks: credential.yml
+
+- name: Reconcile the delivery registry
+  ansible.builtin.include_tasks: registry.yml
+
+- name: Map the registry name on the production node
+  ansible.builtin.include_tasks: node.yml
+
+- name: Make the runtime base image present
+  ansible.builtin.include_tasks: base.yml

@@ -778,8 +778,9 @@ func (d *deriver) reconciled(l link, stage string, r store.FlowVerdict, effects 
 // generator requested through the mailbox) as execution / tool-call /
 // progressed with its duration and state. A failed build or test run is a
 // result the generator reads, not a stage failure, so it stays progressed
-// with status=failed; a run that errored or that recovery abandoned is also
-// degraded. A started run is still in flight and has no event yet. The
+// with status=failed; a run that errored, that was cancelled at its deadline
+// (status=timeout, tool-timeout: the window may be too short for the
+// platform, #1194) or that recovery abandoned is also degraded. A started run is still in flight and has no event yet. The
 // journal records no tool kind, target or test counts (the summary is kept
 // by digest only), so none are shown.
 func (d *deriver) tools(l link, calls []store.FlowToolCall, key string) {
@@ -790,7 +791,7 @@ func (d *deriver) tools(l link, calls []store.FlowToolCall, key string) {
 		seq := strconv.Itoa(c.Sequence)
 		a := attrs("sequence", seq, "status", c.State)
 		d.emit(l, "execution", "tool-call", flowevent.KindProgressed, "", *c.FinishedAt, ms(c.FinishedAt.Sub(c.CreatedAt)), 0, a, key, "tool", seq)
-		if c.State == "error" || c.State == "abandoned" {
+		if c.State == "error" || c.State == "abandoned" || c.State == "timeout" {
 			d.emit(l, "execution", "tool-call", flowevent.KindDegraded, "tool-"+c.State, *c.FinishedAt, 0, 0, a, key, "tool", seq, "degraded")
 		}
 	}

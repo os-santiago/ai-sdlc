@@ -246,8 +246,11 @@ execution controller (worker) ──pods/exec read-tool──┘
   can grow its encoding (up to six times for control characters), and the
   request bound allows for that. `apply-candidate` verifies the digest,
   refuses binary changes, symbolic links (mode 120000), submodules (160000)
-  and paths outside the tree or under `.git`, applies the diff to the work
-  tree and the index together (`git apply --index`, symlinks disabled), fails
+  and paths outside the tree or under `.git`, refreshes the index's stat
+  data (the checkout ran in another pod, and remounting the volume can change
+  every file's ctime, for example through the kubelet's fsGroup ownership
+  change on Ceph RBD; content changes stay detected), applies the diff to the
+  work tree and the index together (`git apply --index`, symlinks disabled), fails
   if the work tree then differs from the index (untracked, ignored or
   unstaged files; the tools server sends moves as a deletion and an addition,
   `git diff --no-renames`, and the check reads status without rename
@@ -361,7 +364,14 @@ execution controller (worker) ──pods/exec read-tool──┘
   messages: 400 a repair change that does not apply to its starting tree or
   exceeds the bound, 403 outside the assignment's tools or the manifest scope, 429
   budget exhausted or another call running, 504 deadline, 500 failure; no
-  cluster detail or log is forwarded.
+  cluster detail or log is forwarded. A PipelineRun cancelled because the
+  deadline passed (`tektontasks.ToolTimeoutError`, #1194) is answered 504
+  with a timeout text and one bounded JSON line (`status` `timeout`, the
+  tool, target and PipelineRun names, `elapsedSeconds`, and `budgetSeconds`,
+  the deadline the call actually had; `cancellation` `unconfirmed` when the
+  cancel request failed),
+  so the generator can tell a build that did not finish from one that
+  failed.
 - **Allowlist.** `tektontasks.InvokeTool` accepts only a tool named in
   `tekton.tools`, a declared target, and npm package names; repository,
   revision, services and Maven switches come from the manifest and the
@@ -386,8 +396,10 @@ execution controller (worker) ──pods/exec read-tool──┘
   1..8 like `model_calls`. `store.BeginToolCall` assigns the next sequence
   only while the allocation's execution is claimed and unexpired, and
   refuses while another call of the allocation is `started` or beyond 8
-  calls. `store.FinishToolCall` moves a `started` call to `passed`, `failed`
-  or `error` exactly once; table checks require a PipelineRun, revision and
+  calls. `store.FinishToolCall` moves a `started` call to `passed`, `failed`,
+  `error` or `timeout` (a run cancelled at its deadline, migration
+  `0070_tool_call_timeout.sql`; on an older schema the controller journals
+  it as `error`) exactly once; table checks require a PipelineRun, revision and
   summary digest for `passed` and `failed`; a `started` call may carry only
   the object names (`store.RecordToolCallObjects`, set once). When execution claim recovery stops an execution, its call left
   `started` becomes `abandoned`, keeping any object names: the outcome is

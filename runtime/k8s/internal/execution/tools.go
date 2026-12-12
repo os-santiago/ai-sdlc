@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -45,6 +46,9 @@ type toolDispatch struct {
 	previous  modelmailbox.Envelope
 	// reads tolerates a bounded streak of transient read failures.
 	reads readTolerance
+	// window is the profile's tool window (tools.seconds): the mailbox
+	// expires a request that long after the generator sent it.
+	window time.Duration
 }
 
 // toolAnswerMargin is how long before the request expires the controller
@@ -63,9 +67,22 @@ var toolAuthorizeEvery = 10 * time.Second
 // twice. A streak of maxConsecutiveReadFailures, or one that outlasts
 // toolReadStreakBound, stops as execution-tool-read-<step>; any other read
 // failure stops at once.
+//
+// A worker exit observed before the read (podtransport.ErrWorkerExited) is
+// not a read failure: the read helper never ran, so nothing was observed and
+// no call is pending for a generator that can no longer wait for an answer.
+// It counts as "nothing pending", and the drive loop's next cycle observes
+// the exit and decides on its code exactly as for the model read (#1203): a
+// generator that finishes right after its last tool answer must not stop the
+// run as a failed tool read.
 func (d *toolDispatch) poll(ctx context.Context) error {
 	started := controllerNow()
 	request, err := d.session.ReadToolRequest(ctx)
+	if errors.Is(err, podtransport.ErrWorkerExited) {
+		d.reads.reset()
+		readLog("generator tool read deferred: step=worker-exited (the drive observes the exit next cycle)")
+		return nil
+	}
 	if err != nil && !errors.Is(err, modelmailbox.ErrPending) {
 		d.reads.path, d.reads.bound = "generator tool read", toolReadStreakBound
 		if ctx.Err() == nil && d.reads.tolerate(err, started) {
@@ -103,7 +120,14 @@ func (d *toolDispatch) poll(ctx context.Context) error {
 	if lost() || ctx.Err() != nil {
 		return driveStop{"execution-authority"}
 	}
-	if err != nil {
+	var timeout *tektontasks.ToolTimeoutError
+	if errors.As(err, &timeout) {
+		elapsed, deadline := timeout.Elapsed, timeout.Deadline
+		if deadline <= 0 {
+			elapsed, deadline = d.elapsed(request, started), d.window
+		}
+		status, text, passed = 504, toolTimeoutText(call, timeout.PipelineRun, elapsed, deadline, timeout.Unconfirmed), false
+	} else if err != nil {
 		status, text = toolFailure(err)
 		passed = false
 	}
@@ -146,6 +170,48 @@ func (d *toolDispatch) watchAuthority(ctx context.Context, cancel context.Cancel
 		}
 	}()
 	return lost.Load
+}
+
+// elapsed is how long ago the generator sent request: the window minus what
+// was left of it, or, without a window, since the controller read it.
+func (d *toolDispatch) elapsed(request modelmailbox.Envelope, read time.Time) time.Duration {
+	now := controllerNow()
+	if d.window <= 0 {
+		return now.Sub(read)
+	}
+	return max(d.window-time.UnixMilli(request.ExpiresAt).Sub(now), 0)
+}
+
+// toolTimeoutText tells the generator that a tool run was cancelled at its
+// deadline (#1194): the build did not finish, which is neither a build
+// failure nor a refused call. deadline is the bound the call actually had
+// (the tool window, or less when the generation had less time left);
+// unconfirmed says the cancellation request failed. Every value is
+// controller-held or a declared tool and target name (ParseToolCall and
+// authorizeToolCall bound them), so the text is bounded and carries no run
+// output.
+func toolTimeoutText(call tektontasks.ToolCall, pipelineRun string, elapsed, deadline time.Duration, unconfirmed bool) string {
+	raw, _ := json.Marshal(struct {
+		Status         string `json:"status"`
+		Tool           string `json:"tool"`
+		Target         string `json:"target"`
+		PipelineRun    string `json:"pipelineRun,omitempty"`
+		ElapsedSeconds int64  `json:"elapsedSeconds"`
+		BudgetSeconds  int64  `json:"budgetSeconds,omitempty"`
+		Cancellation   string `json:"cancellation,omitempty"`
+	}{"timeout", call.Tool, call.Target, pipelineRun, int64(elapsed / time.Second), int64(deadline / time.Second),
+		map[bool]string{true: "unconfirmed"}[unconfirmed]})
+	bound := "its bound"
+	if deadline > 0 {
+		bound = fmt.Sprintf("its %d s deadline", int64(deadline/time.Second))
+	}
+	what := fmt.Sprintf("it was cancelled after %d s, at %s, before the build finished", int64(elapsed/time.Second), bound)
+	if unconfirmed {
+		what = fmt.Sprintf("deadline reached; cancellation not confirmed (it ran %d s of %s and the build had not finished)", int64(elapsed/time.Second), bound)
+	}
+	return "The tool run timed out: " + what + ". " +
+		"This is not a build or test failure and says nothing about the change. Calling the same tool again will likely time out too; " +
+		"continue without this result, or call it on a smaller target if one is declared.\n" + string(raw)
 }
 
 // authorizeToolCall checks a call against the assignment's tool spec on the
@@ -213,10 +279,6 @@ func toolPayload(text string, passed bool) []byte {
 	}
 }
 
-// CIRuntimeClass is the sandbox class the CI namespace's admission requires
-// for build-test, the only catalog task that runs candidate code.
-const CIRuntimeClass = "ai-sdlc-offline"
-
 // toolPoll is how often a running tool's PipelineRun is observed.
 const toolPoll = 10 * time.Second
 
@@ -238,8 +300,17 @@ func generatorTools(ctx context.Context, prepared Prepared, load LifecycleLoader
 	if !executor.ToolsEnabled(p, a.Tools) {
 		return nil, nil
 	}
-	inputs, _, err := load(ctx)
+	inputs, placement, err := load(ctx)
 	if err != nil {
+		return nil, ErrAuthority
+	}
+	// build-test, the only catalog task that runs candidate code, runs in the
+	// sandbox class the CI namespace's admission requires: the installation's
+	// configured class (ai-sdlc-offline on kind, the platform class such as
+	// kata on OpenShift), the same value the installer templates the CI
+	// admission policy with (#1172).
+	runtimeClass := placement.SandboxRuntimeClass()
+	if !executor.ValidRuntimeClass(runtimeClass) {
 		return nil, ErrAuthority
 	}
 	m, ok := project.BoundOrNone(a.Repository, inputs.Policy.ProjectSHA256)
@@ -260,11 +331,11 @@ func generatorTools(ctx context.Context, prepared Prepared, load LifecycleLoader
 	if a.Repair != nil || a.ExternalReview != nil {
 		rebase = repairToolRebase(prepared, a.TreeSHA256)
 	}
-	dispatch := &toolDispatch{session: session, authorize: authorize, run: func(ctx context.Context, call tektontasks.ToolCall) (tektontasks.ToolResult, error) {
+	dispatch := &toolDispatch{session: session, authorize: authorize, window: time.Duration(p.Tools.Seconds) * time.Second, run: func(ctx context.Context, call tektontasks.ToolCall) (tektontasks.ToolResult, error) {
 		if err := authorizeToolCall(a.Tools, call); err != nil {
 			return tektontasks.ToolResult{}, err
 		}
-		return tektontasks.InvokeRebasedTool(ctx, c, journal, budget, m, call, rebase, a.SourceSHA, CIRuntimeClass, toolPoll)
+		return tektontasks.InvokeRebasedTool(ctx, c, journal, budget, m, call, rebase, a.SourceSHA, runtimeClass, toolPoll)
 	}}
 	return dispatch.poll, nil
 }

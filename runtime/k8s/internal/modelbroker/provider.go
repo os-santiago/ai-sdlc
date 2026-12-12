@@ -114,6 +114,17 @@ func (p *Provider) observedInvoke(ctx context.Context, role string, request []by
 	return raw, err
 }
 
+// CompleteOnce is one bounded completion call outside the mailbox protocol,
+// counted in the model call metrics under role. The caller builds the whole
+// request from fixed text and data it already holds, bounds ctx, and must
+// treat the response as untrusted model output. Like every call here it is
+// never retried. Only the independent reviewer's confirmation of an
+// already-satisfied verification decision uses it
+// (reviewflow.AlreadySatisfiedReviewer, issue #1102).
+func (p *Provider) CompleteOnce(ctx context.Context, role string, request []byte, responseLimit int) ([]byte, error) {
+	return p.observedInvoke(ctx, role, request, responseLimit)
+}
+
 // failedTransfer classifies a failed request or body read: an explicit
 // cancellation of the caller's context, the caller's deadline or a transport
 // timeout, otherwise a transport failure.

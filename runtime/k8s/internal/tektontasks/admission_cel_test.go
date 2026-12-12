@@ -42,7 +42,12 @@ type policySpec struct {
 
 func loadPolicies(t *testing.T) map[string]policySpec {
 	t.Helper()
-	raw, err := os.ReadFile("../../deploy/tekton-ci/ci/admission-policy.yaml")
+	return loadPolicyFile(t, "../../deploy/tekton-ci/ci/admission-policy.yaml")
+}
+
+func loadPolicyFile(t *testing.T, path string) map[string]policySpec {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,9 +225,24 @@ func TestCIAdmissionPoliciesAdmitTheToolRunAndRefuseMutations(t *testing.T) {
 		return nil
 	}
 	for name, change := range map[string]func(map[string]any){
-		"runc":          func(s map[string]any) { buildTest(s)["runtimeClassName"] = "runc" },
-		"no-sandbox":    func(s map[string]any) { delete(buildTest(s), "runtimeClassName") },
-		"no-priority":   func(s map[string]any) { delete(buildTest(s), "priorityClassName") },
+		"runc":        func(s map[string]any) { buildTest(s)["runtimeClassName"] = "runc" },
+		"no-sandbox":  func(s map[string]any) { delete(buildTest(s), "runtimeClassName") },
+		"no-priority": func(s map[string]any) { delete(buildTest(s), "priorityClassName") },
+		// Name resolution: loopback only (issue 1198), never a cluster
+		// or outside resolver, a search domain or a half-stated pair.
+		"cluster-dns": func(s map[string]any) { buildTest(s)["dnsPolicy"] = "ClusterFirst" },
+		"host-dns":    func(s map[string]any) { buildTest(s)["dnsPolicy"] = "Default" },
+		"other-nameserver": func(s map[string]any) {
+			buildTest(s)["dnsConfig"] = map[string]any{"nameservers": []any{"172.30.0.10"}}
+		},
+		"search-domain": func(s map[string]any) {
+			buildTest(s)["dnsConfig"].(map[string]any)["searches"] = []any{"svc.cluster.local"}
+		},
+		"dns-policy-alone": func(s map[string]any) { delete(buildTest(s), "dnsConfig") },
+		"dns-config-alone": func(s map[string]any) { delete(buildTest(s), "dnsPolicy") },
+		"run-template-dns": func(s map[string]any) {
+			s["taskRunTemplate"].(map[string]any)["podTemplate"].(map[string]any)["dnsPolicy"] = "None"
+		},
 		"other-account": func(s map[string]any) { s["taskRunTemplate"].(map[string]any)["serviceAccountName"] = "default" },
 		"other-pipeline": func(s map[string]any) {
 			s["pipelineRef"].(map[string]any)["name"] = "custom"
@@ -313,6 +333,92 @@ func TestCIAdmissionPoliciesKeepTheEgressLabel(t *testing.T) {
 	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: changed, oldObject: run}); got != "deny" {
 		t.Fatal("egress label change admitted", got)
 	}
+	// tekton.dev/task added after creation would reach TaskRuns created
+	// later and satisfy ai-sdlc-ci-taskrun-task-labels without the Task's labels.
+	marked := plain(t, run)
+	marked["metadata"].(map[string]any)["labels"].(map[string]any)["tekton.dev/task"] = "source-checkout"
+	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: marked, oldObject: run}); got != "deny" {
+		t.Fatal("tekton.dev/task added on update admitted", got)
+	}
+	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: run, oldObject: marked}); got != "deny" {
+		t.Fatal("tekton.dev/task removed on update admitted", got)
+	}
+	cancelled := plain(t, run)
+	cancelled["spec"].(map[string]any)["status"] = "Cancelled"
+	if got := verdict(t, labels, admission{operation: "UPDATE", resource: "pipelineruns", username: controllerSA, object: cancelled, oldObject: run}); got != "admit" {
+		t.Fatal("cancellation refused", got)
+	}
+}
+
+// A PipelineRun cannot carry tekton.dev/task: it propagates to every TaskRun
+// and would satisfy ai-sdlc-ci-taskrun-task-labels without the Task's labels.
+func TestCIAdmissionPoliciesRefuseARunThatPresetsTheTaskLabel(t *testing.T) {
+	runs := loadPolicies(t)["ai-sdlc-ci-pipelineruns"]
+	run, _ := toolRun(t)
+	preset := plain(t, run)
+	preset["metadata"].(map[string]any)["labels"].(map[string]any)["tekton.dev/task"] = "source-checkout"
+	if got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: controllerSA, object: preset}); got != "deny" {
+		t.Fatal("a run presetting tekton.dev/task admitted", got)
+	}
+	perTask := plain(t, run)
+	spec := perTask["spec"].(map[string]any)
+	spec["taskRunSpecs"] = append(spec["taskRunSpecs"].([]any), map[string]any{"pipelineTaskName": "checkout",
+		"metadata": map[string]any{"labels": map[string]any{"tekton.dev/task": "source-checkout"}}})
+	if got := verdict(t, runs, admission{operation: "CREATE", resource: "pipelineruns", username: controllerSA, object: perTask}); got != "deny" {
+		t.Fatal("a per-task tekton.dev/task label admitted", got)
+	}
+}
+
+// The Tekton controller stores the resolved Task in status.taskSpec once; a
+// TaskRun whose label update lost the race must not have that status stored
+// without the Task's labels, or its pod is created without its egress label
+// (tektoncd/pipeline#4477).
+func TestCIAdmissionPoliciesRefuseStoringATaskSpecWithoutTheTaskLabels(t *testing.T) {
+	for _, file := range []string{"../../deploy/tekton-ci/ci/admission-policy.yaml", openshiftPolicies} {
+		policy, ok := loadPolicyFile(t, file)["ai-sdlc-ci-taskrun-task-labels"]
+		if !ok {
+			t.Fatal("no ai-sdlc-ci-taskrun-task-labels policy in", file)
+		}
+		const tektonController = "system:serviceaccount:openshift-pipelines:tekton-pipelines-controller"
+		taskRun := func(labels map[string]any, status map[string]any) map[string]any {
+			object := map[string]any{"apiVersion": "tekton.dev/v1", "kind": "TaskRun",
+				"metadata": map[string]any{"name": "r-checkout", "namespace": "ai-sdlc-ci", "labels": labels},
+				"spec":     map[string]any{"taskRef": map[string]any{"kind": "Task", "name": "source-checkout"}}}
+			if status != nil {
+				object["status"] = status
+			}
+			return plain(t, object)
+		}
+		created := map[string]any{"tekton.dev/pipelineTask": "checkout", "tekton.dev/pipelineRun": "r"}
+		merged := map[string]any{"tekton.dev/pipelineTask": "checkout", "tekton.dev/pipelineRun": "r",
+			"tekton.dev/task": "source-checkout", "ai-sdlc.io/ci-egress": "fetch"}
+		resolved := map[string]any{"podName": "", "taskSpec": map[string]any{"steps": []any{map[string]any{"name": "clone"}}}}
+		pending := map[string]any{"podName": ""}
+		update := func(object, old map[string]any) string {
+			return verdict(t, policy, admission{operation: "UPDATE", resource: "taskruns/status", username: tektonController,
+				object: object, oldObject: old})
+		}
+		for name, c := range map[string]struct {
+			object, old map[string]any
+			want        string
+		}{
+			"labels merged":              {taskRun(merged, resolved), taskRun(merged, nil), "admit"},
+			"labels lost":                {taskRun(created, resolved), taskRun(created, nil), "deny"},
+			"labels lost, status exists": {taskRun(created, resolved), taskRun(created, pending), "deny"},
+			"spec already stored":        {taskRun(created, resolved), taskRun(created, resolved), "admit"},
+			"no spec yet":                {taskRun(created, pending), taskRun(created, nil), "admit"},
+		} {
+			if got := update(c.object, c.old); got != c.want {
+				t.Fatal(file, name, got)
+			}
+		}
+		// The policy judges status writes only: creating the TaskRun (labels
+		// arrive later) and its metadata updates are not its concern.
+		if got := verdict(t, policy, admission{operation: "CREATE", resource: "taskruns", username: tektonController,
+			object: taskRun(created, nil)}); got != "skip" {
+			t.Fatal(file, "create judged", got)
+		}
+	}
 }
 
 // imageRun is the PipelineRun tools/tekton_ci_run.py renders for
@@ -327,6 +433,8 @@ func imageRun(t *testing.T) map[string]any {
 	}
 	sandboxed["runtimeClassName"] = "ai-sdlc-offline"
 	sandboxed["priorityClassName"] = "ai-sdlc-ci-candidate"
+	sandboxed["dnsPolicy"] = "None"
+	sandboxed["dnsConfig"] = map[string]any{"nameservers": []any{"127.0.0.1"}}
 	return plain(t, map[string]any{
 		"apiVersion": "tekton.dev/v1", "kind": "PipelineRun",
 		"metadata": map[string]any{"generateName": "maven-image-", "namespace": "ai-sdlc-ci",

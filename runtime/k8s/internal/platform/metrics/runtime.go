@@ -89,6 +89,9 @@ var (
 	mergeReconciliations = Default.NewCounter("ai_sdlc_merge_reconciliations_total",
 		"Read-only reconciliations of uncertain merge effects, by outcome.",
 		OneOf("outcome", MergeReconciliationOutcomes...))
+	alreadySatisfiedReviews = Default.NewCounter("ai_sdlc_already_satisfied_reviews_total",
+		"Independent reviewer confirmations of an already-satisfied verification decision, by outcome.",
+		OneOf("outcome", AlreadySatisfiedReviewOutcomes...))
 	mergeAttemptsExhausted = Default.NewCounter("ai_sdlc_merge_attempts_exhausted_total",
 		"Publications whose last allowed merge attempt stopped before any send; none is attempted again.")
 	mergeWaiting = Default.NewGauge("ai_sdlc_merge_waiting",
@@ -184,6 +187,16 @@ func ModelCall(role, outcome string, elapsed time.Duration) {
 	modelCalls.Inc(role, outcome)
 	modelCallSeconds.Observe(elapsed.Seconds(), role, outcome)
 }
+
+// AlreadySatisfiedReviewOutcomes is the closed label set of the independent
+// reviewer's confirmation of an already-satisfied verification decision
+// (verificationflow.ReviewConfirmed, ReviewDisagreed, ReviewUncertain).
+var AlreadySatisfiedReviewOutcomes = []string{"confirmed", "disagreed", "uncertain"}
+
+// AlreadySatisfiedReview counts one confirmation of an already-satisfied
+// decision by its outcome. Values outside the closed set are recorded as
+// "other"; never pass model text.
+func AlreadySatisfiedReview(outcome string) { alreadySatisfiedReviews.Inc(outcome) }
 
 // Delivery counts one terminal publication or merge outcome.
 func Delivery(outcome string) { deliveries.Inc(outcome) }

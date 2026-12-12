@@ -92,15 +92,21 @@ func (t *TestsRun) Names() (config, pod string) {
 }
 
 func (t *TestsRun) CreateConfig(ctx context.Context) (string, error) {
-	if t == nil || t.resources.isolation(ctx) != nil {
+	if t == nil {
 		return "", ErrTransport
+	}
+	if err := t.resources.isolation(ctx); err != nil {
+		return "", createRefusal{reason: "isolation", cause: err}
 	}
 	return t.resources.CreateConfig(ctx)
 }
 
 func (t *TestsRun) CreatePod(ctx context.Context, configUID string) (string, error) {
-	if t == nil || t.resources.isolation(ctx) != nil {
+	if t == nil {
 		return "", ErrTransport
+	}
+	if err := t.resources.isolation(ctx); err != nil {
+		return "", createRefusal{reason: "isolation", cause: err}
 	}
 	return t.resources.CreatePodObserved(ctx, configUID)
 }
@@ -629,11 +635,14 @@ func exchangeStep(step string, ctx context.Context, err error) string {
 		return step + "-permission"
 	case ctx.Err() != nil:
 		return step + "-timeout"
+	case helperStep(err) == "helper-upgrade":
+		// The exec upgrade was refused on both protocols (#1168).
+		return step + "-upgrade"
 	}
 	return step + "-request"
 }
 
-var testsSteps = regexp.MustCompile(`^((import-before|import-after|ready-after)-)?observe-(uid|request|permission|status|template|phase|container|progress|service)$|^(import-(repeat|encode|before-state|after-state|exit|receipt)|ready-(exit|after-state)|(import|ready)-transfer-(request|permission|timeout))$`)
+var testsSteps = regexp.MustCompile(`^((import-before|import-after|ready-after)-)?observe-(uid|request|permission|status|template|phase|container|progress|service)$|^(import-(repeat|encode|before-state|after-state|exit|receipt)|ready-(exit|after-state)|(import|ready)-transfer-(request|permission|timeout|upgrade))$`)
 
 // TestsStep returns the failed repository-tests step, or "" for any other
 // error.
