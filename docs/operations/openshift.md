@@ -14,7 +14,7 @@ be recreated whenever needed:
 cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, credential paths
 ./install.sh openshift up     --config ocp.json --plan   # offline: every step, nothing read or changed
 ./install.sh openshift up     --config ocp.json          # operators, sandbox, registry check, installer
-./install.sh openshift status --config ocp.json          # read-only, per layer
+./install.sh openshift status --config ocp.json          # read-only per layer (modelBridge: probe pods)
 ./install.sh openshift down   --config ocp.json          # lists, then asks for the cluster name
 ```
 
@@ -98,6 +98,24 @@ puts the installing user and any `admins.users` in it. Every member is a CI
 administrator. A Group that up did not create needs `admins.adoptExisting`.
 `down` removes the Group when up created it
 ([administrator group](#administrator-group)).
+
+When the model upstream is the [remote model bridge](remote-model-bridge.md)
+running on the installer host itself, the optional `modelBridge` block
+(`{"mode": "local-caddy"}`; off when absent) keeps Caddy's `CLUSTER_EGRESS`
+allowlist matched to the cluster. Before the installer, up measures each
+schedulable node's public egress with one short-lived pod per node, in a
+temporary namespace it creates and deletes as the configured administrator.
+It then admits those addresses, plus the installer host while it installs,
+and by default keeps the entries it did not add (another cluster's, an
+operator's). It rewrites the environment file under a lock only when it
+changed, restarts Caddy, and checks from every node that `/v1/models`
+answers 401 and not 403. After a successful install it removes the host
+address again, best effort: a failure there is a warning, not a failed up.
+`status` reports `model-bridge-egress-drift` when node addresses changed,
+for example after a cluster restart. This needs root on the installer host
+and a cluster without an `EgressIP`. Where an `EgressIP` is available, it
+remains the stable choice
+([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).
 
 The installer options of the documented demo (the kind evaluation's
 repository manager, dependency overlay and cache, generator tools and
@@ -325,7 +343,11 @@ down refuse a configuration in these cases:
 
 The release and namespaces therefore belong to the only record of that cluster.
 
-`status` is read-only, including the local state. It does not run the
+`status` is read-only, including the local state, with one exception: with
+`modelBridge`, it creates and deletes a temporary probe namespace and pods
+as the configured administrator to measure the node egress
+([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).
+It does not run the
 installer's `status`, which rewrites the saved kubeconfig. It reports `ready`
 only when the installer record matches, the RuntimeClass exists, every
 workload the configuration installs is present with all replicas ready

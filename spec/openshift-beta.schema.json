@@ -723,6 +723,84 @@
           "description": "ReadWriteMany StorageClass for the claims several nodes mount (for example ODF CephFS)"
         }
       }
+    },
+    "modelBridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "description": "Opt-in (#1191), for a model upstream (install.modelUpstream, HTTPS) served by the remote model bridge kit on the installer host itself (docs/operations/remote-model-bridge.md). Before the installer, up measures every schedulable node's public egress with one short-lived pod per node in a temporary namespace of its own (ai-sdlc-egress-probe-<id>, created and deleted by up, as the configured administrator), sets this cluster's CLUSTER_EGRESS entries in envFile to those addresses (a cordoned, tainted or NotReady node keeps its last measured one), additionalCIDRs and (while it installs) the installer host, keeping the entries it did not add unless allowlist is exact, restarts service when the set changed, and checks from every node that GET /v1/models answers 401. A partial measurement never becomes the allowlist; releasing the installer host afterwards is best effort. status reports model-bridge-egress-drift. Requires root on the installer host (the environment file and systemctl); refused when the cluster has an EgressIP.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "local-caddy"
+          ],
+          "description": "local-caddy: the kit's Caddy unit on this host, configured through its environment file"
+        },
+        "envFile": {
+          "type": "string",
+          "pattern": "^/",
+          "maxLength": 4096,
+          "default": "/etc/ai-sdlc-remote-caddy/caddy.env",
+          "description": "Caddy's environment file; only its CLUSTER_EGRESS line and up's state comment above it are read and rewritten, under a lock (other lines, mode, owner and SELinux label kept; the previous file, the lock and the pending marker sit beside the resolved file: <file>.ai-sdlc-up.bak)"
+        },
+        "service": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9:_.@-]{0,250}$",
+          "default": "ai-sdlc-remote-caddy",
+          "description": "The systemd unit restarted after a change"
+        },
+        "admitInstallerHost": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also admit the installer host's public address (read from egressEchoURL) while up installs: ./install.sh local probes the upstream from this host"
+        },
+        "releaseInstallerHost": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove the installer host address again after a successful installer run, unless a node or additionalCIDRs uses it"
+        },
+        "additionalCIDRs": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "default": [],
+          "description": "Networks always kept in CLUSTER_EGRESS (another client, a test address), recorded as up's own",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$"
+          }
+        },
+        "allowlist": {
+          "enum": [
+            "merge",
+            "exact"
+          ],
+          "default": "merge",
+          "description": "merge: replace only the entries up added for this cluster (recorded in a comment line of envFile) and keep every other entry (another cluster's, an operator's); exact: CLUSTER_EGRESS becomes exactly this cluster's entries"
+        },
+        "egressEchoURL": {
+          "type": "string",
+          "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$",
+          "maxLength": 512,
+          "default": "https://api.ipify.org",
+          "description": "A public endpoint that answers with the caller's IP address, read by the probe pods and the installer host"
+        },
+        "probeImage": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._/:@-]{0,511}$",
+          "default": "registry.access.redhat.com/ubi9/ubi-minimal@sha256:969c614c9128a36df6652a1b2a4e8cd20f3bb8ee0e95b4a2942389d374e82d74",
+          "description": "Image of the probe pods (default: ubi9/ubi-minimal 9.9, pinned by digest); it needs /bin/sh and curl"
+        },
+        "probeSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 900,
+          "default": 180,
+          "description": "How long a probe round waits for every pod to finish"
+        }
+      }
     }
   }
 }

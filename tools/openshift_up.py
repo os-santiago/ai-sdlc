@@ -83,6 +83,7 @@ import dependency_cache_warm_install as dependency_cache_warm
 import dependency_proxy_install
 import install
 import install_console
+import openshift_bridge_egress as bridge_egress
 import openshift_install
 import openshift_installer_identity as installer_identity
 import openshift_production_manifest
@@ -289,7 +290,7 @@ def validate(config):
     installer's offline plan then checks the derived flags (up only)."""
     _fields(config, 'The configuration', ('apiVersion', 'kind', 'cluster', 'kubeconfig', 'context', 'install'),
             ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage', 'admins',
-             'installerIdentity'))
+             'installerIdentity', 'modelBridge'))
     if config['apiVersion'] != API_VERSION or config['kind'] != KIND:
         raise ValueError('Unsupported configuration: apiVersion must be ' + API_VERSION + ' and kind ' + KIND)
     _string(config['cluster'], 'cluster', install.CLUSTER_NAME)
@@ -418,6 +419,7 @@ def validate(config):
     validate_console(config)
     validate_production(config)
     validate_storage(config)
+    bridge_egress.validate(config)
     return config
 
 
@@ -1355,6 +1357,7 @@ def plan_up(config):
             step['patchIfNeeded'] = {'resource': delivery_registry.IMAGE_REGISTRY_CONFIG + '/cluster',
                                      'patch': {'spec': {'disableRedirect': True}}, 'warning': IMAGE_REGISTRY_WARNING}
         steps.append(step)
+    steps += bridge_egress.plan_steps(config, 'before')
     if admin_group(config):
         steps.append({'step': 'admin-group',
                       'createIfAbsent': [admin_group_object(config, ['INSTALLING_USER'] + config.get('admins', {}).get('users', []))],
@@ -1398,6 +1401,7 @@ def plan_up(config):
             'revision, waiting up to ciSeconds and then requesting the remaining runs; rerun up when the report\'s '
             'ciCache is not filled (install.dependencyCacheWarm)'))
     steps.append(installer_step)
+    steps += bridge_egress.plan_steps(config, 'after')
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
             'offline': True, 'files': local_files(config), 'identities': identities(config), 'steps': steps,
             'console': console_plan(config), **({'production': production_plan(config)} if 'production' in config else {}),
@@ -2680,6 +2684,7 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     if validation.returncode != 0:
         detail = (validation.stderr or '').strip().splitlines()[-1:] or ['exit %d' % validation.returncode]
         raise ValueError('The installer refused the derived options before any change: ' + detail[0])
+    bridge = bridge_egress.prepare(config)  # modelBridge: checked before any change (#1191)
     cluster_uid = cluster.identity()
     if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster, cluster_uid):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
@@ -2698,6 +2703,9 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     registry = ensure_image_registry(cluster, config)
     if registry is not None:
         report['imageRegistry'] = registry
+    if bridge is not None:
+        # As the admin identity: probe pods per node, then the host's allowlist.
+        report['modelBridge'] = bridge.admit(cluster, cluster_uid)
     if planned is not None:
         # Planned (and refused when impossible) before any change; applied
         # last, so a failed prerequisite leaves no Group behind.
@@ -2762,6 +2770,14 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
             if received:
                 _exit_on_signal(received[0], None)
     report['console'] = console_report(cluster, config)
+    if bridge is not None:
+        # Best effort: the installation is complete; a failed release keeps
+        # the installer host admitted and is a warning, not a failed up.
+        release = report['modelBridgeRelease'] = bridge.release(cluster, cluster_uid)
+        if release and release.get('warning'):
+            warning = release['warning'] + ': ' + release['detail'] + ' (' + release['remedy'] + ')'
+            report.setdefault('warnings', []).append(warning)
+            print('WARNING: ' + warning, file=sys.stderr, flush=True)
     if 'production' in config:
         found = production_routes(cluster, config) if production_exposure(config) == 'route' else ([], [], [])
         report['production'] = dict({'exposure': production_exposure(config), 'roleVars': production_role_vars(config)},
@@ -2874,6 +2890,8 @@ def owned_operators(cluster, cluster_uid, cluster_name):
         for item in cluster.get(resource, selector=selector, **({'namespace': OSC_NAMESPACE} if namespaced else {})):
             if not is_up_owned(item, cluster_uid, cluster_name):
                 continue
+            if resource == 'namespaces' and (_meta(item).get('labels') or {}).get(bridge_egress.PROBE_LABEL):
+                continue  # a modelBridge probe namespace, maybe in use: plan_down lists the stale ones apart
             entry = {'resource': resource, 'name': _meta(item)['name']}
             if namespaced:
                 entry['namespace'] = _meta(item)['namespace']
@@ -2949,6 +2967,9 @@ def plan_down(config, cluster, remove_operators=False):
     if service_account_mode(config) and not usable:
         plan['identityNote'] = ('the installer service account (or its ClusterRole or binding) up created is absent, so '
                                 'down removes the installation with the configured kubeconfig')
+    # modelBridge probe namespaces an interrupted session left behind; a
+    # recent one may belong to a running up or status and is never listed.
+    plan['probeNamespaces'] = bridge_egress.stale_namespaces(cluster, cluster_uid, config['cluster'])
     operators = owned_operators(cluster, cluster_uid, config['cluster'])
     if remove_operators:
         plan['operators'] = operators
@@ -3054,6 +3075,8 @@ def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
     if csvs:
         record_pending(config['cluster'], [p for p in pending_csvs(config['cluster'])
                                            if (p['namespace'], p['name']) not in done])
+    for name in plan.get('probeNamespaces', []):
+        cluster.delete('namespace', name)
     # Last: until the policies are gone the Group is the administrator
     # exemption of whoever runs down.
     groups_removed = {item['name']: delete_admin_group(cluster, item, cluster_uid, config['cluster'])
@@ -3065,7 +3088,8 @@ def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
     kept = [i['resource'] + ' ' + i['name'] + ' (' + i['kept'] + ')' for i in plan.get('operators', []) if i.get('kept')]
     if plan['installerRecord']:
         forget_state(config)
-    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups') if plan.get(k)},
+    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups', 'probeNamespaces')
+                    if plan.get(k)},
                    **({'operators': operators} if operators else {}))
     return dict({'deleted': removed, 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}),
                 **({'adminGroupResults': groups_removed} if groups_removed else {}),
@@ -3206,6 +3230,10 @@ def status(config, cluster, installer=None):
     report['ready'] = bool(report['installer'].get('installed') and report['runtimeClass']['present']
                            and (report.get('tektonCI', {}).get('ready', True))
                            and not report.get('kata', {}).get('problems'))
+    bridge = bridge_egress.status(cluster, config, cluster_uid)
+    if bridge is not None:
+        report['modelBridge'] = bridge
+        report['ready'] = report['ready'] and not bridge['problems']
     return report
 
 
@@ -3333,7 +3361,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     if args.plan:
         return 0
     if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
-            and not plan.get('installerIdentity') and not plan.get('baseSeeder')):
+            and not plan.get('installerIdentity') and not plan.get('baseSeeder') and not plan.get('probeNamespaces')):
         return 0  # Nothing this installation created is listed.
     if not args.yes:
         confirm(config, plan, prompt, interactive)
