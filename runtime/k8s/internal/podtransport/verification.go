@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -264,13 +265,28 @@ func (client *Client) CleanupVerification(ctx context.Context, kind, name, uid s
 // verification effect (begun, neither acknowledged nor known unsent) for its
 // settled reconciliation (store.VerificationReconciliations): a 404 proves
 // that nothing exists under the name (present false); a 200 names the
-// object's UID, which cleanup then deletes exactly. Any other answer is an
-// error and leaves the effect unresolved. It never writes.
-func (client *Client) ObserveVerification(ctx context.Context, kind, name string) (uid string, present bool, err error) {
+// object's UID, which cleanup then deletes exactly, but only an object whose
+// ai-sdlc.io/command annotation names command, the verification request the
+// effect belongs to (every verification workload carries it). Any other
+// answer is an error and leaves the effect unresolved. It never writes.
+func (client *Client) ObserveVerification(ctx context.Context, command, kind, name string) (uid string, present bool, err error) {
+	if !verificationCommand.MatchString(command) || !strings.HasPrefix(name, "verify-"+command[13:45]+"-") {
+		return "", false, ErrTransport
+	}
 	r, resource, err := verificationEffectResource(client, kind, name)
 	if err != nil {
 		return "", false, err
 	}
+	return r.observe(ctx, resource, name, func(_, annotations map[string]string) bool {
+		return annotations[commandAnnotation] == command
+	})
+}
+
+// observe reads the object of an unresolved effect by its deterministic
+// name in r's namespace: a 404 proves absence; a 200 names the UID of an
+// object of exactly that kind, name and namespace that owned accepts. Any
+// other answer is an error. It never writes.
+func (r *Resources) observe(ctx context.Context, resource, name string, owned func(labels, annotations map[string]string) bool) (uid string, present bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	raw, status, err := r.request(ctx, http.MethodGet, resource, name, nil, true)
@@ -287,20 +303,28 @@ func (client *Client) ObserveVerification(ctx context.Context, kind, name string
 	var object struct {
 		Kind     string `json:"kind"`
 		Metadata struct {
-			Name      string `json:"name"`
-			Namespace string `json:"namespace"`
-			UID       string `json:"uid"`
+			Name        string            `json:"name"`
+			Namespace   string            `json:"namespace"`
+			UID         string            `json:"uid"`
+			Labels      map[string]string `json:"labels"`
+			Annotations map[string]string `json:"annotations"`
 		} `json:"metadata"`
 	}
 	expected := "Pod"
 	if resource == "configmaps" {
 		expected = "ConfigMap"
 	}
-	if json.Unmarshal(raw, &object) != nil || object.Kind != expected || object.Metadata.Name != name || object.Metadata.Namespace != VerifierNamespace || !resourceUID.MatchString(object.Metadata.UID) {
+	if json.Unmarshal(raw, &object) != nil || object.Kind != expected || object.Metadata.Name != name || object.Metadata.Namespace != r.binding.Namespace || !resourceUID.MatchString(object.Metadata.UID) || !owned(object.Metadata.Labels, object.Metadata.Annotations) {
 		return "", false, ErrTransport
 	}
 	return object.Metadata.UID, true, nil
 }
+
+// commandAnnotation names the verification request a verification workload
+// belongs to; adoption by observation requires it.
+const commandAnnotation = "ai-sdlc.io/command"
+
+var verificationCommand = regexp.MustCompile(`^verification-[a-f0-9]{64}$`)
 
 // verificationEffectResource binds a verification effect's kind and name to
 // its fixed resource in the verifier namespace.

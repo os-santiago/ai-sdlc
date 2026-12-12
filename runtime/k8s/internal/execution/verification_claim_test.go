@@ -242,11 +242,11 @@ func TestAQuarantinedVerificationIsReconciledFromAnObservedAbsence(t *testing.T)
 	ctx := context.Background()
 	quarantineVerification(t, f, db, r)
 	// Within the settle window nothing is offered: the create may be in flight.
-	if pending, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
+	if pending, _, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
 		t.Fatal("unsettled effect offered", pending, err)
 	}
 	settleVerification(t, f, r.ID)
-	pending, err := db.VerificationReconciliations(ctx, 4)
+	pending, _, err := db.VerificationReconciliations(ctx, 4)
 	if err != nil || len(pending) != 1 || pending[0].Kind != "config" || pending[0].Claim.ID != r.ID || !strings.HasSuffix(pending[0].Name, "-inputs") {
 		t.Fatal("settled effect not offered", pending, err)
 	}
@@ -285,7 +285,7 @@ func TestAQuarantinedVerificationIsReconciledFromAnObservedAbsence(t *testing.T)
 	if blocked, err := db.VerificationCleanupBlocked(ctx); err != nil || blocked {
 		t.Fatal("reconciled quarantine still blocks")
 	}
-	if pending, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
+	if pending, _, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
 		t.Fatal("resolved effect offered again")
 	}
 }
@@ -295,7 +295,7 @@ func TestAQuarantinedVerificationAdoptsOnlyTheObservedObject(t *testing.T) {
 	ctx := context.Background()
 	quarantineVerification(t, f, db, r)
 	settleVerification(t, f, r.ID)
-	pending, err := db.VerificationReconciliations(ctx, 4)
+	pending, _, err := db.VerificationReconciliations(ctx, 4)
 	if err != nil || len(pending) != 1 {
 		t.Fatal(pending, err)
 	}
@@ -333,7 +333,7 @@ func TestAQuarantinedVerificationAdoptsOnlyTheObservedObject(t *testing.T) {
 	if f.Admin.Pool.QueryRow(`SELECT cleanup_state FROM verification_requests WHERE id=$1`, r.ID).Scan(&state) != nil || state != "uncertain" {
 		t.Fatal("retry bound", state)
 	}
-	if pending, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
+	if pending, _, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
 		t.Fatal("acknowledged effect offered")
 	}
 }
@@ -343,10 +343,10 @@ func TestAnUnresolvedObservationIsPaced(t *testing.T) {
 	ctx := context.Background()
 	stale := quarantineVerification(t, f, db, r)
 	settleVerification(t, f, r.ID)
-	if _, err := db.VerificationReconciliations(ctx, 0); err == nil {
+	if _, _, err := db.VerificationReconciliations(ctx, 0); err == nil {
 		t.Fatal("unbounded limit")
 	}
-	pending, err := db.VerificationReconciliations(ctx, 4)
+	pending, _, err := db.VerificationReconciliations(ctx, 4)
 	if err != nil || len(pending) != 1 {
 		t.Fatal(pending, err)
 	}
@@ -357,7 +357,7 @@ func TestAnUnresolvedObservationIsPaced(t *testing.T) {
 	if db.PaceVerificationReconciliation(ctx, pending[0].Claim) != nil {
 		t.Fatal("pace")
 	}
-	if pending, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
+	if pending, _, err := db.VerificationReconciliations(ctx, 4); err != nil || len(pending) != 0 {
 		t.Fatal("paced effect observed again at once")
 	}
 	if blocked, err := db.VerificationCleanupBlocked(ctx); err != nil || !blocked {

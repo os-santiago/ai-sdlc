@@ -312,61 +312,15 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		stage = sourceStage(e)
 		return proof, ControllerError{stage}
 	}
-	create := func(kind string, apply func() (string, error)) error {
-		if fence() != nil {
-			return createStop{"fence"}
-		}
-		effect, e := db.BeginVerificationEffect(ctx, claim, kind)
-		if e != nil {
-			return createStop{"ledger"}
-		}
-		if fence() != nil {
-			unsentCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-			// Cleanup requires an observable durable cancellation. A restart
-			// must never infer no-send merely from the missing UID.
-			_ = db.CancelUnsentVerificationEffect(unsentCtx, effect)
-			stop()
-			return createStop{"fence"}
-		}
-		uid, e := apply()
-		if uid != "" {
+	create := func(kind string, apply func(context.Context) (string, error)) error {
+		// claim is read at the call: a renewed claim bounds the create.
+		return createEffect(ctx, db, claim, kind, fence, apply, func(uid string) {
 			if kind == "config" {
 				configUID = uid
 			} else {
 				pods[kind] = uid
 			}
-		}
-		if e != nil {
-			// A definitive refusal (a quota, RBAC or admission denial, or a
-			// POST never sent) proves nothing exists under the name: record
-			// it as not sent, so cleanup completes and the stop does not
-			// quarantine every later verification (issue #1186).
-			if reason, refused := podtransport.CreateRefusal(e); refused && uid == "" {
-				unsentCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-				cancelled := db.CancelUnsentVerificationEffect(unsentCtx, effect) == nil
-				stop()
-				if cancelled {
-					return createStop{"refused-" + reason}
-				}
-				return createStop{"create"}
-			}
-			// The create response named the object even though a later check
-			// failed: record that UID, or cleanup could never remove it and
-			// the verifier would stay blocked.
-			if uid != "" {
-				ackCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = db.AcknowledgeVerificationEffect(ackCtx, effect, uid)
-				stop()
-			}
-			return createStop{"create"}
-		}
-		if db.AcknowledgeVerificationEffect(ctx, effect, uid) != nil {
-			return createStop{"acknowledge"}
-		}
-		if fence() != nil {
-			return createStop{"fence"}
-		}
-		return nil
+		})
 	}
 	stage = "recipe"
 	inputs, e := verification.Prepare(c.Repository, c.Recipe, snapshot.Issue.Body, source, record.Delta)
@@ -482,15 +436,21 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 			testRuns[repositorytests.LedgerKind(run)] = planned
 		}
+		// Each create is bounded by the claim (createEffect): renew first,
+		// so a claim the waits above left short does not cut a POST.
+		if renew() != nil {
+			stage = "runs-renew"
+			return proof, ControllerError{stage}
+		}
 		stage = "config"
-		if e := create("config", func() (string, error) { return testRuns["baseline"].CreateConfig(ctx) }); e != nil {
+		if e := create("config", func(ctx context.Context) (string, error) { return testRuns["baseline"].CreateConfig(ctx) }); e != nil {
 			stage = createStage(stage, e)
 			return proof, ControllerError{stage}
 		}
 		for _, run := range repositorytests.RunNames() {
 			kind := repositorytests.LedgerKind(run)
 			stage = kind
-			if e := create(kind, func() (string, error) { return testRuns[kind].CreatePod(ctx, configUID) }); e != nil {
+			if e := create(kind, func(ctx context.Context) (string, error) { return testRuns[kind].CreatePod(ctx, configUID) }); e != nil {
 				stage = createStage(stage, e)
 				return proof, ControllerError{stage}
 			}
@@ -606,13 +566,13 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		return proof, ControllerError{stage}
 	}
 	stage = "config"
-	if e := create("config", func() (string, error) { return resources.CreateConfig(ctx) }); e != nil {
+	if e := create("config", func(ctx context.Context) (string, error) { return resources.CreateConfig(ctx) }); e != nil {
 		stage = createStage(stage, e)
 		return proof, ControllerError{stage}
 	}
 	for _, kind := range []string{"baseline", "candidate", "reference", "tests"} {
 		stage = kind
-		if e := create(kind, func() (string, error) { return resources.CreatePod(ctx, kind, configUID) }); e != nil {
+		if e := create(kind, func(ctx context.Context) (string, error) { return resources.CreatePod(ctx, kind, configUID) }); e != nil {
 			stage = createStage(stage, e)
 			return proof, ControllerError{stage}
 		}

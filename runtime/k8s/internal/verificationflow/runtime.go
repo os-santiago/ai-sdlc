@@ -200,25 +200,50 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 // reconcileEffectsLimit bounds the observations of one poll.
 const reconcileEffectsLimit = 4
 
+// reconcileLedger is the part of the verifier's ledger that reconciliation
+// uses (*store.DB).
+type reconcileLedger interface {
+	VerificationReconciliations(context.Context, int) ([]store.VerificationEffect, []string, error)
+	ResolveVerificationEffect(context.Context, store.VerificationEffect, string) error
+	PaceVerificationReconciliation(context.Context, store.VerificationClaim) error
+}
+
+// effectObserver reads an effect's deterministic resource (*podtransport.Client).
+type effectObserver interface {
+	ObserveVerification(ctx context.Context, command, kind, name string) (string, bool, error)
+}
+
 // reconcileEffects resolves settled, unresolved effects of quarantined
 // verifications (store.VerificationReconciliations) from a read-only
 // observation of each effect's deterministic name: absent proves nothing
-// remains, present names the UID cleanup then deletes. An observation that
-// resolves nothing paces that request's next observation; the quarantine
-// stays until an observation resolves it. Each outcome is one bounded line.
+// remains, present (an object of that request) names the UID cleanup then
+// deletes. An observation that resolves nothing paces that request's next
+// observation; the quarantine stays until an observation resolves it. Each
+// outcome is one bounded line; skipped malformed rows are logged at most
+// once per SkipLogWindow per request.
 func (r Runtime) reconcileEffects(ctx context.Context) {
-	effects, err := r.DB.VerificationReconciliations(ctx, reconcileEffectsLimit)
+	reconcileEffects(ctx, r.DB, r.Client, &malformedLog)
+}
+
+// malformedLog paces this process's malformed-row log.
+var malformedLog SkipPacer
+
+func reconcileEffects(ctx context.Context, ledger reconcileLedger, observer effectObserver, pacer *SkipPacer) {
+	effects, skipped, err := ledger.VerificationReconciliations(ctx, reconcileEffectsLimit)
+	for _, line := range pacer.LogSkipped("verification", skipped, time.Now()) {
+		log.Print(line)
+	}
 	if err != nil {
 		return
 	}
 	for _, effect := range effects {
 		outcome := "unresolved"
-		uid, present, err := r.Client.ObserveVerification(ctx, effect.Kind, effect.Name)
+		uid, present, err := observer.ObserveVerification(ctx, effect.Claim.ID, effect.Kind, effect.Name)
 		if err == nil {
 			if !present {
 				uid = ""
 			}
-			if r.DB.ResolveVerificationEffect(ctx, effect, uid) == nil {
+			if ledger.ResolveVerificationEffect(ctx, effect, uid) == nil {
 				outcome = "absent"
 				if present {
 					outcome = "observed"
@@ -226,7 +251,7 @@ func (r Runtime) reconcileEffects(ctx context.Context) {
 			}
 		}
 		if outcome == "unresolved" {
-			_ = r.DB.PaceVerificationReconciliation(ctx, effect.Claim)
+			_ = ledger.PaceVerificationReconciliation(ctx, effect.Claim)
 		}
 		log.Print("verification cleanup reconciliation: effect=" + effect.Kind + " outcome=" + outcome)
 	}

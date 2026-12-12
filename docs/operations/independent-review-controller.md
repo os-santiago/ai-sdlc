@@ -237,7 +237,22 @@ reconciliation to bypass that boundary. Feedback retention does not grant repair
 authority or recover historical discarded explanations.
 
 Recovery uses only acknowledged UIDs. Unknown creates quarantine the run; cleanup
-attempts are bounded. Expired, rejected and completed reviews cannot be requeued
+attempts are bounded. Every create is bounded by the claim's deadline, best effort
+as for the verifier: keep nodes and the database host synchronized with NTP (see
+[independent verification](independent-verification.md)). A create the
+API server definitively refused (for example a ResourceQuota `exceeded quota`), or
+one never sent, is recorded as not sent, cleanup completes, and the stop names the
+reason, for example `config-refused-quota`. An uncertain cleanup is reconciled like
+the verifier's ([independent verification](independent-verification.md)): once the
+claim has ended and the 120-second settle window has passed, each poll observes up
+to four unresolved config or pod effects by their deterministic name in
+`ai-sdlc-reviewers`. A 404 records the effect as not sent; an object of that exact
+name, kind and namespace that carries the run's `ai-sdlc.io/assignment-sha256`
+annotation and `ai-sdlc.io/work-item` label records its UID. The run's cleanup then
+reopens with three fresh attempts; an observation that resolves nothing waits 60
+seconds. Each outcome logs one bounded line, for example
+`review cleanup reconciliation: effect=pod outcome=observed` (issue #1188).
+Expired, rejected and completed reviews cannot be requeued
 for another model opinion. Source-fetch/config observations before a claim are
 repeatable reads, never permission to repeat an uncertain model invocation.
 
