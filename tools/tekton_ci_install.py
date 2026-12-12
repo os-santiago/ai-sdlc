@@ -1294,10 +1294,20 @@ def installer_openshift_options(args):
                              getattr(args, 'admin_group', None))
 
 
+# Every identity read is bounded so the preflight cannot hang (#1195).
+IDENTITY_REQUEST_TIMEOUT = '20s'
+IDENTITY_PROCESS_SECONDS = 30
+
+
 def whoami(run, kubectl):
     """The installing identity's user name and groups (kubectl auth whoami,
     a SelfSubjectReview). Nothing else of the review is kept."""
-    result = run(kubectl + ['auth', 'whoami', '-o', 'json'], capture_output=True, check=False)
+    try:
+        result = run(kubectl + ['auth', 'whoami', '-o', 'json', '--request-timeout=' + IDENTITY_REQUEST_TIMEOUT],
+                     capture_output=True, check=False, timeout=IDENTITY_PROCESS_SECONDS)
+    except (subprocess.SubprocessError, OSError):
+        raise ValueError('Cannot read the installing identity with kubectl auth whoami (SelfSubjectReview); '
+                         'nothing was changed') from None
     try:
         info = (json.loads(result.stdout or '') if result.returncode == 0 else {}).get('status', {}).get('userInfo') or {}
         username, groups = info.get('username'), info.get('groups') or []
@@ -1316,22 +1326,78 @@ def oc_command(kubeconfig=None, context=None):
                      '--context', shlex.quote(str(context)) if context else 'CONTEXT'])
 
 
-def require_admin_identity(run, kubectl, admin_groups=None, kubeconfig=None, context=None):
+# A Group just created or filled (./install.sh openshift up, #1195) can be
+# missing from the review for a while: each kube-apiserver caches the OAuth
+# token's groups. When a selected --admin-group Group lists the user, the
+# preflight retries this long, this often, until this many consecutive
+# reviews show an administrator group (a stale instance can answer next).
+ADMIN_IDENTITY_RETRY_SECONDS = 120
+ADMIN_IDENTITY_POLL_SECONDS = 5
+ADMIN_IDENTITY_CONFIRMATIONS = 3
+
+
+def _groups_listing(run, kubectl, groups, username):
+    """The selected Group objects that list username (read-only; a Group
+    that cannot be read counts as not listing it)."""
+    listing = []
+    for group in groups:
+        try:
+            result = run(kubectl + ['get', 'groups.user.openshift.io', group, '--ignore-not-found', '-o', 'json',
+                                    '--request-timeout=' + IDENTITY_REQUEST_TIMEOUT],
+                         capture_output=True, check=False, timeout=IDENTITY_PROCESS_SECONDS)
+        except (subprocess.SubprocessError, OSError):
+            continue
+        try:
+            item = json.loads(result.stdout) if result.returncode == 0 and (result.stdout or '').strip() else {}
+        except ValueError:
+            item = {}
+        users = item.get('users') if isinstance(item, dict) else None
+        if isinstance(users, list) and username in users:
+            listing.append(group)
+    return listing
+
+
+def require_admin_identity(run, kubectl, admin_groups=None, kubeconfig=None, context=None,
+                           sleep=None, clock=None):
     """Read-only, before any change on OpenShift (#1170): the installing
     identity must be one the CI admission policies exempt as an
     administrator, or the installer's own writes into ai-sdlc-ci (such as
     its Maven settings ConfigMap) are denied halfway through. Returns the
-    identity and the administrator group(s) that cover it."""
+    identity and the administrator group(s) that cover it.
+
+    When the review shows none but a selected --admin-group Group exists
+    and lists the user (membership the API server does not report yet,
+    #1195), the review is retried for a bounded window until
+    ADMIN_IDENTITY_CONFIRMATIONS consecutive reviews show it; otherwise the
+    refusal is immediate."""
     administrators = openshift_admin_groups(admin_groups)
     username, groups = whoami(run, kubectl)
     covered = sorted(set(groups) & set(administrators))
+    pending = ''
+    listing = _groups_listing(run, kubectl, extra_admin_groups(admin_groups), username) if not covered else []
+    if listing:
+        sleep, clock = sleep or time.sleep, clock or time.monotonic
+        deadline, streak = clock() + ADMIN_IDENTITY_RETRY_SECONDS, 0
+        while streak < ADMIN_IDENTITY_CONFIRMATIONS:
+            if clock() >= deadline:
+                break
+            sleep(ADMIN_IDENTITY_POLL_SECONDS)
+            username, groups = whoami(run, kubectl)
+            covered = sorted(set(groups) & set(administrators))
+            streak = streak + 1 if covered else 0
+        if streak < ADMIN_IDENTITY_CONFIRMATIONS:
+            covered = []
+            pending = (' Group ' + ', '.join(listing) + ' lists ' + json.dumps(username) + ', but %d consecutive reviews '
+                       'did not show it within %d s (the cluster may authenticate this identity without OpenShift Group '
+                       'objects, such as external OIDC; select a group of its token).' % (
+                           ADMIN_IDENTITY_CONFIRMATIONS, ADMIN_IDENTITY_RETRY_SECONDS))
     if not covered:
         extra = extra_admin_groups(admin_groups)
         group = extra[0] if extra else UP_ADMIN_GROUP
         oc, user = oc_command(kubeconfig, context), shlex.quote(username)
         raise ValueError('The installing identity ' + json.dumps(username) + ' is in none of the administrator groups the '
                          'Tekton CI admission policies exempt (' + ', '.join(administrators) + '), so they would deny the '
-                         "installer's own writes. Nothing was changed. Add the user to an administrator Group, for "
+                         "installer's own writes. Nothing was changed." + pending + " Add the user to an administrator Group, for "
                          'example: ' + oc + ' adm groups new ' + group + ' ' + user + ' (or ' + oc + ' adm groups add-users '
                          + group + ' ' + user + ') and select it with --admin-group ' + group + ', or run ./install.sh '
                          'openshift up, which creates and selects its own Group (docs/operations/openshift.md#administrator-group)')

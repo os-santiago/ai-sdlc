@@ -108,6 +108,10 @@ class FakeCluster:
         # server does not report yet, polls before it does).
         self.username, self.groups, self.group_lag = 'alice', ['system:authenticated:oauth', 'system:authenticated'], 0
         self.groups_from_objects = True
+        # Per-review visibility of the Group objects (#1195: several
+        # kube-apiservers, each with its own group cache); None: group_lag.
+        self.group_visibility = None
+        self.whoami_calls = 0
         if pipelines_ready:
             self.add({'kind': 'CustomResourceDefinition', 'metadata': {'name': 'pipelines.tekton.dev'}}, resource=CRD)
         self.now = 0.0
@@ -193,7 +197,12 @@ class FakeCluster:
         verb = args[0]
         if args[:2] == ['auth', 'whoami']:
             groups = list(self.groups)
-            if self.groups_from_objects:
+            self.whoami_calls += 1
+            if self.group_visibility is not None:
+                shown = self.group_visibility.pop(0) if len(self.group_visibility) > 1 else self.group_visibility[0]
+            else:
+                shown = self.groups_from_objects
+            if shown:
                 if self.group_lag:
                     self.group_lag -= 1
                 else:
@@ -2079,6 +2088,41 @@ class AdminGroupTests(Base):
         with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*external OIDC.*admins.group'):
             self.up(fake, installer)
         self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
+
+    def test_up_requires_consecutive_reviews_for_a_created_group(self):
+        # #1195: a fresh install recreated the Group; one review showed it,
+        # the installer's next one (another kube-apiserver) did not.
+        fake = FakeCluster(pipelines_ready=True)
+        # Plan review, then: shown, stale, shown x3.
+        fake.group_visibility = [False, True, False, True, True, True]
+        installer = Installer()
+        _, installer, report = self.up(fake, installer)
+        self.assertEqual(report['adminGroup']['action'], 'created')
+        self.assertEqual(report['adminGroup']['administratorGroups'], ['ai-sdlc-admins'])
+        self.assertEqual(fake.whoami_calls, 6, 'a single review that shows the Group is not enough')
+        self.assertEqual(installer.calls[-1][0], 'local')
+        # The same wait guards a Group that only gained members, and one already there.
+        fake.group_visibility = [False, True, False, True, True, True]
+        fake.whoami_calls = 0
+        _, _, report = self.up(fake, admins={'users': ['carol']})
+        self.assertEqual(report['adminGroup']['action'], 'members-added')
+        self.assertEqual(fake.whoami_calls, 6)
+        # Never shown consistently: bounded, the installer never runs.
+        fake = FakeCluster(pipelines_ready=True)
+        fake.group_visibility = [False] + [True, True, False] * 100
+        installer = Installer()
+        with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*3 consecutive reviews.*last state: [12] of 3'):
+            self.up(fake, installer)
+        self.assertLessEqual(fake.now, up.ADMIN_GROUP_SECONDS)
+        self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
+
+    def test_up_reviews_with_the_kubeconfig_and_context_it_passes_to_the_installer(self):
+        fake, installer, _ = self.up()
+        local = installer.calls[-1]
+        reviews = [c for c in fake.calls if c[7:9] == ['auth', 'whoami']]
+        self.assertTrue(reviews)
+        for review in reviews:
+            self.assertEqual((review[2], review[4]), (local[local.index('--kubeconfig') + 1], local[local.index('--context') + 1]))
 
     def test_a_selected_group_rerun_and_added_members(self):
         fake, installer, _ = self.up(admins={'group': 'platform-admins'})

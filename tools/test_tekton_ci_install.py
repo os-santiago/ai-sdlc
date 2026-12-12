@@ -16,6 +16,8 @@ import yaml
 import install
 import tekton_ci_install as tekton
 
+GROUP_RESOURCE = 'groups.user.openshift.io'
+
 UID = '11111111-2222-3333-4444-555555555555'
 IMAGE = 'ghcr.io/tektoncd/pipeline/controller-' + 'a' * 32 + ':v9.9.9@sha256:' + 'b' * 64
 
@@ -1156,6 +1158,8 @@ class PrerequisiteTests(unittest.TestCase):
         def run(command, **kwargs):
             argv = [str(c) for c in command]
             commands.append(argv)
+            if 'whoami' in patches and any(token in ('whoami', GROUP_RESOURCE) for token in argv):
+                return patches['whoami'](command, **kwargs)
             for key, output in run_outputs.items():
                 if key in ' '.join(argv):
                     return completed(output)
@@ -1230,6 +1234,87 @@ class PrerequisiteTests(unittest.TestCase):
                 error, commands, order = self.local([], run_outputs={'auth whoami': answer})
                 self.assertIn('Cannot read the installing identity with kubectl auth whoami', str(error))
                 self.assertEqual(order, ['openshift'])
+
+    class LaggingCluster:
+        """kubectl auth whoami that shows the user's Group objects only from
+        the given call on (visible: one boolean per review, the last one
+        repeated), and the Group objects themselves; time is simulated."""
+
+        def __init__(self, visible, groups=None, username='alice'):
+            self.visible, self.username, self.reviews, self.now, self.sleeps = list(visible), username, 0, 0.0, []
+            self.groups = {'ai-sdlc-admins': [username]} if groups is None else groups
+
+        def __call__(self, command, **kwargs):
+            argv = [str(c) for c in command]
+            if 'whoami' in argv:
+                shown = self.visible[min(self.reviews, len(self.visible) - 1)]
+                self.reviews += 1
+                groups = ['system:authenticated:oauth'] + ([g for g, users in sorted(self.groups.items())
+                                                            if self.username in users] if shown else [])
+                return completed(PrerequisiteTests.whoami(self.username, groups))
+            if argv[1:3] == ['get', 'groups.user.openshift.io']:
+                users = self.groups.get(argv[3])
+                return completed(json.dumps({'kind': 'Group', 'users': users}) if users is not None else '')
+            raise AssertionError(argv)
+
+        def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+        def clock(self):
+            return self.now
+
+    def require(self, cluster, groups=('ai-sdlc-admins',)):
+        return tekton.require_admin_identity(cluster, ['kubectl'], list(groups), sleep=cluster.sleep, clock=cluster.clock)
+
+    def test_a_listed_group_the_review_does_not_show_yet_is_retried_until_consecutive_reviews_show_it(self):
+        # #1195: up just created the Group; the API server's group cache
+        # reports it a few reviews later.
+        cluster = self.LaggingCluster([False, False, False, True])
+        self.assertEqual(self.require(cluster), {'username': 'alice', 'administratorGroups': ['ai-sdlc-admins']})
+        self.assertEqual(cluster.reviews, 3 + tekton.ADMIN_IDENTITY_CONFIRMATIONS)
+        self.assertTrue(all(s == tekton.ADMIN_IDENTITY_POLL_SECONDS for s in cluster.sleeps))
+        # One instance refreshed, another still stale: a single review that
+        # shows the Group is not enough.
+        cluster = self.LaggingCluster([False, True, False, True, True, False, True])
+        self.require(cluster)
+        self.assertEqual(cluster.reviews, 7 + tekton.ADMIN_IDENTITY_CONFIRMATIONS - 1)
+        # Already shown: accepted at once, as before.
+        cluster = self.LaggingCluster([True])
+        self.require(cluster)
+        self.assertEqual((cluster.reviews, cluster.sleeps), (1, []))
+
+    def test_a_group_that_never_shows_is_refused_within_the_bounded_window(self):
+        cluster = self.LaggingCluster([False])
+        with self.assertRaisesRegex(ValueError, r'"alice" is in none of the administrator groups.*Nothing was changed\. '
+                                                r'Group ai-sdlc-admins lists "alice", but 3 consecutive reviews did not '
+                                                r'show it within 120 s.*external OIDC'):
+            self.require(cluster)
+        self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
+        self.assertGreater(cluster.reviews, 2)
+        # Flapping until the deadline is refused too.
+        cluster = self.LaggingCluster([False, True] * 100)
+        with self.assertRaisesRegex(ValueError, 'did not show it within 120 s'):
+            self.require(cluster)
+        self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
+
+    def test_without_a_selected_group_listing_the_user_the_refusal_is_immediate(self):
+        for groups, selected in (({}, ('ai-sdlc-admins',)), ({'ai-sdlc-admins': ['someone']}, ('ai-sdlc-admins',)),
+                                 ({'ai-sdlc-admins': ['alice']}, ())):
+            with self.subTest(groups=groups, selected=selected):
+                cluster = self.LaggingCluster([False, True], groups=groups)
+                with self.assertRaisesRegex(ValueError, 'is in none of the administrator groups') as caught:
+                    self.require(cluster, selected)
+                self.assertNotIn('consecutive reviews', str(caught.exception))
+                self.assertEqual((cluster.reviews, cluster.sleeps), (1, []))
+
+    def test_installer_local_waits_for_a_listed_group_before_its_preflights(self):
+        cluster = self.LaggingCluster([False, False, True])
+        with patch.object(tekton.time, 'sleep', cluster.sleep), patch.object(tekton.time, 'monotonic', cluster.clock):
+            error, commands, order = self.local(['--admin-group', 'ai-sdlc-admins'], whoami=cluster)
+        self.assertIn('tekton-pipelines-webhook', str(error), 'the identity preflight passes once the reviews show the Group')
+        self.assertEqual(cluster.reviews, 2 + tekton.ADMIN_IDENTITY_CONFIRMATIONS)
+        self.assert_unchanged(commands)
 
     def test_a_missing_runtime_class_or_node_stops_before_the_configuration_patch(self):
         error, commands, order = self.local(['--configure-openshift-pipelines'],

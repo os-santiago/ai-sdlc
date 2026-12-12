@@ -1059,7 +1059,11 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   - The plan prints every exempt group (`tektonCI.administratorGroups`).
 - **Identity preflight.** Before any change, `local` reads the installing
   identity (`kubectl auth whoami`). It refuses, naming the remedy, unless
-  one of the identity's groups is exempt:
+  one of the identity's groups is exempt. When a `--admin-group` Group
+  exists and lists the user but the review does not show it yet (the API
+  server's group cache, #1195), `local` retries the review for up to 120
+  seconds, every 5 seconds, until three consecutive reviews show it,
+  before it refuses:
 
   ```bash
   # the installation's --kubeconfig and --context, so the Group is created on the same cluster
@@ -1075,8 +1079,12 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   - **Create.** Right before the installer, up creates the Group with the
     installing user and any `admins.users`. The Group is labelled and
     annotated as up-owned, like up's other objects.
-  - **Wait.** Up then waits up to 120 seconds until the API server reports
-    the membership.
+  - **Wait.** Up then waits up to 120 seconds until three consecutive
+    `kubectl auth whoami` reviews, with the kubeconfig and context it
+    passes to the installer, report the membership. Each kube-apiserver
+    caches a token's groups, so one review that shows the Group does not
+    prove the next request sees it (#1195). The wait runs on every up,
+    whether the Group was created, gained members, or was already there.
   - **Rerun.** Up adds missing members to the Group it owns with a JSON
     patch. The patch carries a `test` of the `resourceVersion` it re-read
     just before, so a concurrent change fails the patch instead of being
