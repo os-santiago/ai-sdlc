@@ -66,16 +66,18 @@ const BaseDependencyNote = "The candidate's run stopped at dependency resolution
 	"holds the base revision's dependencies, not the new releases your pom.xml changes name, so it compiled nothing. " +
 	"The controller therefore ran the same module once more with all your changes except the pom.xml files, against the base " +
 	"revision's dependency versions (baseDependencies below; skipped names why it has no result). Its compiler errors and failing " +
-	"tests are in your other changes, unless they come from an API that only the new releases provide. Fix them and check again; " +
-	"verification resolves the new releases and decides."
+	"tests are in your other changes, unless they come from an API or a behaviour only the new releases provide: do not undo your " +
+	"pom.xml changes to fix those. Fix the rest and check again; verification resolves the new releases and decides."
 
-// WithoutPOMChanges returns diff without its pom.xml sections, and whether it
-// had at least one such section and keeps at least one other. Sections start
-// at "diff --git " lines (the tools server's git diff and the controller's
-// rebased patch both write one per path, and a hunk line never starts with
-// it); a section is a POM's when its header names a path whose last element
-// is pom.xml, quoted or not. A diff without section headers is returned
-// unchanged with false.
+// WithoutPOMChanges returns diff without its build POM sections, and whether
+// it had at least one such section and keeps at least one other. Sections
+// start at "diff --git " lines (the tools server's git diff and the
+// controller's rebased patch both write one per path, and a hunk line never
+// starts with it); a section is a build POM's when its header names a path
+// whose last element is pom.xml, quoted or not, outside every src directory:
+// a pom.xml inside a src tree is a fixture Maven never resolves
+// (src/test/resources/pom.xml), so its section stays (#1086). A diff without
+// section headers is returned unchanged with false.
 func WithoutPOMChanges(diff string) (string, bool) {
 	var kept strings.Builder
 	removed, others := false, false
@@ -83,7 +85,8 @@ func WithoutPOMChanges(diff string) (string, bool) {
 	for _, line := range strings.SplitAfter(diff, "\n") {
 		if strings.HasPrefix(line, "diff --git ") {
 			header := strings.TrimRight(line, "\n")
-			pom = strings.HasSuffix(header, "/pom.xml") || strings.HasSuffix(header, `/pom.xml"`)
+			pom = (strings.HasSuffix(header, "/pom.xml") || strings.HasSuffix(header, `/pom.xml"`)) &&
+				!strings.Contains(header, "/src/")
 			if pom {
 				removed = true
 			} else {

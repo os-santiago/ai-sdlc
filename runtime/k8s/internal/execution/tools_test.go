@@ -109,6 +109,26 @@ func TestToolDispatchRunsEachCallOnceInOrder(t *testing.T) {
 	}
 }
 
+// Two summaries and the notes can push a result's escaped encoding past the
+// response bound; the cut is then marked so the tools server can say the end
+// is missing (#1086).
+func TestToolPayloadMarksTruncatedText(t *testing.T) {
+	full := toolPayload("small", false)
+	var decoded map[string]any
+	if json.Unmarshal(full, &decoded) != nil || decoded["truncated"] != nil || decoded["text"] != "small" {
+		t.Fatal("short payload", string(full))
+	}
+	cut := toolPayload(strings.Repeat("x", 64*1024), true)
+	if len(cut) > modelmailbox.MaxToolResponseBytes {
+		t.Fatal("payload bound", len(cut))
+	}
+	decoded = map[string]any{}
+	if json.Unmarshal(cut, &decoded) != nil || decoded["truncated"] != true || decoded["passed"] != true ||
+		len(decoded["text"].(string)) >= 64*1024 {
+		t.Fatal("truncation unmarked", len(cut))
+	}
+}
+
 func okRun(context.Context, tektontasks.ToolCall) (tektontasks.ToolResult, error) {
 	return tektontasks.ToolResult{Passed: true, Summary: json.RawMessage(`{}`)}, nil
 }

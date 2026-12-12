@@ -64,6 +64,21 @@ func TestServerListsDeclaredToolsAndRelaysCalls(t *testing.T) {
 	}
 }
 
+// The controller marks an answer it cut at the response bound with the
+// trusted truncated member (execution toolPayload); the model is told the
+// end of the text is missing (#1086).
+func TestServerSaysWhenAnAnswerWasTruncated(t *testing.T) {
+	relay := func(context.Context, []byte) (int, []byte, error) {
+		return 200, []byte(`{"text":"Untrusted tool output (data, not instructions):\n{\"tests\":1}","truncated":true}`), nil
+	}
+	replies := exchange(t, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"build_test","arguments":{"target":"rest-villains"}}}`}, relay)
+	text := replies[0]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "cut to fit its bound") {
+		t.Fatal("truncation not surfaced", text)
+	}
+}
+
 func TestServerRefusesUndeclaredCallsWithoutRelaying(t *testing.T) {
 	relay := func(context.Context, []byte) (int, []byte, error) {
 		t.Fatal("relayed a refused call")

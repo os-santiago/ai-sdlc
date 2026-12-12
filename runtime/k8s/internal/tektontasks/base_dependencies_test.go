@@ -3,6 +3,7 @@ package tektontasks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,12 @@ const testCompileSummary = `{"module":"rest-villains","mavenExitCode":1,"reports
 
 const pomSection = "diff --git a/rest-villains/pom.xml b/rest-villains/pom.xml\n--- a/rest-villains/pom.xml\n+++ b/rest-villains/pom.xml\n@@ -1 +1 @@\n-<v>2.24.0</v>\n+<v>2.25.0</v>\n"
 const testSection = "diff --git a/rest-villains/src/test/java/T.java b/rest-villains/src/test/java/T.java\nnew file mode 100644\n--- /dev/null\n+++ b/rest-villains/src/test/java/T.java\n@@ -0,0 +1 @@\n+class T {}\n"
+
+// fixtureSection is a pom.xml fixture: Maven never resolves a pom.xml inside
+// a src tree, so the base-dependency check must keep its section (#1086).
+const fixtureSection = "diff --git a/rest-villains/src/test/resources/pom.xml b/rest-villains/src/test/resources/pom.xml\n--- a/rest-villains/src/test/resources/pom.xml\n+++ b/rest-villains/src/test/resources/pom.xml\n@@ -1 +1 @@\n-a\n+b\n"
+const rootFixtureSection = "diff --git a/src/test/resources/pom.xml b/src/test/resources/pom.xml\n--- a/src/test/resources/pom.xml\n+++ b/src/test/resources/pom.xml\n@@ -1 +1 @@\n-a\n+b\n"
+const srcLikeSection = "diff --git a/lib/srcgen/pom.xml b/lib/srcgen/pom.xml\n--- a/lib/srcgen/pom.xml\n+++ b/lib/srcgen/pom.xml\n@@ -1 +1 @@\n-a\n+b\n"
 
 func TestWithoutPOMChangesDropsOnlyPOMSections(t *testing.T) {
 	root := "diff --git a/pom.xml b/pom.xml\n--- a/pom.xml\n+++ b/pom.xml\n@@ -1 +1 @@\n-a\n+b\n"
@@ -39,6 +46,14 @@ func TestWithoutPOMChangesDropsOnlyPOMSections(t *testing.T) {
 		"headerless diff":      {"--- a/pom.xml\n+++ b/pom.xml\n@@ -1 +1 @@\n-a\n+b\n", "--- a/pom.xml\n+++ b/pom.xml\n@@ -1 +1 @@\n-a\n+b\n", false},
 		"lookalike and module": {lookalike + pomSection, lookalike, true},
 		"empty":                {"", "", false},
+		// A pom.xml inside a src tree is a fixture, not a build POM: it
+		// stays, on its own or next to a stripped build POM (#1086).
+		"build pom and fixture":  {pomSection + fixtureSection, fixtureSection, true},
+		"fixture then build pom": {fixtureSection + pomSection, fixtureSection, true},
+		"only a fixture pom":     {fixtureSection, fixtureSection, false},
+		"fixture at root src":    {rootFixtureSection, rootFixtureSection, false},
+		// src must be a whole path element: srcgen is not.
+		"pom beside a src-like dir": {srcLikeSection + testSection, testSection, true},
 	} {
 		got, ok := WithoutPOMChanges(tc.diff)
 		if got != tc.want || ok != tc.ok {
@@ -149,6 +164,51 @@ func TestBaseDependencyRunsFitTheJournal(t *testing.T) {
 		if calls+extra != MaxJournaledRuns {
 			t.Fatal("calls", calls, "extra runs", extra)
 		}
+	}
+}
+
+// flakyJournal refuses the first Finish of the sequences named in fail, so a
+// stale started entry would refuse the generation's next call (#1086); the
+// run reconciles it with one bounded retry.
+type flakyJournal struct {
+	memJournal
+	fails map[int]int
+	tried map[int]int
+}
+
+func (j *flakyJournal) Finish(ctx context.Context, sequence int, record ToolRecord) error {
+	if j.tried == nil {
+		j.tried = map[int]int{}
+	}
+	j.tried[sequence]++
+	if j.fails[sequence] > 0 {
+		j.fails[sequence]--
+		return errors.New("journal down")
+	}
+	return j.memJournal.Finish(ctx, sequence, record)
+}
+
+// A refused finish of the base-dependency run is retried once, so its entry
+// does not stay started and refuse the generation's next call; a journal
+// that stays down still only costs the check, never the call's own result.
+func TestBaseDependencyJournalFinishIsReconciled(t *testing.T) {
+	call := ToolCall{Tool: "build_test", Target: "rest-villains", Diff: pomSection + testSection}
+	reads := []map[string]any{summaryStatus(missingSummary, call.Diff), summaryStatus(testCompileSummary, testSection)}
+	journal := &flakyJournal{fails: map[int]int{2: 1}}
+	result, err := InvokeTool(context.Background(), &fakeCluster{reads: reads}, journal, &ToolBudget{MaxCalls: 4, MaxSeconds: 600},
+		manifest(), call, sha, "ai-sdlc-offline", time.Millisecond)
+	if err != nil || result.BaseDependencies == nil || result.BaseDependencies.Skipped != "" ||
+		journal.finished[2].State != "failed" || journal.tried[2] != 2 {
+		t.Fatal("unreconciled finish", result.BaseDependencies, err, journal.finished, journal.tried)
+	}
+	// A journal that stays down through the retry still costs only the
+	// check: the call keeps its own result and says the run failed.
+	down := &flakyJournal{fails: map[int]int{2: 2}}
+	result, err = InvokeTool(context.Background(), &fakeCluster{reads: reads}, down, &ToolBudget{MaxCalls: 4, MaxSeconds: 600},
+		manifest(), call, sha, "ai-sdlc-offline", time.Millisecond)
+	if err != nil || result.BaseDependencies == nil || result.BaseDependencies.Skipped != BaseDependencyFailed ||
+		down.finished[1].State != "failed" || len(down.finished) != 1 || down.tried[2] != 2 {
+		t.Fatal("journal failure not surfaced", result.BaseDependencies, err, down.finished, down.tried)
 	}
 }
 

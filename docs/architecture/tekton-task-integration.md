@@ -328,7 +328,8 @@ execution controller (worker) ──pods/exec read-tool──┘
   only the base branch's dependencies, and the candidate overlay is verification's. When that
   happens and the candidate also changes other files, the controller runs the
   module once more within the same call. That run uses the candidate without
-  its `pom.xml` sections, against the base dependency versions, and the
+  its build `pom.xml` sections (a `pom.xml` inside a `src` tree is a fixture
+  and stays), against the base dependency versions, and the
   result carries it as `baseDependencies` after a fixed trusted note. The
   check stays within the call's window (it needs at least 60 s left) and its
   budget reservation. It is journaled as its own run, and only while the

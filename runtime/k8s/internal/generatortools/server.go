@@ -265,12 +265,18 @@ func call(ctx context.Context, spec Spec, candidate Candidate, relay Relay, reco
 		// Passed is the controller's verdict on the run, outside the
 		// untrusted text (execution toolPayload).
 		Passed bool `json:"passed"`
-		Error  struct {
+		// Truncated marks an answer the controller cut at its byte
+		// bound, so the end of the untrusted text is missing (#1086).
+		Truncated bool `json:"truncated"`
+		Error     struct {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(answer, &reply) != nil || reply.Text == "" {
-		reply.Text, reply.Passed = mailboxRefusal(status, reply.Error.Message), false
+		reply.Text, reply.Passed, reply.Truncated = mailboxRefusal(status, reply.Error.Message), false, false
+	}
+	if reply.Truncated {
+		reply.Text += "\nThe tool output above was cut to fit its bound; its end is missing."
 	}
 	if record != nil {
 		record(BuildRecord{Target: params.Arguments.Target, Status: status, Passed: status == 200 && reply.Passed, Sections: SectionDigests(diff)})

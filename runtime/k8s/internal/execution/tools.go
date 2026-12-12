@@ -261,8 +261,12 @@ func toolPassed(r tektontasks.ToolResult) bool {
 }
 
 // toolPayload encodes text within the mailbox tool response bound, with the
-// trusted passed member when the run passed. The generator sees only text;
-// the tools server records passed (generatortools.BuildRecord).
+// trusted passed member when the run passed. A result with a base-dependency
+// check carries two summaries, and the encoding escapes the text a second
+// time, so the text can reach the bound; it is then cut and the trusted
+// truncated member set, so the tools server can say the end is missing
+// (#1086). The generator sees only text; the tools server records passed
+// (generatortools.BuildRecord).
 func toolPayload(text string, passed bool) []byte {
 	for limit := len(text); ; limit -= 1024 {
 		if limit < 0 {
@@ -271,6 +275,9 @@ func toolPayload(text string, passed bool) []byte {
 		payload := map[string]any{"text": text[:limit]}
 		if passed {
 			payload["passed"] = true
+		}
+		if limit < len(text) {
+			payload["truncated"] = true
 		}
 		raw, _ := json.Marshal(payload)
 		if len(raw) <= modelmailbox.MaxToolResponseBytes || limit == 0 {

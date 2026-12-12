@@ -558,13 +558,14 @@ gets the candidate overlay with the new release.
 So when a `maven-build-test` tool run reports `missingDependencies` with no
 compiler error (no compile signal at all) and the candidate changes at least
 one `pom.xml` and some other file, the controller runs the same module once
-more within the same call. That second run (the **base-dependency check**) uses the candidate without its `pom.xml` sections,
+more within the same call. That second run (the **base-dependency check**) uses the candidate without its build `pom.xml` sections (a `pom.xml` inside a `src` tree is a fixture and stays),
 so the generator's other changes (code and tests) build against the base
 revision's dependency versions. The result keeps the first run's summary and
 adds `baseDependencies` (its PipelineRun, tree, `passed` and summary), after a
 fixed trusted line (`tektontasks.BaseDependencyNote`). That line says the
 check's compiler errors and failing tests are in the other changes, unless
-they come from an API that only the new release provides, and that
+they come from an API or a behaviour only the new releases provide — do not
+undo the `pom.xml` changes to fix those — and that
 verification decides. No model call and no new tool are involved.
 
 Bounds:
