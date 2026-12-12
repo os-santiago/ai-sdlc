@@ -152,11 +152,12 @@ func (db *DB) CaptureLifecycleCandidateTraced(ctx context.Context, l Lifecycle, 
 		}
 		// Every call was answered and handed off, except, for a model-failure
 		// generation, exactly its failed call: this allocation's last call,
-		// abandoned (stopped or ambiguous) and never handed off, so no
-		// response for it ever reached the worker.
+		// abandoned (stopped or ambiguous), carrying no stored response and
+		// never handed off, so no response for it ever reached the worker.
 		var pending, failed int
 		if tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE c.state<>'completed' OR c.response_handed_off_at IS NULL),
  count(*) FILTER (WHERE c.allocation_id=$3::uuid AND c.state IN ('stopped','ambiguous') AND c.response_handed_off_at IS NULL
+ AND c.response_sha256 IS NULL
   AND c.sequence=(SELECT max(last.sequence) FROM model_calls last WHERE last.allocation_id=$3::uuid))
  FROM model_calls c JOIN model_allocations a ON a.id=c.allocation_id WHERE a.work_item_uuid=$1
  AND (($2 AND a.id=$3::uuid) OR (NOT $2 AND NOT EXISTS(SELECT 1 FROM repair_model_budgets rb WHERE rb.allocation_id=a.id) AND NOT EXISTS(SELECT 1 FROM external_repair_model_budgets xb WHERE xb.allocation_id=a.id)))`, work, ledger.derived, allocationID).Scan(&result.ModelCalls, &pending, &failed) != nil || result.ModelCalls < 1 || result.ModelCalls > 128 {

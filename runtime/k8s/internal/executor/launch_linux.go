@@ -465,8 +465,9 @@ func continuationArguments(p Profile, prompt string, plan nudgePlan) []string {
 // stoppedOnRequest reports a run that ended because the launcher killed SCC on
 // the controller's stop (byStop, from watchStop): runObserved reports the kill
 // as ErrProcess, and the run's own time had not run out (runEnded), which
-// keeps its 124. An exit SCC made on its own, even one racing the stop, keeps
-// its own code.
+// keeps its 124. Once the watcher has cancelled the run, a racing SCC exit is
+// masked by the cancelled context (runObserved returns ErrProcess) and is
+// reported as 27, not its own code.
 func stoppedOnRequest(byStop bool, err error, runEnded bool) bool {
 	return byStop && errors.Is(err, ErrProcess) && !runEnded
 }

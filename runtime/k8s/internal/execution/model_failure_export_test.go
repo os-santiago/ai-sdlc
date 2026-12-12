@@ -151,10 +151,10 @@ func TestModelFailureCodeWithoutTheControllersStopIsAWorkerExit(t *testing.T) {
 
 // The store captures a model-failure export only with the failed call's
 // durable state: a live ledger (no uncertain call), or a ledger whose failed
-// call was handed off or is not the last, refuses the capture even when the
-// controller's path reached it.
+// call was handed off, carries a stored response or is not the last, refuses
+// the capture even when the controller's path reached it.
 func TestModelFailureCaptureRequiresTheFailedCallsLedger(t *testing.T) {
-	for _, scenario := range []string{"live-ledger", "handed-off", "not-last", "other-stop"} {
+	for _, scenario := range []string{"live-ledger", "handed-off", "stored-response", "not-last", "other-stop"} {
 		t.Run(scenario, func(t *testing.T) {
 			f, l, _, raw, pod := exitedWorkerFixture(t)
 			candidatePrivileges(t, f.preparationFixture.fixture)
@@ -165,6 +165,11 @@ func TestModelFailureCaptureRequiresTheFailedCallsLedger(t *testing.T) {
 			switch scenario {
 			case "handed-off":
 				mutation = `UPDATE model_calls SET state='completed',output_bytes=2,response_sha256=repeat('d',64),response_status=200,response_handed_off_at=clock_timestamp() WHERE sequence=2`
+			case "stored-response":
+				// An ambiguous call can carry a stored response (#1065): the
+				// provider answered but the response was never handed off, so
+				// the generation is not a model-failure salvage.
+				mutation = `UPDATE model_calls SET output_bytes=2,response_sha256=repeat('d',64),response_status=200 WHERE sequence=2`
 			case "not-last":
 				mutation = `INSERT INTO model_calls(allocation_id,sequence,request_sha256,input_bytes,response_limit,expires_at,state,output_bytes,response_sha256,response_status,response_handed_off_at)
  SELECT id,3,repeat('e',64),2,32,expires_at,'completed',2,repeat('f',64),200,clock_timestamp() FROM model_allocations`
