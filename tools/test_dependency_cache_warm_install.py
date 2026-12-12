@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 
 import dependency_cache_install as cache
 import dependency_cache_warm_install as warm
@@ -57,8 +58,8 @@ class FakeGit:
             raise subprocess.CalledProcessError(128, argv)
         if verb == 'fetch':
             assert argv[-2:] == ['https://github.com/example/service.git', 'refs/heads/main'], argv
-            assert '--depth' in argv and 'credential.helper=' in argv
-            assert kwargs['env']['GIT_TERMINAL_PROMPT'] == '0' and kwargs['timeout']
+            assert '--depth' in argv
+            self.fetch = (argv, kwargs)
         if verb == 'rev-parse':
             return completed((REVISION + '\n').encode())
         if verb == 'archive':
@@ -90,8 +91,12 @@ class FakeCluster:
 
     def __call__(self, argv, **kwargs):
         assert argv[:len(KUBECTL)] == KUBECTL, argv
-        args = argv[len(KUBECTL):]
+        assert argv[len(KUBECTL):len(KUBECTL) + 2] == ['--request-timeout', '30s'], argv
+        assert kwargs['timeout'] == warm.KUBECTL_SECONDS
+        args = argv[len(KUBECTL) + 2:]
         self.calls.append(args)
+        if getattr(self, 'hang', False):
+            raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
         assert 'secret' not in ' '.join(args), 'never reads a Secret'
         if args[0] == 'create':
             item = json.loads(kwargs['input'])
@@ -105,6 +110,10 @@ class FakeCluster:
         if resource == 'pvc':
             assert args[4] == cache.VERIFIER_NAMESPACE and name == 'deps-' + KEY
             return completed(json.dumps(self.claim()) if self.sealed else '')
+        if resource == 'pipelinerun.tekton.dev' and name == '-n':
+            items = [json.loads(self(KUBECTL + ['--request-timeout', '30s', 'get', resource, run, '-n', cache.CI_NAMESPACE],
+                                     timeout=warm.KUBECTL_SECONDS).stdout) for run in self.runs]
+            return completed(json.dumps({'items': items + getattr(self, 'others', [])}))
         assert resource == 'pipelinerun.tekton.dev' and args[4] == cache.CI_NAMESPACE
         script = self.runs.get(name)
         if script is None:
@@ -218,10 +227,65 @@ class WarmTests(unittest.TestCase):
         self.assertEqual([c[0] for c in fake.mutations()], ['create'])
         self.assertLessEqual(fake.now, 120 + warm.POLL_SECONDS)
 
+    def older(self, finished=False):
+        return {'metadata': {'name': 'deps-cache-' + KEY[:32] + '-000000'}, 'status': {'conditions': [
+            {'type': 'Succeeded', 'status': 'False' if finished else 'Unknown'}]}}
+
     def test_a_run_that_yielded_to_an_older_run_keeps_the_wait(self):
         fake = FakeCluster(scripts=[[('succeeded', 'Succeeded', False)] * 3 + [('succeeded', 'Succeeded', True)]])
+        fake.others = [self.older()]
         self.assertEqual(run_warm(fake)['state'], 'sealed')
         self.assertEqual(len(fake.created), 1)
+
+    def test_a_yielded_run_never_claims_a_seal(self):
+        # The older run it deferred to ended without sealing: nothing will.
+        fake = FakeCluster(scripts=[[('succeeded', 'Succeeded', False)]])
+        fake.others = [self.older(finished=True)]
+        report = run_warm(fake)
+        self.assertEqual(report['state'], 'failed')
+        self.assertIn('yielded', report['reason'])
+        self.assertIn('first verification requests a new fill', report['note'])
+        # Still running at the deadline: unknown, not warming.
+        fake = FakeCluster(scripts=[[('succeeded', 'Succeeded', False)]])
+        fake.others = [self.older()]
+        report = run_warm(fake, seconds=60)
+        self.assertEqual(report['state'], 'unknown')
+        self.assertIn('first verification requests a new fill', report['note'])
+        self.assertNotIn('warming continues', report['note'])
+
+    def test_a_hung_kubectl_is_reported_not_raised(self):
+        fake = FakeCluster()
+        fake.hang = True
+        report = run_warm(fake)
+        self.assertEqual((report['state'], report['reason']), ('failed', 'kubectl failed (TimeoutExpired)'))
+
+    def test_the_fetch_is_anonymous_whatever_the_git_configuration(self):
+        git = FakeGit()
+        environment = {'PATH': '/usr/bin', 'GIT_ASKPASS': '/home/u/askpass', 'SSH_ASKPASS': '/home/u/ssh-askpass',
+                       'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'http.extraHeader',
+                       'GIT_CONFIG_VALUE_0': 'Authorization: x', 'GIT_CONFIG_PARAMETERS': "'url.x.insteadOf'='https://'"}
+        with unittest.mock.patch.dict(warm.os.environ, environment, clear=True):
+            run_warm(FakeCluster(sealed=True), git, seconds=300)
+        argv, kwargs = git.fetch
+        env = kwargs['env']
+        self.assertEqual({k: env.get(k) for k in warm.GIT_ENVIRONMENT}, warm.GIT_ENVIRONMENT)
+        self.assertEqual(env['GIT_ASKPASS'], '/bin/false')
+        for name in ('SSH_ASKPASS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_PARAMETERS'):
+            self.assertNotIn(name, env)
+        self.assertEqual(env['PATH'], '/usr/bin')
+        for flag in ('credential.helper=', 'core.askPass=', 'protocol.allow=never', 'protocol.https.allow=always'):
+            self.assertEqual(argv[argv.index(flag) - 1], '-c', flag)
+        self.assertLess(argv.index('protocol.https.allow=always'), argv.index('fetch'))
+        # The fetch counts within the wait.
+        self.assertEqual(kwargs['timeout'], 300)
+
+    def test_the_repository_follows_the_verifiers_grammar(self):
+        for repository in ('-x/service', 'example/.service', 'a/b/c', 'example/' + 'x' * 101):
+            with self.subTest(repository):
+                report = warm.warm(FakeCluster(), KUBECTL, dict(MANIFEST, repository=repository), SETTINGS,
+                                   {'seconds': 60, 'required': False}, git=FakeGit())
+                self.assertEqual(report['state'], 'skipped')
+                self.assertIn('no valid repository', report['reason'])
 
     def test_a_failed_task_is_retried_like_the_verifier(self):
         fake = FakeCluster(scripts=[[('failed', 'Failed', False)], [('failed', 'Failed', False)],

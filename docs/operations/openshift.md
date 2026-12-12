@@ -240,7 +240,8 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      scheduling label selects any more cannot receive a kata pod. `status`
      lists it under `staleWaiting` and does not count it as a problem, and
      the wait and the refusals in `up` ignore it too. A waiting node that
-     keeps the label is still stuck.
+     keeps the label is still stuck. A KataConfig without a selector selects
+     every node, so none of its nodes is stale.
    - `crun`: the evaluation-only RuntimeClass with the `crun` handler, named
      after `install.runtimeClass`. It gives no kernel sandbox, so it requires
      `acknowledgeNoKernelSandbox: true`.

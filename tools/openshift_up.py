@@ -1568,7 +1568,7 @@ def kata_nodes(cluster, kata_config=None):
 
     def stale(name):
         return (runtime is not None and name in labels and name not in state['scheduled']
-                and (pool is None or not _selects(pool, labels[name])))
+                and not _selects(pool, labels[name]))
     pending = sorted(set(state['waitingToInstall'] + state['failedToInstall']))
     state['stale'] = [n for n in pending if stale(n)]
     state['stuck'] = [n for n in pending if n not in state['stale']]

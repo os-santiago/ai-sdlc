@@ -545,8 +545,11 @@ completed:
 ```
 
 1. The installer fetches the head of the manifest's base branch: one commit,
-   anonymously, into a temporary directory, with no credential and no
-   prompt. It computes the commit's dependency key from the archive's key
+   anonymously, into a temporary directory. The fetch ignores the
+   operator's global and system git configuration (no `insteadOf` and no
+   `http.extraHeader`), credential helpers and askpass programs, never
+   prompts, and allows https only. Its time counts within the warm
+   seconds. It computes the commit's dependency key from the archive's key
    files, exactly as `dependency_cache_install.py key` does.
 2. If `ai-sdlc-verifiers` already holds the sealed `deps-<key>`, it reports
    `sealed` and requests nothing.
@@ -559,8 +562,10 @@ completed:
    for the seal, polling every 10 seconds. As in the verifier, it requests a
    run whose task failed again (reason `Failed`), up to three runs, after
    30 and then 60 seconds, as long as the wait has time left. A run that
-   succeeded without sealing gave way to an older run of the same key, so
-   the wait continues.
+   succeeded without sealing gave way to an older, unfinished run of the
+   same key, which alone can seal the cache. The wait continues while that
+   run is unfinished. Every kubectl request is bounded (30 seconds on the
+   API server, 60 seconds as a process).
 
 The report's `dependencyCacheWarm` entry, in `installation.json` and on
 stdout, has a `state` and one line on stderr:
@@ -569,7 +574,8 @@ stdout, has a `state` and one line on stderr:
 | --- | --- |
 | `sealed` | the cache is sealed (already, or by the runs listed in `runs`) |
 | `warming` | the wait ended first. The run is **not** cancelled: it keeps running under its own one-hour bound and seals the cache for the first verification. The note names the PipelineRun and says "warming continues in background" |
-| `failed` | the runs failed, or the request was refused. The first verification requests a new fill |
+| `unknown` | the run gave way to an older run of the key that was still running when the wait ended. That run may seal the cache; otherwise the first verification requests a new fill |
+| `failed` | the runs failed (including an older run the warm run gave way to, which ended without sealing), the request was refused, or kubectl failed. The first verification requests a new fill |
 | `skipped` | the base revision or its key could not be computed (for example a private repository, which the anonymous fetch cannot read, or a command that selects Maven reactor projects) |
 
 Only `--dependency-cache-warm-required` turns a state other than `sealed`
@@ -579,9 +585,12 @@ Ansible seed as is. `./install.sh openshift up` turns it on by default with
 `install.dependencyCacheAuto` (`install.dependencyCacheWarm`,
 [openshift.md](openshift.md#quick-start-one-command)). The wait takes 60 to
 3600 seconds: past one hour, Tekton has already stopped the run. The run is
-created by the installing identity, which the CI admission policy admits as
-a cluster administrator. On OpenShift that identity comes through the
-administrator Group (`admins.group`). The run resolves dependencies through
+created by the installing identity. The CI admission policy admits it only
+through its administrator exemption: `system:masters` or
+`kubeadm:cluster-admins` on kind, and on OpenShift `system:cluster-admins`
+or the administrator Group (`admins.group`, which up creates and joins).
+An identity outside those groups is refused. The warm fill then reports
+`failed` with the admission message, and the install continues. The run resolves dependencies through
 the repository manager, like the verifier's runs, and its cache sealer uses
 the same claim policy.
 

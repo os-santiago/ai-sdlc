@@ -58,6 +58,19 @@ POLL_SECONDS = 10
 ATTEMPTS = 3
 FETCH_SECONDS = 600
 RUN_NAME = re.compile(r'deps-cache-[a-f0-9]{32}-[a-f0-9]{6}')
+# podtransport.cacheRepository: the repository the verifier's runs name.
+REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
+# Every kubectl request is bounded, on the API server and as a process.
+REQUEST_TIMEOUT = '30s'
+KUBECTL_SECONDS = 60
+# The fetch is anonymous whatever the operator's git configuration says: no
+# global or system configuration (insteadOf, http.extraHeader, credential
+# helpers), no askpass program, no prompt, and https only.
+GIT_ENVIRONMENT = {'GIT_TERMINAL_PROMPT': '0', 'GIT_ASKPASS': '/bin/false', 'GIT_CONFIG_GLOBAL': os.devnull,
+                   'GIT_CONFIG_NOSYSTEM': '1'}
+GIT_DROPPED = ('SSH_ASKPASS', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT')
+GIT_ANONYMOUS = ['-c', 'credential.helper=', '-c', 'core.askPass=', '-c', 'protocol.allow=never',
+                 '-c', 'protocol.https.allow=always']
 
 
 def parse(args, dependency_cache_auto):
@@ -133,22 +146,31 @@ def fill_run(key, repository, revision, module_list, settings, name, platform='k
                                     {'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': cache.claim_name(key)}}]}}
 
 
-def base_key(git, manifest, directory):
+def git_environment(base=None):
+    """The process environment for git: the caller's, without anything that
+    could add a credential or rewrite the URL (GIT_ENVIRONMENT)."""
+    environment = {k: v for k, v in (os.environ if base is None else base).items()
+                   if k not in GIT_DROPPED and not k.startswith('GIT_CONFIG_KEY_') and not k.startswith('GIT_CONFIG_VALUE_')}
+    environment.update(GIT_ENVIRONMENT)
+    return environment
+
+
+def base_key(git, manifest, directory, seconds=FETCH_SECONDS):
     """(revision, key): the base-branch head of the manifest's repository,
     fetched anonymously (one commit, no credential, no prompt) into
     directory, and its dependency key (dependency_cache_install.revision_key,
     from the archive's key files as the runtime reads them)."""
     repository = str(manifest.get('repository', ''))
     branch = str(manifest.get('baseBranch', 'main'))
-    if not tekton_ci_run.REPOSITORY.fullmatch(repository) or not re.fullmatch(r'[A-Za-z0-9._/-]{1,100}', branch):
+    if not REPOSITORY.fullmatch(repository) or not re.fullmatch(r'[A-Za-z0-9._/-]{1,100}', branch):
         raise ValueError('the manifest names no valid repository and base branch')
-    environment = dict(os.environ, GIT_TERMINAL_PROMPT='0')
-    git(['git', 'init', '--quiet', '--bare', directory], capture_output=True, check=True, env=environment)
-    git(['git', '-C', directory, '-c', 'credential.helper=', 'fetch', '--quiet', '--depth', '1', '--no-tags', '--',
+    environment = git_environment()
+    git(['git', 'init', '--quiet', '--bare', directory], capture_output=True, check=True, env=environment, timeout=60)
+    git(['git', '-C', directory, *GIT_ANONYMOUS, 'fetch', '--quiet', '--depth', '1', '--no-tags', '--',
          'https://github.com/' + repository + '.git', 'refs/heads/' + branch],
-        capture_output=True, check=True, env=environment, timeout=FETCH_SECONDS)
+        capture_output=True, check=True, env=environment, timeout=max(1, min(FETCH_SECONDS, seconds)))
     revision = git(['git', '-C', directory, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}'],
-                   capture_output=True, check=True, env=environment).stdout
+                   capture_output=True, check=True, env=environment, timeout=60).stdout
     revision = (revision.decode() if isinstance(revision, bytes) else revision).strip()
     if not cache.REVISION.fullmatch(revision):
         raise ValueError('cannot read the base revision')
@@ -159,17 +181,20 @@ class Cluster:
     """The few kubectl reads and the one create the warm fill needs."""
 
     def __init__(self, run, kubectl):
-        self.run, self.kubectl = run, list(kubectl)
+        self.run, self.kubectl = run, list(kubectl) + ['--request-timeout', REQUEST_TIMEOUT]
 
     def get(self, resource, name, namespace):
-        result = self.run(self.kubectl + ['get', resource, name, '-n', namespace, '--ignore-not-found', '-o', 'json'],
-                          capture_output=True, check=False)
+        """One object, or with name None the items of the namespace's list."""
+        result = self.run(self.kubectl + ['get', resource] + ([name] if name else []) + ['-n', namespace,
+                          '--ignore-not-found', '-o', 'json'], capture_output=True, check=False, timeout=KUBECTL_SECONDS)
         if result.returncode != 0:
-            raise ValueError('cannot read %s %s/%s' % (resource, namespace, name))
-        return json.loads(result.stdout) if (result.stdout or '').strip() else None
+            raise ValueError('cannot read %s %s/%s' % (resource, namespace, name or ''))
+        document = json.loads(result.stdout) if (result.stdout or '').strip() else None
+        return document if name else (document or {}).get('items', [])
 
     def create(self, item):
-        result = self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item), capture_output=True, check=False)
+        result = self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item), capture_output=True, check=False,
+                          timeout=KUBECTL_SECONDS)
         if result.returncode != 0:
             detail = (result.stderr or '').strip().splitlines()
             raise ValueError('the fill run was refused: ' + (detail[-1] if detail else 'kubectl exit %d' % result.returncode))
@@ -201,6 +226,19 @@ def run_state(cluster, name):
     return 'pending', ''
 
 
+def other_fill_running(cluster, key, own):
+    """Whether another run of the key, which the yielded run deferred to, is
+    still unfinished."""
+    prefix = 'deps-cache-' + key[:32] + '-'
+    for item in cluster.get('pipelinerun.tekton.dev', None, cache.CI_NAMESPACE):
+        name = (item.get('metadata') or {}).get('name', '')
+        if name.startswith(prefix) and name not in own and not any(
+                c.get('type') == 'Succeeded' and c.get('status') in ('True', 'False')
+                for c in (item.get('status') or {}).get('conditions') or []):
+            return True
+    return False
+
+
 def request(cluster, key, manifest, revision, settings, platform, workspace_class):
     name = 'deps-cache-' + key[:32] + '-' + secrets.token_hex(3)
     cluster.create(fill_run(key, manifest['repository'], revision, modules(manifest), settings, name, platform,
@@ -214,10 +252,12 @@ def warm(run, kubectl, manifest, settings, options, platform='kind', workspace_c
     options['seconds']. Returns the report; never raises for a slow or failed
     fill (the caller applies options['required'])."""
     report = {'seconds': options['seconds']}
+    # The fetch counts within the wait.
+    deadline = clock() + options['seconds']
     directory = tempfile.mkdtemp(prefix='ai-sdlc-warm-')
     try:
         try:
-            revision, key = base_key(git, manifest, directory)
+            revision, key = base_key(git, manifest, directory, options['seconds'])
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             return dict(report, state='skipped', reason='cannot compute the base dependency key: '
                         + (str(error) if isinstance(error, ValueError) else 'git failed (' + type(error).__name__ + ')'))
@@ -225,7 +265,6 @@ def warm(run, kubectl, manifest, settings, options, platform='kind', workspace_c
         shutil.rmtree(directory, ignore_errors=True)
     report.update(revision=revision, claim=cache.VERIFIER_NAMESPACE + '/' + cache.claim_name(key))
     cluster = Cluster(run, kubectl)
-    deadline = clock() + options['seconds']
     runs = []
     try:
         if sealed(cluster, key):
@@ -245,15 +284,28 @@ def warm(run, kubectl, manifest, settings, options, platform='kind', workspace_c
                     return dict(report, state='sealed', runs=runs)
                 runs.append(request(cluster, key, manifest, revision, settings, platform, workspace_class))
                 continue
-            # A run that succeeded without sealing yielded to an older run of
-            # the key (which holds the work claim): keep waiting for the seal.
-            if clock() >= deadline:
+            if state == 'succeeded':
+                # It yielded to an older run of the key, which holds the work
+                # claim and alone can seal it. Wait while that run is
+                # unfinished; when it ended without sealing, nothing will.
+                if sealed(cluster, key):
+                    return dict(report, state='sealed', runs=runs)
+                if not other_fill_running(cluster, key, runs):
+                    return dict(report, state='failed', runs=runs, reason='the run yielded to an older fill of the key, '
+                                'which ended without sealing', note='the first verification requests a new fill')
+                if clock() >= deadline:
+                    return dict(report, state='unknown', runs=runs,
+                                note='the run yielded to an older fill of the key that is still running; it may seal '
+                                     'the cache, otherwise the first verification requests a new fill')
+            elif clock() >= deadline:
                 return dict(report, state='warming', runs=runs,
                             note='warming continues in background: PipelineRun ' + cache.CI_NAMESPACE + '/' + runs[-1]
                                  + ' seals the cache when it finishes (bounded to %d s)' % RUN_SECONDS)
             sleep(POLL_SECONDS)
-    except ValueError as error:
-        return dict(report, state='failed', reason=str(error), **({'runs': runs} if runs else {}))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        # Never raised: the installation is recorded whatever happens here.
+        return dict(report, state='failed', reason=str(error) if isinstance(error, ValueError)
+                    else 'kubectl failed (' + type(error).__name__ + ')', **({'runs': runs} if runs else {}))
 
 
 def after_install(run, kubectl, manifest, auto_values, options, platform='kind', storage_class=None, out=None, **kwargs):

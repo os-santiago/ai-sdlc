@@ -724,6 +724,13 @@ class UpTests(Base):
                          'RuntimeClass kata present; installed on worker-0, worker-1, worker-2')
         self.assertNotIn(('patch', up.KATA_CONFIG, 'cluster-kataconfig'), fake.mutations)
 
+    def test_without_a_pool_selector_no_waiting_node_is_stale(self):
+        # No selector selects every node, as the operator reads it.
+        fake, masters = self.stale_waiting_cluster()
+        fake.find(up.KATA_CONFIG, 'cluster-kataconfig')['spec'] = {}
+        state = up.kata_nodes(up.Cluster(up.load(self.write()), {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock))
+        self.assertEqual((state['stale'], state['stuck']), ([], masters))
+
     def test_a_labelled_waiting_node_still_counts(self):
         # Only the label and the selector decide: a waiting node that keeps
         # the kata label (kata pods land there) is stuck, as before.
