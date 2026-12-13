@@ -22,7 +22,10 @@ class ReadCommandTests(unittest.TestCase):
                      KUBECTL + ['auth', 'can-i', 'create', 'pods', '--as', 'system:serviceaccount:a:b'],
                      KUBECTL + ['api-versions'],
                      ['helm', '--kube-context', 'c', 'list', '-n', 'ns', '-o', 'json'],
-                     ['/x/helm-4.3.2', 'status', 'ai-sdlc']):
+                     ['/x/helm-4.3.2', 'status', 'ai-sdlc'],
+                     KUBECTL + ['--namespace=ns', 'get', 'pods'],
+                     ['oc', 'get', 'route', 'x'],
+                     ['helm', 'get', 'values', 'ai-sdlc']):
             with self.subTest(args):
                 self.assertTrue(install.read_command(args))
 
@@ -31,7 +34,10 @@ class ReadCommandTests(unittest.TestCase):
                      KUBECTL + ['patch', 'namespace', 'get'], KUBECTL + ['delete', 'pod', 'get'],
                      KUBECTL + ['auth', 'reconcile', '-f', '-'], KUBECTL + ['-n', 'get', 'apply', '-f', '-'],
                      ['helm', 'upgrade', '--install', 'ai-sdlc', 'chart'], ['helm', 'uninstall', 'ai-sdlc'],
-                     ['podman', 'get'], []):
+                     ['podman', 'get'], [],
+                     KUBECTL + ['--cache-dir', 'get', 'apply', '-f', '-'],
+                     KUBECTL + ['rollout', 'status', 'deployment/x'], KUBECTL + ['wait', '--for=condition=Ready', 'pod/x'],
+                     ['/usr/bin/kubectl-foo', 'get'], ['helm-plugin', 'list']):
             with self.subTest(args):
                 self.assertFalse(install.read_command(args))
 
@@ -72,6 +78,16 @@ class RunRetryTests(unittest.TestCase):
                 value, sub, sleeps, _ = self.run_with([result(1, err=err)], args, **kwargs)
                 self.assertIsInstance(value, subprocess.CalledProcessError)
                 self.assertEqual((sub.call_count, sleeps), (1, []))
+
+    def test_stderr_pipe_alone_counts_as_captured(self):
+        value, sub, _, _ = self.run_with([result(1, err=DNS), result(0, 'ok')], KUBECTL + ['get', 'x'],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual((value.stdout, sub.call_count), ('ok', 2))
+
+    def test_helm_client_errors_are_not_transient(self):
+        err = 'Error: Kubernetes cluster unreachable: x509: certificate signed by unknown authority\n'
+        value, sub, _, _ = self.run_with([result(1, err=err)], ['helm', 'list'], capture_output=True)
+        self.assertEqual(sub.call_count, 1)
 
     def test_check_false_returns_and_the_options_reach_subprocess(self):
         value, sub, _, _ = self.run_with([result(1, err='boom')], KUBECTL + ['get', 'x'], capture_output=True,

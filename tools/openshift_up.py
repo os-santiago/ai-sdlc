@@ -81,6 +81,7 @@ import console_route_options
 import delivery_registry
 import dependency_cache_warm_install as dependency_cache_warm
 import dependency_proxy_install
+import functools
 import install
 import install_console
 import openshift_bridge_egress as bridge_egress
@@ -1625,6 +1626,11 @@ class Cluster:
     """kubectl and helm bound to the configuration's kubeconfig and context."""
 
     def __init__(self, config, binaries, runner=install.run, sleep=time.sleep, clock=time.monotonic):
+        if runner is install.run:
+            # Reads retry in Cluster.read, bounded by the enclosing wait's
+            # deadline; other reads made in a wait (auth can-i) treat a
+            # failure as not yet. install.run's own read retry stays off.
+            runner = functools.partial(install.run, retry_reads=False)
         self.config, self.run, self.sleep, self.clock, self.binaries = config, runner, sleep, clock, binaries
         # Deadlines of the waits in progress: a read inside a wait never
         # retries past the wait's deadline.
@@ -1666,9 +1672,7 @@ class Cluster:
         (read_runner) for reads made by other modules."""
         limit = min([self.clock() + READ_RETRY_SECONDS] + self.deadlines)
         for attempt in range(READ_ATTEMPTS):
-            # install.run would retry this read itself: one retry loop only.
-            single = {'retry_reads': False} if self.run is install.run else {}
-            result = self.run(command, capture_output=True, check=False, **single, **options)
+            result = self.run(command, capture_output=True, check=False, **options)
             error = (result.stderr or '').lower()
             if (result.returncode == 0 or attempt == READ_ATTEMPTS - 1
                     or self.clock() + READ_BACKOFF_SECONDS[attempt] > limit

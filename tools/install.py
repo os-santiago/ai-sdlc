@@ -86,8 +86,7 @@ TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failur
                          'http2: client connection lost', 'context deadline exceeded', 'unexpected eof',
                          'net/http: request canceled', 'no route to host', 'network is unreachable',
                          'unable to connect to the server: eof', 'etcdserver: leader changed', 'too many requests',
-                         'service unavailable', 'the server was unable to return a response in the time allotted',
-                         'kubernetes cluster unreachable')
+                         'service unavailable', 'the server was unable to return a response in the time allotted')
 READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 READ_RETRY_SECONDS = 90
 _KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
@@ -99,7 +98,8 @@ _VALUE_FLAGS = {'--kubeconfig', '--context', '--kube-context', '--request-timeou
 
 
 def read_command(args):
-    """Whether args is a kubectl or helm command that only reads."""
+    """Whether args is a kubectl or helm command that only reads. Waits
+    (kubectl wait, rollout status) are not: they have their own timeout."""
     if not args:
         return False
     tool = os.path.basename(args[0])
@@ -109,13 +109,18 @@ def read_command(args):
             skip = False
         elif arg in _VALUE_FLAGS:
             skip = True
-        elif not arg.startswith('-'):
+        elif arg.startswith('-'):
+            # A flag before the verb that is not known to take no separate
+            # value could hide the verb: not a read.
+            if not words and '=' not in arg:
+                return False
+        else:
             words.append(arg)
-    if tool.startswith('kubectl') or tool == 'oc':
+    if re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', tool):
         if not words or words[0] not in _KUBECTL_READS:
             return False
         return words[0] != 'auth' or (len(words) > 1 and words[1] in _KUBECTL_AUTH_READS)
-    if tool.startswith('helm'):
+    if re.fullmatch(r'helm(-[0-9][0-9.]*)?', tool):
         return bool(words) and words[0] in _HELM_READS
     return False
 
