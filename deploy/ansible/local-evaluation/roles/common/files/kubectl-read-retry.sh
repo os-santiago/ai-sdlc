@@ -33,7 +33,7 @@ chmod 700 "$work"
 input=/dev/null
 prev=''
 for arg in "$@"; do
-  case "$prev/$arg" in -f/-|--filename/-|*/-f=-|*/--filename=-) input=$work/in ;; esac
+  case "$prev/$arg" in -f/-|--filename/-|*/-f-|*/-f=-|*/--filename=-) input=$work/in ;; esac
   prev=$arg
 done
 if [ "$input" != /dev/null ] && ! cat > "$input"; then
@@ -46,7 +46,9 @@ transient='server misbehaving|no such host|temporary failure in name resolution|
 start=$SECONDS
 # stdout is held in memory, not a file, so a full disk cannot turn a read
 # into an empty "success"; a failed stderr redirect stops kubectl (rc 1).
-for backoff in ${KUBECTL_READ_RETRY_BACKOFFS:-2 5 10 20 30} ''; do
+backoffs='2 5 10 20 30'
+[[ "${KUBECTL_READ_RETRY_BACKOFFS:-}" =~ ^[0-9]+( [0-9]+)*$ ]] && backoffs=$KUBECTL_READ_RETRY_BACKOFFS
+for backoff in $backoffs ''; do
   out=$("$kubectl" "$@" < "$input" 2> "$work/err"; rc=$?; printf x; exit "$rc")
   rc=$?
   failed=$rc
