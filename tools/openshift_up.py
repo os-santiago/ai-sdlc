@@ -134,13 +134,7 @@ REQUEST_TIMEOUT = '30s'
 # resolver or network blip, or an API server briefly unavailable. Reads have
 # no side effects, so retrying them is safe; any other error raises at once,
 # so a failed read is never taken for an absence (#1243).
-TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failure in name resolution',
-                         'connection refused', 'connection reset', 'i/o timeout', 'tls handshake timeout',
-                         'the server is currently unable to handle the request', 'etcdserver: request timed out',
-                         'http2: client connection lost', 'context deadline exceeded', 'unexpected eof',
-                         'net/http: request canceled', 'no route to host', 'network is unreachable',
-                         'unable to connect to the server: eof', 'etcdserver: leader changed', 'too many requests',
-                         'service unavailable', 'the server was unable to return a response in the time allotted')
+TRANSIENT_READ_ERRORS = install.TRANSIENT_READ_ERRORS
 READ_ATTEMPTS = 6
 READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 # The retries of one read stop once this much time has passed since its first
@@ -1672,7 +1666,9 @@ class Cluster:
         (read_runner) for reads made by other modules."""
         limit = min([self.clock() + READ_RETRY_SECONDS] + self.deadlines)
         for attempt in range(READ_ATTEMPTS):
-            result = self.run(command, capture_output=True, check=False, **options)
+            # install.run would retry this read itself: one retry loop only.
+            single = {'retry_reads': False} if self.run is install.run else {}
+            result = self.run(command, capture_output=True, check=False, **single, **options)
             error = (result.stderr or '').lower()
             if (result.returncode == 0 or attempt == READ_ATTEMPTS - 1
                     or self.clock() + READ_BACKOFF_SECONDS[attempt] > limit

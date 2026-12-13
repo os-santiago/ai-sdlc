@@ -77,8 +77,72 @@ PRODUCTION_NAMESPACE_LABELS = {
 }
 
 
-def run(args, **kwargs):
-    return subprocess.run([str(a) for a in args], check=kwargs.pop('check', True), text=True, **kwargs)
+# Side-effect-free kubectl and helm reads retry these errors: a host resolver
+# or network blip, or an API server briefly unavailable (#1243, #1245). Any
+# other error, and every command that may change state, fails at once.
+TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failure in name resolution',
+                         'connection refused', 'connection reset', 'i/o timeout', 'tls handshake timeout',
+                         'the server is currently unable to handle the request', 'etcdserver: request timed out',
+                         'http2: client connection lost', 'context deadline exceeded', 'unexpected eof',
+                         'net/http: request canceled', 'no route to host', 'network is unreachable',
+                         'unable to connect to the server: eof', 'etcdserver: leader changed', 'too many requests',
+                         'service unavailable', 'the server was unable to return a response in the time allotted',
+                         'kubernetes cluster unreachable')
+READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
+READ_RETRY_SECONDS = 90
+_KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
+_KUBECTL_AUTH_READS = {'whoami', 'can-i'}
+_HELM_READS = {'list', 'ls', 'status', 'get', 'history', 'version'}
+# Global flags that take a separate value, skipped to find the verb.
+_VALUE_FLAGS = {'--kubeconfig', '--context', '--kube-context', '--request-timeout', '-n', '--namespace', '--as',
+                '--cluster', '--user', '-s', '--server', '--kube-apiserver', '--kube-token', '--kube-as-user'}
+
+
+def read_command(args):
+    """Whether args is a kubectl or helm command that only reads."""
+    if not args:
+        return False
+    tool = os.path.basename(args[0])
+    words, skip = [], False
+    for arg in args[1:]:
+        if skip:
+            skip = False
+        elif arg in _VALUE_FLAGS:
+            skip = True
+        elif not arg.startswith('-'):
+            words.append(arg)
+    if tool.startswith('kubectl') or tool == 'oc':
+        if not words or words[0] not in _KUBECTL_READS:
+            return False
+        return words[0] != 'auth' or (len(words) > 1 and words[1] in _KUBECTL_AUTH_READS)
+    if tool.startswith('helm'):
+        return bool(words) and words[0] in _HELM_READS
+    return False
+
+
+def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
+    """subprocess.run, text mode, checked by default. A kubectl or helm read
+    whose stderr is captured retries a transient connectivity error with
+    backoff within READ_RETRY_SECONDS (retry_reads=False turns this off,
+    for callers that retry themselves)."""
+    check = kwargs.pop('check', True)
+    retry = kwargs.pop('retry_reads', True)
+    args = [str(a) for a in args]
+    captured = kwargs.get('capture_output') or kwargs.get('stderr') == subprocess.PIPE
+    retry = retry and captured and read_command(args)
+    limit = clock() + READ_RETRY_SECONDS
+    for backoff in READ_BACKOFF_SECONDS + (None,):
+        result = subprocess.run(args, check=False, text=True, **kwargs)
+        error = (result.stderr or '').lower() if isinstance(result.stderr, str) else ''
+        if (result.returncode == 0 or not retry or backoff is None or clock() + backoff > limit
+                or not any(marker in error for marker in TRANSIENT_READ_ERRORS)):
+            break
+        print('transient API error, retrying the read: ' + result.stderr.strip().splitlines()[-1], file=sys.stderr,
+              flush=True)
+        sleep(backoff)
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
+    return result
 
 
 def digest(data):
