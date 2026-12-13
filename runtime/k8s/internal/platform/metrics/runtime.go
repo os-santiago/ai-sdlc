@@ -58,7 +58,7 @@ var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "m
 // one read-only reconciliation of an uncertain publication effect
 // (publicationrecovery.Step).
 var ReconciliationEffects = []string{"tree", "commit", "branch", "pull-request"}
-var ReconciliationOutcomes = []string{"completed", "not-sent", "mismatch", "unavailable", "unplanned", "unproven"}
+var ReconciliationOutcomes = []string{"completed", "not-sent", "mismatch", "unavailable", "unplanned", "unproven", "base-moved"}
 
 // MergeReconciliationOutcomes is the closed label set of one read-only
 // reconciliation of an uncertain merge effect (mergerecovery.Step).

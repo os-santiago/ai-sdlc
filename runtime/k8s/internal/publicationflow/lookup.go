@@ -35,6 +35,8 @@ const (
 type lookup struct {
 	observer publicationrecovery.Observer
 	log      func(string, ...any)
+	// base, when set, reads main before the claim (baseMoved).
+	base BaseReader
 }
 
 func (l lookup) logf(format string, args ...any) {

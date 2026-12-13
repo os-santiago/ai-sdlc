@@ -186,8 +186,9 @@ attempts, and are not counted.
 `ai_sdlc_publication_reconciliations_total{effect,outcome}` counts each
 [reconciliation](publication-reconciliation.md) step of an uncertain
 publication effect. `effect` is `tree`, `commit`, `branch` or `pull-request`.
-`outcome` is `completed`, `not-sent`, `mismatch`, `unavailable`, `unplanned` or
-`unproven`.
+`outcome` is `completed`, `not-sent`, `mismatch`, `unavailable`, `unplanned`,
+`unproven` or `base-moved` (the planned pull request on a moved base, a known
+effect; issue #1265).
 Together with the bounded log line, this counter is the record of attempts that
 leave an effect quarantined. To alert on a quarantine that keeps failing
 reconciliation:

@@ -70,7 +70,8 @@ When a poll stops, the release manager logs
 `publication reconciliation stopped safely: <stage>`. The stage is bounded
 controller metadata, never a response body, URL, credential or candidate text:
 `authority`, `source`, `source-exhausted`, `tree-plan` (with a terminal
-refusal's reason class appended, see below), `claim`, `proof`, `commit-proof`,
+refusal's reason class appended, see below), `base-moved` (see
+[main moved since the source](#main-moved-since-the-source)), `claim`, `proof`, `commit-proof`,
 `quarantined`, `configuration`, `unknown` (a store error before any write), or a write stage (`tree`, `commit`, `branch`, `pull-request`)
 with the writer's class appended, for example `tree-status-422`. Before the
 claim, `authority` names which check refused:
@@ -91,9 +92,12 @@ that refused (`publicationflow.ProofSteps`): `configuration`, `request`,
 - `mismatch`: a decoded `201` that is not the planned object.
 - `fence`: current authority was lost after the response, or the caller's
   deadline expired after it arrived.
+- `base-moved` (pull request only): a decoded `201` that is the planned pull
+  request in every field except its base SHA, which is a valid other commit.
+  See [main moved since the source](#main-moved-since-the-source).
 
-Every class leaves the effect uncertain, exactly as before; the class only tells
-an operator where to look.
+Every class but `base-moved` leaves the effect uncertain, exactly as before;
+the class only tells an operator where to look.
 
 ### Terminal refusals before the claim
 
@@ -109,6 +113,7 @@ publication:
 | `tree-plan-delta-too-large` | `delta-too-large` | the delta exceeds `maxChangedFiles`, `maxFileBytes` (or the writer's 512 KiB file bound) or `maxChangedBytes`, counted as each changed file's whole new content |
 | `tree-plan-refused` | `tree-plan-refused` | `publication.PrepareTree` refused the plan for another reason, for example a pinned source the delta no longer applies to. A manifest the process does not have bound (`publication.ErrManifestUnbound`) is not terminal: the stop line is `tree-plan` and the request stays queued |
 | `source-exhausted` | `source-unavailable` | the pinned source could not be read `publicationflow.MaxSourceAttempts` (5) times in a row over at least `publicationflow.MinSourceFailureWindow` (10 minutes), counting only failures that are not forge availability failures |
+| `base-moved` | `base-moved` | `main` no longer equals the candidate's source (migration 0071); see [main moved since the source](#main-moved-since-the-source) |
 
 The scope check needs only the delta and the manifest, so it runs before the
 source is fetched; it applies the same rules as the writer
@@ -133,6 +138,57 @@ for example during a reload), keeps the request queued. When recording a refusal
 (`tree-plan` or `source`) and the next poll reaches the same refusal again. A
 schema without 0058 refuses the new reasons, so an older database keeps the
 earlier behavior: the request stays queued until it expires.
+
+### Main moved since the source
+
+A candidate is built on the source commit intake read from `main`. The merge
+expects that commit as the merge commit's first parent and external review pins
+it, so a candidate whose source is no longer `main` can never merge as is. This
+happens when two lanes on one repository overlap: another lane merged after
+this candidate's source was read (issue #1265).
+
+- **Before the claim.** Right before it claims a request, the release manager
+  reads `refs/heads/main` with its read-only forge view
+  (`publication.Reader.MainHead`). When `main` differs from the source, the
+  request is refused at once with reason `base-moved` (stop line `base-moved`),
+  before any forge write: no branch or pull request is created and publication
+  is never quarantined. When `main` cannot be read, publication proceeds as
+  before and logs `publication base check: outcome=unavailable`.
+- **Race after the check.** When `main` moves between that read and the pull
+  request's creation, GitHub creates the planned pull request and reports the
+  new tip of `main` as its base. A response that matches the plan in every
+  field except the base SHA, which is a valid other commit, is a known effect,
+  not a mismatch: the pull request effect is acknowledged with its number, the
+  request stops with reason `base-moved` (stop line
+  `pull-request-base-moved`) and publication is not quarantined. The request
+  is never published, so the merge controller never selects its pull request.
+  Reconciliation of an uncertain pull request effect applies the same rule
+  ([reconciliation](publication-reconciliation.md)): such a pull request is
+  outcome `base-moved`, and its receipt is recorded.
+- Every other difference in the response (head SHA or branch, base ref,
+  repository, state, draft, URL, number, or a base SHA that is not a valid
+  commit SHA) stays a `mismatch` and quarantines, exactly as before.
+
+`base-moved` is a safe stop, not a refusal of the work (a `stopped-safely`
+verdict in the flow console). The runtime does not re-attempt the issue on
+its own: there is no automatic retry from the new `main`, and re-delivery is
+an operator action
+([re-delivery](publication-reconciliation.md#re-delivery-is-an-operator-action-decision-can-be-changed-later)).
+To deliver the issue again:
+
+1. After a stop in the race, close the pull request the forge created (a
+   short comment that it was created on a moved base) and delete its branch.
+   The runtime never closes or deletes anything on the forge. After a stop
+   before the claim nothing was created.
+2. Re-label the issue (remove and re-add the trigger label). Intake then
+   records a new generation whose source is the current `main`, and the
+   issue is generated, verified, reviewed and published again under the
+   usual budgets.
+
+A schema without migration 0071 refuses the new reason: a request refused
+before the claim then stays queued until it expires (the stop line is
+`base`), and a request stopped in the race is recorded as `uncertain` (its
+pull request effect is still acknowledged, so it does not quarantine).
 
 Verification applies the same scope check before any pod runs, so a candidate
 outside the publication policy is normally refused there

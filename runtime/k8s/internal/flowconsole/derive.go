@@ -44,7 +44,8 @@ const DefaultStaleWait = 10 * time.Minute
 // delta-too-large) or its tree plan is refused (tree-plan-refused, issue
 // #982) is a refusal of the work too; a publication whose pinned source
 // could not be fetched within its bounded attempts (source-unavailable) is a
-// safe stop.
+// safe stop, and so is one stopped because main moved after the candidate's
+// source was read (base-moved, issue #1265): not a defect of the work.
 //
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.

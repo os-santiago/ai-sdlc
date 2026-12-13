@@ -9,7 +9,10 @@ themselves. No installed route, credential mount or grant activates this writer.
 The finite sequence creates a tree, commit, new branch and pull request. It
 accepts only the two regular UTF-8 files in the reviewed locale recipe, checks
 GitHub's resulting tree SHA, binds the commit to its original parent/tree, and
-checks the returned PR repository, branch, head and base SHA. The commit's author,
+checks the returned PR repository, branch, head and base SHA. A PR that matches
+in every field except a base SHA that is a valid other commit (main moved after
+the source was read) is returned with the class `base-moved`, a known effect
+([main moved since the source](publication-controller.md#main-moved-since-the-source)). The commit's author,
 committer and `Signed-off-by` trailer are the plan's
 [commit identity](#commit-identity), and the writer accepts only the commit whose
 SHA is the Git object identity of exactly the commit it requested. Both commit
