@@ -69,9 +69,10 @@ class NetworkConformanceTests(unittest.TestCase):
                 ('create', ['Error from server (InternalError): failed calling webhook: dial tcp 10.0.0.1:443: connect: '
                             'connection refused'], 'fail')):
             with self.subTest(verb=verb, errors=errors):
-                queue = list(errors)
+                queue, seen = list(errors), []
 
                 def scripted(command, **kwargs):
+                    seen.append(command[1:])
                     if queue:
                         return SimpleNamespace(returncode=1, stdout='', stderr=queue.pop(0))
                     if command[1] == 'create':
@@ -82,6 +83,8 @@ class NetworkConformanceTests(unittest.TestCase):
                     with self.assertRaisesRegex(TimeoutError, 'stop'):
                         verify(['kubectl'], 'image', runner=queue_runner, namespace='ns', sleep=lambda s: None,
                                clock=lambda: 0)
+                    # The policy delete counted as done, so the pod delete ran next.
+                    self.assertEqual([c[3] for c in seen[:3]], ['networkpolicy', 'networkpolicy', 'pod'])
                     continue
                 expectation = (self.assertRaisesRegex(TimeoutError, 'stop') if expected == 'ok'
                                else self.assertRaisesRegex(ValueError, 'kubectl create'))
