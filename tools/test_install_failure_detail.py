@@ -40,6 +40,33 @@ class FailureDetailTests(unittest.TestCase):
         self.assertIn('- .metadata.labels.pod-security.kubernetes.io/warn', message)
         self.assertNotIn('Please review', message)
 
+    def test_a_single_conflict_line_and_several_managers_are_kept(self):
+        single = ('error: Apply failed with 1 conflict: conflict with "pod-security-admission-label-synchronization-'
+                  'controller": .metadata.labels.pod-security.kubernetes.io/warn\nPlease review the fields above\n')
+        error = failed(single, KUBECTL + ['apply', '--server-side', '-f', '-'], input='{}')
+        self.assertIn('conflict with "pod-security-admission-label-synchronization-controller": '
+                      '.metadata.labels.pod-security.kubernetes.io/warn', install.failure_message(error))
+        several = ('error: Apply failed with 3 conflicts: conflicts with "a":\n- .x.y\n'
+                   'conflicts with "b" using v1:\n- .z\n- .w\n')
+        error = failed(several, KUBECTL + ['apply', '--server-side', '-f', '-'], input='{}')
+        self.assertEqual(install.failure_message(error).splitlines()[1:],
+                         ['error: Apply failed with 3 conflicts: conflicts with "a":', '- .x.y',
+                          'conflicts with "b" using v1:', '- .z', '- .w'])
+
+    def test_private_output_commands_are_structural_only(self):
+        for args in (['podman', 'run', '--rm', 'img', 'bootstrap-identities'], KUBECTL + ['exec', 'pod', '--', 'sh'],
+                     KUBECTL + ['create', 'token', 'sa'], KUBECTL + ['get', 'secret', 'x', '-o', 'json'],
+                     KUBECTL + ['get', 'secrets/x']):
+            with self.subTest(args):
+                error = failed('panic: key -----BEGIN PRIVATE KEY----- abc\n', args)
+                self.assertEqual(install.failure_message(error), str(error))
+        error = failed('boom\n', ['podman', 'run', 'img'], stderr_safe=True)
+        self.assertIn('boom', install.failure_message(error))
+
+    def test_input_none_is_no_input(self):
+        error = failed('Error: timed out\n', ['helm', 'status', 'x'], input=None)
+        self.assertIn('timed out', install.failure_message(error))
+
     def test_values_echoed_for_input_are_never_shown(self):
         error = failed('Error from server (Invalid): ' + SECRET_ECHO, KUBECTL + ['apply', '-f', '-'], input='secret')
         message = install.failure_message(error)
