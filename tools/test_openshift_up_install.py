@@ -3159,14 +3159,19 @@ class InstallerIdentityTests(Base):
                                         'pod-security.kubernetes.io/warn)',
                           'ai-sdlc-executors': 'present',
                           'ai-sdlc-production': 'present (pod security labels aligned: pod-security.kubernetes.io/audit, '
-                                                'pod-security.kubernetes.io/enforce, pod-security.kubernetes.io/enforce-version, '
                                                 'pod-security.kubernetes.io/warn)'})
-        # Only its Pod Security labels change (#1251): the installer applies
-        # production server-side with them.
+        # Only warn and audit change (#1251): an operator's enforce choice is kept.
         labels = fake.find('namespaces', 'ai-sdlc-production')['metadata']['labels']
         self.assertEqual(labels['team'], 'x')
         self.assertEqual({k: v for k, v in labels.items() if k.startswith('pod-security')},
-                         {k: v for k, v in up.install.PRODUCTION_NAMESPACE_LABELS.items() if k.startswith('pod-security')})
+                         {'pod-security.kubernetes.io/warn': 'restricted', 'pod-security.kubernetes.io/audit': 'restricted'})
+        fake = FakeCluster(pipelines_ready=True)
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-production', 'labels': {
+            'pod-security.kubernetes.io/enforce': 'baseline', 'pod-security.kubernetes.io/warn': 'baseline'}}})
+        _, _, report = self.up(fake)
+        labels = fake.find('namespaces', 'ai-sdlc-production')['metadata']['labels']
+        self.assertEqual(labels['pod-security.kubernetes.io/enforce'], 'baseline', 'never tightened silently')
+        self.assertEqual(labels['pod-security.kubernetes.io/warn'], 'restricted')
 
     def test_a_namespace_prepared_by_an_earlier_up_is_not_a_foreign_installation(self):
         fake = FakeCluster(pipelines_ready=True)

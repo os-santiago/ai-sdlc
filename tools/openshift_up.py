@@ -1953,8 +1953,9 @@ def plan_installer_identity(cluster, config, cluster_uid):
     installation's, or an object of that name up did not create, is refused:
     the identity would gain rights in someone else's namespace, or whoever
     owns the object could mint tokens of, or rebind, the identity."""
-    planned = {'namespaces': [], 'objects': [], 'clusterUID': cluster_uid, 'clusterName': config['cluster']}
     production = installer_identity.production_namespace(config)
+    planned = {'namespaces': [], 'objects': [], 'clusterUID': cluster_uid, 'clusterName': config['cluster'],
+               'production': production}
     for item in prepared_namespace_objects(config, cluster_uid):
         name = item['metadata']['name']
         current = cluster.get('namespaces', name)
@@ -1996,12 +1997,16 @@ def ensure_installer_identity(cluster, planned):
         # Only the namespaces the installer applies server-side with these
         # labels (CI, vulnerability intake, production); only the Pod
         # Security keys change, every other label stays as it is.
-        # The production namespace is the one prepared namespace outside
-        # INSTALLATION_NAMESPACES (install.ensure_production_namespace).
-        aligned = (name in installer_identity.SERVER_SIDE_POD_SECURITY_NAMESPACES
-                   or name not in installer_identity.INSTALLATION_NAMESPACES)
+        # Production (install.ensure_production_namespace) is not the
+        # installation's: only warn and audit, which the synchronizer sets, are
+        # taken over; an enforce level someone chose is left as it is (the
+        # installer's apply then refuses it, as before).
         wanted = {k: v for k, v in (item['metadata'].get('labels') or {}).items()
-                  if k.startswith(installer_identity.POD_SECURITY_PREFIX)} if aligned else {}
+                  if k.startswith(installer_identity.POD_SECURITY_PREFIX)}
+        if name == planned.get('production'):
+            wanted = {k: v for k, v in wanted.items() if k.rsplit('/', 1)[1].split('-')[0] in ('warn', 'audit')}
+        elif name not in installer_identity.SERVER_SIDE_POD_SECURITY_NAMESPACES:
+            wanted = {}
         labels = _meta(current).get('labels') or {}
         drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
         if drift:

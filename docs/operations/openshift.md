@@ -504,8 +504,13 @@ Pod Security label synchronizer takes `warn` and `audit` first, and the
 installer's non-forced server-side apply fails with a field-manager conflict
 (#1251). When one of these three namespaces already exists with other Pod
 Security values, up sets those keys as the administrator (reported as `pod
-security labels aligned`); its other labels stay as they are. The chart's
-namespaces set only `enforce`, which the synchronizer never manages.
+security labels aligned`); its other labels stay as they are. Production is
+not the installation's: there up takes over only `warn` and `audit`, and an
+`enforce` level someone set is left alone (the installer's apply then
+refuses it with a conflict, as before). With `installerIdentity.mode:
+kubeconfig` up prepares no namespaces, so a pre-existing production
+namespace without these labels must be labelled by its owner first. The
+chart's namespaces set only `enforce`, which the synchronizer never manages.
 
 Other fixes were considered and not chosen, because each needs more privilege:
 
