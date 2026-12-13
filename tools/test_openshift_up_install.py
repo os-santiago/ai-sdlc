@@ -347,10 +347,19 @@ class FakeCluster:
             self.mutations.append(('patch',) + tuple(args[1:3]))
             item = self.find(ALIASES.get(args[1], args[1]), args[2])
             patch_body = json.loads(args[args.index('-p') + 1])
-            if args[1] == 'namespace' and args[args.index('--type') + 1] == 'merge':
-                # #1251: the administrator aligns Pod Security labels only.
-                assert set(patch_body) == {'metadata'} and set(patch_body['metadata']) == {'labels'}
-                item['metadata'].setdefault('labels', {}).update(patch_body['metadata']['labels'])
+            if args[1] == 'namespace' and patch_body[0]['path'] == '/metadata/resourceVersion':
+                # #1251: the administrator aligns Pod Security labels only,
+                # guarded by the resourceVersion up read.
+                if patch_body[0]['value'] != item['metadata'].get('resourceVersion'):
+                    return completed('', 1, 'the server rejected our request: test operation failed')
+                for op in patch_body[1:]:
+                    assert op['op'] == 'add'
+                    if op['path'] == '/metadata/labels':
+                        item['metadata'].setdefault('labels', {})
+                        continue
+                    key = op['path'][len('/metadata/labels/'):].replace('~1', '/').replace('~0', '~')
+                    assert key.startswith(up.installer_identity.POD_SECURITY_PREFIX)
+                    item['metadata'].setdefault('labels', {})[key] = op['value']
             elif args[1] == 'namespace':
                 # openshift_install.align_verifier_mcs: test, then replace.
                 assert args[args.index('--type') + 1] == 'json'
@@ -3229,6 +3238,36 @@ class InstallerIdentityTests(Base):
         self.assertEqual((labels['pod-security.kubernetes.io/warn'], labels['pod-security.kubernetes.io/audit']),
                          ('restricted', 'restricted'))
         self.assertEqual(report['installerIdentity']['namespaces']['ai-sdlc-runtime'], 'present')
+
+    def test_forced_label_sync_is_refused_and_a_replaced_namespace_is_not_patched(self):
+        for case in ('forced', 'replaced'):
+            with self.subTest(case):
+                fake = FakeCluster(pipelines_ready=True)
+                config = up.load(self.write())
+                for item in up.prepared_namespace_objects(config, UID):
+                    item = copy.deepcopy(item)
+                    if item['metadata']['name'] == 'ai-sdlc-ci':
+                        item['metadata']['labels']['pod-security.kubernetes.io/warn'] = 'baseline'
+                        item['metadata']['resourceVersion'] = '5'
+                        if case == 'forced':
+                            item['metadata']['labels'][up.PSA_LABEL_SYNC] = 'true'
+                    fake.add(item)
+                if case == 'replaced':
+                    real = up.ensure_installer_identity
+
+                    def replaced(cluster, planned):
+                        fake.find('namespaces', 'ai-sdlc-ci')['metadata']['resourceVersion'] = '6'
+                        return real(cluster, planned)
+                    up.ensure_installer_identity = replaced
+                try:
+                    with self.assertRaisesRegex(ValueError, 'podSecurityLabelSync=true' if case == 'forced'
+                                                else 'changed since up read it'):
+                        self.up(fake)
+                finally:
+                    if case == 'replaced':
+                        up.ensure_installer_identity = real
+                labels = fake.find('namespaces', 'ai-sdlc-ci')['metadata']['labels']
+                self.assertEqual(labels['pod-security.kubernetes.io/warn'], 'baseline')
 
     def test_an_identity_object_up_did_not_create_is_refused_before_any_change(self):
         for kind, name, namespace in (('Namespace', 'ai-sdlc-system', None), ('ServiceAccount', 'ai-sdlc-installer', 'ai-sdlc-system'),

@@ -1977,6 +1977,9 @@ def plan_installer_identity(cluster, config, cluster_uid):
     return planned
 
 
+PSA_LABEL_SYNC = 'security.openshift.io/scc.podSecurityLabelSync'
+
+
 def ensure_installer_identity(cluster, planned):
     """Create the absent namespaces, then what is absent of the identity;
     bring the rules and subjects of the objects up owns to this version's
@@ -2010,9 +2013,25 @@ def ensure_installer_identity(cluster, planned):
         labels = _meta(current).get('labels') or {}
         drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
         if drift:
-            cluster.run(cluster.kubectl + ['patch', 'namespace', name, '--type', 'merge', '-p',
-                                           json.dumps({'metadata': {'labels': drift}}, sort_keys=True)],
-                        capture_output=True)
+            if labels.get(PSA_LABEL_SYNC) == 'true':
+                # Forced synchronization: the synchronizer reapplies warn and
+                # audit over any manager, so the installer's apply would
+                # conflict again. The owner's choice is not changed.
+                raise ValueError('Namespace ' + name + ' sets ' + PSA_LABEL_SYNC + '=true, so OpenShift keeps '
+                                 'overwriting its Pod Security warn and audit labels and the installer\'s apply '
+                                 'conflicts with it. Remove that label (or set it to false), then rerun up')
+            # Guarded by the resourceVersion the plan read: a namespace
+            # deleted and recreated meanwhile (someone else's) is not patched.
+            ops = [{'op': 'test', 'path': '/metadata/resourceVersion', 'value': _meta(current).get('resourceVersion')}]
+            if 'labels' not in _meta(current):
+                ops.append({'op': 'add', 'path': '/metadata/labels', 'value': {}})
+            ops += [{'op': 'add', 'path': '/metadata/labels/' + key.replace('~', '~0').replace('/', '~1'), 'value': value}
+                    for key, value in sorted(drift.items())]
+            result = cluster.run(cluster.kubectl + ['patch', 'namespace', name, '--type', 'json', '-p',
+                                                    json.dumps(ops)], capture_output=True, check=False)
+            if result.returncode != 0:
+                raise ValueError('Namespace ' + name + ' changed since up read it (the patch\'s resourceVersion test '
+                                 'failed); its labels were not changed. Rerun up')
             namespaces[name] = 'present (pod security labels aligned: ' + ', '.join(sorted(drift)) + ')'
     for key, _, item, current in planned['objects']:
         if current is None:
