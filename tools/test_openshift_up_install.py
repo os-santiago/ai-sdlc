@@ -3017,10 +3017,11 @@ class InstallerIdentityTests(Base):
         # #1248: TYPE/NAME is how kubectl auth can-i reads 'pods/portforward';
         # the subresource goes as --subresource.
         self.assertIn(['create', 'pods', '--subresource', 'portforward', '-n', 'openshift-image-registry'], expected)
-        for check in expected:
-            if '--subresource' not in check:
-                self.assertFalse('/' in check[1] and check[1].split('/', 1)[1] in ('portforward', 'exec', 'log',
-                                                                                    'status', 'layers'), check)
+        for key, namespace, _, rules in up.installer_identity.EXTERNAL_ROLES:
+            resource, _, sub = rules[-1][1][0].partition('/')
+            mine = [c for c in expected if c[-1] == namespace and c[1].split('/')[0] == resource]
+            if sub and mine:
+                self.assertIn(['--subresource', sub], [c[i:i + 2] for c in mine for i in range(len(c))], key)
         self.assertIn(['create', 'configmaps', '-n', 'ai-sdlc-production'], expected)
         self.assertIn(['create', 'secrets', '-n', 'ai-sdlc-ci'], expected)
         prepared = sorted(i['metadata']['name'] for i in up.prepared_namespace_objects(config))
