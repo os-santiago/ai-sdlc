@@ -1584,12 +1584,19 @@ def production_plan(config):
         plan['consoleLink'] = (config['install']['productionUrl'] + ' (install.productionUrl)' if 'productionUrl' in config['install']
                                else 'predicted as --production-url ' + predicted['url'] + ' (' + predicted['from']
                                     + ': the Route ' + predicted['module'] + ' production.bootstrap creates on this up, '
-                                    'unless an admitted Route of that module already exists), confirmed after the '
+                                    'unless an admitted production Route is chosen first), confirmed after the '
                                     'production role' if predicted is not None
                                else 'derived as --production-url from the admitted production Route '
                                     + (config['production'].get('linkModule') or '(the only module Route; set production.linkModule when there are several)')
                                     + ' in ' + config['install'].get('environment', 'ai-sdlc-production')
                                     + ' when it exists at up time; otherwise rerun up after the production role')
+        if predicted is None and 'bootstrap' in config['production'] and config['production'].get('appsDomain'):
+            module, origin = link_module_candidate(config)
+            if module is not None and module not in installer_identity.PRODUCTION_MODULES:
+                plan['warning'] = (origin + ' names ' + module + ', which the production role does not deploy '
+                                   '(ai_sdlc_production_modules of roles/production/defaults/main.yml), so no '
+                                   'link is predicted: the console waits for an admitted production Route and '
+                                   'a rerun of up links it')
     return plan
 
 
@@ -2703,26 +2710,39 @@ def production_report(urls, pending, skipped):
                 **({'skipped': skipped} if skipped else {}))
 
 
+def link_module_candidate(config):
+    """The module a link prediction would name — production.linkModule, or
+    the project manifest's only delivery module — and what chose it, or
+    (None, None) when neither selects exactly one."""
+    module = config.get('production', {}).get('linkModule')
+    if module:
+        return module, 'production.linkModule'
+    try:
+        modules = (source_manifest(config).get('delivery') or {}).get('modules') or []
+    except (ValueError, AttributeError, KeyError):
+        return None, None
+    names = [m.get('name') for m in modules if isinstance(m, dict)] if isinstance(modules, list) else []
+    if len(names) != 1 or not isinstance(names[0], str):
+        return None, None
+    return names[0], 'the project manifest\'s only delivery module'
+
+
 def predicted_production_link(config):
     """The production Route the role will create on this very up, when its
     host is deterministic (#1217): production.bootstrap with route exposure
     and production.appsDomain, and the module production.linkModule names or
-    the project manifest's only delivery module. {'module', 'host', 'url',
-    'from'} in the shape production_route_shape enforces and the role's
-    module.yaml.j2 renders (<module>-<namespace>.<domain>), or None."""
+    the project manifest's only delivery module — provided the production
+    role deploys that module (installer_identity.PRODUCTION_MODULES, the
+    role's ai_sdlc_production_modules; a module it does not deploy never gets
+    a Route, #1225). {'module', 'host', 'url', 'from'} in the shape
+    production_route_shape enforces and the role's module.yaml.j2 renders
+    (<module>-<namespace>.<domain>), or None."""
     production = config.get('production', {})
     if not ('bootstrap' in production and production_exposure(config) == 'route' and production.get('appsDomain')):
         return None
-    module, origin = production.get('linkModule'), 'production.linkModule'
-    if not module:
-        try:
-            modules = (source_manifest(config).get('delivery') or {}).get('modules') or []
-        except (ValueError, AttributeError):
-            return None
-        names = [m.get('name') for m in modules if isinstance(m, dict)] if isinstance(modules, list) else []
-        if len(names) != 1 or not isinstance(names[0], str):
-            return None
-        module, origin = names[0], 'the project manifest\'s only delivery module'
+    module, origin = link_module_candidate(config)
+    if module is None or module not in installer_identity.PRODUCTION_MODULES:
+        return None
     namespace = config['install'].get('environment', 'ai-sdlc-production')
     host = module + '-' + namespace + '.' + production['appsDomain']
     url = 'https://' + host + '/'
@@ -2735,12 +2755,12 @@ def predicted_production_link(config):
 def derived_production_url(cluster, config):
     """--production-url when the console links production, the role exposes
     it by Route and the file sets no install.productionUrl: (url, report) or
-    (None, report). In order: the admitted production Route (of
-    production.linkModule, or the only one), else the Route the production
-    bootstrap will create on this up when its host is deterministic
-    (predicted_production_link, confirmed after the role by
-    confirm_predicted_link). With several module Routes and no module
-    chosen nothing is linked."""
+    (None, report). In order: the admitted production Route of the chosen
+    module (production.linkModule's, or the predicted module's own), else
+    the Route the production bootstrap will create on this up when its host
+    is deterministic (predicted_production_link, confirmed after the role by
+    confirm_predicted_link). Without a chosen module the rules before #1217
+    apply: the only admitted Route, none of several."""
     if not (config['install'].get('flowConsole') and production_exposure(config) == 'route'
             and 'productionUrl' not in config['install']):
         return None, None
@@ -2749,16 +2769,17 @@ def derived_production_url(cluster, config):
     predicted = predicted_production_link(config)
     wanted = config['production'].get('linkModule')
     usable = [u for u in urls if install.valid_production_url(u['url'])]
-    # The admitted Routes first, by the rules before #1217; the prediction
-    # only when they choose nothing (then an admitted Route of the predicted
-    # module still wins over the prediction).
+    # The admitted Route of the chosen module first, by the rules before
+    # #1217: linkModule's, or the prediction's own (a lone admitted Route of
+    # another module no longer beats a prediction, #1225). Without a chosen
+    # module: the only admitted Route, never one of several.
     if wanted:
         chosen = [u for u in usable if u['name'] == wanted]
+    elif predicted is not None:
+        chosen = [u for u in usable if u['name'] == predicted['module']]
     elif len(usable) > 1:
-        chosen = [u for u in usable if predicted is not None and u['name'] == predicted['module']]
-        if not chosen and predicted is None:
-            return None, dict({'source': 'none', 'reason': 'several production Routes (' + ', '.join(u['name'] for u in usable)
-                               + '): set production.linkModule to the one the console links'}, **extra)
+        return None, dict({'source': 'none', 'reason': 'several production Routes (' + ', '.join(u['name'] for u in usable)
+                           + '): set production.linkModule to the one the console links'}, **extra)
     else:
         chosen = usable
     if not chosen and predicted is not None:

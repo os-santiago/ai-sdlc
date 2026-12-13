@@ -116,9 +116,14 @@ RUNTIME_PATCHED_SECRETS = ('ai-sdlc-codex-auth', 'ai-sdlc-model-upstream-credent
 PUSHER_REQUEST = 'ai-sdlc-delivery-pusher-token'
 CI_SECRETS = ('ai-sdlc-repository-manager-credential', 'ai-sdlc-delivery-pusher-token')
 DEPENDENCIES_SECRETS = ('repository-manager-admin',)
-# The production role's database Secrets: <module>-database of its modules
-# (deploy/ansible/local-evaluation/roles/production/defaults/main.yml).
-PRODUCTION_SECRETS = ('rest-villains-database', 'rest-heroes-database')
+# The modules the production role deploys
+# (deploy/ansible/local-evaluation/roles/production/defaults/main.yml
+# ai_sdlc_production_modules; up's bootstrap passes no override). Only one of
+# these is a link the role will create, so only one of these may be
+# predicted (openshift_up.predicted_production_link).
+PRODUCTION_MODULES = ('rest-villains', 'rest-heroes')
+# The production role's database Secrets: <module>-database of its modules.
+PRODUCTION_SECRETS = tuple(name + '-database' for name in PRODUCTION_MODULES)
 DELIVERY_PUSHER = 'ai-sdlc-delivery-pusher'
 
 # A rule: (apiGroups, resources, verbs, resourceNames, why). Empty

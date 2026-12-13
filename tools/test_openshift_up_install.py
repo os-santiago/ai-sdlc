@@ -2814,7 +2814,7 @@ class ProductionBootstrapTests(Base):
                 self.assertIn('the production Route rest-villains is ' + state, warning[0])
                 self.assertIn(self.PREDICTED, warning[0])
 
-    def test_the_link_precedence_is_unchanged(self):
+    def test_the_link_precedence(self):
         # install.productionUrl first.
         code, out = self.run_up(install={'productionUrl': 'https://shop.example.net/'})
         self.assertEqual(code, 0, self.stderr)
@@ -2827,17 +2827,8 @@ class ProductionBootstrapTests(Base):
         self.assertEqual(code, 0, self.stderr)
         self.assertEqual(self.local_production_url(), self.PREDICTED)
         self.assertEqual(json.loads(out)['production']['consoleLink']['source'], 'route')
-        # An admitted Route of another module than the predicted one (the only
-        # Route, no linkModule) keeps its precedence over the prediction.
-        fake = registry_cluster()
-        fake.add(self.module_route('rest-heroes'), resource='routes.route.openshift.io')
-        code, out = self.run_up(fake)
-        self.assertEqual(code, 0, self.stderr)
-        heroes = 'https://rest-heroes-ai-sdlc-production.apps.example.net/'
-        self.assertEqual(self.local_production_url(), heroes)
-        link = json.loads(out)['production']['consoleLink']
-        self.assertEqual((link['source'], link['route']), ('route', 'rest-heroes'))
-        # Several admitted Routes and no linkModule: the predicted module's Route.
+        # An admitted Route of the predicted module itself still wins over
+        # the prediction, even among Routes of other modules.
         fake = registry_cluster()
         for name in ('rest-heroes', 'rest-villains'):
             fake.add(self.module_route(name), resource='routes.route.openshift.io')
@@ -2845,6 +2836,75 @@ class ProductionBootstrapTests(Base):
         self.assertEqual(code, 0, self.stderr)
         self.assertEqual(self.local_production_url(), self.PREDICTED)
         self.assertEqual(json.loads(out)['production']['consoleLink']['source'], 'route')
+
+    def test_a_lone_admitted_route_of_another_module_does_not_beat_the_prediction(self):
+        # #1225: the Route production.bootstrap creates on this up (the
+        # project manifest's only module) is the link, not a lone admitted
+        # Route of another module.
+        fake = registry_cluster()
+        fake.add(self.module_route('rest-heroes'), resource='routes.route.openshift.io')
+        code, out = self.run_up(fake, routes=[self.module_route()])
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(self.local_production_url(), self.PREDICTED)
+        link = json.loads(out)['production']['consoleLink']
+        self.assertEqual((link['source'], link['route'], link['confirmed']),
+                         ('predicted', 'rest-villains', True))
+
+    def test_the_predicted_host_is_the_roles_route_host_expression(self):
+        # roles/production/tasks/module.yml: the Route host the role sets is
+        # ai_sdlc_production_module.name + '-' + ai_sdlc_production_namespace
+        # + '.' + ai_sdlc_production_apps_domain; the prediction must render
+        # the same host (#1225 drift guard).
+        tasks = (install.ROOT / 'deploy/ansible/local-evaluation/roles/production/tasks/module.yml').read_text()
+        self.assertIn("ai_sdlc_production_module.name + '-' + ai_sdlc_production_namespace + '.' "
+                      '+ ai_sdlc_production_apps_domain', tasks)
+        config = up.load(self.write(production=self.BOOTSTRAP))
+        predicted = up.predicted_production_link(config)
+        self.assertEqual(predicted['host'], 'rest-villains-ai-sdlc-production.apps.example.net')
+        self.assertEqual(predicted['url'], self.PREDICTED)
+
+    def test_a_module_the_role_does_not_deploy_is_not_predicted(self):
+        # #1225: the manifest's only delivery module is not one of the role's
+        # ai_sdlc_production_modules, so up predicts nothing and keeps the
+        # old rerun-up reason instead of linking a dead URL.
+        outside = copy.deepcopy(self.source)
+        outside['delivery']['modules'][0].update(name='rest-fights', deployment='rest-fights')
+        (self.dir / 'manifest.json').write_text(json.dumps(outside))
+        code, out = self.run_up()
+        self.assertEqual(code, 0, self.stderr)
+        self.assertIsNone(self.local_production_url())
+        link = json.loads(out)['production']['consoleLink']
+        self.assertEqual(link['source'], 'none')
+        self.assertIn('rerun up to link it', link['reason'])
+        # An admitted Route of a role module still links (the pre-#1217 rule).
+        fake = registry_cluster()
+        fake.add(self.module_route(), resource='routes.route.openshift.io')
+        code, out = self.run_up(fake)
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(self.local_production_url(), self.PREDICTED)
+        self.assertEqual(json.loads(out)['production']['consoleLink']['source'], 'route')
+
+    def test_a_link_module_the_role_does_not_deploy_warns_in_the_plan(self):
+        # #1225: production.linkModule outside ai_sdlc_production_modules is
+        # not predicted either; --plan warns and keeps the old reason.
+        production = dict(self.BOOTSTRAP, linkModule='rest-fights')
+        code, out = self.run_up(production=production)
+        self.assertEqual(code, 0, self.stderr)
+        self.assertIsNone(self.local_production_url())
+        link = json.loads(out)['production']['consoleLink']
+        self.assertEqual(link['source'], 'none')
+        self.assertIn('rerun up to link it', link['reason'])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write(production=production)), '--plan'],
+                    runner=None, installer=None)
+        plan = json.loads(out.getvalue())
+        self.assertNotIn('--production-url', plan['steps'][-1]['run'])
+        warning = plan['production']['warning']
+        self.assertIn('rest-fights', warning)
+        self.assertIn('production.linkModule', warning)
+        self.assertIn('ai_sdlc_production_modules', warning)
+        self.assertIn('rerun up', plan['production']['consoleLink'])
 
     def test_without_a_deterministic_host_nothing_is_predicted(self):
         two = copy.deepcopy(self.source)
@@ -2890,6 +2950,7 @@ class ProductionBootstrapTests(Base):
         self.assertEqual(run[run.index('--production-url') + 1], self.PREDICTED)
         self.assertIn('predicted', plan['steps'][-1]['productionUrl'])
         self.assertTrue(plan['production']['consoleLink'].startswith('predicted as --production-url ' + self.PREDICTED))
+        self.assertIn('unless an admitted production Route is chosen first', plan['production']['consoleLink'])
         self.assertNotIn('rerun up', plan['production']['consoleLink'])
 
     # -- #1213 delta audit nits --------------------------------------------
@@ -4251,8 +4312,10 @@ class InstallerClusterRoleTests(unittest.TestCase):
     def test_the_production_secret_names_are_the_roles_modules(self):
         import yaml
         defaults = yaml.safe_load((install.ROOT / 'deploy/ansible/local-evaluation/roles/production/defaults/main.yml').read_text())
+        modules = tuple(m['name'] for m in defaults['ai_sdlc_production_modules'])
+        self.assertEqual(up.installer_identity.PRODUCTION_MODULES, modules)
         self.assertEqual(up.installer_identity.PRODUCTION_SECRETS,
-                         tuple(m['name'] + '-database' for m in defaults['ai_sdlc_production_modules']))
+                         tuple(name + '-database' for name in modules))
 
     def test_what_the_installer_tier_does(self):
         """The operations of ./install.sh local, the production role and

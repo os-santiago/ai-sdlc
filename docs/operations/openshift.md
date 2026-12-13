@@ -78,8 +78,9 @@ Three optional blocks complete the file:
   ([flow console route](#flow-console-route)). With several module Routes
   it requires `linkModule` and otherwise links nothing. On the first up,
   before the role has run, no Route exists yet. With `bootstrap`,
-  `appsDomain` and a deterministic module (`linkModule`, or the project
-  manifest's only delivery module), up predicts the link instead
+  `appsDomain` and a deterministic module the role deploys (`linkModule`,
+  or the project manifest's only delivery module, when it is one of
+  `ai_sdlc_production_modules`), up predicts the link instead
   ([production link on the first up](#production-link-on-the-first-up)), so
   the first up links production. Otherwise up reports that and links
   nothing, so rerun up after the role.
@@ -2167,15 +2168,20 @@ On a first up with `production.bootstrap`, the installer runs before the
 production role has created the module Routes, so there is no admitted
 Route to link yet (#1217). When the host is deterministic, up predicts it
 before the installer instead. That is the case with `production.exposure:
-route`, `production.appsDomain`, and a module: `production.linkModule`, or
-the project manifest's only delivery module. The link is then
-`https://<module>-<install.environment>.<appsDomain>/`, the host the role's
-`module.yaml.j2` renders and the shape check above enforces. The order is
-unchanged:
+route`, `production.appsDomain`, and a module the production role deploys
+(`ai_sdlc_production_modules` of `roles/production/defaults/main.yml`):
+`production.linkModule`, or the project manifest's only delivery module. A
+module the role does not deploy predicts nothing — the link waits for an
+admitted Route as without a prediction, and `--plan` warns. The link is
+then `https://<module>-<install.environment>.<appsDomain>/`, the host the
+role's `module.yaml.j2` renders and the shape check above enforces. The
+order:
 
 1. `install.productionUrl`, when set;
-2. an admitted production Route, chosen as before: `linkModule`'s, or the
-   only one (even of another module); with several, the predicted module's;
+2. an admitted production Route of the chosen module: `linkModule`'s, or
+   the predicted module's own (a lone admitted Route of another module does
+   not beat a prediction); without a chosen module, the only admitted one —
+   never one of several (set `linkModule`);
 3. the predicted Route, reported as `consoleLink.source: predicted`.
 
 After the production role, in the same up, the report confirms that an
