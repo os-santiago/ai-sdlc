@@ -3713,5 +3713,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except (ValueError, OSError, subprocess.SubprocessError) as error:
-        print('openshift: ' + str(error), file=sys.stderr)
+        print('openshift: ' + install.failure_message(error), file=sys.stderr)
         sys.exit(1)
