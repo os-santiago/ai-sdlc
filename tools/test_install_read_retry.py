@@ -69,13 +69,45 @@ class RunRetryTests(unittest.TestCase):
         self.assertEqual(sleeps, list(install.READ_BACKOFF_SECONDS))
 
     def test_changes_forbidden_and_uncaptured_reads_are_not_retried(self):
-        for args, err, kwargs in ((KUBECTL + ['apply', '-f', '-'], DNS, {'capture_output': True, 'input': 'x'}),
+        for args, err, kwargs in ((KUBECTL + ['apply', '-f', '-'], 'Unable to connect to the server: i/o timeout\n',
+                                   {'capture_output': True, 'input': 'x'}),
                                   (KUBECTL + ['get', 'nodes'], 'Error from server (Forbidden): nodes\n',
                                    {'capture_output': True}),
                                   (KUBECTL + ['get', 'nodes'], DNS, {}),
                                   (KUBECTL + ['get', 'nodes'], DNS, {'capture_output': True, 'retry_reads': False})):
             with self.subTest(args=args, err=err, kwargs=kwargs):
                 value, sub, sleeps, _ = self.run_with([result(1, err=err)], args, **kwargs)
+                self.assertIsInstance(value, subprocess.CalledProcessError)
+                self.assertEqual((sub.call_count, sleeps), (1, []))
+
+    def test_a_change_whose_request_was_not_sent_retries(self):
+        openapi = ('error: error validating "STDIN": error validating data: failed to download openapi: Get '
+                   '"https://api.example:6443/openapi/v2?timeout=30s": dial tcp: lookup api.example on '
+                   '127.0.0.53:53: server misbehaving\n')
+        for args, err in ((KUBECTL + ['create', '-f', '-'], openapi), (KUBECTL + ['apply', '--server-side', '-f', '-'], DNS),
+                          (KUBECTL + ['-n', 'ns', 'delete', 'pod', 'x'], DNS)):
+            with self.subTest(args):
+                value, sub, sleeps, log = self.run_with([result(1, err=err), result(0, 'pod/x created\n')], args,
+                                                        capture_output=True, input='{}', retry_reads=False)
+                self.assertEqual((value.stdout, sub.call_count, sleeps), ('pod/x created\n', 2, [2]))
+                self.assertIn('retrying the unsent request', log)
+
+    def test_a_change_that_may_have_reached_the_server_is_not_retried(self):
+        webhook = ('Error from server (InternalError): Internal error occurred: failed calling webhook "w": '
+                   'dial tcp 10.0.0.1:443: connect: connection refused\n')
+        for args, out, err, kwargs in (
+                (KUBECTL + ['create', '-f', '-'], '', webhook, {'capture_output': True}),
+                # One object changed before the connection broke.
+                (KUBECTL + ['apply', '-f', '-'], 'namespace/a created\n', DNS, {'capture_output': True}),
+                # stdout not captured: nothing proves no object changed.
+                (KUBECTL + ['apply', '-f', '-'], None, DNS, {'stderr': subprocess.PIPE}),
+                (KUBECTL + ['exec', 'pod', '--', 'sh'], '', DNS, {'capture_output': True}),
+                (KUBECTL + ['rollout', 'restart', 'deploy/x'], '', DNS, {'capture_output': True}),
+                (KUBECTL + ['--cache-dir', 'x', 'create', '-f', '-'], '', DNS, {'capture_output': True}),
+                (['helm', 'upgrade', '--install', 'x', 'c'], '', DNS, {'capture_output': True}),
+                (KUBECTL + ['create', '-f', '-'], '', DNS, {'capture_output': True, 'retry_unsent': False})):
+            with self.subTest(args=args, out=out, err=err):
+                value, sub, sleeps, _ = self.run_with([result(1, out=out, err=err)], args, **kwargs)
                 self.assertIsInstance(value, subprocess.CalledProcessError)
                 self.assertEqual((sub.call_count, sleeps), (1, []))
 
@@ -96,6 +128,7 @@ class RunRetryTests(unittest.TestCase):
         kwargs = sub.call_args.kwargs
         self.assertEqual((kwargs['timeout'], kwargs['input'], kwargs['text'], kwargs['check']), (30, 'y', True, False))
         self.assertNotIn('retry_reads', kwargs)
+        self.assertNotIn('retry_unsent', kwargs)
 
     def test_the_time_budget_ends_retries(self):
         now = [0]

@@ -89,6 +89,16 @@ TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failur
                          'service unavailable', 'the server was unable to return a response in the time allotted')
 READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 READ_RETRY_SECONDS = 90
+# A kubectl command that may change state is retried only when its request
+# never reached the API server: kubectl could not open a TCP connection (a
+# host resolver blip: "dial tcp: lookup ...") and printed nothing on stdout,
+# where it reports each object it changed (#1245). A server's own error
+# ("Error from server ...", which can quote a webhook's dial error) is never
+# retried. Streaming and interactive verbs, and waits, are never retried.
+_UNSENT = 'dial tcp'
+_SERVER_ANSWERED = 'error from server'
+_KUBECTL_NO_UNSENT_RETRY = {'exec', 'attach', 'port-forward', 'run', 'cp', 'debug', 'proxy', 'logs', 'wait',
+                            'rollout', 'events', 'edit', 'plugin', 'completion', 'config', 'kustomize'}
 _KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
 _KUBECTL_AUTH_READS = {'whoami', 'can-i'}
 _HELM_READS = {'list', 'ls', 'status', 'get', 'history', 'version'}
@@ -118,12 +128,10 @@ def private_output(args):
     return False
 
 
-def read_command(args):
-    """Whether args is a kubectl or helm command that only reads. Waits
-    (kubectl wait, rollout status) are not: they have their own timeout."""
-    if not args:
-        return False
-    tool = os.path.basename(args[0])
+def _command_words(args):
+    """The positional words of a kubectl or helm command (verb first), or
+    None when a flag before the verb is not known to take no separate value
+    and so could hide the verb."""
     words, skip = [], False
     for arg in args[1:]:
         if skip:
@@ -131,12 +139,22 @@ def read_command(args):
         elif arg in _VALUE_FLAGS:
             skip = True
         elif arg.startswith('-'):
-            # A flag before the verb that is not known to take no separate
-            # value could hide the verb: not a read.
             if not words and '=' not in arg:
-                return False
+                return None
         else:
             words.append(arg)
+    return words
+
+
+def read_command(args):
+    """Whether args is a kubectl or helm command that only reads. Waits
+    (kubectl wait, rollout status) are not: they have their own timeout."""
+    if not args:
+        return False
+    tool = os.path.basename(args[0])
+    words = _command_words(args)
+    if words is None:
+        return False
     if re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', tool):
         if not words or words[0] not in _KUBECTL_READS:
             return False
@@ -146,13 +164,35 @@ def read_command(args):
     return False
 
 
+def unsent_retry_command(args):
+    """Whether args is a kubectl command that may change state and may be
+    retried when its request was not sent (see _UNSENT): not a read (reads
+    have their own retry), not a streaming or interactive verb, not a wait."""
+    if not args or not re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', os.path.basename(args[0])):
+        return False
+    words = _command_words(args)
+    return bool(words) and words[0] not in _KUBECTL_NO_UNSENT_RETRY and not read_command(args)
+
+
+def unsent(result):
+    """Whether a failed kubectl result shows its request never reached the
+    API server and that it changed nothing."""
+    stderr = result.stderr.lower() if isinstance(result.stderr, str) else ''
+    return (isinstance(result.stdout, str) and not result.stdout.strip() and _UNSENT in stderr
+            and _SERVER_ANSWERED not in stderr)
+
+
 def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
     """subprocess.run, text mode, checked by default. A kubectl or helm read
     whose stderr is captured retries a transient connectivity error with
     backoff within READ_RETRY_SECONDS (retry_reads=False turns this off,
-    for callers that retry themselves)."""
+    for callers that retry themselves). A kubectl command that may change
+    state, with stdout and stderr captured, is retried the same way only
+    while its request was not sent (unsent; retry_unsent=False turns this
+    off)."""
     check = kwargs.pop('check', True)
     retry = kwargs.pop('retry_reads', True)
+    retry_unsent = kwargs.pop('retry_unsent', True)
     # stderr may be shown on failure only when no input was sent (a manifest
     # can echo field values, Secret data included, in validation errors) or
     # the caller vouches for its input (stderr_safe: reviewed, Secret-free).
@@ -162,14 +202,21 @@ def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
     args = [str(a) for a in args]
     captured = kwargs.get('capture_output') or kwargs.get('stderr') == subprocess.PIPE
     retry = retry and captured and read_command(args)
+    stdout_captured = kwargs.get('capture_output') or kwargs.get('stdout') == subprocess.PIPE
+    retry_unsent = retry_unsent and captured and stdout_captured and unsent_retry_command(args)
     limit = clock() + READ_RETRY_SECONDS
     for backoff in READ_BACKOFF_SECONDS + (None,):
         result = subprocess.run(args, check=False, text=True, **kwargs)
         error = (result.stderr or '').lower() if isinstance(result.stderr, str) else ''
-        if (result.returncode == 0 or not retry or backoff is None or clock() + backoff > limit
-                or not any(marker in error for marker in TRANSIENT_READ_ERRORS)):
+        if result.returncode == 0 or backoff is None or clock() + backoff > limit:
             break
-        print('transient API error, retrying the read: ' + result.stderr.strip().splitlines()[-1], file=sys.stderr,
+        if retry and any(marker in error for marker in TRANSIENT_READ_ERRORS):
+            what = 'the read'
+        elif retry_unsent and unsent(result):
+            what = 'the unsent request'
+        else:
+            break
+        print('transient API error, retrying ' + what + ': ' + result.stderr.strip().splitlines()[-1], file=sys.stderr,
               flush=True)
         sleep(backoff)
     if check and result.returncode != 0:

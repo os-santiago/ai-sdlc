@@ -6,7 +6,12 @@
 # is itself bounded by the caller's --request-timeout. Every other command is
 # exec'd unchanged, so signals, port-forwards and exit codes behave exactly as
 # kubectl's. kubectl diff exits 1 for "differences", which is not a failure and
-# is never retried. KUBECTL_READ_RETRY_BACKOFFS overrides the backoffs (tests).
+# is never retried. A change (apply, create, patch, delete, ...) is retried the
+# same way only while its request never reached the API server: kubectl could
+# not open a connection ("dial tcp", no "Error from server") and printed
+# nothing on stdout, where it reports each object it changed. Streaming and
+# interactive verbs are always exec'd. KUBECTL_READ_RETRY_BACKOFFS overrides
+# the backoffs (tests).
 set -uo pipefail
 kubectl=$1
 shift
@@ -19,27 +24,43 @@ for arg in "$@"; do
     *) if [ -z "$verb" ]; then verb=$arg; elif [ -z "$sub" ]; then sub=$arg; fi ;;
   esac
 done
+change=0
 case "$verb" in
   get|diff|api-versions|api-resources|version) ;;
-  auth) case "$sub" in can-i|whoami) ;; *) exec "$kubectl" "$@" ;; esac ;;
+  auth) case "$sub" in can-i|whoami) ;; reconcile) change=1 ;; *) exec "$kubectl" "$@" ;; esac ;;
+  apply|create|patch|delete|label|annotate|replace|scale|set|taint) change=1 ;;
   *) exec "$kubectl" "$@" ;;
 esac
-work=$(mktemp -d) || exec "$kubectl" "$@"
+# Only stderr goes to a private temp directory (memory-backed when /dev/shm
+# exists), removed on exit.
+work=$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d) || exec "$kubectl" "$@"
 trap 'rm -rf "$work"' EXIT
 chmod 700 "$work"
-# Only a read of "-f -" consumes stdin (a manifest for diff); it is kept to be
-# sent again, and a failed write fails closed. Other reads get no stdin, so a
-# caller's open pipe cannot block them.
-input=/dev/null
+# Only a command reading "-f -" consumes stdin (a manifest, a Secret for a
+# change). It is held in memory, never written to disk, to be sent again; a
+# failed read fails closed. Other commands get no stdin, so a caller's open
+# pipe cannot block them.
+reads_stdin=0
 prev=''
 for arg in "$@"; do
-  case "$prev/$arg" in -f/-|--filename/-|*/-f-|*/-f=-|*/--filename=-) input=$work/in ;; esac
+  case "$prev/$arg" in -f/-|--filename/-|*/-f-|*/-f=-|*/--filename=-) reads_stdin=1 ;; esac
   prev=$arg
 done
-if [ "$input" != /dev/null ] && ! cat > "$input"; then
-  echo 'kubectl-read-retry: cannot buffer the manifest on stdin' >&2
-  exit 1
+manifest=''
+if [ "$reads_stdin" = 1 ]; then
+  if ! manifest=$(cat; rc=$?; printf x; exit "$rc"); then
+    echo 'kubectl-read-retry: cannot read the manifest on stdin' >&2
+    exit 1
+  fi
+  manifest=${manifest%x}
 fi
+attempt() {
+  if [ "$reads_stdin" = 1 ]; then
+    printf '%s' "$manifest" | "$kubectl" "$@"
+    return "${PIPESTATUS[1]}"
+  fi
+  "$kubectl" "$@" < /dev/null
+}
 # Some patterns (service unavailable, too many requests) can also describe a
 # lasting fault, such as a broken aggregated API; those fail after the budget.
 transient='server misbehaving|no such host|temporary failure in name resolution|connection refused|connection reset|i/o timeout|tls handshake timeout|the server is currently unable to handle the request|etcdserver: request timed out|http2: client connection lost|context deadline exceeded|unexpected eof|net/http: request canceled|no route to host|network is unreachable|unable to connect to the server: eof|etcdserver: leader changed|too many requests|service unavailable|the server was unable to return a response in the time allotted'
@@ -49,16 +70,29 @@ start=$SECONDS
 backoffs='2 5 10 20 30'
 [[ "${KUBECTL_READ_RETRY_BACKOFFS:-}" =~ ^[0-9]+( [0-9]+)*$ ]] && backoffs=$KUBECTL_READ_RETRY_BACKOFFS
 for backoff in $backoffs ''; do
-  out=$("$kubectl" "$@" < "$input" 2> "$work/err"; rc=$?; printf x; exit "$rc")
+  out=$(attempt "$@" 2> "$work/err"; rc=$?; printf x; exit "$rc")
   rc=$?
   failed=$rc
   [ "$verb" = diff ] && [ "$rc" = 1 ] && failed=0
-  if [ "$failed" = 0 ] || [ -z "$backoff" ] || [ $((SECONDS - start + backoff)) -gt 90 ] \
-      || ! grep -qiE "$transient" "$work/err"; then
+  if [ "$change" = 1 ]; then
+    # Retried only when nothing was sent: no object reported, a client-side
+    # connection error, no answer from the server.
+    if [ -z "${out%x}" ] && grep -qi 'dial tcp' "$work/err" && ! grep -qi 'error from server' "$work/err"; then
+      retryable=1
+    else
+      retryable=0
+    fi
+  elif grep -qiE "$transient" "$work/err"; then
+    retryable=1
+  else
+    retryable=0
+  fi
+  if [ "$failed" = 0 ] || [ -z "$backoff" ] || [ $((SECONDS - start + backoff)) -gt 90 ] || [ "$retryable" = 0 ]; then
     printf '%s' "${out%x}"
     cat "$work/err" >&2
     exit "$rc"
   fi
-  echo "transient API error, retrying the read: $(tail -n 1 "$work/err")" >&2
+  if [ "$change" = 1 ]; then what='the unsent request'; else what='the read'; fi
+  echo "transient API error, retrying $what: $(tail -n 1 "$work/err")" >&2
   sleep "$backoff"
 done

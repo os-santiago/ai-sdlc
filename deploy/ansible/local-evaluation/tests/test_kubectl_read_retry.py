@@ -1,5 +1,6 @@
 """roles/common/files/kubectl-read-retry.sh (#1245): reads retry transient
-connectivity errors; everything else runs once, unchanged."""
+connectivity errors; changes retry only while their request was not sent;
+everything else runs once, unchanged."""
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +11,7 @@ WRAPPER = Path(__file__).resolve().parents[1] / 'roles/common/files/kubectl-read
 FAKE = '''#!/bin/bash
 n=$(cat "$COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$COUNT"
 in=$(cat)
-if [ "$n" -le "${FAILS:-0}" ]; then echo "partial-$n"; echo "${ERR:-Unable to connect to the server: dial tcp: lookup api: server misbehaving}" >&2; exit 2; fi
+if [ "$n" -le "${FAILS:-0}" ]; then [ -n "${PARTIAL:-}" ] && echo "partial-$n"; echo "${ERR:-Unable to connect to the server: dial tcp: lookup api: server misbehaving}" >&2; exit 2; fi
 echo "args=$* stdin=$in"; exit ${RC:-0}
 '''
 
@@ -31,7 +32,7 @@ class KubectlReadRetryTests(unittest.TestCase):
 
     def test_a_diff_retries_and_resends_its_manifest(self):
         result, calls = self.run_wrapper(['--kubeconfig', 'k', '--context', 'c', '--request-timeout=30s', 'diff', '-f', '-'],
-                                         'manifest', FAILS='2')
+                                         'manifest', FAILS='2', PARTIAL='1')
         self.assertEqual((result.returncode, calls), (0, 3))
         self.assertIn('stdin=manifest', result.stdout)
         self.assertNotIn('partial-', result.stdout)
@@ -46,7 +47,7 @@ class KubectlReadRetryTests(unittest.TestCase):
                 self.assertIn('stdin=\n', result.stdout + '\n')
 
     def test_a_lasting_transient_error_stops_after_the_backoffs(self):
-        result, calls = self.run_wrapper(['get', 'ns'], FAILS='99')
+        result, calls = self.run_wrapper(['get', 'ns'], FAILS='99', PARTIAL='1')
         self.assertEqual((result.returncode, calls), (2, 4))
         self.assertEqual(result.stdout, 'partial-4\n')
         self.assertTrue(result.stderr.rstrip().endswith('server misbehaving'))
@@ -56,9 +57,9 @@ class KubectlReadRetryTests(unittest.TestCase):
         self.assertEqual((result.returncode, calls), (1, 1))
 
     def test_changes_unknown_flags_and_lasting_errors(self):
-        for args, fails, expected_calls in ((['apply', '-f', '-'], '9', 1), (['--cache-dir', 'x', 'get', 'pods'], '9', 1),
-                                            (['create', 'token', 'sa'], '9', 1), (['port-forward', 'svc/x', ':5000'], '9', 1),
-                                            (['auth', 'reconcile', '-f', '-'], '9', 1)):
+        for args, fails, expected_calls in ((['--cache-dir', 'x', 'get', 'pods'], '9', 1),
+                                            (['port-forward', 'svc/x', ':5000'], '9', 1), (['exec', 'p', '--', 'id'], '9', 1),
+                                            (['rollout', 'status', 'deploy/x'], '9', 1)):
             with self.subTest(args):
                 (self.tmp / 'count').unlink(missing_ok=True)
                 result, calls = self.run_wrapper(args, FAILS=fails)
@@ -66,6 +67,22 @@ class KubectlReadRetryTests(unittest.TestCase):
         (self.tmp / 'count').unlink(missing_ok=True)
         result, calls = self.run_wrapper(['get', 'ns'], FAILS='1', ERR='Error from server (Forbidden): ns')
         self.assertEqual((result.returncode, calls), (2, 1))
+
+
+    def test_a_change_retries_only_while_its_request_was_not_sent(self):
+        for args in (['apply', '--server-side', '-f', '-'], ['create', '-f', '-'], ['auth', 'reconcile', '-f', '-']):
+            with self.subTest(args):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(args, 'secret-manifest', FAILS='1')
+                self.assertEqual((result.returncode, calls), (0, 2))
+                self.assertIn('stdin=secret-manifest', result.stdout)
+                self.assertIn('retrying the unsent request', result.stderr)
+        server = 'Error from server (InternalError): failed calling webhook "w": dial tcp 10.0.0.1:443: connect: connection refused'
+        for env in ({'PARTIAL': '1'}, {'ERR': server}, {'ERR': 'Unable to connect to the server: net/http: TLS handshake timeout'}):
+            with self.subTest(env):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(['apply', '-f', '-'], 'm', FAILS='9', **env)
+                self.assertEqual((result.returncode, calls), (2, 1))
 
 
 if __name__ == '__main__':
