@@ -126,8 +126,27 @@ CLUSTER_SCOPED_KINDS = ('validatingadmissionpolicies.admissionregistration.k8s.i
                         'priorityclasses.scheduling.k8s.io', 'clusterroles.rbac.authorization.k8s.io',
                         'clusterrolebindings.rbac.authorization.k8s.io', 'runtimeclasses.node.k8s.io')
 POLL_SECONDS = 10
-# Every kubectl request is bounded, so each wait stays within its timeout.
+# Every kubectl request is bounded, so each wait stays within its timeout
+# (plus at most one request: a read inside a wait stops retrying at its
+# deadline).
 REQUEST_TIMEOUT = '30s'
+# Reads (get, the cluster identity) retry these kubectl errors: a host
+# resolver or network blip, or an API server briefly unavailable. Reads have
+# no side effects, so retrying them is safe; any other error raises at once,
+# so a failed read is never taken for an absence (#1243).
+TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failure in name resolution',
+                         'connection refused', 'connection reset', 'i/o timeout', 'tls handshake timeout',
+                         'the server is currently unable to handle the request', 'etcdserver: request timed out',
+                         'http2: client connection lost', 'context deadline exceeded', 'unexpected eof',
+                         'net/http: request canceled', 'no route to host', 'network is unreachable',
+                         'unable to connect to the server: eof', 'etcdserver: leader changed', 'too many requests',
+                         'service unavailable', 'the server was unable to return a response in the time allotted')
+READ_ATTEMPTS = 6
+READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
+# The retries of one read stop once this much time has passed since its first
+# attempt, so a read inside a wait cannot overshoot that wait's timeout by
+# more than this budget plus one request.
+READ_RETRY_SECONDS = 90
 HELM_LIST_SECONDS = 60
 KATA_WARNING = ('Deleting the KataConfig removes the kata runtime from the worker nodes: the Machine Config Operator '
                 'reverts and reboots every node of the selected pools, one at a time.')
@@ -1613,6 +1632,9 @@ class Cluster:
 
     def __init__(self, config, binaries, runner=install.run, sleep=time.sleep, clock=time.monotonic):
         self.config, self.run, self.sleep, self.clock, self.binaries = config, runner, sleep, clock, binaries
+        # Deadlines of the waits in progress: a read inside a wait never
+        # retries past the wait's deadline.
+        self.deadlines = []
         self.kubectl = [binaries['kubectl'], '--kubeconfig', config['kubeconfig'], '--context', config['context'],
                         '--request-timeout', REQUEST_TIMEOUT]
         self.helm = [binaries.get('helm', 'helm'), '--kubeconfig', config['kubeconfig'], '--kube-context', config['context']]
@@ -1630,7 +1652,7 @@ class Cluster:
         command = self.kubectl + ['get', resource] + ([name] if name else []) + (['-n', namespace] if namespace else [])
         command += ['-A'] if all_namespaces else []
         command += (['-l', selector] if selector else []) + ['--ignore-not-found', '-o', 'json']
-        result = self.run(command, capture_output=True, check=False)
+        result = self.read(command)
         if result.returncode != 0:
             error = (result.stderr or '').strip()
             if "doesn't have a resource type" in error or 'no matches for kind' in error:
@@ -1642,6 +1664,30 @@ class Cluster:
         document = json.loads(result.stdout)
         return document if name else document.get('items', [])
 
+    def read(self, command, **options):
+        """Run a side-effect-free kubectl or helm command, retrying a
+        transient connectivity error (TRANSIENT_READ_ERRORS) with backoff
+        within READ_RETRY_SECONDS, and inside a wait never past its
+        deadline; the last result is returned either way. Usable as a runner
+        (read_runner) for reads made by other modules."""
+        limit = min([self.clock() + READ_RETRY_SECONDS] + self.deadlines)
+        for attempt in range(READ_ATTEMPTS):
+            result = self.run(command, capture_output=True, check=False, **options)
+            error = (result.stderr or '').lower()
+            if (result.returncode == 0 or attempt == READ_ATTEMPTS - 1
+                    or self.clock() + READ_BACKOFF_SECONDS[attempt] > limit
+                    or not any(marker in error for marker in TRANSIENT_READ_ERRORS)):
+                return result
+            print('transient API error, retrying the read: ' + (result.stderr or '').strip().splitlines()[-1],
+                  file=sys.stderr, flush=True)
+            self.sleep(READ_BACKOFF_SECONDS[attempt])
+        return result
+
+    def read_runner(self, command, **options):
+        options.pop('capture_output', None)
+        options.pop('check', None)
+        return self.read(command, **options)
+
     def create(self, item):
         self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item, sort_keys=True), capture_output=True)
 
@@ -1652,21 +1698,32 @@ class Cluster:
     def wait(self, what, seconds, check):
         """check() returns (done, detail); raises with the last detail on timeout."""
         deadline = self.clock() + seconds
-        while True:
-            done, detail = check()
-            if done:
-                return detail
-            if self.clock() >= deadline:
-                raise ValueError('Timed out after %d s waiting for %s (last state: %s)' % (seconds, what, detail))
-            self.sleep(POLL_SECONDS)
+        self.deadlines.append(deadline)
+        try:
+            while True:
+                done, detail = check()
+                if done:
+                    return detail
+                if self.clock() >= deadline:
+                    raise ValueError('Timed out after %d s waiting for %s (last state: %s)' % (seconds, what, detail))
+                self.sleep(POLL_SECONDS)
+        finally:
+            self.deadlines.pop()
 
     def identity(self):
-        result = self.run(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'],
-                          capture_output=True, check=False)
-        uid = (result.stdout or '').strip() if result.returncode == 0 else ''
+        result = self.read(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'])
+        if result.returncode != 0:
+            error = (result.stderr or '').strip()
+            raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context (kubectl exit '
+                             '%d): %s' % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
+        uid = (result.stdout or '').strip()
         if not uid:
             raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context')
-        groups = self.run(self.kubectl + ['api-versions'], capture_output=True, check=False)
+        groups = self.read(self.kubectl + ['api-versions'])
+        if groups.returncode != 0:
+            error = (groups.stderr or '').strip()
+            raise ValueError('Cannot read the API groups (kubectl exit %d): %s'
+                             % (groups.returncode, error.splitlines()[-1] if error else 'no detail'))
         if 'security.openshift.io/v1' not in (groups.stdout or '').split():
             raise ValueError('The selected cluster is not OpenShift (no security.openshift.io/v1 API)')
         return uid
@@ -1697,7 +1754,7 @@ def plan_admin_group(cluster, config, cluster_uid):
     up did not create unless admins.adoptExisting selects it."""
     group = admin_group(config)
     admins = config.get('admins', {})
-    username, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
+    username, groups = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
     built_in = sorted(set(groups) & set(tekton_ci_install.OPENSHIFT_ADMIN_GROUPS))
     member = _USER.fullmatch(username) is not None
     # Already covered (a built-in group, or the configured Group as whoami
@@ -1780,7 +1837,7 @@ def ensure_admin_group(cluster, config, cluster_uid, planned):
         pass
 
     def covered():
-        _, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
+        _, groups = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
         found = sorted(set(groups) & administrators)
         if found:
             seen.append(True)
@@ -2145,7 +2202,7 @@ def installing_identity(cluster, config, report):
     username = (report.get('adminGroup') or {}).get('username')
     if username is None:
         try:
-            username = tekton_ci_install.whoami(cluster.run, cluster.kubectl)[0]
+            username = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)[0]
         except ValueError:
             username = None
     return dict({'mode': 'kubeconfig', 'context': config['context']}, **({'username': username} if username else {}))
@@ -3012,8 +3069,8 @@ def installer_owned(item, cluster_uid):
 
 
 def helm_release(cluster):
-    result = cluster.run(cluster.helm + ['list', '-n', RELEASE_NAMESPACE, '--filter', '^' + RELEASE + '$', '-o', 'json'],
-                         capture_output=True, check=False, timeout=HELM_LIST_SECONDS)
+    result = cluster.read(cluster.helm + ['list', '-n', RELEASE_NAMESPACE, '--filter', '^' + RELEASE + '$', '-o', 'json'],
+                          timeout=HELM_LIST_SECONDS)
     if result.returncode != 0:
         error = (result.stderr or '').strip()
         raise ValueError('Cannot list the Helm release (helm exit %d): %s'
