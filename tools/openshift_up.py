@@ -2060,7 +2060,12 @@ def access_checks(config, report):
         if key + 'Role' not in report:
             continue
         groups, resources, verbs, names, _ = rules[-1]
-        checks.append(([verbs[0], resources[0] + ('/' + names[0] if names else ''), '-n', namespace],
+        # kubectl auth can-i reads TYPE/NAME: a subresource (pods/portforward)
+        # must go as --subresource, or it checks a pod named portforward and
+        # never passes (#1248).
+        resource, _, subresource = resources[0].partition('/')
+        checks.append(([verbs[0], resource + ('/' + names[0] if names else '')]
+                       + (['--subresource', subresource] if subresource else []) + ['-n', namespace],
                        changed(key + 'Role', key + 'RoleBinding')))
     return checks
 
