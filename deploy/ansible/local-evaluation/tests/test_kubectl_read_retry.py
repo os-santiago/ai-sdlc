@@ -1,0 +1,56 @@
+"""roles/common/files/kubectl-read-retry.sh (#1245): reads retry transient
+connectivity errors; everything else runs once, unchanged."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+WRAPPER = Path(__file__).resolve().parents[1] / 'roles/common/files/kubectl-read-retry.sh'
+FAKE = '''#!/bin/bash
+n=$(cat "$COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$COUNT"
+in=$(cat)
+if [ "$n" -le "${FAILS:-0}" ]; then echo "${ERR:-Unable to connect to the server: dial tcp: lookup api: server misbehaving}" >&2; exit 2; fi
+echo "args=$* stdin=$in"; exit ${RC:-0}
+'''
+
+
+class KubectlReadRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.fake = self.tmp / 'kubectl'
+        self.fake.write_text(FAKE)
+        self.fake.chmod(0o755)
+
+    def run_wrapper(self, args, stdin='', **env):
+        environment = dict(os.environ, COUNT=str(self.tmp / 'count'), **env)
+        result = subprocess.run([str(WRAPPER), str(self.fake)] + args, input=stdin, capture_output=True, text=True,
+                                env=environment, timeout=120)
+        calls = int((self.tmp / 'count').read_text()) if (self.tmp / 'count').exists() else 0
+        return result, calls
+
+    def test_a_diff_retries_and_resends_its_manifest(self):
+        result, calls = self.run_wrapper(['--kubeconfig', 'k', '--context', 'c', '--request-timeout=30s', 'diff', '-f', '-'],
+                                         'manifest', FAILS='2')
+        self.assertEqual((result.returncode, calls), (0, 3))
+        self.assertIn('stdin=manifest', result.stdout)
+        self.assertIn('retrying the read', result.stderr)
+
+    def test_diff_differences_are_not_failures(self):
+        result, calls = self.run_wrapper(['diff', '-f', '-'], 'm', RC='1')
+        self.assertEqual((result.returncode, calls), (1, 1))
+
+    def test_changes_unknown_flags_and_lasting_errors(self):
+        for args, fails, expected_calls in ((['apply', '-f', '-'], '9', 1), (['--cache-dir', 'x', 'get', 'pods'], '9', 1),
+                                            (['create', 'token', 'sa'], '9', 1), (['port-forward', 'svc/x', ':5000'], '9', 1)):
+            with self.subTest(args):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(args, FAILS=fails)
+                self.assertEqual((result.returncode, calls), (2, expected_calls))
+        (self.tmp / 'count').unlink(missing_ok=True)
+        result, calls = self.run_wrapper(['get', 'ns'], FAILS='1', ERR='Error from server (Forbidden): ns')
+        self.assertEqual((result.returncode, calls), (2, 1))
+
+
+if __name__ == '__main__':
+    unittest.main()
