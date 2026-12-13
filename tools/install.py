@@ -110,9 +110,10 @@ def private_output(args):
     tool = os.path.basename(str(args[0]))
     words = [str(a) for a in args[1:] if not str(a).startswith('-')]
     if _CONTAINER_TOOLS.fullmatch(tool):
-        return True
+        # Diagnostic reads print no container output.
+        return not (words and words[0] in ('inspect', 'info', 'stats', 'images', 'ps', 'version'))
     if re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', tool):
-        return bool({'exec', 'token', 'secret', 'secrets'} & set(words)) or any(
+        return bool({'exec', 'run', 'attach', 'debug', 'token', 'secret', 'secrets'} & set(words)) or any(
             w.startswith(('secret/', 'secrets/')) for w in words)
     return False
 
@@ -199,7 +200,7 @@ def _structural_stderr(stderr):
         if _CONFLICT.fullmatch(line) or _MANAGER_LINE.fullmatch(line) or _FIELD.fullmatch(line):
             kept.append(line)
         elif _SERVER.match(line):
-            kept.append(_SERVER.match(line).group(0) + ' (detail withheld: the command was fed input)')
+            kept.append(_SERVER.match(line).group(0) + ' (detail withheld)')
     return '\n'.join(kept) or None
 
 

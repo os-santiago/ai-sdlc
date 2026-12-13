@@ -60,6 +60,8 @@ class FailureDetailTests(unittest.TestCase):
             with self.subTest(args):
                 error = failed('panic: key -----BEGIN PRIVATE KEY----- abc\n', args)
                 self.assertEqual(install.failure_message(error), str(error))
+        error = failed('Error: no such container x\n', ['podman', 'inspect', 'x'])
+        self.assertIn('no such container', install.failure_message(error))
         error = failed('boom\n', ['podman', 'run', 'img'], stderr_safe=True)
         self.assertIn('boom', install.failure_message(error))
 
@@ -71,7 +73,7 @@ class FailureDetailTests(unittest.TestCase):
         error = failed('Error from server (Invalid): ' + SECRET_ECHO, KUBECTL + ['apply', '-f', '-'], input='secret')
         message = install.failure_message(error)
         self.assertNotIn('c2VjcmV0LXZhbHVl', message)
-        self.assertIn('Error from server (Invalid) (detail withheld', message)
+        self.assertIn('Error from server (Invalid) (detail withheld)', message)
         error = failed(SECRET_ECHO, KUBECTL + ['create', '-f', '-'], input='secret')
         self.assertEqual(install.failure_message(error), str(error))
 
