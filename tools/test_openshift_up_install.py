@@ -3020,8 +3020,11 @@ class InstallerIdentityTests(Base):
         for key, namespace, _, rules in up.installer_identity.EXTERNAL_ROLES:
             resource, _, sub = rules[-1][1][0].partition('/')
             mine = [c for c in expected if c[-1] == namespace and c[1].split('/')[0] == resource]
-            if sub and mine:
-                self.assertIn(['--subresource', sub], [c[i:i + 2] for c in mine for i in range(len(c))], key)
+            if sub:
+                self.assertTrue(mine, key)
+                self.assertNotIn(resource + '/' + sub, [arg for c in expected for arg in c], key)
+                for check in mine:
+                    self.assertIn(['--subresource', sub], [check[i:i + 2] for i in range(len(check))], key)
         self.assertIn(['create', 'configmaps', '-n', 'ai-sdlc-production'], expected)
         self.assertIn(['create', 'secrets', '-n', 'ai-sdlc-ci'], expected)
         prepared = sorted(i['metadata']['name'] for i in up.prepared_namespace_objects(config))
