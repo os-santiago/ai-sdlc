@@ -1630,7 +1630,9 @@ class Cluster:
             # Reads retry in Cluster.read, bounded by the enclosing wait's
             # deadline; other reads made in a wait (auth can-i) treat a
             # failure as not yet. install.run's own read retry stays off.
-            runner = functools.partial(install.run, retry_reads=False)
+            # A change whose request was not sent retries in install.run,
+            # never past the enclosing wait's deadline (bounded_run).
+            runner = self.bounded_run
         self.config, self.run, self.sleep, self.clock, self.binaries = config, runner, sleep, clock, binaries
         # Deadlines of the waits in progress: a read inside a wait never
         # retries past the wait's deadline.
@@ -1639,9 +1641,17 @@ class Cluster:
                         '--request-timeout', REQUEST_TIMEOUT]
         self.helm = [binaries.get('helm', 'helm'), '--kubeconfig', config['kubeconfig'], '--kube-context', config['context']]
 
+    def bounded_run(self, command, **options):
+        """install.run without its read retry, with this cluster's sleep and
+        clock, and an unsent change retried no later than the innermost
+        deadline in progress (a wait's, or a caller's pushed one)."""
+        limit = min(self.deadlines) if self.deadlines else None
+        return install.run(command, sleep=self.sleep, clock=self.clock, retry_reads=False, retry_limit=limit, **options)
+
     def bound(self, config):
         """The same tools bound to another kubeconfig (the installer's)."""
-        return Cluster(config, self.binaries, self.run, self.sleep, self.clock)
+        runner = install.run if self.run == self.bounded_run else self.run
+        return Cluster(config, self.binaries, runner, self.sleep, self.clock)
 
     def get(self, resource, name=None, namespace=None, selector=None, all_namespaces=False):
         """One object (None when absent) or, without a name, the items of a

@@ -684,7 +684,15 @@ def create_pod(cluster, item, deadline=None):
     never retried past deadline (the round's window)."""
     command = cluster.kubectl + ['create', '-f', '-']
     for attempt in range(CREATE_ATTEMPTS):
-        result = cluster.run(command, input=json.dumps(item, sort_keys=True), capture_output=True, check=False)
+        # An unsent request's retry (Cluster.bounded_run) stays inside the round's window.
+        pushed = deadline is not None and isinstance(getattr(cluster, 'deadlines', None), list)
+        if pushed:
+            cluster.deadlines.append(deadline)
+        try:
+            result = cluster.run(command, input=json.dumps(item, sort_keys=True), capture_output=True, check=False)
+        finally:
+            if pushed:
+                cluster.deadlines.pop()
         error = (result.stderr or '').strip()
         if result.returncode == 0 or (attempt and 'AlreadyExists' in error):
             return

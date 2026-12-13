@@ -85,7 +85,8 @@ class RunRetryTests(unittest.TestCase):
                    '"https://api.example:6443/openapi/v2?timeout=30s": dial tcp: lookup api.example on '
                    '127.0.0.53:53: server misbehaving\n')
         for args, err in ((KUBECTL + ['create', '-f', '-'], openapi), (KUBECTL + ['apply', '--server-side', '-f', '-'], DNS),
-                          (KUBECTL + ['-n', 'ns', 'delete', 'pod', 'x'], DNS)):
+                          (KUBECTL + ['-n', 'ns', 'delete', 'pod', 'x'], DNS), (KUBECTL + ['create', 'token', 'sa'], DNS),
+                          (KUBECTL + ['auth', 'reconcile', '-f', '-'], DNS)):
             with self.subTest(args):
                 value, sub, sleeps, log = self.run_with([result(1, err=err), result(0, 'pod/x created\n')], args,
                                                         capture_output=True, input='{}', retry_reads=False)
@@ -105,11 +106,37 @@ class RunRetryTests(unittest.TestCase):
                 (KUBECTL + ['rollout', 'restart', 'deploy/x'], '', DNS, {'capture_output': True}),
                 (KUBECTL + ['--cache-dir', 'x', 'create', '-f', '-'], '', DNS, {'capture_output': True}),
                 (['helm', 'upgrade', '--install', 'x', 'c'], '', DNS, {'capture_output': True}),
+                # An output format defers stdout until every object is done.
+                (KUBECTL + ['apply', '-f', '-', '-o', 'json'], '', DNS, {'capture_output': True}),
+                (KUBECTL + ['create', '-f', '-', '-ojsonpath={.x}'], '', DNS, {'capture_output': True}),
+                # Remote commands and other verbs can print "dial tcp" themselves.
+                (['oc', 'rsh', 'pod', 'sh'], '', DNS, {'capture_output': True}),
+                (['oc', 'rsync', 'a', 'pod:/b'], '', DNS, {'capture_output': True}),
+                (['oc', 'start-build', 'b', '--follow'], '', DNS, {'capture_output': True}),
+                (KUBECTL + ['apply', 'edit-last-applied', 'x'], '', DNS, {'capture_output': True}),
+                (KUBECTL + ['create', '--edit', '-f', 'x'], '', DNS, {'capture_output': True}),
                 (KUBECTL + ['create', '-f', '-'], '', DNS, {'capture_output': True, 'retry_unsent': False})):
             with self.subTest(args=args, out=out, err=err):
                 value, sub, sleeps, _ = self.run_with([result(1, out=out, err=err)], args, **kwargs)
                 self.assertIsInstance(value, subprocess.CalledProcessError)
                 self.assertEqual((sub.call_count, sleeps), (1, []))
+
+    def test_the_retry_log_withholds_detail_of_commands_fed_input(self):
+        _, _, _, log = self.run_with([result(1, err=DNS + 'secret-value\n'), result(0, 'ok')], KUBECTL + ['create', '-f', '-'],
+                                     capture_output=True, input='secret-value')
+        self.assertNotIn('secret-value', log)
+        self.assertIn('cannot reach the API server: dial tcp: lookup api.example on 127.0.0.53:53: server misbehaving', log)
+        _, _, _, log = self.run_with([result(1, err=DNS), result(0, 'ok')], KUBECTL + ['create', 'secret', 'generic', 'x'],
+                                     capture_output=True)
+        self.assertIn('retrying the unsent request: cannot reach the API server', log)
+
+    def test_retry_limit_and_timeout_bound_the_whole_call(self):
+        for kwargs in ({'retry_limit': 6}, {'timeout': 6}):
+            with self.subTest(kwargs):
+                value, sub, sleeps, _ = self.run_with([result(1, err=DNS)] * 6, KUBECTL + ['get', 'x'], capture_output=True,
+                                                      **kwargs)
+                # clock() stays 0: 2 and 5 fit within 6, 10 does not.
+                self.assertEqual((sub.call_count, sleeps), (3, [2, 5]))
 
     def test_stderr_pipe_alone_counts_as_captured(self):
         value, sub, _, _ = self.run_with([result(1, err=DNS), result(0, 'ok')], KUBECTL + ['get', 'x'],
@@ -151,3 +178,24 @@ class RunRetryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ClusterUnsentRetryTests(unittest.TestCase):
+    def test_cluster_changes_retry_within_the_innermost_deadline_and_bound_rebinds(self):
+        import openshift_up
+        now, sleeps = [100], []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+        config = {'kubeconfig': '/k', 'context': 'c'}
+        cluster = openshift_up.Cluster(config, {'kubectl': 'kubectl'}, sleep=sleep, clock=lambda: now[0])
+        cluster.deadlines.append(108)
+        with mock.patch.object(install.subprocess, 'run', side_effect=[result(1, err=DNS)] * 6) as sub, \
+                redirect_stderr(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+            cluster.create({'kind': 'Pod'})
+        # 100+2 and 102+5 fit before 108; 107+10 does not.
+        self.assertEqual((sub.call_count, sleeps), (3, [2, 5]))
+        other = cluster.bound({'kubeconfig': '/i', 'context': 'i'})
+        self.assertEqual(other.run, other.bounded_run)
+        self.assertEqual(other.deadlines, [])

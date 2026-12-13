@@ -3,8 +3,10 @@ connectivity errors; changes retry only while their request was not sent;
 everything else runs once, unchanged."""
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 WRAPPER = Path(__file__).resolve().parents[1] / 'roles/common/files/kubectl-read-retry.sh'
@@ -70,19 +72,36 @@ class KubectlReadRetryTests(unittest.TestCase):
 
 
     def test_a_change_retries_only_while_its_request_was_not_sent(self):
-        for args in (['apply', '--server-side', '-f', '-'], ['create', '-f', '-'], ['auth', 'reconcile', '-f', '-']):
+        for args in (['apply', '--server-side', '-f', '-'], ['create', '-f', '-'], ['auth', 'reconcile', '-f', '-'],
+                     ['create', 'token', 'sa']):
             with self.subTest(args):
                 (self.tmp / 'count').unlink(missing_ok=True)
                 result, calls = self.run_wrapper(args, 'secret-manifest', FAILS='1')
                 self.assertEqual((result.returncode, calls), (0, 2))
-                self.assertIn('stdin=secret-manifest', result.stdout)
+                self.assertIn('stdin=' + ('secret-manifest' if '-f' in args else ''), result.stdout)
                 self.assertIn('retrying the unsent request', result.stderr)
         server = 'Error from server (InternalError): failed calling webhook "w": dial tcp 10.0.0.1:443: connect: connection refused'
-        for env in ({'PARTIAL': '1'}, {'ERR': server}, {'ERR': 'Unable to connect to the server: net/http: TLS handshake timeout'}):
-            with self.subTest(env):
+        for args, env in ((['apply', '-f', '-'], {'PARTIAL': '1'}), (['apply', '-f', '-'], {'ERR': server}),
+                          (['apply', '-f', '-'], {'ERR': 'Unable to connect to the server: net/http: TLS handshake timeout'}),
+                          (['apply', '-f', '-', '-o', 'json'], {}), (['create', '-f', '-', '-oname'], {})):
+            with self.subTest(args=args, env=env):
                 (self.tmp / 'count').unlink(missing_ok=True)
-                result, calls = self.run_wrapper(['apply', '-f', '-'], 'm', FAILS='9', **env)
+                result, calls = self.run_wrapper(args, 'm', FAILS='9', **env)
                 self.assertEqual((result.returncode, calls), (2, 1))
+
+    def test_a_signal_to_the_wrapper_stops_kubectl(self):
+        slow = self.tmp / 'slow-kubectl'
+        marker = self.tmp / 'finished'
+        slow.write_text('#!/bin/bash\nsleep 5\ntouch "%s"\n' % marker)
+        slow.chmod(0o755)
+        process = subprocess.Popen([str(WRAPPER), str(slow), 'apply', '-f', '-'], stdin=subprocess.PIPE, text=True)
+        process.stdin.write('m')
+        process.stdin.close()
+        time.sleep(1)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=10), 143)
+        time.sleep(5)
+        self.assertFalse(marker.exists())
 
 
 if __name__ == '__main__':

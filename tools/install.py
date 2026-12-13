@@ -89,16 +89,19 @@ TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failur
                          'service unavailable', 'the server was unable to return a response in the time allotted')
 READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 READ_RETRY_SECONDS = 90
-# A kubectl command that may change state is retried only when its request
-# never reached the API server: kubectl could not open a TCP connection (a
-# host resolver blip: "dial tcp: lookup ...") and printed nothing on stdout,
-# where it reports each object it changed (#1245). A server's own error
-# ("Error from server ...", which can quote a webhook's dial error) is never
-# retried. Streaming and interactive verbs, and waits, are never retried.
+# A kubectl change is retried only when its request never reached the API
+# server: kubectl could not open a TCP connection (a host resolver blip:
+# "dial tcp: lookup ...") and printed nothing on stdout, where it reports each
+# object it changed (#1245). A server's own error ("Error from server ...",
+# which can quote a webhook's dial error) is never retried. Only these verbs,
+# without an output format (which defers stdout), are retried; streaming,
+# interactive and remote-command verbs never are. Residual case: client-go
+# itself re-sends a write after a 429/5xx with Retry-After; if that re-send's
+# dial fails, the first write may have landed, and a retry then meets
+# AlreadyExists (create) or NotFound (delete) and fails visibly.
 _UNSENT = 'dial tcp'
 _SERVER_ANSWERED = 'error from server'
-_KUBECTL_NO_UNSENT_RETRY = {'exec', 'attach', 'port-forward', 'run', 'cp', 'debug', 'proxy', 'logs', 'wait',
-                            'rollout', 'events', 'edit', 'plugin', 'completion', 'config', 'kustomize'}
+_KUBECTL_UNSENT_RETRY = {'apply', 'create', 'patch', 'delete', 'label', 'annotate', 'replace', 'scale', 'set', 'taint'}
 _KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
 _KUBECTL_AUTH_READS = {'whoami', 'can-i'}
 _HELM_READS = {'list', 'ls', 'status', 'get', 'history', 'version'}
@@ -171,7 +174,14 @@ def unsent_retry_command(args):
     if not args or not re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', os.path.basename(args[0])):
         return False
     words = _command_words(args)
-    return bool(words) and words[0] not in _KUBECTL_NO_UNSENT_RETRY and not read_command(args)
+    if not words:
+        return False
+    if any(a in ('-o', '--output') or a.startswith(('-o=', '--output=')) or (a.startswith('-o') and len(a) > 2)
+           or a in ('--edit', '--watch', '-w') for a in args[1:]):
+        return False
+    if words[0] == 'auth':
+        return len(words) > 1 and words[1] == 'reconcile'
+    return words[0] in _KUBECTL_UNSENT_RETRY and words[1:2] != ['edit-last-applied']
 
 
 def unsent(result):
@@ -189,10 +199,12 @@ def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
     for callers that retry themselves). A kubectl command that may change
     state, with stdout and stderr captured, is retried the same way only
     while its request was not sent (unsent; retry_unsent=False turns this
-    off)."""
+    off). retry_limit (a clock() value) ends retries earlier, as does the
+    caller's timeout: the whole call, retries included, stays within it."""
     check = kwargs.pop('check', True)
     retry = kwargs.pop('retry_reads', True)
     retry_unsent = kwargs.pop('retry_unsent', True)
+    retry_limit = kwargs.pop('retry_limit', None)
     # stderr may be shown on failure only when no input was sent (a manifest
     # can echo field values, Secret data included, in validation errors) or
     # the caller vouches for its input (stderr_safe: reviewed, Secret-free).
@@ -204,7 +216,9 @@ def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
     retry = retry and captured and read_command(args)
     stdout_captured = kwargs.get('capture_output') or kwargs.get('stdout') == subprocess.PIPE
     retry_unsent = retry_unsent and captured and stdout_captured and unsent_retry_command(args)
-    limit = clock() + READ_RETRY_SECONDS
+    start = clock()
+    limit = min([start + READ_RETRY_SECONDS] + ([retry_limit] if retry_limit is not None else [])
+                + ([start + kwargs['timeout']] if kwargs.get('timeout') else []))
     for backoff in READ_BACKOFF_SECONDS + (None,):
         result = subprocess.run(args, check=False, text=True, **kwargs)
         error = (result.stderr or '').lower() if isinstance(result.stderr, str) else ''
@@ -216,8 +230,9 @@ def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
             what = 'the unsent request'
         else:
             break
-        print('transient API error, retrying ' + what + ': ' + result.stderr.strip().splitlines()[-1], file=sys.stderr,
-              flush=True)
+        shown = (result.stderr if stderr_safe else _structural_stderr(result.stderr)).strip().splitlines()
+        print('transient API error, retrying ' + what + ': ' + (shown[-1] if shown else '(detail withheld)'),
+              file=sys.stderr, flush=True)
         sleep(backoff)
     if check and result.returncode != 0:
         error = subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
@@ -238,6 +253,10 @@ _CONFLICT = re.compile(r'(error: )?Apply failed with \d+ conflicts?: ' + _MANAGE
 _MANAGER_LINE = re.compile(_MANAGER)
 _FIELD = re.compile(r'- ' + _PATH)
 _SERVER = re.compile(r'Error from server \((Forbidden|NotFound|AlreadyExists|Conflict|Invalid|BadRequest)\)')
+# A client-side connection failure names only the API address: kept as the
+# reason ("Unable to connect ...: dial tcp: lookup <host> ...: <cause>").
+_DIAL = re.compile(r'.*?(dial tcp[^"]{0,200}?: (server misbehaving|no such host|i/o timeout|connection refused|'
+                   r'no route to host|network is unreachable|temporary failure in name resolution))')
 
 
 def _structural_stderr(stderr):
@@ -248,6 +267,8 @@ def _structural_stderr(stderr):
             kept.append(line)
         elif _SERVER.match(line):
             kept.append(_SERVER.match(line).group(0) + ' (detail withheld)')
+        elif _DIAL.match(line):
+            kept.append('cannot reach the API server: ' + _DIAL.match(line).group(1))
     return '\n'.join(kept) or None
 
 
