@@ -3192,11 +3192,11 @@ class InstallerIdentityTests(Base):
         sources = {'ai-sdlc-vuln-intake': intake, 'ai-sdlc-production': None}
         config = up.load(self.write())
         prepared = {i['metadata']['name']: i for i in up.prepared_namespace_objects(config, UID)}
-        psa = lambda labels: {k: v for k, v in labels.items() if k.startswith('pod-security.kubernetes.io/')}
+        psa = lambda labels: {k: v for k, v in labels.items() if k.partition('/')[0] == PSA_DOMAIN}
         for name, text in sources.items():
             with self.subTest(name):
                 expected = (dict(line.strip().split(': ', 1) for line in text.splitlines()
-                                 if line.strip().startswith('pod-security.kubernetes.io/'))
+                                 if line.strip().partition('/')[0] == PSA_DOMAIN)
                             if text else psa(up.install.PRODUCTION_NAMESPACE_LABELS))
                 self.assertEqual(psa(prepared[name]['metadata']['labels']), expected)
 
@@ -3207,10 +3207,10 @@ class InstallerIdentityTests(Base):
         raw, _ = tekton_ci_install.ci_manifests('openshift', **tekton_ci_install.openshift_options(
             'kata', None, None, ['ai-sdlc-admins'], ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer']))
         catalog = [line.strip().split(': ', 1) for line in raw['namespace.yaml'].decode().splitlines()
-                   if line.strip().startswith('pod-security.kubernetes.io/')]
+                   if line.strip().partition('/')[0] == PSA_DOMAIN]
         config = up.load(self.write())
         ci = next(i for i in up.prepared_namespace_objects(config, UID) if i['metadata']['name'] == 'ai-sdlc-ci')
-        self.assertEqual({k: v for k, v in ci['metadata']['labels'].items() if k.startswith('pod-security.kubernetes.io/')},
+        self.assertEqual({k: v for k, v in ci['metadata']['labels'].items() if k.partition('/')[0] == PSA_DOMAIN},
                          dict(catalog))
 
     def test_a_prepared_ci_namespace_synchronized_to_baseline_is_aligned_by_the_administrator(self):
@@ -4541,6 +4541,9 @@ class InstallerClusterRoleTests(unittest.TestCase):
         # The residual paths, as the plan prints them (escalationNote).
         self.assertIn('**Residual escalation paths.** ' + up.installer_identity.ESCALATION_NOTE + '\n', text)
         self.assertIn('State: unit-tested only', text)
+
+
+PSA_DOMAIN = up.installer_identity.POD_SECURITY_PREFIX.rstrip('/')
 
 
 class TransientReadRetryTests(unittest.TestCase):
