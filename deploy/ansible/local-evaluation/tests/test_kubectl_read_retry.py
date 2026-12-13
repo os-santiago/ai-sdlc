@@ -10,7 +10,7 @@ WRAPPER = Path(__file__).resolve().parents[1] / 'roles/common/files/kubectl-read
 FAKE = '''#!/bin/bash
 n=$(cat "$COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$COUNT"
 in=$(cat)
-if [ "$n" -le "${FAILS:-0}" ]; then echo "${ERR:-Unable to connect to the server: dial tcp: lookup api: server misbehaving}" >&2; exit 2; fi
+if [ "$n" -le "${FAILS:-0}" ]; then echo "partial-$n"; echo "${ERR:-Unable to connect to the server: dial tcp: lookup api: server misbehaving}" >&2; exit 2; fi
 echo "args=$* stdin=$in"; exit ${RC:-0}
 '''
 
@@ -23,7 +23,7 @@ class KubectlReadRetryTests(unittest.TestCase):
         self.fake.chmod(0o755)
 
     def run_wrapper(self, args, stdin='', **env):
-        environment = dict(os.environ, COUNT=str(self.tmp / 'count'), **env)
+        environment = dict(os.environ, COUNT=str(self.tmp / 'count'), KUBECTL_READ_RETRY_BACKOFFS='0 0 0', **env)
         result = subprocess.run([str(WRAPPER), str(self.fake)] + args, input=stdin, capture_output=True, text=True,
                                 env=environment, timeout=120)
         calls = int((self.tmp / 'count').read_text()) if (self.tmp / 'count').exists() else 0
@@ -34,7 +34,22 @@ class KubectlReadRetryTests(unittest.TestCase):
                                          'manifest', FAILS='2')
         self.assertEqual((result.returncode, calls), (0, 3))
         self.assertIn('stdin=manifest', result.stdout)
+        self.assertNotIn('partial-', result.stdout)
         self.assertIn('retrying the read', result.stderr)
+
+    def test_reads_past_value_flags_retry_and_get_no_stdin(self):
+        for args in (['-n', 'ns', 'get', 'pods'], ['auth', 'can-i', 'get', 'pods'], ['--namespace=ns', 'get', 'cm']):
+            with self.subTest(args):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(args, 'unexpected', FAILS='1')
+                self.assertEqual((result.returncode, calls), (0, 2))
+                self.assertIn('stdin=\n', result.stdout + '\n')
+
+    def test_a_lasting_transient_error_stops_after_the_backoffs(self):
+        result, calls = self.run_wrapper(['get', 'ns'], FAILS='99')
+        self.assertEqual((result.returncode, calls), (2, 4))
+        self.assertEqual(result.stdout, 'partial-4\n')
+        self.assertTrue(result.stderr.rstrip().endswith('server misbehaving'))
 
     def test_diff_differences_are_not_failures(self):
         result, calls = self.run_wrapper(['diff', '-f', '-'], 'm', RC='1')
@@ -42,7 +57,8 @@ class KubectlReadRetryTests(unittest.TestCase):
 
     def test_changes_unknown_flags_and_lasting_errors(self):
         for args, fails, expected_calls in ((['apply', '-f', '-'], '9', 1), (['--cache-dir', 'x', 'get', 'pods'], '9', 1),
-                                            (['create', 'token', 'sa'], '9', 1), (['port-forward', 'svc/x', ':5000'], '9', 1)):
+                                            (['create', 'token', 'sa'], '9', 1), (['port-forward', 'svc/x', ':5000'], '9', 1),
+                                            (['auth', 'reconcile', '-f', '-'], '9', 1)):
             with self.subTest(args):
                 (self.tmp / 'count').unlink(missing_ok=True)
                 result, calls = self.run_wrapper(args, FAILS=fails)
