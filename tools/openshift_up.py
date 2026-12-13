@@ -128,6 +128,17 @@ CLUSTER_SCOPED_KINDS = ('validatingadmissionpolicies.admissionregistration.k8s.i
 POLL_SECONDS = 10
 # Every kubectl request is bounded, so each wait stays within its timeout.
 REQUEST_TIMEOUT = '30s'
+# Reads (get, the cluster identity) retry these kubectl errors: a host
+# resolver or network blip, or an API server briefly unavailable. Reads have
+# no side effects, so retrying them is safe; any other error raises at once,
+# so a failed read is never taken for an absence (#1243).
+TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failure in name resolution',
+                         'connection refused', 'connection reset', 'i/o timeout', 'tls handshake timeout',
+                         'the server is currently unable to handle the request', 'etcdserver: request timed out',
+                         'http2: client connection lost', 'context deadline exceeded', 'unexpected eof',
+                         'net/http: request canceled')
+READ_ATTEMPTS = 6
+READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 HELM_LIST_SECONDS = 60
 KATA_WARNING = ('Deleting the KataConfig removes the kata runtime from the worker nodes: the Machine Config Operator '
                 'reverts and reboots every node of the selected pools, one at a time.')
@@ -1625,7 +1636,7 @@ class Cluster:
         command = self.kubectl + ['get', resource] + ([name] if name else []) + (['-n', namespace] if namespace else [])
         command += ['-A'] if all_namespaces else []
         command += (['-l', selector] if selector else []) + ['--ignore-not-found', '-o', 'json']
-        result = self.run(command, capture_output=True, check=False)
+        result = self.read(command)
         if result.returncode != 0:
             error = (result.stderr or '').strip()
             if "doesn't have a resource type" in error or 'no matches for kind' in error:
@@ -1636,6 +1647,21 @@ class Cluster:
             return None if name else []
         document = json.loads(result.stdout)
         return document if name else document.get('items', [])
+
+    def read(self, command):
+        """Run a side-effect-free kubectl command, retrying a transient
+        connectivity error (TRANSIENT_READ_ERRORS) with backoff, about a
+        minute in all; the last result is returned either way."""
+        for attempt in range(READ_ATTEMPTS):
+            result = self.run(command, capture_output=True, check=False)
+            error = (result.stderr or '').lower()
+            if (result.returncode == 0 or attempt == READ_ATTEMPTS - 1
+                    or not any(marker in error for marker in TRANSIENT_READ_ERRORS)):
+                return result
+            print('transient API error, retrying the read: ' + (result.stderr or '').strip().splitlines()[-1],
+                  file=sys.stderr, flush=True)
+            self.sleep(READ_BACKOFF_SECONDS[attempt])
+        return result
 
     def create(self, item):
         self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item, sort_keys=True), capture_output=True)
@@ -1656,12 +1682,11 @@ class Cluster:
             self.sleep(POLL_SECONDS)
 
     def identity(self):
-        result = self.run(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'],
-                          capture_output=True, check=False)
+        result = self.read(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'])
         uid = (result.stdout or '').strip() if result.returncode == 0 else ''
         if not uid:
             raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context')
-        groups = self.run(self.kubectl + ['api-versions'], capture_output=True, check=False)
+        groups = self.read(self.kubectl + ['api-versions'])
         if 'security.openshift.io/v1' not in (groups.stdout or '').split():
             raise ValueError('The selected cluster is not OpenShift (no security.openshift.io/v1 API)')
         return uid

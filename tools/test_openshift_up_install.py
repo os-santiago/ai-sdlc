@@ -4435,5 +4435,59 @@ class InstallerClusterRoleTests(unittest.TestCase):
         self.assertIn('State: unit-tested only', text)
 
 
+class TransientReadRetryTests(unittest.TestCase):
+    """#1243: a host resolver or network blip must not end a long, idempotent
+    up; reads retry transient connectivity errors, nothing else."""
+
+    DNS = ('Unable to connect to the server: dial tcp: lookup api.example on 127.0.0.53:53: '
+           'server misbehaving\n')
+
+    def cluster(self, results):
+        calls, sleeps = [], []
+
+        def run(command, **_):
+            calls.append(command)
+            code, out, err = results.pop(0) if len(results) > 1 else results[0]
+            return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+        config = {'kubeconfig': '/k', 'context': 'c'}
+        return up.Cluster(config, {'kubectl': 'kubectl', 'helm': 'helm'}, run, sleeps.append, lambda: 0), calls, sleeps
+
+    def test_transient_dns_error_then_success_returns_the_object(self):
+        cluster, calls, sleeps = self.cluster([(1, '', self.DNS), (0, json.dumps({'kind': 'KataConfig'}), '')])
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cluster.get('kataconfigs', 'example'), {'kind': 'KataConfig'})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [up.READ_BACKOFF_SECONDS[0]])
+        self.assertIn('transient API error, retrying the read', err.getvalue())
+
+    def test_persistent_transient_error_raises_after_the_bound(self):
+        cluster, calls, sleeps = self.cluster([(1, '', self.DNS)])
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'server misbehaving'):
+            cluster.get('kataconfigs', 'example')
+        self.assertEqual(len(calls), up.READ_ATTEMPTS)
+        self.assertEqual(sleeps, list(up.READ_BACKOFF_SECONDS[:up.READ_ATTEMPTS - 1]))
+
+    def test_forbidden_is_not_retried(self):
+        cluster, calls, sleeps = self.cluster([(1, '', 'Error from server (Forbidden): kataconfigs is forbidden\n')])
+        with self.assertRaisesRegex(ValueError, 'Forbidden'):
+            cluster.get('kataconfigs', 'example')
+        self.assertEqual((len(calls), sleeps), (1, []))
+
+    def test_missing_resource_type_is_still_absent_without_retry(self):
+        cluster, calls, _ = self.cluster([(1, '', 'error: the server doesn\'t have a resource type "kataconfigs"\n')])
+        self.assertIsNone(cluster.get('kataconfigs', 'example'))
+        self.assertEqual(len(calls), 1)
+
+    def test_identity_retries_a_transient_error(self):
+        cluster, calls, _ = self.cluster([(1, '', 'dial tcp 10.0.0.1:6443: connect: connection refused\n'),
+                                          (0, 'uid-1', ''), (0, 'v1\nsecurity.openshift.io/v1\n', '')])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(cluster.identity(), 'uid-1')
+        self.assertEqual(len(calls), 3)
+
+    def test_backoff_covers_every_retry(self):
+        self.assertEqual(len(up.READ_BACKOFF_SECONDS), up.READ_ATTEMPTS - 1)
+
+
 if __name__ == '__main__':
     unittest.main()
