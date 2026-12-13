@@ -442,9 +442,9 @@ func (e readError) TransientRead() bool {
 // TransientRead reports whether err is a mailbox read failure of the
 // transport class: the exec upgrade or stream failed, the API server's relay
 // to the kubelet failed, the exchange's deadline ended (after readExchange's
-// own repeats, where they apply), the helper hit its own 5-second limit
-// (exit 124), or the pod observation before or after the read could not be
-// read at all. Such a read returned no request, so the caller may treat it as
+// own repeats, where they apply), the helper hit its own 5-second limit or a
+// termination signal (exit 124), or the pod observation before or after the
+// read could not be read at all. Such a read returned no request, so the caller may treat it as
 // "not observed" and read again later.
 //
 // Everything else is not transient and must stop the caller at once: an

@@ -743,6 +743,11 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 				// with an after-observation failure was not delivered): read
 				// again next cycle, within the streak bounds (#1008).
 				if ctx.Err() == nil && reads.tolerate(err, started) {
+					// A carried request has no confirmed handoff either; a
+					// later zero exit must not pass it unanswered.
+					if request.Sequence != 0 && (previous.Sequence == 0 || !sameRequest(request, previous)) {
+						return driveStop{"execution-sequence"}
+					}
 					if !pauseDrive(ctx) {
 						return driveStop{"execution-authority"}
 					}

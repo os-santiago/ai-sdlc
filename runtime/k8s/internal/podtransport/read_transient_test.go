@@ -154,6 +154,31 @@ func TestTransientReadNeedsANamedTransportStep(t *testing.T) {
 	}
 }
 
+// A certificate or TLS refusal on the pod GET is a configuration fault, as
+// on the exec path (tlsRefusal): the GET is not retried and the failure is
+// never an unread pod, so it is not transient and keeps ErrTransport.
+func TestPodGetTLSRefusalIsNotTransient(t *testing.T) {
+	binding, pod, _ := bindingFixture(t)
+	session := (&fallbackServer{}).session(t, binding, pod)
+	var hits atomic.Int32
+	untrusted := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+	}))
+	defer untrusted.Close()
+	// The client's CA does not trust this server: the pod GET's handshake is
+	// refused before any answer exists.
+	session.client.base = untrusted.URL
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := session.ReadRequest(ctx)
+	if ReadStep(err) != "before-observation" || TransientRead(err) || !errors.Is(err, ErrTransport) {
+		t.Fatalf("got %v (step %q transient %v), want a refused observation", err, ReadStep(err), TransientRead(err))
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("a TLS refusal was retried: %d pod GETs", hits.Load())
+	}
+}
+
 // A worker that exits between the controller's exit check and a tool read
 // (live on the SPDY fallback: zero exit right after the last tool answer) is
 // observed by the read's before-observation: the read helper never runs, no

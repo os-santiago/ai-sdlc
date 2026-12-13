@@ -516,7 +516,7 @@ func retryTransient(ctx context.Context, expires time.Time, read func() ([]byte,
 	reserve, _ := ctx.Value(readReserveKey{}).(time.Duration)
 	for attempts := 1; ; attempts++ {
 		raw, status, err := read()
-		transient := (err != nil && !errors.Is(err, ErrPermission)) || (err == nil && transientStatus(status))
+		transient := (err != nil && !errors.Is(err, ErrPermission) && !tlsRefusal(err)) || (err == nil && transientStatus(status))
 		more := time.Now().Before(last) || attempts < minReadAttempts
 		if reserve > 0 {
 			deadline, ok := ctx.Deadline()

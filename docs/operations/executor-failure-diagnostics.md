@@ -707,7 +707,8 @@ observed this poll" and read again on the next drive cycle:
 
 - `helper-transport-exec`, `helper-transport-relay`, `helper-transport-deadline`
   (for the model read, only after the in-read repeats above);
-- `helper-exit-124`: the helper reached its own 5-second limit;
+- `helper-exit-124`: the helper reached its own 5-second limit or received a
+  termination signal;
 - `before-observation` or `after-observation` only when the pod GET itself
   failed (a transport error or a 429/5xx answer after the pod read's own
   repeats) while the session was still valid. Nothing was read, so nothing

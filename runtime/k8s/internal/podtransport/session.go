@@ -168,7 +168,8 @@ func (s *Session) observe(ctx context.Context, allowWorkerExit bool) (map[string
 }
 
 // readPod is one GET of the session's pod within request's 5-second bound.
-// A 403 is ErrPermission; any other failure is ErrTransport.
+// A 403 is ErrPermission; a certificate or TLS refusal keeps its cause; any
+// other failure is ErrTransport.
 func (s *Session) readPod(ctx context.Context) ([]byte, int, error) {
 	if !time.Now().Before(s.expires) {
 		return nil, 0, ErrTransport
@@ -185,6 +186,11 @@ func (s *Session) readPod(ctx context.Context) ([]byte, int, error) {
 	}
 	response, err := s.client.http.Do(req)
 	if err != nil {
+		if tlsRefusal(err) {
+			// A certificate or TLS verification failure keeps its cause so
+			// inspect can refuse it like the exec path does (tlsRefusal).
+			return nil, 0, err
+		}
 		return nil, 0, ErrTransport
 	}
 	defer response.Body.Close()
@@ -203,6 +209,11 @@ func (s *Session) inspect(ctx context.Context, allowWorkerExit bool) (observatio
 		return observation{}, ErrTransport
 	}
 	raw, status, err := retryTransient(ctx, s.expires, func() ([]byte, int, error) { return s.readPod(ctx) })
+	if err != nil && tlsRefusal(err) {
+		// A certificate or TLS verification failure is a configuration
+		// fault, as on the exec path: not an unread pod.
+		return observation{}, ErrTransport
+	}
 	if (err != nil && !errors.Is(err, ErrPermission)) || (err == nil && transientStatus(status)) {
 		// The pod could not be read (after retryTransient's own repeats):
 		// nothing was observed. An expired session or an ended ctx is not
