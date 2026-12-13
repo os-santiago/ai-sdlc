@@ -1083,7 +1083,7 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 	fresh, err := c.Load()
 	if err != nil {
 		// A failed read: nothing was sent; the claim lapses and recovery
-		// stops the run (expired).
+		// quarantines the run (the patch intent is already open).
 		return "claim-lost", ErrDeliveryFlow
 	}
 	if fresh.Frozen {
