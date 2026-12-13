@@ -21,6 +21,10 @@ cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, reposito
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it
 would delete and stop, and `--forget-state` for a cluster that is already gone.
+Helm leaves the chart's namespaces to `down`, which deletes them after the
+release (#1262). An installation last upgraded before that change lacks this
+in its stored release: its first `down` can stop at a forbidden RoleBinding in
+`ai-sdlc-verifiers`. Run `up` once first, or run `down` again.
 
 The example selects `install.images: auto`, the verified signed image lock of
 your checkout's commit ([automatic image lock](../installation.md#automatic-image-lock)).
