@@ -1993,10 +1993,15 @@ def ensure_installer_identity(cluster, planned):
         # installer's server-side apply of the catalog conflicts with it. As
         # the administrator, set the labels the installer applies (only
         # restricted / latest values, as the guard permits the installer).
-        # Only the CI namespace: the one the installer applies server-side;
-        # production and the others keep their labels as they are.
+        # Only the namespaces the installer applies server-side with these
+        # labels (CI, vulnerability intake, production); only the Pod
+        # Security keys change, every other label stays as it is.
+        # The production namespace is the one prepared namespace outside
+        # INSTALLATION_NAMESPACES (install.ensure_production_namespace).
+        aligned = (name in installer_identity.SERVER_SIDE_POD_SECURITY_NAMESPACES
+                   or name not in installer_identity.INSTALLATION_NAMESPACES)
         wanted = {k: v for k, v in (item['metadata'].get('labels') or {}).items()
-                  if k.startswith(installer_identity.POD_SECURITY_PREFIX)} if name == installer_identity.CI_NAMESPACE else {}
+                  if k.startswith(installer_identity.POD_SECURITY_PREFIX)} if aligned else {}
         labels = _meta(current).get('labels') or {}
         drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
         if drift:

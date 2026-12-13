@@ -3157,8 +3157,16 @@ class InstallerIdentityTests(Base):
                          {'ai-sdlc-ci': 'present (pod security labels aligned: pod-security.kubernetes.io/audit, '
                                         'pod-security.kubernetes.io/enforce, pod-security.kubernetes.io/enforce-version, '
                                         'pod-security.kubernetes.io/warn)',
-                          'ai-sdlc-executors': 'present', 'ai-sdlc-production': 'present'})
-        self.assertEqual(fake.find('namespaces', 'ai-sdlc-production')['metadata']['labels'], {'team': 'x'})
+                          'ai-sdlc-executors': 'present',
+                          'ai-sdlc-production': 'present (pod security labels aligned: pod-security.kubernetes.io/audit, '
+                                                'pod-security.kubernetes.io/enforce, pod-security.kubernetes.io/enforce-version, '
+                                                'pod-security.kubernetes.io/warn)'})
+        # Only its Pod Security labels change (#1251): the installer applies
+        # production server-side with them.
+        labels = fake.find('namespaces', 'ai-sdlc-production')['metadata']['labels']
+        self.assertEqual(labels['team'], 'x')
+        self.assertEqual({k: v for k, v in labels.items() if k.startswith('pod-security')},
+                         {k: v for k, v in up.install.PRODUCTION_NAMESPACE_LABELS.items() if k.startswith('pod-security')})
 
     def test_a_namespace_prepared_by_an_earlier_up_is_not_a_foreign_installation(self):
         fake = FakeCluster(pipelines_ready=True)
@@ -3170,6 +3178,22 @@ class InstallerIdentityTests(Base):
         self.assertTrue(up.foreign_installation(cluster, 'another-cluster'))
         fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-runtime', 'annotations': {up.OWNER_ANNOTATION: UID}}})
         self.assertTrue(up.foreign_installation(cluster, UID), 'only up\'s preparation is excused')
+
+    def test_every_server_side_applied_namespace_is_prepared_with_its_pod_security_labels(self):
+        # #1251, drift-proof: each Namespace the installer applies server-side
+        # with Pod Security labels, rendered from its own source.
+        import vulnerability_intake_install
+        intake = Path(vulnerability_intake_install.DESIRED, 'namespace.yaml').read_text()
+        sources = {'ai-sdlc-vuln-intake': intake, 'ai-sdlc-production': None}
+        config = up.load(self.write())
+        prepared = {i['metadata']['name']: i for i in up.prepared_namespace_objects(config, UID)}
+        psa = lambda labels: {k: v for k, v in labels.items() if k.startswith('pod-security.kubernetes.io/')}
+        for name, text in sources.items():
+            with self.subTest(name):
+                expected = (dict(line.strip().split(': ', 1) for line in text.splitlines()
+                                 if line.strip().startswith('pod-security.kubernetes.io/'))
+                            if text else psa(up.install.PRODUCTION_NAMESPACE_LABELS))
+                self.assertEqual(psa(prepared[name]['metadata']['labels']), expected)
 
     def test_the_ci_namespace_is_prepared_with_the_catalog_pod_security_labels(self):
         # #1251: created without them, OpenShift's label synchronizer takes

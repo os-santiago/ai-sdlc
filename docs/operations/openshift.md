@@ -496,14 +496,16 @@ administrator, right after it creates the namespaces (`verifierMCS` in the
 prerequisites report). The installer then finds the levels aligned and
 changes nothing; its guard policy would deny it the change.
 
-The bootstrap tier also creates `ai-sdlc-ci` with the Tekton CI catalog's Pod
-Security labels (`enforce`, `enforce-version`, `warn`, `audit`: restricted /
-latest). Created without them, OpenShift's Pod Security label synchronizer
-takes `warn` and `audit` first, and the installer's server-side apply of the
-catalog namespace fails with a field-manager conflict (#1251). For an
-`ai-sdlc-ci` an earlier up prepared without them, up sets them as the
-administrator (reported as `pod security labels aligned`); other namespaces,
-production included, keep their labels.
+The bootstrap tier also creates `ai-sdlc-ci` and `ai-sdlc-vuln-intake` with
+the Pod Security labels of the Namespace the installer later applies
+server-side (`enforce`, `enforce-version`, `warn`, `audit`: restricted /
+latest), as it already did for production. Created without them, OpenShift's
+Pod Security label synchronizer takes `warn` and `audit` first, and the
+installer's non-forced server-side apply fails with a field-manager conflict
+(#1251). When one of these three namespaces already exists with other Pod
+Security values, up sets those keys as the administrator (reported as `pod
+security labels aligned`); its other labels stay as they are. The chart's
+namespaces set only `enforce`, which the synchronizer never manages.
 
 Other fixes were considered and not chosen, because each needs more privilege:
 

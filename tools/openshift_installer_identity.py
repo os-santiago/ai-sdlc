@@ -591,6 +591,10 @@ def _rules(rules):
             for groups, resources, verbs, names, _ in rules]
 
 
+# The prepared namespaces the installer applies server-side with Pod
+# Security warn/audit labels (production too: install.PRODUCTION_NAMESPACE_LABELS).
+# The chart's namespaces set only enforce, which the synchronizer never owns.
+SERVER_SIDE_POD_SECURITY_NAMESPACES = (CI_NAMESPACE, VULNERABILITY_INTAKE_NAMESPACE)
 CI_POD_SECURITY_LABELS = {'pod-security.kubernetes.io/enforce': 'restricted',
                           'pod-security.kubernetes.io/enforce-version': 'latest',
                           'pod-security.kubernetes.io/warn': 'restricted',
@@ -611,11 +615,12 @@ def prepared_namespaces(production=None):
                                         'meta.helm.sh/release-namespace': RUNTIME_NAMESPACE})
         if name == NETWORK_PROBE_NAMESPACE:
             meta['labels']['pod-security.kubernetes.io/enforce'] = 'restricted'
-        if name == CI_NAMESPACE:
-            # The Tekton CI catalog's namespace.yaml labels, set at creation:
-            # otherwise OpenShift's Pod Security label synchronizer takes warn
-            # and audit first, and the installer's server-side apply of the
-            # same namespace conflicts with it (#1251).
+        if name in SERVER_SIDE_POD_SECURITY_NAMESPACES:
+            # The labels of the Namespace the installer applies server-side
+            # (the Tekton CI catalog's and the vulnerability intake's
+            # namespace.yaml), set at creation: otherwise OpenShift's Pod
+            # Security label synchronizer takes warn and audit first, and the
+            # installer's non-forced apply conflicts with it (#1251).
             meta['labels'].update(CI_POD_SECURITY_LABELS)
         objects.append({'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': meta})
     if production:
