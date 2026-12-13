@@ -92,7 +92,9 @@ READ_RETRY_SECONDS = 90
 _KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
 _KUBECTL_AUTH_READS = {'whoami', 'can-i'}
 _HELM_READS = {'list', 'ls', 'status', 'get', 'history', 'version'}
-# Global flags that take a separate value, skipped to find the verb.
+# Global flags that take a separate value, skipped to find the verb. Add any
+# separate-value global flag used before a verb here; any other flag before
+# the verb (boolean ones too) makes the command a non-read, with no retry.
 _VALUE_FLAGS = {'--kubeconfig', '--context', '--kube-context', '--request-timeout', '-n', '--namespace', '--as',
                 '--cluster', '--user', '-s', '--server', '--kube-apiserver', '--kube-token', '--kube-as-user'}
 
