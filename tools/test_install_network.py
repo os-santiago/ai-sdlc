@@ -60,6 +60,34 @@ class NetworkConformanceTests(unittest.TestCase):
         self.assertEqual(calls.count('apply'), 4)
         self.assertEqual(calls.count('exec'), 2)
 
+        # A retried delete that meets NotFound succeeded; a create retries
+        # only an unsent request; a webhook-quoted dial error is not retried.
+        for verb, errors, expected in (
+                ('delete', ['Unable to connect to the server: unexpected EOF', 'Error from server (NotFound): x'], 'ok'),
+                ('create', ['Unable to connect to the server: net/http: TLS handshake timeout'], 'fail'),
+                ('create', [dns], 'ok'),
+                ('create', ['Error from server (InternalError): failed calling webhook: dial tcp 10.0.0.1:443: connect: '
+                            'connection refused'], 'fail')):
+            with self.subTest(verb=verb, errors=errors):
+                queue = list(errors)
+
+                def scripted(command, **kwargs):
+                    if queue:
+                        return SimpleNamespace(returncode=1, stdout='', stderr=queue.pop(0))
+                    if command[1] == 'create':
+                        return SimpleNamespace(returncode=0, stdout=json.dumps({'metadata': {'uid': 'u'}}), stderr='')
+                    raise TimeoutError('stop')
+                if verb == 'delete':
+                    queue_runner = scripted
+                    with self.assertRaisesRegex(TimeoutError, 'stop'):
+                        verify(['kubectl'], 'image', runner=queue_runner, namespace='ns', sleep=lambda s: None,
+                               clock=lambda: 0)
+                    continue
+                expectation = (self.assertRaisesRegex(TimeoutError, 'stop') if expected == 'ok'
+                               else self.assertRaisesRegex(ValueError, 'kubectl create'))
+                with expectation:
+                    verify(['kubectl'], 'image', runner=scripted, sleep=lambda s: None, clock=lambda: 0)
+
         failing = lambda command, **kwargs: SimpleNamespace(returncode=1, stdout='', stderr='Error from server (Forbidden): pods')
         with self.assertRaisesRegex(ValueError, r'command failed: kubectl delete \(Error from server \(Forbidden\): pods\)'):
             verify(['kubectl'], 'image', runner=failing, namespace='ns', sleep=sleeps.append, clock=lambda: 0)

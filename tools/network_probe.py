@@ -26,6 +26,10 @@ def unsent(result):
                                                       getattr(result, 'stderr', None)))
 
 
+def completed(code, out, err):
+    return subprocess.CompletedProcess([], code, out, err)
+
+
 def detail(result):
     """The reason of a failed probe command: its last stderr line, bounded.
     The probe's manifests and output hold no Secret data."""
@@ -100,10 +104,15 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
     namespace = namespace or 'ai-sdlc-netcheck-' + secrets.token_hex(6)
     uid = None
 
-    def retried(command, retryable, **options):
+    def retried(command, retryable, gone_is_done=False, **options):
         limit = clock() + RETRY_SECONDS
-        for backoff in BACKOFF_SECONDS + (None,):
+        for attempt, backoff in enumerate(BACKOFF_SECONDS + (None,)):
             result = runner(command, **options)
+            # A delete whose response was lost may have succeeded: NotFound
+            # on its retry means done.
+            if (gone_is_done and attempt and result.returncode
+                    and 'Error from server (NotFound)' in (getattr(result, 'stderr', None) or '')):
+                return completed(0, '', '')
             if (result.returncode == 0 or backoff is None or clock() + backoff > limit
                     or not retryable(result)):
                 return result
@@ -114,7 +123,7 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
         verb = next((a for a in args if not a.startswith('-') and a != namespace), '')
         retryable = (transient if verb in IDEMPOTENT
                      else unsent if verb == 'create' else (lambda result: False))
-        result = retried([str(v) for v in kubectl] + args, retryable, text=True,
+        result = retried([str(v) for v in kubectl] + args, retryable, gone_is_done=verb == 'delete', text=True,
                          input=json.dumps(value) if value is not None else None,
                          capture_output=True, timeout=max(100, ready_seconds + 10))
         if result.returncode:
