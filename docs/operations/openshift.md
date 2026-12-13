@@ -1243,12 +1243,16 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   - **Create.** Right before the installer, up creates the Group with the
     installing user and any `admins.users`. The Group is labelled and
     annotated as up-owned, like up's other objects.
-  - **Wait.** Up then waits up to 120 seconds until three consecutive
+  - **Wait.** Up then waits up to 600 seconds until three consecutive
     `kubectl auth whoami` reviews, with the kubeconfig and context it
     passes to the installer, report the membership. Each kube-apiserver
     caches a token's groups, so one review that shows the Group does not
     prove the next request sees it (#1195). The wait runs on every up,
     whether the Group was created, gained members, or was already there.
+    On a fresh three-node control plane the last instance can need more
+    than two minutes to refresh. If the wait times out after some reviews
+    already showed the Group, the message says so (rerun up); only when no
+    review ever showed it does it point at external OIDC and `admins.group`.
   - **Rerun.** Up adds missing members to the Group it owns with a JSON
     patch. The patch carries a `test` of the `resourceVersion` it re-read
     just before, so a concurrent change fails the patch instead of being

@@ -2047,7 +2047,7 @@ class AdminGroupTests(Base):
         fake = FakeCluster(pipelines_ready=True)
         fake.groups_from_objects = False  # external OIDC: Group objects are not consulted
         installer = Installer()
-        with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*external OIDC.*admins.group'):
+        with self.assertRaisesRegex(ValueError, r'Timed out after 600 s .*external OIDC.*admins.group'):
             self.up(fake, installer)
         self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
 
@@ -2073,10 +2073,16 @@ class AdminGroupTests(Base):
         fake = FakeCluster(pipelines_ready=True)
         fake.group_visibility = [False] + [True, True, False] * 100
         installer = Installer()
-        with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*3 consecutive reviews.*last state: [12] of 3'):
+        with self.assertRaisesRegex(ValueError, r'Timed out after 600 s .*3 consecutive reviews.*last state: [12] of 3.*Some reviews already show the Group'):
             self.up(fake, installer)
         self.assertLessEqual(fake.now, up.ADMIN_GROUP_SECONDS)
         self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
+        # #1246: the last kube-apiserver needed more than 120 s; the wait now covers it.
+        fake = FakeCluster(pipelines_ready=True)
+        fake.group_visibility = [False] + [True, True, False] * 5 + [True] * 3
+        _, installer, report = self.up(fake, Installer())
+        self.assertEqual(report['adminGroup']['administratorGroups'], ['ai-sdlc-admins'])
+        self.assertEqual(installer.calls[-1][0], 'local')
 
     def test_up_reviews_with_the_kubeconfig_and_context_it_passes_to_the_installer(self):
         # installerIdentity kubeconfig: the installer runs as the reviewed
