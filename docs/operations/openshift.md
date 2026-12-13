@@ -1225,7 +1225,7 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   identity (`kubectl auth whoami`). It refuses, naming the remedy, unless
   one of the identity's groups is exempt. When a `--admin-group` Group
   exists and lists the user but the review does not show it yet (the API
-  server's group cache, #1195), `local` retries the review for up to 120
+  server's group cache, #1195), `local` retries the review for up to 600
   seconds, every 5 seconds, until three consecutive reviews show it,
   before it refuses:
 
