@@ -2013,6 +2013,17 @@ def ensure_installer_identity(cluster, planned):
         labels = _meta(current).get('labels') or {}
         drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
         if drift:
+            # Re-read right before the change (the plan read it minutes ago;
+            # controllers such as the label synchronizer update it): the
+            # same namespace (its UID), not one deleted and recreated
+            # meanwhile, and the patch tests the fresh resourceVersion.
+            fresh = cluster.get('namespaces', name)
+            if fresh is None or _meta(fresh).get('uid') != _meta(current).get('uid'):
+                raise ValueError('Namespace ' + name + ' was deleted or replaced since up read it; its labels were not '
+                                 'changed. Rerun up')
+            labels = _meta(fresh).get('labels') or {}
+            drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
+        if drift:
             if labels.get(PSA_LABEL_SYNC) == 'true':
                 # Forced synchronization: the synchronizer reapplies warn and
                 # audit over any manager, so the installer's apply would
@@ -2020,18 +2031,20 @@ def ensure_installer_identity(cluster, planned):
                 raise ValueError('Namespace ' + name + ' sets ' + PSA_LABEL_SYNC + '=true, so OpenShift keeps '
                                  'overwriting its Pod Security warn and audit labels and the installer\'s apply '
                                  'conflicts with it. Remove that label (or set it to false), then rerun up')
-            # Guarded by the resourceVersion the plan read: a namespace
-            # deleted and recreated meanwhile (someone else's) is not patched.
-            ops = [{'op': 'test', 'path': '/metadata/resourceVersion', 'value': _meta(current).get('resourceVersion')}]
-            if 'labels' not in _meta(current):
+            ops = [{'op': 'test', 'path': '/metadata/uid', 'value': _meta(fresh).get('uid')},
+                   {'op': 'test', 'path': '/metadata/resourceVersion', 'value': _meta(fresh).get('resourceVersion')}]
+            if 'labels' not in _meta(fresh):
                 ops.append({'op': 'add', 'path': '/metadata/labels', 'value': {}})
             ops += [{'op': 'add', 'path': '/metadata/labels/' + key.replace('~', '~0').replace('/', '~1'), 'value': value}
                     for key, value in sorted(drift.items())]
             result = cluster.run(cluster.kubectl + ['patch', 'namespace', name, '--type', 'json', '-p',
                                                     json.dumps(ops)], capture_output=True, check=False)
             if result.returncode != 0:
-                raise ValueError('Namespace ' + name + ' changed since up read it (the patch\'s resourceVersion test '
-                                 'failed); its labels were not changed. Rerun up')
+                # The body holds only label keys and values: stderr carries no secret.
+                error = (result.stderr or '').strip()
+                raise ValueError('Cannot align the Pod Security labels of namespace ' + name + ' (kubectl exit %d): %s; '
+                                 'its labels were not changed. Rerun up' % (
+                                     result.returncode, error.splitlines()[-1] if error else 'no detail'))
             namespaces[name] = 'present (pod security labels aligned: ' + ', '.join(sorted(drift)) + ')'
     for key, _, item, current in planned['objects']:
         if current is None:

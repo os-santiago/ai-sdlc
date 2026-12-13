@@ -504,8 +504,9 @@ Pod Security label synchronizer takes `warn` and `audit` first, and the
 installer's non-forced server-side apply fails with a field-manager conflict
 (#1251). When one of these three namespaces already exists with other Pod
 Security values, up sets those keys as the administrator (reported as `pod
-security labels aligned`); its other labels stay as they are. The patch
-tests the `resourceVersion` up read, so a namespace replaced meanwhile is not
+security labels aligned`); its other labels stay as they are. Right before
+the change up re-reads the namespace; the patch tests its UID and that fresh
+`resourceVersion`, so a namespace deleted and recreated meanwhile is not
 changed. A namespace labelled `security.openshift.io/scc.podSecurityLabelSync=true`
 (forced synchronization, which rewrites `warn` and `audit` over any manager)
 is refused with that remedy instead. Production is
