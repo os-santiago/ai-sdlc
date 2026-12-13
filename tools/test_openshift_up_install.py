@@ -4442,7 +4442,7 @@ class TransientReadRetryTests(unittest.TestCase):
     DNS = ('Unable to connect to the server: dial tcp: lookup api.example on 127.0.0.53:53: '
            'server misbehaving\n')
 
-    def cluster(self, results):
+    def cluster(self, results, clock=lambda: 0):
         calls, sleeps = [], []
 
         def run(command, **_):
@@ -4450,7 +4450,7 @@ class TransientReadRetryTests(unittest.TestCase):
             code, out, err = results.pop(0) if len(results) > 1 else results[0]
             return SimpleNamespace(returncode=code, stdout=out, stderr=err)
         config = {'kubeconfig': '/k', 'context': 'c'}
-        return up.Cluster(config, {'kubectl': 'kubectl', 'helm': 'helm'}, run, sleeps.append, lambda: 0), calls, sleeps
+        return up.Cluster(config, {'kubectl': 'kubectl', 'helm': 'helm'}, run, sleeps.append, clock), calls, sleeps
 
     def test_transient_dns_error_then_success_returns_the_object(self):
         cluster, calls, sleeps = self.cluster([(1, '', self.DNS), (0, json.dumps({'kind': 'KataConfig'}), '')])
@@ -4487,6 +4487,45 @@ class TransientReadRetryTests(unittest.TestCase):
 
     def test_backoff_covers_every_retry(self):
         self.assertEqual(len(up.READ_BACKOFF_SECONDS), up.READ_ATTEMPTS - 1)
+        self.assertLessEqual(sum(up.READ_BACKOFF_SECONDS), up.READ_RETRY_SECONDS)
+
+    def test_retries_stop_at_the_time_budget(self):
+        now = [0]
+        cluster, calls, sleeps = self.cluster([(1, '', 'dial tcp: i/o timeout\n')], clock=lambda: now[0])
+        cluster.sleep = lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s + 30))
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'i/o timeout'):
+            cluster.get('nodes')
+        # Each attempt costs its backoff plus a 30 s request: the budget ends the retries early.
+        self.assertLess(sum(sleeps) + 30 * len(sleeps), up.READ_RETRY_SECONDS + 30)
+        self.assertLess(len(calls), up.READ_ATTEMPTS)
+
+    def test_list_reads_retry(self):
+        cluster, calls, _ = self.cluster([(1, '', 'Unable to connect to the server: EOF\n'),
+                                          (0, json.dumps({'items': [{'kind': 'Node'}]}), '')])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(cluster.get('nodes'), [{'kind': 'Node'}])
+        self.assertEqual(len(calls), 2)
+
+    def test_api_groups_failure_is_named_not_reported_as_not_openshift(self):
+        cluster, _, _ = self.cluster([(0, 'uid-1', ''), (1, '', 'error: You must be logged in to the server\n')])
+        with self.assertRaisesRegex(ValueError, 'Cannot read the API groups'):
+            cluster.identity()
+
+    def test_helm_release_retries_a_transient_error(self):
+        cluster, calls, _ = self.cluster([(1, '', 'Error: Kubernetes cluster unreachable: dial tcp: lookup api: '
+                                                  'no such host\n'), (0, json.dumps([{'status': 'deployed'}]), '')])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(up.helm_release(cluster), 'deployed')
+        self.assertEqual(len(calls), 2)
+
+    def test_whoami_reads_through_the_retry(self):
+        review = {'status': {'userInfo': {'username': 'admin', 'groups': ['system:authenticated']}}}
+        cluster, calls, _ = self.cluster([(1, '', 'dial tcp: connect: connection refused\n'), (0, json.dumps(review), '')])
+        import tekton_ci_install
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl),
+                             ('admin', ['system:authenticated']))
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == '__main__':
