@@ -1982,9 +1982,28 @@ def ensure_installer_identity(cluster, planned):
     (kubectl replace, guarded by the resourceVersion read in the plan)."""
     report, namespaces = {}, {}
     for item, current in planned['namespaces']:
+        name = item['metadata']['name']
         if current is None:
             cluster.create(item)
-        namespaces[item['metadata']['name']] = 'created' if current is None else 'present'
+            namespaces[name] = 'created'
+            continue
+        namespaces[name] = 'present'
+        # A namespace prepared before its Pod Security labels were (#1251):
+        # OpenShift's label synchronizer owns warn and audit, and the
+        # installer's server-side apply of the catalog conflicts with it. As
+        # the administrator, set the labels the installer applies (only
+        # restricted / latest values, as the guard permits the installer).
+        # Only the CI namespace: the one the installer applies server-side;
+        # production and the others keep their labels as they are.
+        wanted = {k: v for k, v in (item['metadata'].get('labels') or {}).items()
+                  if k.startswith(installer_identity.POD_SECURITY_PREFIX)} if name == installer_identity.CI_NAMESPACE else {}
+        labels = _meta(current).get('labels') or {}
+        drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
+        if drift:
+            cluster.run(cluster.kubectl + ['patch', 'namespace', name, '--type', 'merge', '-p',
+                                           json.dumps({'metadata': {'labels': drift}}, sort_keys=True)],
+                        capture_output=True)
+            namespaces[name] = 'present (pod security labels aligned: ' + ', '.join(sorted(drift)) + ')'
     for key, _, item, current in planned['objects']:
         if current is None:
             cluster.create(item)

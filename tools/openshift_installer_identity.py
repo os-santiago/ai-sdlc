@@ -591,6 +591,12 @@ def _rules(rules):
             for groups, resources, verbs, names, _ in rules]
 
 
+CI_POD_SECURITY_LABELS = {'pod-security.kubernetes.io/enforce': 'restricted',
+                          'pod-security.kubernetes.io/enforce-version': 'latest',
+                          'pod-security.kubernetes.io/warn': 'restricted',
+                          'pod-security.kubernetes.io/audit': 'restricted'}
+
+
 def prepared_namespaces(production=None):
     """The namespaces the bootstrap tier creates when absent, unowned (the
     caller adds the cluster UID and up's markers): the installation's
@@ -605,6 +611,12 @@ def prepared_namespaces(production=None):
                                         'meta.helm.sh/release-namespace': RUNTIME_NAMESPACE})
         if name == NETWORK_PROBE_NAMESPACE:
             meta['labels']['pod-security.kubernetes.io/enforce'] = 'restricted'
+        if name == CI_NAMESPACE:
+            # The Tekton CI catalog's namespace.yaml labels, set at creation:
+            # otherwise OpenShift's Pod Security label synchronizer takes warn
+            # and audit first, and the installer's server-side apply of the
+            # same namespace conflicts with it (#1251).
+            meta['labels'].update(CI_POD_SECURITY_LABELS)
         objects.append({'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': meta})
     if production:
         objects.append({'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {
