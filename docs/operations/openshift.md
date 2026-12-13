@@ -1251,8 +1251,11 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
     whether the Group was created, gained members, or was already there.
     On a fresh three-node control plane the last instance can need more
     than two minutes to refresh. If the wait times out after some reviews
-    already showed the Group, the message says so (rerun up); only when no
-    review ever showed it does it point at external OIDC and `admins.group`.
+    already showed the Group, the message says so (rerun up). When no
+    review has shown it after 180 seconds, up stops early and points at
+    external OIDC and `admins.group`. A review that fails outright keeps its
+    own message. The installer's own preflight review
+    (`./install.sh local`, kubeconfig identity) waits the same 600 seconds.
   - **Rerun.** Up adds missing members to the Group it owns with a JSON
     patch. The patch carries a `test` of the `resourceVersion` it re-read
     just before, so a concurrent change fails the patch instead of being

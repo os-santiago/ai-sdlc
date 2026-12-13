@@ -1339,13 +1339,13 @@ class PrerequisiteTests(unittest.TestCase):
         cluster = self.LaggingCluster([False])
         with self.assertRaisesRegex(ValueError, r'"alice" is in none of the administrator groups.*Nothing was changed\. '
                                                 r'Group ai-sdlc-admins lists "alice", but 3 consecutive reviews did not '
-                                                r'show it within 120 s.*external OIDC'):
+                                                r'show it within 600 s.*external OIDC'):
             self.require(cluster)
         self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
         self.assertGreater(cluster.reviews, 2)
         # Flapping until the deadline is refused too.
         cluster = self.LaggingCluster([False, True] * 100)
-        with self.assertRaisesRegex(ValueError, 'did not show it within 120 s'):
+        with self.assertRaisesRegex(ValueError, 'did not show it within 600 s'):
             self.require(cluster)
         self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
 

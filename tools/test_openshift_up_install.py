@@ -2047,9 +2047,35 @@ class AdminGroupTests(Base):
         fake = FakeCluster(pipelines_ready=True)
         fake.groups_from_objects = False  # external OIDC: Group objects are not consulted
         installer = Installer()
-        with self.assertRaisesRegex(ValueError, r'Timed out after 600 s .*external OIDC.*admins.group'):
+        with self.assertRaisesRegex(ValueError, r'No review showed an administrator group within 180 s .*external OIDC.*admins.group'):
             self.up(fake, installer)
         self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
+        self.assertLess(fake.now, up.ADMIN_GROUP_SECONDS, 'an unseen Group refuses early (#1246)')
+
+    def test_a_failed_review_keeps_its_own_message(self):
+        fake = FakeCluster(pipelines_ready=True)
+        fake.group_lag = 3
+        calls = []
+        real = up.tekton_ci_install.whoami
+
+        def flaky(run, kubectl):
+            calls.append(1)
+            if len(calls) == 2:
+                raise ValueError('Cannot read the installing identity with kubectl auth whoami (SelfSubjectReview); '
+                                 'nothing was changed')
+            return real(run, kubectl)
+        up.tekton_ci_install.whoami = flaky
+        try:
+            with self.assertRaises(ValueError) as caught:
+                self.up(fake, Installer())
+        finally:
+            up.tekton_ci_install.whoami = real
+        self.assertIn('Cannot read the installing identity', str(caught.exception))
+        self.assertNotIn('external OIDC', str(caught.exception))
+        self.assertNotIn('Some reviews already show', str(caught.exception))
+
+    def test_plan_names_the_group_wait_bound(self):
+        self.assertEqual((up.ADMIN_GROUP_SECONDS, up.ADMIN_GROUP_UNSEEN_SECONDS), (600, 180))
 
     def test_up_requires_consecutive_reviews_for_a_created_group(self):
         # #1195: a fresh install recreated the Group; one review showed it,
