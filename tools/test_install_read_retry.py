@@ -130,13 +130,25 @@ class RunRetryTests(unittest.TestCase):
                                      capture_output=True)
         self.assertIn('retrying the unsent request: cannot reach the API server', log)
 
-    def test_retry_limit_and_timeout_bound_the_whole_call(self):
-        for kwargs in ({'retry_limit': 6}, {'timeout': 6}):
-            with self.subTest(kwargs):
-                value, sub, sleeps, _ = self.run_with([result(1, err=DNS)] * 6, KUBECTL + ['get', 'x'], capture_output=True,
-                                                      **kwargs)
+    def test_unmatched_transient_stderr_of_private_commands_is_withheld_not_a_crash(self):
+        for args, err, kwargs in (
+                (KUBECTL + ['get', 'secret', 'x'], 'Unable to connect to the server: net/http: TLS handshake timeout\n', {}),
+                (KUBECTL + ['create', '-f', '-'], 'dial tcp 10.0.0.1:6443: connect: some new cause\n', {'input': 'v'})):
+            with self.subTest(args):
+                value, sub, _, log = self.run_with([result(1, err=err), result(0, 'ok')], args, capture_output=True, **kwargs)
+                self.assertEqual((value.stdout, sub.call_count), ('ok', 2))
+                self.assertIn('(detail withheld)', log)
+        self.assertEqual(install._structural_stderr('dial tcp: lookup a on b:53: Temporary failure in name resolution'),
+                         'cannot reach the API server: dial tcp: lookup a on b:53: Temporary failure in name resolution')
+
+    def test_retry_limit_bounds_retries_and_a_timeout_bounds_only_changes(self):
+        for args, kwargs, expected in ((KUBECTL + ['get', 'x'], {'retry_limit': 6}, (3, [2, 5])),
+                                       (KUBECTL + ['create', '-f', '-'], {'timeout': 6}, (3, [2, 5])),
+                                       (KUBECTL + ['get', 'x'], {'timeout': 6}, (6, list(install.READ_BACKOFF_SECONDS)))):
+            with self.subTest(args=args, kwargs=kwargs):
+                value, sub, sleeps, _ = self.run_with([result(1, err=DNS)] * 6, args, capture_output=True, **kwargs)
                 # clock() stays 0: 2 and 5 fit within 6, 10 does not.
-                self.assertEqual((sub.call_count, sleeps), (3, [2, 5]))
+                self.assertEqual((sub.call_count, sleeps), expected)
 
     def test_stderr_pipe_alone_counts_as_captured(self):
         value, sub, _, _ = self.run_with([result(1, err=DNS), result(0, 'ok')], KUBECTL + ['get', 'x'],

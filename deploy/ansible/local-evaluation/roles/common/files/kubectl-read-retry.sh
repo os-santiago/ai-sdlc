@@ -10,7 +10,8 @@
 # a connection ("dial tcp", no "Error from server") and printed nothing on
 # stdout, where it reports each object it changed. Reads and changes run as a
 # child that receives TERM/INT/HUP sent to the wrapper; every other command
-# (streaming, interactive, port-forward) is exec'd unchanged. Exit codes are
+# (streaming, interactive, port-forward), and every command when /dev/shm is
+# missing, is exec'd unchanged. Exit codes are
 # kubectl's. KUBECTL_READ_RETRY_BACKOFFS overrides the backoffs (tests).
 set -uo pipefail
 kubectl=$1
@@ -38,9 +39,10 @@ if [ "$change" = 1 ]; then
     case "$arg" in -o|-o*|--output|--output=*|--edit|--watch|-w) exec "$kubectl" "$@" ;; esac
   done
 fi
-# Each attempt's stdout and stderr go to a private temp directory
-# (memory-backed when /dev/shm exists), removed on exit.
-work=$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d) || exec "$kubectl" "$@"
+# Each attempt's stdout and stderr go to a private directory in memory
+# (/dev/shm), never on disk: a change's output can hold a token. Without
+# /dev/shm the command runs once, unchanged.
+work=$(mktemp -d -p /dev/shm 2> /dev/null) || exec "$kubectl" "$@"
 trap 'rm -rf "$work"' EXIT
 chmod 700 "$work"
 # Only a command reading "-f -" consumes stdin (a manifest, a Secret for a
@@ -63,22 +65,33 @@ if [ "$reads_stdin" = 1 ]; then
 fi
 # kubectl runs in the background and the wrapper waits for it, so a TERM, INT
 # or HUP sent to the wrapper (an Ansible timeout) reaches kubectl at once.
-pid=''
+pid='' running=0
 forward() {
-  [ -n "$pid" ] && kill -TERM "$pid" 2> /dev/null && wait "$pid" 2> /dev/null
-  exit 143
+  if [ -n "$pid" ]; then
+    kill -TERM "$pid" 2> /dev/null
+    wait "$pid" 2> /dev/null
+  fi
+  if [ "$running" = 1 ]; then
+    # What kubectl printed before it stopped (objects it changed) still
+    # reaches the caller.
+    cat "$work/out" 2> /dev/null
+    cat "$work/err" >&2 2> /dev/null
+  fi
+  exit "$1"
 }
-trap forward TERM INT HUP
+trap 'forward 143' TERM
+trap 'forward 130' INT
+trap 'forward 129' HUP
 attempt() {
   if [ "$reads_stdin" = 1 ]; then
     printf '%s' "$manifest" 2> /dev/null | "$kubectl" "$@" > "$work/out" 2> "$work/err" &
   else
     "$kubectl" "$@" < /dev/null > "$work/out" 2> "$work/err" &
   fi
-  pid=$!
+  pid=$! running=1
   wait "$pid"
   rc=$?
-  pid=''
+  pid='' running=0
   # A sentinel appended after kubectl exits: a write that fails here (a full
   # temp file system) fails the command closed instead of passing on a
   # truncated stdout as success.
@@ -86,7 +99,7 @@ attempt() {
     echo 'kubectl-read-retry: cannot keep the command output' >&2
     exit 1
   fi
-  out=$(cat "$work/out")
+  out=$(cat "$work/out") || { echo 'kubectl-read-retry: cannot read the command output' >&2; exit 1; }
   return "$rc"
 }
 # Some patterns (service unavailable, too many requests) can also describe a
@@ -120,5 +133,9 @@ for backoff in $backoffs ''; do
   fi
   if [ "$change" = 1 ]; then what='the unsent request'; else what='the read'; fi
   echo "transient API error, retrying $what: $(tail -n 1 "$work/err")" >&2
-  sleep "$backoff"
+  # Waited in the background, so a signal during the backoff ends it at once.
+  sleep "$backoff" &
+  pid=$!
+  wait "$pid"
+  pid=''
 done

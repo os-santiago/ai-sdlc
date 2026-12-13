@@ -199,8 +199,10 @@ def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
     for callers that retry themselves). A kubectl command that may change
     state, with stdout and stderr captured, is retried the same way only
     while its request was not sent (unsent; retry_unsent=False turns this
-    off). retry_limit (a clock() value) ends retries earlier, as does the
-    caller's timeout: the whole call, retries included, stays within it."""
+    off). retry_limit (a clock() value) ends retries earlier. An unsent
+    change's retries also start only within the caller's timeout of the
+    first attempt (each attempt keeps the full timeout); reads keep the
+    READ_RETRY_SECONDS budget, which a short per-attempt timeout is not."""
     check = kwargs.pop('check', True)
     retry = kwargs.pop('retry_reads', True)
     retry_unsent = kwargs.pop('retry_unsent', True)
@@ -217,8 +219,8 @@ def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
     stdout_captured = kwargs.get('capture_output') or kwargs.get('stdout') == subprocess.PIPE
     retry_unsent = retry_unsent and captured and stdout_captured and unsent_retry_command(args)
     start = clock()
-    limit = min([start + READ_RETRY_SECONDS] + ([retry_limit] if retry_limit is not None else [])
-                + ([start + kwargs['timeout']] if kwargs.get('timeout') else []))
+    limit = min([start + READ_RETRY_SECONDS] + ([retry_limit] if retry_limit is not None else []))
+    change_limit = min([limit] + ([start + kwargs['timeout']] if kwargs.get('timeout') else []))
     for backoff in READ_BACKOFF_SECONDS + (None,):
         result = subprocess.run(args, check=False, text=True, **kwargs)
         error = (result.stderr or '').lower() if isinstance(result.stderr, str) else ''
@@ -226,11 +228,11 @@ def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
             break
         if retry and any(marker in error for marker in TRANSIENT_READ_ERRORS):
             what = 'the read'
-        elif retry_unsent and unsent(result):
+        elif retry_unsent and unsent(result) and clock() + backoff <= change_limit:
             what = 'the unsent request'
         else:
             break
-        shown = (result.stderr if stderr_safe else _structural_stderr(result.stderr)).strip().splitlines()
+        shown = ((result.stderr if stderr_safe else _structural_stderr(result.stderr)) or '').strip().splitlines()
         print('transient API error, retrying ' + what + ': ' + (shown[-1] if shown else '(detail withheld)'),
               file=sys.stderr, flush=True)
         sleep(backoff)
@@ -256,7 +258,8 @@ _SERVER = re.compile(r'Error from server \((Forbidden|NotFound|AlreadyExists|Con
 # A client-side connection failure names only the API address: kept as the
 # reason ("Unable to connect ...: dial tcp: lookup <host> ...: <cause>").
 _DIAL = re.compile(r'.*?(dial tcp[^"]{0,200}?: (server misbehaving|no such host|i/o timeout|connection refused|'
-                   r'no route to host|network is unreachable|temporary failure in name resolution))')
+                   r'connection timed out|operation timed out|no route to host|network is unreachable|'
+                   r'temporary failure in name resolution))', re.I)
 
 
 def _structural_stderr(stderr):

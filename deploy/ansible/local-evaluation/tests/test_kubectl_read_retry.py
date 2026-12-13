@@ -103,6 +103,17 @@ class KubectlReadRetryTests(unittest.TestCase):
         time.sleep(5)
         self.assertFalse(marker.exists())
 
+    def test_a_signal_during_the_backoff_ends_the_wrapper_at_once(self):
+        environment = dict(os.environ, COUNT=str(self.tmp / 'count'), FAILS='9', KUBECTL_READ_RETRY_BACKOFFS='30')
+        process = subprocess.Popen([str(WRAPPER), str(self.fake), 'get', 'ns'], stdin=subprocess.DEVNULL, env=environment,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1)
+        started = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=10), 130)
+        self.assertLess(time.monotonic() - started, 5)
+        process.communicate()
+
 
 if __name__ == '__main__':
     unittest.main()
