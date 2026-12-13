@@ -300,7 +300,9 @@ spec:
           # keeps no volume and the schema is created only at startup, so a
           # database pod recreated alone (a node reboot) leaves the running
           # application without tables. The API then fails and the kubelet
-          # restarts the application, which recreates them (#1256).
+          # restarts the application, which recreates them (#1256). The path is
+          # the role's smoke path: changing a module's API smoke path requires
+          # re-running the role.
           livenessProbe:
             httpGet:
               path: {{ m.smoke }}
