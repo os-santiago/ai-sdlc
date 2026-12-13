@@ -4499,6 +4499,28 @@ class TransientReadRetryTests(unittest.TestCase):
         self.assertLess(sum(sleeps) + 30 * len(sleeps), up.READ_RETRY_SECONDS + 30)
         self.assertLess(len(calls), up.READ_ATTEMPTS)
 
+    def test_reads_inside_a_wait_stop_retrying_at_its_deadline(self):
+        now = [0]
+        cluster, calls, sleeps = self.cluster([(1, '', 'lookup api: server misbehaving\n')], clock=lambda: now[0])
+        cluster.sleep = lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s))
+
+        def check():
+            try:
+                cluster.get('runtimeclasses', 'kata')
+            except ValueError as error:
+                return False, str(error)
+            return True, 'ok'
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'Timed out after 30 s'):
+            cluster.wait('kata', 30, check)
+        self.assertLessEqual(now[0], 30 + up.POLL_SECONDS, 'reads never retry past the wait deadline')
+        self.assertEqual(cluster.deadlines, [], 'the deadline is released')
+
+    def test_identity_names_the_last_error(self):
+        cluster, _, _ = self.cluster([(1, '', 'lookup api: server misbehaving\n')] * 5
+                                     + [(1, '', 'dial tcp: connect: connection refused\n')])
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'cluster identity.*connection refused'):
+            cluster.identity()
+
     def test_list_reads_retry(self):
         cluster, calls, _ = self.cluster([(1, '', 'Unable to connect to the server: EOF\n'),
                                           (0, json.dumps({'items': [{'kind': 'Node'}]}), '')])

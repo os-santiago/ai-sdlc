@@ -127,7 +127,8 @@ CLUSTER_SCOPED_KINDS = ('validatingadmissionpolicies.admissionregistration.k8s.i
                         'clusterrolebindings.rbac.authorization.k8s.io', 'runtimeclasses.node.k8s.io')
 POLL_SECONDS = 10
 # Every kubectl request is bounded, so each wait stays within its timeout
-# (plus at most one read's transient-retry budget, READ_RETRY_SECONDS).
+# (plus at most one request: a read inside a wait stops retrying at its
+# deadline).
 REQUEST_TIMEOUT = '30s'
 # Reads (get, the cluster identity) retry these kubectl errors: a host
 # resolver or network blip, or an API server briefly unavailable. Reads have
@@ -1626,6 +1627,9 @@ class Cluster:
 
     def __init__(self, config, binaries, runner=install.run, sleep=time.sleep, clock=time.monotonic):
         self.config, self.run, self.sleep, self.clock, self.binaries = config, runner, sleep, clock, binaries
+        # Deadlines of the waits in progress: a read inside a wait never
+        # retries past the wait's deadline.
+        self.deadlines = []
         self.kubectl = [binaries['kubectl'], '--kubeconfig', config['kubeconfig'], '--context', config['context'],
                         '--request-timeout', REQUEST_TIMEOUT]
         self.helm = [binaries.get('helm', 'helm'), '--kubeconfig', config['kubeconfig'], '--kube-context', config['context']]
@@ -1658,14 +1662,15 @@ class Cluster:
     def read(self, command, **options):
         """Run a side-effect-free kubectl or helm command, retrying a
         transient connectivity error (TRANSIENT_READ_ERRORS) with backoff
-        within READ_RETRY_SECONDS; the last result is returned either way.
-        Usable as a runner (read_runner) for reads made by other modules."""
-        started = self.clock()
+        within READ_RETRY_SECONDS, and inside a wait never past its
+        deadline; the last result is returned either way. Usable as a runner
+        (read_runner) for reads made by other modules."""
+        limit = min([self.clock() + READ_RETRY_SECONDS] + self.deadlines)
         for attempt in range(READ_ATTEMPTS):
             result = self.run(command, capture_output=True, check=False, **options)
             error = (result.stderr or '').lower()
             if (result.returncode == 0 or attempt == READ_ATTEMPTS - 1
-                    or self.clock() - started + READ_BACKOFF_SECONDS[attempt] > READ_RETRY_SECONDS
+                    or self.clock() + READ_BACKOFF_SECONDS[attempt] > limit
                     or not any(marker in error for marker in TRANSIENT_READ_ERRORS)):
                 return result
             print('transient API error, retrying the read: ' + (result.stderr or '').strip().splitlines()[-1],
@@ -1688,17 +1693,25 @@ class Cluster:
     def wait(self, what, seconds, check):
         """check() returns (done, detail); raises with the last detail on timeout."""
         deadline = self.clock() + seconds
-        while True:
-            done, detail = check()
-            if done:
-                return detail
-            if self.clock() >= deadline:
-                raise ValueError('Timed out after %d s waiting for %s (last state: %s)' % (seconds, what, detail))
-            self.sleep(POLL_SECONDS)
+        self.deadlines.append(deadline)
+        try:
+            while True:
+                done, detail = check()
+                if done:
+                    return detail
+                if self.clock() >= deadline:
+                    raise ValueError('Timed out after %d s waiting for %s (last state: %s)' % (seconds, what, detail))
+                self.sleep(POLL_SECONDS)
+        finally:
+            self.deadlines.pop()
 
     def identity(self):
         result = self.read(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'])
-        uid = (result.stdout or '').strip() if result.returncode == 0 else ''
+        if result.returncode != 0:
+            error = (result.stderr or '').strip()
+            raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context (kubectl exit '
+                             '%d): %s' % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
+        uid = (result.stdout or '').strip()
         if not uid:
             raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context')
         groups = self.read(self.kubectl + ['api-versions'])
