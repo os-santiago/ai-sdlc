@@ -1374,7 +1374,7 @@ def oc_command(kubeconfig=None, context=None):
 # token's groups. When a selected --admin-group Group lists the user, the
 # preflight retries this long, this often, until this many consecutive
 # reviews show an administrator group (a stale instance can answer next).
-ADMIN_IDENTITY_RETRY_SECONDS = 120
+ADMIN_IDENTITY_RETRY_SECONDS = 600  # as openshift up's wait (#1246)
 ADMIN_IDENTITY_POLL_SECONDS = 5
 ADMIN_IDENTITY_CONFIRMATIONS = 3
 
