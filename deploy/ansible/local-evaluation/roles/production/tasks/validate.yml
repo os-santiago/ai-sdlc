@@ -1,0 +1,95 @@
+---
+# The production inputs and the paths derived from them: shared by the whole
+# role (main.yml) and by the base image seed that ./install.sh openshift up
+# runs before the installer (seed.yml, production-seed.yml).
+- name: Validate the production inputs
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_production_namespace is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - ai_sdlc_production_registry_namespace is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - ai_sdlc_production_registry_host == 'registry.' + ai_sdlc_production_registry_namespace + '.svc.cluster.local'
+      - ai_sdlc_production_registry_cluster_ip is match('^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$')
+      - ai_sdlc_production_registry_image is match('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$')
+      - ai_sdlc_production_postgres_image is match('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$')
+      - ai_sdlc_production_base_from is match('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$')
+      - ai_sdlc_production_base_repository is match('^[a-z0-9]+([._-][a-z0-9]+)*$')
+      - ai_sdlc_production_registry_user is match('^[a-z0-9][a-z0-9-]{0,31}$')
+      - ai_sdlc_production_repository is match('^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$')
+      - ai_sdlc_production_revision == '' or ai_sdlc_production_revision is match('^[0-9a-f]{40}$')
+      - ai_sdlc_production_modules | length > 0
+      - ai_sdlc_production_modules | map(attribute='name') | unique | length == ai_sdlc_production_modules | length
+      - ai_sdlc_production_exposure in ['nodeport', 'route']
+      - >-
+        ai_sdlc_production_exposure == 'route'
+        or ai_sdlc_production_modules | map(attribute='node_port') | unique | length == ai_sdlc_production_modules | length
+      - >-
+        ai_sdlc_production_apps_domain == ''
+        or ai_sdlc_production_apps_domain is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+$')
+      - ai_sdlc_production_apps_domain | length <= 200
+      - ai_sdlc_production_route_ca_file == '' or ai_sdlc_production_route_ca_file is match('^/')
+      - ai_sdlc_production_controller_namespace is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - ai_sdlc_production_platform in ['kind', 'openshift']
+      - ai_sdlc_production_platform == 'kind' or ai_sdlc_production_exposure == 'route'
+      - ai_sdlc_production_openshift_postgres_image is match('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$')
+      - >-
+        ai_sdlc_production_image_registry_endpoint == ''
+        or ai_sdlc_production_image_registry_endpoint is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[0-9]{1,5})?$')
+      - ai_sdlc_production_runtime_class == '' or ai_sdlc_production_runtime_class is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - ai_sdlc_production_project_manifest == '' or ai_sdlc_production_project_manifest is match('^/')
+      - ai_sdlc_production_pusher_token_wait_seconds | string is match('^[0-9]{1,3}$')
+      - ai_sdlc_production_pusher_token_wait_seconds | int <= 600
+      - >-
+        ai_sdlc_production_base_pusher
+        is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?/[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - >-
+        ai_sdlc_production_base_known_digest == ''
+        or ai_sdlc_production_base_known_digest is match('^sha256:[0-9a-f]{64}$')
+      - >-
+        ai_sdlc_production_base_keep_digest == ''
+        or ai_sdlc_production_base_keep_digest is match('^sha256:[0-9a-f]{64}$')
+    fail_msg: >-
+      Invalid production inputs: lowercase namespaces, the registry host registry.<namespace>.svc.cluster.local,
+      an IPv4 cluster IP, images pinned by digest, owner/name, a full revision (or empty), distinct modules,
+      the exposure nodeport or route, a DNS apps domain (or empty) and an absolute CA file path (or empty);
+      the platform kind or openshift (openshift: exposure route, a DNS registry endpoint, a RuntimeClass name
+      and an absolute project manifest path, each or empty; a pusher token wait of 0 to 600 seconds;
+      the base pusher as namespace/serviceaccount and known and kept base digests sha256:<64 hex> or empty).
+    quiet: true
+
+- name: Validate the modules
+  ansible.builtin.assert:
+    that:
+      - item.name is match('^[a-z0-9]+([._-][a-z0-9]+)*$')
+      - item.database_service is match('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - item.database is match('^[a-z_][a-z0-9_]{0,62}$')
+      - item.database_user is match('^[a-z_][a-z0-9_]{0,62}$')
+      - item.datasource in ['jdbc', 'reactive']
+      - item.port | int > 0 and item.port | int < 65536
+      - ai_sdlc_production_exposure == 'route' or (item.node_port | default(0) | int >= 30000 and item.node_port | default(0) | int <= 32767)
+      - ai_sdlc_production_exposure != 'route' or (item.name ~ '-' ~ ai_sdlc_production_namespace) | length <= 63
+      - >-
+        ai_sdlc_production_exposure != 'route' or ai_sdlc_production_apps_domain == ''
+        or (item.name ~ '-' ~ ai_sdlc_production_namespace ~ '.' ~ ai_sdlc_production_apps_domain) | length <= 253
+      - item.smoke is match('^/[A-Za-z0-9/_.-]*$')
+    fail_msg: >-
+      Invalid production module {{ item.name | default('?') }}: name, database names, datasource (jdbc or reactive),
+      port, NodePort (30000-32767, nodeport exposure), smoke path, or (route exposure)
+      name and namespace longer than one DNS label or a Route host over 253 characters.
+    quiet: true
+  loop: "{{ ai_sdlc_production_modules }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+# The image prefix every module image and the base carry: the zot Service
+# name on kind, the production namespace's integrated registry repositories
+# on OpenShift.
+- name: Derive the production paths and names
+  ansible.builtin.set_fact:
+    ai_sdlc_production_state_dir: "{{ ai_sdlc_state_dir }}/production"
+    ai_sdlc_production_node_name: "{{ ai_sdlc_production_node or ai_sdlc_cluster + '-control-plane' }}"
+    ai_sdlc_production_registry_address: >-
+      {{ ai_sdlc_production_registry_cluster_ip + ':5000' if ai_sdlc_production_platform == 'kind'
+         else 'image-registry.openshift-image-registry.svc:5000' }}
+    ai_sdlc_production_image_registry: >-
+      {{ ai_sdlc_production_registry_host + ':5000' if ai_sdlc_production_platform == 'kind'
+         else 'image-registry.openshift-image-registry.svc:5000/' + ai_sdlc_production_namespace }}

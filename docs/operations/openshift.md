@@ -21,6 +21,10 @@ cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, reposito
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it
 would delete and stop, and `--forget-state` for a cluster that is already gone.
+Helm leaves the chart's namespaces to `down`, which deletes them after the
+release (#1262). An installation last upgraded before that change lacks this
+in its stored release: its first `down` can stop at a forbidden RoleBinding in
+`ai-sdlc-verifiers`. Run `up` once first, or run `down` again.
 
 The example selects `install.images: auto`, the verified signed image lock of
 your checkout's commit ([automatic image lock](../installation.md#automatic-image-lock)).
@@ -65,7 +69,9 @@ Three optional blocks complete the file:
 - `production` selects how the production role exposes each module
   ([production routes](#production-routes)): `exposure` is `route` (the
   example) or `nodeport`, and `appsDomain` (route only) sets the hosts. With
-  `bootstrap`, up also runs that role on OpenShift after the installer
+  `bootstrap`, up seeds the runtime base image before the installer, installs
+  the project manifest variant that names it on the same run, and runs that
+  role on OpenShift after the installer: one up, no second up and no down
   ([production bootstrap](#production-bootstrap)). Otherwise the
   installer does not run that role, so up prints its variables
   (`ai_sdlc_production_exposure`, `ai_sdlc_production_apps_domain`,
@@ -75,7 +81,11 @@ Three optional blocks complete the file:
   admitted, if that Route has the role's shape
   ([flow console route](#flow-console-route)). With several module Routes
   it requires `linkModule` and otherwise links nothing. On the first up,
-  before the role has run, no Route exists yet: up reports that and links
+  before the role has run, no Route exists yet. With `bootstrap`,
+  `appsDomain` and a deterministic module (`linkModule`, or the project
+  manifest's only delivery module), up predicts the link instead
+  ([production link on the first up](#production-link-on-the-first-up)), so
+  the first up links production. Otherwise up reports that and links
   nothing, so rerun up after the role.
 - `storage` passes `--storage-class` and `--shared-storage-class`
   ([storage.md](storage.md)). Set them at the first install: claims cannot
@@ -110,7 +120,10 @@ changed, restarts Caddy, and checks from every node that `/v1/models`
 answers 401 and not 403. After a successful install it removes the host
 address again, best effort: a failure there is a warning, not a failed up.
 `status` reports `model-bridge-egress-drift` when node addresses changed,
-for example after a cluster restart. This needs root on the installer host
+for example after a cluster restart, and
+`./install.sh openshift bridge-sync --config FILE` corrects it by running
+only that step (an optional timer can run it every 15 minutes,
+[bridge-sync](remote-model-bridge.md#keep-it-matched-bridge-sync)). This needs root on the installer host
 and a cluster without an `EgressIP`. Where an `EgressIP` is available, it
 remains the stable choice
 ([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).
@@ -489,6 +502,27 @@ openshift up` applies the same alignment in its bootstrap tier, as the
 administrator, right after it creates the namespaces (`verifierMCS` in the
 prerequisites report). The installer then finds the levels aligned and
 changes nothing; its guard policy would deny it the change.
+
+The bootstrap tier also creates `ai-sdlc-ci` and `ai-sdlc-vuln-intake` with
+the Pod Security labels of the Namespace the installer later applies
+server-side (`enforce`, `enforce-version`, `warn`, `audit`: restricted /
+latest), as it already did for production. Created without them, OpenShift's
+Pod Security label synchronizer takes `warn` and `audit` first, and the
+installer's non-forced server-side apply fails with a field-manager conflict
+(#1251). When one of these three namespaces already exists with other Pod
+Security values, up sets those keys as the administrator (reported as `pod
+security labels aligned`); its other labels stay as they are. Right before
+the change up re-reads the namespace; the patch tests its UID and that fresh
+`resourceVersion`, so a namespace deleted and recreated meanwhile is not
+changed. A namespace labelled `security.openshift.io/scc.podSecurityLabelSync=true`
+(forced synchronization, which rewrites `warn` and `audit` over any manager)
+is refused with that remedy instead. Production is
+not the installation's: there up takes over only `warn` and `audit`, and an
+`enforce` level someone set is left alone (the installer's apply then
+refuses it with a conflict, as before). With `installerIdentity.mode:
+kubeconfig` up prepares no namespaces, so a pre-existing production
+namespace without these labels must be labelled by its owner first. The
+chart's namespaces set only `enforce`, which the synchronizer never manages.
 
 Other fixes were considered and not chosen, because each needs more privilege:
 
@@ -1219,7 +1253,7 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   identity (`kubectl auth whoami`). It refuses, naming the remedy, unless
   one of the identity's groups is exempt. When a `--admin-group` Group
   exists and lists the user but the review does not show it yet (the API
-  server's group cache, #1195), `local` retries the review for up to 120
+  server's group cache, #1195), `local` retries the review for up to 600
   seconds, every 5 seconds, until three consecutive reviews show it,
   before it refuses:
 
@@ -1237,12 +1271,19 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   - **Create.** Right before the installer, up creates the Group with the
     installing user and any `admins.users`. The Group is labelled and
     annotated as up-owned, like up's other objects.
-  - **Wait.** Up then waits up to 120 seconds until three consecutive
+  - **Wait.** Up then waits up to 600 seconds until three consecutive
     `kubectl auth whoami` reviews, with the kubeconfig and context it
     passes to the installer, report the membership. Each kube-apiserver
     caches a token's groups, so one review that shows the Group does not
     prove the next request sees it (#1195). The wait runs on every up,
     whether the Group was created, gained members, or was already there.
+    On a fresh three-node control plane the last instance can need more
+    than two minutes to refresh. If the wait times out after some reviews
+    already showed the Group, the message says so (rerun up). When no
+    review has shown it after 180 seconds, up stops early and points at
+    external OIDC and `admins.group`. A review that fails outright keeps its
+    own message. The installer's own preflight review
+    (`./install.sh local`, kubeconfig identity) waits the same 600 seconds.
   - **Rerun.** Up adds missing members to the Group it owns with a JSON
     patch. The patch carries a `test` of the `resourceVersion` it re-read
     just before, so a concurrent change fails the patch instead of being
@@ -1747,7 +1788,8 @@ With `ai_sdlc_production_exposure: route`:
   installer derives the link only on kind, from the NodePort, and warns
   `production-url-not-kind` otherwise. `./install.sh openshift up` with
   `production.exposure: route` derives it from the admitted Route
-  ([quick start](#quick-start-one-command)).
+  ([quick start](#quick-start-one-command)), or predicts it on the first
+  up ([production link on the first up](#production-link-on-the-first-up)).
 
 The default, `nodeport`, renders the module manifests byte for byte as
 before.
@@ -1836,9 +1878,11 @@ production namespace, and its token Secret. The role checks, in order:
   `--project-manifest` (`install.projectManifest`), so the delivery station
   builds on the seeded base. Changing the manifest changes its digest, which
   the policy binds, so this is a reinstall. The source may be that file
-  itself, as after following up's next step. The role then updates it in
-  place, and only when the seeded digest changed. A source that is not
-  already a variant (another `delivery.registry`) is never overwritten.
+  itself. The role then updates it in place, and only when the seeded digest
+  changed. A source that is not already a variant (another
+  `delivery.registry`) is never overwritten. `./install.sh openshift up`
+  does not use this step: it writes the variant itself, outside the state
+  directory, before the installer (below).
 - **Bootstrap images.** One `ai-sdlc-maven-image` run per module, with
   `tools/tekton_ci_run.py maven-image --platform openshift
   --delivery-registry internal`, the seeded base and
@@ -1873,30 +1917,133 @@ production namespace, and its token Secret. The role checks, in order:
 - **Not used.** No zot registry, push credential, containerd mapping,
   production node or `crictl` pull.
 
-`./install.sh openshift up` runs the role after the installer when the file
-sets `production.bootstrap` (an object, possibly empty). This requires
+### Production bootstrap with openshift up
+
+`./install.sh openshift up` bootstraps production when the file sets
+`production.bootstrap` (an object, possibly empty). This requires
 `production.exposure: route`, `install.tektonCI`, `install.delivery` and
 `install.deliveryRegistry.mode: internal`. The optional fields are
-`imageRegistryEndpoint`, `routeCAFile` (a path, resolved against the file)
-and `revision` (the source commit). up passes the role the configuration's
-cluster, exposure, apps domain, namespace, runtime class and
-`install.projectManifest`. It needs `ansible-playbook` on PATH, from
-`deploy/ansible/local-evaluation/requirements.txt`. When the manifest
-variant differs from `install.projectManifest`, the summary says to point
-`install.projectManifest` at the variant and rerun up. On the first
-install, the manifest's `baseImage` must already name the integrated
-registry; any digest is accepted. `--plan` lists the role run after the
-installer.
+`imageRegistryEndpoint`, `routeCAFile` (a path, resolved against the file),
+`revision` (the source commit) and `manifestOutput` (below). It needs
+`ansible-playbook` on PATH, from
+`deploy/ansible/local-evaluation/requirements.txt`.
+
+A first install is one `up` (#1210). The installer binds the project
+manifest's digest into the installed authority, so the manifest it installs
+must already name the seeded base image. up therefore splits the role:
+
+1. **Validation.** The installer's offline plan reads a temporary variant of
+   `install.projectManifest`. It names the integrated registry and the digest
+   that the existing variant names, or a placeholder digest before the first
+   seed. `install.projectManifest` can therefore stay the kind manifest
+   (zot registry, node ports).
+2. **Bootstrap tier**, as the configured administrator, as before. With the
+   installer service account this tier also creates the production
+   namespace. With `installerIdentity.mode: kubeconfig`, up applies that
+   namespace server-side when it is absent, exactly as the installer would.
+3. **Base image seed**, still as the administrator, before the installer
+   (`deploy/ansible/local-evaluation/production-seed.yml`, which runs only
+   the role's base image step, `roles/production/tasks/seed.yml`). The
+   chart's delivery pusher does not exist yet, so up uses a dedicated push
+   identity:
+   - up creates ServiceAccount `ai-sdlc-base-seeder` in the production
+     namespace and a RoleBinding there to ClusterRole `system:image-builder`.
+     That role allows pushing and pulling that namespace's image streams and
+     nothing else. Both carry up's ownership markers. An existing object of
+     that name that up did not create is refused.
+   - up waits until `kubectl auth can-i update
+     imagestreams.image.openshift.io --subresource layers --as
+     system:serviceaccount:<production>:ai-sdlc-base-seeder` answers yes,
+     three consecutive times after a create.
+   - The seed then runs with the administrator kubeconfig and context. The
+     installer has written neither its state kubeconfig nor its ownership
+     record yet, so the seed checks the live kube-system UID against the one
+     up read. The script requests a 10-minute token for the seeder
+     (TokenRequest) and passes it to `skopeo login` on standard input only,
+     as described above.
+   - Right after the seed, whether it succeeded or not, up deletes the
+     RoleBinding and the ServiceAccount, which also revokes the token. A
+     killed run can leave them behind. The next up reuses them, and `down`
+     deletes them.
+
+   Least privilege, compared with the alternatives: the installer service
+   account holds `bind` on `system:image-builder` but no registry rights of
+   its own, and pushing as the installer would give it standing push rights
+   to production images. The chart's pusher cannot be created before Helm
+   owns it.
+4. **Variant.** up writes the variant of `install.projectManifest` that names
+   the seeded base (`tools/openshift_production_manifest.py`) to
+   `production.bootstrap.manifestOutput`. By default this is `<file
+   stem>.project-manifest.openshift.json` beside the configuration file, for
+   example `ocp.project-manifest.openshift.json` for `ocp.json`. A relative
+   path resolves against the file. up refuses a `manifestOutput` or an
+   `install.projectManifest` inside the state directory
+   (`~/.local/state/ai-sdlc/<cluster>`), which `down` deletes. The
+   configuration never names a file there, and the operator never edits it
+   after up. Before any change, up also refuses a `manifestOutput` that is a
+   symbolic link, a directory, in a missing directory, the configuration
+   file, the kubeconfig or another file the configuration names, or an
+   existing file that is not already a variant of the integrated registry.
+   `down` and `status` skip these checks. The default file lands beside the
+   configuration (for `cp examples/openshift-beta.json ocp.json` at the
+   checkout root, `ocp.project-manifest.openshift.json` there); `.gitignore`
+   ignores `*.project-manifest.openshift.json`.
+5. **Installer**, with `--project-manifest` set to that variant, so the
+   first install already binds the seeded digest.
+6. **Production role** (`production.yml`) after the installer, with the
+   installer identity: the pusher checks, the base step (which keeps the
+   digest the installer just bound, checked by digest, and never rebuilds),
+   the bootstrap images, the modules, the Routes and the smoke checks.
+
+Reruns are idempotent. The seed copies nothing while the registry serves the
+recorded digest under the base tag (`<state>/production/base-image.json`).
+Without that record, for example after `down` removed the state directory,
+it tries the digest that the variant names in the same way. `down` keeps the
+production namespace, its images and the variant, so the next up reuses the
+same digest. The variant is rewritten only when its content changes, so
+an unchanged digest installs the same manifest. The script requests the
+seeder's token only when it uses the registry: for the served-digest check
+and again after the build, right before the copy, so a slow first build
+cannot outlive the 10-minute token.
+
+While an installation exists, the installed authority binds the base the
+variant names, so up keeps that digest (`ai_sdlc_production_base_keep_digest`
+for the seed and for the role after the installer). The registry must still
+serve it, looked up by digest rather than by tag. Nothing is built or copied, and the
+variant stays unchanged. If the current `Containerfile.base.j2` or base image
+pin would build another base (its tag does not serve the kept digest), up
+warns that the base is stale. If the registry no longer serves the kept
+digest, up stops before the installer. Rotating the base is the explicit
+reinstall: `./install.sh openshift down`, then up, which seeds the current
+Containerfile because no installation binds a base any more. `--plan` lists the seed as step
+`production-seed` before the installer, with the push identity
+(`identities.baseImagePush`) and the variant the installer installs, then
+the role run after the installer.
+
+Migrating from the earlier two-step flow (#1165): point
+`install.projectManifest` back at the source manifest, or at a variant
+outside the state directory. A variant is its own source and converges. An
+existing installation that was installed with the source manifest (the
+placeholder base, before the operator switched to the variant) binds that
+manifest, not the variant up now writes, so it needs one
+`./install.sh openshift down`, then up; the installer refuses it otherwise
+(`Installed authority binds a different project manifest`).
 
 **State: unit-tested only.** The playbook guard tests
 (`tests/test_playbook_guards.py`) run the OpenShift mode against stub
 kubectl, podman and skopeo. They check the seeded digest, that the token is
 never printed, the rendered pods without fixed identities, the Route, the
 manifest variant, the idempotent rerun and the refusals before any change.
+They also run `production-seed.yml` as up does before the installer: the
+administrator context, the seeder's token only on `skopeo login`'s standard
+input, no re-copy with the record or the known digest, and its refusals.
 They also check that the kind render is unchanged.
 `tools/test_openshift_production_manifest_install.py`,
 `tools/test_tekton_ci_pipeline.py` and `tools/test_openshift_up_install.py`
-cover the tools. Nothing here has run against a live OpenShift cluster. In
+cover the tools; the last checks the one-up order (validation, seed as the
+seeder, installer with the variant, role), the seeder's removal, idempotent
+reruns, the refused digest change and that `down` keeps the variant.
+Nothing here has run against a live OpenShift cluster. In
 particular, the postgres image under `restricted-v2` with a read-only root
 filesystem, the port-forward push to the integrated registry, the
 TokenRequest permission and the image pipeline's push on the beta cluster
@@ -2048,6 +2195,33 @@ the same name, labelled `app.kubernetes.io/part-of: ai-sdlc`, and, with
 Routes, including malformed ones, are listed under `skipped` with a reason
 and never stop up or status. With several module Routes, set
 `production.linkModule`; up does not choose one by name.
+
+### Production link on the first up
+
+On a first up with `production.bootstrap`, the installer runs before the
+production role has created the module Routes, so there is no admitted
+Route to link yet (#1217). When the host is deterministic, up predicts it
+before the installer instead. That is the case with `production.exposure:
+route`, `production.appsDomain`, and a module: `production.linkModule`, or
+the project manifest's only delivery module. The link is then
+`https://<module>-<install.environment>.<appsDomain>/`, the host the role's
+`module.yaml.j2` renders and the shape check above enforces. The order is
+unchanged:
+
+1. `install.productionUrl`, when set;
+2. an admitted production Route, chosen as before: `linkModule`'s, or the
+   only one (even of another module); with several, the predicted module's;
+3. the predicted Route, reported as `consoleLink.source: predicted`.
+
+After the production role, in the same up, the report confirms that an
+admitted Route of the role's shape serves that host (`consoleLink.confirmed`).
+If none does (the Route is absent, not admitted by a router yet, or skipped
+for its shape), up adds a warning that names the Route; the console keeps
+the link, which starts to work once the Route serves it. Without an apps
+domain, with several modules and no `linkModule`, or without
+`production.bootstrap`, nothing is predicted and the behaviour is as before.
+`--plan` shows the predicted `--production-url` on the installer step and in
+`production.consoleLink`.
 
 Validation so far: chart renders and their unit tests
 (`tools/test_helm.py`: Route, TLS, proxy and access review, NetworkPolicy,
