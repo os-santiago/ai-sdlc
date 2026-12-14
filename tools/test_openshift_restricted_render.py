@@ -125,6 +125,23 @@ def deployment(pod, name='app', namespace='ai-sdlc-runtime'):
 
 
 class RestrictedRenderTests(unittest.TestCase):
+    def test_openshift_chart_namespaces_are_left_to_down(self):
+        """#1262: Helm deleting a namespace mid-uninstall removes the
+        installer's RoleBinding inside, and Helm's own deletion of the rest
+        is then forbidden; on OpenShift down deletes them after the release."""
+        import openshift_installer_identity as identity
+        docs = chart_scenarios()['chart (broad)']
+        namespaces = {d['metadata']['name']: d['metadata'] for d in docs if d['kind'] == 'Namespace'}
+        self.assertEqual(set(identity.HELM_NAMESPACES) - set(namespaces), set())
+        for name in identity.HELM_NAMESPACES:
+            self.assertEqual((namespaces[name].get('annotations') or {}).get('helm.sh/resource-policy'), 'keep', name)
+        kind = test_release_helm.ReleaseChartTests().values()
+        kind.update({'dependencyProxy': {'enabled': True}})
+        for doc in render_chart(kind):
+            if doc['kind'] == 'Namespace' and doc['metadata']['name'] in ('ai-sdlc-executors', 'ai-sdlc-verifiers',
+                                                                          'ai-sdlc-dependencies'):
+                self.assertNotIn('annotations', doc['metadata'], doc['metadata']['name'])
+
     def test_the_console_route_scenario_covers_the_oauth_proxy_sidecar(self):
         docs = chart_scenarios()['chart (console route)']
         console = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == 'ai-sdlc-flow-console')

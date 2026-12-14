@@ -4,6 +4,38 @@ import secrets
 import subprocess
 import time
 
+# A host resolver or network blip while the probe talks to the API (#1245).
+# Its commands are idempotent (apply, delete --ignore-not-found, wait, get)
+# and retry these errors with backoff within RETRY_SECONDS; the namespace
+# create, and the client's exec, retry only when nothing reached the server.
+BACKOFF_SECONDS = (2, 5, 10, 20, 30)
+RETRY_SECONDS = 90
+IDEMPOTENT = {'apply', 'delete', 'wait', 'get'}
+
+
+def transient(result):
+    import install
+    stderr = getattr(result, 'stderr', None)
+    error = stderr.lower() if isinstance(stderr, str) else ''
+    return any(marker in error for marker in install.TRANSIENT_READ_ERRORS)
+
+
+def unsent(result):
+    import install
+    return install.unsent(subprocess.CompletedProcess([], result.returncode, getattr(result, 'stdout', None),
+                                                      getattr(result, 'stderr', None)))
+
+
+def completed(code, out, err):
+    return subprocess.CompletedProcess([], code, out, err)
+
+
+def detail(result):
+    """The reason of a failed probe command: its last stderr line, bounded.
+    The probe's manifests and output hold no Secret data."""
+    lines = [line.strip() for line in (getattr(result, 'stderr', None) or '').splitlines() if line.strip()]
+    return (lines[-1][:300] if lines else 'exit %d' % result.returncode)
+
 
 def connection_result(result):
     if (result.returncode, result.stdout.strip()) not in ((0, 'probe:allowed'), (3, 'probe:denied')):
@@ -55,7 +87,8 @@ def policy(namespace, name, selector, direction, rules):
                      'policyTypes': [direction], direction.lower(): rules}}
 
 
-def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namespace=None):
+def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namespace=None, sleep=time.sleep,
+           clock=time.monotonic):
     """placement (nodeSelector and tolerations) runs the probe pods on
     chosen nodes, for example the workers of a multi-node kind cluster.
     ready_seconds bounds the wait for the probe pods, which on a fresh node
@@ -71,12 +104,30 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
     namespace = namespace or 'ai-sdlc-netcheck-' + secrets.token_hex(6)
     uid = None
 
+    def retried(command, retryable, gone_is_done=False, **options):
+        limit = clock() + RETRY_SECONDS
+        for attempt, backoff in enumerate(BACKOFF_SECONDS + (None,)):
+            result = runner(command, **options)
+            # A delete whose response was lost may have succeeded: NotFound
+            # on its retry means done.
+            if (gone_is_done and attempt and result.returncode
+                    and 'Error from server (NotFound)' in (getattr(result, 'stderr', None) or '')):
+                return completed(0, '', '')
+            if (result.returncode == 0 or backoff is None or clock() + backoff > limit
+                    or not retryable(result)):
+                return result
+            sleep(backoff)
+        return result
+
     def call(args, value=None):
-        result = runner([str(v) for v in kubectl] + args, text=True,
-                                input=json.dumps(value) if value is not None else None,
-                                capture_output=True, timeout=max(100, ready_seconds + 10))
+        verb = next((a for a in args if not a.startswith('-') and a != namespace), '')
+        retryable = (transient if verb in IDEMPOTENT
+                     else unsent if verb == 'create' else (lambda result: False))
+        result = retried([str(v) for v in kubectl] + args, retryable, gone_is_done=verb == 'delete', text=True,
+                         input=json.dumps(value) if value is not None else None,
+                         capture_output=True, timeout=max(100, ready_seconds + 10))
         if result.returncode:
-            raise ValueError('Network-policy conformance command failed')
+            raise ValueError('Network-policy conformance command failed: kubectl ' + verb + ' (' + detail(result) + ')')
         return result.stdout
 
     def apply(value):
@@ -87,8 +138,10 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
                 "const q=require('http').get({host:process.argv[1],port:8080,path:'/',timeout:1500},"
                 "r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>end(b==='network-probe'?0:2,'probe:allowed'))});"
                 "q.on('timeout',()=>end(3,'probe:denied'));q.on('error',()=>end(3,'probe:denied'));")
-        result = runner([str(v) for v in kubectl] + ['-n', namespace, 'exec', 'client', '--',
-                                'node', '-e', code, target], capture_output=True, text=True, timeout=15)
+        # An exec that could not reach the API ran nothing: retried.
+        result = retried([str(v) for v in kubectl] + ['-n', namespace, 'exec', 'client', '--', 'node', '-e', code, target],
+                         unsent,
+                         capture_output=True, text=True, timeout=15)
         # Only the probe's own connection failure proves denial. An exec/API
         # failure or a dead client must never be mistaken for network isolation.
         return connection_result(result)
@@ -99,7 +152,7 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
             successes = successes + 1 if connected(target) == allowed else 0
             if successes == 2:
                 return
-            time.sleep(1)
+            sleep(1)
         raise ValueError('Network policy is not enforcing the expected connectivity')
 
     def remove_own():

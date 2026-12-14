@@ -20,6 +20,12 @@ func TestClassifySettledObservations(t *testing.T) {
 		{publication.EffectTree, publication.ObservedAbsent, NotSent},
 		{publication.EffectCommit, publication.ObservedDifferent, Mismatch},
 		{publication.EffectPullRequest, publication.ObservedExact, Completed},
+		// Issue #1265: the planned pull request on a moved base is known.
+		{publication.EffectPullRequest, publication.ObservedBaseMoved, BaseMoved},
+		{publication.EffectPullRequest, publication.ObservedDifferent, Mismatch},
+		{publication.EffectBranch, publication.ObservedBaseMoved, Unavailable},
+		{publication.EffectCommit, publication.ObservedBaseMoved, Unavailable},
+		{publication.EffectRepublish, publication.ObservedBaseMoved, Unavailable},
 		{publication.EffectRepublish, "unknown", Unavailable},
 	} {
 		if got := Classify(c.kind, c.state); got != c.want {
