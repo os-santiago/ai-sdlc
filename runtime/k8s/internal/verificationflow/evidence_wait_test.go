@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
@@ -172,42 +171,47 @@ func TestRunWithMailboxFenceWaitsForFreshEvidence(t *testing.T) {
 	}
 }
 
-// A runner waits repositorytests.ReadySeconds for its import marker. An
-// evidence wait before the import ends by importFenceLimit, so at least
-// importTransferReserve of that wait (plus the claim reserve) is left for the
-// import, even when the claim would allow a longer wait.
-func TestImportFenceWaitEndsWithinTheRunnersMarkerWait(t *testing.T) {
-	readySince := time.Now()
-	limit := importFenceLimit(readySince)
-	runnerEnd := readySince.Add(time.Duration(repositorytests.ReadySeconds) * time.Second)
-	if left := runnerEnd.Sub(limit); left < importTransferReserve {
-		t.Fatalf("import fence leaves %s of the runner's wait, want at least %s", left, importTransferReserve)
-	}
-	// The stale wait honours the limit as its claim bound: with a claim far
-	// in the future it still returns stale before limit - evidenceClaimReserve.
+// A limit at or before now (fenceBy(time.Now())) means no evidence wait: one
+// check, and a stale refusal is returned at once, as before the wait existed.
+func TestAwaitFreshProofWithAPastLimitDoesNotWait(t *testing.T) {
 	fastEvidenceRetry(t)
-	short := time.Now().Add(evidenceClaimReserve + 150*time.Millisecond)
 	checks := 0
 	start := time.Now()
-	_, err := awaitFreshProof(context.Background(), func() time.Time { return short }, staleProofs(time.Minute, -1, nil, &checks))
+	_, err := awaitFreshProof(context.Background(), time.Now, staleProofs(time.Minute, -1, nil, &checks))
 	var stale interface{ EvidenceWait() time.Duration }
-	if !errors.As(err, &stale) || time.Since(start) > time.Second {
-		t.Fatalf("err %v after %s", err, time.Since(start))
+	if !errors.As(err, &stale) || checks != 1 || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("err %v after %d checks in %s", err, checks, time.Since(start))
 	}
 }
 
-func TestImportFencesUseTheRunnersBound(t *testing.T) {
+// Between creating the test pods and importing every run, a ready runner may
+// be waiting only repositorytests.ReadySeconds for its import marker, so no
+// fence or renewal in that window may wait for fresh evidence: the runs loop
+// renews and fences only through noWaitUntilImported, and test pods are
+// created with a no-wait fence.
+func TestNoEvidenceWaitWhileRunsAwaitTheirImport(t *testing.T) {
 	src, err := os.ReadFile("controller.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(src)
-	for _, want := range []string{"limit := importFenceLimit(readySince[kind])", "renewBy(limit) != nil", "fenceBy(limit) != nil"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("import path lost %q", want)
+	from := strings.Index(text, "imported, finished := map[string]bool{}, map[string]bool{}")
+	to := strings.Index(text, `stage = "results"`)
+	if from < 0 || to < from {
+		t.Fatal("runs loop not found")
+	}
+	loop := text[from:to]
+	for _, banned := range []string{"renew()", "fence()"} {
+		if strings.Contains(loop, banned) {
+			t.Fatalf("the runs loop calls %s, which may wait past a runner's marker wait", banned)
 		}
 	}
-	if strings.Count(text, "renewBy(limit) != nil") != 2 {
-		t.Fatal("both import renewals must use the runner's bound")
+	for _, want := range []string{"renewBy(noWaitUntilImported())", "limit := noWaitUntilImported()", "fenceBy(limit)"} {
+		if !strings.Contains(loop, want) {
+			t.Fatalf("the runs loop lost %q", want)
+		}
+	}
+	if !strings.Contains(text, `createFence = func() error { return fenceBy(time.Now()) }`) {
+		t.Fatal("test pods must be created with a no-wait fence")
 	}
 }

@@ -300,9 +300,10 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 	// sole refusal is stale issue evidence (an intake scan that did not
 	// complete, for example on a GitHub 5xx); it acts on nothing meanwhile.
 	// Any other refusal, a changed proof or a lost claim stops at once.
-	// fenceBy is fence with an extra deadline for its wait: a ready runner
-	// waits only repositorytests.ReadySeconds for its import marker, so the
-	// fences before an import end their wait while the import can finish.
+	// fenceBy is fence with an extra deadline for its wait. A zero limit is
+	// the claim's own bound; a limit at or before now means no wait at all
+	// (the old immediate stop), used while a ready runner may be waiting for
+	// its import marker.
 	fenceBy := func(limit time.Time) error {
 		until := func() time.Time {
 			if !limit.IsZero() && limit.Before(claim.Until) {
@@ -331,7 +332,14 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 	}
 	create := func(kind string, apply func(context.Context) (string, error)) error {
 		// claim is read at the call: a renewed claim bounds the create.
-		return createEffect(ctx, db, claim, kind, fence, apply, func(uid string) {
+		// Once a test pod exists its runner may soon wait for its import
+		// marker (repositorytests.ReadySeconds), so the fences of the pods
+		// created after the config never wait for fresh evidence.
+		createFence := fence
+		if kind != "config" {
+			createFence = func() error { return fenceBy(time.Now()) }
+		}
+		return createEffect(ctx, db, claim, kind, createFence, apply, func(uid string) {
 			if kind == "config" {
 				configUID = uid
 			} else {
@@ -482,13 +490,23 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		// candidate-import-transfer-timeout). The stop itself is unchanged,
 		// and the stage is kept for a failed cleanup's diagnostic.
 		imported, finished := map[string]bool{}, map[string]bool{}
-		readySince := map[string]time.Time{}
+		// noWaitUntilImported is the fence limit for this loop: until every
+		// run is imported, a fence never waits for fresh evidence (it stops at
+		// once, as before), because a ready runner waits only
+		// repositorytests.ReadySeconds for its import marker and a wait here
+		// could outlast it. Once every run is imported, the waits apply again.
+		noWaitUntilImported := func() time.Time {
+			if len(imported) < len(testRuns) {
+				return time.Now()
+			}
+			return time.Time{}
+		}
 		for len(finished) < len(testRuns) {
 			if time.Now().After(deadline) {
 				stage = "runs-deadline"
 				return proof, ControllerError{stage}
 			}
-			if renew() != nil {
+			if renewBy(noWaitUntilImported()) != nil {
 				stage = "runs-renew"
 				return proof, ControllerError{stage}
 			}
@@ -511,12 +529,8 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 					// and again after the fence: a fence that waited for
 					// fresh evidence used part of the claim (it never
 					// renews it), and the renewal repeats the fence.
-					// Every wait here also ends by importFenceLimit, so the
-					// import still fits in the runner's marker wait.
-					if readySince[kind].IsZero() {
-						readySince[kind] = time.Now()
-					}
-					limit := importFenceLimit(readySince[kind])
+					// No evidence wait before an import (noWaitUntilImported).
+					limit := noWaitUntilImported()
 					if renewBy(limit) != nil {
 						stage += "-import-renew"
 						return proof, ControllerError{stage}

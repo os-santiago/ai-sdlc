@@ -602,11 +602,13 @@ verification's own deadline ends, whichever comes first. The wait never renews
 the claim, so it is in practice at most about 165 seconds (the claim lasts
 180 seconds). While it waits nothing is created, imported, collected or
 recorded. Before an import the claim is renewed again after the fence, as
-before the import itself. A runner waits only 120 seconds
-(`repositorytests.ReadySeconds`) for its import marker, so the waits before an
-import (the fence and both renewals) also end 60 seconds after the run was
-first seen ready, leaving at least 45 seconds of the runner's wait for the
-import itself. If the evidence is still stale when the wait ends,
+before the import itself. A ready runner waits only 120 seconds
+(`repositorytests.ReadySeconds`) for its import marker, so from the creation
+of the test pods until every run is imported no fence or renewal waits for
+fresh evidence: there stale evidence stops the run at once, as before. The
+waits apply before the pods are created and again once every run is
+imported, while the tests run and their results are collected. If the
+evidence is still stale when the wait ends,
 the fence stops as before at its own step (for example
 `candidate-import-fence`).
 
