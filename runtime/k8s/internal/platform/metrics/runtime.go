@@ -105,7 +105,29 @@ var (
 	quarantined = Default.NewGauge("ai_sdlc_quarantined",
 		"1 while an unresolved uncertain effect quarantines a journal of the release manager, 0 when none does.",
 		OneOf("journal", QuarantineJournals...))
+	intakeHeld = Default.NewGauge("ai_sdlc_intake_held",
+		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal).",
+		OneOf("reason", IntakeHoldReasons...))
 )
+
+// IntakeHoldReasons is the closed label set of intake holds
+// (store.LaneHoldReason).
+var IntakeHoldReasons = []string{"repository-busy"}
+
+// IntakeHeld records how many eligible issues the intake holds for reason
+// after a complete scan; reasons outside the closed set are dropped and
+// negative counts record 0.
+func IntakeHeld(reason string, held int) {
+	for _, r := range IntakeHoldReasons {
+		if r != reason {
+			continue
+		}
+		if held < 0 {
+			held = 0
+		}
+		intakeHeld.Set(float64(held), r)
+	}
+}
 
 // MergeWaitReasons is the closed label set of merge gate blockers
 // (mergegate.Reasons).

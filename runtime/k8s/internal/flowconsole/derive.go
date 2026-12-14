@@ -74,6 +74,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 		d.issues[w.UUID] = w
 	}
 	d.intake(j.Intake)
+	d.intakeHolds(j.IntakeHolds)
 	d.workItems(j.WorkItems)
 	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls), repairKinds(j.Repairs))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
@@ -207,6 +208,22 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 		l := link{repository: r.Repository, issue: r.Issue}
 		generation := strconv.FormatInt(r.Generation, 10)
 		d.emit(l, "intake", "observed", flowevent.KindCompleted, "", r.ObservedAt, 0, 0, attrs("generation", generation), r.Repository, strconv.Itoa(r.Issue), generation)
+	}
+}
+
+// intakeHolds emits each active intake hold (docs/operations/
+// repository-lanes.md) as the issue waiting at intake: step held, the hold's
+// bounded reason (repository-busy) as diagnostic, at the time the hold began,
+// with how long it has waited so far. A held issue has no intake revision
+// yet; once its lane is free the intake records it and the hold ends.
+func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
+	for _, h := range rows {
+		if !flowevent.IsName(h.Reason) || h.ObservedAt.Before(h.HeldSince) {
+			continue
+		}
+		l := link{repository: h.Repository, issue: h.Issue}
+		d.emit(l, "intake", "held", flowevent.KindWaiting, h.Reason, h.HeldSince, 0, 0,
+			attrs("waitedMs", strconv.FormatInt(ms(h.ObservedAt.Sub(h.HeldSince)), 10)), h.Repository, strconv.Itoa(h.Issue), "held", h.HeldSince.UTC().Format(time.RFC3339Nano))
 	}
 }
 

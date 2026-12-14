@@ -145,7 +145,11 @@ A candidate is built on the source commit intake read from `main`. The merge
 expects that commit as the merge commit's first parent and external review pins
 it, so a candidate whose source is no longer `main` can never merge as is. This
 happens when two lanes on one repository overlap: another lane merged after
-this candidate's source was read (issue #1265).
+this candidate's source was read (issue #1265). By default the intake runs
+[one lane per repository](repository-lanes.md) (issue #1267), so a second
+issue of the repository is recorded, and its source read, only after the
+earlier lane is terminal; the stops below remain the safety net when that is
+turned off or bypassed.
 
 - **Before the claim.** Right before it claims a request, the release manager
   reads `refs/heads/main` with its read-only forge view

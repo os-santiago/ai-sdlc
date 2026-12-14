@@ -55,6 +55,7 @@ credentials or error text.
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
 | `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, `merged-outside` the controller, or `refusal-denied` (a required-check-failed stop the journal refused to record) |
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
+| `ai_sdlc_intake_held` | gauge | `reason` | Eligible issues the intake holds after its latest complete scan (see below) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
 
 ### Queue depth
@@ -281,6 +282,21 @@ signal:
 max_over_time(ai_sdlc_quarantined{journal="merge"}[15m]) == 1
 ```
 
+### Intake holds
+
+`ai_sdlc_intake_held{reason="repository-busy"}` is the number of eligible
+issues the intake holds after its latest complete scan, because another
+issue's lane of the same repository is not terminal
+([one lane per repository](repository-lanes.md)). `reason` has the one value
+`repository-busy`. It is set after each complete scan, so an incomplete scan
+keeps the previous value. A hold is expected while the earlier lane runs; a
+hold that lasts much longer than a delivery usually means the blocking lane
+waits for a person (a quarantine, a pull request closed by hand, an approval):
+
+```promql
+min_over_time(ai_sdlc_intake_held{reason="repository-busy"}[2h]) >= 1
+```
+
 ### Receiver rejections
 
 `ai_sdlc_receiver_rejections_total{component,operation,reason}` counts each
@@ -336,6 +352,7 @@ Expected series per component:
 | `ai_sdlc_merge_parked` | 3 | 3 (release manager only) |
 | `ai_sdlc_already_satisfied_reviews_total` | 3 | Fewer than 3 (verifier only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
+| `ai_sdlc_intake_held` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A
