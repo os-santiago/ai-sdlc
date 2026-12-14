@@ -485,21 +485,56 @@ class SignatureVerificationTests(unittest.TestCase):
             images.Cosign('cosign', sleep=slept.append).verify('worker', DIGEST_B, SHA)
         self.assertIsInstance(raised.exception, images.ImageSignatureRejected)  # still a rejection
         self.assertEqual((len(calls), slept), (len(images.VERIFY_BACKOFF_SECONDS) + 1, list(images.VERIFY_BACKOFF_SECONDS)))
-        # A real mismatch is never retried, even when a network word appears elsewhere.
+        # A real mismatch is never retried, even when a network phrase appears beside it.
         slept, calls = [], []
-        with patch.object(images.subprocess, 'run', side_effect=failing(b'Error: no matching signatures\n', calls)), \
+        mixed = (b'Error: fetching bundle: unexpected EOF\n'
+                 b'Error: no matching signatures: none of the expected identities matched\n')
+        with patch.object(images.subprocess, 'run', side_effect=failing(mixed, calls)), \
                 self.assertRaises(images.ImageSignatureRejected) as raised:
             images.Cosign('cosign', sleep=slept.append).verify('worker', DIGEST_B, SHA)
         self.assertNotIsInstance(raised.exception, images.ImageVerificationUnavailable)
         self.assertEqual((len(calls), slept), (1, []))
-        # No retry once the overall deadline cannot hold the backoff.
+        # No retry once the deadline cannot hold the backoff and a useful attempt.
         slept, calls = [], []
         verifier = images.Cosign('cosign', sleep=slept.append)
-        verifier.deadline = time.monotonic() + 1
+        verifier.deadline = time.monotonic() + 2 + images.VERIFY_MIN_ATTEMPT_SECONDS - 1
         with patch.object(images.subprocess, 'run', side_effect=failing(b'no such host\n', calls)), \
                 self.assertRaises(images.ImageVerificationUnavailable):
             verifier.verify('worker', DIGEST_B, SHA)
         self.assertEqual((len(calls), slept), (1, []))
+
+    def test_one_image_with_its_retries_stays_within_its_bound(self):
+        clock = [1000.0]
+        timeouts = []
+
+        def slow_failure(command, stdout, stderr, timeout, **kwargs):
+            timeouts.append(timeout)
+            clock[0] += 85  # each attempt fails after 85 s
+            stderr.write(b'dial tcp: i/o timeout\n')
+            return subprocess.CompletedProcess(command, 1)
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with patch.object(images.time, 'monotonic', lambda: clock[0]):
+            verifier = images.Cosign('cosign', sleep=sleep)
+            with patch.object(images.subprocess, 'run', side_effect=slow_failure), \
+                    self.assertRaises(images.ImageVerificationUnavailable):
+                verifier.verify('worker', DIGEST_B, SHA)
+        self.assertLessEqual(clock[0] - 1000.0, images.VERIFY_IMAGE_SECONDS)
+        self.assertTrue(all(t <= images.VERIFY_SECONDS for t in timeouts))
+        self.assertEqual(len(timeouts), 2)  # 85 + 2 + 85 = 172; a third would pass 180
+
+    def test_unsigned_is_matched_on_the_exact_message(self):
+        def failing(message):
+            def fake_run(command, stdout, stderr, **kwargs):
+                stderr.write(message)
+                return subprocess.CompletedProcess(command, 10)
+            return fake_run
+        verifier = images.Cosign('cosign', sleep=lambda seconds: None)
+        with patch.object(images.subprocess, 'run', side_effect=failing(b'Error: NO SIGNATURES FOUND\n')), \
+                self.assertRaises(images.ImageSignatureRejected):
+            verifier.verify('worker', DIGEST_B, SHA)
 
     def test_real_child_output_is_bounded(self):
         with tempfile.TemporaryDirectory() as directory:

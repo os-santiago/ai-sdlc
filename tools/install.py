@@ -151,7 +151,9 @@ def _command_words(args):
 
 def read_command(args):
     """Whether args is a kubectl or helm command that only reads. Waits
-    (kubectl wait, rollout status) are not: they have their own timeout."""
+    (kubectl wait, rollout status) are not here: the kind install's waits run
+    once with their own timeout. The Ansible wrapper kubectl-read-retry.sh
+    deliberately differs and retries an early failure of a read-only wait (#1271)."""
     if not args:
         return False
     tool = os.path.basename(args[0])

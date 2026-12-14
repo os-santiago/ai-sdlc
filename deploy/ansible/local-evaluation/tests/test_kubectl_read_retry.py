@@ -26,7 +26,8 @@ class KubectlReadRetryTests(unittest.TestCase):
         self.fake.chmod(0o755)
 
     def run_wrapper(self, args, stdin='', **env):
-        environment = dict(os.environ, COUNT=str(self.tmp / 'count'), KUBECTL_READ_RETRY_BACKOFFS='0 0 0', **env)
+        environment = dict(os.environ, COUNT=str(self.tmp / 'count'), KUBECTL_READ_RETRY_BACKOFFS='0 0 0')
+        environment.update(env)
         result = subprocess.run([str(WRAPPER), str(self.fake)] + args, input=stdin, capture_output=True, text=True,
                                 env=environment, timeout=120)
         calls = int((self.tmp / 'count').read_text()) if (self.tmp / 'count').exists() else 0
@@ -59,6 +60,13 @@ class KubectlReadRetryTests(unittest.TestCase):
                 result, calls = self.run_wrapper(args, FAILS='1')
                 self.assertEqual((result.returncode, calls), (0, 2))
                 self.assertIn('retrying the read', result.stderr)
+
+    def test_a_wait_failing_after_the_budget_is_not_retried(self):
+        # A failure that arrives after the 90 s budget (a long wait) runs once.
+        result, calls = self.run_wrapper(['rollout', 'status', 'deploy/x', '--timeout', '300s'], FAILS='1',
+                                         KUBECTL_READ_RETRY_BACKOFFS='91')
+        self.assertEqual((result.returncode, calls), (2, 1))
+        self.assertNotIn('retrying', result.stderr)
 
     def test_a_lasting_transient_error_stops_after_the_backoffs(self):
         result, calls = self.run_wrapper(['get', 'ns'], FAILS='99', PARTIAL='1')

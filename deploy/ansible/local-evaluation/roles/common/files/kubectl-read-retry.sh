@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # kubectl-read-retry.sh KUBECTL [ARG...]: run kubectl; a side-effect-free
-# read (get, diff, api-versions, version, auth can-i/whoami) that fails with a
-# transient connectivity error is retried with backoff (#1245). No new attempt
+# read (get, diff, describe, api-versions, api-resources, version, auth
+# can-i/whoami, and the read-only waits rollout status/history and wait, #1271)
+# that fails with a transient connectivity error is retried with backoff
+# (#1245). A retried wait starts its own --timeout again; it re-reads the
+# current state, so its answer stays right, and only a failure inside the
+# 90 s budget (a lookup before the watch) is retried at all. No new attempt
 # starts once the elapsed time plus the next backoff exceeds 90 s; each attempt
 # is itself bounded by the caller's --request-timeout. kubectl diff exits 1 for
 # "differences", which is not a failure and is never retried. A change (apply,

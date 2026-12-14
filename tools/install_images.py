@@ -48,6 +48,12 @@ TRANSIENT_VERIFY_ERRORS = (b'server misbehaving', b'no such host', b'temporary f
                            b'context deadline exceeded', b'net/http: request canceled', b'service unavailable',
                            b'too many requests', b'502 bad gateway', b'503 service unavailable', b'504 gateway timeout')
 VERIFY_BACKOFF_SECONDS = (2, 5, 10, 20)
+# One image, its retries included, and the least time a retry must still have.
+VERIFY_IMAGE_SECONDS = 180
+VERIFY_MIN_ATTEMPT_SECONDS = 10
+# A signature that cosign found but could not match is a rejection even when a
+# network phrase appears beside it (one fetch failed, another did not match).
+MISMATCH_VERIFY_ERRORS = (b'no matching signatures', b'mismatch', b'none of the expected identities')
 
 
 class SignatureError(ValueError):
@@ -223,17 +229,22 @@ class Cosign:
         self.deadline = time.monotonic() + VERIFY_DEADLINE
 
     def verify(self, component, digest, revision):
+        """One image: each attempt within VERIFY_SECONDS, the image with its
+        retries within VERIFY_IMAGE_SECONDS, all images within VERIFY_DEADLINE.
+        A retry starts only with VERIFY_MIN_ATTEMPT_SECONDS left after its
+        backoff, so a late retry never turns the network cause into a timeout."""
+        deadline = min(time.monotonic() + VERIFY_IMAGE_SECONDS, self.deadline)
         for backoff in VERIFY_BACKOFF_SECONDS + (None,):
             try:
-                return self._verify_once(component, digest, revision)
+                return self._verify_once(component, digest, revision, deadline)
             except ImageVerificationUnavailable:
-                if backoff is None or self.deadline - time.monotonic() <= backoff:
+                if backoff is None or deadline - time.monotonic() < backoff + VERIFY_MIN_ATTEMPT_SECONDS:
                     raise
                 self.sleep(backoff)
 
-    def _verify_once(self, component, digest, revision):
+    def _verify_once(self, component, digest, revision, deadline=None):
         command = verify_command(self.binary, digest, revision)
-        remaining = self.deadline - time.monotonic()
+        remaining = min(self.deadline, deadline or self.deadline) - time.monotonic()
         if remaining <= 0:
             raise ImageVerificationTimeout(component)
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
@@ -249,10 +260,13 @@ class Cosign:
             # from cosign's message. Any other failure, including a changed
             # message, is a rejection: it fails closed and never becomes legacy.
             errors.seek(0)
-            message = errors.read(MAX_RESPONSE).lower()
+            message = errors.read(MAX_RESPONSE)
+            # Exact bytes: ImageUnsigned is the only legacy-eligible outcome.
             if result.returncode != 0 and b'no signatures found' in message:
                 raise ImageUnsigned(component)
-            if result.returncode != 0 and any(error in message for error in TRANSIENT_VERIFY_ERRORS):
+            lowered = message.lower()
+            if (result.returncode != 0 and not any(error in lowered for error in MISMATCH_VERIFY_ERRORS)
+                    and any(error in lowered for error in TRANSIENT_VERIFY_ERRORS)):
                 raise ImageVerificationUnavailable(component)
             raise ImageSignatureRejected(component)
 
