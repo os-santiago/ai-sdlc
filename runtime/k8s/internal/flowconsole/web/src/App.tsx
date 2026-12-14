@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useFactory } from './api/useFactory';
 import { AppShell, type ConsoleView, type Theme } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { FactoryGate } from './components/FactoryGate';
 import { initialLanguage, saveLanguage, translateFor, type Language } from './i18n';
 import { FactoryPage } from './pages/FactoryPage';
@@ -58,7 +59,7 @@ export default function App() {
     if (window.location.hash !== hash) window.history.pushState(null, '', hash);
   };
 
-  const page = () => {
+  const content = () => {
     if (view === 'timeline') return <TimelinePage t={t} />;
     return (
       <FactoryGate doc={doc} failed={failed} t={t}>
@@ -81,7 +82,7 @@ export default function App() {
       onThemeChange={setTheme}
       onViewChange={selectView}
     >
-      {page()}
+      <ErrorBoundary key={view} t={t}>{content()}</ErrorBoundary>
     </AppShell>
   );
 }
