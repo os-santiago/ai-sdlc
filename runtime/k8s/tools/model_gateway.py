@@ -102,8 +102,7 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     refused whole-file rewrite (``rewriteRetries``) or passed one through
     (``rewritePassed``), the same for a refused copy into a new file
     (``copyRetries``, ``copyPassed``) and a refused destructive edit_file
-    (``deleteRetries``, ``deletePassed``), each present only as 1, and, when the
- installation
+    (``deleteRetries``, ``deletePassed``), each present only as 1, and, when the installation
     narrows the tools, how many tool definitions the model did not see
     (``toolsWithheld``). A call attempted once more after a transient upstream
     failure records ``"retried": 1`` and the first attempt's bounded class
