@@ -330,7 +330,8 @@ def check(chosen, estimated, host, mode, margin, creating=True, node_memory=None
     if 'memTotalMiB' not in host:
         kinds.add('observation')
         shortfalls.append('memory: the host memory cannot be observed (no readable /proc/meminfo)')
-    for name, path in sorted((host.get('diskUnreadable') or {}).items()):
+    # Disk counts only for a new cluster, so does a disk that cannot be read.
+    for name, path in sorted((host.get('diskUnreadable') or {}).items() if creating else ()):
         kinds.add('unreadableDisk')
         shortfalls.append('disk: the %s path %s cannot be read' % (name, path))
     if 'memTotalMiB' in host:

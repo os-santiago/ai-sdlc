@@ -291,6 +291,9 @@ class CheckTests(unittest.TestCase):
         self.assertIn('make the storage path readable', ' '.join(report['remedies']))
         with self.assertRaisesRegex(ValueError, 'cannot be read.*make the storage path readable'):
             self.run_check(chosen, host)
+        # A reinstall counts no disk, so an unreadable one is no shortfall.
+        report, _ = self.run_check(chosen, host, creating=False)
+        self.assertNotIn('cannot be read', ' '.join(report.get('shortfalls', [])))
 
     def test_paths_on_one_filesystem_share_its_free_space(self):
         chosen = host_resources.selection(workers=1, tekton_quotas={'candidate': 1, 'fetch': 1}, tekton_repositories=1,
