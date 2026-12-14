@@ -17,9 +17,10 @@ const maxConsecutiveReadFailures = 3
 // Tolerated streak bounds. A failed read observed nothing, so the request it
 // may have missed is unknown; the streak is bounded instead by the shortest
 // window any such request can have, less toolAnswerMargin, measured from the
-// start of the streak's first failed read. A failure later than that stops, so
-// tolerance never runs a request that was already pending when the streak
-// began past its answer deadline.
+// start of the streak's first failed read. The bound is only checked when a
+// failure ends the streak, so a request read after it may have waited longer
+// already: still safe, because an expired request fails envelope validation
+// and a live one's run ends at its own deadline (runCtx).
 var (
 	toolReadStreakBound  = time.Duration(executor.MinToolSeconds)*time.Second - toolAnswerMargin
 	modelReadStreakBound = time.Duration(executor.DefaultCallSeconds)*time.Second - toolAnswerMargin

@@ -73,7 +73,10 @@ export function doraTiles(d: Partial<FactoryDORA>, t: Translate): MetricTile[] {
   const tiles: MetricTile[] = [];
   const days = Math.round((d.windowDays || 0) * 10) / 10;
   let note = d.deploymentFrequency === null || d.deploymentFrequency === undefined ? t('fx.dora.freq.none')
-    : plural(t, 'fx.dora.freq.note', days, { n: d.deployments || 0, d: String(days) });
+    // As the legacy console (#1223): the note's singular follows the
+    // deployment count, and the day count is pluralized on its own.
+    : plural(t, 'fx.dora.freq.note', d.deployments || 0,
+      { n: d.deployments || 0, d: plural(t, 'fx.dora.freq.days', days, { d: String(days) }) });
   tiles.push({ label: t('fx.dora.freq'), value: frequency(d.deploymentFrequency, t), note, help: t('fx.dora.freq.help') });
 
   note = d.changeFailureRate === null || d.changeFailureRate === undefined ? t('fx.dora.cfr.none')

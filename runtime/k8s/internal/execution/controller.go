@@ -702,6 +702,10 @@ func driveModel(ctx context.Context, session modelSession, authorize func(contex
 // pending tool call is run and answered (see toolDispatch).
 func driveGeneration(ctx context.Context, session modelSession, authorize func(context.Context) error, deliver func(context.Context, modelmailbox.Envelope) error, tools func(context.Context) error) error {
 	var previous modelmailbox.Envelope
+	// carried is a new request a tolerated read returned without handing it
+	// off (an after-observation failure): it is read again next cycle, but
+	// until it is delivered a zero exit must not pass it unanswered.
+	var carried modelmailbox.Envelope
 	var staleUntil time.Time
 	reads := readTolerance{path: "generator model read", bound: modelReadStreakBound}
 	for {
@@ -734,6 +738,9 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 			if code != 0 {
 				return nonzeroWorkerExit{code}
 			}
+			if carried.Sequence != 0 {
+				return driveStop{"execution-sequence"}
+			}
 			return nil
 		}
 		started := controllerNow()
@@ -744,6 +751,20 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 				// with an after-observation failure was not delivered): read
 				// again next cycle, within the streak bounds (#1008).
 				if ctx.Err() == nil && reads.tolerate(err, started) {
+					// A carried request has no confirmed handoff either: it
+					// keeps the unanswered-request guard until delivered.
+					if request.Sequence != 0 && (previous.Sequence == 0 || !sameRequest(request, previous)) {
+						// Keep the first carried request: a later read at its
+						// sequence must be the same request, never replace it.
+						if carried.Sequence != 0 {
+							if request.Sequence != carried.Sequence || !sameRequest(request, carried) {
+								return driveStop{"execution-sequence"}
+							}
+						} else {
+							carried = request
+							carried.Payload = append([]byte(nil), request.Payload...)
+						}
+					}
 					if !pauseDrive(ctx) {
 						return driveStop{"execution-authority"}
 					}
@@ -757,7 +778,7 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 			// An observed request at exit must already have a confirmed handoff.
 			// Never hide a new request, sequence gap or substituted duplicate
 			// behind the writer's zero exit. Pending/pre-read exit is empty.
-			if request.Sequence != 0 && (previous.Sequence == 0 || !sameRequest(request, previous)) {
+			if carried.Sequence != 0 || (request.Sequence != 0 && (previous.Sequence == 0 || !sameRequest(request, previous))) {
 				return driveStop{"execution-sequence"}
 			}
 			// The writer can exit between ReadRequest's before/after observations.
@@ -782,11 +803,18 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 				if request.Sequence != previous.Sequence+1 {
 					return driveStop{"execution-sequence"}
 				}
+				// The carried request is answered only by delivering the same
+				// request at its sequence: refuse a substitute before it
+				// reaches the model.
+				if carried.Sequence != 0 && (carried.Sequence != request.Sequence || !sameRequest(carried, request)) {
+					return driveStop{"execution-sequence"}
+				}
 				if deliver(ctx, request) != nil {
 					return ErrAuthority
 				}
 				previous = request
 				previous.Payload = append([]byte(nil), request.Payload...)
+				carried = modelmailbox.Envelope{}
 			}
 		} else if tools != nil {
 			if err := tools(ctx); err != nil {
