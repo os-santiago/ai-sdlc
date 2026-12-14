@@ -21,6 +21,10 @@ cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, reposito
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it
 would delete and stop, and `--forget-state` for a cluster that is already gone.
+Helm leaves the chart's namespaces to `down`, which deletes them after the
+release (#1262). An installation last upgraded before that change lacks this
+in its stored release: its first `down` can stop at a forbidden RoleBinding in
+`ai-sdlc-verifiers`. Run `up` once first, or run `down` again.
 
 The example selects `install.images: auto`, the verified signed image lock of
 your checkout's commit ([automatic image lock](../installation.md#automatic-image-lock)).
@@ -117,7 +121,10 @@ changed, restarts Caddy, and checks from every node that `/v1/models`
 answers 401 and not 403. After a successful install it removes the host
 address again, best effort: a failure there is a warning, not a failed up.
 `status` reports `model-bridge-egress-drift` when node addresses changed,
-for example after a cluster restart. This needs root on the installer host
+for example after a cluster restart, and
+`./install.sh openshift bridge-sync --config FILE` corrects it by running
+only that step (an optional timer can run it every 15 minutes,
+[bridge-sync](remote-model-bridge.md#keep-it-matched-bridge-sync)). This needs root on the installer host
 and a cluster without an `EgressIP`. Where an `EgressIP` is available, it
 remains the stable choice
 ([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).
@@ -496,6 +503,27 @@ openshift up` applies the same alignment in its bootstrap tier, as the
 administrator, right after it creates the namespaces (`verifierMCS` in the
 prerequisites report). The installer then finds the levels aligned and
 changes nothing; its guard policy would deny it the change.
+
+The bootstrap tier also creates `ai-sdlc-ci` and `ai-sdlc-vuln-intake` with
+the Pod Security labels of the Namespace the installer later applies
+server-side (`enforce`, `enforce-version`, `warn`, `audit`: restricted /
+latest), as it already did for production. Created without them, OpenShift's
+Pod Security label synchronizer takes `warn` and `audit` first, and the
+installer's non-forced server-side apply fails with a field-manager conflict
+(#1251). When one of these three namespaces already exists with other Pod
+Security values, up sets those keys as the administrator (reported as `pod
+security labels aligned`); its other labels stay as they are. Right before
+the change up re-reads the namespace; the patch tests its UID and that fresh
+`resourceVersion`, so a namespace deleted and recreated meanwhile is not
+changed. A namespace labelled `security.openshift.io/scc.podSecurityLabelSync=true`
+(forced synchronization, which rewrites `warn` and `audit` over any manager)
+is refused with that remedy instead. Production is
+not the installation's: there up takes over only `warn` and `audit`, and an
+`enforce` level someone set is left alone (the installer's apply then
+refuses it with a conflict, as before). With `installerIdentity.mode:
+kubeconfig` up prepares no namespaces, so a pre-existing production
+namespace without these labels must be labelled by its owner first. The
+chart's namespaces set only `enforce`, which the synchronizer never manages.
 
 Other fixes were considered and not chosen, because each needs more privilege:
 
@@ -1226,7 +1254,7 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   identity (`kubectl auth whoami`). It refuses, naming the remedy, unless
   one of the identity's groups is exempt. When a `--admin-group` Group
   exists and lists the user but the review does not show it yet (the API
-  server's group cache, #1195), `local` retries the review for up to 120
+  server's group cache, #1195), `local` retries the review for up to 600
   seconds, every 5 seconds, until three consecutive reviews show it,
   before it refuses:
 
@@ -1244,12 +1272,19 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   - **Create.** Right before the installer, up creates the Group with the
     installing user and any `admins.users`. The Group is labelled and
     annotated as up-owned, like up's other objects.
-  - **Wait.** Up then waits up to 120 seconds until three consecutive
+  - **Wait.** Up then waits up to 600 seconds until three consecutive
     `kubectl auth whoami` reviews, with the kubeconfig and context it
     passes to the installer, report the membership. Each kube-apiserver
     caches a token's groups, so one review that shows the Group does not
     prove the next request sees it (#1195). The wait runs on every up,
     whether the Group was created, gained members, or was already there.
+    On a fresh three-node control plane the last instance can need more
+    than two minutes to refresh. If the wait times out after some reviews
+    already showed the Group, the message says so (rerun up). When no
+    review has shown it after 180 seconds, up stops early and points at
+    external OIDC and `admins.group`. A review that fails outright keeps its
+    own message. The installer's own preflight review
+    (`./install.sh local`, kubeconfig identity) waits the same 600 seconds.
   - **Rerun.** Up adds missing members to the Group it owns with a JSON
     patch. The patch carries a `test` of the `resourceVersion` it re-read
     just before, so a concurrent change fails the patch instead of being

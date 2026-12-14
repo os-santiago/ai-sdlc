@@ -113,8 +113,14 @@ func (db *DB) CheckPublication(ctx context.Context, c PublicationClaim) error {
 	defer cancel()
 	return db.WithTx(ctx, func(tx *sql.Tx) error { return lockPublication(ctx, tx, c) })
 }
+
+// StopPublication fails a claimed publication with its reason. Every reason
+// but PublicationBaseMoved is a stop whose last effect may be uncertain;
+// PublicationBaseMoved (migration 0071) stops a publication whose pull
+// request the forge created on a base that moved after the source was read,
+// after that effect was acknowledged, so it leaves nothing uncertain.
 func (db *DB) StopPublication(ctx context.Context, c PublicationClaim, reason string) error {
-	if reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" {
+	if reason != "expired" && reason != "revoked" && reason != "uncertain" && reason != "rejected" && reason != PublicationBaseMoved {
 		return ErrExecution
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -140,13 +146,23 @@ func (db *DB) StopPublication(ctx context.Context, c PublicationClaim, reason st
 // project.DeltaTooLarge), its tree plan is refused for another reason
 // (PublicationTreePlanRefused), or its pinned source could not be fetched
 // within the release manager's bounded attempts (PublicationSourceUnavailable).
+//
+// PublicationBaseMoved (migration 0071, issue #1265) is not a property of
+// the candidate: main no longer equals the candidate's source, because
+// another change merged after the source was read. The candidate is built on
+// the old base, and the merge and external review expect an unchanged base,
+// so it can never merge as is: the request stops at once, before any forge
+// write, instead of opening a pull request it cannot merge. It is also the
+// StopPublication reason of a claimed request whose pull request the forge
+// created on a moved base (the race after that check).
 const (
 	PublicationTreePlanRefused   = "tree-plan-refused"
 	PublicationSourceUnavailable = "source-unavailable"
+	PublicationBaseMoved         = "base-moved"
 )
 
 // PublicationRefusals is the closed set of RefusePublication reasons.
-var PublicationRefusals = []string{project.OutOfPublicationScope, project.DeltaTooLarge, PublicationTreePlanRefused, PublicationSourceUnavailable}
+var PublicationRefusals = []string{project.OutOfPublicationScope, project.DeltaTooLarge, PublicationTreePlanRefused, PublicationSourceUnavailable, PublicationBaseMoved}
 
 // RefusePublication stops a queued publication with one of
 // PublicationRefusals. It applies only before any claim: the request was

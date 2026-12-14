@@ -27,6 +27,12 @@ func TestDiagnosticStageIsBounded(t *testing.T) {
 		{ControllerError{Stage: "source"}, "source"},
 		{ControllerError{Stage: "source", Class: "exhausted"}, "source-exhausted"},
 		{ControllerError{Stage: "source", Class: "free text"}, "source"},
+		// A moved base is named before the claim and at the pull request (#1265).
+		{ControllerError{Stage: "base", Class: "moved"}, "base-moved"},
+		{ControllerError{Stage: "base"}, "base"},
+		{ControllerError{Stage: "base", Class: "free text"}, "base"},
+		{ControllerError{Stage: "pull-request", Class: publication.StopBaseMoved}, "pull-request-base-moved"},
+		{ControllerError{Stage: "pull-request", Class: publication.StopMismatch}, "pull-request-mismatch"},
 		// The authority stop names which check refused, from closed sets.
 		{ControllerError{Stage: "authority", Class: "current-verification"}, "authority-current-verification"},
 		{ControllerError{Stage: "authority", Class: "recheck-command-expired"}, "authority-recheck-command-expired"},

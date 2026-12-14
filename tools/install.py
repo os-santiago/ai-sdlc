@@ -77,8 +77,221 @@ PRODUCTION_NAMESPACE_LABELS = {
 }
 
 
-def run(args, **kwargs):
-    return subprocess.run([str(a) for a in args], check=kwargs.pop('check', True), text=True, **kwargs)
+# Side-effect-free kubectl and helm reads retry these errors: a host resolver
+# or network blip, or an API server briefly unavailable (#1243, #1245). Any
+# other error, and every command that may change state, fails at once.
+TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failure in name resolution',
+                         'connection refused', 'connection reset', 'i/o timeout', 'tls handshake timeout',
+                         'the server is currently unable to handle the request', 'etcdserver: request timed out',
+                         'http2: client connection lost', 'context deadline exceeded', 'unexpected eof',
+                         'net/http: request canceled', 'no route to host', 'network is unreachable',
+                         'unable to connect to the server: eof', 'etcdserver: leader changed', 'too many requests',
+                         'service unavailable', 'the server was unable to return a response in the time allotted')
+READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
+READ_RETRY_SECONDS = 90
+# A kubectl change is retried only when its request never reached the API
+# server: kubectl could not open a TCP connection (a host resolver blip:
+# "dial tcp: lookup ...") and printed nothing on stdout, where it reports each
+# object it changed (#1245). A server's own error ("Error from server ...",
+# which can quote a webhook's dial error) is never retried. Only these verbs,
+# without an output format (which defers stdout), are retried; streaming,
+# interactive and remote-command verbs never are. Residual case: client-go
+# itself re-sends a write after a 429/5xx with Retry-After; if that re-send's
+# dial fails, the first write may have landed, and a retry then meets
+# AlreadyExists (create) or NotFound (delete) and fails visibly.
+_UNSENT = 'dial tcp'
+_SERVER_ANSWERED = 'error from server'
+_KUBECTL_UNSENT_RETRY = {'apply', 'create', 'patch', 'delete', 'label', 'annotate', 'replace', 'scale', 'set', 'taint'}
+_KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
+_KUBECTL_AUTH_READS = {'whoami', 'can-i'}
+_HELM_READS = {'list', 'ls', 'status', 'get', 'history', 'version'}
+# Global flags that take a separate value, skipped to find the verb. Add any
+# separate-value global flag used before a verb here; any other flag before
+# the verb (boolean ones too) makes the command a non-read, with no retry.
+_VALUE_FLAGS = {'--kubeconfig', '--context', '--kube-context', '--request-timeout', '-n', '--namespace', '--as',
+                '--cluster', '--user', '-s', '--server', '--kube-apiserver', '--kube-token', '--kube-as-user'}
+
+
+_CONTAINER_TOOLS = re.compile(r'(podman|docker|nerdctl|ctr)(-[0-9][0-9.]*)?')
+
+
+def private_output(args):
+    """Whether a command's process may print private material on stderr: a
+    container it runs or execs into, kubectl exec, a token, a Secret."""
+    if not args:
+        return False
+    tool = os.path.basename(str(args[0]))
+    words = [str(a) for a in args[1:] if not str(a).startswith('-')]
+    if _CONTAINER_TOOLS.fullmatch(tool):
+        # Diagnostic reads print no container output.
+        return not (words and words[0] in ('inspect', 'info', 'stats', 'images', 'ps', 'version'))
+    if re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', tool):
+        return bool({'exec', 'run', 'attach', 'debug', 'token', 'secret', 'secrets'} & set(words)) or any(
+            w.startswith(('secret/', 'secrets/')) for w in words)
+    return False
+
+
+def _command_words(args):
+    """The positional words of a kubectl or helm command (verb first), or
+    None when a flag before the verb is not known to take no separate value
+    and so could hide the verb."""
+    words, skip = [], False
+    for arg in args[1:]:
+        if skip:
+            skip = False
+        elif arg in _VALUE_FLAGS:
+            skip = True
+        elif arg.startswith('-'):
+            if not words and '=' not in arg:
+                return None
+        else:
+            words.append(arg)
+    return words
+
+
+def read_command(args):
+    """Whether args is a kubectl or helm command that only reads. Waits
+    (kubectl wait, rollout status) are not here: the kind install's waits run
+    once with their own timeout. The Ansible wrapper kubectl-read-retry.sh
+    deliberately differs and retries an early failure of a read-only wait (#1271)."""
+    if not args:
+        return False
+    tool = os.path.basename(args[0])
+    words = _command_words(args)
+    if words is None:
+        return False
+    if re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', tool):
+        if not words or words[0] not in _KUBECTL_READS:
+            return False
+        return words[0] != 'auth' or (len(words) > 1 and words[1] in _KUBECTL_AUTH_READS)
+    if re.fullmatch(r'helm(-[0-9][0-9.]*)?', tool):
+        return bool(words) and words[0] in _HELM_READS
+    return False
+
+
+def unsent_retry_command(args):
+    """Whether args is a kubectl command that may change state and may be
+    retried when its request was not sent (see _UNSENT): not a read (reads
+    have their own retry), not a streaming or interactive verb, not a wait."""
+    if not args or not re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', os.path.basename(args[0])):
+        return False
+    words = _command_words(args)
+    if not words:
+        return False
+    if any(a in ('-o', '--output') or a.startswith(('-o=', '--output=')) or (a.startswith('-o') and len(a) > 2)
+           or a in ('--edit', '--watch', '-w') for a in args[1:]):
+        return False
+    if words[0] == 'auth':
+        return len(words) > 1 and words[1] == 'reconcile'
+    return words[0] in _KUBECTL_UNSENT_RETRY and words[1:2] != ['edit-last-applied']
+
+
+def unsent(result):
+    """Whether a failed kubectl result shows its request never reached the
+    API server and that it changed nothing."""
+    stderr = result.stderr.lower() if isinstance(result.stderr, str) else ''
+    return (isinstance(result.stdout, str) and not result.stdout.strip() and _UNSENT in stderr
+            and _SERVER_ANSWERED not in stderr)
+
+
+def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
+    """subprocess.run, text mode, checked by default. A kubectl or helm read
+    whose stderr is captured retries a transient connectivity error with
+    backoff within READ_RETRY_SECONDS (retry_reads=False turns this off,
+    for callers that retry themselves). A kubectl command that may change
+    state, with stdout and stderr captured, is retried the same way only
+    while its request was not sent (unsent; retry_unsent=False turns this
+    off). retry_limit (a clock() value) ends retries earlier. An unsent
+    change's retries also start only within the caller's timeout of the
+    first attempt (each attempt keeps the full timeout); reads keep the
+    READ_RETRY_SECONDS budget, which a short per-attempt timeout is not."""
+    check = kwargs.pop('check', True)
+    retry = kwargs.pop('retry_reads', True)
+    retry_unsent = kwargs.pop('retry_unsent', True)
+    retry_limit = kwargs.pop('retry_limit', None)
+    # stderr may be shown on failure only when no input was sent (a manifest
+    # can echo field values, Secret data included, in validation errors) or
+    # the caller vouches for its input (stderr_safe: reviewed, Secret-free).
+    # Commands whose processes may print private material (containers run,
+    # kubectl exec, tokens, Secrets) are structural-only by default too.
+    stderr_safe = kwargs.pop('stderr_safe', kwargs.get('input') is None and not private_output(args))
+    args = [str(a) for a in args]
+    captured = kwargs.get('capture_output') or kwargs.get('stderr') == subprocess.PIPE
+    retry = retry and captured and read_command(args)
+    stdout_captured = kwargs.get('capture_output') or kwargs.get('stdout') == subprocess.PIPE
+    retry_unsent = retry_unsent and captured and stdout_captured and unsent_retry_command(args)
+    start = clock()
+    limit = min([start + READ_RETRY_SECONDS] + ([retry_limit] if retry_limit is not None else []))
+    change_limit = min([limit] + ([start + kwargs['timeout']] if kwargs.get('timeout') else []))
+    for backoff in READ_BACKOFF_SECONDS + (None,):
+        result = subprocess.run(args, check=False, text=True, **kwargs)
+        error = (result.stderr or '').lower() if isinstance(result.stderr, str) else ''
+        if result.returncode == 0 or backoff is None or clock() + backoff > limit:
+            break
+        if retry and any(marker in error for marker in TRANSIENT_READ_ERRORS):
+            what = 'the read'
+        elif retry_unsent and unsent(result) and clock() + backoff <= change_limit:
+            what = 'the unsent request'
+        else:
+            break
+        shown = ((result.stderr if stderr_safe else _structural_stderr(result.stderr)) or '').strip().splitlines()
+        print('transient API error, retrying ' + what + ': ' + (shown[-1] if shown else '(detail withheld)'),
+              file=sys.stderr, flush=True)
+        sleep(backoff)
+    if check and result.returncode != 0:
+        error = subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
+        stderr = result.stderr if isinstance(result.stderr, str) else ''
+        error.safe_stderr = stderr if stderr_safe else _structural_stderr(stderr)
+        raise error
+    return result
+
+
+# For a command fed input, only lines that name fields and reasons, never
+# values: a server-side apply conflict (its summary, the conflicting field
+# paths and their managers) and the status reason of a server error.
+_PATH = r'\.[A-Za-z0-9_./~\-]{1,300}'
+_MANAGER = r'conflicts? with "[^"]{1,200}"( using [\w/.-]+)?:'
+# One conflict is one line ("...: conflict with "m": .path"); several are a
+# summary, a header per manager and one "- .path" line per field.
+_CONFLICT = re.compile(r'(error: )?Apply failed with \d+ conflicts?: ' + _MANAGER + '( ' + _PATH + ')?')
+_MANAGER_LINE = re.compile(_MANAGER)
+_FIELD = re.compile(r'- ' + _PATH)
+_SERVER = re.compile(r'Error from server \((Forbidden|NotFound|AlreadyExists|Conflict|Invalid|BadRequest)\)')
+# A client-side connection failure names only the API address: kept as the
+# reason ("Unable to connect ...: dial tcp: lookup <host> ...: <cause>").
+_DIAL = re.compile(r'.*?(dial tcp[^"]{0,200}?: (server misbehaving|no such host|i/o timeout|connection refused|'
+                   r'connection timed out|operation timed out|no route to host|network is unreachable|'
+                   r'temporary failure in name resolution))', re.I)
+
+
+def _structural_stderr(stderr):
+    kept = []
+    for line in (stderr or '').splitlines():
+        line = line.strip()
+        if _CONFLICT.fullmatch(line) or _MANAGER_LINE.fullmatch(line) or _FIELD.fullmatch(line):
+            kept.append(line)
+        elif _SERVER.match(line):
+            kept.append(_SERVER.match(line).group(0) + ' (detail withheld)')
+        elif _DIAL.match(line):
+            kept.append('cannot reach the API server: ' + _DIAL.match(line).group(1))
+    return '\n'.join(kept) or None
+
+
+FAILURE_DETAIL_LINES = 10
+FAILURE_DETAIL_BYTES = 2048
+
+
+def failure_message(error):
+    """str(error), plus the last lines of a failed command's stderr when
+    run marked it safe to show (never stdout, never the input)."""
+    text = str(error)
+    detail = getattr(error, 'safe_stderr', None)
+    if isinstance(detail, str) and detail.strip():
+        lines = [line for line in detail.strip().splitlines() if line.strip()][-FAILURE_DETAIL_LINES:]
+        while lines and len('\n'.join(lines)) > FAILURE_DETAIL_BYTES:
+            lines = lines[1:] if len(lines) > 1 else [lines[0][-FAILURE_DETAIL_BYTES:]]
+        text += '\n' + '\n'.join(lines)
+    return text
 
 
 def digest(data):
@@ -736,7 +949,7 @@ def _main(argv, stack):
         import install_uninstall
         return install_uninstall.main(selected[1:])
     if selected and selected[0] == 'openshift':
-        # The OpenShift beta in one command: up, down, status --config FILE
+        # The OpenShift beta in one command: up, down, status, bridge-sync --config FILE
         # (docs/operations/openshift.md#quick-start-one-command).
         import openshift_up
         return openshift_up.main(selected[1:])
@@ -2161,5 +2374,5 @@ if __name__ == '__main__':
         sys.exit(main())
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         # Do not serialize process input (which can contain a Secret).
-        print('Installation failed: ' + str(error), file=sys.stderr)
+        print('Installation failed: ' + failure_message(error), file=sys.stderr)
         sys.exit(1)

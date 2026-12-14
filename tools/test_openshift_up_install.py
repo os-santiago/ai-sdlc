@@ -347,7 +347,21 @@ class FakeCluster:
             self.mutations.append(('patch',) + tuple(args[1:3]))
             item = self.find(ALIASES.get(args[1], args[1]), args[2])
             patch_body = json.loads(args[args.index('-p') + 1])
-            if args[1] == 'namespace':
+            if args[1] == 'namespace' and patch_body[0]['path'] == '/metadata/uid':
+                # #1251: the administrator aligns Pod Security labels only,
+                # guarded by the UID and the fresh resourceVersion.
+                if (patch_body[0]['value'] != item['metadata'].get('uid')
+                        or patch_body[1]['value'] != item['metadata'].get('resourceVersion')):
+                    return completed('', 1, 'the server rejected our request: test operation failed')
+                for op in patch_body[2:]:
+                    assert op['op'] == 'add'
+                    if op['path'] == '/metadata/labels':
+                        item['metadata'].setdefault('labels', {})
+                        continue
+                    key = op['path'][len('/metadata/labels/'):].replace('~1', '/').replace('~0', '~')
+                    assert key.startswith(up.installer_identity.POD_SECURITY_PREFIX)
+                    item['metadata'].setdefault('labels', {})[key] = op['value']
+            elif args[1] == 'namespace':
                 # openshift_install.align_verifier_mcs: test, then replace.
                 assert args[args.index('--type') + 1] == 'json'
                 test, change = patch_body
@@ -2047,9 +2061,35 @@ class AdminGroupTests(Base):
         fake = FakeCluster(pipelines_ready=True)
         fake.groups_from_objects = False  # external OIDC: Group objects are not consulted
         installer = Installer()
-        with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*external OIDC.*admins.group'):
+        with self.assertRaisesRegex(ValueError, r'No review showed an administrator group within 180 s .*external OIDC.*admins.group'):
             self.up(fake, installer)
         self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
+        self.assertLess(fake.now, up.ADMIN_GROUP_SECONDS, 'an unseen Group refuses early (#1246)')
+
+    def test_a_failed_review_keeps_its_own_message(self):
+        fake = FakeCluster(pipelines_ready=True)
+        fake.group_lag = 3
+        calls = []
+        real = up.tekton_ci_install.whoami
+
+        def flaky(run, kubectl):
+            calls.append(1)
+            if len(calls) == 2:
+                raise ValueError('Cannot read the installing identity with kubectl auth whoami (SelfSubjectReview); '
+                                 'nothing was changed')
+            return real(run, kubectl)
+        up.tekton_ci_install.whoami = flaky
+        try:
+            with self.assertRaises(ValueError) as caught:
+                self.up(fake, Installer())
+        finally:
+            up.tekton_ci_install.whoami = real
+        self.assertIn('Cannot read the installing identity', str(caught.exception))
+        self.assertNotIn('external OIDC', str(caught.exception))
+        self.assertNotIn('Some reviews already show', str(caught.exception))
+
+    def test_plan_names_the_group_wait_bound(self):
+        self.assertEqual((up.ADMIN_GROUP_SECONDS, up.ADMIN_GROUP_UNSEEN_SECONDS), (600, 180))
 
     def test_up_requires_consecutive_reviews_for_a_created_group(self):
         # #1195: a fresh install recreated the Group; one review showed it,
@@ -2073,10 +2113,16 @@ class AdminGroupTests(Base):
         fake = FakeCluster(pipelines_ready=True)
         fake.group_visibility = [False] + [True, True, False] * 100
         installer = Installer()
-        with self.assertRaisesRegex(ValueError, r'Timed out after 120 s .*3 consecutive reviews.*last state: [12] of 3'):
+        with self.assertRaisesRegex(ValueError, r'Timed out after 600 s .*3 consecutive reviews.*last state: [12] of 3.*Some reviews already show the Group'):
             self.up(fake, installer)
         self.assertLessEqual(fake.now, up.ADMIN_GROUP_SECONDS)
         self.assertEqual([c[0] for c in installer.calls], ['plan'], 'the installer never runs')
+        # #1246: the last kube-apiserver needed more than 120 s; the wait now covers it.
+        fake = FakeCluster(pipelines_ready=True)
+        fake.group_visibility = [False] + [True, True, False] * 5 + [True] * 3
+        _, installer, report = self.up(fake, Installer())
+        self.assertEqual(report['adminGroup']['administratorGroups'], ['ai-sdlc-admins'])
+        self.assertEqual(installer.calls[-1][0], 'local')
 
     def test_up_reviews_with_the_kubeconfig_and_context_it_passes_to_the_installer(self):
         # installerIdentity kubeconfig: the installer runs as the reviewed
@@ -3043,7 +3089,17 @@ class InstallerIdentityTests(Base):
         checks = [c[9:] for c in fake.calls if c[7:9] == ['auth', 'can-i'] and c[2] == session]
         expected = [check for check, _ in up.access_checks(config, report['installerIdentity'])]
         self.assertEqual(checks, expected * up.ADMIN_GROUP_CONFIRMATIONS)
-        self.assertIn(['create', 'pods/portforward', '-n', 'openshift-image-registry'], expected)
+        # #1248: TYPE/NAME is how kubectl auth can-i reads 'pods/portforward';
+        # the subresource goes as --subresource.
+        self.assertIn(['create', 'pods', '--subresource', 'portforward', '-n', 'openshift-image-registry'], expected)
+        for key, namespace, _, rules in up.installer_identity.EXTERNAL_ROLES:
+            resource, _, sub = rules[-1][1][0].partition('/')
+            mine = [c for c in expected if c[-1] == namespace and c[1].split('/')[0] == resource]
+            if sub:
+                self.assertTrue(mine, key)
+                self.assertNotIn(resource + '/' + sub, [arg for c in expected for arg in c], key)
+                for check in mine:
+                    self.assertIn(['--subresource', sub], [check[i:i + 2] for i in range(len(check))], key)
         self.assertIn(['create', 'configmaps', '-n', 'ai-sdlc-production'], expected)
         self.assertIn(['create', 'secrets', '-n', 'ai-sdlc-ci'], expected)
         prepared = sorted(i['metadata']['name'] for i in up.prepared_namespace_objects(config))
@@ -3168,9 +3224,25 @@ class InstallerIdentityTests(Base):
             'meta.helm.sh/release-name': 'ai-sdlc', 'meta.helm.sh/release-namespace': 'ai-sdlc-runtime'}}})
         fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-production', 'labels': {'team': 'x'}}})
         _, _, report = self.up(fake)
-        self.assertEqual({k: v for k, v in report['installerIdentity']['namespaces'].items() if v == 'present'},
-                         {'ai-sdlc-ci': 'present', 'ai-sdlc-executors': 'present', 'ai-sdlc-production': 'present'})
-        self.assertEqual(fake.find('namespaces', 'ai-sdlc-production')['metadata']['labels'], {'team': 'x'})
+        self.assertEqual({k: v for k, v in report['installerIdentity']['namespaces'].items() if v.startswith('present')},
+                         {'ai-sdlc-ci': 'present (pod security labels aligned: pod-security.kubernetes.io/audit, '
+                                        'pod-security.kubernetes.io/enforce, pod-security.kubernetes.io/enforce-version, '
+                                        'pod-security.kubernetes.io/warn)',
+                          'ai-sdlc-executors': 'present',
+                          'ai-sdlc-production': 'present (pod security labels aligned: pod-security.kubernetes.io/audit, '
+                                                'pod-security.kubernetes.io/warn)'})
+        # Only warn and audit change (#1251): an operator's enforce choice is kept.
+        labels = fake.find('namespaces', 'ai-sdlc-production')['metadata']['labels']
+        self.assertEqual(labels['team'], 'x')
+        self.assertEqual({k: v for k, v in labels.items() if k.startswith('pod-security')},
+                         {'pod-security.kubernetes.io/warn': 'restricted', 'pod-security.kubernetes.io/audit': 'restricted'})
+        fake = FakeCluster(pipelines_ready=True)
+        fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-production', 'labels': {
+            'pod-security.kubernetes.io/enforce': 'baseline', 'pod-security.kubernetes.io/warn': 'baseline'}}})
+        _, _, report = self.up(fake)
+        labels = fake.find('namespaces', 'ai-sdlc-production')['metadata']['labels']
+        self.assertEqual(labels['pod-security.kubernetes.io/enforce'], 'baseline', 'never tightened silently')
+        self.assertEqual(labels['pod-security.kubernetes.io/warn'], 'restricted')
 
     def test_a_namespace_prepared_by_an_earlier_up_is_not_a_foreign_installation(self):
         fake = FakeCluster(pipelines_ready=True)
@@ -3182,6 +3254,92 @@ class InstallerIdentityTests(Base):
         self.assertTrue(up.foreign_installation(cluster, 'another-cluster'))
         fake.add({'kind': 'Namespace', 'metadata': {'name': 'ai-sdlc-runtime', 'annotations': {up.OWNER_ANNOTATION: UID}}})
         self.assertTrue(up.foreign_installation(cluster, UID), 'only up\'s preparation is excused')
+
+    def test_every_server_side_applied_namespace_is_prepared_with_its_pod_security_labels(self):
+        # #1251, drift-proof: each Namespace the installer applies server-side
+        # with Pod Security labels, rendered from its own source.
+        import vulnerability_intake_install
+        intake = Path(vulnerability_intake_install.DESIRED, 'namespace.yaml').read_text()
+        sources = {'ai-sdlc-vuln-intake': intake, 'ai-sdlc-production': None}
+        config = up.load(self.write())
+        prepared = {i['metadata']['name']: i for i in up.prepared_namespace_objects(config, UID)}
+        psa = lambda labels: {k: v for k, v in labels.items() if k.partition('/')[0] == PSA_DOMAIN}
+        for name, text in sources.items():
+            with self.subTest(name):
+                expected = (dict(line.strip().split(': ', 1) for line in text.splitlines()
+                                 if line.strip().partition('/')[0] == PSA_DOMAIN)
+                            if text else psa(up.install.PRODUCTION_NAMESPACE_LABELS))
+                self.assertEqual(psa(prepared[name]['metadata']['labels']), expected)
+
+    def test_the_ci_namespace_is_prepared_with_the_catalog_pod_security_labels(self):
+        # #1251: created without them, OpenShift's label synchronizer takes
+        # warn and audit and the installer's server-side apply conflicts.
+        import tekton_ci_install
+        raw, _ = tekton_ci_install.ci_manifests('openshift', **tekton_ci_install.openshift_options(
+            'kata', None, None, ['ai-sdlc-admins'], ['system:serviceaccount:ai-sdlc-system:ai-sdlc-installer']))
+        catalog = [line.strip().split(': ', 1) for line in raw['namespace.yaml'].decode().splitlines()
+                   if line.strip().partition('/')[0] == PSA_DOMAIN]
+        config = up.load(self.write())
+        ci = next(i for i in up.prepared_namespace_objects(config, UID) if i['metadata']['name'] == 'ai-sdlc-ci')
+        self.assertEqual({k: v for k, v in ci['metadata']['labels'].items() if k.partition('/')[0] == PSA_DOMAIN},
+                         dict(catalog))
+
+    def test_a_prepared_ci_namespace_synchronized_to_baseline_is_aligned_by_the_administrator(self):
+        fake = FakeCluster(pipelines_ready=True)
+        config = up.load(self.write())
+        for item in up.prepared_namespace_objects(config, UID):
+            item = copy.deepcopy(item)
+            if item['metadata']['name'] == 'ai-sdlc-ci':
+                for key in ('pod-security.kubernetes.io/warn', 'pod-security.kubernetes.io/audit'):
+                    item['metadata']['labels'][key] = 'baseline'
+            fake.add(item)
+        _, _, report = self.up(fake)
+        state = report['installerIdentity']['namespaces']['ai-sdlc-ci']
+        self.assertIn('pod security labels aligned', state)
+        labels = fake.find('namespaces', 'ai-sdlc-ci')['metadata']['labels']
+        self.assertEqual((labels['pod-security.kubernetes.io/warn'], labels['pod-security.kubernetes.io/audit']),
+                         ('restricted', 'restricted'))
+        self.assertEqual(report['installerIdentity']['namespaces']['ai-sdlc-runtime'], 'present')
+
+    def test_forced_label_sync_is_refused_and_a_replaced_namespace_is_not_patched(self):
+        for case in ('forced', 'replaced', 'synchronized', 'unlabelled'):
+            with self.subTest(case):
+                fake = FakeCluster(pipelines_ready=True)
+                config = up.load(self.write())
+                for item in up.prepared_namespace_objects(config, UID):
+                    item = copy.deepcopy(item)
+                    if item['metadata']['name'] == 'ai-sdlc-ci':
+                        item['metadata']['labels']['pod-security.kubernetes.io/warn'] = 'baseline'
+                        item['metadata'].update(resourceVersion='5', uid='ci-1')
+                        if case == 'forced':
+                            item['metadata']['labels'][up.PSA_LABEL_SYNC] = 'true'
+                        if case == 'unlabelled':
+                            del item['metadata']['labels']
+                    fake.add(item)
+                real = up.ensure_installer_identity
+
+                def meanwhile(cluster, planned):
+                    ns = fake.find('namespaces', 'ai-sdlc-ci')['metadata']
+                    if case == 'replaced':
+                        ns.update(uid='ci-2', resourceVersion='9')
+                    if case == 'synchronized':
+                        ns['resourceVersion'] = '6'  # a controller's update
+                    return real(cluster, planned)
+                up.ensure_installer_identity = meanwhile
+                try:
+                    if case in ('forced', 'replaced'):
+                        with self.assertRaisesRegex(ValueError, 'podSecurityLabelSync=true' if case == 'forced'
+                                                    else 'deleted or replaced since up read it'):
+                            self.up(fake)
+                        labels = fake.find('namespaces', 'ai-sdlc-ci')['metadata']['labels']
+                        self.assertEqual(labels['pod-security.kubernetes.io/warn'], 'baseline')
+                    else:
+                        _, _, report = self.up(fake)
+                        self.assertIn('aligned', report['installerIdentity']['namespaces']['ai-sdlc-ci'])
+                        labels = fake.find('namespaces', 'ai-sdlc-ci')['metadata']['labels']
+                        self.assertEqual(labels['pod-security.kubernetes.io/warn'], 'restricted')
+                finally:
+                    up.ensure_installer_identity = real
 
     def test_an_identity_object_up_did_not_create_is_refused_before_any_change(self):
         for kind, name, namespace in (('Namespace', 'ai-sdlc-system', None), ('ServiceAccount', 'ai-sdlc-installer', 'ai-sdlc-system'),
@@ -4496,6 +4654,124 @@ class InstallerClusterRoleTests(unittest.TestCase):
         # The residual paths, as the plan prints them (escalationNote).
         self.assertIn('**Residual escalation paths.** ' + up.installer_identity.ESCALATION_NOTE + '\n', text)
         self.assertIn('State: unit-tested only', text)
+
+
+PSA_DOMAIN = up.installer_identity.POD_SECURITY_PREFIX.rstrip('/')
+
+
+class TransientReadRetryTests(unittest.TestCase):
+    """#1243: a host resolver or network blip must not end a long, idempotent
+    up; reads retry transient connectivity errors, nothing else."""
+
+    DNS = ('Unable to connect to the server: dial tcp: lookup api.example on 127.0.0.53:53: '
+           'server misbehaving\n')
+
+    def cluster(self, results, clock=lambda: 0):
+        calls, sleeps = [], []
+
+        def run(command, **_):
+            calls.append(command)
+            code, out, err = results.pop(0) if len(results) > 1 else results[0]
+            return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+        config = {'kubeconfig': '/k', 'context': 'c'}
+        return up.Cluster(config, {'kubectl': 'kubectl', 'helm': 'helm'}, run, sleeps.append, clock), calls, sleeps
+
+    def test_transient_dns_error_then_success_returns_the_object(self):
+        cluster, calls, sleeps = self.cluster([(1, '', self.DNS), (0, json.dumps({'kind': 'KataConfig'}), '')])
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cluster.get('kataconfigs', 'example'), {'kind': 'KataConfig'})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [up.READ_BACKOFF_SECONDS[0]])
+        self.assertIn('transient API error, retrying the read', err.getvalue())
+
+    def test_persistent_transient_error_raises_after_the_bound(self):
+        cluster, calls, sleeps = self.cluster([(1, '', self.DNS)])
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'server misbehaving'):
+            cluster.get('kataconfigs', 'example')
+        self.assertEqual(len(calls), up.READ_ATTEMPTS)
+        self.assertEqual(sleeps, list(up.READ_BACKOFF_SECONDS[:up.READ_ATTEMPTS - 1]))
+
+    def test_forbidden_is_not_retried(self):
+        cluster, calls, sleeps = self.cluster([(1, '', 'Error from server (Forbidden): kataconfigs is forbidden\n')])
+        with self.assertRaisesRegex(ValueError, 'Forbidden'):
+            cluster.get('kataconfigs', 'example')
+        self.assertEqual((len(calls), sleeps), (1, []))
+
+    def test_missing_resource_type_is_still_absent_without_retry(self):
+        cluster, calls, _ = self.cluster([(1, '', 'error: the server doesn\'t have a resource type "kataconfigs"\n')])
+        self.assertIsNone(cluster.get('kataconfigs', 'example'))
+        self.assertEqual(len(calls), 1)
+
+    def test_identity_retries_a_transient_error(self):
+        cluster, calls, _ = self.cluster([(1, '', 'dial tcp 10.0.0.1:6443: connect: connection refused\n'),
+                                          (0, 'uid-1', ''), (0, 'v1\nsecurity.openshift.io/v1\n', '')])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(cluster.identity(), 'uid-1')
+        self.assertEqual(len(calls), 3)
+
+    def test_backoff_covers_every_retry(self):
+        self.assertEqual(len(up.READ_BACKOFF_SECONDS), up.READ_ATTEMPTS - 1)
+        self.assertLessEqual(sum(up.READ_BACKOFF_SECONDS), up.READ_RETRY_SECONDS)
+
+    def test_retries_stop_at_the_time_budget(self):
+        now = [0]
+        cluster, calls, sleeps = self.cluster([(1, '', 'dial tcp: i/o timeout\n')], clock=lambda: now[0])
+        cluster.sleep = lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s + 30))
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'i/o timeout'):
+            cluster.get('nodes')
+        # Each attempt costs its backoff plus a 30 s request: the budget ends the retries early.
+        self.assertLess(sum(sleeps) + 30 * len(sleeps), up.READ_RETRY_SECONDS + 30)
+        self.assertLess(len(calls), up.READ_ATTEMPTS)
+
+    def test_reads_inside_a_wait_stop_retrying_at_its_deadline(self):
+        now = [0]
+        cluster, calls, sleeps = self.cluster([(1, '', 'lookup api: server misbehaving\n')], clock=lambda: now[0])
+        cluster.sleep = lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s))
+
+        def check():
+            try:
+                cluster.get('runtimeclasses', 'kata')
+            except ValueError as error:
+                return False, str(error)
+            return True, 'ok'
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'Timed out after 30 s'):
+            cluster.wait('kata', 30, check)
+        self.assertLessEqual(now[0], 30 + up.POLL_SECONDS, 'reads never retry past the wait deadline')
+        self.assertEqual(cluster.deadlines, [], 'the deadline is released')
+
+    def test_identity_names_the_last_error(self):
+        cluster, _, _ = self.cluster([(1, '', 'lookup api: server misbehaving\n')] * 5
+                                     + [(1, '', 'dial tcp: connect: connection refused\n')])
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'cluster identity.*connection refused'):
+            cluster.identity()
+
+    def test_list_reads_retry(self):
+        cluster, calls, _ = self.cluster([(1, '', 'Unable to connect to the server: EOF\n'),
+                                          (0, json.dumps({'items': [{'kind': 'Node'}]}), '')])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(cluster.get('nodes'), [{'kind': 'Node'}])
+        self.assertEqual(len(calls), 2)
+
+    def test_api_groups_failure_is_named_not_reported_as_not_openshift(self):
+        cluster, _, _ = self.cluster([(0, 'uid-1', ''), (1, '', 'error: You must be logged in to the server\n')])
+        with self.assertRaisesRegex(ValueError, 'Cannot read the API groups'):
+            cluster.identity()
+
+    def test_helm_release_retries_a_transient_error(self):
+        cluster, calls, _ = self.cluster([(1, '', 'Error: Kubernetes cluster unreachable: dial tcp: lookup api: '
+                                                  'no such host\n'), (0, json.dumps([{'status': 'deployed'}]), '')])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(up.helm_release(cluster), 'deployed')
+        self.assertEqual(len(calls), 2)
+
+    def test_whoami_reads_through_the_retry(self):
+        review = {'status': {'userInfo': {'username': 'admin', 'groups': ['system:authenticated']}}}
+        cluster, calls, _ = self.cluster([(1, '', 'dial tcp: connect: connection refused\n'), (0, json.dumps(review), '')])
+        import tekton_ci_install
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl),
+                             ('admin', ['system:authenticated']))
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == '__main__':
