@@ -338,3 +338,33 @@ func TestRetryPauseEndsWithTheContext(t *testing.T) {
 		t.Fatalf("err %v after %d calls in %s", err, calls, time.Since(start))
 	}
 }
+
+// Failures a repeat cannot fix are answered by a single request.
+func TestPermanentFailuresAreReadOnce(t *testing.T) {
+	noRetryPause(t)
+	for _, tc := range []struct {
+		name string
+		body string
+		want error
+	}{
+		{"oversize", strings.Repeat("x", 2*1024*1024+1), ErrBound},
+		{"malformed", `{"broken":`, ErrInvalidResponse},
+		{"invalid-snapshot", `{"id":7,"number":3}`, ErrInvalidResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := serverClient(t, func(w http.ResponseWriter, r *http.Request) { calls++; fmt.Fprint(w, tc.body) })
+			if _, err := c.Issue(context.Background(), 3); !errors.Is(err, tc.want) || calls != 1 {
+				t.Fatalf("err %v after %d calls", err, calls)
+			}
+		})
+	}
+	t.Run("dns", func(t *testing.T) {
+		c := serverClient(t, func(w http.ResponseWriter, r *http.Request) {})
+		transport := &countingTransport{fail: 0, next: failingTransport{&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true}}}}
+		c.http.Transport = transport
+		if _, err := c.Issue(context.Background(), 3); !errors.Is(err, ErrDNS) || transport.calls != 1 {
+			t.Fatalf("err %v after %d calls", err, transport.calls)
+		}
+	})
+}

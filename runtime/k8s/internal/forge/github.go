@@ -129,8 +129,10 @@ func transportClass(err error) error {
 // blip used to fail a whole intake scan, age the issue evidence past its
 // window and stop an in-flight generation as snapshot-stale. Only GET is
 // retried (it has no effect to repeat); rate limits, other refusals, DNS
-// failures and invalid or oversized responses fail at once as before, and
-// the caller's context bounds every attempt and pause.
+// failures and invalid or oversized responses fail at once as before. Any
+// ErrTransport is repeated, including one that will not clear (a TLS
+// verification failure): it then fails after the same bounded attempts. The
+// caller's context bounds every attempt and pause.
 var getRetryDelays = []time.Duration{time.Second, 3 * time.Second}
 
 // transientRead reports whether a failed read may succeed if repeated.
