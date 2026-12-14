@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"time"
@@ -195,6 +196,14 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	}
 	claim, e := Claim(ctx, r.Component.DB, ready, id)
 	if e != nil {
+		if RetainQueued(e) {
+			// Stale or unobservable evidence is not a revocation: the
+			// request stays queued, within its own expiry (#1286).
+			if errors.Is(e, errSnapshotStale) {
+				return "source-deferred", ControllerError{"source-preflight-snapshot-stale"}
+			}
+			return "source-deferred", ControllerError{"source-preflight-authority"}
+		}
 		_ = r.Component.DB.RejectQueuedExecution(ctx, id)
 		return "rejected", ErrAuthority
 	}

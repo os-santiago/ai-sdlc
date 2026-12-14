@@ -15,8 +15,10 @@ type revokedSourceAuthority struct{}
 func (revokedSourceAuthority) Error() string { return "queued source authority revoked" }
 func (revokedSourceAuthority) Unwrap() error { return ControllerError{"source-preflight-authority"} }
 
-// Retire only conclusively invalid authority. Observation failures and source
-// outages retain the original queue lifetime; no failed claim is reopened.
+// Retire only conclusively invalid authority. Observation failures, issue
+// evidence that is only older than its window (errSnapshotStale, for example
+// while intake scans fail) and source outages retain the original queue
+// lifetime; no failed claim is reopened.
 func acquireQueuedSource(ctx context.Context, db *store.DB, load PreparationLoader, id string, fetch sourceLoader) (acquiredSource, error) {
 	source, e := preflightSource(ctx, db, load, id, fetch)
 	var revoked revokedSourceAuthority
@@ -31,7 +33,22 @@ func preflightReadinessError(ctx context.Context, err error) error {
 	if ctx.Err() != nil || errors.Is(err, store.ErrObservationUnavailable) {
 		return ControllerError{"source-preflight-authority"}
 	}
+	// Unchanged evidence older than its window authorizes nothing, but a later
+	// complete scan can refresh it: retiring the request would leave the
+	// issue's eligible, planned revision without work until an operator
+	// re-labels it (#1286). The request stays queued until it is claimed or
+	// expires.
+	if errors.Is(err, errSnapshotStale) {
+		return ControllerError{"source-preflight-snapshot-stale"}
+	}
 	return revokedSourceAuthority{}
+}
+
+// RetainQueued reports whether a refused Claim leaves the queued request for
+// a later attempt instead of retiring it: the refusal was only stale or
+// unobservable issue evidence, not a changed or revoked authorization.
+func RetainQueued(err error) bool {
+	return errors.Is(err, errSnapshotStale) || errors.Is(err, store.ErrObservationUnavailable)
 }
 
 type acquiredSource struct {

@@ -190,3 +190,87 @@ func addQueuedWorkItem(t *testing.T, f *preparationFixture) {
 	}
 	f.seedReadinessSnapshot(t, f.Snapshot(f.command.Generation, true))
 }
+
+// Issue #1286: a generation queued while the intake evidence is only older
+// than its window (intake scans failing, for example after forge 5xx) is
+// not authority that was revoked. Retiring it as authority-revoked left the
+// issue's newest intake revision eligible and planned with no work, so the
+// issue stayed stuck until an operator re-labeled it with a scan in
+// between. Stale evidence still authorizes nothing: preflight and Claim
+// refuse, the request stays queued with its original expiry, and it is
+// claimed once a complete scan refreshes the evidence.
+func TestStaleEvidenceKeepsQueuedGenerationUntilRefreshed(t *testing.T) {
+	for _, step := range []string{"preflight", "claim"} {
+		t.Run(step, func(t *testing.T) {
+			f := queuedPreparationFixture(t)
+			ctx := context.Background()
+			id := f.command.ID()
+			before, e := f.db.ReadExecution(ctx, id)
+			if e != nil {
+				t.Fatal(e)
+			}
+			stale := func() {
+				if _, e := f.Admin.Pool.Exec(`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`); e != nil {
+					t.Fatal(e)
+				}
+			}
+			var source acquiredSource
+			if step == "preflight" {
+				stale()
+				fetched := 0
+				_, e = acquireQueuedSource(ctx, f.db, f.load, id, func(context.Context, string, string) (workspacebundle.Bundle, error) {
+					fetched++
+					return workspacebundle.Bundle{}, nil
+				})
+				var revoked revokedSourceAuthority
+				if e == nil || errors.As(e, &revoked) || fetched != 0 || DiagnosticStage(e) != "source-preflight-snapshot-stale" {
+					t.Fatalf("stale evidence at preflight: %v (%s), fetched %d", e, DiagnosticStage(e), fetched)
+				}
+			} else {
+				if source, e = acquireQueuedSource(ctx, f.db, f.load, id, f.source); e != nil {
+					t.Fatal(e)
+				}
+				stale()
+				if _, e = Claim(ctx, f.db, f.readyPolicy, id); !errors.Is(e, ErrAuthority) || !RetainQueued(e) {
+					t.Fatalf("stale evidence at claim: %v", e)
+				}
+			}
+			after, e := f.db.ReadExecution(ctx, id)
+			if e != nil || !after.ExpiresAt.Equal(before.ExpiresAt) {
+				t.Fatal("stale evidence changed the request's expiry")
+			}
+			if f.Count(t, `SELECT count(*) FROM execution_requests WHERE state='queued' AND claim_token IS NULL`) != 1 {
+				t.Fatal("stale evidence retired or claimed the queued generation")
+			}
+			// A complete scan refreshes the evidence: the same request is
+			// acquired and claimed.
+			if _, e := f.Admin.Pool.Exec(`UPDATE intake_cursors SET watermark=clock_timestamp(); UPDATE intake_observations SET observed_at=clock_timestamp()`); e != nil {
+				t.Fatal(e)
+			}
+			if source, e = acquireQueuedSource(ctx, f.db, f.load, id, f.source); e != nil {
+				t.Fatal(e)
+			}
+			claim, e := Claim(ctx, f.db, f.readyPolicy, id)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e = prepare(ctx, f.db, f.load, claim, func(context.Context, string, string) (workspacebundle.Bundle, error) { return source.bundle, nil }); e != nil {
+				t.Fatal(e)
+			}
+		})
+	}
+}
+
+// Stale evidence that also shows a newer intake generation is a revoked
+// authorization: it is still retired at once.
+func TestStaleEvidenceWithNewerGenerationIsStillRetired(t *testing.T) {
+	f := queuedPreparationFixture(t)
+	if _, e := f.Admin.Pool.Exec(`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`); e != nil {
+		t.Fatal(e)
+	}
+	_, e := acquireQueuedSource(context.Background(), f.db, f.load, f.command.ID(), f.source)
+	var revoked revokedSourceAuthority
+	if !errors.As(e, &revoked) || f.Count(t, `SELECT count(*) FROM execution_requests WHERE state='stopped' AND stop_reason='authority-revoked' AND claim_token IS NULL`) != 1 {
+		t.Fatalf("a revoked generation with stale evidence was kept: %v", e)
+	}
+}

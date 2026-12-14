@@ -207,7 +207,7 @@ func DiagnosticStage(err error) string {
 		}
 	}
 	switch stopped.Stage {
-	case "source-preflight-authority", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
+	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
 		return stopped.Stage
 	}
 	if strings.HasPrefix(stopped.Stage, "model-") {
