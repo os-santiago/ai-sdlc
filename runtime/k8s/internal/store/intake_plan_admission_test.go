@@ -71,7 +71,7 @@ func TestIntakePlanAdmissionHelperIsTheOnlyOutboxReadOfTheIntake(t *testing.T) {
 		requireSQLState(t, err, "42501")
 	}
 	var valid bool
-	if err := db.Pool.QueryRowContext(ctx, `SELECT p.prosecdef AND p.provolatile='s'
+	if err := db.Pool.QueryRowContext(ctx, `SELECT p.prosecdef AND p.provolatile='v'
  AND p.proconfig=ARRAY['search_path=pg_catalog'] AND p.proowner=c.relowner
  AND pg_get_userbyid(p.proowner) NOT LIKE 'aisdlc_%'
  AND NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE')

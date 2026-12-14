@@ -79,3 +79,66 @@ func TestCollectorRevisesAnIntakeHoldInPlace(t *testing.T) {
 		t.Fatalf("released hold %+v", closed)
 	}
 }
+
+// A hold the capacity bound evicted is appended again when it changes, so
+// its renewal and release still reach a page; an unchanged retained hold is
+// left alone and an event never published is left to Publish.
+func TestHubRefreshRepublishesAnEvictedHold(t *testing.T) {
+	hub := NewHub(2, "journal")
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	held := func(at time.Time, kind string) []flowevent.Event {
+		h := store.FlowIntakeHold{Repository: "example/app", Issue: 65, Reason: "repository-busy", HeldSince: now.Add(-time.Hour), ObservedAt: at}
+		if kind == flowevent.KindCompleted {
+			h.ReleasedAt = &at
+		}
+		return Derive(store.FlowJournal{ObservedAt: at, IntakeHolds: []store.FlowIntakeHold{h}}, DeriveOptions{})
+	}
+	first := held(now, flowevent.KindWaiting)
+	if len(first) != 1 || hub.Refresh(first, intakeHold) != 0 || hub.Publish(first) != 1 {
+		t.Fatal("a new hold is published, not refreshed")
+	}
+	others := Derive(store.FlowJournal{ObservedAt: now, Intake: []store.FlowIntake{
+		{Repository: "example/app", Issue: 7, Generation: 1, ObservedAt: now},
+		{Repository: "example/app", Issue: 8, Generation: 1, ObservedAt: now}}}, DeriveOptions{})
+	hub.Publish(others)
+	for _, e := range hub.Events() {
+		if intakeHold(e) {
+			t.Fatal("the hold was not evicted")
+		}
+	}
+	if hub.Publish(first) != 0 {
+		t.Fatal("Publish re-published a seen id")
+	}
+	released := held(now.Add(time.Minute), flowevent.KindCompleted)
+	if hub.Refresh(released, intakeHold) != 1 {
+		t.Fatal("an evicted hold's release was not appended again")
+	}
+	var found []flowevent.Event
+	for _, e := range hub.Events() {
+		if intakeHold(e) {
+			found = append(found, e)
+		}
+	}
+	if len(found) != 1 || found[0].ID != first[0].ID || found[0].Kind != flowevent.KindCompleted {
+		t.Fatalf("refreshed hold %+v", found)
+	}
+	if hub.Refresh(released, intakeHold) != 0 {
+		t.Fatal("an unchanged retained hold was refreshed")
+	}
+}
+
+// A hold that ended and began again (a new held_since) is the same event, so
+// the page never keeps an earlier wait open.
+func TestRenewedHoldKeepsItsEventID(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	derive := func(since time.Time) flowevent.Event {
+		events := Derive(store.FlowJournal{ObservedAt: now, IntakeHolds: []store.FlowIntakeHold{{Repository: "example/app", Issue: 65, Reason: "repository-busy", HeldSince: since, ObservedAt: now}}}, DeriveOptions{})
+		if len(events) != 1 {
+			t.Fatalf("events %+v", events)
+		}
+		return events[0]
+	}
+	if a, b := derive(now.Add(-time.Hour)), derive(now.Add(-time.Minute)); a.ID != b.ID || a.Attributes["waitedMs"] == b.Attributes["waitedMs"] {
+		t.Fatal("a renewed hold changed its event id", a.ID, b.ID)
+	}
+}

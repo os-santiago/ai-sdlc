@@ -126,10 +126,12 @@ var ErrLaneCheck = errors.New("repository lane check unavailable")
 //     exist yet) with activity within LaneMaxIdle;
 //   - awaiting the merge: one of those work items has a published pull
 //     request the merge loop may still select (the merge selection's
-//     predicates the intake can read: running work item, current
-//     authority, passed review with complete cleanup, no merge, no terminal
-//     merge stop, fewer than MergeAttempts) with activity within
-//     LaneMergeWait;
+//     predicates the intake can read: running work item, issue not
+//     withdrawn (the merge loop selects only the issue's current intake
+//     generation, so a recorded withdrawal ends it before planning blocks
+//     the work item), current authority, passed review with complete
+//     cleanup, no merge, no terminal merge stop, fewer than MergeAttempts)
+//     with activity within LaneMergeWait;
 //   - settling: one of those work items had activity within LaneSettle (a
 //     lane that stopped).
 //
@@ -190,7 +192,9 @@ var laneBlockerQuery = `WITH lv AS MATERIALIZED (
   OR EXISTS(SELECT 1 FROM rev r WHERE r.work=l.uuid AND r.state='passed' AND NOT EXISTS(SELECT 1 FROM pub p WHERE p.review_id=r.id))
   OR EXISTS(SELECT 1 FROM rph h WHERE h.work=l.uuid AND NOT EXISTS(SELECT 1 FROM rpx x WHERE x.work=h.work AND (x.parent_review_id=h.parent OR x.parent_verification_id=h.parent)))
   OR EXISTS(SELECT 1 FROM rpx x WHERE x.work=l.uuid AND x.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM ex e WHERE e.id=x.child_request_id)) AS waiting,
-  l.status='running' AND EXISTS(SELECT 1 FROM pub p JOIN rev r ON r.id=p.review_id
+  l.status='running' AND NOT EXISTS(SELECT 1 FROM intake_heads h JOIN intake_revisions i ON i.repository=h.repository AND i.issue_number=h.issue_number AND i.generation=h.generation
+   WHERE h.repository=$1 AND h.issue_number=l.issue AND h.generation>0 AND convert_from(i.payload,'UTF8')::jsonb->>'eligible'='false')
+  AND EXISTS(SELECT 1 FROM pub p JOIN rev r ON r.id=p.review_id
    WHERE p.work=l.uuid AND p.state='published' AND p.published_at IS NOT NULL AND p.authority_revision=$3 AND r.state='passed' AND r.cleanup_state='complete'
     AND NOT EXISTS(SELECT 1 FROM mrg m WHERE m.publication_id=p.id AND (m.state='merged' OR (m.state='failed' AND m.reason<>'` + MergeNotSent + `')))
     AND (SELECT count(*) FROM mrg m WHERE m.publication_id=p.id)<` + strconv.Itoa(MergeAttempts) + `) AS awaiting_merge,

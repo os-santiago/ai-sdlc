@@ -833,3 +833,28 @@ func TestFailedHoldReleaseIsReported(t *testing.T) {
 		t.Fatalf("release after the grant %+v", result)
 	}
 }
+
+// A recorded withdrawal ends the awaiting-merge condition at once: the merge
+// loop selects only the issue's current intake generation, so the
+// withdrawn issue's published pull request is never merged, even before
+// planning blocks its work item.
+func TestRecordedWithdrawalEndsAwaitingMerge(t *testing.T) {
+	f := laneSetup(t, 270, 271)
+	repo := f.poller.Config.Repository
+	f.scan(t)
+	item := f.workItem(t, repo, 270, "running", 60)
+	candidate := f.execution(t, repo, item, "stopped", 60)
+	f.exec(t, `UPDATE execution_requests SET claim_until=clock_timestamp()-interval '1 hour' WHERE id=$1`, candidate)
+	f.reviewed(t, item, candidate, 20)
+	f.publication(t, repo, candidate, "published", true, 15)
+	if f.blocker(t, 271) != 270 {
+		t.Fatal("a published pull request awaiting its merge did not hold the repository")
+	}
+	issue := f.lanes.issues[270]
+	issue.Labels = nil
+	f.lanes.issues[270] = issue
+	// The scan records 270's withdrawal first (creation order), then 271.
+	if result := f.scan(t); result.Recorded != 2 || f.recorded(t, 271) == "" || f.hold(t, 271) != 0 {
+		t.Fatalf("scan after the withdrawal %+v", result)
+	}
+}

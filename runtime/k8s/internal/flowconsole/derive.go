@@ -212,7 +212,9 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 }
 
 // intakeHolds emits each intake hold (docs/operations/repository-lanes.md)
-// as one event per hold, keyed by when it began. An active hold is the issue
+// as one event per held issue, keyed by the issue as its row is: a hold that
+// ends and begins again before the console reads it revises the same event,
+// so no earlier wait is left open. An active hold is the issue
 // waiting at intake: step held, the hold's bounded reason (repository-busy)
 // as diagnostic. It is dated at the hold's latest renewal, not at its start,
 // so a hold longer than the console window (a quarantine can last days) is
@@ -237,7 +239,7 @@ func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
 		}
 		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10))
 		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, h.Reason, at, 0, 0, attributes,
-			h.Repository, strconv.Itoa(h.Issue), "held", h.HeldSince.UTC().Format(time.RFC3339Nano))
+			h.Repository, strconv.Itoa(h.Issue), "held")
 	}
 }
 

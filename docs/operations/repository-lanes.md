@@ -57,7 +57,7 @@ issue (see below).
 | **Admission or planning pending** | Its newest revision is eligible under the current authority, under any intake configuration of the repository, and planning has not processed it. | Admission decided against it, or the signed hand-off to admission or from admission to planning is exhausted and its last attempt's lease has ended (the relay marks a hand-off exhausted when it reserves that attempt, before sending it), or `store.LanePlanningHorizon` (40 minutes: two hand-offs of `store.OutboxRetryHorizon`, 20 minutes each) passed since it was recorded. |
 | **Work pending** | One of its live (`ready` or `running`) work items that has not merged has a request queued at any stage, or a claimed one, or an external review round of its pull request is still planned. | A queued request until it expires; a claimed generation until its command expires (plus the settle window); another claimed stage request until its lease lapsed `store.LaneMaxIdle` ago; an external review round until its deadline. |
 | **Waiting for the next stage** | One of those work items has no generation yet, a captured candidate without a verification, a passed verification without a review, a passed review without a publication, a forwarded review or verification repair not derived yet, or a derived repair whose generation request does not exist yet. | `store.LaneMaxIdle` (30 minutes) after the lane's last activity. |
-| **Awaiting the merge** | One of those work items has a published pull request the merge loop may still select: the work item is `running`, the generation ran under the current authority, its review passed with complete cleanup, and the publication has no merge, no terminal merge stop and fewer than the allowed merge attempts. | `store.LaneMergeWait` (4 hours) after the lane's last activity. An authority rotation, a withdrawal or a terminal merge stop releases at once. |
+| **Awaiting the merge** | One of those work items has a published pull request the merge loop may still select: the work item is `running`, the generation ran under the current authority, its review passed with complete cleanup, and the publication has no merge, no terminal merge stop and fewer than the allowed merge attempts. | `store.LaneMergeWait` (4 hours) after the lane's last activity. An authority rotation, a recorded withdrawal or a terminal merge stop ends this condition at once; the lane's recent activity can still hold the repository for up to `store.LaneSettle` after it. |
 | **Stopped recently** | One of those work items had any activity. | `store.LaneSettle` (5 minutes). |
 | **Merged recently** | One of its work items merged. | `store.LaneSettle`. `main` has moved, but a scan that read `main` just before that merge must not record against it. |
 | **Delivering** | A delivery run of the issue is queued or claimed (building, releasing, deploying or verifying production, including the soak). | `store.LaneDeliveryMax` (1 hour) after the run's last update. A run awaiting an approval never holds. |
@@ -96,8 +96,8 @@ writes nothing, so a short bound would free the repository while the pull
 request may still merge, and the next issue would end `base-moved`: the
 original bug. The awaiting-merge bound is therefore `store.LaneMergeWait`
 (4 hours). The trade-off: a pull request that will never be selected again
-holds the repository for up to 4 hours. Release it sooner by withdrawing or
-re-labeling its issue.
+holds the repository for up to 4 hours. Release it sooner by withdrawing its
+issue (see below).
 
 ### Why a delivery holds only while it works
 
@@ -155,7 +155,11 @@ is cleared ([delivery controller](delivery-controller.md)).
   the intake logs
   `warning: intake could not release repository lane holds it no longer renews; the next complete scan retries`,
   counts it in `ai_sdlc_intake_hold_release_failures_total` and leaves the
-  gauge at its previous value.
+  gauge at its previous value. When the same scan also renewed or began a
+  hold, the scan is incomplete instead: the intake logs
+  `intake scan incomplete at lane-holds; cursor retained`, backs off, and
+  neither the warning nor the counter is emitted
+  ([intake backoff](intake-backoff.md)).
 - **Database.** `intake_lane_holds` (migration 0072) keeps one row per held
   issue: the blocking issue, when the hold began, when the intake last renewed
   it and when it released it. A hold that a complete scan does not renew (the
@@ -170,8 +174,9 @@ repository sooner, withdraw the blocking issue (remove its trigger label, or
 close it): intake records the withdrawal, planning blocks its work item, and
 the next scan records the held issue. This is the only way to release a
 quarantine before reconciliation resolves it. Re-labeling the blocking issue
-also works for the other lane conditions: its new revision supersedes its own
-lane.
+does not release the repository: intake records a new eligible revision of
+it, which keeps the repository busy while it waits for planning and can
+start a new lane of that issue.
 
 A delivery is the exception. While the blocking issue has a delivery run
 that is queued or claimed, neither withdrawing nor re-labeling it releases
@@ -226,5 +231,13 @@ the next scan after the upgrade decides again.
   lane that stopped holds it for up to `store.LaneSettle`.
 - A quarantine holds, with no time bound, until it is resolved or the issue
   is withdrawn.
+- A merge holds the repository for `store.LaneSettle` and a working delivery
+  run for `store.LaneDeliveryMax`, but nothing counts a merge whose delivery
+  run the delivery controller has not recorded yet. If that controller is
+  away longer than the settle window, the next issue may be recorded, merge,
+  and have its delivery run supersede the earlier issue's for the same module.
+  This does not risk `base-moved` (the next issue's source is read after the
+  earlier merge moved `main`), and the newer run delivers both changes; only
+  the earlier issue's own delivery run is lost from view.
 - The check fails open when it cannot run; watch
   `ai_sdlc_intake_lane_check_unavailable_total`.
