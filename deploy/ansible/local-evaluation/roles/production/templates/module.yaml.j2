@@ -296,12 +296,20 @@ spec:
               port: http
             periodSeconds: 10
             timeoutSeconds: 5
+          # Liveness through the module's API (its smoke path): the database
+          # keeps no volume and the schema is created only at startup, so a
+          # database pod recreated alone (a node reboot) leaves the running
+          # application without tables. The API then fails and the kubelet
+          # restarts the application, which recreates them (#1256). The path is
+          # the role's smoke path: changing a module's API smoke path requires
+          # re-running the role.
           livenessProbe:
             httpGet:
-              path: /q/health/live
+              path: {{ m.smoke }}
               port: http
             periodSeconds: 10
             timeoutSeconds: 5
+            failureThreshold: 6
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
