@@ -181,13 +181,17 @@ generated tools can write:
   looks the same; either way the generation ended on a budget. Reviewer runs
   always keep 22.
 - A generation with a call allocation (a first attempt's `modelCalls` or a
-  repair child's `remainingCalls`) also exits **25** when it asks for a call
-  beyond that allocation. The model mailbox does not publish the call. It
+  repair child's `remainingCalls`) also ends as SCC's exit 22 would when it
+  asks for a call beyond that allocation: **25** before its time budget,
+  **26** at or after it. The model mailbox does not publish the call. It
   publishes the call budget marker, and the launcher ends SCC between steps
   ([#957](https://github.com/os-santiago/ai-sdlc/issues/957),
   [repair reserve](review-repair.md#repair-reserve)). The mailbox log says
-  `model call allocation ended calls=N`. A controller stop after a failed
-  model call keeps its exit 27.
+  `model call allocation ended calls=N`. A failed marker publication is
+  retried on the agent's next request beyond the allocation, at most three
+  times, and that request is never published either. A controller stop
+  after a failed model call keeps its exit 27, even when both markers appear
+  together.
 
 A step budget ending is a generator efficiency signal, not a safety signal: in
 the evaluation batteries the generator had usually made its change and seen the

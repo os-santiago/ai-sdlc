@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -128,6 +129,10 @@ func TestCallBudgetEndMapsToTheStepBudgetExit(t *testing.T) {
 			t.Fatal(name, got)
 		}
 	}
+	// At or after the time budget it is classified like SCC's exit 22 there.
+	if got := launcherExit(Assignment{}, p, sccRun{err: ErrProcess, byCallBudget: true}, false, 900*time.Second, time.Second); got != TimeBudgetExitCode {
+		t.Fatal("call budget end at the deadline", got)
+	}
 	if got := launcherExit(Assignment{}, p, sccRun{err: ErrProcess, byStop: true, byCallBudget: true}, false, time.Second, time.Second); got != ModelFailureExitCode {
 		t.Fatal("controller stop lost its precedence", got)
 	}
@@ -171,5 +176,44 @@ func TestWorkloadPassesTheCallLimitToTheMailbox(t *testing.T) {
 	})
 	if i := slices.Index(repairCommand, "--model-calls"); i < 0 || repairCommand[i+1] != "16" {
 		t.Fatal("repair mailbox", repairCommand)
+	}
+}
+
+// Both markers appear between polls: the call budget watch kills SCC first,
+// and the cancelled stop watch never read its marker. The exact stop marker
+// is checked again before the run is classified, so the controller's stop
+// still wins (exit 27, the model-failure capture). A call budget alone, or a
+// stop marker for another assignment, keeps the call budget end.
+func TestStopWinsWhenBothMarkersAppearBetweenPolls(t *testing.T) {
+	stopDirectory = t.TempDir()
+	t.Cleanup(func() { stopDirectory = WorkspaceDirectory })
+	p := Profile{Version: ProfileVersion, MaxSeconds: 900}
+	markers := ends{stop: Stop{StopVersion, callBudgetPod, strings.Repeat("a", 64)}, calls: CallBudget{CallBudgetVersion, callBudgetPod, 10}}
+	missed, spent := func() bool { return false }, func() bool { return true }
+	if byStop, byBudget := collectEnds(p, markers, missed, spent); byStop || !byBudget {
+		t.Fatal("call budget alone", byStop, byBudget)
+	}
+	other := markers.stop
+	other.AssignmentSHA256 = strings.Repeat("b", 64)
+	if PublishStop(stopDirectory, other) != nil {
+		t.Fatal("publish")
+	}
+	if byStop, _ := collectEnds(p, markers, missed, spent); byStop {
+		t.Fatal("stop for another assignment won")
+	}
+	stopDirectory = t.TempDir()
+	if PublishStop(stopDirectory, markers.stop) != nil || PublishCallBudget(stopDirectory, markers.calls) != nil {
+		t.Fatal("publish")
+	}
+	byStop, byBudget := collectEnds(p, markers, missed, spent)
+	if !byStop || !byBudget {
+		t.Fatal("stop lost to the call budget", byStop, byBudget)
+	}
+	if got := launcherExit(Assignment{}, p, sccRun{err: ErrProcess, byStop: byStop, byCallBudget: byBudget}, false, time.Second, time.Second); got != ModelFailureExitCode {
+		t.Fatal("exit", got)
+	}
+	// Without a call budget end the stop watch alone decides, as before.
+	if byStop, _ := collectEnds(p, markers, missed, missed); byStop {
+		t.Fatal("stop re-read without a call budget end")
 	}
 }

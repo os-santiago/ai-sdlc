@@ -95,9 +95,10 @@ func TestHTTPExchangeAndLocalQuota(t *testing.T) {
 }
 
 // A generation's call limit (#957): the mailbox serves exactly that many
-// calls, then never publishes another request. The first request beyond it
-// calls the end hook once (the executor's call budget marker) and every such
-// request is refused with local_call_allocation.
+// calls, then never publishes another request. A request beyond it calls the
+// end hook (the executor's call budget marker), a hook that keeps failing at
+// most maxCallEndAttempts times, and every such request is refused with
+// local_call_allocation.
 func TestCallLimitEndsTheGenerationInsteadOfPublishing(t *testing.T) {
 	s, _ := newTestStore(t)
 	handler, err := NewServer(s, testIdentity, time.Second)
@@ -132,7 +133,7 @@ func TestCallLimitEndsTheGenerationInsteadOfPublishing(t *testing.T) {
 	if ended != 0 {
 		t.Fatal("ended within the allocation")
 	}
-	for range 3 {
+	for range maxCallEndAttempts + 2 {
 		r := result(t, send(server, testBody), 429)
 		if !strings.Contains(string(r.body), "local_call_allocation") {
 			t.Fatal("refusal", string(r.body))
@@ -141,8 +142,46 @@ func TestCallLimitEndsTheGenerationInsteadOfPublishing(t *testing.T) {
 			t.Fatal("request beyond the allocation published")
 		}
 	}
-	if ended != 1 {
+	if ended != maxCallEndAttempts {
 		t.Fatal("end hook calls", ended)
+	}
+}
+
+// A failed publication of the allocation's end is retried on the agent's
+// next request beyond it, and stops once it succeeds; the request itself
+// is never published either way.
+func TestCallLimitRetriesAFailedEndPublication(t *testing.T) {
+	s, _ := newTestStore(t)
+	handler, err := NewServer(s, testIdentity, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := 0
+	if err := handler.LimitCalls(1, func() error {
+		ended++
+		if ended < 2 {
+			return errors.New("transient")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	done := send(server, testBody)
+	request := awaitRequest(t, s)
+	if err := s.WriteResponse(testIdentity, testResponse(request)); err != nil {
+		t.Fatal(err)
+	}
+	result(t, done, 200)
+	for i, want := range []int{1, 2, 2, 2} {
+		r := result(t, send(server, testBody), 429)
+		if ended != want || !strings.Contains(string(r.body), "local_call_allocation") {
+			t.Fatal("attempt", i, ended, string(r.body))
+		}
+		if _, err := s.ReadRequest(testIdentity); err == nil {
+			t.Fatal("request beyond the allocation published")
+		}
 	}
 }
 

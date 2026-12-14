@@ -334,11 +334,12 @@ func launcherExit(a Assignment, p Profile, end sccRun, runEnded bool, monotonic,
 		return ModelFailureExitCode
 	}
 	// The mailbox refused a call beyond the generation's call allocation
-	// (CallBudget, #957): it ended between steps, on its step budget, and
-	// is exported like SCC's own step budget end. A controller's stop
-	// above takes precedence.
+	// (CallBudget, #957): it ended between steps, like SCC's budget exit
+	// 22, and is exported and classified the same way (the step budget, or
+	// the time budget at or after its deadline). A controller's stop above
+	// takes precedence.
 	if spent {
-		return StepBudgetExitCode
+		return budgetExitCode(p, monotonic, wall)
 	}
 	// A continuation that failed on its own, or that the run's own time
 	// cut, exports the earlier run's finished change, restored from its
@@ -398,7 +399,21 @@ func runGeneration(runCtx context.Context, p Profile, stop ends, env, args []str
 	stopped := watchStop(sccCtx, p, stop.stop, stopSCC)
 	spent := watchCallBudget(sccCtx, p, stop.calls, stopSCC)
 	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
-	return sccRun{label: label, byStop: stopped(), byCallBudget: spent(), err: err}
+	byStop, byCallBudget := collectEnds(p, stop, stopped, spent)
+	return sccRun{label: label, byStop: byStop, byCallBudget: byCallBudget, err: err}
+}
+
+// collectEnds ends both watches once SCC has ended and reports which markers
+// ended the run. The controller's stop always wins: when the call budget
+// watch killed SCC, the stop marker may already be present while its own
+// watch, cancelled by that kill, never read it, so the exact stop marker is
+// checked again before the run is classified as a call budget end.
+func collectEnds(p Profile, stop ends, stopped, spent func() bool) (byStop, byCallBudget bool) {
+	byStop, byCallBudget = stopped(), spent()
+	if byCallBudget && !byStop && p.Version == ProfileVersion {
+		byStop = stopPresent(stopDirectory, stop.stop)
+	}
+	return byStop, byCallBudget
 }
 
 // buildChecked runs the build check after a clean SCC exit (build_check.go):

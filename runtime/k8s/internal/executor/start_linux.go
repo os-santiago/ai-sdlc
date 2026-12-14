@@ -201,11 +201,31 @@ func WatchStop(ctx context.Context, parent string, expected Stop) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		raw, found, e := readControl(fd, "stop")
-		var observed Stop
-		if e == nil && found && strictBound(raw, workspacebundle.Digest(raw), 1024, []string{"version", "podUID", "assignmentSHA256"}, &observed) == nil && observed == expected {
+		if stopAt(fd, expected) {
 			return nil
 		}
 		timer.Reset(stopPoll)
 	}
+}
+
+// stopAt reports whether the exact stop marker expected is present in the
+// control directory fd now (WatchStop's match).
+func stopAt(fd int, expected Stop) bool {
+	raw, found, e := readControl(fd, "stop")
+	var observed Stop
+	return e == nil && found && strictBound(raw, workspacebundle.Digest(raw), 1024, []string{"version", "podUID", "assignmentSHA256"}, &observed) == nil && observed == expected
+}
+
+// stopPresent reports whether the exact stop marker expected is present under
+// parent now.
+func stopPresent(parent string, expected Stop) bool {
+	if !expected.valid() {
+		return false
+	}
+	fd, err := openControl(parent)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	return stopAt(fd, expected)
 }
