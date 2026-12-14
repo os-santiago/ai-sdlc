@@ -15,6 +15,24 @@ After `n` consecutive incomplete scans, the next scan waits `30 s × 2^min(n,6)`
 up to 24 hours. A complete scan sets the failure count back to 0, and the next scan
 runs after the configured poll interval.
 
+A transient failure is retried sooner: when GitHub answered `5xx` or the
+request did not complete (the `-status-5xx`, `-transport` and
+`-transport-timeout` steps below), the next scan waits at most one poll
+interval (`pollSeconds`), however many failures came before. Such a blip
+usually clears within seconds, and the issue evidence that in-flight work
+relies on is only refreshed by a complete scan: with the exponential backoff
+two `5xx` answers in a row aged it for minutes after GitHub had recovered, and
+stopped generation (`execution-authority-snapshot-stale`) and verification
+(`candidate-import-fence`) runs. Retrying at the poll interval asks GitHub no
+more often than a healthy installation does. The failure count still grows,
+and an explicit `Retry-After` longer than one minute is still honoured; the
+forge's default one-minute floor for an answer without one is not applied.
+A DNS failure (a node without egress), a rate limit (`403`, `429`), any other
+refusal, an oversized or invalid response and a database failure keep the
+exponential backoff. In-flight stages size their wait for fresh evidence on
+this retry: see
+[bounded wait for stale evidence](executor-failure-diagnostics.md#bounded-wait-for-stale-evidence).
+
 Each incomplete scan logs one bounded line. It never includes a URL, a
 credential or issue content:
 

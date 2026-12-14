@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -234,10 +235,11 @@ func (e staleEvidence) Unwrap() error               { return ErrAuthority }
 func (e staleEvidence) AuthorityStep() string       { return "snapshot-stale" }
 func (e staleEvidence) EvidenceWait() time.Duration { return e.wait }
 
-// staleEvidenceWait is one poll interval, but at least the intake's 60-second
-// retry after a first incomplete scan, plus 30 seconds for that scan to finish,
-// at most two minutes.
+// staleEvidenceWait is intake.EvidenceRefreshWait: two poll intervals plus the
+// 90-second scan bound, at most five minutes. The intake retries a transient
+// GitHub failure after at most one poll interval, so the wait usually covers
+// the next scan failing too and the following one completing; failed scans
+// that run long themselves can outlast it (see intake.EvidenceRefreshWait).
 func staleEvidenceWait(pollSeconds int) time.Duration {
-	wait := max(time.Duration(pollSeconds)*time.Second, 60*time.Second) + 30*time.Second
-	return min(wait, 2*time.Minute)
+	return intake.EvidenceRefreshWait(pollSeconds)
 }

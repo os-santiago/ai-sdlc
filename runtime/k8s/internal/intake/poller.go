@@ -133,7 +133,7 @@ func (p Poller) PollScan(ctx context.Context, now time.Time) (ScanResult, error)
 	if _, _, err := p.current(); err != nil {
 		return ScanResult{}, scanFailure("authority", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, scanBound)
 	defer cancel()
 	reserved, err := p.reserve(ctx, now)
 	if err != nil {
@@ -159,26 +159,11 @@ func (p Poller) finish(ctx context.Context, reserved lease, now time.Time) (Scan
 	// bounded backoff. The lease predicate prevents a stale replica finishing.
 	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer finishCancel()
-	delay := time.Duration(p.Config.PollSeconds) * time.Second
 	failures := 0
 	if scanErr != nil {
-		failures = reserved.failures + 1
-		if failures > 20 {
-			failures = 20
-		}
-		exponent := failures
-		if exponent > 6 {
-			exponent = 6
-		}
-		delay = time.Duration(1<<exponent) * 30 * time.Second
-		if delay > time.Hour {
-			delay = time.Hour
-		}
-		var api *forge.APIError
-		if errors.As(scanErr, &api) && api.RetryAfter > delay {
-			delay = api.RetryAfter
-		}
+		failures = min(reserved.failures+1, 20)
 	}
+	delay := ScanDelay(p.Config.PollSeconds, failures, scanErr)
 	updated, finishErr := p.DB.Pool.ExecContext(finishCtx, `UPDATE intake_cursors SET watermark=CASE WHEN $1 THEN $2 ELSE watermark END,next_poll=$3,failures=$4,lease_token=NULL,lease_until=NULL WHERE repository=$5 AND config_digest=$6 AND lease_token=$7 AND lease_until>now()`, scanErr == nil, now, time.Now().Add(delay), failures, p.Config.Repository, p.Config.Digest(), reserved.token)
 	// A scan failure keeps its own step even when the cursor update fails too.
 	if finishErr != nil {
@@ -504,6 +489,75 @@ func (p Poller) laneBlocker(ctx context.Context, tx *sql.Tx, snapshot Snapshot) 
 		return 0, false, err
 	}
 	return blocker, true, nil
+}
+
+// scanBound bounds one scan (PollScan), so a retried scan completes or fails
+// within it.
+const scanBound = 90 * time.Second
+
+// ScanDelay is the wait before the next scan: the poll interval after a
+// complete scan, and after the n-th consecutive incomplete one 30 s x
+// 2^min(n,6), at most an hour, or a longer GitHub Retry-After or rate-limit
+// reset.
+//
+// A transient failure (transientScanFailure: a GitHub 5xx or a request that
+// did not complete) is retried after at most one poll interval instead, so a
+// GitHub blip does not age the issue evidence for minutes after it ended and
+// stop in-flight work (EvidenceRefreshWait sizes the stages' wait on this).
+// Retrying it at the poll interval asks GitHub no more often than a healthy
+// installation does. An explicit Retry-After or rate-limit reset longer than
+// the forge's default one-minute floor is still honoured; that floor itself
+// is not applied to a transient failure. Rate limits (403, 429) and every
+// other failure keep the exponential backoff.
+func ScanDelay(pollSeconds, failures int, scanErr error) time.Duration {
+	poll := time.Duration(pollSeconds) * time.Second
+	if scanErr == nil {
+		return poll
+	}
+	delay := time.Duration(1<<min(failures, 6)) * 30 * time.Second
+	if delay > time.Hour {
+		delay = time.Hour
+	}
+	transient := transientScanFailure(scanErr)
+	if transient && delay > poll {
+		delay = poll
+	}
+	var api *forge.APIError
+	if errors.As(scanErr, &api) && api.RetryAfter > delay && (!transient || api.RetryAfter > time.Minute) {
+		delay = api.RetryAfter
+	}
+	return delay
+}
+
+// transientScanFailure reports a scan failure that usually clears within
+// seconds: GitHub answered 5xx, or the request did not complete (connection
+// refused or reset, TLS or client timeout, which includes a scan that reached
+// its own bound). DNS failures (a node without egress), refusals, rate
+// limits, oversized or invalid responses and database failures are not.
+func transientScanFailure(err error) bool {
+	var api *forge.APIError
+	if errors.As(err, &api) {
+		return api.Status >= 500 && api.Status <= 599
+	}
+	return errors.Is(err, forge.ErrTransport)
+}
+
+// MaxEvidenceRefreshWait caps EvidenceRefreshWait for every poll interval.
+const MaxEvidenceRefreshWait = 5 * time.Minute
+
+// EvidenceRefreshWait is how long an in-flight stage whose issue evidence is
+// refused only as stale (unchanged, but older than its window) may wait for a
+// complete scan to refresh it: two poll intervals plus one scan bound, at
+// most MaxEvidenceRefreshWait. Because a transient failure is retried after
+// at most one poll interval (ScanDelay), it usually covers the next scan
+// failing as well and the one after it completing. That is not guaranteed:
+// the bound counts one scan duration, so failed scans that themselves run
+// long (up to their 90-second bound) can outlast it. A longer
+// outage, a DNS failure, a rate limit or a longer Retry-After still ends the
+// wait first, and the stage then stops as before. Waiting never refreshes or
+// authorizes anything itself: only a complete scan refreshes the evidence.
+func EvidenceRefreshWait(pollSeconds int) time.Duration {
+	return min(2*time.Duration(pollSeconds)*time.Second+scanBound, MaxEvidenceRefreshWait)
 }
 
 // scanError names the bounded scan step that failed, so an incomplete scan's

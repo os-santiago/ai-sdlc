@@ -32,8 +32,11 @@ func (db *DB) ReadExecutionEvidence(ctx context.Context, work, repository string
 
 // ReadVerificationEvidence is read-only and requires the independent identity.
 // Its caller must still validate the original signed request and current issue.
+// Like the worker's reader it returns ErrEvidenceStale together with the
+// stale evidence, so the verifier can refuse a changed snapshot at once and
+// wait for a complete intake scan only when the evidence is unchanged.
 func (db *DB) ReadVerificationEvidence(ctx context.Context, work, repository string, issue, maximumAgeSeconds int) (ExecutionEvidence, error) {
-	return withoutStale(db.readExecutionEvidence(ctx, "verifier", work, repository, issue, maximumAgeSeconds))
+	return db.readExecutionEvidence(ctx, "verifier", work, repository, issue, maximumAgeSeconds)
 }
 
 func ReadVerificationEvidenceTx(ctx context.Context, tx *sql.Tx, work, repository string, issue, maximumAgeSeconds int) (ExecutionEvidence, error) {

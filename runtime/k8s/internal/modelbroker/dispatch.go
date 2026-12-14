@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -86,7 +87,7 @@ func (d Dispatcher) authorizeWaiting(ctx context.Context, scope store.ModelScope
 			return until, err
 		}
 		if waitUntil.IsZero() {
-			waitUntil = time.Now().Add(min(wait, 2*time.Minute))
+			waitUntil = time.Now().Add(min(wait, intake.MaxEvidenceRefreshWait))
 			if latest.Before(waitUntil) {
 				waitUntil = latest
 			}

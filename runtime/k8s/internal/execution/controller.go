@@ -9,6 +9,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
@@ -718,7 +719,7 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 			}
 			now := time.Now()
 			if staleUntil.IsZero() {
-				staleUntil = now.Add(min(stale.EvidenceWait(), 2*time.Minute))
+				staleUntil = now.Add(min(stale.EvidenceWait(), intake.MaxEvidenceRefreshWait))
 			}
 			if !now.Before(staleUntil) {
 				return driveStop{"execution-authority-snapshot-stale"}

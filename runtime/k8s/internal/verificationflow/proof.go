@@ -106,6 +106,14 @@ func currentProof(ctx context.Context, db *store.DB, load PolicyLoader, id strin
 	if errors.Is(err, store.ErrObservationUnavailable) {
 		return unavailable()
 	}
+	// Unchanged evidence older than its window (only CandidateSnapshot
+	// reports it, with the validated snapshot) still runs every check below,
+	// so a changed revision, recipe, policy or receipt refuses at once; it is
+	// reported as stale only when all of them pass.
+	stale := false
+	if errors.Is(err, execution.ErrSnapshotStale) {
+		stale, err = true, nil
+	}
 	_, selected := verification.SelectRecipe(c.Repository, snapshot.Issue.Body)
 	if err != nil || snapshot.Revision != c.IssueRevision || !selected {
 		return reject()
@@ -120,7 +128,69 @@ func currentProof(ctx context.Context, db *store.DB, load PolicyLoader, id strin
 	if _, err = verification.Verify(latest, receipt, r.Payload, time.Now()); err != nil {
 		return reject()
 	}
+	if stale {
+		return verification.Command{}, store.VerificationCandidate{}, intake.Snapshot{}, evidenceStale{wait: intake.EvidenceRefreshWait(config.PollSeconds)}
+	}
 	return c, candidate, snapshot, nil
+}
+
+// evidenceStale refuses a proof whose only fault is issue evidence older than
+// its window: the snapshot is unchanged and every other check passed, but no
+// complete intake scan has refreshed it (for example while GitHub answers
+// 5xx). It unwraps to store.ErrObservationUnavailable, so a queued request is
+// observed again before its expiry instead of being rejected, and every
+// caller that requires a current proof still refuses. EvidenceWait bounds how
+// long an in-flight step may wait for a complete scan (awaitFreshProof);
+// waiting never extends a claim or the command's expiry.
+type evidenceStale struct{ wait time.Duration }
+
+func (e evidenceStale) Error() string               { return "verification issue evidence is stale" }
+func (e evidenceStale) Unwrap() error               { return store.ErrObservationUnavailable }
+func (e evidenceStale) EvidenceWait() time.Duration { return e.wait }
+
+// evidenceRetry is the pause between proof checks while the only refusal is
+// stale issue evidence.
+var evidenceRetry = 3 * time.Second
+
+// evidenceClaimReserve is the claim time an evidence wait leaves for the
+// check that follows it and the caller's renewal.
+const evidenceClaimReserve = 15 * time.Second
+
+// awaitFreshProof calls check until it returns anything other than a
+// stale-evidence refusal (evidenceStale), and returns that result. While the
+// refusal is stale it checks again every evidenceRetry, until the refusal's
+// own bound (at most intake.MaxEvidenceRefreshWait), evidenceClaimReserve
+// before claimUntil, or the end of ctx, whichever comes first; it then
+// returns the stale refusal. Every check is a complete proof, so a changed
+// snapshot, policy or receipt during the wait ends it at once by its own
+// refusal. It never renews the claim: claimUntil is read before each pause,
+// so only a renewal made elsewhere could move it.
+func awaitFreshProof(ctx context.Context, claimUntil func() time.Time, check func() (verification.Command, error)) (verification.Command, error) {
+	var waitUntil time.Time
+	for {
+		c, err := check()
+		var stale interface{ EvidenceWait() time.Duration }
+		if err == nil || !errors.As(err, &stale) || stale.EvidenceWait() <= 0 || ctx.Err() != nil {
+			return c, err
+		}
+		if waitUntil.IsZero() {
+			waitUntil = time.Now().Add(min(stale.EvidenceWait(), intake.MaxEvidenceRefreshWait))
+		}
+		limit := waitUntil
+		if end := claimUntil().Add(-evidenceClaimReserve); end.Before(limit) {
+			limit = end
+		}
+		if !time.Now().Add(evidenceRetry).Before(limit) {
+			return c, err
+		}
+		timer := time.NewTimer(evidenceRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return c, err
+		case <-timer.C:
+		}
+	}
 }
 
 // BoundManifest reports whether the installed manifest registry holds exactly
