@@ -66,6 +66,7 @@ func reconcileOptionalRole(ctx context.Context, tx *sql.Tx, r optionalRole, quot
 		`REVOKE ALL ON SCHEMA ` + quotedSchema + ` FROM ` + r.role,
 		`REVOKE ALL ON ALL TABLES IN SCHEMA ` + quotedSchema + ` FROM ` + r.role,
 		`REVOKE ALL ON FUNCTION public.lock_repair_parent_budget(uuid) FROM ` + r.role,
+		`REVOKE ALL ON FUNCTION public.intake_plan_admission_exhausted(text) FROM ` + r.role,
 	}
 	for _, revoke := range columnRevocations {
 		statements = append(statements, revoke+r.role)
