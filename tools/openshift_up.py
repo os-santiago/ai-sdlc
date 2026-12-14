@@ -1,4 +1,4 @@
-"""One command for the OpenShift beta: ./install.sh openshift up|down|status --config FILE.
+"""One command for the OpenShift beta: ./install.sh openshift up|down|status|bridge-sync --config FILE.
 
 The beta runs on a disposable OpenShift cluster on the internet (epic #1141,
 item O13). One reviewed JSON file (spec/openshift-beta.schema.json, example
@@ -3577,6 +3577,29 @@ def status(config, cluster, installer=None):
     return report
 
 
+def bridge_sync(config, cluster, prepare=None):
+    """Only up's modelBridge step (#1264): measure every node, rewrite
+    CLUSTER_EGRESS when it differs, restart Caddy and check 401 from every
+    node, for an installation this workstation recorded on this cluster. It
+    is what a cluster restart that changed the node egress needs, without
+    the operators, the installer or a release. The installer host stays
+    admitted only when a successful up would keep it there."""
+    if bridge_egress.settings(config) is None:
+        raise ValueError('bridge-sync needs the modelBridge block in the configuration (' + bridge_egress.DOCS
+                         + '). Nothing was changed')
+    cluster_uid = cluster.identity()
+    recorded = ownership_record(config)
+    if recorded is None or recorded.get('clusterUID') != cluster_uid:
+        raise ValueError('This workstation has no installer record of cluster ' + config['cluster'] + ' with identity '
+                         + cluster_uid + ' (run ./install.sh openshift up first, or the cluster was recreated); '
+                         'bridge-sync only corrects the allowlist of an installation it owns. Nothing was changed')
+    bridge = (prepare or bridge_egress.prepare)(config)
+    settings = bridge_egress.settings(config)
+    keep_host = settings['admitInstallerHost'] and not settings['releaseInstallerHost']
+    return {'cluster': config['cluster'], 'clusterUID': cluster_uid,
+            'modelBridge': bridge.admit(cluster, cluster_uid, with_host=keep_host)}
+
+
 def expected_workloads(config):
     spec = config['install']
     names = ['deployment/ai-sdlc-' + name for name in install.COMPONENT_NAMES.values()]
@@ -3662,7 +3685,8 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
 
 def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser = argparse.ArgumentParser(prog='install.sh openshift', description=__doc__.split('\n\n')[0])
-    parser.add_argument('action', choices=['up', 'down', 'status'])
+    parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync'],
+                        help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264)')
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration (examples/openshift-beta.json)')
     parser.add_argument('--plan', action='store_true', help='up: print every step offline; down: list what would be deleted (read-only)')
     parser.add_argument('--yes', action='store_true', help='down: delete without the confirmation prompt')
@@ -3675,6 +3699,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         raise ValueError('--yes, --remove-operators and --forget-state apply to down only')
     if args.action == 'status' and args.plan:
         raise ValueError('status is read-only; --plan applies to up and down')
+    if args.action == 'bridge-sync' and args.plan:
+        raise ValueError('--plan applies to up and down; ./install.sh openshift status shows the drift bridge-sync corrects')
     if args.forget_state and (args.plan or args.remove_operators):
         raise ValueError('--forget-state touches no cluster; it takes no --plan or --remove-operators')
     config = load(args.config, args.action)
@@ -3696,6 +3722,9 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         report = status(config, cluster, installer)
         print(json.dumps(report, indent=2))
         return 0 if report['ready'] else 1
+    if args.action == 'bridge-sync':
+        print(json.dumps(bridge_sync(config, cluster), indent=2))
+        return 0
     plan = plan_down(config, cluster, args.remove_operators)
     print(json.dumps(plan, indent=2))
     if args.plan:
