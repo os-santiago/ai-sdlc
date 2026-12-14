@@ -47,12 +47,18 @@ type Hold struct {
 // recorded. LaneCheckUnavailable counts eligible revisions recorded without
 // a lane check because the check could not run (for example the intake
 // role lacks the lane grants before role provisioning ran again).
+//
+// HoldReleaseFailed is true when the scan could not release the holds it no
+// longer renewed (or, with concurrent lanes, every hold): Held is then
+// unknown, not 0, and the next complete scan retries the release. Revisions
+// the scan recorded stay recorded.
 type ScanResult struct {
 	Recorded             int
 	Scanned              bool
 	Held                 int
 	Holds                []Hold
 	LaneCheckUnavailable int
+	HoldReleaseFailed    bool
 }
 type lease struct {
 	token    string
@@ -263,13 +269,14 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 					result.Held = held
 				} else if len(result.Holds) > 0 {
 					return result, scanFailure("lane-holds", err)
+				} else {
+					result.HoldReleaseFailed = true
 				}
-			} else {
+			} else if err := store.ReleaseRepositoryHolds(ctx, p.DB, p.Config.Repository); err != nil {
 				// With concurrent lanes nothing is held: holds left from
-				// before the option was set are released, and Held stays 0
-				// so the gauge does not keep a stale count. A release that
-				// cannot be written (no lane grants) changes nothing.
-				_ = store.ReleaseRepositoryHolds(ctx, p.DB, p.Config.Repository)
+				// before the option was set are released. A release that
+				// cannot be written is reported, not counted as 0.
+				result.HoldReleaseFailed = true
 			}
 			return result, nil
 		}

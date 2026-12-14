@@ -60,7 +60,10 @@ CREATE POLICY intake_lane_reader ON verification_repair_handoffs FOR SELECT USIN
 CREATE POLICY intake_lane_reader ON execution_repairs FOR SELECT USING (current_user = 'aisdlc_intake');
 
 -- An admission whose signed hand-off to planning is exhausted ends that
--- issue's lane. The intake learns only that one bit for one event: this
+-- issue's lane. The relay marks a hand-off exhausted when it reserves the
+-- last attempt, before sending it, so a hand-off whose last attempt still
+-- holds its lease is not exhausted yet: that attempt may still plan the
+-- issue. The intake learns only that one bit for one event: this
 -- helper runs as its owner and returns whether the admission controller's
 -- plan-admission row for the event is exhausted, so the intake is granted
 -- no row, payload, receipt, target, error or lease of another producer's
@@ -69,6 +72,7 @@ CREATE POLICY intake_lane_reader ON execution_repairs FOR SELECT USING (current_
 CREATE FUNCTION public.intake_plan_admission_exhausted(event text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
     SELECT COALESCE((SELECT o.exhausted FROM public.authorized_outbox o
-      WHERE o.producer = 'admission-controller' AND o.operation = 'plan-admission' AND o.event_id = event), false)
+      WHERE o.producer = 'admission-controller' AND o.operation = 'plan-admission' AND o.event_id = event
+        AND (o.lease_until IS NULL OR o.lease_until <= now())), false)
 $$;
 REVOKE ALL ON FUNCTION public.intake_plan_admission_exhausted(text) FROM PUBLIC;

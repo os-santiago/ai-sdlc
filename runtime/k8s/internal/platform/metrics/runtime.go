@@ -108,6 +108,8 @@ var (
 	intakeHeld = Default.NewGauge("ai_sdlc_intake_held",
 		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal).",
 		OneOf("reason", IntakeHoldReasons...))
+	intakeHoldReleaseFailures = Default.NewCounter("ai_sdlc_intake_hold_release_failures_total",
+		"Complete intake scans that could not release the repository lane holds they no longer renewed; ai_sdlc_intake_held keeps its previous value.")
 	intakeLaneCheckUnavailable = Default.NewCounter("ai_sdlc_intake_lane_check_unavailable_total",
 		"Eligible issue revisions the intake recorded without the repository lane check because it could not run (one lane per repository was not enforced for them).")
 )
@@ -130,6 +132,9 @@ func IntakeHeld(reason string, held int) {
 		intakeHeld.Set(float64(held), r)
 	}
 }
+
+// IntakeHoldReleaseFailed counts a complete scan whose hold release failed.
+func IntakeHoldReleaseFailed() { intakeHoldReleaseFailures.Inc() }
 
 // IntakeLaneCheckUnavailable counts eligible revisions recorded without the
 // repository lane check (the check failed open); n below 1 records nothing.

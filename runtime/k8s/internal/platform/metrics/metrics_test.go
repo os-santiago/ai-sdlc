@@ -376,3 +376,11 @@ func TestIntakeLaneCheckUnavailableCountsFailOpenRecords(t *testing.T) {
 		t.Fatal("fail-open lane checks not counted", v, ok)
 	}
 }
+
+func TestIntakeHoldReleaseFailuresAreCounted(t *testing.T) {
+	before, _ := Default.Sample("ai_sdlc_intake_hold_release_failures_total")
+	IntakeHoldReleaseFailed()
+	if v, ok := Default.Sample("ai_sdlc_intake_hold_release_failures_total"); !ok || v != before+1 {
+		t.Fatal("hold release failure not counted", v, ok)
+	}
+}

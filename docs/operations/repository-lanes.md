@@ -34,8 +34,9 @@ Only a new eligible revision is checked. These are never held:
 - an issue whose recorded content is unchanged (it is only observed again);
 - a withdrawal (the issue was closed, or its label or authorization was
   removed), so withdrawing work still fences its lane at once;
-- a new revision of the issue whose own lane is running: it supersedes that
-  lane, exactly as before;
+- a new revision of an issue whose own lane is not terminal: it supersedes
+  that lane, exactly as before, even when another issue's lane is active too
+  (lanes started before the upgrade or with concurrent lanes on);
 - issues of other repositories.
 
 Issues are scanned in creation order, so when two issues become eligible
@@ -53,7 +54,7 @@ issue (see below).
 
 | Condition | Busy while | Bound |
 | --- | --- | --- |
-| **Admission or planning pending** | Its newest revision is eligible under the current authority, under any intake configuration of the repository, and planning has not processed it. | Admission decided against it, or the signed hand-off to admission or from admission to planning is exhausted, or `store.LanePlanningHorizon` (40 minutes: two hand-offs of `store.OutboxRetryHorizon`, 20 minutes each) passed since it was recorded. |
+| **Admission or planning pending** | Its newest revision is eligible under the current authority, under any intake configuration of the repository, and planning has not processed it. | Admission decided against it, or the signed hand-off to admission or from admission to planning is exhausted and its last attempt's lease has ended (the relay marks a hand-off exhausted when it reserves that attempt, before sending it), or `store.LanePlanningHorizon` (40 minutes: two hand-offs of `store.OutboxRetryHorizon`, 20 minutes each) passed since it was recorded. |
 | **Work pending** | One of its live (`ready` or `running`) work items that has not merged has a request queued at any stage, or a claimed one, or an external review round of its pull request is still planned. | A queued request until it expires; a claimed generation until its command expires (plus the settle window); another claimed stage request until its lease lapsed `store.LaneMaxIdle` ago; an external review round until its deadline. |
 | **Waiting for the next stage** | One of those work items has no generation yet, a captured candidate without a verification, a passed verification without a review, a passed review without a publication, a forwarded review or verification repair not derived yet, or a derived repair whose generation request does not exist yet. | `store.LaneMaxIdle` (30 minutes) after the lane's last activity. |
 | **Awaiting the merge** | One of those work items has a published pull request the merge loop may still select: the work item is `running`, the generation ran under the current authority, its review passed with complete cleanup, and the publication has no merge, no terminal merge stop and fewer than the allowed merge attempts. | `store.LaneMergeWait` (4 hours) after the lane's last activity. An authority rotation, a withdrawal or a terminal merge stop releases at once. |
@@ -138,16 +139,23 @@ is cleared ([delivery controller](delivery-controller.md)).
   out), the issue is recorded as before and the intake logs a warning:
   `warning: intake repository lane check unavailable, one lane per repository not enforced; recorded N issue transitions without it`.
 - **Flow console.** An active hold is an `intake` event of kind `waiting`,
-  step `held`, diagnostic `repository-busy`, at the time the hold began, with
-  `waitedMs` (how long it has waited until the latest scan). Once the issue is
-  recorded its normal intake event follows and the hold no longer shows
+  step `held`, diagnostic `repository-busy`, dated at the hold's latest
+  renewal, with `waitedMs` (how long it has waited until then; the hold began
+  `waitedMs` before the event's time). Dating it at the renewal keeps a hold
+  longer than the console window on screen while it is active. The console
+  revises the event in place on each poll, and a released hold becomes the
+  same event of kind `completed`, dated at its release
   ([flow console](flow-console.md)).
 - **Metrics.** `ai_sdlc_intake_held{reason="repository-busy"}` is the number
   of issues held after the intake's latest complete scan, and
   `ai_sdlc_intake_lane_check_unavailable_total` counts revisions recorded
   without the check ([metrics](metrics.md#intake-holds)). Alert on any
   increase of the counter: one lane per repository is silently off while it
-  grows.
+  grows. When a complete scan cannot release the holds it no longer renews,
+  the intake logs
+  `warning: intake could not release repository lane holds it no longer renews; the next complete scan retries`,
+  counts it in `ai_sdlc_intake_hold_release_failures_total` and leaves the
+  gauge at its previous value.
 - **Database.** `intake_lane_holds` (migration 0072) keeps one row per held
   issue: the blocking issue, when the hold began, when the intake last renewed
   it and when it released it. A hold that a complete scan does not renew (the
@@ -162,8 +170,15 @@ repository sooner, withdraw the blocking issue (remove its trigger label, or
 close it): intake records the withdrawal, planning blocks its work item, and
 the next scan records the held issue. This is the only way to release a
 quarantine before reconciliation resolves it. Re-labeling the blocking issue
-also works for the other conditions: its new revision supersedes its own
+also works for the other lane conditions: its new revision supersedes its own
 lane.
+
+A delivery is the exception. While the blocking issue has a delivery run
+that is queued or claimed, neither withdrawing nor re-labeling it releases
+the repository: the delivery check does not depend on the issue's labels,
+because the merge already happened and the run delivers it. That run must
+finish (delivered, stopped or awaiting an approval) or stop changing for
+`store.LaneDeliveryMax` (1 hour since its last update).
 
 ## Turning it off
 

@@ -18,6 +18,9 @@ func TestHoldLinesNameNewHoldsOnly(t *testing.T) {
 	if !slices.Equal(lines, want) {
 		t.Fatalf("hold lines %q", lines)
 	}
+	if lines := holdLines(intake.ScanResult{HoldReleaseFailed: true}); !slices.Equal(lines, []string{"warning: intake could not release repository lane holds it no longer renews; the next complete scan retries"}) {
+		t.Fatalf("release failure lines %q", lines)
+	}
 	if lines := holdLines(intake.ScanResult{Holds: []intake.Hold{{Issue: 66, Blocker: 64}}}); len(lines) != 0 {
 		t.Fatalf("renewed hold logged again %q", lines)
 	}

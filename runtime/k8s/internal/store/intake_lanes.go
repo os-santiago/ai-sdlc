@@ -56,8 +56,9 @@ const LaneMergeWait = 4 * time.Hour
 const LaneDeliveryMax = time.Hour
 
 // LaneHistory limits the work items the check looks at to those with a
-// change or an execution within it, so the check does not grow with every
-// work item the repository ever had. Every branch about a live work item is
+// change, a generation or a later stage's activity within it (or a later
+// stage still open), so the check does not grow with every work item the
+// repository ever had. Every branch about a live work item is
 // already bounded by a shorter limit.
 const LaneHistory = 24 * time.Hour
 
@@ -84,19 +85,25 @@ func (q LaneQuery) valid() bool {
 var ErrLaneCheck = errors.New("repository lane check unavailable")
 
 // laneBlockerQuery returns the lowest other issue of the repository whose
-// lane is not terminal, or NULL. Every branch but the quarantine is bounded
+// lane is not terminal (or NULL), and whether the issue's own lane is not
+// terminal. Every branch but the quarantine is bounded
 // by a terminal fact or a time limit, so a signal the check misses degrades
 // to concurrent lanes (as before #1267), never to a repository held forever.
 // The quarantine is deliberately bounded only by its resolution or by the
-// operator withdrawing the issue. A lane is not terminal while any of these
-// holds:
+// operator withdrawing the issue. A work item is looked at when it, its
+// generation or a later stage of its candidate (a verification, review,
+// publication, merge or external review round) changed within LaneHistory
+// or is still open, so a fresh merge on an old publication still counts. A
+// lane is not terminal while any of these holds:
 //
 //   - planning: its newest intake revision is eligible under the current
 //     authority (under any intake configuration of the repository) and
 //     planning has not processed it, for at most LanePlanningHorizon since it
 //     was recorded, unless admission decided against it or the signed
 //     delivery to admission or from admission to planning is exhausted
-//     (intake_plan_admission_exhausted);
+//     (intake_plan_admission_exhausted) and its last attempt's lease ended
+//     (the relay marks a delivery exhausted when it reserves that attempt,
+//     before sending it);
 //   - delivering: a delivery run of the issue is queued or claimed (building,
 //     releasing, deploying or verifying production) and changed within
 //     LaneDeliveryMax; a run awaiting an approval does not hold;
@@ -137,11 +144,19 @@ var laneBlockerQuery = `WITH lv AS MATERIALIZED (
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  WHERE p.repository=$1 AND w.status IN ('ready','running')
   AND (w.updated_at>clock_timestamp()-$8::bigint*interval '1 second'
-   OR EXISTS(SELECT 1 FROM execution_requests e WHERE e.work_item_uuid=w.uuid AND (e.updated_at>clock_timestamp()-$8::bigint*interval '1 second' OR e.expires_at>clock_timestamp()-$8::bigint*interval '1 second')))
+   OR EXISTS(SELECT 1 FROM execution_requests e WHERE e.work_item_uuid=w.uuid AND (e.updated_at>clock_timestamp()-$8::bigint*interval '1 second' OR e.expires_at>clock_timestamp()-$8::bigint*interval '1 second'))
+   OR EXISTS(SELECT 1 FROM execution_requests e JOIN verification_requests v ON v.candidate_id=e.id WHERE e.work_item_uuid=w.uuid
+    AND (v.state IN ('queued','claimed') OR GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$8::bigint*interval '1 second'))
+   OR EXISTS(SELECT 1 FROM execution_requests e JOIN review_runs r ON r.candidate_id=e.id WHERE e.work_item_uuid=w.uuid
+    AND (r.state IN ('queued','claimed') OR GREATEST(r.created_at,r.claim_until)>clock_timestamp()-$8::bigint*interval '1 second'))
+   OR EXISTS(SELECT 1 FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id WHERE e.work_item_uuid=w.uuid
+    AND (p.state IN ('queued','claimed') OR GREATEST(p.created_at,p.claim_until)>clock_timestamp()-$8::bigint*interval '1 second'
+     OR EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=p.id AND (m.state IN ('queued','claimed') OR GREATEST(m.created_at,m.claim_until)>clock_timestamp()-$8::bigint*interval '1 second'))
+     OR EXISTS(SELECT 1 FROM external_review_rounds o WHERE o.publication_id=p.id AND o.state='planned'))))
 ), ex AS MATERIALIZED (
  SELECT e.id, e.work_item_uuid AS work, e.state, e.expires_at, e.updated_at, e.authority_revision,
   EXISTS(SELECT 1 FROM execution_candidates c WHERE c.request_id=e.id) AS captured
- FROM execution_requests e WHERE e.work_item_uuid IN (SELECT uuid FROM lv WHERE issue<>$2)
+ FROM execution_requests e WHERE e.work_item_uuid IN (SELECT uuid FROM lv)
 ), ver AS MATERIALIZED (
  SELECT v.id, v.candidate_id, x.work, v.state, v.expires_at, v.claim_until, v.created_at FROM verification_requests v JOIN ex x ON x.id=v.candidate_id
 ), rev AS MATERIALIZED (
@@ -154,12 +169,12 @@ var laneBlockerQuery = `WITH lv AS MATERIALIZED (
   EXISTS(SELECT 1 FROM merge_effects f WHERE f.request_id=m.id AND f.completed_at IS NOT NULL) AS effect_done
  FROM merge_requests m JOIN pub u ON u.id=m.publication_id
 ), rph AS MATERIALIZED (
- SELECT h.review_id AS parent, h.work_item_uuid AS work, h.created_at FROM review_repair_handoffs h WHERE h.outcome='forwarded' AND h.work_item_uuid IN (SELECT uuid FROM lv WHERE issue<>$2)
+ SELECT h.review_id AS parent, h.work_item_uuid AS work, h.created_at FROM review_repair_handoffs h WHERE h.outcome='forwarded' AND h.work_item_uuid IN (SELECT uuid FROM lv)
  UNION ALL
- SELECT h.verification_id, h.work_item_uuid, h.created_at FROM verification_repair_handoffs h WHERE h.outcome='forwarded' AND h.work_item_uuid IN (SELECT uuid FROM lv WHERE issue<>$2)
+ SELECT h.verification_id, h.work_item_uuid, h.created_at FROM verification_repair_handoffs h WHERE h.outcome='forwarded' AND h.work_item_uuid IN (SELECT uuid FROM lv)
 ), rpx AS MATERIALIZED (
  SELECT x.work_item_uuid AS work, x.parent_review_id, x.parent_verification_id, x.child_request_id, x.expires_at, x.created_at
- FROM execution_repairs x WHERE x.work_item_uuid IN (SELECT uuid FROM lv WHERE issue<>$2)
+ FROM execution_repairs x WHERE x.work_item_uuid IN (SELECT uuid FROM lv)
 ), live AS (
  SELECT l.issue, l.status,
   EXISTS(SELECT 1 FROM mrg m WHERE m.work=l.uuid AND (m.state='merged' OR m.effect_done)) AS merged,
@@ -188,13 +203,13 @@ var laneBlockerQuery = `WITH lv AS MATERIALIZED (
    (SELECT max(h.created_at) FROM rph h WHERE h.work=l.uuid),
    (SELECT max(x.created_at) FROM rpx x WHERE x.work=l.uuid)
   ) AS last_activity
- FROM lv l WHERE l.issue<>$2
+ FROM lv l
 ), heads AS MATERIALIZED (
  SELECT h.issue_number, h.generation, r.revision, r.event_id, r.payload
  FROM intake_heads h
  JOIN intake_revisions r ON r.repository=h.repository AND r.issue_number=h.issue_number AND r.generation=h.generation
  LEFT JOIN planning_heads ph ON ph.repository=h.repository AND ph.issue_number=h.issue_number
- WHERE h.repository=$1 AND h.issue_number<>$2 AND h.generation>0 AND COALESCE(ph.generation,0)<h.generation
+ WHERE h.repository=$1 AND h.generation>0 AND COALESCE(ph.generation,0)<h.generation
   AND r.observed_at>clock_timestamp()-$6::bigint*interval '1 second'
 ), recent_merges AS (
  SELECT m.publication_id FROM merge_requests m WHERE m.merged_at>clock_timestamp()-$4::bigint*interval '1 second'
@@ -206,17 +221,17 @@ var laneBlockerQuery = `WITH lv AS MATERIALIZED (
  SELECT p.id AS publication_id, w.uuid, i.value::int AS issue
  FROM publication_requests p JOIN execution_requests e ON e.id=p.candidate_id JOIN work_items w ON w.uuid=e.work_item_uuid JOIN plans pl ON pl.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
- WHERE pl.repository=$1 AND i.value::int<>$2 AND p.id IN (SELECT publication_id FROM recent_merges UNION SELECT publication_id FROM uncertain_pubs)
+ WHERE pl.repository=$1 AND p.id IN (SELECT publication_id FROM recent_merges UNION SELECT publication_id FROM uncertain_pubs)
 )
-SELECT min(issue) FROM (
+SELECT min(issue) FILTER (WHERE issue<>$2), COALESCE(bool_or(issue=$2),false) FROM (
  SELECT h.issue_number AS issue FROM heads h
   WHERE NOT EXISTS(SELECT 1 FROM admissions a WHERE a.repository=$1 AND a.issue_number=h.issue_number AND a.issue_revision=h.revision||':'||h.generation AND a.decision<>'accepted')
-   AND NOT EXISTS(SELECT 1 FROM authorized_outbox o WHERE o.producer='intake' AND o.event_id=h.event_id AND o.exhausted)
+   AND NOT EXISTS(SELECT 1 FROM authorized_outbox o WHERE o.producer='intake' AND o.event_id=h.event_id AND o.exhausted AND (o.lease_until IS NULL OR o.lease_until<=clock_timestamp()))
    AND NOT public.intake_plan_admission_exhausted('admission-'||h.event_id)
    AND convert_from(h.payload,'UTF8')::jsonb->>'eligible'='true'
    AND convert_from(h.payload,'UTF8')::jsonb->>'authorityRevision'=$3
  UNION ALL
- SELECT d.issue_number FROM delivery_runs d WHERE d.repository=$1 AND d.issue_number<>$2 AND d.finished_at IS NULL
+ SELECT d.issue_number FROM delivery_runs d WHERE d.repository=$1 AND d.finished_at IS NULL
   AND d.state IN ('queued','claimed') AND d.updated_at>clock_timestamp()-$7::bigint*interval '1 second'
  UNION ALL
  SELECT t.issue FROM pub_items t WHERE t.publication_id IN (SELECT publication_id FROM recent_merges)
@@ -234,12 +249,14 @@ SELECT min(issue) FROM (
 ) busy`
 
 // RepositoryLaneBlocker returns the lowest other issue of the repository
-// whose lane is not terminal (laneBlockerQuery), or 0 when there is none, so
-// the intake may record q.Issue's eligible revision now. It runs in the
-// intake's recording transaction, after the caller took the repository's
-// lane lock (LockRepositoryLane), so two scans cannot both see a free
-// repository. The issue itself is never its own blocker: a new revision of
-// an issue supersedes its own earlier lane, exactly as before.
+// whose lane is not terminal (laneBlockerQuery), or 0 when the intake may
+// record q.Issue's eligible revision now. It runs in the intake's recording
+// transaction, after the caller took the repository's lane lock
+// (LockRepositoryLane), so two scans cannot both see a free repository.
+// An issue whose own lane is not terminal is never held: its new revision
+// supersedes that lane, exactly as before, even when another issue's lane is
+// active too (lanes started before the upgrade or with concurrent lanes on).
+// Only an issue without a lane of its own waits for another issue's.
 func RepositoryLaneBlocker(ctx context.Context, tx *sql.Tx, q LaneQuery) (int, error) {
 	if tx == nil || !q.valid() {
 		return 0, ErrLaneCheck
@@ -248,10 +265,11 @@ func RepositoryLaneBlocker(ctx context.Context, tx *sql.Tx, q LaneQuery) (int, e
 		return 0, ErrLaneCheck
 	}
 	var blocker sql.NullInt64
-	if err := tx.QueryRowContext(ctx, laneBlockerQuery, q.Repository, q.Issue, q.AuthorityRevision, laneSeconds(LaneSettle), laneSeconds(LaneMaxIdle), laneSeconds(LanePlanningHorizon), laneSeconds(LaneDeliveryMax), laneSeconds(LaneHistory), laneSeconds(LaneMergeWait)).Scan(&blocker); err != nil {
+	var own bool
+	if err := tx.QueryRowContext(ctx, laneBlockerQuery, q.Repository, q.Issue, q.AuthorityRevision, laneSeconds(LaneSettle), laneSeconds(LaneMaxIdle), laneSeconds(LanePlanningHorizon), laneSeconds(LaneDeliveryMax), laneSeconds(LaneHistory), laneSeconds(LaneMergeWait)).Scan(&blocker, &own); err != nil {
 		return 0, ErrLaneCheck
 	}
-	if !blocker.Valid {
+	if !blocker.Valid || own {
 		return 0, nil
 	}
 	if blocker.Int64 < 1 || blocker.Int64 > 2147483647 {

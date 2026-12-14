@@ -211,10 +211,16 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 	}
 }
 
-// intakeHolds emits each active intake hold (docs/operations/
-// repository-lanes.md) as the issue waiting at intake: step held, the hold's
-// bounded reason (repository-busy) as diagnostic, at the time the hold began,
-// with how long it has waited so far. A held issue has no intake revision
+// intakeHolds emits each intake hold (docs/operations/repository-lanes.md)
+// as one event per hold, keyed by when it began. An active hold is the issue
+// waiting at intake: step held, the hold's bounded reason (repository-busy)
+// as diagnostic. It is dated at the hold's latest renewal, not at its start,
+// so a hold longer than the console window (a quarantine can last days) is
+// not pruned while it is still active; waitedMs is how long it has waited
+// so far (the start is its time minus waitedMs). A released hold is the same
+// event closed (completed), dated at its release. The collector revises
+// these events in place (intakeHold), so a page sees waitedMs grow and the
+// wait close without a second event. A held issue has no intake revision
 // yet; once its lane is free the intake records it and the hold ends.
 func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
 	for _, h := range rows {
@@ -222,9 +228,23 @@ func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
 			continue
 		}
 		l := link{repository: h.Repository, issue: h.Issue}
-		d.emit(l, "intake", "held", flowevent.KindWaiting, h.Reason, h.HeldSince, 0, 0,
-			attrs("waitedMs", strconv.FormatInt(ms(h.ObservedAt.Sub(h.HeldSince)), 10)), h.Repository, strconv.Itoa(h.Issue), "held", h.HeldSince.UTC().Format(time.RFC3339Nano))
+		kind, at := flowevent.KindWaiting, h.ObservedAt
+		if h.ReleasedAt != nil {
+			if h.ReleasedAt.Before(h.HeldSince) {
+				continue
+			}
+			kind, at = flowevent.KindCompleted, *h.ReleasedAt
+		}
+		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10))
+		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, h.Reason, at, 0, 0, attributes,
+			h.Repository, strconv.Itoa(h.Issue), "held", h.HeldSince.UTC().Format(time.RFC3339Nano))
 	}
+}
+
+// intakeHold reports an intake hold event: the collector revises it in place
+// as the hold is renewed or released.
+func intakeHold(e flowevent.Event) bool {
+	return e.Stage == "intake" && e.Step == "held"
 }
 
 // mergedIssues maps repository#issue to the times its work was merged, in

@@ -57,6 +57,7 @@ credentials or error text.
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
 | `ai_sdlc_intake_held` | gauge | `reason` | Eligible issues the intake holds after its latest complete scan (see below) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | counter | none | Eligible revisions the intake recorded without the repository lane check because it could not run (see below) |
+| `ai_sdlc_intake_hold_release_failures_total` | counter | none | Complete intake scans that could not release the holds they no longer renewed (see below) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
 
 ### Queue depth
@@ -290,10 +291,15 @@ issues the intake holds after its latest complete scan, because another
 issue's lane of the same repository is not terminal
 ([one lane per repository](repository-lanes.md)). `reason` has the one value
 `repository-busy`. It is set after each complete scan, so an incomplete scan
-keeps the previous value. A hold is expected while the earlier lane runs; a
-hold that lasts much longer than a delivery usually means the blocking lane
-is quarantined and waits for reconciliation or a person (every other busy
-condition ends within at most 4 hours):
+keeps the previous value. A hold is expected while the earlier lane runs.
+The lane check's limits are idle bounds, not a total hold time: each one
+restarts while the lane works (a claimed generation holds until its command
+expires plus five minutes; a delivery run's limit counts from its last
+update, which its renewals move). A hold that lasts much longer than a
+delivery deserves a look: it can be a quarantine that waits for
+reconciliation or a person, a pull request awaiting its merge (up to 4 hours
+of silence), or simply active work. The alert alone does not prove a
+quarantine:
 
 ```promql
 min_over_time(ai_sdlc_intake_held{reason="repository-busy"}[2h]) >= 1
@@ -308,6 +314,12 @@ the intake also logs a warning. Any increase needs attention:
 ```promql
 increase(ai_sdlc_intake_lane_check_unavailable_total[1h]) > 0
 ```
+
+`ai_sdlc_intake_hold_release_failures_total` counts complete scans that
+could not release the holds they no longer renewed (for example the intake
+lost its update grant on `intake_lane_holds`). `ai_sdlc_intake_held` keeps
+its previous value after such a scan, because the real count is unknown; the
+next complete scan retries the release.
 
 ### Receiver rejections
 
@@ -366,6 +378,7 @@ Expected series per component:
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
 | `ai_sdlc_intake_held` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | 1 | 1 (intake only) |
+| `ai_sdlc_intake_hold_release_failures_total` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A

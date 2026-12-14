@@ -31,6 +31,9 @@ func holdLines(result intake.ScanResult) []string {
 			lines = append(lines, fmt.Sprintf("intake held issue #%d: %s (lane of issue #%d is not terminal)", h.Issue, store.LaneHoldReason, h.Blocker))
 		}
 	}
+	if result.HoldReleaseFailed {
+		lines = append(lines, "warning: intake could not release repository lane holds it no longer renews; the next complete scan retries")
+	}
 	if result.LaneCheckUnavailable > 0 {
 		lines = append(lines, fmt.Sprintf("warning: intake repository lane check unavailable, one lane per repository not enforced; recorded %d issue transitions without it", result.LaneCheckUnavailable))
 	}
@@ -132,7 +135,13 @@ func main() {
 			if !result.Scanned {
 				return
 			}
-			metrics.IntakeHeld(store.LaneHoldReason, result.Held)
+			// A failed hold release leaves the count unknown: the gauge
+			// keeps its previous value and the failure is counted.
+			if result.HoldReleaseFailed {
+				metrics.IntakeHoldReleaseFailed()
+			} else {
+				metrics.IntakeHeld(store.LaneHoldReason, result.Held)
+			}
 			n := result.Recorded
 			if failing {
 				failing = false

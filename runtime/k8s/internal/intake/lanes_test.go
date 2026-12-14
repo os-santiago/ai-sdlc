@@ -729,3 +729,107 @@ func TestConcurrentLanesReleasesExistingHolds(t *testing.T) {
 		t.Fatalf("concurrent scan %+v", result)
 	}
 }
+
+// A fresh merge request on a publication older than LaneHistory still holds
+// the repository: downstream activity keeps the work item in view.
+func TestFreshMergeOnAnOldPublicationHolds(t *testing.T) {
+	f := laneSetup(t)
+	repo := f.poller.Config.Repository
+	old := int64(30 * 3600)
+	item := f.workItem(t, repo, 230, "running", 30*60)
+	candidate := f.execution(t, repo, item, "stopped", 30*60)
+	f.exec(t, `UPDATE execution_requests SET expires_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second' WHERE id=$2`, old, candidate)
+	f.reviewed(t, item, candidate, 30*60)
+	f.publication(t, repo, candidate, "published", true, 30*60)
+	if f.blocker(t, 231) != 0 {
+		t.Fatal("an idle publication older than the history window held the repository")
+	}
+	// The merge loop queues a new attempt on it now.
+	f.seed(t, fmt.Sprintf(`INSERT INTO merge_requests(id,publication_id,record_digest,gate_digest,authority_revision,payload_digest,payload,receipt,gate,policy,expires_at,state,created_at)
+ SELECT 'merge-%s',publication_id,'%s','%s','%s','%s','\x01','\x01','\x01','\x01',clock_timestamp()+interval '10 minutes','queued',clock_timestamp() FROM published_records`,
+		laneDigest("fresh"), laneDigest(1), laneDigest(2), f.policy.Revision(), laneDigest(3)))
+	if f.blocker(t, 231) != 230 {
+		t.Fatal("a fresh merge request on an old publication released the repository")
+	}
+}
+
+// The relay marks a hand-off exhausted when it reserves the last attempt,
+// before sending it: while that attempt holds its lease the lane is still
+// pending, for the intake's own hand-off and for admission's.
+func TestLastAttemptInFlightIsNotExhausted(t *testing.T) {
+	f := laneSetup(t, 240, 241)
+	if result := f.scan(t); len(result.Holds) != 1 || result.Holds[0].Blocker != 240 {
+		t.Fatalf("first scan %+v", result)
+	}
+	event, revision, generation := f.head(t, 240)
+	f.exec(t, `UPDATE authorized_outbox SET attempts=8,exhausted=true,lease_token=$2,lease_until=clock_timestamp()+interval '30 seconds' WHERE producer='intake' AND event_id=$1`, event, store.NewID())
+	if f.blocker(t, 241) != 240 {
+		t.Fatal("the intake hand-off's last attempt in flight released the repository")
+	}
+	f.exec(t, `UPDATE authorized_outbox SET lease_token=NULL,lease_until=NULL WHERE producer='intake' AND event_id=$1`, event)
+	if f.blocker(t, 241) != 0 {
+		t.Fatal("an exhausted intake hand-off held the repository")
+	}
+	// Admission accepted it; its last planning attempt is in flight.
+	f.exec(t, `UPDATE authorized_outbox SET attempts=1,exhausted=false,published_at=clock_timestamp() WHERE producer='intake' AND event_id=$1`, event)
+	f.seed(t, fmt.Sprintf(`INSERT INTO admissions(repository,issue_number,issue_revision,decision,risk,policy_version,correlation_id) VALUES('%s',240,'%s:%d','accepted','low','1.0.0','%s')`,
+		f.poller.Config.Repository, revision, generation, event),
+		fmt.Sprintf(`INSERT INTO authorized_outbox(producer,event_id,target,operation,receipt,payload,attempts,exhausted,lease_token,lease_until) VALUES('admission-controller','admission-%s','orchestrator','plan-admission','{}','\x01',8,true,'%s',clock_timestamp()+interval '30 seconds')`, event, store.NewID()))
+	if f.blocker(t, 241) != 240 {
+		t.Fatal("the planning hand-off's last attempt in flight released the repository")
+	}
+	f.exec(t, `UPDATE authorized_outbox SET lease_token=NULL,lease_until=NULL WHERE producer='admission-controller'`)
+	if f.blocker(t, 241) != 0 {
+		t.Fatal("an exhausted planning hand-off held the repository")
+	}
+}
+
+// A revision of an issue whose own lane is active is never held, even when
+// another issue's lane is active too (both started with concurrent lanes
+// on, or before the upgrade). An issue without a lane of its own still
+// waits.
+func TestOwnLaneRevisionIsNeverHeldByAnotherLane(t *testing.T) {
+	f := laneSetup(t, 250, 251)
+	f.poller.ConcurrentLanes = true
+	if result := f.scan(t); result.Recorded != 2 {
+		t.Fatalf("concurrent scan %+v", result)
+	}
+	f.poller.ConcurrentLanes = false
+	issue := f.lanes.issues[250]
+	issue.Body += " edited"
+	f.lanes.issues[250] = issue
+	f.lanes.issues[252] = forge.Issue{ID: 1252, Number: 252, Title: "feat: lane fixture 252", Body: "Fixture body", State: "open",
+		User: forge.Actor{ID: 42, Login: "fixture"}, Labels: []forge.Label{{Name: "ready"}}, UpdatedAt: time.Now().UTC()}
+	result := f.scan(t)
+	if result.Recorded != 1 || len(result.Holds) != 1 || result.Holds[0].Issue != 252 || result.Holds[0].Blocker != 250 {
+		t.Fatalf("scan with two active lanes %+v", result)
+	}
+	if _, _, generation := f.head(t, 250); generation != 2 {
+		t.Fatal("the own-lane revision was not recorded", generation)
+	}
+}
+
+// A hold release that cannot be written is reported, not counted as no
+// holds, with one lane per repository on and with concurrent lanes.
+func TestFailedHoldReleaseIsReported(t *testing.T) {
+	f := laneSetup(t, 260, 261)
+	if result := f.scan(t); result.Held != 1 || result.HoldReleaseFailed {
+		t.Fatalf("held scan %+v", result)
+	}
+	// The held issue loses its label, but the release cannot be written.
+	issue := f.lanes.issues[261]
+	issue.Labels = nil
+	f.lanes.issues[261] = issue
+	f.exec(t, `REVOKE UPDATE ON intake_lane_holds FROM aisdlc_intake`)
+	if result := f.scan(t); !result.HoldReleaseFailed || f.hold(t, 261) != 260 {
+		t.Fatalf("failed release not reported %+v", result)
+	}
+	f.poller.ConcurrentLanes = true
+	if result := f.scan(t); !result.HoldReleaseFailed {
+		t.Fatalf("failed concurrent release not reported %+v", result)
+	}
+	f.exec(t, `GRANT UPDATE(blocking_issue,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`)
+	if result := f.scan(t); result.HoldReleaseFailed || f.hold(t, 261) != 0 {
+		t.Fatalf("release after the grant %+v", result)
+	}
+}
