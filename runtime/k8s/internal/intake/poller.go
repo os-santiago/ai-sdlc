@@ -27,6 +27,38 @@ type Poller struct {
 	Config    Config
 	Source    Source
 	Authority func() (authority.Policy, authority.Identity, error)
+	// ConcurrentLanes turns off one lane per repository: every eligible
+	// issue is recorded at once, as before issue #1267. The default (false)
+	// holds a second eligible issue of the repository while another issue's
+	// lane is not terminal (docs/operations/repository-lanes.md).
+	ConcurrentLanes bool
+}
+
+// Hold is one issue the scan held because another issue's lane of the
+// repository is not terminal. Fresh is true when the hold began in this scan.
+type Hold struct {
+	Issue, Blocker int
+	Fresh          bool
+}
+
+// ScanResult describes one poll. Scanned is false when the cursor was not
+// due. Held is the number of issues held after a complete scan (holds the
+// scan did not renew are released); Holds lists the holds this scan
+// recorded. LaneCheckUnavailable counts eligible revisions recorded without
+// a lane check because the check could not run (for example the intake
+// role lacks the lane grants before role provisioning ran again).
+//
+// HoldReleaseFailed is true when the scan could not release the holds it no
+// longer renewed (or, with concurrent lanes, every hold): Held is then
+// unknown, not 0, and the next complete scan retries the release. Revisions
+// the scan recorded stay recorded.
+type ScanResult struct {
+	Recorded             int
+	Scanned              bool
+	Held                 int
+	Holds                []Hold
+	LaneCheckUnavailable int
+	HoldReleaseFailed    bool
 }
 type lease struct {
 	token    string
@@ -92,25 +124,32 @@ func (p Poller) PollOnce(ctx context.Context, now time.Time) (int, error) {
 // when the cursor was not due (backing off, or leased by another replica),
 // so a caller never reads a skipped poll as a complete scan.
 func (p Poller) Poll(ctx context.Context, now time.Time) (count int, scanned bool, err error) {
+	result, err := p.PollScan(ctx, now)
+	return result.Recorded, result.Scanned, err
+}
+
+// PollScan is Poll that also reports the scan's repository lane holds.
+func (p Poller) PollScan(ctx context.Context, now time.Time) (ScanResult, error) {
 	if _, _, err := p.current(); err != nil {
-		return 0, false, scanFailure("authority", err)
+		return ScanResult{}, scanFailure("authority", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	reserved, err := p.reserve(ctx, now)
 	if err != nil {
-		return 0, false, scanFailure("cursor-reserve", err)
+		return ScanResult{}, scanFailure("cursor-reserve", err)
 	}
 	if reserved == nil {
-		return 0, false, nil
+		return ScanResult{}, nil
 	}
-	count, err = p.finish(ctx, *reserved, now)
-	return count, true, err
+	result, err := p.finish(ctx, *reserved, now)
+	result.Scanned = true
+	return result, err
 }
 
 // finish scans under a reserved lease and persists the cursor's outcome.
-func (p Poller) finish(ctx context.Context, reserved lease, now time.Time) (int, error) {
-	count, scanErr := p.scan(ctx, reserved)
+func (p Poller) finish(ctx context.Context, reserved lease, now time.Time) (ScanResult, error) {
+	result, scanErr := p.scan(ctx, reserved)
 	// The forge client and the store replace a context error with their own
 	// text, so the scan bound is read from the scan's context itself.
 	if scanErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -140,32 +179,40 @@ func (p Poller) finish(ctx context.Context, reserved lease, now time.Time) (int,
 			delay = api.RetryAfter
 		}
 	}
-	result, finishErr := p.DB.Pool.ExecContext(finishCtx, `UPDATE intake_cursors SET watermark=CASE WHEN $1 THEN $2 ELSE watermark END,next_poll=$3,failures=$4,lease_token=NULL,lease_until=NULL WHERE repository=$5 AND config_digest=$6 AND lease_token=$7 AND lease_until>now()`, scanErr == nil, now, time.Now().Add(delay), failures, p.Config.Repository, p.Config.Digest(), reserved.token)
+	updated, finishErr := p.DB.Pool.ExecContext(finishCtx, `UPDATE intake_cursors SET watermark=CASE WHEN $1 THEN $2 ELSE watermark END,next_poll=$3,failures=$4,lease_token=NULL,lease_until=NULL WHERE repository=$5 AND config_digest=$6 AND lease_token=$7 AND lease_until>now()`, scanErr == nil, now, time.Now().Add(delay), failures, p.Config.Repository, p.Config.Digest(), reserved.token)
 	// A scan failure keeps its own step even when the cursor update fails too.
 	if finishErr != nil {
 		if scanErr != nil {
-			return count, scanErr
+			return result, scanErr
 		}
-		return count, scanFailure("cursor-completion", errors.New("intake cursor completion failed"))
+		return result, scanFailure("cursor-completion", errors.New("intake cursor completion failed"))
 	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
+	if n, err := updated.RowsAffected(); err != nil || n != 1 {
 		if scanErr != nil {
-			return count, scanErr
+			return result, scanErr
 		}
-		return count, scanFailure("cursor-lease", errors.New("intake cursor lease lost"))
+		return result, scanFailure("cursor-lease", errors.New("intake cursor lease lost"))
 	}
 	if scanErr != nil {
-		return count, backedOff{cause: scanErr, failures: failures, delay: delay}
+		return result, backedOff{cause: scanErr, failures: failures, delay: delay}
 	}
-	return count, nil
+	return result, nil
 }
 
-func (p Poller) scan(ctx context.Context, reserved lease) (int, error) {
-	count := 0
+func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
+	var result ScanResult
+	// The database clock dates this scan's hold renewals, so holds it does
+	// not renew are found without comparing two clocks.
+	var started time.Time
+	if !p.ConcurrentLanes {
+		if err := p.DB.Pool.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&started); err != nil {
+			return result, scanFailure("lane-clock", errors.New("intake database clock unavailable"))
+		}
+	}
 	for page := 1; page <= p.Config.MaxPages; page++ {
 		issues, err := p.Source.Issues(ctx, time.Time{}, page)
 		if err != nil {
-			return count, scanFailure("list", err)
+			return result, scanFailure("list", err)
 		}
 		for _, listed := range issues {
 			if listed.IsPR() {
@@ -173,7 +220,7 @@ func (p Poller) scan(ctx context.Context, reserved lease) (int, error) {
 			}
 			var tracked bool
 			if err := p.DB.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM intake_revisions WHERE repository=$1 AND issue_number=$2)`, p.Config.Repository, listed.Number).Scan(&tracked); err != nil {
-				return count, scanFailure("revision-lookup", errors.New("intake revision lookup failed"))
+				return result, scanFailure("revision-lookup", errors.New("intake revision lookup failed"))
 			}
 			if !tracked && (!listed.HasLabel(p.Config.TriggerLabel) || listed.State != "open") {
 				continue
@@ -181,7 +228,7 @@ func (p Poller) scan(ctx context.Context, reserved lease) (int, error) {
 			if tracked && (!listed.HasLabel(p.Config.TriggerLabel) || listed.State != "open") {
 				unchanged, err := p.unchangedIneligible(ctx, listed)
 				if err != nil {
-					return count, scanFailure("ineligible-check", err)
+					return result, scanFailure("ineligible-check", err)
 				}
 				if unchanged {
 					continue
@@ -192,24 +239,49 @@ func (p Poller) scan(ctx context.Context, reserved lease) (int, error) {
 			observedAt := time.Now().UTC()
 			snapshot, err := p.snapshot(ctx, listed.Number)
 			if err != nil {
-				return count, err
+				return result, err
 			}
 			if !snapshot.Eligible && !tracked {
 				continue
 			}
-			created, err := p.record(ctx, snapshot, reserved.token, observedAt)
+			outcome, err := p.record(ctx, snapshot, reserved.token, observedAt)
 			if err != nil {
-				return count, scanFailure("record", err)
+				return result, scanFailure("record", err)
 			}
-			if created {
-				count++
+			if outcome.created {
+				result.Recorded++
+			}
+			if outcome.held != nil {
+				result.Holds = append(result.Holds, *outcome.held)
+			}
+			if outcome.laneUnavailable {
+				result.LaneCheckUnavailable++
 			}
 		}
 		if len(issues) < 100 {
-			return count, nil
+			// Only a complete scan proves that a hold it did not renew is
+			// no longer wanted (the issue was closed, unlabeled or edited
+			// back to its recorded content). A hold record that cannot be
+			// written (role provisioning has not granted it yet) fails the
+			// scan only when this scan held an issue.
+			if !p.ConcurrentLanes {
+				if held, err := store.ReleaseStaleHolds(ctx, p.DB, p.Config.Repository, started); err == nil {
+					result.Held = held
+				} else if len(result.Holds) > 0 {
+					return result, scanFailure("lane-holds", err)
+				} else {
+					result.HoldReleaseFailed = true
+				}
+			} else if err := store.ReleaseRepositoryHolds(ctx, p.DB, p.Config.Repository); err != nil {
+				// With concurrent lanes nothing is held: holds left from
+				// before the option was set are released. A release that
+				// cannot be written is reported, not counted as 0.
+				result.HoldReleaseFailed = true
+			}
+			return result, nil
 		}
 	}
-	return count, scanFailure("pagination", errors.New("intake pagination bound exceeded; watermark retained"))
+	return result, scanFailure("pagination", errors.New("intake pagination bound exceeded; watermark retained"))
 }
 
 // unchangedIneligible reports whether a tracked issue that cannot be eligible
@@ -297,20 +369,29 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, error) {
 	return snapshot, nil
 }
 
-func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string, observedAt time.Time) (bool, error) {
+// recordOutcome is what record did with one snapshot: recorded a new
+// revision, held the issue for another issue's lane, or neither (unchanged).
+type recordOutcome struct {
+	created         bool
+	held            *Hold
+	laneUnavailable bool
+}
+
+func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string, observedAt time.Time) (recordOutcome, error) {
 	if observedAt.IsZero() || observedAt.After(time.Now().Add(5*time.Second)) {
-		return false, errors.New("invalid issue observation time")
+		return recordOutcome{}, errors.New("invalid issue observation time")
 	}
 	policy, identity, err := p.current()
 	if err != nil {
-		return false, err
+		return recordOutcome{}, err
 	}
 	if err := snapshot.validateContent(p.Config); err != nil {
-		return false, err
+		return recordOutcome{}, err
 	}
 	snapshot.AuthorityRevision = policy.Revision()
-	created := false
+	var outcome recordOutcome
 	err = p.DB.WithTx(ctx, func(tx *sql.Tx) error {
+		outcome = recordOutcome{}
 		if err := store.AssertComponent(ctx, tx, "intake"); err != nil {
 			return err
 		}
@@ -347,6 +428,25 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 		if previous == contentKey {
 			return observe(generation)
 		}
+		if snapshot.Eligible && !p.ConcurrentLanes {
+			blocker, available, err := p.laneBlocker(ctx, tx, snapshot)
+			if err != nil {
+				return err
+			}
+			outcome.laneUnavailable = !available
+			if blocker > 0 {
+				// Held: nothing is recorded or observed, so no stage can act
+				// on this content, and an earlier revision of the issue keeps
+				// aging out of its evidence window. A later scan reads the
+				// issue and main again and records it once the lane ends.
+				fresh, err := store.HoldIssue(ctx, tx, snapshot.Repository, snapshot.Issue.Number, blocker)
+				if err != nil {
+					return err
+				}
+				outcome.held = &Hold{Issue: snapshot.Issue.Number, Blocker: blocker, Fresh: fresh}
+				return nil
+			}
+		}
 		snapshot.Generation = generation + 1
 		if err := snapshot.Validate(p.Config); err != nil {
 			return err
@@ -364,13 +464,46 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 		if _, err := tx.ExecContext(ctx, `UPDATE intake_heads SET content_key=$1,generation=$2 WHERE repository=$3 AND issue_number=$4`, contentKey, snapshot.Generation, snapshot.Repository, snapshot.Issue.Number); err != nil {
 			return err
 		}
-		created = true
+		// A hold of this issue ends when its eligible revision is recorded.
+		// Any other hold that a complete scan did not renew is released at
+		// the end of the scan.
+		if snapshot.Eligible && !p.ConcurrentLanes && !outcome.laneUnavailable {
+			if err := store.ReleaseIssueHold(ctx, tx, snapshot.Repository, snapshot.Issue.Number); err != nil {
+				return err
+			}
+		}
+		outcome.created = true
 		return observe(snapshot.Generation)
 	})
 	if err != nil {
-		return false, errors.New("intake atomic persistence failed")
+		return recordOutcome{}, errors.New("intake atomic persistence failed")
 	}
-	return created, nil
+	return outcome, nil
+}
+
+// laneBlocker takes the repository's lane lock and returns another issue
+// whose lane is not terminal, or 0. The check runs under a savepoint: when it
+// cannot run (available false), for example because role provisioning has
+// not granted the lane columns yet, the issue is recorded as before rather
+// than stopping intake, and the caller logs it.
+func (p Poller) laneBlocker(ctx context.Context, tx *sql.Tx, snapshot Snapshot) (int, bool, error) {
+	if err := store.LockRepositoryLane(ctx, tx, snapshot.Repository); err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT intake_lane_check`); err != nil {
+		return 0, false, err
+	}
+	blocker, err := store.RepositoryLaneBlocker(ctx, tx, store.LaneQuery{Repository: snapshot.Repository, Issue: snapshot.Issue.Number, AuthorityRevision: snapshot.AuthorityRevision})
+	if err != nil {
+		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT intake_lane_check`); rollbackErr != nil {
+			return 0, false, rollbackErr
+		}
+		return 0, false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT intake_lane_check`); err != nil {
+		return 0, false, err
+	}
+	return blocker, true, nil
 }
 
 // scanError names the bounded scan step that failed, so an incomplete scan's

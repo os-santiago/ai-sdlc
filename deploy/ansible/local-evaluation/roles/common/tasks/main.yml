@@ -105,4 +105,6 @@
       # The installer and the tools resolve the same state root.
       XDG_STATE_HOME: "{{ ai_sdlc_state_root | dirname }}"
       PATH: "{{ ai_sdlc_bin_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
-    ai_sdlc_kubectl: "{{ [ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_kube_context, '--request-timeout=30s'] }}"
+    ai_sdlc_kubectl: >-
+      {{ ['bash', playbook_dir + '/roles/common/files/kubectl-read-retry.sh',
+          ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_kube_context, '--request-timeout=30s'] }}
