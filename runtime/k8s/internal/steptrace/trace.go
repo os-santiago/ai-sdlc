@@ -319,7 +319,21 @@ const MaxRecordBytes = 4 + 1 + 2 + 1 + 4*MaxSteps
 // Encode is the record's stored form, "<total>:<testFiles>:<steps>", with
 // "-" for UnknownTestFiles. The database checks the same grammar.
 func (r Record) Encode() (string, error) {
-	if !r.valid() || r.TestFiles < UnknownTestFiles || r.TestFiles > MaxTestFiles {
+	return r.encode(r.valid())
+}
+
+// EncodeStored is Encode for a record a reader holds — one Decode or
+// DecodeRecord produced — including the legacy cut at LegacyMaxSteps an
+// earlier transfer helper returns during a rolling upgrade (#1005). It keeps
+// the decoded record verbatim in the same wire grammar, which the store and
+// the database re-check (DecodeRecord). Writers of a new record use Encode:
+// a new trace always keeps MaxSteps.
+func (r Record) EncodeStored() (string, error) {
+	return r.encode(r.Total >= 0 && r.Total <= MaxTotal && readable(r.Total, len(r.Steps)))
+}
+
+func (r Record) encode(ok bool) (string, error) {
+	if !ok || r.TestFiles < UnknownTestFiles || r.TestFiles > MaxTestFiles {
 		return "", ErrInvalid
 	}
 	tests := "-"

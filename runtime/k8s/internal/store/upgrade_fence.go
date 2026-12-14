@@ -803,8 +803,8 @@ func (db *DB) WithReviewFeedbackUpgradeFence(ctx context.Context, database strin
 // WithReviewRepairUpgradeFence excludes writers for the exact 36-to-37 bridge.
 // Feedback and all child ledgers must be empty: no historical work gains repair.
 func (db *DB) WithReviewRepairUpgradeFence(ctx context.Context, database string, source []MigrationIdentity, pause func(context.Context, *UpgradeFence) error) error {
-	// The shared table selection also serves the configuration protocol,
-	// which admits the 37- to 63-entry catalogs; this bridge admits only 36 and 37.
+	// The shared table selection also serves the configuration protocol, so
+	// it admits the 36- to 72-entry catalogs; this bridge admits only 36 and 37.
 	if len(source) != 36 && len(source) != 37 {
 		return ErrUpgradeFence
 	}

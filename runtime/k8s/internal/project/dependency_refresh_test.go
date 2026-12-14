@@ -23,6 +23,44 @@ func TestDependencyKeyGlobsDefaultToMavenAndFollowTheManifest(t *testing.T) {
 	}
 }
 
+// The delivery dependency refresh is safe only for a manifest whose
+// verification guards every pom.xml: one glob of harnessGlobs or
+// dependencies.keyGlobs must cover a POM at the root and nested (only a **
+// segment spans directories).
+func TestProtectsPOMsRequiresAGlobCoveringEveryDepth(t *testing.T) {
+	for _, m := range []Manifest{
+		{Verification: &Verification{HarnessGlobs: []string{"**/pom.xml"}}},
+		{Verification: &Verification{HarnessGlobs: []string{"pom.xml", "*/pom.xml", "**/pom.xml"}}},
+		{Verification: &Verification{HarnessGlobs: []string{"**"}}},
+		{Verification: &Verification{HarnessGlobs: []string{"*/**"}}},
+		{Verification: &Verification{Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml", ".mvn/**", "mvnw"}}}},
+		{Verification: &Verification{HarnessGlobs: []string{"src/**"}, Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.*"}}}},
+	} {
+		if !m.ProtectsPOMs() {
+			t.Fatal("a manifest protecting its POMs is refused", m.Verification)
+		}
+	}
+	for _, m := range []Manifest{
+		{},
+		{Verification: &Verification{}},
+		// Fixed-depth globs leave POMs at other depths unguarded.
+		{Verification: &Verification{HarnessGlobs: []string{"pom.xml"}}},
+		{Verification: &Verification{HarnessGlobs: []string{"*/pom.xml"}}},
+		{Verification: &Verification{HarnessGlobs: []string{"pom.xml", "*/pom.xml", "*/*/pom.xml"}}},
+		{Verification: &Verification{HarnessGlobs: []string{"rest-villains/**/pom.xml"}}},
+		// A first segment matching pom.xml and mod, but not every directory.
+		{Verification: &Verification{HarnessGlobs: []string{"*o*/**"}}},
+		{Verification: &Verification{Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"??*/**"}}}},
+		{Verification: &Verification{HarnessGlobs: []string{".mvn/**", "mvnw", "mvnw.cmd"}}},
+		{Verification: &Verification{Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"package-lock.json", ".npmrc"}}}},
+		{Verification: &Verification{HarnessGlobs: []string{"src/**"}, Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"mvnw"}}}},
+	} {
+		if m.ProtectsPOMs() {
+			t.Fatal("a manifest not protecting every POM is admitted", m.Verification)
+		}
+	}
+}
+
 func TestMatchesAnyGlobSelectsKeyFileChangesOnly(t *testing.T) {
 	globs := DefaultDependencyKeyGlobs
 	for _, changed := range [][]string{

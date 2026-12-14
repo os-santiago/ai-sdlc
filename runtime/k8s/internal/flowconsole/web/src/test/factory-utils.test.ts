@@ -1,0 +1,81 @@
+import { beforeAll, describe, expect, it } from 'vitest';
+import type { Translate } from '../i18n';
+import { categoryLabel, doraTiles, frequency, laneRoute, progressBadge, progressSummary } from '../utils/factory';
+
+let en: Translate;
+let es: Translate;
+
+beforeAll(async () => {
+  (globalThis as any).window = {};
+  // @ts-expect-error the shared legacy tables are a non-module browser script.
+  await import('../../../ui/i18n.js');
+  const tables = ((globalThis as typeof globalThis & { window?: { FLOW_I18N?: Record<string, Record<string, string>> } }).window?.FLOW_I18N || {}) as Record<string, Record<string, string>>;
+  const make = (lang: string): Translate => (key, vars) => {
+    let value = tables[lang]?.[key] || tables.en[key] || key;
+    if (vars) value = value.replace(/\{(\w+)\}/g, (match, name) => vars[name] !== undefined ? String(vars[name]) : match);
+    return value;
+  };
+  en = make('en');
+  es = make('es');
+});
+
+describe('factory formatting helpers', () => {
+  it('labels categories without rendering unexpected contract values as labels', () => {
+    expect(categoryLabel('verification-refused', en)).toContain('Verification');
+    expect(categoryLabel('delivered', es)).toBe(es('fx.cat.delivered'));
+    expect(categoryLabel('<b>x</b>-refused', en)).toBe(en('fx.cat.unclassified'));
+  });
+
+  it('formats deployment frequency by day or week', () => {
+    expect(frequency(1.5, en)).toBe('1.5 / day');
+    expect(frequency(1 / 7, en)).toBe('1 / week');
+    expect(frequency(null, en)).toBe('–');
+  });
+
+  it('renders the server DORA figures with their counts', () => {
+    const tiles = doraTiles({
+      windowDays: 2,
+      deployments: 3,
+      deploymentFrequency: 1.5,
+      productionChanges: 6,
+      changeFailures: 3,
+      pendingChanges: 1,
+      changeFailureRate: 0.5,
+      restored: 1,
+      openFailures: 2,
+      mttrP50Seconds: 7190,
+      mttrP90Seconds: 7190,
+      leadChanges: 2,
+      leadUnmeasured: 1,
+      leadTimeForChangesP50Seconds: 110,
+      leadTimeForChangesP90Seconds: 650
+    }, en);
+    expect(tiles.map((tile) => tile.value)).toEqual(['1.5 / day', '50%', '1 h 59 min', '1 min 50 s']);
+    expect(tiles[0].note).toBe('3 production-verified in 2 days');
+    expect(tiles[1].note).toBe('3 failed of 6 production changes · 1 in progress');
+  });
+});
+
+describe('flow progress helpers', () => {
+  it('reads progress as milestones, never a percentage', () => {
+    const flow = {
+      milestones: [
+        { name: 'issue-received', state: 'reached' },
+        { name: 'admitted', state: 'reached' },
+        { name: 'generating', state: 'reached' },
+        { name: 'verified', state: 'current' }
+      ],
+      progress: { reached: 3, total: 7, current: 'verified' }
+    } as never;
+    expect(progressSummary(flow, en)).toBe('3 of 7 · Verified');
+    expect(progressSummary(flow, en)).not.toContain('%');
+    expect(progressSummary(flow, es)).toBe('3 de 7 · Verificado');
+  });
+
+  it('names repair attempts and validates lane routes', () => {
+    expect(progressBadge({ progress: { attempt: 2, repair: 'verification' } } as never, en)).toBe('verification repair, attempt 2');
+    expect(progressBadge({ progress: { attempt: 3, repair: 'external-review' } } as never, es)).toBe('reparación de revisión externa, intento 3');
+    expect(laneRoute('os-santiago/quarkus-super-heroes#14')).toBe('#/flow/os-santiago/quarkus-super-heroes/14');
+    expect(laneRoute('work-item/00000000-0000-4000-8000-000000000001')).toBeNull();
+  });
+});

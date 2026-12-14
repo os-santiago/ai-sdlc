@@ -97,12 +97,22 @@ func outcome(parse func(failing func(classname, name string)) (map[string]string
 // name the same reason.
 func compareParsers(t *testing.T, report string, sameReason bool) {
 	t.Helper()
+	compareParsersChunk(t, report, sameReason, neutralizeChunk)
+}
+
+// compareParsersChunk is compareParsers that reads the report in chunks of
+// chunk bytes.
+func compareParsersChunk(t *testing.T, report string, sameReason bool, chunk int) {
+	t.Helper()
 	want := outcome(func(f func(string, string)) (map[string]string, error) { return parseJUnitReference([]byte(report), f) })
 	got := outcome(func(f func(string, string)) (map[string]string, error) {
-		return parseJUnit(strings.NewReader(report), f)
+		return parseJUnitChunk(strings.NewReader(report), chunk, f)
 	})
 	if want.reason == "" && got.reason == RunnerFailureReportTooDeep && elementDepth(report) > MaxElementDepth {
-		return // the one intended difference
+		return // an intended difference
+	}
+	if want.reason == "" && got.reason == RunnerFailureReportTagTooLarge {
+		return // the other intended difference: the tag bound is new (issue 963)
 	}
 	switch {
 	case want.reason == "" && got.reason != "":
@@ -184,10 +194,16 @@ func TestStreamingParserMatchesTheFormerParserOnEditedReports(t *testing.T) {
 func FuzzStreamingParserMatchesTheFormerParser(f *testing.F) {
 	for _, report := range junitFixtures() {
 		if len(report) <= 4096 {
-			f.Add(report)
+			for _, chunk := range []uint{1, 3, 17, uint(neutralizeChunk)} {
+				f.Add(report, chunk)
+			}
 		}
 	}
-	f.Fuzz(func(t *testing.T, report string) { compareParsers(t, report, false) })
+	// The chunk size is fuzzed too (issue 963), so chunk boundaries inside
+	// tags, comments and character references all get exercised.
+	f.Fuzz(func(t *testing.T, report string, chunk uint) {
+		compareParsersChunk(t, report, false, 1+int(chunk%neutralizeChunk))
+	})
 }
 
 // The streaming neutralization equals neutralizeIllegal of the whole input
@@ -414,25 +430,26 @@ func surefireReport(t *testing.T, size int) (path string, cases map[string]int) 
 	return path, cases
 }
 
-// heapSampler reads through r and, after every MiB, collects garbage and
-// records the largest live heap seen.
+// heapSampler reads through r and, after every read, collects garbage and
+// records the largest live heap seen. Sample is called once more after the
+// parse, so a peak in the last bytes read is not missed (issue 963).
 type heapSampler struct {
-	r      io.Reader
-	read   int
-	sample int
-	peak   uint64
+	r    io.Reader
+	peak uint64
 }
 
 func (h *heapSampler) Read(p []byte) (int, error) {
 	n, err := h.r.Read(p)
-	if h.read += n; h.read >= h.sample {
-		h.sample += 1 << 20
-		runtime.GC()
-		var stats runtime.MemStats
-		runtime.ReadMemStats(&stats)
-		h.peak = max(h.peak, stats.HeapAlloc)
-	}
+	h.sample()
 	return n, err
+}
+
+// sample collects garbage and records the live heap.
+func (h *heapSampler) sample() {
+	runtime.GC()
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	h.peak = max(h.peak, stats.HeapAlloc)
 }
 
 // Issue 961: a verbose 10 MiB report, over the former 4 MiB bound, parses
@@ -467,6 +484,7 @@ func TestAVerboseTenMiBReportParsesInBoundedMemory(t *testing.T) {
 	runtime.ReadMemStats(&baseline)
 	sampler := &heapSampler{r: f}
 	again, err := ParseJUnit(sampler)
+	sampler.sample()
 	if err != nil || fmt.Sprint(again) != fmt.Sprint(tests) {
 		t.Fatal("second parse", err)
 	}
@@ -492,6 +510,7 @@ func TestASingleTenMiBOutputParsesWithTokenSizedMemory(t *testing.T) {
 	runtime.ReadMemStats(&baseline)
 	sampler := &heapSampler{r: report()}
 	tests, err := ParseJUnit(sampler)
+	sampler.sample()
 	if err != nil || len(tests) != 1 {
 		t.Fatal(tests, err)
 	}
@@ -505,4 +524,142 @@ func TestASingleTenMiBOutputParsesWithTokenSizedMemory(t *testing.T) {
 	if growth > 3*run {
 		t.Fatal("live heap grew by", growth, "for a text run of", run)
 	}
+}
+
+// attributeSpam writes an endless stream of distinct attributes, built from
+// format (which must hold one or two %d verbs), so the decoder keeps
+// materializing them and would keep allocating for the whole stream without
+// the tag bound.
+type attributeSpam struct {
+	format string
+	n      int
+	buf    []byte
+}
+
+func (a *attributeSpam) Read(p []byte) (int, error) {
+	for i := range p {
+		if len(a.buf) == 0 {
+			a.buf = []byte(fmt.Sprintf(a.format, a.n, a.n))
+			a.n++
+		}
+		p[i] = a.buf[0]
+		a.buf = a.buf[1:]
+	}
+	return len(p), nil
+}
+
+// Issue 963: a tag with very many attributes, or xmlns:pN namespace
+// declarations, made the decoder allocate about sixteen times the 64 MiB
+// stream bound. More than MaxTagBytes inside one tag, outside its attribute
+// quotes, is now refused as report-tag-too-large, whatever the chunk size,
+// and the live heap stays bounded by the tag bound, not the stream bound.
+func TestAnAttributeDenseTagIsRefusedInBoundedMemory(t *testing.T) {
+	for _, format := range []string{`a%dx%d="" `, `xmlns:p%d="urn:ns:%d" `} {
+		report := func() io.Reader {
+			return io.MultiReader(strings.NewReader(`<testsuite name="s" `), &attributeSpam{format: format})
+		}
+		for _, chunk := range []int{1, 7, neutralizeChunk} {
+			if _, err := parseJUnitChunk(report(), chunk, nil); RefusalReason(err) != RunnerFailureReportTagTooLarge {
+				t.Fatal(format, "in chunks of", chunk, ":", err)
+			}
+		}
+		runtime.GC()
+		var baseline runtime.MemStats
+		runtime.ReadMemStats(&baseline)
+		sampler := &heapSampler{r: report()}
+		if _, err := ParseJUnit(sampler); RefusalReason(err) != RunnerFailureReportTagTooLarge {
+			t.Fatal(format, err)
+		}
+		sampler.sample()
+		growth := int64(sampler.peak) - int64(baseline.HeapAlloc)
+		t.Logf("%q: live heap grew by at most %d bytes before the tag bound refused", format, growth)
+		if growth > MaxReportStreamBytes {
+			t.Fatal("live heap grew by", growth, "before the tag bound refused")
+		}
+	}
+}
+
+// A tag just under the bound parses exactly as before.
+func TestATagUnderTheBoundParses(t *testing.T) {
+	var tag strings.Builder
+	tag.WriteString(`<testsuite name="s" `)
+	for i := 0; tag.Len() <= MaxTagBytes/2; i++ {
+		fmt.Fprintf(&tag, "a%d=\"\" ", i)
+	}
+	tag.WriteString(`><testcase classname="c" name="t"/></testsuite>`)
+	for _, chunk := range []int{1, 7, neutralizeChunk} {
+		got, err := parseJUnitChunk(strings.NewReader(tag.String()), chunk, nil)
+		if err != nil || len(got) != 1 {
+			t.Fatal("in chunks of", chunk, ":", got, err)
+		}
+	}
+	compareParsers(t, tag.String(), true)
+}
+
+// A '<' and a long run of text inside a comment, a CDATA section or a
+// processing instruction never counts against the tag bound, because the
+// decoder builds no attributes there either. Attribute values, large failure
+// messages included, do not count either.
+func TestTheTagBoundSkipsMarkupWithoutAttributes(t *testing.T) {
+	run := "<" + strings.Repeat("x", MaxTagBytes) + `"` + strings.Repeat("y", MaxTagBytes) + `'='`
+	for _, report := range []string{
+		`<testsuite name="s"><!-- ` + run + ` --><testcase classname="c" name="t"/></testsuite>`,
+		`<testsuite name="s"><testcase classname="c" name="t"><system-out><![CDATA[` + run + `]]></system-out></testcase></testsuite>`,
+		`<testsuite name="s"><testcase classname="c" name="t"><?pi ` + run + `?></testcase></testsuite>`,
+		// A large attribute value is payload, not structure.
+		`<testsuite name="s"><testcase classname="c" name="t"><failure message="` + strings.Repeat("m", MaxTagBytes) + `"/></testcase></testsuite>`,
+	} {
+		for _, chunk := range []int{1, 7, neutralizeChunk} {
+			got, err := parseJUnitChunk(strings.NewReader(report), chunk, nil)
+			if err != nil || len(got) != 1 {
+				t.Fatalf("%.40q in chunks of %d: %v", report, chunk, err)
+			}
+		}
+		compareParsers(t, report, true)
+	}
+}
+
+// Issue 963: namespace declarations stay bound until their element closes,
+// so nested tags, each under MaxTagBytes, could still bind millions of
+// prefixes (about seven times the stream bound in live heap). More than
+// MaxOpenNamespaces declarations on the open elements together are refused
+// as report-tag-too-large, while declarations that close again do not add
+// up.
+func TestNestedNamespaceDeclarationsAreBounded(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`<testsuites>`)
+	for d, n := 0, 0; d < 8; d++ {
+		b.WriteString(`<testsuite name="s" `)
+		for start := b.Len(); b.Len()-start < MaxTagBytes-64; n++ {
+			fmt.Fprintf(&b, `xmlns:p%d="u" `, n)
+		}
+		b.WriteString(`>`)
+	}
+	report := b.String()
+	runtime.GC()
+	var baseline runtime.MemStats
+	runtime.ReadMemStats(&baseline)
+	sampler := &heapSampler{r: strings.NewReader(report)}
+	if _, err := ParseJUnit(sampler); RefusalReason(err) != RunnerFailureReportTagTooLarge {
+		t.Fatal(err)
+	}
+	sampler.sample()
+	if growth := int64(sampler.peak) - int64(baseline.HeapAlloc); growth > int64(len(report)) {
+		t.Fatal("live heap grew by", growth, "for a report of", len(report))
+	}
+	// Declarations that close again do not add up: three per case, more
+	// than MaxOpenNamespaces over the report, parses exactly as before.
+	var honest strings.Builder
+	honest.WriteString(`<testsuite name="s" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">`)
+	for i := 0; i < MaxTests; i++ {
+		fmt.Fprintf(&honest, `<testcase xmlns:x="urn:x" xmlns:y="urn:y" xmlns="urn:z" classname="c" name="t%d"/>`, i)
+	}
+	honest.WriteString(`</testsuite>`)
+	if 3*MaxTests <= MaxOpenNamespaces {
+		t.Fatal("the honest report does not exceed the bound over its cases")
+	}
+	if got, err := ParseJUnit(strings.NewReader(honest.String())); err != nil || len(got) != MaxTests {
+		t.Fatal(len(got), err)
+	}
+	compareParsers(t, honest.String(), true)
 }

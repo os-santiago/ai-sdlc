@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 
+import dependency_cache_install
 import install_container_run
 
 REFERENCES = ('os-santiago/homedir', 'os-santiago/saferus')
@@ -123,6 +124,38 @@ def delivery_scope(manifest, environment, registry=None):
         # pipeline builds on lies in the same registry.
         raise ValueError('The project manifest delivery.baseImage must be an image of the delivery registry (' + registry + '/...)')
     return {'namespace': delivery['namespace']}
+
+
+# project pomProbes: the paths a glob must match to cover pom.xml at every depth.
+POM_PROBES = ('pom.xml', 'mod/pom.xml', 'a/pom.xml', '_/pom.xml')
+
+# project validGlob's character set. fnmatch also understands [classes],
+# which the manifest dialect refuses and which could match every probe
+# without covering every directory ([amp_]*/** misses src/pom.xml).
+_MANIFEST_GLOB = re.compile(r'[A-Za-z0-9._@+/*?-]+')
+
+
+def poms_protected(manifest):
+    """project.Manifest.ProtectsPOMs: the manifest's verification guards every
+    pom.xml a merge can carry when one of its verification.harnessGlobs or
+    verification.dependencies.keyGlobs matches pom.xml at every depth: it
+    matches every one of POM_PROBES (see pomProbes in
+    runtime/k8s/internal/project/dependency_refresh.go for why these probes
+    suffice; *o*/** matches pom.xml and mod/pom.xml, not src/pom.xml). The
+    delivery dependency refresh compiles
+    and packages the merged POMs outside the sandbox (egress to the
+    repository manager only), so it is safe only then
+    (docs/operations/delivery-controller.md#dependency-refresh)."""
+    verification = manifest.get('verification') if isinstance(manifest, dict) else None
+    if not isinstance(verification, dict):
+        return False
+    globs = [g for g in (verification.get('harnessGlobs') or []) if isinstance(g, str)]
+    dependencies = verification.get('dependencies')
+    if isinstance(dependencies, dict):
+        globs += [g for g in (dependencies.get('keyGlobs') or []) if isinstance(g, str)]
+    return any(_MANIFEST_GLOB.fullmatch(g)
+               and all(dependency_cache_install.match_glob(g, probe) for probe in POM_PROBES)
+               for g in globs)
 
 
 # The Kubernetes default service node port range (project.MinDeliveryNodePort

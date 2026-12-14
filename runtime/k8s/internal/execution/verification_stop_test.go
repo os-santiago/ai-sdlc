@@ -256,7 +256,7 @@ func TestVerificationInfrastructureStopRecordsItsDecision(t *testing.T) {
 	}
 
 	// A lapsed claim records a plain uncertain stop instead (the caller's
-	// fallback), never the decision.
+	// fallback, verificationflow.stopVerification), never the decision.
 	f, db, r = verificationClaimFixture(t)
 	if _, err = f.Admin.Pool.Exec(store.VerificationStopGrant); err != nil {
 		t.Fatal(err)
@@ -269,5 +269,13 @@ func TestVerificationInfrastructureStopRecordsItsDecision(t *testing.T) {
 	}
 	if db.StopVerificationWithDecision(ctx, c, "uncertain", infrastructure) == nil {
 		t.Fatal("an infrastructure decision was recorded under a lapsed claim")
+	}
+	if err = db.StopVerificationWithDecision(ctx, c, "uncertain", ""); err != nil {
+		t.Fatal("the plain uncertain fallback stop was not recorded", err)
+	}
+	if err = f.Admin.Pool.QueryRow(`SELECT count(s.verification_id),COALESCE(max(s.decision),'x'),max(v.state||':'||v.reason)
+ FROM verification_requests v LEFT JOIN verification_stops s ON s.verification_id=v.id WHERE v.id=$1`, r.ID).Scan(&n, &decision, &state); err != nil ||
+		n != 1 || decision != "" || state != "failed:uncertain" {
+		t.Fatal("the lapsed-claim fallback did not record a plain uncertain stop", n, decision, state, err)
 	}
 }

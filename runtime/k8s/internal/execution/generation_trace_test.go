@@ -139,3 +139,50 @@ func TestTraceRecordWithoutAManifestHasUnknownTestFiles(t *testing.T) {
 		t.Fatal("trace carries a path")
 	}
 }
+
+// A trace the previous release's transfer helper cut at
+// steptrace.LegacyMaxSteps during a rolling upgrade decodes through the
+// legacy-aware reader but fails the strict Record.Encode; the candidate still
+// keeps it verbatim (#1005).
+func TestTraceRecordKeepsALegacyCut(t *testing.T) {
+	trace, err := steptrace.Decode("60:" + strings.Repeat("rk00", steptrace.LegacyMaxSteps))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = (steptrace.Record{Trace: trace, TestFiles: 0}).Encode(); err == nil {
+		t.Fatal("strict encoder wrote the legacy cut")
+	}
+	recorded := traceRecord(&trace, "os-santiago/none", strings.Repeat("a", 64), candidate.Delta{Changes: []candidate.Change{{Path: "src/test/AppTest.java"}}})
+	stored, err := steptrace.DecodeRecord(recorded)
+	if err != nil || stored.Total != 60 || len(stored.Steps) != steptrace.LegacyMaxSteps || stored.TestFiles != steptrace.UnknownTestFiles {
+		t.Fatal("legacy cut dropped", recorded, err)
+	}
+}
+
+// The whole capture keeps that cut: it is journaled with the candidate in the
+// stored grammar, which the database check admits.
+func TestCapturedCandidateKeepsALegacyCutTrace(t *testing.T) {
+	f, l, _, raw, pod := exitedWorkerFixture(t)
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	legacy, err := steptrace.Decode("60:" + strings.Repeat("rk00", steptrace.LegacyMaxSteps))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: candidate.StepBudgetExitCode, raw: raw, trace: &legacy}
+	stage := "execution"
+	record, err := finishGeneration(context.Background(), f.db, l, end, nonzeroWorkerExit{candidate.StepBudgetExitCode}, &stage)
+	if err != nil || end.traces != 1 {
+		t.Fatal("capture", err, end.traces)
+	}
+	stored, err := steptrace.DecodeRecord(record.Trace)
+	if err != nil || stored.Total != 60 || len(stored.Steps) != steptrace.LegacyMaxSteps {
+		t.Fatal("record trace", record.Trace, err)
+	}
+	var column string
+	if err = f.Admin.Pool.QueryRow(`SELECT generation_trace FROM execution_candidates`).Scan(&column); err != nil || column != record.Trace {
+		t.Fatal("stored trace", column, err)
+	}
+	if state := capturedState(record); state != "candidate-captured generationEnded=step-budget trace="+stored.Counts().Attribute() {
+		t.Fatal("log line", state)
+	}
+}

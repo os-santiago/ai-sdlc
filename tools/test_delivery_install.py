@@ -38,6 +38,44 @@ class DeliveryScopeTests(unittest.TestCase):
             with self.subTest(bad=bad if bad is None else bad.get('delivery'), environment=environment), self.assertRaises(ValueError):
                 project_install.delivery_scope(bad, environment)
 
+    def test_poms_protected_needs_a_glob_covering_every_depth(self):
+        # project.Manifest.ProtectsPOMs: the delivery dependency refresh runs
+        # merged build code, so a candidate's POM change must be a harness
+        # change (docs/operations/delivery-controller.md#dependency-refresh).
+        manifest = json.loads(EXAMPLE.read_text())
+        self.assertTrue(project_install.poms_protected(manifest))
+        protected = [
+            dict(manifest, verification=dict(manifest['verification'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['src/**'],
+                                             dependencies={'cachePath': '/deps', 'keyGlobs': ['**/pom.xml']})),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['**'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['*/**'], dependencies=None)),
+        ]
+        for good in protected:
+            with self.subTest(verification=good['verification']):
+                self.assertTrue(project_install.poms_protected(good))
+        unprotected = [
+            None,
+            {},
+            dict(manifest, verification=None),
+            dict(manifest, verification={}),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['pom.xml'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['*/pom.xml'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['rest-villains/pom.xml'], dependencies=None)),
+            # A first segment matching pom.xml and mod, but not every directory.
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['*o*/**'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['??*/**'], dependencies=None)),
+            # Outside the manifest glob dialect: fnmatch classes are not trusted.
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['[amp_]*/**'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['[!.]*/**'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['.mvn/**', 'mvnw'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=[],
+                                             dependencies={'cachePath': '/deps', 'keyGlobs': ['package-lock.json']})),
+        ]
+        for bad in unprotected:
+            with self.subTest(verification=None if bad is None else bad.get('verification')):
+                self.assertFalse(project_install.poms_protected(bad))
+
     def test_scope_requires_the_pinned_registry(self):
         # The controller builds for and reads only the pinned registry; the
         # push credential exists only there.
@@ -151,6 +189,34 @@ class DeliveryOptionTests(unittest.TestCase):
         self.assertNotIn('dependencyRefresh', values['delivery'])
         if helm() is not None:
             self.assertNotIn('AI_SDLC_DELIVERY_DEPENDENCY_REFRESH', stdout)
+
+    def test_the_refresh_is_refused_for_a_manifest_that_protects_no_pom(self):
+        # The fill compiles and packages the merged POMs outside the sandbox:
+        # without keyGlobs or harnessGlobs covering pom.xml at every depth a
+        # candidate could change the build the refresh runs
+        # (docs/operations/delivery-controller.md#dependency-refresh).
+        manifest = json.loads(EXAMPLE.read_text())
+        verification = manifest['verification']
+        del verification['dependencies']
+        verification['harnessGlobs'] = [g for g in verification['harnessGlobs'] if g != '**/pom.xml']
+        self.assertFalse(project_install.poms_protected(manifest))
+        with tempfile.TemporaryDirectory() as directory:
+            unprotected = Path(directory) / 'unprotected.json'
+            unprotected.write_text(json.dumps(manifest))
+            url = 'https://nexus.example.com/repository/maven-public/'
+            full = ['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(unprotected), '--delivery',
+                    '--repository-manager-url', url, '--repository-manager-egress-cidr', '10.20.0.0/16']
+            with patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'protects its POMs'):
+                    install.main(full)
+                tools.assert_not_called()
+                run.assert_not_called()
+            # Without a refresh there is nothing to refuse: no repository
+            # manager, or an external one without pinned egress, keeps it off.
+            values, _, _ = self.plan('--delivery', manifest=unprotected)
+            self.assertNotIn('dependencyRefresh', values['delivery'])
+            values, _, _ = self.plan('--delivery', '--repository-manager-url', url, manifest=unprotected)
+            self.assertNotIn('dependencyRefresh', values['delivery'])
 
     def test_approval_gate_is_set_only_with_its_option(self):
         values, stdout, plan = self.plan('--delivery', '--delivery-approval')

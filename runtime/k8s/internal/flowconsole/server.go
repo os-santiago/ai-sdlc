@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,6 +17,28 @@ import (
 
 //go:embed ui/*
 var uiFS embed.FS
+
+type indexOnlyFS struct{ fs.FS }
+
+func (f indexOnlyFS) Open(name string) (fs.File, error) {
+	file, err := f.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if !info.IsDir() {
+		return file, nil
+	}
+	if _, err := fs.Stat(f.FS, path.Join(name, "index.html")); err != nil {
+		file.Close()
+		return nil, fs.ErrNotExist
+	}
+	return file, nil
+}
 
 // SnapshotVersion identifies the JSON snapshot document. Version 2 carries
 // ai-sdlc.flow-event/v3 events; the document's own fields are unchanged.
@@ -132,7 +155,7 @@ func (s *Server) Handler() http.Handler {
 	s.streams = make(chan struct{}, s.MaxStreams)
 	s.snapshots = make(chan struct{}, s.MaxSnapshots)
 	static, _ := fs.Sub(uiFS, "ui")
-	files := http.FileServer(http.FS(static))
+	files := http.FileServer(http.FS(indexOnlyFS{static}))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +181,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", files)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "DENY")
@@ -169,7 +192,19 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "read-only console", http.StatusMethodNotAllowed)
 			return
 		}
-		if !strings.HasPrefix(r.URL.Path, "/app.") && r.URL.Path != "/" && r.URL.Path != "/index.html" {
+		cleanedPath := path.Clean(r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/") && cleanedPath != "/" {
+			cleanedPath += "/"
+		}
+		if cleanedPath == r.URL.Path && strings.HasPrefix(cleanedPath, "/pf/assets/") {
+			asset, err := fs.Stat(static, strings.TrimPrefix(cleanedPath, "/"))
+			if err != nil || asset.IsDir() {
+				h.Set("Cache-Control", "no-store")
+				http.NotFound(w, r)
+				return
+			}
+			h.Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else if !strings.HasPrefix(cleanedPath, "/app.") && cleanedPath != "/" && cleanedPath != "/index.html" {
 			h.Set("Cache-Control", "no-store")
 		}
 		mux.ServeHTTP(w, r)

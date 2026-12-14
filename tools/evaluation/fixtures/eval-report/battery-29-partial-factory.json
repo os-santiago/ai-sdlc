@@ -1221,6 +1221,7 @@
     ],
     "deliveries": [
       {
+        "id": "42a5393b65e0cd251096828b",
         "lane": "os-santiago/ai-sdlc-sample#194",
         "issue": 194,
         "time": "2026-11-25T15:42:10Z",
@@ -1228,6 +1229,7 @@
         "attempt": 1
       },
       {
+        "id": "c0aede58eb09c4b41845d4b7",
         "lane": "os-santiago/ai-sdlc-sample#193",
         "issue": 193,
         "time": "2026-11-25T15:29:16.39Z",
@@ -1235,6 +1237,7 @@
         "attempt": 1
       },
       {
+        "id": "5ad02f2175e10ed8106a9aba",
         "lane": "os-santiago/ai-sdlc-sample#192",
         "issue": 192,
         "time": "2026-11-25T15:21:14.987Z",
@@ -1242,6 +1245,7 @@
         "attempt": 1
       },
       {
+        "id": "6df20c77e24014013829c8b1",
         "lane": "os-santiago/ai-sdlc-sample#191",
         "issue": 191,
         "time": "2026-11-25T15:11:22.69Z",
@@ -1249,6 +1253,7 @@
         "attempt": 1
       },
       {
+        "id": "535ad3f6c9ebbf2d6d979a56",
         "lane": "os-santiago/ai-sdlc-sample#185",
         "issue": 185,
         "time": "2026-11-25T13:06:42.255Z",

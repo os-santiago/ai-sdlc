@@ -1162,6 +1162,7 @@ verification reconciliation stopped safely: tests-observe-container tests:exit-n
 | `tests` | `report-name-too-long` | A suite, class or case name is longer than 1024 bytes |
 | `tests` | `report-name-illegal` | A suite, class or case name contains a character XML 1.0 does not allow (see below) |
 | `tests` | `report-too-deep` | Suites are nested more than 16 levels deep, or elements more than 256 |
+| `tests` | `report-tag-too-large` | One tag holds more than 1 MiB outside its attribute quotes (too many attributes or namespaces), or the open elements declare more than 1024 namespaces together |
 | `install-runner` | `install-source` | The runner binary could not be opened |
 | `install-runner` | `install-destination` | The runner destination could not be created (it exists or the volume is unwritable) |
 | `install-runner` | `install-copy` | Copying the runner failed or exceeded its size bound |
@@ -1199,14 +1200,27 @@ case names, statuses and one digest per open suite. It discards, as it reads
 them, the text of `<system-out>`, `<system-err>`, failure and error bodies,
 `<properties>` and every other element. The XML decoder still holds one
 token at a time (one text run, or one tag with its attributes). Memory
-therefore grows with the largest single token, not with the whole report. A
-numeric reference with very many digits is consumed digit by digit.
+therefore grows with the largest single token, not with the whole report,
+except that a tag's attribute count is bounded separately (below). A numeric
+reference with very many digits is consumed digit by digit.
 
 The report may be up to 64 MiB (`MaxReportStreamBytes`). The runner checks
 the size on the opened file and again on the bytes it reads, and refuses a
 larger report with `report-too-large`. Elements may nest at most 256 levels
 deep (`MaxElementDepth`), including inside ignored elements. Deeper nesting
 stops the parse with `report-too-deep`, so the decoder's stack stays bounded.
+And one tag may hold at most 1 MiB outside its attribute quotes
+(`MaxTagBytes`), refusing with `report-tag-too-large`: the decoder allocates
+per attribute, so without that bound a single tag of very many attributes or
+`xmlns` declarations could allocate several times the report bound. The
+bound does not count attribute values, which an honest report may legitimately
+carry large, and it does not apply inside comments, CDATA sections or
+processing instructions, where the decoder builds no attributes either.
+The decoder also keeps every namespace declaration until its element
+closes, so the open elements may declare at most 1024 namespaces together
+(`MaxOpenNamespaces`); more stops the parse at once with
+`report-tag-too-large`. Declarations of elements that already closed do not
+count.
 
 Replacing an illegal character during the read gives the same result as
 replacing it in the whole report, even when a reference such as `&#27;` is

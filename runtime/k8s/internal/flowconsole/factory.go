@@ -265,6 +265,7 @@ type FactoryBucket struct {
 
 // FactoryDelivery is one merge.
 type FactoryDelivery struct {
+	ID         string    `json:"id"`
 	Lane       string    `json:"lane"`
 	Issue      int       `json:"issue,omitempty"`
 	Time       time.Time `json:"time"`
@@ -1676,7 +1677,7 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 				// The same work item delivered again starts anew.
 				delete(firstOf, e.WorkItem)
 				leads = append(leads, lead)
-				doc.Lots.Deliveries = append(doc.Lots.Deliveries, FactoryDelivery{Lane: k, Issue: e.Issue, Time: e.Time, LeadTimeMs: lead, Attempt: e.Attempt})
+				doc.Lots.Deliveries = append(doc.Lots.Deliveries, FactoryDelivery{ID: e.ID, Lane: k, Issue: e.Issue, Time: e.Time, LeadTimeMs: lead, Attempt: e.Attempt})
 				l := lead
 				f.LeadTimeMs = &l
 				first = time.Time{}

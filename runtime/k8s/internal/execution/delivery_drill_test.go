@@ -368,7 +368,7 @@ func TestDeliveryDrillSurvivesARestartAndIsConsumedOnce(t *testing.T) {
 		t.Fatal("a stopped run consumed the drill", x)
 	}
 	// The patch may have been sent: the run is quarantined until cleared.
-	if _, err := restarted.ClearDeliveryQuarantine(ctx, crashed.ID, "sre", "drill rehearsal: production checked by hand"); err != nil {
+	if _, err := restarted.ClearDeliveryQuarantine(ctx, d.source.Repository, crashed.ID, "sre", "drill rehearsal: production checked by hand"); err != nil {
 		t.Fatal(err)
 	}
 	rig := newDrillRig(d, nil)

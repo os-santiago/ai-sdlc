@@ -120,9 +120,13 @@ type verificationStopper interface {
 // stopVerification records a stop without a failure record: a decision
 // refusal with its decide reason, an infrastructure stop with its reason, or
 // any other stop. A refusal or infrastructure stop that can no longer be
-// recorded (the claim lapsed between the check and the update, or a schema
-// before 69 refuses the decision) is recorded as uncertain, without a
-// decision.
+// recorded with its decision (the claim lapsed between the check and the
+// update) is recorded again as a plain uncertain stop, without a decision.
+// On a schema before 69 the store's savepoint swallows the refused record
+// insert instead, so the stop commits with its reason but its whole stop
+// record — the stop time as well as the decision — is absent, exactly as
+// for every stop before 0050: readers fall back to the request's recorded
+// times.
 func stopVerification(ctx context.Context, db verificationStopper, claim store.VerificationClaim, reason string, refused DecisionError) {
 	decision := stopDecision(reason, refused)
 	if db.StopVerificationWithDecision(ctx, claim, reason, decision) != nil && (reason != "uncertain" || decision != "") {

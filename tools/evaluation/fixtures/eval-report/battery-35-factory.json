@@ -402,6 +402,7 @@
     ],
     "deliveries": [
       {
+        "id": "9155081a55875e9581f48799",
         "lane": "os-santiago/ai-sdlc-sample#277",
         "issue": 277,
         "time": "2026-11-26T07:53:41.859429Z",
@@ -409,6 +410,7 @@
         "attempt": 1
       },
       {
+        "id": "44cece74600a2be5834edd54",
         "lane": "os-santiago/ai-sdlc-sample#276",
         "issue": 276,
         "time": "2026-11-26T07:46:11.505495Z",

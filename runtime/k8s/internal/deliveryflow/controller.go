@@ -43,6 +43,11 @@ type Installed struct {
 	// DependencyGlobs select the merges that need a dependency refresh
 	// (project.Manifest.DependencyKeyGlobs).
 	DependencyGlobs []string
+	// ProtectsPOMs reports whether the bound manifest's verification guards
+	// every pom.xml (project.Manifest.ProtectsPOMs): the dependency refresh
+	// compiles and packages the merged POMs outside the sandbox, so
+	// delivery.dependencyRefresh is refused without it.
+	ProtectsPOMs bool
 	// Frozen is the authority policy's freeze: while set, nothing is
 	// claimed (new merges are still recorded and their runs stay queued),
 	// and a claimed or resumed run's deploy stage stops before its
@@ -239,8 +244,18 @@ func (c *Controller) PollOnce(ctx context.Context) (string, error) {
 	// settings published (the installer publishes them after the chart, so a
 	// merge waiting during an install is not failed for want of them). The
 	// runs stay queued; recording new merges goes on.
-	if c.Settings.DependencyRefresh && !c.refreshReady(ctx) {
-		return "delivery-refresh-not-ready", nil
+	if c.Settings.DependencyRefresh {
+		// The fill compiles and packages the merged POMs outside the
+		// sandbox, so it is enabled only for a manifest whose verification
+		// protects them (the installer refuses the combination). If the
+		// setting still reaches the controller nothing is claimed — as for
+		// the readiness below — and nothing is read from the cluster.
+		if !inst.ProtectsPOMs {
+			return "delivery-refresh-unprotected", nil
+		}
+		if !c.refreshReady(ctx) {
+			return "delivery-refresh-not-ready", nil
+		}
 	}
 	// The claim never takes a run of a module with a quarantine no operator
 	// cleared (the journal's own condition, so it is atomic with the claim):

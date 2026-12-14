@@ -279,7 +279,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:3fe3eee7143b58177e1733b9c396e741836169718428c823745ee8b29cc9df0c",
+      "sha256": "sha256:3198df669c5e13d1131702c4608fe9e29649f5feef812f1645e61bd7391d65e4",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

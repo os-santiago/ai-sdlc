@@ -58,8 +58,10 @@ func TestLoadScopeInstallsTheBoundManifestAndClearsItOnRefusal(t *testing.T) {
 	if !project.Supported(manifest.Repository) {
 		t.Fatal("the bound manifest was not installed as the project scope")
 	}
-	// The dependency refresh reads the manifest's tekton modules and keyGlobs.
-	if !slices.Equal(installed.DependencyGlobs, manifest.DependencyKeyGlobs()) || len(installed.Tekton) != len(manifest.Tekton.Modules) {
+	// The dependency refresh reads the manifest's tekton modules and keyGlobs
+	// and is refused for a manifest that protects no POM.
+	if !slices.Equal(installed.DependencyGlobs, manifest.DependencyKeyGlobs()) || len(installed.Tekton) != len(manifest.Tekton.Modules) ||
+		installed.ProtectsPOMs != manifest.ProtectsPOMs() || !installed.ProtectsPOMs {
 		t.Fatalf("refresh scope: %+v", installed)
 	}
 	if installed.Frozen {

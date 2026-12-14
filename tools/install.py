@@ -1242,6 +1242,14 @@ def _main(argv, stack):
             raise ValueError('Delivery acts on merged changes: --delivery requires --merge')
         if not args.tekton_ci:
             raise ValueError('Delivery builds with the reviewed Tekton catalog: --delivery requires --tekton-ci')
+        if repository_manager_install.refresh_allowed(repository_manager) and not project_install.poms_protected(project_manifest):
+            # The refresh compiles and packages the merged POMs with egress to
+            # the repository manager, outside the sandbox: safe only when the
+            # manifest's verification refuses a candidate's POM change or
+            # bounds it to a dependency version update
+            # (docs/operations/delivery-controller.md#dependency-refresh).
+            raise ValueError('A delivery dependency refresh requires a project manifest that protects its POMs '
+                             '(verification.dependencies keyGlobs or verification.harnessGlobs covering pom.xml at every depth)')
         if args.delivery_approval:
             # An installation setting, never the manifest's: a merged change
             # cannot turn off its own approval gate.

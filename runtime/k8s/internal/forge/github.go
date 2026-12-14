@@ -123,7 +123,50 @@ func transportClass(err error) error {
 	return ErrTransport
 }
 
+// getRetryDelays are the pauses before the second and third attempt of a
+// read that failed transiently: GitHub answers isolated 500/502/503/504 or
+// drops a connection while reporting all systems operational, and one such
+// blip used to fail a whole intake scan, age the issue evidence past its
+// window and stop an in-flight generation as snapshot-stale. Only GET is
+// retried (it has no effect to repeat); rate limits, other refusals, DNS
+// failures and invalid or oversized responses fail at once as before. Any
+// ErrTransport is repeated, including one that will not clear (a TLS
+// verification failure): it then fails after the same bounded attempts. The
+// caller's context bounds every attempt and pause.
+var getRetryDelays = []time.Duration{time.Second, 3 * time.Second}
+
+// transientRead reports whether a failed read may succeed if repeated.
+func transientRead(err error) bool {
+	var api *APIError
+	if errors.As(err, &api) {
+		switch api.Status {
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return errors.Is(err, ErrTransport)
+}
+
 func (c *Client) get(ctx context.Context, suffix string, query url.Values, out any) error {
+	err := c.getOnce(ctx, suffix, query, out)
+	for _, delay := range getRetryDelays {
+		if err == nil || !transientRead(err) || ctx.Err() != nil {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+		err = c.getOnce(ctx, suffix, query, out)
+	}
+	return err
+}
+
+func (c *Client) getOnce(ctx context.Context, suffix string, query url.Values, out any) error {
 	endpoint := c.base + "/repos/" + c.repository + suffix
 	if len(query) > 0 {
 		endpoint += "?" + query.Encode()

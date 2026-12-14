@@ -569,7 +569,9 @@ hold:
   (`TRANSIENT_RETRY_MIN_SECONDS`) of the call's `budgetSeconds` must remain
   after the wait. The wait is 1 s, except after a `429`: the upstream's
   `Retry-After` when it sends whole seconds (at least 1 s; a `Retry-After`
-  above 30 s, `BUSY_WAIT_MAX_SECONDS`, is not retried), otherwise a random
+  above 30 s, `BUSY_WAIT_MAX_SECONDS`, is not retried — one past the 600 s
+  parsing bound is still read, as `RETRY_AFTER_TOO_LONG`, so it is refused
+  rather than retried after the jitter), otherwise a random
   2-5 s so gateways sharing one upstream do not return together. The budget is the per-call `seconds` (the broker's
   `X-AI-SDLC-Call-Seconds`, capped by `upstream.seconds`). A shorter retry
   rarely finishes a real turn, and failing at once names the first cause

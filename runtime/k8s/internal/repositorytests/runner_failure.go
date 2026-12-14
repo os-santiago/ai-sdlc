@@ -44,6 +44,7 @@ const (
 	RunnerFailureReportNameTooLong  = "report-name-too-long"
 	RunnerFailureReportNameIllegal  = "report-name-illegal"
 	RunnerFailureReportTooDeep      = "report-too-deep"
+	RunnerFailureReportTagTooLarge  = "report-tag-too-large"
 
 	// The install-runner init container (repository-tests install).
 	RunnerFailureInstallSource      = "install-source"
@@ -68,7 +69,7 @@ var runnerFailureCodes = map[string][]string{
 		RunnerFailureAnalysisError, RunnerFailureResultWrite, RunnerFailureSetup, RunnerFailureWorkingDir, RunnerFailureLeftoverProcess,
 		RunnerFailureReportPath, RunnerFailureReportUnreadable, RunnerFailureReportNotRegular, RunnerFailureReportTooLarge,
 		RunnerFailureReportParse, RunnerFailureReportTooManyTests, RunnerFailureReportNameTooLong, RunnerFailureReportNameIllegal,
-		RunnerFailureReportTooDeep},
+		RunnerFailureReportTooDeep, RunnerFailureReportTagTooLarge},
 	InstallRunnerContainer: {RunnerFailureUsage, RunnerFailureInstallSource, RunnerFailureInstallDestination, RunnerFailureInstallCopy},
 }
 

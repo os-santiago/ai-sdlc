@@ -155,10 +155,11 @@ increase(ai_sdlc_already_satisfied_reviews_total{outcome="disagreed"}[1d])
 `ai_sdlc_model_calls_total{role,outcome}` and
 `ai_sdlc_model_call_duration_seconds{role,outcome}` record each request the
 broker sends to the model gateway sidecar. `role` is `generator` (candidate
-and repair generation, in the worker) or `reviewer` (independent review, in
-the verifier). The histogram buckets are 1, 2.5, 5, 10, 20, 30, 60, 90, 120,
-180, 300, 450 and 600 seconds. The reviewer's one-call confirmation of an
-already-satisfied decision (below) is counted under `reviewer` too.
+and repair generation, in the worker), `reviewer` (independent review, in
+the verifier) or `reviewer-confirmation` (the reviewer's one-call
+confirmation of an already-satisfied decision, below — kept apart so it
+never mixes into the review calls' series). The histogram buckets are 1,
+2.5, 5, 10, 20, 30, 60, 90, 120, 180, 300, 450 and 600 seconds.
 
 | `outcome` | Meaning |
 |---|---|
@@ -366,8 +367,8 @@ Expected series per component:
 |---|---|---|
 | `ai_sdlc_queue_depth` | 3 | 1 to 3 |
 | `ai_sdlc_stops_total` | 256 | Fewer than 20: one per stop class actually seen |
-| `ai_sdlc_model_calls_total` | 18 | Fewer than 8 |
-| `ai_sdlc_model_call_duration_seconds` | 18 label sets × 16 lines | Fewer than 8 label sets |
+| `ai_sdlc_model_calls_total` | 27 | Fewer than 8 |
+| `ai_sdlc_model_call_duration_seconds` | 27 label sets × 16 lines | Fewer than 8 label sets |
 | `ai_sdlc_deliveries_total` | 5 | 4 to 5 |
 | `ai_sdlc_publication_reconciliations_total` | 20 | Fewer than 4 |
 | `ai_sdlc_merge_reconciliations_total` | 6 | Fewer than 3 |

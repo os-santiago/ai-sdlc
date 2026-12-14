@@ -812,7 +812,9 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 // With the quarantine clears readable, it also reads whether a queued run is
 // held by a quarantine of its module (the claim's own condition), the clears
 // made within the window, and the quarantined runs those decide even when
-// they were created before the window.
+// they were created before the window; and, independent of the window and
+// the row limit, the newest quarantined run that still blocks each module
+// (blockingQuarantines).
 func (r *flowReader) deliveries(j *FlowJournal, clears bool) {
 	// A run held for approval (0065) is read even when it was created
 	// before the window: it still waits.
@@ -864,4 +866,56 @@ func (r *flowReader) deliveries(j *FlowJournal, clears bool) {
 		j.DeliveryClears = append(j.DeliveryClears, v)
 		return nil
 	})
+	r.blockingQuarantines(j)
+}
+
+// blockingQuarantines adds, independent of the window and the per-table
+// limit, the newest quarantined run that still blocks each repository and
+// module (0064): an old quarantine keeps holding its module on a busy
+// install, and the console's blocked list must not lose it to the window
+// or the row bound. The newest blocking run of a module is the one a clear
+// names (it covers the older ones); at most maxDeliveryQuarantines modules,
+// the same bound the operator's list-quarantines applies.
+func (r *flowReader) blockingQuarantines(j *FlowJournal) {
+	if r.err != nil {
+		return
+	}
+	listed := make(map[string]bool, len(j.Deliveries))
+	for _, d := range j.Deliveries {
+		listed[d.ID] = true
+	}
+	rows, err := r.tx.QueryContext(r.ctx, `SELECT DISTINCT ON (b.repository,b.module) b.id,b.merge_id,b.merged_at,
+ COALESCE(x.work_item_uuid::text,''),COALESCE(x.attempt,0),b.repository,b.issue_number,b.module,b.source_sha,b.state,b.stage,b.reason,b.cause,
+ b.created_at,b.updated_at,b.finished_at
+ FROM delivery_runs b LEFT JOIN merge_requests m ON m.id=b.merge_id LEFT JOIN publication_requests p ON p.id=m.publication_id
+ LEFT JOIN execution_requests x ON x.id=p.candidate_id WHERE `+blockingQuarantine+`
+ ORDER BY b.repository,b.module,b.finished_at DESC,b.id LIMIT $1`, maxDeliveryQuarantines)
+	if err != nil {
+		r.err = err
+		return
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var v FlowDelivery
+		var finished sql.NullTime
+		if err := rows.Scan(&v.ID, &v.MergeID, &v.MergedAt, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Module, &v.Revision, &v.State, &v.Stage, &v.Reason, &v.Cause,
+			&v.CreatedAt, &v.UpdatedAt, &finished); err != nil {
+			r.err = err
+			return
+		}
+		n++
+		if listed[v.ID] {
+			continue
+		}
+		v.CreatedAt, v.UpdatedAt, v.FinishedAt, v.MergedAt = v.CreatedAt.UTC(), v.UpdatedAt.UTC(), timePtr(finished), v.MergedAt.UTC()
+		j.Deliveries = append(j.Deliveries, v)
+	}
+	if err := rows.Err(); err != nil {
+		r.err = err
+		return
+	}
+	if n >= maxDeliveryQuarantines {
+		r.truncated = true
+	}
 }

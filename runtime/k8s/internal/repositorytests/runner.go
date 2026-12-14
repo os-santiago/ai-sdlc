@@ -27,15 +27,24 @@ import (
 )
 
 // Bounds of a JUnit report read from the workspace. The report is decoded as
-// a stream (issue 961): MaxReportStreamBytes bounds the bytes read, and
+// a stream (issue 961): MaxReportStreamBytes bounds the bytes read,
 // MaxElementDepth the decoder's stack of open elements, which, unlike the
 // suites, ignored elements could otherwise grow with the report (see
-// parseJUnit).
+// parseJUnit), and MaxTagBytes the bytes of one tag that lie outside its
+// attribute quotes, which bound the tag's attribute count (issue 963): the
+// decoder allocates per attribute, so an attribute-dense tag of the stream
+// bound's size could otherwise allocate several times the stream bound.
 const (
 	MaxReportStreamBytes = 64 * 1024 * 1024
 	MaxSuiteDepth        = 16
 	MaxElementDepth      = 256
 	MaxNameBytes         = 1024
+	MaxTagBytes          = 1 << 20
+	// MaxOpenNamespaces bounds the namespace declarations (xmlns
+	// attributes) of the open elements together: the decoder keeps each
+	// one until its element closes, so nested tags each under MaxTagBytes
+	// could otherwise still bind millions of prefixes (issue 963).
+	MaxOpenNamespaces = 1024
 )
 
 // searchPath is the PATH the command and its lookup use unless the reviewed
@@ -402,6 +411,7 @@ type neutralizingReader struct {
 	long     *longReference // an open reference past maxOpenReference
 	buf      []byte         // backing store of out
 	out      []byte         // neutralized, not yet returned
+	tag      tagBound       // the open tag's bytes outside quotes
 	err      error          // io.EOF once src is exhausted, or src's read error
 	replaced bool           // whether anything was replaced so far
 }
@@ -450,6 +460,13 @@ func (n *neutralizingReader) fill() {
 		}
 	}
 	n.pending = append(n.pending[:0], rest...)
+	// The emitted bytes are scanned for the tag bound too: neutralization
+	// never adds or removes a '<', '>' or quote, so what the decoder sees
+	// is bounded the same either way.
+	if n.tag.feed(n.buf) {
+		n.err = errTagBound
+		return
+	}
 	n.out = n.buf
 	if eof {
 		n.err = io.EOF
@@ -531,6 +548,162 @@ func (n *neutralizingReader) continueLong(b []byte, eof bool) []byte {
 		n.buf = append(n.buf, "&#0"...)
 	}
 	return b[i:]
+}
+
+// errTagBound ends the stream when one tag holds more than MaxTagBytes
+// outside its attribute quotes.
+var errTagBound = errors.New("a tag exceeds MaxTagBytes outside its quotes")
+
+// States of tagBound.
+const (
+	tagText       = iota // outside markup
+	tagOpen              // just after '<'
+	tagMarkup            // after '<!'
+	tagDash              // after '<!-'
+	tagMaybeCDATA        // inside '<![', matching "CDATA["
+	tagComment           // inside '<!--', ends at '-->'
+	tagCDATA             // inside '<![CDATA[', ends at ']]>'
+	tagPI                // inside '<?', ends at '?>'
+	tagDecl              // inside '<!' other than the above, ends at '>'
+	tagInside            // inside a '<' tag, outside quotes
+	tagQuote             // inside a tag quote
+)
+
+// tagBound bounds the bytes of one tag that lie outside its attribute
+// quotes: element names, attribute names, '=', separators and the quote
+// characters themselves. Every attribute needs some of them (a name and
+// '='), so the bound caps the attribute count the decoder materializes per
+// tag, where the 64 MiB stream bound alone let one tag allocate about 16
+// times that (issue 963). Bytes inside quotes are attribute values and are
+// not counted: they cost the decoder only their own length, already covered
+// by the stream bound, and an honest report may carry a large failure
+// message attribute.
+//
+// It is not an XML parser and never validates markup; it only needs to know
+// where tags are. Comments, CDATA sections, processing instructions and
+// other '<!' markup are skipped because the decoder never builds attribute
+// lists inside them either, so a '<' or a long run of text there (captured
+// output in a CDATA section, say) must not count against the bound.
+type tagBound struct {
+	state uint8
+	quote byte // the quote that opened, in state tagQuote
+	marks int  // '-' seen in a comment, ']' in CDATA, '?' in a PI, matched prefix in tagMaybeCDATA
+	count int  // bytes of the open tag outside its quotes
+}
+
+// feed consumes emitted bytes and reports whether the bound was exceeded.
+func (t *tagBound) feed(b []byte) bool {
+	for _, c := range b {
+		if t.step(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *tagBound) step(c byte) bool {
+	switch t.state {
+	case tagText:
+		if c == '<' {
+			t.state = tagOpen
+		}
+	case tagOpen:
+		switch c {
+		case '!':
+			t.state = tagMarkup
+		case '?':
+			t.state, t.marks = tagPI, 0
+		default:
+			// A start or end tag: this byte is the first counted one.
+			t.state, t.count = tagInside, 0
+			return t.countByte(c)
+		}
+	case tagMarkup:
+		switch c {
+		case '-':
+			t.state = tagDash
+		case '[':
+			t.state, t.marks = tagMaybeCDATA, 0
+		default:
+			t.state = tagDecl
+		}
+	case tagDash:
+		if c == '-' {
+			t.state, t.marks = tagComment, 0
+		} else {
+			t.state = tagDecl
+		}
+	case tagMaybeCDATA:
+		// Any '<![' that is not literally '<![CDATA[' is other markup
+		// (a DTD conditional section), skipped until '>' like a decl.
+		if c == "CDATA["[t.marks] {
+			if t.marks++; t.marks == len("CDATA[") {
+				t.state, t.marks = tagCDATA, 0
+			}
+		} else {
+			t.state = tagDecl
+		}
+	case tagComment:
+		switch c {
+		case '-':
+			t.marks = min(t.marks+1, 2)
+		case '>':
+			if t.marks >= 2 {
+				t.state = tagText
+			}
+			t.marks = 0
+		default:
+			t.marks = 0
+		}
+	case tagCDATA:
+		switch c {
+		case ']':
+			t.marks = min(t.marks+1, 2)
+		case '>':
+			if t.marks >= 2 {
+				t.state = tagText
+			}
+			t.marks = 0
+		default:
+			t.marks = 0
+		}
+	case tagPI:
+		switch c {
+		case '?':
+			t.marks = 1
+		case '>':
+			if t.marks == 1 {
+				t.state = tagText
+			}
+			t.marks = 0
+		default:
+			t.marks = 0
+		}
+	case tagDecl:
+		if c == '>' {
+			t.state = tagText
+		}
+	case tagInside:
+		return t.countByte(c)
+	case tagQuote:
+		if c == t.quote {
+			t.state = tagInside
+			t.count++
+		}
+	}
+	return t.count > MaxTagBytes
+}
+
+// countByte counts one byte of the open tag that lies outside its quotes.
+func (t *tagBound) countByte(c byte) bool {
+	t.count++
+	switch c {
+	case '>':
+		t.state = tagText
+	case '"', '\'':
+		t.quote, t.state = c, tagQuote
+	}
+	return t.count > MaxTagBytes
 }
 
 // safeCut returns the length of a prefix of b that
@@ -630,8 +803,8 @@ func xmlChar(r rune) bool {
 // length-prefixed suite path, class and name (no two different triples share
 // an identity). Duplicate identities resolve to the worst status. More than
 // MaxTests cases (counted with duplicates), suites deeper than MaxSuiteDepth,
-// names longer than MaxNameBytes or more than MaxReportStreamBytes are
-// refused.
+// names longer than MaxNameBytes, a tag with more than MaxTagBytes outside
+// its attribute quotes, or more than MaxReportStreamBytes are refused.
 func ParseJUnit(r io.Reader) (map[string]string, error) {
 	return parseJUnit(r, nil)
 }
@@ -646,9 +819,10 @@ func ParseJUnit(r io.Reader) (map[string]string, error) {
 // a summarizing parse (parseJUnitClasses with a failing callback) keeps at
 // most MaxFailureCaptureBytes of a failing case's first failure element. The
 // decoder still holds one token at a time: a verbose report costs memory for
-// its largest single token (one text run, or one tag with its attributes,
-// such as a failure message attribute), bounded by MaxReportStreamBytes,
-// never for the whole report. It reads exactly what the former
+// its largest single token, bounded by MaxReportStreamBytes, never for the
+// whole report — except that one tag holds at most MaxTagBytes outside its
+// attribute quotes (tagBound, issue 963), which caps the attribute count the
+// decoder materializes per tag. It reads exactly what the former
 // whole-document parser read: the root element, then the rest of the report
 // only to enforce the byte bound and to learn whether anything was
 // replaced. Every report that parsed before yields the same map, unless its
@@ -670,7 +844,13 @@ func ParseJUnit(r io.Reader) (map[string]string, error) {
 // order. Parsing stops tracking names at the first bound, so a placeholder
 // name after it does not change the reason.
 func parseJUnit(r io.Reader, failing func(classname, name string)) (map[string]string, error) {
-	return parseJUnitClasses(r, withoutFailure(failing), nil)
+	return parseJUnitChunk(r, neutralizeChunk, failing)
+}
+
+// parseJUnitChunk is parseJUnit that reads the report in chunks of chunk
+// bytes, for tests that vary the chunk boundaries.
+func parseJUnitChunk(r io.Reader, chunk int, failing func(classname, name string)) (map[string]string, error) {
+	return parseJUnitClassesChunk(r, chunk, withoutFailure(failing), nil)
 }
 
 // withoutFailure adapts a failing-case callback that does not read the
@@ -709,8 +889,14 @@ func cutCapture(s string) (string, bool) {
 // passed every bound, and is meaningful only when the parse succeeds. A
 // failing callback also receives each failing case's caseFailure.
 func parseJUnitClasses(r io.Reader, failing func(classname, name string, failure caseFailure), classes map[string]string) (map[string]string, error) {
+	return parseJUnitClassesChunk(r, neutralizeChunk, failing, classes)
+}
+
+// parseJUnitClassesChunk is parseJUnitClasses that reads the report in
+// chunks of chunk bytes.
+func parseJUnitClassesChunk(r io.Reader, chunk int, failing func(classname, name string, failure caseFailure), classes map[string]string) (map[string]string, error) {
 	limited := &io.LimitedReader{R: r, N: MaxReportStreamBytes + 1}
-	clean := &neutralizingReader{src: limited, chunk: neutralizeChunk}
+	clean := &neutralizingReader{src: limited, chunk: chunk}
 	decoder := xml.NewDecoder(clean)
 	decoder.Strict = true
 	decoder.Entity = map[string]string{}
@@ -720,16 +906,21 @@ func parseJUnitClasses(r io.Reader, failing func(classname, name string, failure
 	// byte bound and its replacements toward the name rule.
 	_, _ = io.Copy(io.Discard, clean)
 	switch {
-	case clean.err != io.EOF:
+	case clean.err != io.EOF && !errors.Is(clean.err, errTagBound):
 		return nil, refuse(RunnerFailureReportUnreadable)
 	case limited.N <= 0:
 		return nil, refuse(RunnerFailureReportTooLarge)
-	case syntaxErr != nil:
+	case syntaxErr != nil && !errors.Is(syntaxErr, errTagBound):
 		return nil, refuse(RunnerFailureReportParse)
 	case stream.placeholderName && clean.replaced:
 		return nil, refuse(RunnerFailureReportNameIllegal)
 	case stream.refusal != nil:
 		return nil, stream.refusal
+	case errors.Is(clean.err, errTagBound):
+		// The tag bound ended the stream (clean.err, and syntaxErr when
+		// the decoder met it). It ranks like any other bound in
+		// document order: everything the decoder recorded precedes it.
+		return nil, refuse(RunnerFailureReportTagTooLarge)
 	}
 	return stream.out, nil
 }
@@ -768,6 +959,11 @@ var statusRank = map[string]int{Pass: 0, Skip: 1, Fail: 2}
 // counted.
 func (s *junitStream) decode(d *xml.Decoder) error {
 	open, ignored := 0, 0
+	// The namespace declarations of each open element, and their sum: past
+	// MaxOpenNamespaces the parse stops at once (report-tag-too-large), as
+	// past MaxElementDepth, so the decoder binds no more prefixes.
+	var declared [MaxElementDepth]int
+	namespaces := 0
 	for {
 		token, err := d.Token()
 		if err != nil {
@@ -778,6 +974,18 @@ func (s *junitStream) decode(d *xml.Decoder) error {
 			if open++; open > MaxElementDepth {
 				if s.refusal == nil {
 					s.refusal = refuse(RunnerFailureReportTooDeep)
+				}
+				return nil
+			}
+			declared[open-1] = 0
+			for _, a := range t.Attr {
+				if a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns") {
+					declared[open-1]++
+				}
+			}
+			if namespaces += declared[open-1]; namespaces > MaxOpenNamespaces {
+				if s.refusal == nil {
+					s.refusal = refuse(RunnerFailureReportTagTooLarge)
 				}
 				return nil
 			}
@@ -795,6 +1003,7 @@ func (s *junitStream) decode(d *xml.Decoder) error {
 				}
 			}
 		case xml.EndElement:
+			namespaces -= declared[open-1]
 			if open--; open == 0 {
 				return nil
 			}

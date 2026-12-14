@@ -135,6 +135,7 @@ func TestLabelAuthorizationUsesLatestEventAcrossPages(t *testing.T) {
 }
 
 func TestRedirectRateLimitOversizeAndMalformedFailClosed(t *testing.T) {
+	noRetryPause(t)
 	var destinationCalls int
 	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { destinationCalls++ }))
 	defer destination.Close()
@@ -193,6 +194,7 @@ func (f failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // A non-API failure unwraps to a typed class whose text names no URL, query
 // or credential, so intake can say why a scan stopped (#1108).
 func TestNonAPIFailuresAreClassifiedWithoutTheRequest(t *testing.T) {
+	noRetryPause(t)
 	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	closedURL := closed.URL
 	closed.Close()
@@ -242,4 +244,127 @@ func TestNonAPIFailuresAreClassifiedWithoutTheRequest(t *testing.T) {
 	if _, err := c.Issues(context.Background(), time.Time{}, 1); !errors.Is(err, ErrBound) {
 		t.Fatalf("oversized page: %v", err)
 	}
+}
+
+func noRetryPause(t *testing.T) {
+	t.Helper()
+	previous := getRetryDelays
+	getRetryDelays = []time.Duration{0, 0}
+	t.Cleanup(func() { getRetryDelays = previous })
+}
+
+// A transient GitHub answer (500/502/503/504) or a dropped connection is read
+// again, at most twice; a success after it is the result. Rate limits and
+// other refusals are not repeated.
+func TestTransientReadsAreRetriedBoundedly(t *testing.T) {
+	noRetryPause(t)
+	for _, tc := range []struct {
+		name     string
+		failures []int
+		wantErr  bool
+		calls    int
+	}{
+		{"one-503-then-ok", []int{503}, false, 2},
+		{"500-and-502-then-ok", []int{500, 502}, false, 3},
+		{"three-504", []int{504, 504, 504}, true, 3},
+		{"429-not-retried", []int{429}, true, 1},
+		{"403-not-retried", []int{403}, true, 1},
+		{"404-not-retried", []int{404}, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := serverClient(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if calls <= len(tc.failures) {
+					w.WriteHeader(tc.failures[calls-1])
+					return
+				}
+				fmt.Fprint(w, issueJSON())
+			})
+			issue, err := c.Issue(context.Background(), 3)
+			if (err != nil) != tc.wantErr || calls != tc.calls {
+				t.Fatalf("err %v after %d calls; want error %v after %d", err, calls, tc.wantErr, tc.calls)
+			}
+			if !tc.wantErr && issue.Number != 3 {
+				t.Fatalf("issue %+v", issue)
+			}
+		})
+	}
+}
+
+type countingTransport struct {
+	calls int
+	fail  int
+	next  http.RoundTripper
+}
+
+func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.calls++
+	if c.calls <= c.fail {
+		return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: errors.New("connection reset by peer")}
+	}
+	return c.next.RoundTrip(r)
+}
+
+func TestDroppedConnectionIsRetriedButDNSIsNot(t *testing.T) {
+	noRetryPause(t)
+	c := serverClient(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, issueJSON()) })
+	transport := &countingTransport{fail: 1, next: http.DefaultTransport}
+	c.http.Transport = transport
+	if _, err := c.Issue(context.Background(), 3); err != nil || transport.calls != 2 {
+		t.Fatalf("err %v after %d calls", err, transport.calls)
+	}
+	dns := serverClient(t, func(w http.ResponseWriter, r *http.Request) {})
+	dns.http.Transport = failingTransport{&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true}}}
+	if _, err := dns.Issue(context.Background(), 3); !errors.Is(err, ErrDNS) {
+		t.Fatalf("dns error %v", err)
+	}
+}
+
+// The caller's context bounds the pause: a cancelled scan returns the last
+// failure instead of waiting for the next attempt.
+func TestRetryPauseEndsWithTheContext(t *testing.T) {
+	previous := getRetryDelays
+	getRetryDelays = []time.Duration{time.Hour}
+	t.Cleanup(func() { getRetryDelays = previous })
+	calls := 0
+	c := serverClient(t, func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(503) })
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.Issue(ctx, 3)
+	var api *APIError
+	if !errors.As(err, &api) || api.Status != 503 || calls != 1 || time.Since(start) > 10*time.Second {
+		t.Fatalf("err %v after %d calls in %s", err, calls, time.Since(start))
+	}
+}
+
+// Failures a repeat cannot fix are answered by a single request.
+func TestPermanentFailuresAreReadOnce(t *testing.T) {
+	noRetryPause(t)
+	for _, tc := range []struct {
+		name string
+		body string
+		want error
+	}{
+		{"oversize", strings.Repeat("x", 2*1024*1024+1), ErrBound},
+		{"malformed", `{"broken":`, ErrInvalidResponse},
+		{"invalid-snapshot", `{"id":7,"number":3}`, ErrInvalidResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := serverClient(t, func(w http.ResponseWriter, r *http.Request) { calls++; fmt.Fprint(w, tc.body) })
+			if _, err := c.Issue(context.Background(), 3); !errors.Is(err, tc.want) || calls != 1 {
+				t.Fatalf("err %v after %d calls", err, calls)
+			}
+		})
+	}
+	t.Run("dns", func(t *testing.T) {
+		c := serverClient(t, func(w http.ResponseWriter, r *http.Request) {})
+		transport := &countingTransport{fail: 0, next: failingTransport{&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true}}}}
+		c.http.Transport = transport
+		if _, err := c.Issue(context.Background(), 3); !errors.Is(err, ErrDNS) || transport.calls != 1 {
+			t.Fatalf("err %v after %d calls", err, transport.calls)
+		}
+	})
 }

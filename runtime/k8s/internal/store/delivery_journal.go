@@ -848,9 +848,10 @@ type DeliveryQuarantineClear struct {
 // quarantined is refused with ErrDeliveryNotQuarantined, and a run with a
 // later quarantine of its module that still blocks it with
 // ErrDeliveryLaterQuarantine (the newest is cleared, so a clear never leaves
-// its module blocked by a quarantine the operator did not name).
-func (db *DB) ClearDeliveryQuarantine(ctx context.Context, runID, actor, note string) (DeliveryQuarantineClear, error) {
-	if !deliveryRunID.MatchString(runID) || !deliveryActor.MatchString(actor) || len(note) > 500 || !utf8.ValidString(note) || !deliveryNote.MatchString(note) {
+// its module blocked by a quarantine the operator did not name). Only a run
+// of repository (the installed scope) is cleared.
+func (db *DB) ClearDeliveryQuarantine(ctx context.Context, repository, runID, actor, note string) (DeliveryQuarantineClear, error) {
+	if !deliveryRepo.MatchString(repository) || !deliveryRunID.MatchString(runID) || !deliveryActor.MatchString(actor) || len(note) > 500 || !utf8.ValidString(note) || !deliveryNote.MatchString(note) {
 		return DeliveryQuarantineClear{}, ErrDelivery
 	}
 	out := DeliveryQuarantineClear{RunID: runID}
@@ -859,7 +860,7 @@ func (db *DB) ClearDeliveryQuarantine(ctx context.Context, runID, actor, note st
 		// A finished run is immutable, so it needs no lock; two concurrent
 		// clears of one run meet on the primary key (the second records
 		// nothing).
-		err := tx.QueryRowContext(ctx, `SELECT state,repository,module FROM delivery_runs WHERE id=$1`, runID).Scan(&state, &out.Repository, &out.Module)
+		err := tx.QueryRowContext(ctx, `SELECT state,repository,module FROM delivery_runs WHERE id=$1 AND repository=$2`, runID, repository).Scan(&state, &out.Repository, &out.Module)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && state != DeliveryQuarantined) {
 			return ErrDeliveryNotQuarantined
 		}

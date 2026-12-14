@@ -97,31 +97,52 @@ func TestDeliveryQuarantineHoldsTheModuleUntilCleared(t *testing.T) {
 	if err != nil || !hasRun(journal, quarantined.ID) || !hasRun(journal, heldID) {
 		t.Fatal("the blocking quarantine outside the window", err, len(journal.Deliveries))
 	}
-	// Refusals: a run that is not quarantined, a malformed actor or note,
-	// and any identity other than the delivery controller.
-	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, heldID, "ops-oncall", "checked"); !errors.Is(err, store.ErrDeliveryNotQuarantined) {
+	// Even a window that starts after every run, at a one-row limit, still
+	// reads the quarantine: it holds its module until cleared, so the
+	// console's blocked list must not lose it to the window or the bound.
+	journal, err = store.ReadFlowJournal(ctx, d.console, time.Now(), 1)
+	if err != nil || !hasRun(journal, quarantined.ID) || hasRun(journal, heldID) {
+		t.Fatal("the still-blocking quarantine", err, len(journal.Deliveries))
+	}
+	// Refusals: a run that is not quarantined (a run of another repository
+	// is refused the same way: only the installed scope is cleared), a
+	// malformed actor or note, and any identity other than the delivery
+	// controller.
+	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, d.source.Repository, heldID, "ops-oncall", "checked"); !errors.Is(err, store.ErrDeliveryNotQuarantined) {
 		t.Fatal("a queued run was cleared", err)
 	}
-	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, "delivery-"+strings.Repeat("0", 64), "ops-oncall", "checked"); !errors.Is(err, store.ErrDeliveryNotQuarantined) {
+	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, d.source.Repository, "delivery-"+strings.Repeat("0", 64), "ops-oncall", "checked"); !errors.Is(err, store.ErrDeliveryNotQuarantined) {
 		t.Fatal("an unknown run was cleared", err)
 	}
+	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, "other/repository", quarantined.ID, "ops-oncall", "checked"); !errors.Is(err, store.ErrDeliveryNotQuarantined) {
+		t.Fatal("a run of another repository was cleared", err)
+	}
 	for _, c := range [][2]string{{"", "checked"}, {"ops oncall", "checked"}, {"ops-oncall", ""}, {"ops-oncall", "line\nbreak"}, {"ops-oncall", strings.Repeat("x", 501)}} {
-		if _, err := d.delivery.ClearDeliveryQuarantine(ctx, quarantined.ID, c[0], c[1]); !errors.Is(err, store.ErrDelivery) {
+		if _, err := d.delivery.ClearDeliveryQuarantine(ctx, d.source.Repository, quarantined.ID, c[0], c[1]); !errors.Is(err, store.ErrDelivery) {
 			t.Fatal("a malformed clear was recorded", c, err)
 		}
 	}
-	if _, err := d.console.ClearDeliveryQuarantine(ctx, quarantined.ID, "ops-oncall", "checked"); err == nil {
+	if _, err := d.console.ClearDeliveryQuarantine(ctx, d.source.Repository, quarantined.ID, "ops-oncall", "checked"); err == nil {
 		t.Fatal("the flow console cleared a quarantine")
 	}
 	if _, err := d.console.Pool.ExecContext(ctx, `INSERT INTO delivery_quarantine_clears(run_id,actor,note) VALUES($1,'x','y')`, quarantined.ID); err == nil {
 		t.Fatal("the flow console wrote a clear")
 	}
+	// The controller role's own direct SQL is refused too: the writer
+	// policy admits only a quarantined run, and cleared_at is never
+	// granted, so the time is always the database's.
+	if _, err := d.delivery.Pool.ExecContext(ctx, `INSERT INTO delivery_quarantine_clears(run_id,actor,note) VALUES($1,'ops-oncall','x')`, heldID); err == nil {
+		t.Fatal("the controller cleared a run that is not quarantined")
+	}
+	if _, err := d.delivery.Pool.ExecContext(ctx, `INSERT INTO delivery_quarantine_clears(run_id,actor,note,cleared_at) VALUES($1,'ops-oncall','x',clock_timestamp())`, quarantined.ID); err == nil {
+		t.Fatal("the controller set a clear's time")
+	}
 	// The clear.
-	cleared, err := d.delivery.ClearDeliveryQuarantine(ctx, quarantined.ID, "ops-oncall", "Deployment verified by hand: rest-heroes runs the previous image")
+	cleared, err := d.delivery.ClearDeliveryQuarantine(ctx, d.source.Repository, quarantined.ID, "ops-oncall", "Deployment verified by hand: rest-heroes runs the previous image")
 	if err != nil || !cleared.Recorded || cleared.Blocked || cleared.Module != "rest-heroes" || cleared.Repository != d.source.Repository || cleared.ClearedAt.IsZero() {
 		t.Fatal("clear", cleared, err)
 	}
-	again, err := d.delivery.ClearDeliveryQuarantine(ctx, quarantined.ID, "someone-else", "again")
+	again, err := d.delivery.ClearDeliveryQuarantine(ctx, d.source.Repository, quarantined.ID, "someone-else", "again")
 	if err != nil || again.Recorded || !again.ClearedAt.Equal(cleared.ClearedAt) {
 		t.Fatal("a repeated clear", again, err)
 	}
@@ -194,17 +215,17 @@ func TestDeliveryQuarantineClearCoversOlderAndLaterSuccessEndsIt(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].RunID != secondID {
 		t.Fatal("newest per module", list, err)
 	}
-	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, first.ID, "ops-oncall", "older"); !errors.Is(err, store.ErrDeliveryLaterQuarantine) {
+	if _, err := d.delivery.ClearDeliveryQuarantine(ctx, d.source.Repository, first.ID, "ops-oncall", "older"); !errors.Is(err, store.ErrDeliveryLaterQuarantine) {
 		t.Fatal("an older quarantine was cleared under a newer one", err)
 	}
-	if cleared, err := d.delivery.ClearDeliveryQuarantine(ctx, secondID, "ops-oncall", "newest"); err != nil || !cleared.Recorded || cleared.Blocked {
+	if cleared, err := d.delivery.ClearDeliveryQuarantine(ctx, d.source.Repository, secondID, "ops-oncall", "newest"); err != nil || !cleared.Recorded || cleared.Blocked {
 		t.Fatal("newest clear", cleared, err)
 	}
 	if list, err := d.delivery.DeliveryQuarantines(ctx, d.source.Repository); err != nil || len(list) != 0 {
 		t.Fatal("the newest clear does not cover the older quarantine", list, err)
 	}
 	// Once covered, the older run's clear is admitted (it changes nothing).
-	if cleared, err := d.delivery.ClearDeliveryQuarantine(ctx, first.ID, "ops-oncall", "older"); err != nil || !cleared.Recorded || cleared.Blocked {
+	if cleared, err := d.delivery.ClearDeliveryQuarantine(ctx, d.source.Repository, first.ID, "ops-oncall", "older"); err != nil || !cleared.Recorded || cleared.Blocked {
 		t.Fatal("covered clear", cleared, err)
 	}
 	// A third quarantine, then a later succeeded run of the module: the

@@ -98,7 +98,8 @@ func loadScope(policyFile, manifestFile string) (deliveryflow.Installed, error) 
 		}
 	}
 	return deliveryflow.Installed{Repository: policy.Repository, Environment: policy.Environment, Delivery: section,
-		Tekton: modules, DependencyGlobs: manifest.DependencyKeyGlobs(), Frozen: policy.Freeze}, nil
+		Tekton: modules, DependencyGlobs: manifest.DependencyKeyGlobs(), ProtectsPOMs: manifest.ProtectsPOMs(),
+		Frozen: policy.Freeze}, nil
 }
 
 func duration(name string, fallback, low, high time.Duration) (time.Duration, error) {
