@@ -1610,7 +1610,8 @@ def production_plan(config):
                                     + (config['production'].get('linkModule') or '(the only module Route; set production.linkModule when there are several)')
                                     + ' in ' + config['install'].get('environment', 'ai-sdlc-production')
                                     + ' when it exists at up time; otherwise rerun up after the production role')
-        if predicted is None and 'bootstrap' in config['production'] and config['production'].get('appsDomain'):
+        if (predicted is None and 'productionUrl' not in config['install'] and 'bootstrap' in config['production']
+                and config['production'].get('appsDomain')):
             module, origin = link_module_candidate(config)
             if module is not None and module not in installer_identity.PRODUCTION_MODULES:
                 plan['warning'] = (origin + ' names ' + module + ', which the production role does not deploy '

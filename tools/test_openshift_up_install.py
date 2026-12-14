@@ -2951,6 +2951,16 @@ class ProductionBootstrapTests(Base):
         self.assertIn('production.linkModule', warning)
         self.assertIn('ai_sdlc_production_modules', warning)
         self.assertIn('rerun up', plan['production']['consoleLink'])
+        # An explicit install.productionUrl is the link: no Route is
+        # awaited, so the plan does not warn about one.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write(production=production,
+                                                      install={'productionUrl': 'https://shop.example.net/'})), '--plan'],
+                    runner=None, installer=None)
+        plan = json.loads(out.getvalue())
+        self.assertNotIn('warning', plan['production'])
+        self.assertTrue(plan['production']['consoleLink'].startswith('https://shop.example.net/'))
 
     def test_without_a_deterministic_host_nothing_is_predicted(self):
         two = copy.deepcopy(self.source)
