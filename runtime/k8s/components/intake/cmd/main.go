@@ -11,8 +11,34 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/bootstrap"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/service"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
+
+// concurrentLanes reports whether the installation turned off one lane per
+// repository (docs/operations/repository-lanes.md). It is on by default.
+func concurrentLanes() bool { return os.Getenv("AI_SDLC_INTAKE_CONCURRENT_LANES") == "true" }
+
+// holdLines are the bounded log lines of a scan's repository lane holds: one
+// line per hold that began in this scan (a renewed hold is not logged again)
+// and one line when the lane check could not run. They name issue numbers
+// and the fixed reason only, never issue content.
+func holdLines(result intake.ScanResult) []string {
+	var lines []string
+	for _, h := range result.Holds {
+		if h.Fresh {
+			lines = append(lines, fmt.Sprintf("intake held issue #%d: %s (lane of issue #%d is not terminal)", h.Issue, store.LaneHoldReason, h.Blocker))
+		}
+	}
+	if result.HoldReleaseFailed {
+		lines = append(lines, "warning: intake could not release repository lane holds it no longer renews; the next complete scan retries")
+	}
+	if result.LaneCheckUnavailable > 0 {
+		lines = append(lines, fmt.Sprintf("warning: intake repository lane check unavailable, one lane per repository not enforced; recorded %d issue transitions without it", result.LaneCheckUnavailable))
+	}
+	return lines
+}
 
 // scanIncompleteLine is the bounded log line of an incomplete scan: its step
 // (intake.ScanStep) and, when the cursor recorded it, the consecutive
@@ -79,6 +105,10 @@ func main() {
 		// scan after it says the backoff ended (the doctor's intake-cursor
 		// check reads these lines; docs/operations/intake-backoff.md).
 		failing := false
+		concurrent := concurrentLanes()
+		if concurrent {
+			log.Print("intake records concurrent lanes: one lane per repository is off")
+		}
 		stop := bootstrap.Periodic(5*time.Second, func(ctx context.Context) {
 			current, _, err := component.Authority()
 			if err != nil || current.Freeze {
@@ -89,8 +119,12 @@ func main() {
 				log.Print("intake credential unavailable")
 				return
 			}
-			poller := intake.Poller{DB: component.DB, Config: config, Source: client, Authority: component.Authority}
-			n, scanned, err := poller.Poll(ctx, time.Now())
+			poller := intake.Poller{DB: component.DB, Config: config, Source: client, Authority: component.Authority, ConcurrentLanes: concurrent}
+			result, err := poller.PollScan(ctx, time.Now())
+			for _, line := range holdLines(result) {
+				log.Print(line)
+			}
+			metrics.IntakeLaneCheckUnavailable(result.LaneCheckUnavailable)
 			if err != nil {
 				failing = true
 				log.Print(scanIncompleteLine(err))
@@ -98,9 +132,17 @@ func main() {
 			}
 			// A poll whose cursor was not due scanned nothing: the backoff
 			// continues, so it never clears failing.
-			if !scanned {
+			if !result.Scanned {
 				return
 			}
+			// A failed hold release leaves the count unknown: the gauge
+			// keeps its previous value and the failure is counted.
+			if result.HoldReleaseFailed {
+				metrics.IntakeHoldReleaseFailed()
+			} else {
+				metrics.IntakeHeld(store.LaneHoldReason, result.Held)
+			}
+			n := result.Recorded
 			if failing {
 				failing = false
 				log.Print("intake scan complete; backoff cleared")

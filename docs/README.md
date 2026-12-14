@@ -40,6 +40,10 @@ Start here:
 - [Intake backoff](operations/intake-backoff.md): why an incomplete intake scan
   waits before the next one, the named failure steps, and the audited
   `reset-backoff`.
+- [One lane per repository](operations/repository-lanes.md): why intake holds
+  a second eligible issue of a repository until the earlier lane is terminal,
+  how a hold shows in logs, the flow console and metrics, and how to release
+  or turn it off.
 - [Runtime metrics](operations/metrics.md): queue depth, safe stops, model
   calls and deliveries, and how to scrape them.
 - [Try it](try-it.md) ([detailed](try-it-detailed.md)): label one issue and

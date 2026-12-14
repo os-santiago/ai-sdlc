@@ -18,12 +18,19 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
-// Observation states. Only ObservedExact and ObservedAbsent change a journal;
-// ObservedDifferent and every error keep the publication quarantined.
+// Observation states. Only ObservedExact, ObservedAbsent and
+// ObservedBaseMoved change a journal; ObservedDifferent and every error keep
+// the publication quarantined.
+//
+// ObservedBaseMoved applies only to a pull request: it is the planned pull
+// request in every field except its base SHA, which is a valid other commit
+// (main moved after the source was read; the writer's StopBaseMoved). The
+// effect exists, so it is known, not uncertain.
 const (
 	ObservedExact     = "exact"
 	ObservedAbsent    = "absent"
 	ObservedDifferent = "different"
+	ObservedBaseMoved = "base-moved"
 )
 
 type Observation struct {
@@ -262,16 +269,39 @@ func (r *Reader) Observe(ctx context.Context, x Expectation) (Observation, error
 			return Observation{State: ObservedAbsent}, nil
 		}
 		// Exactly one pull request may exist for a branch only this runtime creates.
-		// Its recorded base must be the planned source commit, the same check the
-		// writer applies to the creation response: a PR opened after main moved
-		// is not the planned effect, and the current main is never consulted.
+		// Every field is checked as the writer checks the creation response.
+		// Its recorded base is the planned source commit (exact), or, the
+		// writer's StopBaseMoved, a valid other commit: GitHub records the
+		// tip of main when the PR was opened, so a PR opened after main moved
+		// is still the planned effect (its head is the planned commit, whose
+		// only parent is the source), on a base that has since moved. The
+		// current main is never consulted.
 		p := pulls[0]
-		if len(pulls) != 1 || p.Number < 1 || p.Number > 2147483647 || p.State != "open" || p.Draft || p.Body == nil || !strings.Contains(*p.Body, proofMarker(x.PlanDigest)) || p.Head.Ref != x.Branch || p.Head.SHA != x.SHA || p.Head.Repo == nil || p.Head.Repo.FullName != r.repository || p.Base.Ref != "main" || p.Base.SHA != x.Source || p.Base.Repo == nil || p.Base.Repo.FullName != r.repository {
+		if len(pulls) != 1 || p.Number < 1 || p.Number > 2147483647 || p.State != "open" || p.Draft || p.Body == nil || !strings.Contains(*p.Body, proofMarker(x.PlanDigest)) || p.Head.Ref != x.Branch || p.Head.SHA != x.SHA || p.Head.Repo == nil || p.Head.Repo.FullName != r.repository || p.Base.Ref != "main" || p.Base.Repo == nil || p.Base.Repo.FullName != r.repository {
 			return Observation{State: ObservedDifferent}, nil
+		}
+		if p.Base.SHA != x.Source {
+			if !workspacebundle.ValidSourceSHA(p.Base.SHA) {
+				return Observation{State: ObservedDifferent}, nil
+			}
+			return Observation{State: ObservedBaseMoved, PullRequest: p.Number}, nil
 		}
 		return Observation{State: ObservedExact, PullRequest: p.Number}, nil
 	}
 	return Observation{}, ErrPublication
+}
+
+// MainHead reads the commit refs/heads/main points at, for the check that
+// main still equals a publication's source before any effect
+// (publicationflow). A missing ref, any other ref or object type, or any
+// transport, status or shape doubt is an error.
+func (r *Reader) MainHead(ctx context.Context) (string, error) {
+	var ref gitRef
+	found, e := r.get(ctx, "/git/ref/heads/main", nil, &ref)
+	if e != nil || !found || ref.Ref != "refs/heads/main" || ref.Object.Type != "commit" || !workspacebundle.ValidSourceSHA(ref.Object.SHA) {
+		return "", ErrPublication
+	}
+	return ref.Object.SHA, nil
 }
 
 // sameInstant compares identities and instants; GitHub may render the planned
