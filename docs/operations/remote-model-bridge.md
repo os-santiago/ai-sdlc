@@ -504,7 +504,11 @@ sudo ./install.sh openshift bridge-sync --config openshift-beta.json
   (`~/.local/state/ai-sdlc/.<cluster>.openshift-session.lock`). `up` and
   `down` wait for a running session; `bridge-sync` does not wait: it prints
   `skipped` and exits 0. So the timer never removes the installer host
-  address that a running `up` admitted for its installer run.
+  address that a running `up` admitted for its installer run. `down --plan`
+  is read-only and does not wait; `down --forget-state` waits too. The lock
+  is per cluster name, not per bridge: with `allowlist: exact`, which keeps
+  only one cluster's entries, use one cluster per bridge, or each timer run
+  removes the other cluster's nodes.
 
 To correct the drift without anyone running a command, install the
 optional timer. It runs `bridge-sync` five minutes after boot and every 15

@@ -1283,6 +1283,35 @@ class BridgeSyncTests(up_tests.Base):
         self.assertEqual(code, 0)
         self.assertEqual(held, [True])
 
+    def test_down_holds_the_lock_and_its_plan_does_not_wait(self):
+        self.record()
+        path = self.write(modelBridge={'mode': 'local-caddy'})
+        config = up.load(path, 'down')
+        held = []
+
+        def probing_down(*args):
+            with up.session_lock(config, wait=False) as free:
+                held.append(not free)
+            return {'deleted': []}
+
+        with up.session_lock(config):
+            code, out = self.main(['down', '--config', str(path), '--plan'])  # would block if it waited
+        self.assertEqual(code, 0)
+        with patch.object(up, 'down', probing_down), patch.object(up, 'down_bootstrap', probing_down), \
+                patch.object(up, 'down_installation', lambda *a: []), patch.object(up, 'uses_installer_identity', lambda plan: False):
+            self.assertEqual(self.main(['down', '--config', str(path), '--yes'])[0], 0)
+        self.assertEqual(held, [True])
+        forgotten = []
+
+        def probing_forget(config):
+            with up.session_lock(config, wait=False) as free:
+                forgotten.append(not free)
+            return []
+
+        with patch.object(up, 'forget_state', probing_forget):
+            self.assertEqual(self.main(['down', '--config', str(path), '--forget-state', '--yes'])[0], 0)
+        self.assertEqual(forgotten, [True])
+
     def test_sync_refuses_without_a_record_of_this_cluster(self):
         for uid in (None, '0f0e0d0c-0000-4000-8000-0000000000b2'):
             if uid:

@@ -3746,7 +3746,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     if args.forget_state:
         if not args.yes:
             confirm(config, None, prompt, interactive)
-        print(json.dumps({'forgotten': forget_state(config)}, indent=2))
+        with session_lock(config):  # never under a running up or bridge-sync
+            print(json.dumps({'forgotten': forget_state(config)}, indent=2))
         return 0
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
@@ -3764,14 +3765,16 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
                 return 0
             print(json.dumps(bridge_sync(config, cluster), indent=2))
             return 0
+    if args.plan:
+        # down --plan is read-only: it never waits for a running session.
+        print(json.dumps(plan_down(config, cluster, args.remove_operators), indent=2))
+        return 0
     with session_lock(config):
         if args.action == 'up':
             print(json.dumps(up(config, cluster, installer), indent=2))
             return 0
         plan = plan_down(config, cluster, args.remove_operators)
         print(json.dumps(plan, indent=2))
-        if args.plan:
-            return 0
         if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
                 and not plan.get('installerIdentity') and not plan.get('baseSeeder') and not plan.get('probeNamespaces')):
             return 0  # Nothing this installation created is listed.
