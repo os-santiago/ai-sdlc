@@ -613,6 +613,14 @@ only stale is observed again on the next poll (`observation-unavailable`)
 instead of being rejected, and a verification-failure repair handoff stays
 pending instead of ending as `stale`.
 
+Queued verifications and reviews are taken oldest first, so a request whose
+evidence stays stale for a long time (its issue was transferred or deleted and
+is no longer listed, or intake cannot scan at all because of a DNS outage or a
+rate limit) holds the head of its queue: newer requests of the repository wait
+behind it until the evidence is fresh again or the request expires
+(`verification.MaxCommandAge`, 30 minutes). Before, such a request was rejected
+at once. Nothing is authorized meanwhile; the hold is bounded by the expiry.
+
 The independent review, publication and merge stages do not wait yet: stale
 evidence still stops their in-flight checks at once (review as `uncertain`,
 publication at the proof step `verification`, merge at its published proof).
