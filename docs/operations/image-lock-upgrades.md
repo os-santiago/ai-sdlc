@@ -148,6 +148,7 @@ writes any file, and names the error and component:
 |---|---|
 | `ImageUnsigned` | The registry holds no signature for the digest. cosign has no machine-readable status for this, so it is recognized from cosign's `no signatures found` message. Any other failure, including a changed message, is reported as `ImageSignatureRejected`, which is never treated as legacy. |
 | `ImageSignatureRejected` | A signature exists but does not match the expected identity, or verification could not complete (registry, Rekor or trust root unreachable). |
+| `ImageVerificationUnavailable` | A kind of `ImageSignatureRejected`: cosign kept failing on a transient network error (DNS lookup, connection refused or reset, timeout, 502/503/504, too many requests) while reaching the registry, Rekor or the trust root. Such a failure is verified again after 2, 5, 10 and 20 seconds within the overall deadline; any other failure is rejected at once. |
 | `ImageVerificationTimeout` | One image took more than 90 seconds, or all images more than 900 seconds. |
 | `UnsignedLegacyNotEligible` | `--allow-unsigned-legacy` was passed for a revision that contains the signing cutover sentinel. |
 

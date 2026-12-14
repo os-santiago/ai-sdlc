@@ -48,6 +48,18 @@ class KubectlReadRetryTests(unittest.TestCase):
                 self.assertEqual((result.returncode, calls), (0, 2))
                 self.assertIn('stdin=\n', result.stdout + '\n')
 
+    def test_read_only_waits_retry_a_lookup_failure(self):
+        # The production bootstrap's rollout status failed once on a DNS
+        # lookup and stopped the whole run (#1271).
+        for args in (['--request-timeout=30s', 'rollout', 'status', 'deployment/heroes-db', '-n', 'p', '--timeout', '300s'],
+                     ['rollout', 'history', 'deploy/x'], ['wait', '--for=condition=Ready', 'pod/x', '--timeout=60s'],
+                     ['describe', 'pod', 'x']):
+            with self.subTest(args):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(args, FAILS='1')
+                self.assertEqual((result.returncode, calls), (0, 2))
+                self.assertIn('retrying the read', result.stderr)
+
     def test_a_lasting_transient_error_stops_after_the_backoffs(self):
         result, calls = self.run_wrapper(['get', 'ns'], FAILS='99', PARTIAL='1')
         self.assertEqual((result.returncode, calls), (2, 4))
@@ -61,7 +73,7 @@ class KubectlReadRetryTests(unittest.TestCase):
     def test_changes_unknown_flags_and_lasting_errors(self):
         for args, fails, expected_calls in ((['--cache-dir', 'x', 'get', 'pods'], '9', 1),
                                             (['port-forward', 'svc/x', ':5000'], '9', 1), (['exec', 'p', '--', 'id'], '9', 1),
-                                            (['rollout', 'status', 'deploy/x'], '9', 1)):
+                                            (['rollout', 'restart', 'deploy/x'], '9', 1), (['logs', '-f', 'p'], '9', 1)):
             with self.subTest(args):
                 (self.tmp / 'count').unlink(missing_ok=True)
                 result, calls = self.run_wrapper(args, FAILS=fails)

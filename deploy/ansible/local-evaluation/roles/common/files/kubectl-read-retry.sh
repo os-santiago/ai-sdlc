@@ -27,7 +27,10 @@ for arg in "$@"; do
 done
 change=0
 case "$verb" in
-  get|diff|api-versions|api-resources|version) ;;
+  get|diff|api-versions|api-resources|version|describe|wait) ;;
+  # Waits that only read (#1271): a lookup failure before the watch starts is
+  # retried; a failure after a long wait is past the 90 s budget and is not.
+  rollout) case "$sub" in status|history) ;; *) exec "$kubectl" "$@" ;; esac ;;
   auth) case "$sub" in can-i|whoami) ;; reconcile) change=1 ;; *) exec "$kubectl" "$@" ;; esac ;;
   apply|create|patch|delete|label|annotate|replace|scale|set|taint) change=1 ;;
   *) exec "$kubectl" "$@" ;;
