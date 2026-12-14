@@ -45,6 +45,11 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 		// (see admissions in derive.go).
 		c.Hub.Revise(events, stopVerdict)
 	}
+	// Intake holds change in place: a renewal moves the event's time and
+	// waitedMs, a release closes it. Refresh them every poll so a page sees
+	// the current hold instead of its first copy (Publish keeps an id's
+	// first content), even after the capacity bound evicted it.
+	c.Hub.Refresh(events, intakeHold)
 	added := c.Hub.Publish(events)
 	current := make(map[string]bool, len(events))
 	for _, e := range events {
