@@ -5,9 +5,10 @@
 // such a file would build and test fine yet 404 in the running console.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
-const root = new URL('../../ui/pf/', import.meta.url).pathname;
+const root = fileURLToPath(new URL('../../ui/pf/', import.meta.url));
 const kB = 1000;
 const budget = {
   jsRaw: 750 * kB,

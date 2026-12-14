@@ -45,12 +45,19 @@ function useConsoleStatus() {
   return { status, failed };
 }
 
-function sourceLabel(t: Translate, status: ConsoleStatus | null, failed: boolean) {
+// sourceLabel mirrors the legacy console's source indicator (ui/app.js
+// describeStatus): a known problem is translated, never shown as its key, and
+// a healthy but partial or truncated read keeps its notice.
+export function sourceLabel(t: Translate, status: ConsoleStatus | null, failed: boolean) {
   if (failed) return { color: 'red' as const, text: t('src.unavailable', { source: t('src.journal') }) };
   if (!status) return { color: 'grey' as const, text: '…' };
-  if (status.healthy === false) return { color: 'red' as const, text: status.problem || t('src.connecting', { source: t('src.journal') }) };
   const source = status.source === 'fixture' ? t('src.fixture') : t('src.journal');
-  return { color: 'green' as const, text: t('src.live', { source }) };
+  if (status.healthy === false) {
+    const key = status.problem === 'journal-connecting' ? 'src.connecting' : 'src.unavailable';
+    return { color: 'red' as const, text: t(key, { source }) };
+  }
+  const notice = status.problem === 'window-truncated' ? t('src.truncated') : status.problem === 'journal-partial' ? t('src.partial') : '';
+  return { color: 'green' as const, text: t('src.live', { source }) + notice };
 }
 
 export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange, onViewChange, children }: AppShellProps) {
