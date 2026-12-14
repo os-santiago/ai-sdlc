@@ -28,6 +28,12 @@ type Transport interface {
 }
 type Proof = store.PublicationProof
 
+// BaseReader reads the commit refs/heads/main points at, read-only.
+// publication.Reader implements it with the release manager's credential.
+type BaseReader interface {
+	MainHead(context.Context) (string, error)
+}
+
 // ControllerError names the stage that stopped a publication. Class is the
 // bounded writer class (publication.StopClass) when the stage is a forge
 // write. For "tree-plan" it is the reason class of a terminal refusal
@@ -38,7 +44,12 @@ type Proof = store.PublicationProof
 // says which check refused: "current-<step>" (the first proof), "revision" (the authorizing
 // revision after the source fetch), "recheck-<step>" (the proof re-read
 // before the claim) or "changed" (the re-read proof differs), where <step>
-// is one of ProofSteps.
+// is one of ProofSteps. For "base" the class "moved" says main no longer
+// equals the source before the claim (store.PublicationBaseMoved, recorded
+// with store.RefusePublication); without it the request stays queued. For
+// "pull-request" the class publication.StopBaseMoved says the forge created
+// the planned pull request on a base that moved after that check: the
+// effect is acknowledged and the request stops with the same reason.
 type ControllerError struct{ Stage, Class string }
 
 func (e ControllerError) Error() string {
@@ -90,6 +101,11 @@ func DiagnosticStage(err error) string {
 			return "source-exhausted"
 		}
 		return stopped.Stage
+	case "base":
+		if stopped.Class == "moved" {
+			return "base-moved"
+		}
+		return stopped.Stage
 	case "configuration", "claim", "proof", "commit-proof", "round", "scope", "republish":
 		return stopped.Stage
 	case "tree", "commit", "branch", "pull-request":
@@ -103,7 +119,7 @@ func DiagnosticStage(err error) string {
 
 func knownClass(class string) bool {
 	switch class {
-	case publication.StopTransport, publication.StopResponse, publication.StopMismatch, publication.StopFence, "status-invalid":
+	case publication.StopTransport, publication.StopResponse, publication.StopMismatch, publication.StopFence, publication.StopBaseMoved, "status-invalid":
 		return true
 	}
 	if len(class) == len("status-000") && strings.HasPrefix(class, "status-") {
@@ -223,6 +239,17 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	if current.ID() != c.ID() {
 		return proof, ControllerError{Stage: "authority", Class: "changed"}
 	}
+	// The candidate is built on its source, and the merge (the merge
+	// commit's first parent) and external review (its lineage) expect main
+	// unchanged. When another change merged first, the pull request could
+	// never merge as is, so the request stops here, before the claim and any
+	// forge write, as a known outcome (issue #1265). A repair republication
+	// fast-forwards an existing pull request instead and is not checked.
+	if target == nil {
+		if stop := baseMoved(ctx, look, c.SourceSHA); stop {
+			return proof, refuse(ctx, db, id, "base", "moved", store.PublicationBaseMoved)
+		}
+	}
 	claim, e := db.ClaimPublication(ctx, id, planDigest)
 	if e != nil {
 		return proof, ControllerError{Stage: "claim"}
@@ -230,15 +257,25 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	ctx, stopClaim := context.WithDeadline(ctx, claim.Until)
 	defer stopClaim()
 	stage := "authority"
+	// stopReason is the reason a failed claim is stopped with. It is
+	// "uncertain" unless the failure is known: a pull request created on a
+	// moved base, whose effect was acknowledged (store.PublicationBaseMoved).
+	stopReason := "uncertain"
 	defer func() {
 		if recover() != nil {
 			err = ControllerError{Stage: stage}
+			stopReason = "uncertain"
 		}
 		if err != nil {
 			proof = Proof{}
 			cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
 			defer stop()
-			_ = db.StopPublication(cleanup, claim, "uncertain")
+			// A schema without migration 0071 refuses base-moved; the stop
+			// then falls back to uncertain, as before. The acknowledged
+			// effect does not quarantine either way.
+			if db.StopPublication(cleanup, claim, stopReason) != nil && stopReason != "uncertain" {
+				_ = db.StopPublication(cleanup, claim, "uncertain")
+			}
 		}
 	}()
 	fence := func(ctx context.Context) error {
@@ -419,16 +456,33 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	stage = "pull-request"
 	number := 0
+	// moved is set when the forge created the planned pull request on a base
+	// that moved after the check before the claim (publication.StopBaseMoved).
+	moved := false
 	if _, e := effect("pull-request", func(f publication.WriteFence) (store.PublicationReceipt, error) {
 		pr, e := writer.CreatePullRequest(ctx, f, plan, c.SourceSHA, commit, planDigest)
 		class = publication.StopClass(e)
-		if e != nil || pr.HeadSHA != commit || pr.Branch != plan.Branch || pr.Number < 1 {
+		known := e == nil || class == publication.StopBaseMoved
+		if !known || pr.HeadSHA != commit || pr.Branch != plan.Branch || pr.Number < 1 {
 			return store.PublicationReceipt{}, publication.ErrPublication
 		}
+		// A moved base is a known effect: the planned pull request exists
+		// and its receipt is acknowledged like any other, so it never
+		// quarantines publication; the request then stops below.
+		moved = e != nil
 		number = pr.Number
 		return store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: "pull-request", SHA: commit, Branch: plan.Branch, PullRequest: number}, nil
 	}, nil); e != nil {
 		return proof, ControllerError{Stage: stage, Class: class}
+	}
+	if moved {
+		// The pull request is on an old base: it is never published, so the
+		// merge controller never selects it. The runtime closes nothing on
+		// the forge; an operator closes it before re-delivering the issue
+		// (docs/operations/publication-controller.md).
+		look.logf("publication base check: effect=pull-request outcome=%s", publication.StopBaseMoved)
+		stopReason = store.PublicationBaseMoved
+		return proof, ControllerError{Stage: stage, Class: publication.StopBaseMoved}
 	}
 	stage = "proof"
 	evidence, e := db.ReadPublicationEffects(ctx, claim)
@@ -442,6 +496,31 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return Proof{}, ControllerError{Stage: "commit-proof"}
 	}
 	return proof, nil
+}
+
+// baseCheckBudget bounds the read of main before the claim.
+const baseCheckBudget = 10 * time.Second
+
+// baseMoved reports whether main is known to differ from source. Without a
+// base reader, or when main cannot be read, it reports false and the
+// publication proceeds exactly as before: a moved base is then still caught,
+// as a known effect, by the pull request's creation response.
+func baseMoved(ctx context.Context, look lookup, source string) bool {
+	if look.base == nil {
+		return false
+	}
+	read, stop := context.WithTimeout(ctx, baseCheckBudget)
+	defer stop()
+	head, e := look.base.MainHead(read)
+	if e != nil || !workspacebundle.ValidSourceSHA(head) {
+		look.logf("publication base check: outcome=unavailable")
+		return false
+	}
+	if head == source {
+		return false
+	}
+	look.logf("publication base check: outcome=%s", store.PublicationBaseMoved)
+	return true
 }
 
 // scopeBeforeSource returns the reason (project.OutOfPublicationScope or
@@ -565,6 +644,11 @@ type Runtime struct {
 	// its claim (resolveByLookup).
 	Reconciler *publicationrecovery.Reconciler
 	Observer   publicationrecovery.Observer
+	// Base reads main before the claim: a request whose source is no longer
+	// main stops there as base-moved, before any forge write. Nil skips the
+	// check; a moved base is then still caught by the pull request's
+	// creation response.
+	Base BaseReader
 	// Fetch reads the pinned source the plan is rebuilt from. Nil uses the
 	// public source fetch; a test supplies a fixed snapshot instead.
 	Fetch SourceLoader
@@ -627,7 +711,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	if now == nil {
 		now = time.Now
 	}
-	if _, e = run(ctx, r.DB, r.Policy, r.Review, id, r.Writer, r.Republisher, fetch, now, lookup{r.Observer, r.Log}); e != nil {
+	if _, e = run(ctx, r.DB, r.Policy, r.Review, id, r.Writer, r.Republisher, fetch, now, lookup{observer: r.Observer, log: r.Log, base: r.Base}); e != nil {
 		return "publication-stopped", e
 	}
 	return "pull-request-published", nil

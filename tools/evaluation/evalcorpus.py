@@ -54,8 +54,11 @@ STOP_REASONS = {
     # A refusal before the claim (migration 0058, issue #982) names its
     # reason: the candidate is outside the publication policy, its tree plan
     # is refused, or its source stayed unreadable within the bounded retries.
+    # 'base-moved' (migration 0071, issue #1265): main moved after the
+    # candidate's source was read.
     'publication': ('expired', 'revoked', 'uncertain', 'rejected',
-                    'out-of-publication-scope', 'delta-too-large', 'tree-plan-refused', 'source-unavailable'),
+                    'out-of-publication-scope', 'delta-too-large', 'tree-plan-refused', 'source-unavailable',
+                    'base-moved'),
 }
 # The component whose safe stop line (`<component> stopped safely: <name>`)
 # names a stop at each stage.
