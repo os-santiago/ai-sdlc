@@ -293,7 +293,7 @@ issue's lane of the same repository is not terminal
 keeps the previous value. A hold is expected while the earlier lane runs; a
 hold that lasts much longer than a delivery usually means the blocking lane
 is quarantined and waits for reconciliation or a person (every other busy
-condition ends within at most an hour):
+condition ends within at most 4 hours):
 
 ```promql
 min_over_time(ai_sdlc_intake_held{reason="repository-busy"}[2h]) >= 1

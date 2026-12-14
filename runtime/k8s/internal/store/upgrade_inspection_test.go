@@ -228,7 +228,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='tool_calls_state_check') LIKE '%timeout%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='publication_requests_reason_check') LIKE '%base-moved%'
  AND to_regclass('public.intake_lane_holds') IS NULL
- AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname IN ('intake_lane_reader','intake_lane_hold_reader','intake_lane_hold_writer','intake_lane_hold_updater'))`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND NOT EXISTS(SELECT 1 FROM pg_policy WHERE polname IN ('intake_lane_reader','intake_lane_hold_reader','intake_lane_hold_writer','intake_lane_hold_updater'))
+ AND to_regprocedure('public.intake_plan_admission_exhausted(text)') IS NULL`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

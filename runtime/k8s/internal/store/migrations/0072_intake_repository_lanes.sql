@@ -54,8 +54,21 @@ CREATE POLICY intake_lane_reader ON merge_requests FOR SELECT USING (current_use
 CREATE POLICY intake_lane_reader ON merge_effects FOR SELECT USING (current_user = 'aisdlc_intake');
 CREATE POLICY intake_lane_reader ON delivery_runs FOR SELECT USING (current_user = 'aisdlc_intake');
 
+CREATE POLICY intake_lane_reader ON external_review_rounds FOR SELECT USING (current_user = 'aisdlc_intake');
+CREATE POLICY intake_lane_reader ON review_repair_handoffs FOR SELECT USING (current_user = 'aisdlc_intake');
+CREATE POLICY intake_lane_reader ON verification_repair_handoffs FOR SELECT USING (current_user = 'aisdlc_intake');
+CREATE POLICY intake_lane_reader ON execution_repairs FOR SELECT USING (current_user = 'aisdlc_intake');
+
 -- An admission whose signed hand-off to planning is exhausted ends that
--- issue's lane. Every producer already reads authorized_outbox (its own
--- rows); this admits the intake to the admission controller's plan-admission
--- rows only: the admission decision over the intake's own snapshot.
-CREATE POLICY intake_lane_reader ON authorized_outbox FOR SELECT USING (current_user = 'aisdlc_intake' AND producer = 'admission-controller' AND operation = 'plan-admission');
+-- issue's lane. The intake learns only that one bit for one event: this
+-- helper runs as its owner and returns whether the admission controller's
+-- plan-admission row for the event is exhausted, so the intake is granted
+-- no row, payload, receipt, target, error or lease of another producer's
+-- outbox. Role provisioning revokes it from every role and grants EXECUTE to
+-- the intake only (store.intakeLanePrivileges).
+CREATE FUNCTION public.intake_plan_admission_exhausted(event text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT COALESCE((SELECT o.exhausted FROM public.authorized_outbox o
+      WHERE o.producer = 'admission-controller' AND o.operation = 'plan-admission' AND o.event_id = event), false)
+$$;
+REVOKE ALL ON FUNCTION public.intake_plan_admission_exhausted(text) FROM PUBLIC;

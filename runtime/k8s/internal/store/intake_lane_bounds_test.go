@@ -14,7 +14,7 @@ func TestLaneBoundsCoverTheirHandOffs(t *testing.T) {
 		mergeWaits += d
 	}
 	if LaneSettle >= LaneMaxIdle || LaneMaxIdle < OutboxRetryHorizon || LaneMaxIdle < mergeWaits ||
-		LanePlanningHorizon < 2*OutboxRetryHorizon || LaneDeliveryMax < LaneMaxIdle || LaneHistory < LaneDeliveryMax || LaneSettle <= 90*time.Second {
-		t.Fatal("lane bounds out of order", LaneSettle, LaneMaxIdle, OutboxRetryHorizon, mergeWaits, LanePlanningHorizon, LaneDeliveryMax, LaneHistory)
+		LanePlanningHorizon < 2*OutboxRetryHorizon || LaneDeliveryMax < LaneMaxIdle || LaneMergeWait < LaneDeliveryMax || LaneHistory < LaneMergeWait || LaneSettle <= 90*time.Second {
+		t.Fatal("lane bounds out of order", LaneSettle, LaneMaxIdle, OutboxRetryHorizon, mergeWaits, LanePlanningHorizon, LaneDeliveryMax, LaneMergeWait, LaneHistory)
 	}
 }

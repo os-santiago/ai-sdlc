@@ -84,7 +84,11 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
  DROP POLICY intake_lane_reader ON public.merge_requests;
  DROP POLICY intake_lane_reader ON public.merge_effects;
  DROP POLICY intake_lane_reader ON public.delivery_runs;
- DROP POLICY intake_lane_reader ON public.authorized_outbox;
+ DROP POLICY intake_lane_reader ON public.external_review_rounds;
+ DROP POLICY intake_lane_reader ON public.review_repair_handoffs;
+ DROP POLICY intake_lane_reader ON public.verification_repair_handoffs;
+ DROP POLICY intake_lane_reader ON public.execution_repairs;
+ DROP FUNCTION public.intake_plan_admission_exhausted(text);
  DELETE FROM public.schema_migrations WHERE filename='0072_intake_repository_lanes.sql'`); err != nil {
 			t.Fatal(err)
 		}

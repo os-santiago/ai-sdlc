@@ -21,10 +21,10 @@ var intakePrivileges = append([]string{
 // authority revision (the public digest of the signed policy it ran under,
 // which the merge loop also matches); no payload, receipt, proof, content
 // digest or token column of a stage is granted, and nothing but the hold
-// record may be written. The intake already reads authorized_outbox (every
-// producer does); migration 0072 also admits it to the admission
-// controller's plan-admission rows, so an exhausted hand-off to planning
-// ends a lane.
+// record may be written. Whether the admission controller's plan-admission
+// hand-off of an event is exhausted is read through a SECURITY DEFINER
+// helper that returns that one bit (migration 0072); the intake reads no
+// other producer's outbox row.
 var intakeLanePrivileges = []string{
 	`GRANT SELECT(repository,issue_number,blocking_issue,reason,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
 	`GRANT INSERT(repository,issue_number,blocking_issue) ON intake_lane_holds TO aisdlc_intake`,
@@ -43,4 +43,13 @@ var intakeLanePrivileges = []string{
 	`GRANT SELECT(request_id,completed_at,not_sent_at) ON merge_effects TO aisdlc_intake`,
 	`GRANT SELECT(repository,issue_number,state,updated_at,finished_at) ON delivery_runs TO aisdlc_intake`,
 	`GRANT SELECT(request_id) ON execution_candidates TO aisdlc_intake`,
+	`GRANT SELECT(publication_id,state,deadline_at) ON external_review_rounds TO aisdlc_intake`,
+	// The worker's existing round policy reads these two lineage columns;
+	// PostgreSQL needs them granted to plan it for any reader. Row security
+	// on external_repair_executions still shows the intake no row.
+	`GRANT SELECT(round_id,child_request_id) ON external_repair_executions TO aisdlc_intake`,
+	`GRANT SELECT(review_id,work_item_uuid,outcome,created_at) ON review_repair_handoffs TO aisdlc_intake`,
+	`GRANT SELECT(verification_id,work_item_uuid,outcome,created_at) ON verification_repair_handoffs TO aisdlc_intake`,
+	`GRANT SELECT(work_item_uuid,parent_review_id,parent_verification_id,child_request_id,expires_at,created_at) ON execution_repairs TO aisdlc_intake`,
+	`GRANT EXECUTE ON FUNCTION public.intake_plan_admission_exhausted(text) TO aisdlc_intake`,
 }

@@ -61,7 +61,7 @@ type laneFixture struct {
 func laneSetup(t *testing.T, numbers ...int) laneFixture {
 	t.Helper()
 	f := setup(t)
-	if _, err := f.admin.Pool.Exec(`TRUNCATE intake_lane_holds, planning_heads, admissions, plans, work_items, execution_requests, verification_requests, review_runs,
+	if _, err := f.admin.Pool.Exec(`TRUNCATE intake_lane_holds, planning_heads, admissions, plans, work_items, execution_requests, verification_requests, review_runs, external_review_rounds, review_repair_handoffs, verification_repair_handoffs, execution_repairs,
  publication_requests, publication_effects, published_records, merge_requests, merge_effects, delivery_runs CASCADE`); err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +531,7 @@ func TestAnotherConfigurationsLaneHoldsTheRepository(t *testing.T) {
 }
 
 // A published pull request holds the repository while the merge loop may
-// still select it, and only for LaneMaxIdle after the lane's last activity:
+// still select it, and only for LaneMergeWait after the lane's last activity:
 // a pull request the merge loop no longer selects (an upgrade changed the
 // recipe or profile, or a person closed it) frees the repository then.
 // A publication under another authority, an unfinished review cleanup or a
@@ -564,15 +564,80 @@ func TestPublishedPullRequestHoldsOnlyWhileTheMergeLoopMaySelectIt(t *testing.T)
 			t.Fatalf("%s: undo did not restore the hold", c.name)
 		}
 	}
-	// No merge activity for longer than LaneMaxIdle (the merge loop does not
-	// select it any more): the repository is free.
-	idle := int64((store.LaneMaxIdle + time.Minute) / time.Second)
-	f.exec(t, `UPDATE published_records SET published_at=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
-	f.exec(t, `UPDATE publication_requests SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
-	f.exec(t, `UPDATE verification_requests SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
-	f.exec(t, `UPDATE review_runs SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
+	// The merge gate waits (required checks, a review, an external review
+	// round) without writing anything: 45 minutes of silence still holds.
+	age := func(seconds int64) {
+		f.exec(t, `UPDATE published_records SET published_at=clock_timestamp()-$1::bigint*interval '1 second'`, seconds)
+		f.exec(t, `UPDATE publication_requests SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, seconds)
+		f.exec(t, `UPDATE verification_requests SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, seconds)
+		f.exec(t, `UPDATE review_runs SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, seconds)
+		f.exec(t, `UPDATE work_items SET updated_at=clock_timestamp()-$1::bigint*interval '1 second'`, seconds)
+		f.exec(t, `UPDATE execution_requests SET updated_at=clock_timestamp()-$1::bigint*interval '1 second'`, seconds)
+	}
+	age(45 * 60)
+	if f.blocker(t, 141) != 140 {
+		t.Fatal("a pull request waiting 45 minutes at the merge gate released the repository")
+	}
+	// Past LaneMergeWait (the merge loop does not select it any more, for
+	// example after a recipe change): the repository is free.
+	stale := int64((store.LaneMergeWait + time.Minute) / time.Second)
+	age(stale)
 	if f.blocker(t, 141) != 0 {
-		t.Fatal("an idle published pull request held the repository past LaneMaxIdle")
+		t.Fatal("an idle published pull request held the repository past LaneMergeWait")
+	}
+	// An external review round still open before its deadline holds it.
+	round := "external-repair-" + laneDigest("round")
+	f.seed(t, fmt.Sprintf(`INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,state,deadline_at,created_at)
+ SELECT '%s',publication_id,1,'{}','%s','[]','%s','planned',clock_timestamp()+interval '1 hour',clock_timestamp()-interval '%d seconds' FROM published_records`, round, laneDigest(round, 1), laneDigest(round, 2), stale))
+	if f.blocker(t, 141) != 140 {
+		t.Fatal("an open external review round released the repository")
+	}
+	f.exec(t, `UPDATE external_review_rounds SET deadline_at=clock_timestamp()-interval '1 second',created_at=clock_timestamp()-interval '2 hours'`)
+	if f.blocker(t, 141) != 0 {
+		t.Fatal("an external review round past its deadline held the repository")
+	}
+}
+
+// A failed review or verification whose repair was forwarded or derived,
+// but whose repair generation does not exist yet, waits for its next stage:
+// busy for up to LaneMaxIdle.
+func TestReservedRepairWaitsForItsGeneration(t *testing.T) {
+	f := laneSetup(t)
+	repo := f.poller.Config.Repository
+	item := f.workItem(t, repo, 200, "running", 60)
+	candidate := f.execution(t, repo, item, "stopped", 60)
+	f.exec(t, `UPDATE execution_requests SET claim_until=clock_timestamp()-interval '1 hour' WHERE id=$1`, candidate)
+	f.verified(t, candidate, 60)
+	review := "review-" + laneDigest("r", candidate)
+	f.seed(t, fmt.Sprintf(`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,claim_token,claim_until,reason,cleanup_state,created_at)
+ VALUES('%s','%s','%s','%s','%s','%s','%s','%s',clock_timestamp()+interval '1 hour','failed','%s',%s,'request-changes','complete',%s)`,
+		review, "verification-"+laneDigest("v", candidate), candidate, item, laneDigest(review, 1), laneDigest(review, 2), laneDigest(review, 3), laneDigest(review, 4), store.NewID(), ago(10), ago(10)))
+	if f.blocker(t, 201) != 0 {
+		t.Fatal("a failed review without a repair held the repository past the settle window")
+	}
+	f.seed(t, fmt.Sprintf(`INSERT INTO review_repair_handoffs(review_id,work_item_uuid,outcome,payload,payload_digest,created_at) VALUES('%s','%s','forwarded','\x01','%s',%s)`, review, item, laneDigest(review, 5), ago(10)))
+	if f.blocker(t, 201) != 200 {
+		t.Fatal("a forwarded review repair without its derivation released the repository")
+	}
+	child := "execution-" + laneDigest(item, 2)
+	f.seed(t, fmt.Sprintf(`INSERT INTO execution_repairs(work_item_uuid,parent_review_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at,created_at)
+ VALUES('%s','%s','%s','%s','%s','%s','%s','\x01',clock_timestamp()+interval '1 hour',%s)`, item, review, candidate, store.NewID(), child, store.NewID(), laneDigest(child), ago(8)))
+	if f.blocker(t, 201) != 200 {
+		t.Fatal("a derived repair whose generation does not exist yet released the repository")
+	}
+	idle := int64((store.LaneMaxIdle + time.Minute) / time.Second)
+	f.exec(t, `UPDATE review_repair_handoffs SET created_at=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
+	f.exec(t, `UPDATE execution_repairs SET created_at=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
+	f.exec(t, `UPDATE review_runs SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
+	if f.blocker(t, 201) != 0 {
+		t.Fatal("a reserved repair held the repository past LaneMaxIdle")
+	}
+	// A forwarded verification repair waits the same way.
+	f.seed(t, `DELETE FROM execution_repairs`, `DELETE FROM review_repair_handoffs`,
+		fmt.Sprintf(`INSERT INTO verification_repair_handoffs(verification_id,work_item_uuid,outcome,payload,payload_digest,created_at) VALUES('%s','%s','forwarded','\x01','%s',%s)`,
+			"verification-"+laneDigest("v", candidate), item, laneDigest(candidate, 6), ago(10)))
+	if f.blocker(t, 201) != 200 {
+		t.Fatal("a forwarded verification repair without its derivation released the repository")
 	}
 }
 
