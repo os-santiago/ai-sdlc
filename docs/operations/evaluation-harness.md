@@ -43,7 +43,7 @@ Stops use the names the runtime journals and the battery runner records:
 | `handoff` | `unsupported-recipe`, `revoked`, `impossible` |
 | `verification` | `comparison-failed`, `rejected`, `expired`, `revoked`, `uncertain` |
 | `review` | `request-changes` (after its repair handoff ended), `rejected`, `expired`, `revoked`, `uncertain` |
-| `publication` | `rejected`, `expired`, `revoked`, `uncertain`, and the terminal refusals before the claim (#982): `out-of-publication-scope`, `delta-too-large`, `tree-plan-refused`, `source-unavailable` |
+| `publication` | `rejected`, `expired`, `revoked`, `uncertain`, and the terminal refusals before the claim (#982): `out-of-publication-scope`, `delta-too-large`, `tree-plan-refused`, `source-unavailable`, and `base-moved` (#1265) |
 
 A diagnostic is the bounded name in the stage owner's safe stop line, for
 example `capture-no-change` in `candidate reconciliation stopped safely:

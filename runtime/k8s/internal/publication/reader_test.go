@@ -255,21 +255,95 @@ func TestReaderPullRequestAbsenceNeedsThePlannedHeadBranch(t *testing.T) {
 	}
 }
 
-// The PR's recorded base must be the planned source commit, as the writer
-// requires of the creation response; a PR opened after main moved is not the
-// planned effect.
-func TestReaderPullRequestRequiresThePlannedBase(t *testing.T) {
+// A PR whose recorded base is a valid other commit, and which matches the
+// plan in every other field, is the planned effect on a base that moved
+// after the source was read (issue #1265): it is known (base-moved, with its
+// number), never exact and never a mismatch. A base SHA that is not a valid
+// commit SHA, or a base change together with any other difference, stays a
+// mismatch.
+func TestReaderPullRequestOnAMovedBaseIsKnown(t *testing.T) {
 	expectations := readerExpectations(t)
 	x := expectations[EffectPullRequest]
 	exact := exactObjects(expectations)[EffectPullRequest]["/pulls"].([]any)
-	var moved []map[string]any
-	raw, _ := json.Marshal(exact)
-	json.Unmarshal(raw, &moved)
-	moved[0]["base"].(map[string]any)["sha"] = strings.Repeat("9", 40)
-	f := &fakeForge{objects: map[string]any{"/pulls": moved}}
+	edited := func(edit func(map[string]any)) []map[string]any {
+		var list []map[string]any
+		raw, _ := json.Marshal(exact)
+		json.Unmarshal(raw, &list)
+		edit(list[0])
+		return list
+	}
+	base := func(sha string) func(map[string]any) {
+		return func(v map[string]any) { v["base"].(map[string]any)["sha"] = sha }
+	}
+	f := &fakeForge{objects: map[string]any{"/pulls": edited(base(strings.Repeat("9", 40)))}}
 	got, e := readerFixture(t, f).Observe(context.Background(), x)
-	if e != nil || got.State != ObservedDifferent || got.PullRequest != 0 {
-		t.Fatal("pull request on another base recorded as exact", got, e)
+	if e != nil || got.State != ObservedBaseMoved || got.PullRequest != 1600 {
+		t.Fatal("pull request on a moved base not known", got, e)
+	}
+	for name, edit := range map[string]func(map[string]any){
+		"base-not-a-sha": base("main"),
+		"base-uppercase": base(strings.Repeat("A", 40)),
+		"base-empty":     base(""),
+		"base-and-head": func(v map[string]any) {
+			base(strings.Repeat("9", 40))(v)
+			v["head"].(map[string]any)["sha"] = strings.Repeat("7", 40)
+		},
+		"base-and-closed": func(v map[string]any) { base(strings.Repeat("9", 40))(v); v["state"] = "closed" },
+		"base-and-ref": func(v map[string]any) {
+			base(strings.Repeat("9", 40))(v)
+			v["base"].(map[string]any)["ref"] = "release"
+		},
+		"base-and-body": func(v map[string]any) { base(strings.Repeat("9", 40))(v); v["body"] = "no proof" },
+		"base-and-repo": func(v map[string]any) {
+			base(strings.Repeat("9", 40))(v)
+			v["base"].(map[string]any)["repo"] = map[string]string{"full_name": "someone/homedir"}
+		},
+		"base-and-draft":   func(v map[string]any) { base(strings.Repeat("9", 40))(v); v["draft"] = true },
+		"base-and-headref": func(v map[string]any) { base(strings.Repeat("9", 40))(v); v["head"].(map[string]any)["ref"] = "other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeForge{objects: map[string]any{"/pulls": edited(edit)}}
+			got, e := readerFixture(t, f).Observe(context.Background(), x)
+			if e != nil || got.State != ObservedDifferent || got.PullRequest != 0 {
+				t.Fatal("mismatch relaxed by a moved base", got, e)
+			}
+		})
+	}
+	// A moved base applies only to a pull request: a branch elsewhere stays
+	// a mismatch.
+	b := expectations[EffectBranch]
+	f = &fakeForge{objects: map[string]any{"/git/ref/heads/" + b.Branch: map[string]any{"ref": "refs/heads/" + b.Branch, "object": map[string]string{"type": "commit", "sha": strings.Repeat("9", 40)}}}}
+	if got, e := readerFixture(t, f).Observe(context.Background(), b); e != nil || got.State != ObservedDifferent {
+		t.Fatal("branch elsewhere not a mismatch", got, e)
+	}
+}
+
+// MainHead reads only refs/heads/main and accepts only a direct commit with a
+// valid SHA; anything else is an error, never a SHA.
+func TestReaderMainHead(t *testing.T) {
+	main := strings.Repeat("e", 40)
+	f := &fakeForge{objects: map[string]any{"/git/ref/heads/main": map[string]any{"ref": "refs/heads/main", "object": map[string]string{"type": "commit", "sha": main}}}}
+	if got, e := readerFixture(t, f).MainHead(context.Background()); e != nil || got != main || !f.lastAuthorized || f.writes.Load() != 0 {
+		t.Fatal("main head", got, e)
+	}
+	for name, body := range map[string]any{
+		"other-ref": map[string]any{"ref": "refs/heads/release", "object": map[string]string{"type": "commit", "sha": main}},
+		"tag":       map[string]any{"ref": "refs/heads/main", "object": map[string]string{"type": "tag", "sha": main}},
+		"bad-sha":   map[string]any{"ref": "refs/heads/main", "object": map[string]string{"type": "commit", "sha": "main"}},
+		"list":      []any{map[string]any{"ref": "refs/heads/main", "object": map[string]string{"type": "commit", "sha": main}}},
+	} {
+		f := &fakeForge{objects: map[string]any{"/git/ref/heads/main": body}}
+		if got, e := readerFixture(t, f).MainHead(context.Background()); e == nil || got != "" {
+			t.Fatal("main head accepted", name, got)
+		}
+	}
+	for name, f := range map[string]*fakeForge{
+		"missing": {objects: map[string]any{}},
+		"server":  {objects: map[string]any{}, status: map[string]int{"/git/ref/heads/main": 503}},
+	} {
+		if got, e := readerFixture(t, f).MainHead(context.Background()); e == nil || got != "" {
+			t.Fatal("main head accepted", name, got)
+		}
 	}
 }
 

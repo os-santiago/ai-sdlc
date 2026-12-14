@@ -351,3 +351,36 @@ func TestGaugeRefusesSetsBeyondCapacity(t *testing.T) {
 		t.Fatal("freed capacity not reused")
 	}
 }
+
+func TestIntakeHeldRecordsOnlyItsClosedReason(t *testing.T) {
+	IntakeHeld("repository-busy", 2)
+	if v, ok := Default.Sample("ai_sdlc_intake_held", "repository-busy"); !ok || v != 2 {
+		t.Fatal("intake hold count not recorded", v, ok)
+	}
+	IntakeHeld("repository-busy", -1)
+	if v, _ := Default.Sample("ai_sdlc_intake_held", "repository-busy"); v != 0 {
+		t.Fatal("negative hold count recorded", v)
+	}
+	IntakeHeld("issue text", 5)
+	if _, ok := Default.Sample("ai_sdlc_intake_held", "issue text"); ok {
+		t.Fatal("unknown hold reason recorded")
+	}
+}
+
+func TestIntakeLaneCheckUnavailableCountsFailOpenRecords(t *testing.T) {
+	before, _ := Default.Sample("ai_sdlc_intake_lane_check_unavailable_total")
+	IntakeLaneCheckUnavailable(2)
+	IntakeLaneCheckUnavailable(0)
+	IntakeLaneCheckUnavailable(-3)
+	if v, ok := Default.Sample("ai_sdlc_intake_lane_check_unavailable_total"); !ok || v != before+2 {
+		t.Fatal("fail-open lane checks not counted", v, ok)
+	}
+}
+
+func TestIntakeHoldReleaseFailuresAreCounted(t *testing.T) {
+	before, _ := Default.Sample("ai_sdlc_intake_hold_release_failures_total")
+	IntakeHoldReleaseFailed()
+	if v, ok := Default.Sample("ai_sdlc_intake_hold_release_failures_total"); !ok || v != before+1 {
+		t.Fatal("hold release failure not counted", v, ok)
+	}
+}
