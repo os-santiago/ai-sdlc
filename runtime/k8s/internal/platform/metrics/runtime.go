@@ -61,7 +61,7 @@ var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "m
 // one read-only reconciliation of an uncertain publication effect
 // (publicationrecovery.Step).
 var ReconciliationEffects = []string{"tree", "commit", "branch", "pull-request"}
-var ReconciliationOutcomes = []string{"completed", "not-sent", "mismatch", "unavailable", "unplanned", "unproven"}
+var ReconciliationOutcomes = []string{"completed", "not-sent", "mismatch", "unavailable", "unplanned", "unproven", "base-moved"}
 
 // MergeReconciliationOutcomes is the closed label set of one read-only
 // reconciliation of an uncertain merge effect (mergerecovery.Step).
@@ -108,7 +108,44 @@ var (
 	quarantined = Default.NewGauge("ai_sdlc_quarantined",
 		"1 while an unresolved uncertain effect quarantines a journal of the release manager, 0 when none does.",
 		OneOf("journal", QuarantineJournals...))
+	intakeHeld = Default.NewGauge("ai_sdlc_intake_held",
+		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal).",
+		OneOf("reason", IntakeHoldReasons...))
+	intakeHoldReleaseFailures = Default.NewCounter("ai_sdlc_intake_hold_release_failures_total",
+		"Complete intake scans that could not release the repository lane holds they no longer renewed; ai_sdlc_intake_held keeps its previous value.")
+	intakeLaneCheckUnavailable = Default.NewCounter("ai_sdlc_intake_lane_check_unavailable_total",
+		"Eligible issue revisions the intake recorded without the repository lane check because it could not run (one lane per repository was not enforced for them).")
 )
+
+// IntakeHoldReasons is the closed label set of intake holds
+// (store.LaneHoldReason).
+var IntakeHoldReasons = []string{"repository-busy"}
+
+// IntakeHeld records how many eligible issues the intake holds for reason
+// after a complete scan; reasons outside the closed set are dropped and
+// negative counts record 0.
+func IntakeHeld(reason string, held int) {
+	for _, r := range IntakeHoldReasons {
+		if r != reason {
+			continue
+		}
+		if held < 0 {
+			held = 0
+		}
+		intakeHeld.Set(float64(held), r)
+	}
+}
+
+// IntakeHoldReleaseFailed counts a complete scan whose hold release failed.
+func IntakeHoldReleaseFailed() { intakeHoldReleaseFailures.Inc() }
+
+// IntakeLaneCheckUnavailable counts eligible revisions recorded without the
+// repository lane check (the check failed open); n below 1 records nothing.
+func IntakeLaneCheckUnavailable(n int) {
+	if n > 0 {
+		intakeLaneCheckUnavailable.Add(float64(n))
+	}
+}
 
 // MergeWaitReasons is the closed label set of merge gate blockers
 // (mergegate.Reasons).

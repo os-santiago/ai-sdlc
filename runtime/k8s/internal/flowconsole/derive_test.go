@@ -459,6 +459,8 @@ func TestPublicationScopeRefusalsStopWithTheirReason(t *testing.T) {
 	for reason, kind := range map[string]string{
 		"out-of-publication-scope": flowevent.KindFailed, "delta-too-large": flowevent.KindFailed,
 		"tree-plan-refused": flowevent.KindFailed, "source-unavailable": flowevent.KindStoppedSafely,
+		// Main moved after the candidate's source was read (issue #1265).
+		"base-moved": flowevent.KindStoppedSafely,
 	} {
 		j := store.FlowJournal{
 			ObservedAt:   base.Add(time.Hour),
