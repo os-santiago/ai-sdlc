@@ -717,6 +717,9 @@ observed this poll" and read again on the next drive cycle:
   follow a request the read already validated: it is not delivered, it is
   read again on the next cycle, and until it is delivered a zero worker exit
   stops the run as `execution-sequence` instead of passing it unanswered.
+  A later read at that sequence must return the same request: a different
+  one stops the run as `execution-sequence` before anything reaches the
+  model.
 
 The third consecutive transient failure on the same read stops the run, as
 `execution-read-<step>` or `execution-tool-read-<step>`. Any read that

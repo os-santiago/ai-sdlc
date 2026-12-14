@@ -753,8 +753,16 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 					// A carried request has no confirmed handoff either: it
 					// keeps the unanswered-request guard until delivered.
 					if request.Sequence != 0 && (previous.Sequence == 0 || !sameRequest(request, previous)) {
-						carried = request
-						carried.Payload = append([]byte(nil), request.Payload...)
+						// Keep the first carried request: a later read at its
+						// sequence must be the same request, never replace it.
+						if carried.Sequence != 0 {
+							if request.Sequence != carried.Sequence || !sameRequest(request, carried) {
+								return driveStop{"execution-sequence"}
+							}
+						} else {
+							carried = request
+							carried.Payload = append([]byte(nil), request.Payload...)
+						}
 					}
 					if !pauseDrive(ctx) {
 						return driveStop{"execution-authority"}
@@ -794,19 +802,18 @@ func driveGeneration(ctx context.Context, session modelSession, authorize func(c
 				if request.Sequence != previous.Sequence+1 {
 					return driveStop{"execution-sequence"}
 				}
+				// The carried request is answered only by delivering the same
+				// request at its sequence: refuse a substitute before it
+				// reaches the model.
+				if carried.Sequence != 0 && (carried.Sequence != request.Sequence || !sameRequest(carried, request)) {
+					return driveStop{"execution-sequence"}
+				}
 				if deliver(ctx, request) != nil {
 					return ErrAuthority
 				}
 				previous = request
 				previous.Payload = append([]byte(nil), request.Payload...)
-				// The carried request is answered once its sequence is
-				// delivered, and only with the same request.
-				if carried.Sequence == previous.Sequence {
-					if !sameRequest(carried, previous) {
-						return driveStop{"execution-sequence"}
-					}
-					carried = modelmailbox.Envelope{}
-				}
+				carried = modelmailbox.Envelope{}
 			}
 		} else if tools != nil {
 			if err := tools(ctx); err != nil {

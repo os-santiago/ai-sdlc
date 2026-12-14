@@ -282,8 +282,22 @@ func TestModelReadKeepsTheGuardOnACarriedRequest(t *testing.T) {
 		changed := req(1)
 		changed.Payload = []byte("substitution")
 		s := &driverSession{requests: []modelmailbox.Envelope{req(1), changed}, exitAfter: 3, readErr: fakeReadError{"after-observation", true}, errorOnRead: 1}
-		if err := driveModel(context.Background(), s, allow, func(context.Context, modelmailbox.Envelope) error { return nil }); stopStage(err) != "execution-sequence" {
-			t.Fatalf("got %v, want the substituted carried request refused", err)
+		delivered := 0
+		err := driveModel(context.Background(), s, allow, func(context.Context, modelmailbox.Envelope) error { delivered++; return nil })
+		if stopStage(err) != "execution-sequence" || delivered != 0 {
+			t.Fatalf("delivered %d, err %v; want the substituted carried request refused before delivery", delivered, err)
+		}
+	})
+	t.Run("substituted on a second tolerated read", func(t *testing.T) {
+		changed := req(1)
+		changed.Payload = []byte("substitution")
+		// Every read fails after observation: the second must not replace
+		// the first carried request with its substitute.
+		s := &driverSession{requests: []modelmailbox.Envelope{req(1), changed}, exitAfter: -1, readErr: fakeReadError{"after-observation", true}}
+		delivered := 0
+		err := driveModel(context.Background(), s, allow, func(context.Context, modelmailbox.Envelope) error { delivered++; return nil })
+		if stopStage(err) != "execution-sequence" || delivered != 0 {
+			t.Fatalf("delivered %d, err %v; want the substitution refused", delivered, err)
 		}
 	})
 	t.Run("delivered duplicate", func(t *testing.T) {
