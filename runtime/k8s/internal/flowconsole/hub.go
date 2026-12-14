@@ -126,6 +126,64 @@ func (h *Hub) Revise(events []flowevent.Event, revisable func(flowevent.Event) b
 	return len(revised)
 }
 
+// Refresh keeps each event refreshable admits current in the buffer: a
+// retained copy with different content is replaced (as Revise does), and an
+// event whose id was published before but is no longer retained (the
+// capacity bound evicted it) is appended again rather than dropped as seen.
+// An event never published is left to Publish. It returns how many entries
+// were replaced or appended. The collector refreshes intake holds, whose
+// renewals and release must reach a page even after a burst of other events
+// pushed the hold out of the buffer.
+func (h *Hub) Refresh(events []flowevent.Event, refreshable func(flowevent.Event) bool) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	index := make(map[string]int, len(h.entries))
+	for i, e := range h.entries {
+		index[e.Event.ID] = i
+	}
+	drop := map[int]bool{}
+	var fresh []flowevent.Event
+	queued := map[string]bool{}
+	for _, e := range events {
+		if !refreshable(e) || queued[e.ID] {
+			continue
+		}
+		if i, ok := index[e.ID]; ok {
+			if drop[i] || sameEvent(h.entries[i].Event, e) {
+				continue
+			}
+			drop[i] = true
+		} else if _, seen := h.seen[e.ID]; !seen {
+			continue
+		}
+		queued[e.ID] = true
+		fresh = append(fresh, e)
+	}
+	if len(fresh) == 0 {
+		return 0
+	}
+	kept := make([]Entry, 0, len(h.entries)+len(fresh))
+	for i, e := range h.entries {
+		if !drop[i] {
+			kept = append(kept, e)
+		}
+	}
+	for _, e := range fresh {
+		h.cursor++
+		h.seen[e.ID] = e.Time
+		kept = append(kept, Entry{Cursor: h.cursor, Event: e})
+	}
+	if over := len(kept) - h.capacity; over > 0 {
+		for _, e := range kept[:over] {
+			h.evicted = max(h.evicted, e.Cursor)
+		}
+		kept = append([]Entry(nil), kept[over:]...)
+	}
+	h.entries = kept
+	h.notify()
+	return len(fresh)
+}
+
 func sameEvent(a, b flowevent.Event) bool {
 	return a.Time.Equal(b.Time) && a.Kind == b.Kind && a.Step == b.Step && a.Diagnostic == b.Diagnostic && a.DurationMs == b.DurationMs &&
 		a.LatencyMs == b.LatencyMs && maps.Equal(a.Attributes, b.Attributes)
