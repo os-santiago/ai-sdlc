@@ -44,7 +44,8 @@ const DefaultStaleWait = 10 * time.Minute
 // delta-too-large) or its tree plan is refused (tree-plan-refused, issue
 // #982) is a refusal of the work too; a publication whose pinned source
 // could not be fetched within its bounded attempts (source-unavailable) is a
-// safe stop.
+// safe stop, and so is one stopped because main moved after the candidate's
+// source was read (base-moved, issue #1265): not a defect of the work.
 //
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.
@@ -73,6 +74,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 		d.issues[w.UUID] = w
 	}
 	d.intake(j.Intake)
+	d.intakeHolds(j.IntakeHolds)
 	d.workItems(j.WorkItems)
 	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls), repairKinds(j.Repairs))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
@@ -207,6 +209,44 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 		generation := strconv.FormatInt(r.Generation, 10)
 		d.emit(l, "intake", "observed", flowevent.KindCompleted, "", r.ObservedAt, 0, 0, attrs("generation", generation), r.Repository, strconv.Itoa(r.Issue), generation)
 	}
+}
+
+// intakeHolds emits each intake hold (docs/operations/repository-lanes.md)
+// as one event per held issue, keyed by the issue as its row is: a hold that
+// ends and begins again before the console reads it revises the same event,
+// so no earlier wait is left open. An active hold is the issue
+// waiting at intake: step held, the hold's bounded reason (repository-busy)
+// as diagnostic. It is dated at the hold's latest renewal, not at its start,
+// so a hold longer than the console window (a quarantine can last days) is
+// not pruned while it is still active; waitedMs is how long it has waited
+// so far (the start is its time minus waitedMs). A released hold is the same
+// event closed (completed), dated at its release. The collector revises
+// these events in place (intakeHold), so a page sees waitedMs grow and the
+// wait close without a second event. A held issue has no intake revision
+// yet; once its lane is free the intake records it and the hold ends.
+func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
+	for _, h := range rows {
+		if !flowevent.IsName(h.Reason) || h.ObservedAt.Before(h.HeldSince) {
+			continue
+		}
+		l := link{repository: h.Repository, issue: h.Issue}
+		kind, at := flowevent.KindWaiting, h.ObservedAt
+		if h.ReleasedAt != nil {
+			if h.ReleasedAt.Before(h.HeldSince) {
+				continue
+			}
+			kind, at = flowevent.KindCompleted, *h.ReleasedAt
+		}
+		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10))
+		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, h.Reason, at, 0, 0, attributes,
+			h.Repository, strconv.Itoa(h.Issue), "held")
+	}
+}
+
+// intakeHold reports an intake hold event: the collector revises it in place
+// as the hold is renewed or released.
+func intakeHold(e flowevent.Event) bool {
+	return e.Stage == "intake" && e.Step == "held"
 }
 
 // mergedIssues maps repository#issue to the times its work was merged, in

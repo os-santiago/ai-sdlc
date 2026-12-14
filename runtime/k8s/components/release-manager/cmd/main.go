@@ -248,7 +248,7 @@ func main() {
 			metrics.ForgetQuarantined("publication")
 			return
 		}
-		r := publicationflow.Runtime{DB: c.DB, Policy: policy, Review: review, Writer: w, Reconciler: reconciler, Observer: observer, ExternalReview: bootstrap.ExternalReviewEnabled()}
+		r := publicationflow.Runtime{DB: c.DB, Policy: policy, Review: review, Writer: w, Reconciler: reconciler, Observer: observer, Base: observer, ExternalReview: bootstrap.ExternalReviewEnabled()}
 		// External review repair candidates are republished only while the
 		// installed policy enables the feature; the republisher re-reads it
 		// before its write.

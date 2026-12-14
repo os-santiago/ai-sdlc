@@ -124,6 +124,23 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(timer["Timer"]["OnUnitActiveSec"], "5min")
         self.assertEqual(timer["Install"]["WantedBy"], "timers.target")
 
+    def test_bridge_sync_unit_runs_only_the_sync_every_fifteen_minutes(self):
+        text = (DEPLOY / "ai-sdlc-bridge-sync.service").read_text()
+        section = unit("ai-sdlc-bridge-sync.service")["Service"]
+        self.assertEqual(section["Type"], "oneshot")
+        self.assertIn("exec ./install.sh openshift bridge-sync --config \"$AI_SDLC_OPENSHIFT_CONFIG\"", section["ExecStart"])
+        self.assertEqual(section["EnvironmentFile"], "/etc/ai-sdlc-bridge-sync/bridge-sync.env")
+        self.assertNotIn("LoadCredential", section)  # it holds no credential: the kubeconfig path is in the configuration
+        for key in ("NoNewPrivileges", "PrivateTmp", "PrivateDevices", "RestrictSUIDSGID"):
+            self.assertEqual(section[key], "yes", key)
+        self.assertEqual(section["TimeoutStartSec"], "2h")
+        self.assertEqual(section["Environment"], "HOME=/root")
+        self.assertIn("owned by root", text)
+        self.assertIn("docs/operations/remote-model-bridge.md#keep-it-matched-bridge-sync", text)
+        timer = unit("ai-sdlc-bridge-sync.timer")
+        self.assertEqual(timer["Timer"]["OnUnitActiveSec"], "15min")
+        self.assertEqual(timer["Install"]["WantedBy"], "timers.target")
+
 
 FIXTURE_TOKEN = "f1x7u7e0-0000-4000-8000-000000000000"
 FAKE_CURL = """#!/usr/bin/env bash

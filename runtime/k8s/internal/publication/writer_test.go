@@ -287,3 +287,97 @@ func TestPublisherStopClassIsBoundedAndCarriesNoResponse(t *testing.T) {
 		t.Fatal("an unclassified refusal gained a class")
 	}
 }
+
+// Issue #1265: a 201 that is the planned pull request in every field except
+// its base SHA, which is a valid other commit, is a known effect (main moved
+// after the source was read): the writer returns the created pull request
+// with StopBaseMoved. The base SHA alone is relaxed, and only to a valid
+// commit SHA: any other difference, alone or with a moved base, and a lost
+// authority after the response stay exactly as strict as before.
+func TestCreatePullRequestOnAMovedBase(t *testing.T) {
+	p := writerPlan()
+	source, moved, commit := strings.Repeat("d", 40), strings.Repeat("9", 40), strings.Repeat("e", 40)
+	base := func(sha string) func(map[string]any) {
+		return func(v map[string]any) { v["base"].(map[string]any)["sha"] = sha }
+	}
+	both := func(edits ...func(map[string]any)) func(map[string]any) {
+		return func(v map[string]any) {
+			for _, edit := range edits {
+				edit(v)
+			}
+		}
+	}
+	movedBase := base(moved)
+	for name, c := range map[string]struct {
+		edit       func(map[string]any)
+		revoked    bool
+		class      string
+		number     int
+		baseSHA    string
+		noResponse bool
+	}{
+		"exact":          {edit: func(map[string]any) {}, number: 1600, baseSHA: source},
+		"moved":          {edit: movedBase, class: StopBaseMoved, number: 1600, baseSHA: moved},
+		"base-not-a-sha": {edit: base("main"), class: StopMismatch},
+		"base-uppercase": {edit: base(strings.Repeat("A", 40)), class: StopMismatch},
+		"base-empty":     {edit: base(""), class: StopMismatch},
+		"moved-head-sha": {edit: both(movedBase, func(v map[string]any) { v["head"].(map[string]any)["sha"] = strings.Repeat("7", 40) }), class: StopMismatch},
+		"moved-head-ref": {edit: both(movedBase, func(v map[string]any) { v["head"].(map[string]any)["ref"] = "other" }), class: StopMismatch},
+		"moved-head-repo": {edit: both(movedBase, func(v map[string]any) {
+			v["head"].(map[string]any)["repo"] = map[string]string{"full_name": "someone/homedir"}
+		}), class: StopMismatch},
+		"moved-base-ref": {edit: both(movedBase, func(v map[string]any) { v["base"].(map[string]any)["ref"] = "release" }), class: StopMismatch},
+		"moved-base-repo": {edit: both(movedBase, func(v map[string]any) {
+			v["base"].(map[string]any)["repo"] = map[string]string{"full_name": "someone/homedir"}
+		}), class: StopMismatch},
+		"moved-state":       {edit: both(movedBase, func(v map[string]any) { v["state"] = "closed" }), class: StopMismatch},
+		"moved-draft":       {edit: both(movedBase, func(v map[string]any) { v["draft"] = true }), class: StopMismatch},
+		"moved-url":         {edit: both(movedBase, func(v map[string]any) { v["html_url"] = "https://github.com/os-santiago/homedir/pull/1601" }), class: StopMismatch},
+		"moved-number":      {edit: both(movedBase, func(v map[string]any) { v["number"] = 0 }), class: StopMismatch},
+		"base-ref-alone":    {edit: func(v map[string]any) { v["base"].(map[string]any)["ref"] = "release" }, class: StopMismatch},
+		"moved-revoked":     {edit: movedBase, revoked: true, class: StopFence},
+		"moved-server-fail": {noResponse: true, class: "status-503"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			w, _ := writerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != "/repos/os-santiago/homedir/pulls" {
+					t.Error("unexpected endpoint", r.URL.Path)
+				}
+				if c.noResponse {
+					w.WriteHeader(503)
+					return
+				}
+				repo := map[string]string{"full_name": "os-santiago/homedir"}
+				body := map[string]any{"number": 1600, "state": "open", "draft": false, "html_url": "https://github.com/os-santiago/homedir/pull/1600",
+					"head": map[string]any{"ref": p.Branch, "sha": commit, "repo": repo}, "base": map[string]any{"ref": "main", "sha": source, "repo": repo}}
+				c.edit(body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(201)
+				json.NewEncoder(w).Encode(body)
+			})
+			fences := 0
+			fence := func(context.Context, string) error {
+				fences++
+				if c.revoked && fences == 2 {
+					return errors.New("revoked")
+				}
+				return nil
+			}
+			pr, e := w.CreatePullRequest(context.Background(), fence, p, source, commit, strings.Repeat("f", 64))
+			if calls.Load() != 1 || StopClass(e) != c.class || (e != nil) != (c.class != "") {
+				t.Fatal("class", StopClass(e), e)
+			}
+			if e != nil && !errors.Is(e, ErrPublication) {
+				t.Fatal("a stop is not ErrPublication", e)
+			}
+			if pr.Number != c.number || pr.BaseSHA != c.baseSHA || (c.number > 0 && (pr.HeadSHA != commit || pr.Branch != p.Branch || pr.URL != "https://github.com/os-santiago/homedir/pull/1600")) || (c.number == 0 && pr != (PublishedPullRequest{})) {
+				t.Fatal("created pull request", pr)
+			}
+		})
+	}
+	if StopError(StopBaseMoved) == nil || StopClass(StopError(StopBaseMoved)) != StopBaseMoved {
+		t.Fatal("base-moved class not reproducible by a transport double")
+	}
+}

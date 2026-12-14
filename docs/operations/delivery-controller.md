@@ -940,7 +940,7 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
 (`tools/dependency_cache_install.py refresh`, see
 [dependency cache](dependency-cache.md#refreshing-after-a-merge)).
 
-## Journal (migrations 0052, 0062, 0063, 0064, 0065, 0066 and 0071)
+## Journal (migrations 0052, 0062, 0063, 0064, 0065, 0066 and 0073)
 
 `delivery_runs`:
 
@@ -952,7 +952,7 @@ verifier's sealed `deps-<key>` cache is a separate, operator-run step
   (open, at stage `deploy`, no claim) and is claimed again under a fresh
   token or superseded;
 - every terminal state other than `succeeded` carries a closed reason, and a
-  rollback also carries its cause; 0071 adds the `policy-frozen` reason (the
+  rollback also carries its cause; 0073 adds the `policy-frozen` reason (the
   freeze re-check before the production patch);
 - terminal rows are immutable (row policy);
 - a trigger (`delivery_run_transition`) enforces the lifecycle for every

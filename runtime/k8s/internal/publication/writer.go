@@ -302,6 +302,9 @@ func (w *Writer) CreateBranch(ctx context.Context, fence WriteFence, p TreePlan,
 type PublishedPullRequest struct {
 	Number               int
 	HeadSHA, Branch, URL string
+	// BaseSHA is the base the forge reported; it differs from the source
+	// only together with StopBaseMoved.
+	BaseSHA string
 }
 
 func (w *Writer) CreatePullRequest(ctx context.Context, fence WriteFence, p TreePlan, sourceSHA, commit, proofDigest string) (PublishedPullRequest, error) {
@@ -326,10 +329,20 @@ func (w *Writer) CreatePullRequest(ctx context.Context, fence WriteFence, p Tree
 		Base   end    `json:"base"`
 	}
 	post := w.post(ctx, fence, "/pulls", value, &result)
-	if e := sent(post, result.Number >= 1 && result.Number <= 2147483647 && result.State == "open" && !result.Draft && result.Head.Ref == p.Branch && result.Head.SHA == commit && result.Head.Repo.FullName == w.repository && result.Base.Ref == "main" && result.Base.SHA == sourceSHA && result.Base.Repo.FullName == w.repository && result.URL == "https://github.com/"+w.repository+"/pull/"+strconv.Itoa(result.Number)); e != nil {
+	// planned is every check of the response except the base SHA.
+	planned := result.Number >= 1 && result.Number <= 2147483647 && result.State == "open" && !result.Draft && result.Head.Ref == p.Branch && result.Head.SHA == commit && result.Head.Repo.FullName == w.repository && result.Base.Ref == "main" && result.Base.Repo.FullName == w.repository && result.URL == "https://github.com/"+w.repository+"/pull/"+strconv.Itoa(result.Number)
+	created := PublishedPullRequest{Number: result.Number, HeadSHA: commit, Branch: p.Branch, URL: result.URL, BaseSHA: result.Base.SHA}
+	if post == nil && planned && result.Base.SHA != sourceSHA && workspacebundle.ValidSourceSHA(result.Base.SHA) {
+		// The planned pull request exists, but GitHub reports the current
+		// tip of main as its base: main moved after the source was read.
+		// The head is the planned commit, whose only parent is the source,
+		// so the effect is known; the candidate must not merge as is.
+		return created, transportStop{StopBaseMoved}
+	}
+	if e := sent(post, planned && result.Base.SHA == sourceSHA); e != nil {
 		return PublishedPullRequest{}, e
 	}
-	return PublishedPullRequest{result.Number, commit, p.Branch, result.URL}, nil
+	return created, nil
 }
 
 // IssueReference links the pull request to its issue. For a repository
