@@ -1084,6 +1084,12 @@ class PlaybookGuards(unittest.TestCase):
                                              'limits': {'cpu': '100m', 'memory': '64Mi'}})
         self.assertTrue(pod['securityContext']['runAsNonRoot'])
         self.assertEqual(pod['securityContext']['seccompProfile'], {'type': 'RuntimeDefault'})
+        # #1256: liveness goes through the module's API, so an application left
+        # without its schema (its database recreated alone) is restarted.
+        live = pod['containers'][0]['livenessProbe']
+        self.assertEqual(live['httpGet']['path'], {'rest-villains': '/api/villains/random',
+                                                   'rest-heroes': '/api/heroes/random'}[module])
+        self.assertEqual((live['periodSeconds'], live['failureThreshold']), (10, 6))
         # No credential, Secret, volume, port or probe in the wait.
         for field in ('env', 'envFrom', 'volumeMounts', 'ports', 'livenessProbe', 'readinessProbe', 'startupProbe'):
             self.assertNotIn(field, wait)

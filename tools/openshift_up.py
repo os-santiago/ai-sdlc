@@ -1,4 +1,4 @@
-"""One command for the OpenShift beta: ./install.sh openshift up|down|status --config FILE.
+"""One command for the OpenShift beta: ./install.sh openshift up|down|status|bridge-sync --config FILE.
 
 The beta runs on a disposable OpenShift cluster on the internet (epic #1141,
 item O13). One reviewed JSON file (spec/openshift-beta.schema.json, example
@@ -63,6 +63,7 @@ Unit-tested with a mocked cluster; not yet run against a live cluster
 import argparse
 from contextlib import contextmanager
 import copy
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -81,6 +82,7 @@ import console_route_options
 import delivery_registry
 import dependency_cache_warm_install as dependency_cache_warm
 import dependency_proxy_install
+import functools
 import install
 import install_console
 import openshift_bridge_egress as bridge_egress
@@ -126,8 +128,21 @@ CLUSTER_SCOPED_KINDS = ('validatingadmissionpolicies.admissionregistration.k8s.i
                         'priorityclasses.scheduling.k8s.io', 'clusterroles.rbac.authorization.k8s.io',
                         'clusterrolebindings.rbac.authorization.k8s.io', 'runtimeclasses.node.k8s.io')
 POLL_SECONDS = 10
-# Every kubectl request is bounded, so each wait stays within its timeout.
+# Every kubectl request is bounded, so each wait stays within its timeout
+# (plus at most one request: a read inside a wait stops retrying at its
+# deadline).
 REQUEST_TIMEOUT = '30s'
+# Reads (get, the cluster identity) retry these kubectl errors: a host
+# resolver or network blip, or an API server briefly unavailable. Reads have
+# no side effects, so retrying them is safe; any other error raises at once,
+# so a failed read is never taken for an absence (#1243).
+TRANSIENT_READ_ERRORS = install.TRANSIENT_READ_ERRORS
+READ_ATTEMPTS = 6
+READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
+# The retries of one read stop once this much time has passed since its first
+# attempt, so a read inside a wait cannot overshoot that wait's timeout by
+# more than this budget plus one request.
+READ_RETRY_SECONDS = 90
 HELM_LIST_SECONDS = 60
 KATA_WARNING = ('Deleting the KataConfig removes the kata runtime from the worker nodes: the Machine Config Operator '
                 'reverts and reboots every node of the selected pools, one at a time.')
@@ -145,9 +160,14 @@ DEFAULT_TIMEOUTS = {'operatorSeconds': 900, 'kataSeconds': 3600, 'deleteSeconds'
 # OAuth token review (user and groups): one whoami that shows the Group can
 # come from a refreshed instance while the installer's next request reaches
 # a stale one (#1195), so up waits for ADMIN_GROUP_CONFIRMATIONS consecutive
-# reviews that show it, POLL_SECONDS apart.
+# reviews that show it, POLL_SECONDS apart. On a fresh 3-node control plane
+# the last instance took more than 120 s to see a new Group (q8npx beta,
+# #1246), so the wait allows 600 s; it ends as soon as the reviews agree.
 GROUP = 'groups.user.openshift.io'
-ADMIN_GROUP_SECONDS = 120
+ADMIN_GROUP_SECONDS = 600
+# No review has shown the Group after this long: Group objects are not
+# consulted (external OIDC), which never converges, so up refuses early.
+ADMIN_GROUP_UNSEEN_SECONDS = 180
 ADMIN_GROUP_CONFIRMATIONS = 3
 MAX_ADMIN_USERS = 32
 # An OpenShift user name a Group may list: no ':' or '/' (kube:admin and
@@ -1607,14 +1627,32 @@ class Cluster:
     """kubectl and helm bound to the configuration's kubeconfig and context."""
 
     def __init__(self, config, binaries, runner=install.run, sleep=time.sleep, clock=time.monotonic):
+        if runner is install.run:
+            # Reads retry in Cluster.read, bounded by the enclosing wait's
+            # deadline; other reads made in a wait (auth can-i) treat a
+            # failure as not yet. install.run's own read retry stays off.
+            # A change whose request was not sent retries in install.run,
+            # never past the enclosing wait's deadline (bounded_run).
+            runner = self.bounded_run
         self.config, self.run, self.sleep, self.clock, self.binaries = config, runner, sleep, clock, binaries
+        # Deadlines of the waits in progress: a read inside a wait never
+        # retries past the wait's deadline.
+        self.deadlines = []
         self.kubectl = [binaries['kubectl'], '--kubeconfig', config['kubeconfig'], '--context', config['context'],
                         '--request-timeout', REQUEST_TIMEOUT]
         self.helm = [binaries.get('helm', 'helm'), '--kubeconfig', config['kubeconfig'], '--kube-context', config['context']]
 
+    def bounded_run(self, command, **options):
+        """install.run without its read retry, with this cluster's sleep and
+        clock, and an unsent change retried no later than the innermost
+        deadline in progress (a wait's, or a caller's pushed one)."""
+        limit = min(self.deadlines) if self.deadlines else None
+        return install.run(command, sleep=self.sleep, clock=self.clock, retry_reads=False, retry_limit=limit, **options)
+
     def bound(self, config):
         """The same tools bound to another kubeconfig (the installer's)."""
-        return Cluster(config, self.binaries, self.run, self.sleep, self.clock)
+        runner = install.run if self.run == self.bounded_run else self.run
+        return Cluster(config, self.binaries, runner, self.sleep, self.clock)
 
     def get(self, resource, name=None, namespace=None, selector=None, all_namespaces=False):
         """One object (None when absent) or, without a name, the items of a
@@ -1625,7 +1663,7 @@ class Cluster:
         command = self.kubectl + ['get', resource] + ([name] if name else []) + (['-n', namespace] if namespace else [])
         command += ['-A'] if all_namespaces else []
         command += (['-l', selector] if selector else []) + ['--ignore-not-found', '-o', 'json']
-        result = self.run(command, capture_output=True, check=False)
+        result = self.read(command)
         if result.returncode != 0:
             error = (result.stderr or '').strip()
             if "doesn't have a resource type" in error or 'no matches for kind' in error:
@@ -1637,6 +1675,30 @@ class Cluster:
         document = json.loads(result.stdout)
         return document if name else document.get('items', [])
 
+    def read(self, command, **options):
+        """Run a side-effect-free kubectl or helm command, retrying a
+        transient connectivity error (TRANSIENT_READ_ERRORS) with backoff
+        within READ_RETRY_SECONDS, and inside a wait never past its
+        deadline; the last result is returned either way. Usable as a runner
+        (read_runner) for reads made by other modules."""
+        limit = min([self.clock() + READ_RETRY_SECONDS] + self.deadlines)
+        for attempt in range(READ_ATTEMPTS):
+            result = self.run(command, capture_output=True, check=False, **options)
+            error = (result.stderr or '').lower()
+            if (result.returncode == 0 or attempt == READ_ATTEMPTS - 1
+                    or self.clock() + READ_BACKOFF_SECONDS[attempt] > limit
+                    or not any(marker in error for marker in TRANSIENT_READ_ERRORS)):
+                return result
+            print('transient API error, retrying the read: ' + (result.stderr or '').strip().splitlines()[-1],
+                  file=sys.stderr, flush=True)
+            self.sleep(READ_BACKOFF_SECONDS[attempt])
+        return result
+
+    def read_runner(self, command, **options):
+        options.pop('capture_output', None)
+        options.pop('check', None)
+        return self.read(command, **options)
+
     def create(self, item):
         self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item, sort_keys=True), capture_output=True)
 
@@ -1647,21 +1709,32 @@ class Cluster:
     def wait(self, what, seconds, check):
         """check() returns (done, detail); raises with the last detail on timeout."""
         deadline = self.clock() + seconds
-        while True:
-            done, detail = check()
-            if done:
-                return detail
-            if self.clock() >= deadline:
-                raise ValueError('Timed out after %d s waiting for %s (last state: %s)' % (seconds, what, detail))
-            self.sleep(POLL_SECONDS)
+        self.deadlines.append(deadline)
+        try:
+            while True:
+                done, detail = check()
+                if done:
+                    return detail
+                if self.clock() >= deadline:
+                    raise ValueError('Timed out after %d s waiting for %s (last state: %s)' % (seconds, what, detail))
+                self.sleep(POLL_SECONDS)
+        finally:
+            self.deadlines.pop()
 
     def identity(self):
-        result = self.run(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'],
-                          capture_output=True, check=False)
-        uid = (result.stdout or '').strip() if result.returncode == 0 else ''
+        result = self.read(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'])
+        if result.returncode != 0:
+            error = (result.stderr or '').strip()
+            raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context (kubectl exit '
+                             '%d): %s' % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
+        uid = (result.stdout or '').strip()
         if not uid:
             raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context')
-        groups = self.run(self.kubectl + ['api-versions'], capture_output=True, check=False)
+        groups = self.read(self.kubectl + ['api-versions'])
+        if groups.returncode != 0:
+            error = (groups.stderr or '').strip()
+            raise ValueError('Cannot read the API groups (kubectl exit %d): %s'
+                             % (groups.returncode, error.splitlines()[-1] if error else 'no detail'))
         if 'security.openshift.io/v1' not in (groups.stdout or '').split():
             raise ValueError('The selected cluster is not OpenShift (no security.openshift.io/v1 API)')
         return uid
@@ -1692,7 +1765,7 @@ def plan_admin_group(cluster, config, cluster_uid):
     up did not create unless admins.adoptExisting selects it."""
     group = admin_group(config)
     admins = config.get('admins', {})
-    username, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
+    username, groups = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
     built_in = sorted(set(groups) & set(tekton_ci_install.OPENSHIFT_ADMIN_GROUPS))
     member = _USER.fullmatch(username) is not None
     # Already covered (a built-in group, or the configured Group as whoami
@@ -1768,27 +1841,46 @@ def ensure_admin_group(cluster, config, cluster_uid, planned):
     # Runs for every action (created, members-added, present, adopted): the
     # installer is passed the same kubeconfig file and context (it reads a
     # private copy of that file), so these reviews see its identity.
-    streak = []
+    streak, seen, started = [], [], cluster.clock()
+    unseen_bound = min(ADMIN_GROUP_UNSEEN_SECONDS, ADMIN_GROUP_SECONDS)
+
+    class Unseen(Exception):
+        pass
 
     def covered():
-        _, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
+        _, groups = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
         found = sorted(set(groups) & administrators)
+        if found:
+            seen.append(True)
         if not found:
             streak.clear()
+            if not seen and cluster.clock() - started >= unseen_bound:
+                raise Unseen('groups ' + ', '.join(groups))
             return False, 'groups ' + ', '.join(groups)
         streak.append(found)
         if len(streak) < ADMIN_GROUP_CONFIRMATIONS:
             return False, '%d of %d consecutive reviews show %s' % (len(streak), ADMIN_GROUP_CONFIRMATIONS, ', '.join(found))
         return True, found
 
+    oidc = ('. The cluster may authenticate this identity without OpenShift Group objects (external OIDC): select a '
+            'group of its token with admins.group (adoptExisting does not apply to token groups). Group ' + group
+            + ' stays in place and up is idempotent')
+    what = 'the installing identity to carry an administrator group in %d consecutive reviews' % ADMIN_GROUP_CONFIRMATIONS
     try:
-        report['administratorGroups'] = cluster.wait(
-            'the installing identity to carry an administrator group in %d consecutive reviews' % ADMIN_GROUP_CONFIRMATIONS,
-            ADMIN_GROUP_SECONDS, covered)
+        report['administratorGroups'] = cluster.wait(what, ADMIN_GROUP_SECONDS, covered)
+    except Unseen as unseen:
+        raise ValueError('No review showed an administrator group within %d s waiting for %s (last state: %s)%s'
+                         % (unseen_bound, what, unseen, oidc)) from None
     except ValueError as error:
-        raise ValueError(str(error) + '. The cluster may authenticate this identity without OpenShift Group objects '
-                         '(external OIDC): select a group of its token with admins.group (adoptExisting does not apply '
-                         'to token groups). Group ' + group + ' stays in place and up is idempotent') from None
+        if not str(error).startswith('Timed out after'):
+            raise  # a failed review, not the wait: its own message stands
+        if seen:
+            # Some kube-apiserver already reports the Group: Group objects
+            # work, one instance's token cache is still stale.
+            raise ValueError(str(error) + '. Some reviews already show the Group, so the cluster resolves Group '
+                             'objects but not every kube-apiserver has refreshed its token cache yet; rerun up (Group '
+                             + group + ' stays in place and up is idempotent)') from None
+        raise ValueError(str(error) + oidc) from None
     return report
 
 
@@ -1872,8 +1964,9 @@ def plan_installer_identity(cluster, config, cluster_uid):
     installation's, or an object of that name up did not create, is refused:
     the identity would gain rights in someone else's namespace, or whoever
     owns the object could mint tokens of, or rebind, the identity."""
-    planned = {'namespaces': [], 'objects': [], 'clusterUID': cluster_uid, 'clusterName': config['cluster']}
     production = installer_identity.production_namespace(config)
+    planned = {'namespaces': [], 'objects': [], 'clusterUID': cluster_uid, 'clusterName': config['cluster'],
+               'production': production}
     for item in prepared_namespace_objects(config, cluster_uid):
         name = item['metadata']['name']
         current = cluster.get('namespaces', name)
@@ -1895,15 +1988,75 @@ def plan_installer_identity(cluster, config, cluster_uid):
     return planned
 
 
+PSA_LABEL_SYNC = 'security.openshift.io/scc.podSecurityLabelSync'
+
+
 def ensure_installer_identity(cluster, planned):
     """Create the absent namespaces, then what is absent of the identity;
     bring the rules and subjects of the objects up owns to this version's
     (kubectl replace, guarded by the resourceVersion read in the plan)."""
     report, namespaces = {}, {}
     for item, current in planned['namespaces']:
+        name = item['metadata']['name']
         if current is None:
             cluster.create(item)
-        namespaces[item['metadata']['name']] = 'created' if current is None else 'present'
+            namespaces[name] = 'created'
+            continue
+        namespaces[name] = 'present'
+        # A namespace prepared before its Pod Security labels were (#1251):
+        # OpenShift's label synchronizer owns warn and audit, and the
+        # installer's server-side apply of the catalog conflicts with it. As
+        # the administrator, set the labels the installer applies (only
+        # restricted / latest values, as the guard permits the installer).
+        # Only the namespaces the installer applies server-side with these
+        # labels (CI, vulnerability intake, production); only the Pod
+        # Security keys change, every other label stays as it is.
+        # Production (install.ensure_production_namespace) is not the
+        # installation's: only warn and audit, which the synchronizer sets, are
+        # taken over; an enforce level someone chose is left as it is (the
+        # installer's apply then refuses it, as before).
+        wanted = {k: v for k, v in (item['metadata'].get('labels') or {}).items()
+                  if k.startswith(installer_identity.POD_SECURITY_PREFIX)}
+        if name == planned.get('production'):
+            wanted = {k: v for k, v in wanted.items() if k.rsplit('/', 1)[1].split('-')[0] in ('warn', 'audit')}
+        elif name not in installer_identity.SERVER_SIDE_POD_SECURITY_NAMESPACES:
+            wanted = {}
+        labels = _meta(current).get('labels') or {}
+        drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
+        if drift:
+            # Re-read right before the change (the plan read it minutes ago;
+            # controllers such as the label synchronizer update it): the
+            # same namespace (its UID), not one deleted and recreated
+            # meanwhile, and the patch tests the fresh resourceVersion.
+            fresh = cluster.get('namespaces', name)
+            if fresh is None or _meta(fresh).get('uid') != _meta(current).get('uid'):
+                raise ValueError('Namespace ' + name + ' was deleted or replaced since up read it; its labels were not '
+                                 'changed. Rerun up')
+            labels = _meta(fresh).get('labels') or {}
+            drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
+        if drift:
+            if labels.get(PSA_LABEL_SYNC) == 'true':
+                # Forced synchronization: the synchronizer reapplies warn and
+                # audit over any manager, so the installer's apply would
+                # conflict again. The owner's choice is not changed.
+                raise ValueError('Namespace ' + name + ' sets ' + PSA_LABEL_SYNC + '=true, so OpenShift keeps '
+                                 'overwriting its Pod Security warn and audit labels and the installer\'s apply '
+                                 'conflicts with it. Remove that label (or set it to false), then rerun up')
+            ops = [{'op': 'test', 'path': '/metadata/uid', 'value': _meta(fresh).get('uid')},
+                   {'op': 'test', 'path': '/metadata/resourceVersion', 'value': _meta(fresh).get('resourceVersion')}]
+            if 'labels' not in _meta(fresh):
+                ops.append({'op': 'add', 'path': '/metadata/labels', 'value': {}})
+            ops += [{'op': 'add', 'path': '/metadata/labels/' + key.replace('~', '~0').replace('/', '~1'), 'value': value}
+                    for key, value in sorted(drift.items())]
+            result = cluster.run(cluster.kubectl + ['patch', 'namespace', name, '--type', 'json', '-p',
+                                                    json.dumps(ops)], capture_output=True, check=False)
+            if result.returncode != 0:
+                # The body holds only label keys and values: stderr carries no secret.
+                error = (result.stderr or '').strip()
+                raise ValueError('Cannot align the Pod Security labels of namespace ' + name + ' (kubectl exit %d): %s; '
+                                 'its labels were not changed. Rerun up' % (
+                                     result.returncode, error.splitlines()[-1] if error else 'no detail'))
+            namespaces[name] = 'present (pod security labels aligned: ' + ', '.join(sorted(drift)) + ')'
     for key, _, item, current in planned['objects']:
         if current is None:
             cluster.create(item)
@@ -1979,7 +2132,12 @@ def access_checks(config, report):
         if key + 'Role' not in report:
             continue
         groups, resources, verbs, names, _ = rules[-1]
-        checks.append(([verbs[0], resources[0] + ('/' + names[0] if names else ''), '-n', namespace],
+        # kubectl auth can-i reads TYPE/NAME: a subresource (pods/portforward)
+        # must go as --subresource, or it checks a pod named portforward and
+        # never passes (#1248).
+        resource, _, subresource = resources[0].partition('/')
+        checks.append(([verbs[0], resource + ('/' + names[0] if names else '')]
+                       + (['--subresource', subresource] if subresource else []) + ['-n', namespace],
                        changed(key + 'Role', key + 'RoleBinding')))
     return checks
 
@@ -2121,7 +2279,7 @@ def installing_identity(cluster, config, report):
     username = (report.get('adminGroup') or {}).get('username')
     if username is None:
         try:
-            username = tekton_ci_install.whoami(cluster.run, cluster.kubectl)[0]
+            username = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)[0]
         except ValueError:
             username = None
     return dict({'mode': 'kubeconfig', 'context': config['context']}, **({'username': username} if username else {}))
@@ -2988,8 +3146,8 @@ def installer_owned(item, cluster_uid):
 
 
 def helm_release(cluster):
-    result = cluster.run(cluster.helm + ['list', '-n', RELEASE_NAMESPACE, '--filter', '^' + RELEASE + '$', '-o', 'json'],
-                         capture_output=True, check=False, timeout=HELM_LIST_SECONDS)
+    result = cluster.read(cluster.helm + ['list', '-n', RELEASE_NAMESPACE, '--filter', '^' + RELEASE + '$', '-o', 'json'],
+                          timeout=HELM_LIST_SECONDS)
     if result.returncode != 0:
         error = (result.stderr or '').strip()
         raise ValueError('Cannot list the Helm release (helm exit %d): %s'
@@ -3420,6 +3578,64 @@ def status(config, cluster, installer=None):
     return report
 
 
+SESSION_LOCK_SUFFIX = '.openshift-session.lock'
+
+
+def session_lock_path(config):
+    """Beside the cluster's state directory (never inside it: an empty state
+    directory must not look like an installation)."""
+    return install.state_dir(config['cluster']).parent / ('.' + config['cluster'] + SESSION_LOCK_SUFFIX)
+
+
+@contextmanager
+def session_lock(config, wait=True):
+    """One up, down or bridge-sync of a cluster name at a time (#1264): a
+    bridge-sync (the timer) during up would drop the installer host that up
+    admitted for the installer run. Yields whether the lock is held; wait
+    blocks until the running session ends."""
+    path = session_lock_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
+        except BlockingIOError:
+            held = False
+            if wait:
+                print('Another up, down or bridge-sync of cluster ' + config['cluster'] + ' is running; waiting for it '
+                      'to end', file=sys.stderr, flush=True)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                held = True
+        yield held
+    finally:
+        os.close(fd)
+
+
+def bridge_sync(config, cluster, prepare=None):
+    """Only up's modelBridge step (#1264): measure every node, rewrite
+    CLUSTER_EGRESS when it differs, restart Caddy and check 401 from every
+    node, for an installation this workstation recorded on this cluster. It
+    is what a cluster restart that changed the node egress needs, without
+    the operators, the installer or a release. The installer host stays
+    admitted only when a successful up would keep it there."""
+    if bridge_egress.settings(config) is None:
+        raise ValueError('bridge-sync needs the modelBridge block in the configuration (' + bridge_egress.DOCS
+                         + '). Nothing was changed')
+    cluster_uid = cluster.identity()
+    recorded = ownership_record(config)
+    if recorded is None or recorded.get('clusterUID') != cluster_uid:
+        raise ValueError('This workstation has no installer record of cluster ' + config['cluster'] + ' with identity '
+                         + cluster_uid + ' (run ./install.sh openshift up first, or the cluster was recreated); '
+                         'bridge-sync only corrects the allowlist of an installation it owns. Nothing was changed')
+    settings = bridge_egress.settings(config)
+    keep_host = settings['admitInstallerHost'] and not settings['releaseInstallerHost']
+    # Without the host, its public address is not looked up either.
+    bridge = (prepare or bridge_egress.prepare)(config, with_host=keep_host)
+    return {'cluster': config['cluster'], 'clusterUID': cluster_uid,
+            'modelBridge': bridge.admit(cluster, cluster_uid, with_host=keep_host)}
+
+
 def expected_workloads(config):
     spec = config['install']
     names = ['deployment/ai-sdlc-' + name for name in install.COMPONENT_NAMES.values()]
@@ -3505,7 +3721,8 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
 
 def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser = argparse.ArgumentParser(prog='install.sh openshift', description=__doc__.split('\n\n')[0])
-    parser.add_argument('action', choices=['up', 'down', 'status'])
+    parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync'],
+                        help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264)')
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration (examples/openshift-beta.json)')
     parser.add_argument('--plan', action='store_true', help='up: print every step offline; down: list what would be deleted (read-only)')
     parser.add_argument('--yes', action='store_true', help='down: delete without the confirmation prompt')
@@ -3518,6 +3735,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         raise ValueError('--yes, --remove-operators and --forget-state apply to down only')
     if args.action == 'status' and args.plan:
         raise ValueError('status is read-only; --plan applies to up and down')
+    if args.action == 'bridge-sync' and args.plan:
+        raise ValueError('--plan applies to up and down; ./install.sh openshift status shows the drift bridge-sync corrects')
     if args.forget_state and (args.plan or args.remove_operators):
         raise ValueError('--forget-state touches no cluster; it takes no --plan or --remove-operators')
     config = load(args.config, args.action)
@@ -3527,44 +3746,57 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     if args.forget_state:
         if not args.yes:
             confirm(config, None, prompt, interactive)
-        print(json.dumps({'forgotten': forget_state(config)}, indent=2))
+        with session_lock(config):  # never under a running up or bridge-sync
+            print(json.dumps({'forgotten': forget_state(config)}, indent=2))
         return 0
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
     cluster = Cluster(config, binaries or cluster_tools(args.action == 'up'), runner, sleep, clock)
-    if args.action == 'up':
-        print(json.dumps(up(config, cluster, installer), indent=2))
-        return 0
     if args.action == 'status':
         report = status(config, cluster, installer)
         print(json.dumps(report, indent=2))
         return 0 if report['ready'] else 1
-    plan = plan_down(config, cluster, args.remove_operators)
-    print(json.dumps(plan, indent=2))
+    if args.action == 'bridge-sync':
+        with session_lock(config, wait=False) as held:
+            if not held:
+                # The timer's next tick corrects what the running session leaves.
+                print(json.dumps({'cluster': config['cluster'], 'skipped': 'another up, down or bridge-sync of this '
+                                  'cluster is running'}, indent=2))
+                return 0
+            print(json.dumps(bridge_sync(config, cluster), indent=2))
+            return 0
     if args.plan:
+        # down --plan is read-only: it never waits for a running session.
+        print(json.dumps(plan_down(config, cluster, args.remove_operators), indent=2))
         return 0
-    if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
-            and not plan.get('installerIdentity') and not plan.get('baseSeeder') and not plan.get('probeNamespaces')):
-        return 0  # Nothing this installation created is listed.
-    if not args.yes:
-        confirm(config, plan, prompt, interactive)
-    else:
-        for warning in plan['warnings']:
-            print('WARNING: ' + warning, file=sys.stderr)
-    if uses_installer_identity(plan):
-        with installer_session(cluster, config) as session:
-            namespaces = down_installation(config, cluster.bound(dict(config, kubeconfig=str(session.kubeconfig))), plan)
-        # The installer token is gone before any administrator step.
-        result = down_bootstrap(config, cluster, plan, namespaces, installer_identity.USERNAME)
-    else:
-        result = down(config, cluster, plan)
-    print(json.dumps(result, indent=2))
-    return 0
+    with session_lock(config):
+        if args.action == 'up':
+            print(json.dumps(up(config, cluster, installer), indent=2))
+            return 0
+        plan = plan_down(config, cluster, args.remove_operators)
+        print(json.dumps(plan, indent=2))
+        if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
+                and not plan.get('installerIdentity') and not plan.get('baseSeeder') and not plan.get('probeNamespaces')):
+            return 0  # Nothing this installation created is listed.
+        if not args.yes:
+            confirm(config, plan, prompt, interactive)
+        else:
+            for warning in plan['warnings']:
+                print('WARNING: ' + warning, file=sys.stderr)
+        if uses_installer_identity(plan):
+            with installer_session(cluster, config) as session:
+                namespaces = down_installation(config, cluster.bound(dict(config, kubeconfig=str(session.kubeconfig))), plan)
+            # The installer token is gone before any administrator step.
+            result = down_bootstrap(config, cluster, plan, namespaces, installer_identity.USERNAME)
+        else:
+            result = down(config, cluster, plan)
+        print(json.dumps(result, indent=2))
+        return 0
 
 
 if __name__ == '__main__':
     try:
         sys.exit(main())
     except (ValueError, OSError, subprocess.SubprocessError) as error:
-        print('openshift: ' + str(error), file=sys.stderr)
+        print('openshift: ' + install.failure_message(error), file=sys.stderr)
         sys.exit(1)
