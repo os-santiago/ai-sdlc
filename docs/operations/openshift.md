@@ -120,7 +120,10 @@ changed, restarts Caddy, and checks from every node that `/v1/models`
 answers 401 and not 403. After a successful install it removes the host
 address again, best effort: a failure there is a warning, not a failed up.
 `status` reports `model-bridge-egress-drift` when node addresses changed,
-for example after a cluster restart. This needs root on the installer host
+for example after a cluster restart, and
+`./install.sh openshift bridge-sync --config FILE` corrects it by running
+only that step (an optional timer can run it every 15 minutes,
+[bridge-sync](remote-model-bridge.md#keep-it-matched-bridge-sync)). This needs root on the installer host
 and a cluster without an `EgressIP`. Where an `EgressIP` is available, it
 remains the stable choice
 ([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).

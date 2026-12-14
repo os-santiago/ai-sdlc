@@ -1,4 +1,4 @@
-"""One command for the OpenShift beta: ./install.sh openshift up|down|status --config FILE.
+"""One command for the OpenShift beta: ./install.sh openshift up|down|status|bridge-sync --config FILE.
 
 The beta runs on a disposable OpenShift cluster on the internet (epic #1141,
 item O13). One reviewed JSON file (spec/openshift-beta.schema.json, example
@@ -63,6 +63,7 @@ Unit-tested with a mocked cluster; not yet run against a live cluster
 import argparse
 from contextlib import contextmanager
 import copy
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -3577,6 +3578,64 @@ def status(config, cluster, installer=None):
     return report
 
 
+SESSION_LOCK_SUFFIX = '.openshift-session.lock'
+
+
+def session_lock_path(config):
+    """Beside the cluster's state directory (never inside it: an empty state
+    directory must not look like an installation)."""
+    return install.state_dir(config['cluster']).parent / ('.' + config['cluster'] + SESSION_LOCK_SUFFIX)
+
+
+@contextmanager
+def session_lock(config, wait=True):
+    """One up, down or bridge-sync of a cluster name at a time (#1264): a
+    bridge-sync (the timer) during up would drop the installer host that up
+    admitted for the installer run. Yields whether the lock is held; wait
+    blocks until the running session ends."""
+    path = session_lock_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
+        except BlockingIOError:
+            held = False
+            if wait:
+                print('Another up, down or bridge-sync of cluster ' + config['cluster'] + ' is running; waiting for it '
+                      'to end', file=sys.stderr, flush=True)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                held = True
+        yield held
+    finally:
+        os.close(fd)
+
+
+def bridge_sync(config, cluster, prepare=None):
+    """Only up's modelBridge step (#1264): measure every node, rewrite
+    CLUSTER_EGRESS when it differs, restart Caddy and check 401 from every
+    node, for an installation this workstation recorded on this cluster. It
+    is what a cluster restart that changed the node egress needs, without
+    the operators, the installer or a release. The installer host stays
+    admitted only when a successful up would keep it there."""
+    if bridge_egress.settings(config) is None:
+        raise ValueError('bridge-sync needs the modelBridge block in the configuration (' + bridge_egress.DOCS
+                         + '). Nothing was changed')
+    cluster_uid = cluster.identity()
+    recorded = ownership_record(config)
+    if recorded is None or recorded.get('clusterUID') != cluster_uid:
+        raise ValueError('This workstation has no installer record of cluster ' + config['cluster'] + ' with identity '
+                         + cluster_uid + ' (run ./install.sh openshift up first, or the cluster was recreated); '
+                         'bridge-sync only corrects the allowlist of an installation it owns. Nothing was changed')
+    settings = bridge_egress.settings(config)
+    keep_host = settings['admitInstallerHost'] and not settings['releaseInstallerHost']
+    # Without the host, its public address is not looked up either.
+    bridge = (prepare or bridge_egress.prepare)(config, with_host=keep_host)
+    return {'cluster': config['cluster'], 'clusterUID': cluster_uid,
+            'modelBridge': bridge.admit(cluster, cluster_uid, with_host=keep_host)}
+
+
 def expected_workloads(config):
     spec = config['install']
     names = ['deployment/ai-sdlc-' + name for name in install.COMPONENT_NAMES.values()]
@@ -3662,7 +3721,8 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
 
 def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser = argparse.ArgumentParser(prog='install.sh openshift', description=__doc__.split('\n\n')[0])
-    parser.add_argument('action', choices=['up', 'down', 'status'])
+    parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync'],
+                        help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264)')
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration (examples/openshift-beta.json)')
     parser.add_argument('--plan', action='store_true', help='up: print every step offline; down: list what would be deleted (read-only)')
     parser.add_argument('--yes', action='store_true', help='down: delete without the confirmation prompt')
@@ -3675,6 +3735,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         raise ValueError('--yes, --remove-operators and --forget-state apply to down only')
     if args.action == 'status' and args.plan:
         raise ValueError('status is read-only; --plan applies to up and down')
+    if args.action == 'bridge-sync' and args.plan:
+        raise ValueError('--plan applies to up and down; ./install.sh openshift status shows the drift bridge-sync corrects')
     if args.forget_state and (args.plan or args.remove_operators):
         raise ValueError('--forget-state touches no cluster; it takes no --plan or --remove-operators')
     config = load(args.config, args.action)
@@ -3684,39 +3746,52 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     if args.forget_state:
         if not args.yes:
             confirm(config, None, prompt, interactive)
-        print(json.dumps({'forgotten': forget_state(config)}, indent=2))
+        with session_lock(config):  # never under a running up or bridge-sync
+            print(json.dumps({'forgotten': forget_state(config)}, indent=2))
         return 0
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
     cluster = Cluster(config, binaries or cluster_tools(args.action == 'up'), runner, sleep, clock)
-    if args.action == 'up':
-        print(json.dumps(up(config, cluster, installer), indent=2))
-        return 0
     if args.action == 'status':
         report = status(config, cluster, installer)
         print(json.dumps(report, indent=2))
         return 0 if report['ready'] else 1
-    plan = plan_down(config, cluster, args.remove_operators)
-    print(json.dumps(plan, indent=2))
+    if args.action == 'bridge-sync':
+        with session_lock(config, wait=False) as held:
+            if not held:
+                # The timer's next tick corrects what the running session leaves.
+                print(json.dumps({'cluster': config['cluster'], 'skipped': 'another up, down or bridge-sync of this '
+                                  'cluster is running'}, indent=2))
+                return 0
+            print(json.dumps(bridge_sync(config, cluster), indent=2))
+            return 0
     if args.plan:
+        # down --plan is read-only: it never waits for a running session.
+        print(json.dumps(plan_down(config, cluster, args.remove_operators), indent=2))
         return 0
-    if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
-            and not plan.get('installerIdentity') and not plan.get('baseSeeder') and not plan.get('probeNamespaces')):
-        return 0  # Nothing this installation created is listed.
-    if not args.yes:
-        confirm(config, plan, prompt, interactive)
-    else:
-        for warning in plan['warnings']:
-            print('WARNING: ' + warning, file=sys.stderr)
-    if uses_installer_identity(plan):
-        with installer_session(cluster, config) as session:
-            namespaces = down_installation(config, cluster.bound(dict(config, kubeconfig=str(session.kubeconfig))), plan)
-        # The installer token is gone before any administrator step.
-        result = down_bootstrap(config, cluster, plan, namespaces, installer_identity.USERNAME)
-    else:
-        result = down(config, cluster, plan)
-    print(json.dumps(result, indent=2))
-    return 0
+    with session_lock(config):
+        if args.action == 'up':
+            print(json.dumps(up(config, cluster, installer), indent=2))
+            return 0
+        plan = plan_down(config, cluster, args.remove_operators)
+        print(json.dumps(plan, indent=2))
+        if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
+                and not plan.get('installerIdentity') and not plan.get('baseSeeder') and not plan.get('probeNamespaces')):
+            return 0  # Nothing this installation created is listed.
+        if not args.yes:
+            confirm(config, plan, prompt, interactive)
+        else:
+            for warning in plan['warnings']:
+                print('WARNING: ' + warning, file=sys.stderr)
+        if uses_installer_identity(plan):
+            with installer_session(cluster, config) as session:
+                namespaces = down_installation(config, cluster.bound(dict(config, kubeconfig=str(session.kubeconfig))), plan)
+            # The installer token is gone before any administrator step.
+            result = down_bootstrap(config, cluster, plan, namespaces, installer_identity.USERNAME)
+        else:
+            result = down(config, cluster, plan)
+        print(json.dumps(result, indent=2))
+        return 0
 
 
 if __name__ == '__main__':

@@ -38,6 +38,12 @@ restart) otherwise turns into 403 answers and crash-looping gateways.
    (releaseInstallerHost), and the 401 check repeated; a failure keeps the
    host admitted and becomes a warning, never a failed up.
 
+./install.sh openshift bridge-sync (#1264) runs only step 2 for an
+installation this workstation recorded, for example after a cluster restart
+changed the node addresses: the installer host is admitted only when up
+would keep it (admitInstallerHost without releaseInstallerHost), so the
+allowlist ends as a successful up leaves it.
+
 status measures the same way (not read-only on the cluster: the temporary
 namespace and its pods are created and deleted as the configured admin; the
 environment file is only read, before and after, and a change meanwhile is
@@ -920,7 +926,7 @@ class Bridge:
         self.nodes = {}
         self.restored = None
 
-    def preflight(self):
+    def preflight(self, with_host=True):
         path, real = self.bridge['envFile'], self.real
         if not os.path.isfile(real):
             raise ValueError('modelBridge.envFile does not exist: ' + path + ' (' + DOCS + ')')
@@ -931,7 +937,7 @@ class Bridge:
         read_env(real)
         if shutil.which('systemctl') is None or not self.host.loaded(self.bridge['service']):
             raise ValueError('modelBridge.service ' + self.bridge['service'] + ' is not a loaded systemd unit on this host')
-        if self.bridge['admitInstallerHost']:
+        if with_host and self.bridge['admitInstallerHost']:
             self.host_address = self.host.public_address(self.bridge['egressEchoURL'])
         return self
 
@@ -1030,16 +1036,18 @@ class Bridge:
         self.nodes = {node: address for node, (address, _) in sorted(results.items())}
         return dict(self.nodes)
 
-    def admit(self, cluster, cluster_uid):
+    def admit(self, cluster, cluster_uid, with_host=True):
         """Measure every node, rewrite the allowlist when it differs, restart,
-        and check 401 from every node."""
+        and check 401 from every node. Without with_host (bridge-sync, #1264)
+        the installer host is not admitted, and an entry up added for it is
+        removed like any other entry this cluster no longer needs."""
         cleanup = []
         with probe_namespace(cluster, self.config, cluster_uid, cleanup) as probe:
             report = {'envFile': self.bridge['envFile'], 'service': self.bridge['service'], 'upstream': self.models,
                       'nodes': self.measure_nodes(cluster, probe)}
-            if self.host_address:
+            if with_host and self.host_address:
                 report['installerHost'] = {'address': host_network(self.host_address), 'admitted': True}
-            report.update(self.apply(cluster, cluster_uid, probe, with_host=True))
+            report.update(self.apply(cluster, cluster_uid, probe, with_host=with_host))
         if cleanup:
             # The allowlist is in place: a namespace left behind does not stop up.
             report['probeCleanup'] = cleanup[0]
@@ -1095,11 +1103,12 @@ class Bridge:
         return report
 
 
-def prepare(config, host=None):
-    """None without modelBridge; otherwise the checked Bridge, before any change."""
+def prepare(config, host=None, with_host=True):
+    """None without modelBridge; otherwise the checked Bridge, before any change.
+    Without with_host (bridge-sync) the host's public address is not looked up."""
     if settings(config) is None:
         return None
-    return Bridge(config, host or Host()).preflight()
+    return Bridge(config, host or Host()).preflight(with_host)
 
 
 def _activation(real):
@@ -1165,7 +1174,8 @@ def status(cluster, config, cluster_uid, host=None):
     report.update(found)
     if found.get('missing'):
         report['problems'].append(DRIFT + ': the allowlist does not admit ' + ', '.join(found['missing'])
-                                  + '; rerun up (modelBridge rewrites ' + VARIABLE + ')')
+                                  + '; run ./install.sh openshift bridge-sync (or rerun up), which rewrites '
+                                  + VARIABLE)
     report['verification'] = {node: code or '000' for node, (_, code) in sorted(results.items())}
     refused, unavailable = classify(report['verification'])
     if refused:
