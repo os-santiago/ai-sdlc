@@ -83,13 +83,17 @@ var flowConsoleColumns = map[string][]string{
 	// Delivery quarantine clears (0064): which quarantined run was cleared
 	// and when. The operator's name and note are never granted.
 	"delivery_quarantine_clears": {"run_id", "cleared_at"},
+	// Intake lane holds (0072): which issue the intake holds, why (the
+	// bounded reason), since when, when it last renewed the hold and when
+	// it released it. The blocking issue is never granted.
+	"intake_lane_holds": {"repository", "issue_number", "reason", "held_since", "observed_at", "released_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -134,6 +138,19 @@ type FlowIntake struct {
 	Issue      int
 	Generation int64
 	ObservedAt time.Time
+}
+
+// FlowIntakeHold is an issue the intake holds without recording it, because
+// another issue's lane of the repository is not terminal (0072).
+type FlowIntakeHold struct {
+	Repository string
+	Issue      int
+	Reason     string
+	HeldSince  time.Time
+	ObservedAt time.Time
+	// ReleasedAt is set once the hold ended (the issue was recorded, or a
+	// complete scan no longer held it).
+	ReleasedAt *time.Time
 }
 
 type FlowAdmission struct {
@@ -309,9 +326,12 @@ type FlowVerdict struct {
 
 // FlowJournal is one consistent read of the timeline surface.
 type FlowJournal struct {
-	ObservedAt          time.Time
-	Truncated           bool
-	Intake              []FlowIntake
+	ObservedAt time.Time
+	Truncated  bool
+	Intake     []FlowIntake
+	// IntakeHolds are the active intake holds (0072), read only when the
+	// console holds their grant.
+	IntakeHolds         []FlowIntakeHold
 	Admissions          []FlowAdmission
 	WorkItems           []FlowWorkItem
 	Executions          []FlowExecution
@@ -422,6 +442,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["delivery_runs"] && readable["delivery_effects"] {
 		r.deliveries(&j, readable["delivery_quarantine_clears"])
 	}
+	if readable["intake_lane_holds"] {
+		r.intakeHolds(&j)
+	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables)
 	if r.err != nil {
 		return FlowJournal{}, ErrFlowJournal
@@ -492,6 +515,27 @@ func (r *flowReader) intake(j *FlowJournal) {
 			return err
 		}
 		j.Intake = append(j.Intake, v)
+		return nil
+	})
+}
+
+// intakeHolds reads the holds still active that a scan renewed inside the
+// window, and the holds released inside it. The window is on observed_at
+// (renewed by every scan that still holds the issue), not on held_since: a
+// held issue has no other row, so a hold that began long ago but still waits
+// stays visible. A released hold is read so the console closes its wait.
+func (r *flowReader) intakeHolds(j *FlowJournal) {
+	r.query(`SELECT repository,issue_number,reason,held_since,observed_at,released_at FROM intake_lane_holds
+ WHERE (released_at IS NULL AND observed_at>=$1) OR released_at>=$1 ORDER BY held_since DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowIntakeHold
+		var released sql.NullTime
+		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.HeldSince, &v.ObservedAt, &released); err != nil {
+			return err
+		}
+		if released.Valid {
+			v.ReleasedAt = &released.Time
+		}
+		j.IntakeHolds = append(j.IntakeHolds, v)
 		return nil
 	})
 }

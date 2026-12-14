@@ -186,6 +186,27 @@ func testReconcileEffect(t *testing.T, kind string) {
 		{"exists-differently", publication.Observation{State: publication.ObservedDifferent}, nil, publicationrecovery.Mismatch, false},
 		{"observation-error", publication.Observation{}, errors.New("forge 502"), publicationrecovery.Unavailable, false},
 	}
+	// Issue #1265: the planned pull request on a base that moved after the
+	// source was read is a known effect. Its receipt is recorded and the
+	// quarantine lifts; the request stays failed. For any other kind the
+	// state is not a valid observation.
+	if kind == "pull-request" {
+		cases = append(cases, struct {
+			name        string
+			observation publication.Observation
+			err         error
+			outcome     string
+			lifted      bool
+		}{"base-moved", publication.Observation{State: publication.ObservedBaseMoved, PullRequest: 1600}, nil, publicationrecovery.BaseMoved, true})
+	} else {
+		cases = append(cases, struct {
+			name        string
+			observation publication.Observation
+			err         error
+			outcome     string
+			lifted      bool
+		}{"base-moved", publication.Observation{State: publication.ObservedBaseMoved}, nil, publicationrecovery.Unavailable, false})
+	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			u := newUncertainPublication(t, kind)
@@ -211,7 +232,7 @@ func testReconcileEffect(t *testing.T, kind string) {
 			}
 			row := u.effect(t, kind)
 			switch c.outcome {
-			case publicationrecovery.Completed:
+			case publicationrecovery.Completed, publicationrecovery.BaseMoved:
 				want := store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: kind, SHA: u.planned.SHA, Observed: true}
 				if kind == "branch" || kind == "pull-request" {
 					want.Branch = u.plan.Branch

@@ -7,8 +7,9 @@ import (
 )
 
 // transportStop is a writer failure with a bounded class for the stop log. It
-// is still ErrPublication: every class leaves the effect uncertain exactly as
-// before. It never carries a response body, URL, credential or candidate text.
+// is still ErrPublication: every class but StopBaseMoved leaves the effect
+// uncertain exactly as before. It never carries a response body, URL,
+// credential or candidate text.
 type transportStop struct{ class string }
 
 func (e transportStop) Error() string { return ErrPublication.Error() }
@@ -19,11 +20,21 @@ func (e transportStop) Unwrap() error { return ErrPublication }
 // forge answered with that HTTP status; "response" means a 201 whose body or
 // headers were refused; "mismatch" means a decoded 201 that is not the planned
 // object; "fence" means current authority was lost after the response.
+//
+// "base-moved" is the one class that names a known effect: a decoded 201
+// for a pull request that is the planned one in every field except its base
+// SHA, which is a valid other commit. The planned head commit (whose only
+// parent is the source) is exactly the head, so the pull request exists as
+// planned, but main moved after the source was read: GitHub reports the
+// current tip of main as the base. CreatePullRequest returns it together
+// with the created pull request, and the caller records the effect as known
+// and stops the publication without merging it (publicationflow).
 const (
 	StopTransport = "transport"
 	StopResponse  = "response"
 	StopMismatch  = "mismatch"
 	StopFence     = "fence"
+	StopBaseMoved = "base-moved"
 )
 
 func statusClass(code int) string {
@@ -51,10 +62,11 @@ func StopClass(err error) string {
 // than Writer (for example a test double) that must report the class the
 // Writer would. It accepts only the classes Writer itself returns: a fixed
 // class, or a "status-" class statusClass produces for some HTTP code. Anything else is ErrPublication
-// without a class. Like every stop, it leaves the effect uncertain.
+// without a class. Like every stop but StopBaseMoved, it leaves the effect
+// uncertain.
 func StopError(class string) error {
 	switch class {
-	case StopTransport, StopResponse, StopMismatch, StopFence, "status-invalid":
+	case StopTransport, StopResponse, StopMismatch, StopFence, StopBaseMoved, "status-invalid":
 		return transportStop{class}
 	}
 	if strings.HasPrefix(class, "status-") {
