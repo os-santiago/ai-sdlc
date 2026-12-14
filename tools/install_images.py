@@ -53,7 +53,10 @@ VERIFY_IMAGE_SECONDS = 180
 VERIFY_MIN_ATTEMPT_SECONDS = 10
 # A signature that cosign found but could not match is a rejection even when a
 # network phrase appears beside it (one fetch failed, another did not match).
-MISMATCH_VERIFY_ERRORS = (b'no matching signatures', b'mismatch', b'none of the expected identities')
+# Only causes count: cosign also puts its "no matching signatures:" prefix in
+# front of a failed signature download, which stays retryable.
+MISMATCH_VERIFY_ERRORS = (b'none of the expected identities', b'mismatch', b'not found in certificate',
+                          b'invalid signature', b'signature verification failed')
 
 
 class SignatureError(ValueError):

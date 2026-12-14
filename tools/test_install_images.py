@@ -503,6 +503,23 @@ class SignatureVerificationTests(unittest.TestCase):
             verifier.verify('worker', DIGEST_B, SHA)
         self.assertEqual((len(calls), slept), (1, []))
 
+    def test_a_download_failure_behind_the_mismatch_prefix_is_retried(self):
+        # cosign reports a failed signature layer download under its
+        # "no matching signatures:" prefix; that is a network failure.
+        calls = []
+
+        def flaky(command, stdout, stderr, **kwargs):
+            calls.append(command)
+            if len(calls) == 1:
+                stderr.write(b'Error: no matching signatures: fetching signatures: Get "https://quay.io/v2/x/blobs/'
+                             b'sha256:ab": read tcp 10.0.0.2:5000->1.2.3.4:443: read: connection reset by peer\n')
+                return subprocess.CompletedProcess(command, 1)
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(images.subprocess, 'run', side_effect=flaky):
+            images.Cosign('cosign', sleep=lambda seconds: None).verify('worker', DIGEST_B, SHA)
+        self.assertEqual(len(calls), 2)
+
     def test_one_image_with_its_retries_stays_within_its_bound(self):
         clock = [1000.0]
         timeouts = []
