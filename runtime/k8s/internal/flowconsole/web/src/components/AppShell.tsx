@@ -109,7 +109,7 @@ export function AppShell({ t, lang, theme, view, onLanguageChange, onThemeChange
           inset={{ default: 'insetMd', xl: 'insetLg' }}
         >
           {CONSOLE_VIEWS.map((name) => (
-            <Tab key={name} eventKey={name} title={<TabTitleText>{t(`view.${name}`)}</TabTitleText>} />
+            <Tab key={name} eventKey={name} tabContentId="main-content" title={<TabTitleText>{t(`view.${name}`)}</TabTitleText>} />
           ))}
         </Tabs>
       </PageSection>

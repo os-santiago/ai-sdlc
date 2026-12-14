@@ -10,20 +10,25 @@ import {
 import { ExclamationCircleIcon } from '@patternfly/react-icons';
 import type { Translate } from '../i18n';
 
-type Props = { t: Translate; children: ReactNode };
+type Props = { t: Translate; resetKey?: unknown; children: ReactNode };
 type State = { failed: boolean };
 
 /**
  * Contains a rendering failure to the current page so an unexpected factory
  * payload never blanks the whole preview. The shell, navigation and the link
- * to the legacy console stay usable; App keys this boundary on the view so
- * navigating elsewhere retries rendering.
+ * to the legacy console stay usable. App keys this boundary on the view so
+ * navigating elsewhere retries rendering, and passes the factory document as
+ * resetKey so the next poll retries too (a wall screen recovers by itself).
  */
 export class ErrorBoundary extends Component<Props, State> {
   state: State = { failed: false };
 
   static getDerivedStateFromError(): State {
     return { failed: true };
+  }
+
+  componentDidUpdate(previous: Props) {
+    if (this.state.failed && previous.resetKey !== this.props.resetKey) this.setState({ failed: false });
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {

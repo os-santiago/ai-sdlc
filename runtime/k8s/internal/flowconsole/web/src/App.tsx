@@ -82,7 +82,7 @@ export default function App() {
       onThemeChange={setTheme}
       onViewChange={selectView}
     >
-      <ErrorBoundary key={view} t={t}>{content()}</ErrorBoundary>
+      <ErrorBoundary key={view} resetKey={doc} t={t}>{content()}</ErrorBoundary>
     </AppShell>
   );
 }

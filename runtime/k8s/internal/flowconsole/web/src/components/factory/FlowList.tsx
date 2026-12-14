@@ -21,6 +21,7 @@ import {
   laneRoute,
   progressBadge,
   progressSummary,
+  stateLabel,
   stationLabel,
   stateOf
 } from '../../utils/factory';
@@ -59,7 +60,7 @@ function progressBar(flow: FactoryFlow, t: Translate) {
 
 function detailText(flow: FactoryFlow, t: Translate): string {
   let what = categoryLabel(flow.category, t);
-  if (flow.outcome === 'in-progress') what = t('fx.at', { station: stationLabel(flow.station, t), state: t(`fx.state.${flow.state || 'queued'}`) });
+  if (flow.outcome === 'in-progress') what = t('fx.at', { station: stationLabel(flow.station, t), state: stateLabel(flow.state, t) });
   else if (flow.outcome === 'failed') what += ` · ${causeLabel(flow.cause, t)}`;
   return what;
 }

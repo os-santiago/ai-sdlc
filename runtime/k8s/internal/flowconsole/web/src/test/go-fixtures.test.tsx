@@ -74,6 +74,14 @@ describe('PatternFly pages with Go-produced factory payloads', () => {
       expect(() => render(doc, Page, true)).not.toThrow();
     }
   });
+
+  it('shows an unknown in-progress state by name, not as a translation key', () => {
+    const doc = load('quarkus-live-factory.json') as any;
+    doc.flows = doc.flows.map((flow: any) => ({ ...flow, outcome: 'in-progress', state: 'state-from-the-future' }));
+    const html = render(doc, FlowsPage);
+    expect(html).toContain('state-from-the-future');
+    expect(html).not.toContain('fx.state.');
+  });
 });
 
 describe('ErrorBoundary', () => {
@@ -88,5 +96,18 @@ describe('ErrorBoundary', () => {
     expect(html).toContain(en('pf.error.title'));
     expect(html).toContain('href="/"');
     spy.mockRestore();
+  });
+
+  it('retries rendering when a new factory document arrives', () => {
+    const first = {};
+    const boundary = new ErrorBoundary({ t: en, resetKey: first, children: null });
+    boundary.state = { failed: true };
+    const setState = vi.fn();
+    boundary.setState = setState as any;
+    boundary.componentDidUpdate({ t: en, resetKey: first, children: null });
+    expect(setState).not.toHaveBeenCalled();
+    (boundary as any).props = { t: en, resetKey: {}, children: null };
+    boundary.componentDidUpdate({ t: en, resetKey: first, children: null });
+    expect(setState).toHaveBeenCalledWith({ failed: false });
   });
 });

@@ -29,6 +29,14 @@ export function stationLabel(station: string, t: Translate): string {
   return STATIONS.includes(station) ? t(`fx.st.${station}`) : station;
 }
 
+/** Translated flow state; a state this build does not know shows as sent. */
+export function stateLabel(state: string | undefined, t: Translate): string {
+  const name = state || 'queued';
+  const key = `fx.state.${name}`;
+  const label = t(key);
+  return label === key ? name : label;
+}
+
 export function blockedSummary(blocked: FactoryBlockedModule[] | undefined, t: Translate): string {
   const names = (blocked || []).map((b) => b.module);
   return names.length ? t('fx.blocked', { n: names.length, m: names.join(', ') }) : '';
