@@ -59,7 +59,7 @@ func verifiedSnapshotStatus(ctx context.Context, db *store.DB, p authority.Polic
 		if _, err := validateSnapshotEvidence(p, config, c, expectedStatus, e); err != nil {
 			return intake.Snapshot{}, ErrAuthority
 		}
-		return intake.Snapshot{}, errSnapshotStale
+		return intake.Snapshot{}, ErrSnapshotStale
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrObservationUnavailable) {
@@ -70,16 +70,24 @@ func verifiedSnapshotStatus(ctx context.Context, db *store.DB, p authority.Polic
 	return validateSnapshotEvidence(p, config, c, expectedStatus, e)
 }
 
-// errSnapshotStale: the signed issue evidence is unchanged, but its intake
+// ErrSnapshotStale: the signed issue evidence is unchanged, but its intake
 // poll watermark or issue observation is older than the evidence window, for
 // example after one incomplete intake scan. A later complete scan can refresh
 // it; until then nothing is authorized.
 // It wraps ErrAuthority, so every caller that refused before still refuses.
-var errSnapshotStale = fmt.Errorf("%w: issue evidence older than the window", ErrAuthority)
+// CandidateSnapshot returns it with the validated stale snapshot, so the
+// verifier can still refuse a changed revision at once.
+var ErrSnapshotStale = fmt.Errorf("%w: issue evidence older than the window", ErrAuthority)
 
 // CandidateSnapshot verifies current issue/admission/plan evidence for the
 // independent verifier. The original signed execution remains bounded by its
 // own expiry; a verification command cannot extend generation authority.
+//
+// Evidence that is only older than its window is validated like fresh
+// evidence: a changed snapshot refuses with ErrAuthority at once, and an
+// unchanged one returns ErrSnapshotStale together with the snapshot, which
+// authorizes nothing and lets the caller finish its own checks before it
+// waits for a complete intake scan.
 func CandidateSnapshot(ctx context.Context, db *store.DB, p authority.Policy, config intake.Config, c Command) (intake.Snapshot, error) {
 	if config.Validate(p.Repository) != nil {
 		return intake.Snapshot{}, ErrAuthority
@@ -89,6 +97,13 @@ func CandidateSnapshot(ctx context.Context, db *store.DB, p authority.Policy, co
 		age = 300
 	}
 	e, err := db.ReadVerificationEvidence(ctx, c.WorkItemID, c.Repository, c.IssueNumber, age)
+	if errors.Is(err, store.ErrEvidenceStale) {
+		observed, err := validateSnapshotEvidence(p, config, c, "running", e)
+		if err != nil {
+			return intake.Snapshot{}, ErrAuthority
+		}
+		return observed, ErrSnapshotStale
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrObservationUnavailable) {
 			return intake.Snapshot{}, err

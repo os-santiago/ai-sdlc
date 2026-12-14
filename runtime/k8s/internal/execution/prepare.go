@@ -154,7 +154,7 @@ func preparationProofStatus(ctx context.Context, db *store.DB, load PreparationL
 	// checks: any of them that refuses names its own step at once, and stale
 	// is returned only when every other check passed.
 	var stale error
-	if errors.Is(err, errSnapshotStale) {
+	if errors.Is(err, ErrSnapshotStale) {
 		stale, snapshot, err = staleEvidence{wait: staleEvidenceWait(in.Intake.PollSeconds)}, intake.Snapshot{}, nil
 	}
 	if err != nil {

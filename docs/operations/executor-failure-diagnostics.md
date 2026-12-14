@@ -514,23 +514,29 @@ scan (`intake scan incomplete at <step>; cursor retained`, see
 [intake backoff](intake-backoff.md): a GitHub error, rate limit,
 an issue that changed while it was read, or the 90-second scan bound) keeps
 the previous watermark. The next scan starts after a backoff of 2^failures ×
-30 seconds (60 seconds after one failure, whatever `pollSeconds` is; a
-GitHub `Retry-After` can make it longer), and the watermark is recorded only
-when that scan completes. With the installed 30-second poll interval the
+30 seconds (a GitHub `Retry-After` can make it longer), except after a
+transient failure (a GitHub `5xx` or a request that did not complete), which
+is retried after at most one poll interval. The watermark is recorded only
+when a scan completes. With the installed 30-second poll interval the
 60-second window can end before then, even though nothing about the issue
 changed. Battery 29 lost a 16-call attempt to this at the publication check
-(issue 187).
+(issue 187), and on the beta OpenShift cluster two `snapshot-issue-status-5xx`
+scans in a row (then retried after 1 and 2 minutes) stopped a generation as
+`execution-authority-snapshot-stale` and a verification as
+`candidate-import-fence`.
 
 ### Bounded wait for stale evidence
 
 On `snapshot-stale` the authorization is checked again instead of refusing at
-once. The bound of one wait is `max(pollSeconds, 60 s) + 30 s`, at most
-2 minutes: 90 seconds with the installed configuration. It is sized for one
-missed scan: the 60-second retry plus up to 30 seconds for that scan to
-complete. It does not cover more: a slower retry scan, a second failure
-(120-second backoff), a longer `Retry-After`, or with `pollSeconds` above 90
-the 2-minute cap, can end the wait before a complete scan, and the stop is
-then `snapshot-stale`.
+once. The bound of one wait is `2 × pollSeconds + 90 s`, at most 5 minutes:
+150 seconds with the installed configuration (`intake.EvidenceRefreshWait`).
+Intake retries a transient GitHub failure after at most one poll interval, so
+the bound covers the next scan failing as well and the one after it
+completing within its 90-second scan bound; with short scans it covers
+about four failed scans in a row. It does not cover more: a longer outage, a
+DNS failure or a rate limit (both keep the exponential backoff), a longer
+`Retry-After`, or with `pollSeconds` above 105 the 5-minute cap, can end the
+wait before a complete scan, and the stop is then `snapshot-stale`.
 
 | Where | Checks every | Also ends | Stop when the wait ends |
 |---|---|---|---|
@@ -561,13 +567,13 @@ database reservation and claim between the check and the provider call take
 part of the 5-second margin.
 
 Each wait starts at its own first stale refusal, so on one call the waits can
-add up: at most 90 s each at reservation, dispatch and publication, 270 s in
-all with the installed configuration, still inside the call's mailbox window
-(the reservation and dispatch waits end at least 50 s and 35 s before their
-deadlines, the publication wait 10 s before the mailbox expires). The
-generation loop can wait another 90 s per stale period between calls. All
-waits spend the run's own time budget; none extends the claim, scope, call or
-mailbox deadline.
+add up: at most 150 s each at reservation, dispatch and publication with the
+installed configuration, always inside the call's mailbox window (the
+reservation and dispatch waits end at least 50 s and 35 s before their
+deadlines, the publication wait 10 s before the mailbox expires, whichever
+comes first). The generation loop can wait another 150 s per stale period
+between calls. All waits spend the run's own time budget; none extends the
+claim, scope, call or mailbox deadline.
 
 Every repeated check is a complete authorization. A stale result still runs
 every other check (`reload`, `record`, `claim-read`, `prepared`, `binding`),
@@ -580,6 +586,36 @@ unchanged.
 `model-policy` and so on) also refuse at once, as before. Before the stale
 step existed, stale evidence was reported as `snapshot` by the broker and as
 `execution-authority` by the generation loop.
+
+### Verification and stale evidence
+
+The verifier repeats its current proof (the signed request, the candidate, the
+issue evidence and the installed policy) before every effect: before each
+create, before each import, around collecting results and before it records
+the outcome (its fence). When the only fault is stale issue evidence, the
+fence waits the same way: it checks the complete proof again every 3 seconds
+until the evidence is fresh, the same bound (`2 × pollSeconds + 90 s`, at most
+5 minutes) ends, the verification claim has 15 seconds left, or the
+verification's own deadline ends, whichever comes first. The wait never renews
+the claim, so it is in practice at most about 165 seconds (the claim lasts
+180 seconds). While it waits nothing is created, imported, collected or
+recorded. Before an import the claim is renewed again after the fence, as
+before the import itself. If the evidence is still stale when the wait ends,
+the fence stops as before at its own step (for example
+`candidate-import-fence`).
+
+The verifier reads stale evidence like the worker does: a changed snapshot
+(another issue revision, a withdrawn admission or plan, other criteria, work
+that is no longer running) and every other refusal (policy, receipt, recipe,
+claim) still stop at once, also during a wait. Stale evidence is unavailable
+evidence, never a rejection: a queued verification or review whose proof is
+only stale is observed again on the next poll (`observation-unavailable`)
+instead of being rejected, and a verification-failure repair handoff stays
+pending instead of ending as `stale`.
+
+The independent review, publication and merge stages do not wait yet: stale
+evidence still stops their in-flight checks at once (review as `uncertain`,
+publication at the proof step `verification`, merge at its published proof).
 
 ### Manifest step
 
@@ -1002,7 +1038,7 @@ step, for example `candidate-import-transfer-timeout`:
 
 | Step | Meaning |
 |---|---|
-| `import-renew`, `import-fence` | The claim renewal or the authority fence before an import failed |
+| `import-renew`, `import-fence` | The claim renewal or the authority fence before an import failed. A fence whose only fault is stale issue evidence first waits for a complete intake scan (see [verification and stale evidence](#verification-and-stale-evidence)) |
 | `unimported-success` | The pod succeeded before its source was imported |
 | `observe-request`, `observe-permission`, `observe-status` | Reading the pod failed, was denied, or returned another status |
 | `observe-template`, `observe-phase`, `observe-container`, `observe-progress` | The pod differs from its template, failed, has a refused container state, or ended without a completed tests container |

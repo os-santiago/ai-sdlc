@@ -296,8 +296,15 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			stopVerification(stopCtx, db, claim, reason, refused)
 		}
 	}()
+	// The fence waits, within the bound of awaitFreshProof, only while the
+	// sole refusal is stale issue evidence (an intake scan that did not
+	// complete, for example on a GitHub 5xx); it acts on nothing meanwhile.
+	// Any other refusal, a changed proof or a lost claim stops at once.
 	fence := func() error {
-		current, _, _, e := CurrentProof(ctx, db, load, id)
+		current, e := awaitFreshProof(ctx, func() time.Time { return claim.Until }, func() (verification.Command, error) {
+			current, _, _, e := CurrentProof(ctx, db, load, id)
+			return current, e
+		})
 		if e != nil || current != c || db.CheckVerificationClaim(ctx, claim) != nil {
 			return verification.ErrVerification
 		}
@@ -488,13 +495,20 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 				case status.Ready && !imported[kind]:
 					// Each run imports as soon as it is ready: its runner
 					// waits for the marker only a bounded time.
-					// Renew first so the claim covers this whole import.
+					// Renew first so the claim covers this whole import,
+					// and again after the fence: a fence that waited for
+					// fresh evidence used part of the claim (it never
+					// renews it), and the renewal repeats the fence.
 					if renew() != nil {
 						stage += "-import-renew"
 						return proof, ControllerError{stage}
 					}
 					if fence() != nil {
 						stage += "-import-fence"
+						return proof, ControllerError{stage}
+					}
+					if renew() != nil {
+						stage += "-import-renew"
 						return proof, ControllerError{stage}
 					}
 					if e := testRuns[kind].Import(ctx, pods[kind]); e != nil {
