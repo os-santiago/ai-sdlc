@@ -52,6 +52,10 @@ describe('factory formatting helpers', () => {
     }, en);
     expect(tiles.map((tile) => tile.value)).toEqual(['1.5 / day', '50%', '1 h 59 min', '1 min 50 s']);
     expect(tiles[0].note).toBe('3 production-verified in 2 days');
+    const single = doraTiles({ windowDays: 1, deployments: 1, deploymentFrequency: 1 } as any, en);
+    expect(single[0].note).toBe('1 production-verified in 1 day');
+    const oneInTwo = doraTiles({ windowDays: 2, deployments: 1, deploymentFrequency: 0.5 } as any, en);
+    expect(oneInTwo[0].note).toBe('1 production-verified in 2 days');
     expect(tiles[1].note).toBe('3 failed of 6 production changes · 1 in progress');
   });
 });
