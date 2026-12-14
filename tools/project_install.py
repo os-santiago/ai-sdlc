@@ -129,6 +129,11 @@ def delivery_scope(manifest, environment, registry=None):
 # project pomProbes: the paths a glob must match to cover pom.xml at every depth.
 POM_PROBES = ('pom.xml', 'mod/pom.xml', 'a/pom.xml', '_/pom.xml')
 
+# project validGlob's character set. fnmatch also understands [classes],
+# which the manifest dialect refuses and which could match every probe
+# without covering every directory ([amp_]*/** misses src/pom.xml).
+_MANIFEST_GLOB = re.compile(r'[A-Za-z0-9._@+/*?-]+')
+
 
 def poms_protected(manifest):
     """project.Manifest.ProtectsPOMs: the manifest's verification guards every
@@ -148,7 +153,9 @@ def poms_protected(manifest):
     dependencies = verification.get('dependencies')
     if isinstance(dependencies, dict):
         globs += [g for g in (dependencies.get('keyGlobs') or []) if isinstance(g, str)]
-    return any(all(dependency_cache_install.match_glob(g, probe) for probe in POM_PROBES) for g in globs)
+    return any(_MANIFEST_GLOB.fullmatch(g)
+               and all(dependency_cache_install.match_glob(g, probe) for probe in POM_PROBES)
+               for g in globs)
 
 
 # The Kubernetes default service node port range (project.MinDeliveryNodePort

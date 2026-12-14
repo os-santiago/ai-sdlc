@@ -65,6 +65,9 @@ class DeliveryScopeTests(unittest.TestCase):
             # A first segment matching pom.xml and mod, but not every directory.
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['*o*/**'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['??*/**'], dependencies=None)),
+            # Outside the manifest glob dialect: fnmatch classes are not trusted.
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['[amp_]*/**'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['[!.]*/**'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['.mvn/**', 'mvnw'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=[],
                                              dependencies={'cachePath': '/deps', 'keyGlobs': ['package-lock.json']})),
