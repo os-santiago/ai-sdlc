@@ -32,7 +32,7 @@ func holdLines(result intake.ScanResult) []string {
 		}
 	}
 	if result.LaneCheckUnavailable > 0 {
-		lines = append(lines, fmt.Sprintf("intake repository lane check unavailable; recorded %d issue transitions without it", result.LaneCheckUnavailable))
+		lines = append(lines, fmt.Sprintf("warning: intake repository lane check unavailable, one lane per repository not enforced; recorded %d issue transitions without it", result.LaneCheckUnavailable))
 	}
 	return lines
 }
@@ -121,6 +121,7 @@ func main() {
 			for _, line := range holdLines(result) {
 				log.Print(line)
 			}
+			metrics.IntakeLaneCheckUnavailable(result.LaneCheckUnavailable)
 			if err != nil {
 				failing = true
 				log.Print(scanIncompleteLine(err))

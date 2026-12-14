@@ -264,6 +264,12 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 				} else if len(result.Holds) > 0 {
 					return result, scanFailure("lane-holds", err)
 				}
+			} else {
+				// With concurrent lanes nothing is held: holds left from
+				// before the option was set are released, and Held stays 0
+				// so the gauge does not keep a stale count. A release that
+				// cannot be written (no lane grants) changes nothing.
+				_ = store.ReleaseRepositoryHolds(ctx, p.DB, p.Config.Repository)
 			}
 			return result, nil
 		}
@@ -480,7 +486,7 @@ func (p Poller) laneBlocker(ctx context.Context, tx *sql.Tx, snapshot Snapshot) 
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT intake_lane_check`); err != nil {
 		return 0, false, err
 	}
-	blocker, err := store.RepositoryLaneBlocker(ctx, tx, store.LaneQuery{Repository: snapshot.Repository, Issue: snapshot.Issue.Number, AuthorityRevision: snapshot.AuthorityRevision, ConfigDigest: snapshot.ConfigDigest})
+	blocker, err := store.RepositoryLaneBlocker(ctx, tx, store.LaneQuery{Repository: snapshot.Repository, Issue: snapshot.Issue.Number, AuthorityRevision: snapshot.AuthorityRevision})
 	if err != nil {
 		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT intake_lane_check`); rollbackErr != nil {
 			return 0, false, rollbackErr

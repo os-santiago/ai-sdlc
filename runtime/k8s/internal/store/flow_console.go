@@ -516,8 +516,10 @@ func (r *flowReader) intake(j *FlowJournal) {
 	})
 }
 
-// intakeHolds reads the holds still active, whenever they began: a held
-// issue has no other row, so an old hold must not fall out of the window.
+// intakeHolds reads the holds still active that a scan renewed inside the
+// window. The window is on observed_at (renewed by every scan that still
+// holds the issue), not on held_since: a held issue has no other row, so a
+// hold that began long ago but still waits stays visible.
 func (r *flowReader) intakeHolds(j *FlowJournal) {
 	r.query(`SELECT repository,issue_number,reason,held_since,observed_at FROM intake_lane_holds WHERE released_at IS NULL AND observed_at>=$1 ORDER BY held_since DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowIntakeHold

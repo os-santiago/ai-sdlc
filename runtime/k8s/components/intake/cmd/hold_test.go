@@ -13,7 +13,7 @@ func TestHoldLinesNameNewHoldsOnly(t *testing.T) {
 	lines := holdLines(intake.ScanResult{Holds: []intake.Hold{{Issue: 65, Blocker: 64, Fresh: true}, {Issue: 66, Blocker: 64}}, LaneCheckUnavailable: 1})
 	want := []string{
 		"intake held issue #65: repository-busy (lane of issue #64 is not terminal)",
-		"intake repository lane check unavailable; recorded 1 issue transitions without it",
+		"warning: intake repository lane check unavailable, one lane per repository not enforced; recorded 1 issue transitions without it",
 	}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("hold lines %q", lines)

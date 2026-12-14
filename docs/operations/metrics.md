@@ -56,6 +56,7 @@ credentials or error text.
 | `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, `merged-outside` the controller, or `refusal-denied` (a required-check-failed stop the journal refused to record) |
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
 | `ai_sdlc_intake_held` | gauge | `reason` | Eligible issues the intake holds after its latest complete scan (see below) |
+| `ai_sdlc_intake_lane_check_unavailable_total` | counter | none | Eligible revisions the intake recorded without the repository lane check because it could not run (see below) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
 
 ### Queue depth
@@ -291,10 +292,21 @@ issue's lane of the same repository is not terminal
 `repository-busy`. It is set after each complete scan, so an incomplete scan
 keeps the previous value. A hold is expected while the earlier lane runs; a
 hold that lasts much longer than a delivery usually means the blocking lane
-waits for a person (a quarantine, a pull request closed by hand, an approval):
+is quarantined and waits for reconciliation or a person (every other busy
+condition ends within at most an hour):
 
 ```promql
 min_over_time(ai_sdlc_intake_held{reason="repository-busy"}[2h]) >= 1
+```
+
+`ai_sdlc_intake_lane_check_unavailable_total` counts eligible revisions the
+intake recorded without the lane check because it could not run (no lane
+grants before role provisioning ran again, or the query failed). The check
+fails open, so one lane per repository is not enforced for those revisions;
+the intake also logs a warning. Any increase needs attention:
+
+```promql
+increase(ai_sdlc_intake_lane_check_unavailable_total[1h]) > 0
 ```
 
 ### Receiver rejections
@@ -353,6 +365,7 @@ Expected series per component:
 | `ai_sdlc_already_satisfied_reviews_total` | 3 | Fewer than 3 (verifier only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
 | `ai_sdlc_intake_held` | 1 | 1 (intake only) |
+| `ai_sdlc_intake_lane_check_unavailable_total` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A

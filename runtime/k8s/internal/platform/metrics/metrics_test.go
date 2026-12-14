@@ -366,3 +366,13 @@ func TestIntakeHeldRecordsOnlyItsClosedReason(t *testing.T) {
 		t.Fatal("unknown hold reason recorded")
 	}
 }
+
+func TestIntakeLaneCheckUnavailableCountsFailOpenRecords(t *testing.T) {
+	before, _ := Default.Sample("ai_sdlc_intake_lane_check_unavailable_total")
+	IntakeLaneCheckUnavailable(2)
+	IntakeLaneCheckUnavailable(0)
+	IntakeLaneCheckUnavailable(-3)
+	if v, ok := Default.Sample("ai_sdlc_intake_lane_check_unavailable_total"); !ok || v != before+2 {
+		t.Fatal("fail-open lane checks not counted", v, ok)
+	}
+}

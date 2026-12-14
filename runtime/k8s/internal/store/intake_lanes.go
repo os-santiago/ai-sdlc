@@ -9,15 +9,49 @@ import (
 	"time"
 )
 
-// LaneSettle is how long a lane of a repository keeps it busy after its last
-// recorded activity when nothing of it is pending (docs/operations/
-// repository-lanes.md). The stages hand work to each other through separate
-// controllers, so between one stage's verdict and the next stage's request
-// there is a short moment with nothing pending; the settle window covers it.
-// It is longer than the intake scan bound (90 s), so a merge that lands
+// LaneSettle is how long a lane that stopped keeps its repository busy after
+// its last recorded activity (docs/operations/repository-lanes.md). Most
+// stage stops leave the work item running, so a stopped lane is one with
+// nothing pending, nothing waiting for its next stage and no pull request
+// awaiting its merge; the settle window covers a hand-off the check cannot
+// see. It is longer than the intake scan bound (90 s), so a merge that lands
 // after a scan read main still keeps the repository busy when that scan
 // checks the lane.
 const LaneSettle = 5 * time.Minute
+
+// OutboxRetryHorizon bounds one signed hand-off between components: the relay
+// delivers a command at most eight times within its 20-minute lifetime
+// (delivery.retryDelays, about 19 minutes of waits), then marks it exhausted.
+const OutboxRetryHorizon = 20 * time.Minute
+
+// LanePlanningHorizon bounds how long an eligible revision that planning has
+// not processed keeps its repository busy: two signed hand-offs (intake to
+// admission, admission to the orchestrator), each within OutboxRetryHorizon.
+// Past it, a revision whose admission or planning never completed (the
+// orchestrator's effect keeps failing, or planning refuses under the
+// autonomy mode) no longer holds the repository.
+const LanePlanningHorizon = 2 * OutboxRetryHorizon
+
+// LaneMaxIdle bounds how long a live lane that waits for its next stage, or
+// whose published pull request awaits the merge loop, keeps its repository
+// busy after its last activity. It covers a whole signed hand-off
+// (OutboxRetryHorizon, for example execute-work while a worker restarts) and
+// the merge loop's retry waits (MergeRetryWaits), so a slow hand-off is not
+// mistaken for a stop; past it, a lane that will never move again (a pull
+// request closed by hand, or one the merge loop no longer selects after an
+// upgrade changed the recipe or profile) frees the repository.
+const LaneMaxIdle = 30 * time.Minute
+
+// LaneDeliveryMax bounds how long a delivery run that is queued or working
+// (building, releasing, deploying or verifying production, including its
+// soak) keeps its repository busy after its last update.
+const LaneDeliveryMax = time.Hour
+
+// LaneHistory limits the work items the check looks at to those with a
+// change or an execution within it, so the check does not grow with every
+// work item the repository ever had. Every branch about a live work item is
+// already bounded by a shorter limit.
+const LaneHistory = 24 * time.Hour
 
 // LaneHoldReason is the bounded reason of a hold, in logs, the flow console
 // and metrics.
@@ -29,13 +63,12 @@ type LaneQuery struct {
 	Repository        string
 	Issue             int
 	AuthorityRevision string
-	ConfigDigest      string
 }
 
 var laneRepository = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 
 func (q LaneQuery) valid() bool {
-	return laneRepository.MatchString(q.Repository) && q.Issue >= 1 && q.Issue <= 2147483647 && modelDigest.MatchString(q.AuthorityRevision) && modelDigest.MatchString(q.ConfigDigest)
+	return laneRepository.MatchString(q.Repository) && q.Issue >= 1 && q.Issue <= 2147483647 && modelDigest.MatchString(q.AuthorityRevision)
 }
 
 // ErrLaneCheck is the single error of the lane check: driver errors and SQL
@@ -43,84 +76,131 @@ func (q LaneQuery) valid() bool {
 var ErrLaneCheck = errors.New("repository lane check unavailable")
 
 // laneBlockerQuery returns the lowest other issue of the repository whose
-// lane is not terminal, or NULL. A lane is not terminal while any of these
-// holds:
+// lane is not terminal, or NULL. Every branch is bounded either by a
+// terminal fact or by a time limit, so a signal the check misses degrades to
+// concurrent lanes (as before #1267), never to a repository held forever. A
+// lane is not terminal while any of these holds:
 //
-//   - its newest intake revision is eligible under the current authority and
-//     configuration, and planning has not processed it yet (admission and
-//     planning are pending), unless admission already decided against it or
-//     its signed delivery is exhausted;
-//   - a delivery run of the issue has not finished (merged, delivery still
-//     running or awaiting an approval);
-//   - one of its work items merged within the settle window;
-//   - one of its unmerged work items has an uncertain publication or merge
-//     effect (begun, neither acknowledged nor known unsent): a quarantine
-//     holds the repository until it is resolved, whatever the work item's
-//     status;
-//   - one of its live (ready or running) unmerged work items has a pending
-//     request at any stage (queued and unexpired, or claimed, including a
-//     lapsed claim awaiting recovery), a published pull request the merge
-//     loop may still merge under the current authority, or any activity
-//     within the settle window. Activity is the latest of the work item's
-//     update, each generation's last change (a stop records it), each
-//     request's creation, the claim lease of a verification, review,
-//     publication or merge (a short lease renewed while the stage works, so
-//     its end follows the verdict by at most one lease), the publication
-//     and the merge. A generation's claim is not activity: it is sized to
-//     the whole generation and outlives a stop.
+//   - planning: its newest intake revision is eligible under the current
+//     authority (under any intake configuration of the repository) and
+//     planning has not processed it, for at most LanePlanningHorizon since it
+//     was recorded, unless admission decided against it or the signed
+//     delivery to admission or from admission to planning is exhausted;
+//   - delivering: a delivery run of the issue is queued or claimed (building,
+//     releasing, deploying or verifying production) and changed within
+//     LaneDeliveryMax; a run awaiting an approval does not hold;
+//   - merged: one of its work items merged within LaneSettle;
+//   - quarantined: one of its unmerged work items has an uncertain
+//     publication or merge effect (begun, neither acknowledged nor known
+//     unsent), whatever the work item's status, until reconciliation
+//     resolves it or the issue is withdrawn (its newest intake revision is
+//     ineligible);
+//   - pending: one of its live (ready or running) unmerged work items has a
+//     pending stage request: queued and unexpired, a claimed generation
+//     until its command expired, or another claimed stage request whose
+//     lease lapsed less than LaneMaxIdle ago;
+//   - waiting: one of those work items waits for its next stage (no
+//     generation yet, a captured candidate without a verification, a passed
+//     verification without a review, a passed review without a
+//     publication), or has a published pull request the merge loop may
+//     still select (the merge selection's predicates the intake can read:
+//     running work item, current authority, passed review with complete
+//     cleanup, no merge, no terminal merge stop, fewer than MergeAttempts),
+//     with activity within LaneMaxIdle;
+//   - settling: one of those work items had activity within LaneSettle (a
+//     lane that stopped).
 //
-// A withdrawn or superseded work item (blocked or failed) is terminal except
-// for an uncertain effect or a running delivery, because no stage selects
-// it any more.
-var laneBlockerQuery = `WITH items AS (
+// Activity is the latest of the work item's update, each generation's last
+// change, each request's creation, the lease of a verification, review,
+// publication or merge (renewed while the stage works), the publication and
+// the merge. A generation's claim is not activity: it is sized to the whole
+// generation and outlives a stop.
+var laneBlockerQuery = `WITH lv AS MATERIALIZED (
  SELECT w.uuid, w.status, w.updated_at, i.value::int AS issue
  FROM work_items w JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
- WHERE p.repository=$1
+ WHERE p.repository=$1 AND w.status IN ('ready','running')
+  AND (w.updated_at>clock_timestamp()-$8::bigint*interval '1 second'
+   OR EXISTS(SELECT 1 FROM execution_requests e WHERE e.work_item_uuid=w.uuid AND (e.updated_at>clock_timestamp()-$8::bigint*interval '1 second' OR e.expires_at>clock_timestamp()-$8::bigint*interval '1 second')))
+), ex AS MATERIALIZED (
+ SELECT e.id, e.work_item_uuid AS work, e.state, e.expires_at, e.updated_at, e.authority_revision,
+  EXISTS(SELECT 1 FROM execution_candidates c WHERE c.request_id=e.id) AS captured
+ FROM execution_requests e WHERE e.work_item_uuid IN (SELECT uuid FROM lv WHERE issue<>$2)
+), ver AS MATERIALIZED (
+ SELECT v.id, v.candidate_id, x.work, v.state, v.expires_at, v.claim_until, v.created_at FROM verification_requests v JOIN ex x ON x.id=v.candidate_id
+), rev AS MATERIALIZED (
+ SELECT r.id, r.verification_id, x.work, r.state, r.cleanup_state, r.expires_at, r.claim_until, r.created_at FROM review_runs r JOIN ex x ON x.id=r.candidate_id
+), pub AS MATERIALIZED (
+ SELECT p.id, p.review_id, x.work, x.authority_revision, p.state, p.expires_at, p.claim_until, p.created_at, d.published_at
+ FROM publication_requests p JOIN ex x ON x.id=p.candidate_id LEFT JOIN published_records d ON d.publication_id=p.id
+), mrg AS MATERIALIZED (
+ SELECT m.id, m.publication_id, u.work, m.state, m.reason, m.expires_at, m.claim_until, m.created_at, m.merged_at,
+  EXISTS(SELECT 1 FROM merge_effects f WHERE f.request_id=m.id AND f.completed_at IS NOT NULL) AS effect_done
+ FROM merge_requests m JOIN pub u ON u.id=m.publication_id
 ), live AS (
- SELECT x.issue, x.status, x.updated_at,
-  EXISTS(SELECT 1 FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id JOIN merge_requests m ON m.publication_id=p.id
-   WHERE e.work_item_uuid=x.uuid AND (m.state='merged' OR EXISTS(SELECT 1 FROM merge_effects f WHERE f.request_id=m.id AND f.completed_at IS NOT NULL))) AS merged,
-  EXISTS(SELECT 1 FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id JOIN merge_requests m ON m.publication_id=p.id
-   WHERE e.work_item_uuid=x.uuid AND (m.merged_at>clock_timestamp()-$5::bigint*interval '1 second'
-    OR EXISTS(SELECT 1 FROM merge_effects f WHERE f.request_id=m.id AND f.completed_at>clock_timestamp()-$5::bigint*interval '1 second'))) AS recently_merged,
-  EXISTS(SELECT 1 FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id
-   WHERE e.work_item_uuid=x.uuid AND (
-    EXISTS(SELECT 1 FROM publication_effects f WHERE f.request_id=p.id AND f.completed_at IS NULL AND f.not_sent_at IS NULL)
-    OR EXISTS(SELECT 1 FROM merge_requests m JOIN merge_effects f ON f.request_id=m.id WHERE m.publication_id=p.id AND f.completed_at IS NULL AND f.not_sent_at IS NULL))) AS uncertain,
-  EXISTS(SELECT 1 FROM execution_requests e WHERE e.work_item_uuid=x.uuid AND (e.state='claimed' OR (e.state='queued' AND e.expires_at>clock_timestamp())))
-  OR EXISTS(SELECT 1 FROM execution_requests e JOIN verification_requests v ON v.candidate_id=e.id WHERE e.work_item_uuid=x.uuid AND (v.state='claimed' OR (v.state='queued' AND v.expires_at>clock_timestamp())))
-  OR EXISTS(SELECT 1 FROM execution_requests e JOIN review_runs r ON r.candidate_id=e.id WHERE e.work_item_uuid=x.uuid AND (r.state='claimed' OR (r.state='queued' AND r.expires_at>clock_timestamp())))
-  OR EXISTS(SELECT 1 FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id WHERE e.work_item_uuid=x.uuid AND (p.state='claimed' OR (p.state='queued' AND p.expires_at>clock_timestamp())))
-  OR EXISTS(SELECT 1 FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id JOIN merge_requests m ON m.publication_id=p.id WHERE e.work_item_uuid=x.uuid AND (m.state='claimed' OR (m.state='queued' AND m.expires_at>clock_timestamp()))) AS pending,
-  EXISTS(SELECT 1 FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id JOIN published_records d ON d.publication_id=p.id
-   WHERE e.work_item_uuid=x.uuid AND e.authority_revision=$3 AND p.state='published'
-    AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=p.id AND (m.state='merged' OR (m.state='failed' AND m.reason<>'` + MergeNotSent + `')))
-    AND (SELECT count(*) FROM merge_requests m WHERE m.publication_id=p.id)<` + strconv.Itoa(MergeAttempts) + `) AS awaiting_merge,
-  GREATEST(x.updated_at,
-   (SELECT max(e.updated_at) FROM execution_requests e WHERE e.work_item_uuid=x.uuid),
-   (SELECT max(GREATEST(v.created_at,v.claim_until)) FROM execution_requests e JOIN verification_requests v ON v.candidate_id=e.id WHERE e.work_item_uuid=x.uuid),
-   (SELECT max(GREATEST(r.created_at,r.claim_until)) FROM execution_requests e JOIN review_runs r ON r.candidate_id=e.id WHERE e.work_item_uuid=x.uuid),
-   (SELECT max(GREATEST(p.created_at,p.claim_until,d.published_at)) FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id LEFT JOIN published_records d ON d.publication_id=p.id WHERE e.work_item_uuid=x.uuid),
-   (SELECT max(GREATEST(m.created_at,m.claim_until,m.merged_at)) FROM execution_requests e JOIN publication_requests p ON p.candidate_id=e.id JOIN merge_requests m ON m.publication_id=p.id WHERE e.work_item_uuid=x.uuid)
+ SELECT l.issue, l.status,
+  EXISTS(SELECT 1 FROM mrg m WHERE m.work=l.uuid AND (m.state='merged' OR m.effect_done)) AS merged,
+  EXISTS(SELECT 1 FROM ex x WHERE x.work=l.uuid AND ((x.state='queued' AND x.expires_at>clock_timestamp()) OR (x.state='claimed' AND x.expires_at>clock_timestamp()-$4::bigint*interval '1 second')))
+  OR EXISTS(SELECT 1 FROM ver v WHERE v.work=l.uuid AND ((v.state='queued' AND v.expires_at>clock_timestamp()) OR (v.state='claimed' AND v.claim_until>clock_timestamp()-$5::bigint*interval '1 second')))
+  OR EXISTS(SELECT 1 FROM rev r WHERE r.work=l.uuid AND ((r.state='queued' AND r.expires_at>clock_timestamp()) OR (r.state='claimed' AND r.claim_until>clock_timestamp()-$5::bigint*interval '1 second')))
+  OR EXISTS(SELECT 1 FROM pub p WHERE p.work=l.uuid AND ((p.state='queued' AND p.expires_at>clock_timestamp()) OR (p.state='claimed' AND p.claim_until>clock_timestamp()-$5::bigint*interval '1 second')))
+  OR EXISTS(SELECT 1 FROM mrg m WHERE m.work=l.uuid AND ((m.state='queued' AND m.expires_at>clock_timestamp()) OR (m.state='claimed' AND m.claim_until>clock_timestamp()-$5::bigint*interval '1 second'))) AS pending,
+  NOT EXISTS(SELECT 1 FROM ex x WHERE x.work=l.uuid)
+  OR EXISTS(SELECT 1 FROM ex x WHERE x.work=l.uuid AND x.captured AND NOT EXISTS(SELECT 1 FROM ver v WHERE v.candidate_id=x.id))
+  OR EXISTS(SELECT 1 FROM ver v WHERE v.work=l.uuid AND v.state='passed' AND NOT EXISTS(SELECT 1 FROM rev r WHERE r.verification_id=v.id))
+  OR EXISTS(SELECT 1 FROM rev r WHERE r.work=l.uuid AND r.state='passed' AND NOT EXISTS(SELECT 1 FROM pub p WHERE p.review_id=r.id)) AS waiting,
+  l.status='running' AND EXISTS(SELECT 1 FROM pub p JOIN rev r ON r.id=p.review_id
+   WHERE p.work=l.uuid AND p.state='published' AND p.published_at IS NOT NULL AND p.authority_revision=$3 AND r.state='passed' AND r.cleanup_state='complete'
+    AND NOT EXISTS(SELECT 1 FROM mrg m WHERE m.publication_id=p.id AND (m.state='merged' OR (m.state='failed' AND m.reason<>'` + MergeNotSent + `')))
+    AND (SELECT count(*) FROM mrg m WHERE m.publication_id=p.id)<` + strconv.Itoa(MergeAttempts) + `) AS awaiting_merge,
+  GREATEST(l.updated_at,
+   (SELECT max(x.updated_at) FROM ex x WHERE x.work=l.uuid),
+   (SELECT max(GREATEST(v.created_at,v.claim_until)) FROM ver v WHERE v.work=l.uuid),
+   (SELECT max(GREATEST(r.created_at,r.claim_until)) FROM rev r WHERE r.work=l.uuid),
+   (SELECT max(GREATEST(p.created_at,p.claim_until,p.published_at)) FROM pub p WHERE p.work=l.uuid),
+   (SELECT max(GREATEST(m.created_at,m.claim_until,m.merged_at)) FROM mrg m WHERE m.work=l.uuid)
   ) AS last_activity
- FROM items x WHERE x.issue<>$2
+ FROM lv l WHERE l.issue<>$2
+), heads AS MATERIALIZED (
+ SELECT h.issue_number, h.generation, r.revision, r.event_id, r.payload
+ FROM intake_heads h
+ JOIN intake_revisions r ON r.repository=h.repository AND r.issue_number=h.issue_number AND r.generation=h.generation
+ LEFT JOIN planning_heads ph ON ph.repository=h.repository AND ph.issue_number=h.issue_number
+ WHERE h.repository=$1 AND h.issue_number<>$2 AND h.generation>0 AND COALESCE(ph.generation,0)<h.generation
+  AND r.observed_at>clock_timestamp()-$6::bigint*interval '1 second'
+), item_issues AS (
+ SELECT w.uuid, i.value::int AS issue FROM work_items w JOIN plans p ON p.id=w.plan_id
+ CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
+ WHERE p.repository=$1 AND i.value::int<>$2
+), item_merged AS (
+ SELECT DISTINCT t.uuid FROM item_issues t JOIN execution_requests e ON e.work_item_uuid=t.uuid JOIN publication_requests p ON p.candidate_id=e.id JOIN merge_requests m ON m.publication_id=p.id
+ WHERE (m.state='merged' OR EXISTS(SELECT 1 FROM merge_effects f WHERE f.request_id=m.id AND f.completed_at IS NOT NULL))
 )
 SELECT min(issue) FROM (
- SELECT h.issue_number AS issue FROM intake_heads h
-  JOIN intake_revisions r ON r.repository=h.repository AND r.issue_number=h.issue_number AND r.generation=h.generation
-  LEFT JOIN planning_heads ph ON ph.repository=h.repository AND ph.issue_number=h.issue_number
-  WHERE h.repository=$1 AND h.issue_number<>$2 AND h.generation>0 AND r.config_digest=$4
-   AND convert_from(r.payload,'UTF8')::jsonb->>'eligible'='true'
-   AND convert_from(r.payload,'UTF8')::jsonb->>'authorityRevision'=$3
-   AND COALESCE(ph.generation,0)<h.generation
-   AND NOT EXISTS(SELECT 1 FROM admissions a WHERE a.repository=h.repository AND a.issue_number=h.issue_number AND a.issue_revision=r.revision||':'||h.generation AND a.decision<>'accepted')
-   AND NOT EXISTS(SELECT 1 FROM authorized_outbox o WHERE o.producer='intake' AND o.event_id=r.event_id AND o.exhausted)
+ SELECT h.issue_number AS issue FROM heads h
+  WHERE NOT EXISTS(SELECT 1 FROM admissions a WHERE a.repository=$1 AND a.issue_number=h.issue_number AND a.issue_revision=h.revision||':'||h.generation AND a.decision<>'accepted')
+   AND NOT EXISTS(SELECT 1 FROM authorized_outbox o WHERE o.producer='intake' AND o.event_id=h.event_id AND o.exhausted)
+   AND NOT EXISTS(SELECT 1 FROM authorized_outbox o WHERE o.producer='admission-controller' AND o.event_id='admission-'||h.event_id AND o.exhausted)
+   AND convert_from(h.payload,'UTF8')::jsonb->>'eligible'='true'
+   AND convert_from(h.payload,'UTF8')::jsonb->>'authorityRevision'=$3
  UNION ALL
  SELECT d.issue_number FROM delivery_runs d WHERE d.repository=$1 AND d.issue_number<>$2 AND d.finished_at IS NULL
+  AND d.state IN ('queued','claimed') AND d.updated_at>clock_timestamp()-$7::bigint*interval '1 second'
  UNION ALL
- SELECT l.issue FROM live l WHERE l.recently_merged OR (NOT l.merged AND l.uncertain)
-  OR (l.status IN ('ready','running') AND NOT l.merged AND (l.pending OR l.awaiting_merge OR l.last_activity>clock_timestamp()-$5::bigint*interval '1 second'))
+ SELECT t.issue FROM item_issues t JOIN execution_requests e ON e.work_item_uuid=t.uuid JOIN publication_requests p ON p.candidate_id=e.id JOIN merge_requests m ON m.publication_id=p.id
+  WHERE m.merged_at>clock_timestamp()-$4::bigint*interval '1 second'
+   OR EXISTS(SELECT 1 FROM merge_effects f WHERE f.request_id=m.id AND f.completed_at>clock_timestamp()-$4::bigint*interval '1 second')
+ UNION ALL
+ SELECT t.issue FROM item_issues t JOIN execution_requests e ON e.work_item_uuid=t.uuid JOIN publication_requests p ON p.candidate_id=e.id
+  WHERE t.uuid NOT IN (SELECT uuid FROM item_merged)
+   AND (EXISTS(SELECT 1 FROM publication_effects f WHERE f.request_id=p.id AND f.completed_at IS NULL AND f.not_sent_at IS NULL)
+    OR EXISTS(SELECT 1 FROM merge_requests m JOIN merge_effects f ON f.request_id=m.id WHERE m.publication_id=p.id AND f.completed_at IS NULL AND f.not_sent_at IS NULL))
+   AND NOT EXISTS(SELECT 1 FROM intake_heads h JOIN intake_revisions r ON r.repository=h.repository AND r.issue_number=h.issue_number AND r.generation=h.generation
+    WHERE h.repository=$1 AND h.issue_number=t.issue AND h.generation>0 AND convert_from(r.payload,'UTF8')::jsonb->>'eligible'='false')
+ UNION ALL
+ SELECT l.issue FROM live l WHERE NOT l.merged AND (l.pending
+  OR ((l.waiting OR l.awaiting_merge) AND l.last_activity>clock_timestamp()-$5::bigint*interval '1 second')
+  OR l.last_activity>clock_timestamp()-$4::bigint*interval '1 second')
 ) busy`
 
 // RepositoryLaneBlocker returns the lowest other issue of the repository
@@ -138,7 +218,7 @@ func RepositoryLaneBlocker(ctx context.Context, tx *sql.Tx, q LaneQuery) (int, e
 		return 0, ErrLaneCheck
 	}
 	var blocker sql.NullInt64
-	if err := tx.QueryRowContext(ctx, laneBlockerQuery, q.Repository, q.Issue, q.AuthorityRevision, q.ConfigDigest, int64(LaneSettle/time.Second)).Scan(&blocker); err != nil {
+	if err := tx.QueryRowContext(ctx, laneBlockerQuery, q.Repository, q.Issue, q.AuthorityRevision, laneSeconds(LaneSettle), laneSeconds(LaneMaxIdle), laneSeconds(LanePlanningHorizon), laneSeconds(LaneDeliveryMax), laneSeconds(LaneHistory)).Scan(&blocker); err != nil {
 		return 0, ErrLaneCheck
 	}
 	if !blocker.Valid {
@@ -149,6 +229,8 @@ func RepositoryLaneBlocker(ctx context.Context, tx *sql.Tx, q LaneQuery) (int, e
 	}
 	return int(blocker.Int64), nil
 }
+
+func laneSeconds(d time.Duration) int64 { return int64(d / time.Second) }
 
 // LockRepositoryLane serializes the lane check and the recording of an
 // eligible revision of one repository until the transaction ends (a
@@ -221,4 +303,24 @@ func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since tim
 		return 0, ErrLaneCheck
 	}
 	return held, nil
+}
+
+// ReleaseRepositoryHolds ends every active hold of the repository. The
+// intake calls it after a complete scan with concurrent lanes on, so holds
+// recorded before the option was set do not stay active.
+func ReleaseRepositoryHolds(ctx context.Context, db *DB, repository string) error {
+	if db == nil || !laneRepository.MatchString(repository) {
+		return ErrLaneCheck
+	}
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := AssertComponent(ctx, tx, "intake"); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL`, repository)
+		return err
+	})
+	if err != nil {
+		return ErrLaneCheck
+	}
+	return nil
 }

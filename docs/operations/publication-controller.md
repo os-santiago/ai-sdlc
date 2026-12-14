@@ -149,7 +149,8 @@ this candidate's source was read (issue #1265). By default the intake runs
 [one lane per repository](repository-lanes.md) (issue #1267), so a second
 issue of the repository is recorded, and its source read, only after the
 earlier lane is terminal; the stops below remain the safety net when that is
-turned off or bypassed.
+turned off, when the lane check fails open, or when a busy lane outlived its
+bound and the next issue ran concurrently.
 
 - **Before the claim.** Right before it claims a request, the release manager
   reads `refs/heads/main` with its read-only forge view

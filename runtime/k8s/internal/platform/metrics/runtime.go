@@ -108,6 +108,8 @@ var (
 	intakeHeld = Default.NewGauge("ai_sdlc_intake_held",
 		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal).",
 		OneOf("reason", IntakeHoldReasons...))
+	intakeLaneCheckUnavailable = Default.NewCounter("ai_sdlc_intake_lane_check_unavailable_total",
+		"Eligible issue revisions the intake recorded without the repository lane check because it could not run (one lane per repository was not enforced for them).")
 )
 
 // IntakeHoldReasons is the closed label set of intake holds
@@ -126,6 +128,14 @@ func IntakeHeld(reason string, held int) {
 			held = 0
 		}
 		intakeHeld.Set(float64(held), r)
+	}
+}
+
+// IntakeLaneCheckUnavailable counts eligible revisions recorded without the
+// repository lane check (the check failed open); n below 1 records nothing.
+func IntakeLaneCheckUnavailable(n int) {
+	if n > 0 {
+		intakeLaneCheckUnavailable.Add(float64(n))
 	}
 }
 

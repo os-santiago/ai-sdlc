@@ -75,6 +75,7 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 		// policies.
 		if _, err = db.Pool.ExecContext(ctx, `DROP TABLE public.intake_lane_holds;
  DROP POLICY intake_lane_reader ON public.execution_requests;
+ DROP POLICY intake_lane_reader ON public.execution_candidates;
  DROP POLICY intake_lane_reader ON public.verification_requests;
  DROP POLICY intake_lane_reader ON public.review_runs;
  DROP POLICY intake_lane_reader ON public.publication_requests;
@@ -83,6 +84,7 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
  DROP POLICY intake_lane_reader ON public.merge_requests;
  DROP POLICY intake_lane_reader ON public.merge_effects;
  DROP POLICY intake_lane_reader ON public.delivery_runs;
+ DROP POLICY intake_lane_reader ON public.authorized_outbox;
  DELETE FROM public.schema_migrations WHERE filename='0072_intake_repository_lanes.sql'`); err != nil {
 			t.Fatal(err)
 		}

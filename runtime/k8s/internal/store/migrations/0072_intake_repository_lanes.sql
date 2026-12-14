@@ -40,9 +40,11 @@ REVOKE ALL ON intake_lane_holds FROM PUBLIC;
 -- row security, so these SELECT-only policies admit the intake role to their
 -- rows; they grant nothing by themselves. Role provisioning grants the
 -- intake only the state, lineage and time columns the check reads
--- (store.intakeLanePrivileges): no payload, receipt, proof, digest or token
--- column.
+-- (store.intakeLanePrivileges), plus a generation's authority revision (the
+-- public digest of the signed policy): no payload, receipt, proof, content
+-- digest or token column of a stage.
 CREATE POLICY intake_lane_reader ON execution_requests FOR SELECT USING (current_user = 'aisdlc_intake');
+CREATE POLICY intake_lane_reader ON execution_candidates FOR SELECT USING (current_user = 'aisdlc_intake');
 CREATE POLICY intake_lane_reader ON verification_requests FOR SELECT USING (current_user = 'aisdlc_intake');
 CREATE POLICY intake_lane_reader ON review_runs FOR SELECT USING (current_user = 'aisdlc_intake');
 CREATE POLICY intake_lane_reader ON publication_requests FOR SELECT USING (current_user = 'aisdlc_intake');
@@ -51,3 +53,9 @@ CREATE POLICY intake_lane_reader ON published_records FOR SELECT USING (current_
 CREATE POLICY intake_lane_reader ON merge_requests FOR SELECT USING (current_user = 'aisdlc_intake');
 CREATE POLICY intake_lane_reader ON merge_effects FOR SELECT USING (current_user = 'aisdlc_intake');
 CREATE POLICY intake_lane_reader ON delivery_runs FOR SELECT USING (current_user = 'aisdlc_intake');
+
+-- An admission whose signed hand-off to planning is exhausted ends that
+-- issue's lane. Every producer already reads authorized_outbox (its own
+-- rows); this admits the intake to the admission controller's plan-admission
+-- rows only: the admission decision over the intake's own snapshot.
+CREATE POLICY intake_lane_reader ON authorized_outbox FOR SELECT USING (current_user = 'aisdlc_intake' AND producer = 'admission-controller' AND operation = 'plan-admission');

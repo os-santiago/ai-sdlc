@@ -132,6 +132,25 @@ func (f laneFixture) execution(t *testing.T, repository, item, state string, min
 	return id
 }
 
+// verified records candidate's passed verification, minutes ago.
+func (f laneFixture) verified(t *testing.T, candidate string, minutes float64) {
+	id := "verification-" + laneDigest("v", candidate)
+	f.seed(t, fmt.Sprintf(`INSERT INTO verification_requests(id,candidate_id,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,cleanup_state,proof,created_at)
+ VALUES('%s','%s','%s','\x01','\x01',clock_timestamp()+interval '1 hour','passed','%s',%s,'complete','\x01',%s)`,
+		id, candidate, laneDigest(id), store.NewID(), ago(minutes), ago(minutes)))
+}
+
+// reviewed records candidate's passed verification and its passed review
+// with complete cleanup, minutes ago: what the merge loop requires of a
+// publication it selects.
+func (f laneFixture) reviewed(t *testing.T, item, candidate string, minutes float64) {
+	f.verified(t, candidate, minutes)
+	id := "review-" + laneDigest("r", candidate)
+	f.seed(t, fmt.Sprintf(`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,claim_token,claim_until,cleanup_state,proof,created_at)
+ VALUES('%s','%s','%s','%s','%s','%s','%s','%s',clock_timestamp()+interval '1 hour','passed','%s',%s,'complete','\x01',%s)`,
+		id, "verification-"+laneDigest("v", candidate), candidate, item, laneDigest(id, 1), laneDigest(id, 2), laneDigest(id, 3), laneDigest(id, 4), store.NewID(), ago(minutes), ago(minutes)))
+}
+
 // publication inserts a publication of candidate in state ("published" or
 // "failed" with reason "uncertain") with one pull request effect, completed
 // or not, minutes ago, and returns its id.
@@ -193,7 +212,7 @@ func (f laneFixture) blocker(t *testing.T, issue int) int {
 	var blocker int
 	err := f.poller.DB.WithTx(context.Background(), func(tx *sql.Tx) error {
 		var err error
-		blocker, err = store.RepositoryLaneBlocker(context.Background(), tx, store.LaneQuery{Repository: f.poller.Config.Repository, Issue: issue, AuthorityRevision: f.policy.Revision(), ConfigDigest: f.poller.Config.Digest()})
+		blocker, err = store.RepositoryLaneBlocker(context.Background(), tx, store.LaneQuery{Repository: f.poller.Config.Repository, Issue: issue, AuthorityRevision: f.policy.Revision()})
 		return err
 	})
 	if err != nil {
@@ -271,7 +290,8 @@ func TestSecondIssueHeldUntilFirstLaneIsTerminalThenRecordedFromCurrentMain(t *t
 	if _, err := f.admin.Pool.Exec(`UPDATE work_items SET updated_at=clock_timestamp()-interval '1 hour' WHERE uuid=$1`, item); err != nil {
 		t.Fatal(err)
 	}
-	publication := f.publication(t, repo, candidate, "published", true, 60)
+	f.reviewed(t, item, candidate, 12)
+	publication := f.publication(t, repo, candidate, "published", true, 10)
 	if f.blocker(t, 65) != 64 {
 		t.Fatal("a published pull request awaiting its merge did not hold the repository")
 	}
@@ -428,5 +448,219 @@ func TestConcurrentLanesOptionAndUnavailableCheckRecordAsBefore(t *testing.T) {
 	}
 	if result := g.scan(t); result.Recorded != 2 || len(result.Holds) != 0 || result.LaneCheckUnavailable != 2 {
 		t.Fatalf("unavailable lane check %+v", result)
+	}
+}
+
+// head returns issue's newest intake revision event and revision.
+func (f laneFixture) head(t *testing.T, issue int) (event, revision string, generation int64) {
+	t.Helper()
+	if err := f.admin.Pool.QueryRow(`SELECT r.event_id,r.revision,h.generation FROM intake_heads h JOIN intake_revisions r ON r.repository=h.repository AND r.issue_number=h.issue_number AND r.generation=h.generation WHERE h.repository=$1 AND h.issue_number=$2`,
+		f.poller.Config.Repository, issue).Scan(&event, &revision, &generation); err != nil {
+		t.Fatal(err)
+	}
+	return event, revision, generation
+}
+
+func (f laneFixture) exec(t *testing.T, statement string, args ...any) {
+	t.Helper()
+	if _, err := f.admin.Pool.Exec(statement, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An eligible revision that planning has not processed holds the
+// repository only while admission and planning may still complete: a
+// refusal, an exhausted hand-off to admission or from admission to planning,
+// or the planning horizon ends it, so a failing orchestrator cannot hold the
+// repository forever.
+func TestPendingPlanningHoldIsBoundedByRefusalExhaustionAndAge(t *testing.T) {
+	cases := []struct {
+		name  string
+		apply func(f laneFixture, event, revision string, generation int64)
+	}{
+		{"admission refused", func(f laneFixture, event, revision string, generation int64) {
+			f.seed(t, fmt.Sprintf(`INSERT INTO admissions(repository,issue_number,issue_revision,decision,risk,policy_version,correlation_id) VALUES('%s',120,'%s:%d','needs-human','low','1.0.0','%s')`,
+				f.poller.Config.Repository, revision, generation, event))
+		}},
+		{"intake hand-off exhausted", func(f laneFixture, event, revision string, generation int64) {
+			f.exec(t, `UPDATE authorized_outbox SET attempts=8,exhausted=true WHERE producer='intake' AND event_id=$1`, event)
+		}},
+		{"planning hand-off exhausted", func(f laneFixture, event, revision string, generation int64) {
+			f.seed(t, fmt.Sprintf(`INSERT INTO admissions(repository,issue_number,issue_revision,decision,risk,policy_version,correlation_id) VALUES('%s',120,'%s:%d','accepted','low','1.0.0','%s')`,
+				f.poller.Config.Repository, revision, generation, event),
+				fmt.Sprintf(`INSERT INTO authorized_outbox(producer,event_id,target,operation,receipt,payload,attempts,exhausted) VALUES('admission-controller','admission-%s','orchestrator','plan-admission','{}','\x01',8,true)`, event))
+		}},
+		{"planning horizon passed", func(f laneFixture, event, revision string, generation int64) {
+			f.exec(t, `UPDATE intake_revisions SET observed_at=clock_timestamp()-$2::bigint*interval '1 second' WHERE event_id=$1`, event, int64((store.LanePlanningHorizon+time.Minute)/time.Second))
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := laneSetup(t, 120, 121)
+			if result := f.scan(t); result.Recorded != 1 || len(result.Holds) != 1 || result.Holds[0].Blocker != 120 {
+				t.Fatalf("first scan %+v", result)
+			}
+			event, revision, generation := f.head(t, 120)
+			if c.name != "planning hand-off exhausted" {
+				// A planning hand-off still in flight keeps the hold.
+				f.seed(t, fmt.Sprintf(`INSERT INTO authorized_outbox(producer,event_id,target,operation,receipt,payload,attempts) VALUES('admission-controller','admission-%s','orchestrator','plan-admission','{}','\x01',3)`, event))
+				if f.blocker(t, 121) != 120 {
+					t.Fatal("an admission in flight released the repository")
+				}
+			}
+			c.apply(f, event, revision, generation)
+			if f.blocker(t, 121) != 0 {
+				t.Fatal("the lane still holds the repository")
+			}
+			if result := f.scan(t); result.Recorded != 1 || f.recorded(t, 121) == "" || f.hold(t, 121) != 0 {
+				t.Fatalf("scan after the lane ended %+v", result)
+			}
+		})
+	}
+}
+
+// Two intake configurations of one repository share its lane: an issue
+// recorded under another configuration holds the repository too.
+func TestAnotherConfigurationsLaneHoldsTheRepository(t *testing.T) {
+	f := laneSetup(t, 130)
+	f.scan(t)
+	f.exec(t, `UPDATE intake_revisions SET config_digest=$1 WHERE issue_number=130`, laneDigest("other configuration"))
+	if f.blocker(t, 131) != 130 {
+		t.Fatal("an issue of another configuration did not hold the repository")
+	}
+}
+
+// A published pull request holds the repository while the merge loop may
+// still select it, and only for LaneMaxIdle after the lane's last activity:
+// a pull request the merge loop no longer selects (an upgrade changed the
+// recipe or profile, or a person closed it) frees the repository then.
+// A publication under another authority, an unfinished review cleanup or a
+// work item that is no longer running is not awaiting the merge at all.
+func TestPublishedPullRequestHoldsOnlyWhileTheMergeLoopMaySelectIt(t *testing.T) {
+	f := laneSetup(t)
+	repo := f.poller.Config.Repository
+	item := f.workItem(t, repo, 140, "running", 60)
+	candidate := f.execution(t, repo, item, "stopped", 60)
+	f.exec(t, `UPDATE execution_requests SET claim_until=clock_timestamp()-interval '1 hour' WHERE id=$1`, candidate)
+	f.reviewed(t, item, candidate, 20)
+	f.publication(t, repo, candidate, "published", true, 15)
+	if f.blocker(t, 141) != 140 {
+		t.Fatal("a published pull request the merge loop may select did not hold the repository")
+	}
+	for _, c := range []struct{ name, change, undo string }{
+		{"authority rotated", `UPDATE execution_requests SET authority_revision='` + laneDigest("old authority") + `' WHERE id='` + candidate + `'`,
+			`UPDATE execution_requests SET authority_revision='` + f.policy.Revision() + `' WHERE id='` + candidate + `'`},
+		{"work item withdrawn", `UPDATE work_items SET status='blocked' WHERE uuid='` + item + `'`, `UPDATE work_items SET status='running' WHERE uuid='` + item + `'`},
+		{"terminal merge stop", `INSERT INTO merge_requests(id,publication_id,record_digest,gate_digest,authority_revision,payload_digest,payload,receipt,gate,policy,expires_at,state,reason,created_at)
+ SELECT 'merge-` + laneDigest("stop") + `',publication_id,'` + laneDigest(1) + `','` + laneDigest(2) + `','` + f.policy.Revision() + `','` + laneDigest(3) + `','\x01','\x01','\x01','\x01',clock_timestamp()-interval '10 minutes','failed','required-check-failed',clock_timestamp()-interval '20 minutes' FROM published_records`,
+			`DELETE FROM merge_requests`},
+	} {
+		f.seed(t, c.change)
+		if f.blocker(t, 141) != 0 {
+			t.Fatalf("%s: a pull request the merge loop never selects held the repository", c.name)
+		}
+		f.seed(t, c.undo)
+		if f.blocker(t, 141) != 140 {
+			t.Fatalf("%s: undo did not restore the hold", c.name)
+		}
+	}
+	// No merge activity for longer than LaneMaxIdle (the merge loop does not
+	// select it any more): the repository is free.
+	idle := int64((store.LaneMaxIdle + time.Minute) / time.Second)
+	f.exec(t, `UPDATE published_records SET published_at=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
+	f.exec(t, `UPDATE publication_requests SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
+	f.exec(t, `UPDATE verification_requests SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
+	f.exec(t, `UPDATE review_runs SET created_at=clock_timestamp()-$1::bigint*interval '1 second',claim_until=clock_timestamp()-$1::bigint*interval '1 second'`, idle)
+	if f.blocker(t, 141) != 0 {
+		t.Fatal("an idle published pull request held the repository past LaneMaxIdle")
+	}
+}
+
+// A delivery run holds the repository while it is queued or working and
+// changed within LaneDeliveryMax; a run awaiting an approval, or one that
+// stopped changing, does not.
+func TestDeliveryHoldsOnlyWhileWorking(t *testing.T) {
+	f := laneSetup(t)
+	repo := f.poller.Config.Repository
+	f.delivery(t, repo, 150, "merge-"+laneDigest("delivery"), true)
+	if f.blocker(t, 151) != 150 {
+		t.Fatal("a working delivery did not hold the repository")
+	}
+	// The approval journal is not part of the lane check: its trigger is
+	// skipped (seed) and only the run's state is set.
+	f.seed(t, `UPDATE delivery_runs SET state='awaiting-approval',stage='deploy',claim_token=NULL,claim_until=NULL WHERE issue_number=150`)
+	if f.blocker(t, 151) != 0 {
+		t.Fatal("a delivery awaiting an approval held the repository")
+	}
+	f.seed(t, `UPDATE delivery_runs SET state='queued',claim_token=NULL,claim_until=NULL WHERE issue_number=150`)
+	if f.blocker(t, 151) != 150 {
+		t.Fatal("a queued delivery did not hold the repository")
+	}
+	f.seed(t, fmt.Sprintf(`UPDATE delivery_runs SET updated_at=clock_timestamp()-interval '%d seconds',created_at=clock_timestamp()-interval '%d seconds' WHERE issue_number=150`, int64((store.LaneDeliveryMax+time.Minute)/time.Second), int64((store.LaneDeliveryMax+time.Minute)/time.Second)))
+	if f.blocker(t, 151) != 0 {
+		t.Fatal("a delivery that stopped changing held the repository past LaneDeliveryMax")
+	}
+}
+
+// A live work item that waits for its next stage request keeps the
+// repository busy past the settle window (a slow hand-off is not a stop),
+// for at most LaneMaxIdle.
+func TestHandOffGapHoldsUntilMaxIdle(t *testing.T) {
+	f := laneSetup(t)
+	repo := f.poller.Config.Repository
+	// Planned, no generation yet (execute-work still being delivered while
+	// the worker restarts).
+	waiting := f.workItem(t, repo, 160, "ready", 10)
+	if f.blocker(t, 161) != 160 {
+		t.Fatal("a planned work item waiting for its generation released the repository")
+	}
+	f.exec(t, `UPDATE work_items SET updated_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE uuid=$2`, int64((store.LaneMaxIdle+time.Minute)/time.Second), waiting)
+	if f.blocker(t, 161) != 0 {
+		t.Fatal("a work item idle past LaneMaxIdle held the repository")
+	}
+	// A passed verification waiting 10 minutes for its review (review
+	// capacity): busy; a lane that stopped 10 minutes ago is not.
+	g := laneSetup(t)
+	item := g.workItem(t, repo, 170, "running", 60)
+	candidate := g.execution(t, repo, item, "stopped", 60)
+	g.verified(t, candidate, 10)
+	if g.blocker(t, 171) != 170 {
+		t.Fatal("a verification waiting for its review released the repository")
+	}
+	g.exec(t, `UPDATE verification_requests SET state='failed',reason='rejected',proof=NULL,cleanup_state='complete'`)
+	if g.blocker(t, 171) != 0 {
+		t.Fatal("a lane that stopped held the repository past the settle window")
+	}
+}
+
+// A quarantine holds until the operator withdraws the quarantined issue.
+func TestQuarantineReleasedByWithdrawingTheIssue(t *testing.T) {
+	f := laneSetup(t, 180, 181)
+	repo := f.poller.Config.Repository
+	f.scan(t)
+	item := f.workItem(t, repo, 180, "running", 60)
+	candidate := f.execution(t, repo, item, "stopped", 60)
+	f.publication(t, repo, candidate, "failed", false, 60)
+	if f.blocker(t, 181) != 180 {
+		t.Fatal("a quarantined lane did not hold the repository")
+	}
+	issue := f.lanes.issues[180]
+	issue.Labels = nil
+	f.lanes.issues[180] = issue
+	if result := f.scan(t); result.Recorded != 2 || f.recorded(t, 181) == "" || f.hold(t, 181) != 0 {
+		t.Fatalf("scan after withdrawing the quarantined issue %+v", result)
+	}
+}
+
+// With concurrent lanes on, holds left from before are released and none
+// is counted.
+func TestConcurrentLanesReleasesExistingHolds(t *testing.T) {
+	f := laneSetup(t, 190, 191)
+	if result := f.scan(t); result.Held != 1 || f.hold(t, 191) != 190 {
+		t.Fatalf("held scan %+v", result)
+	}
+	f.poller.ConcurrentLanes = true
+	if result := f.scan(t); result.Held != 0 || result.Recorded != 1 || f.hold(t, 191) != 0 {
+		t.Fatalf("concurrent scan %+v", result)
 	}
 }
