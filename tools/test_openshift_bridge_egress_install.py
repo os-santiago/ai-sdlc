@@ -1220,6 +1220,165 @@ class UpHookTests(up_tests.Base):
         self.assertEqual(code, 1)
 
 
+class BridgeSyncTests(up_tests.Base):
+    """./install.sh openshift bridge-sync (#1264): only the allowlist step."""
+
+    def sync(self, fake=None, **block):
+        calls = []
+
+        class Recording(FakeBridge):
+            def admit(self, cluster, cluster_uid, with_host=True):
+                calls.append((cluster_uid, with_host))
+                return {'changed': True}
+
+        installer = up_tests.Installer()
+
+        def prepare(config, with_host=True):
+            calls.append(('prepare', with_host))
+            return Recording([])
+
+        with patch.object(up.bridge_egress, 'prepare', prepare):
+            code, out = self.main(['bridge-sync', '--config', str(self.write(modelBridge=dict({'mode': 'local-caddy'}, **block)))],
+                                  fake or up_tests.FakeCluster(), installer)
+        return code, out, calls, installer
+
+    def test_sync_admits_without_the_installer_or_any_other_change(self):
+        self.record()
+        fake = up_tests.FakeCluster()
+        code, out, calls, installer = self.sync(fake)
+        self.assertEqual(code, 0)
+        # The default releases the host after up: neither looked up nor admitted.
+        self.assertEqual(calls, [('prepare', False), (UID, False)])
+        self.assertEqual(installer.calls, [])
+        self.assertEqual(fake.mutations, [])
+        self.assertEqual(json.loads(out), {'cluster': 'ai-sdlc-beta', 'clusterUID': UID, 'modelBridge': {'changed': True}})
+
+    def test_sync_keeps_the_host_only_where_up_keeps_it(self):
+        self.record()
+        self.assertEqual(self.sync(releaseInstallerHost=False)[2], [('prepare', True), (UID, True)])
+        self.assertEqual(self.sync(admitInstallerHost=False, releaseInstallerHost=False)[2],
+                         [('prepare', False), (UID, False)])
+
+    def test_sync_skips_while_another_session_runs(self):
+        self.record()
+        with up.session_lock(up.load(self.write(), 'up')) as held:
+            self.assertTrue(held)
+            code, out, calls, installer = self.sync()
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
+        self.assertIn('skipped', json.loads(out))
+        self.assertEqual(self.sync()[2], [('prepare', False), (UID, False)])  # free again
+
+    def test_up_holds_the_session_lock_for_the_whole_run(self):
+        held, path = [], self.write(modelBridge={'mode': 'local-caddy'})
+
+        class Probing(FakeBridge):
+            def admit(self, cluster, cluster_uid):
+                with up.session_lock(up.load(path, 'up'), wait=False) as free:
+                    held.append(not free)
+                return {'changed': True}
+
+        with patch.object(up.bridge_egress, 'prepare', lambda config: Probing([])):
+            code, _ = self.main(['up', '--config', str(path)], ready_cluster())
+        self.assertEqual(code, 0)
+        self.assertEqual(held, [True])
+
+    def test_down_holds_the_lock_and_its_plan_does_not_wait(self):
+        self.record()
+        path = self.write(modelBridge={'mode': 'local-caddy'})
+        config = up.load(path, 'down')
+        held = []
+
+        def probing_down(*args):
+            with up.session_lock(config, wait=False) as free:
+                held.append(not free)
+            return {'deleted': []}
+
+        with up.session_lock(config):
+            code, out = self.main(['down', '--config', str(path), '--plan'])  # would block if it waited
+        self.assertEqual(code, 0)
+        with patch.object(up, 'down', probing_down), patch.object(up, 'down_bootstrap', probing_down), \
+                patch.object(up, 'down_installation', lambda *a: []), patch.object(up, 'uses_installer_identity', lambda plan: False):
+            self.assertEqual(self.main(['down', '--config', str(path), '--yes'])[0], 0)
+        self.assertEqual(held, [True])
+        forgotten = []
+
+        def probing_forget(config):
+            with up.session_lock(config, wait=False) as free:
+                forgotten.append(not free)
+            return []
+
+        with patch.object(up, 'forget_state', probing_forget):
+            self.assertEqual(self.main(['down', '--config', str(path), '--forget-state', '--yes'])[0], 0)
+        self.assertEqual(forgotten, [True])
+
+    def test_sync_refuses_without_a_record_of_this_cluster(self):
+        for uid in (None, '0f0e0d0c-0000-4000-8000-0000000000b2'):
+            if uid:
+                self.record(uid=uid)
+            with self.assertRaisesRegex(ValueError, 'no installer record .* Nothing was changed'):
+                self.sync()
+
+    def test_sync_refuses_without_the_block_and_with_plan(self):
+        self.record()
+        with self.assertRaisesRegex(ValueError, 'needs the modelBridge block'):
+            self.main(['bridge-sync', '--config', str(self.write())])
+        with self.assertRaisesRegex(ValueError, '--plan applies to up and down'):
+            self.main(['bridge-sync', '--config', str(self.write(modelBridge={'mode': 'local-caddy'})), '--plan'])
+        with self.assertRaisesRegex(ValueError, 'apply to down only'):
+            self.main(['bridge-sync', '--config', str(self.write(modelBridge={'mode': 'local-caddy'})), '--yes'])
+
+
+class BridgeSyncAllowlistTests(Base):
+    def test_restart_drift_is_corrected_and_the_host_entry_dropped(self):
+        session, cluster, kube, host = self.admit()
+        session.admit(cluster, UID)
+        session.release(cluster, UID)
+        # A cluster restart: every node leaves through new addresses.
+        kube.egress.update({'worker-0': '203.0.113.20', 'worker-1': '203.0.113.21', 'worker-2': '203.0.113.20'})
+        report = session.admit(cluster, UID, with_host=False)
+        self.assertNotIn('installerHost', report)
+        self.assertEqual(self.allowlist(), ['203.0.113.20/32', '203.0.113.21/32', '203.0.113.99/32'])
+        self.assertEqual(report['verification'], {n: '401' for n in self.NODES})
+        self.assertEqual(host.restarts, ['ai-sdlc-remote-caddy'] * 3)
+        # Nothing changed since: nothing written, no restart, still checked.
+        again = session.admit(cluster, UID, with_host=False)
+        self.assertFalse(again['changed'])
+        self.assertEqual(len(host.restarts), 3)
+        self.assertEqual(again['verification'], {n: '401' for n in self.NODES})
+
+    def test_sync_after_a_failed_release_drops_the_host_like_release(self):
+        for allowlist, expected in (('merge', ['203.0.113.10/32', '203.0.113.11/32', '203.0.113.99/32']),
+                                    ('exact', ['203.0.113.10/32', '203.0.113.11/32'])):
+            with self.subTest(allowlist=allowlist):
+                self.env.write_text(ENV)
+                session, cluster, _, _ = self.admit(allowlist=allowlist)
+                session.admit(cluster, UID)  # up admitted the host; its release never ran
+                self.assertIn('198.51.100.7/32', self.allowlist())
+                with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+                    looked_up = FakeHost(self.caddy)
+                    looked_up.public_address = lambda url: self.fail('bridge-sync without the host never looks it up')
+                    sync = bridge.prepare(self.config(allowlist=allowlist), looked_up, with_host=False)
+                report = sync.admit(cluster, UID, with_host=False)
+                self.assertNotIn('installerHost', report)
+                self.assertEqual(self.allowlist(), expected)
+
+    def test_sync_keeps_a_host_entry_that_was_there_before_up(self):
+        self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.99/32 198.51.100.7/32'))
+        session, cluster, _, _ = self.admit()
+        session.admit(cluster, UID)
+        session.admit(cluster, UID, with_host=False)
+        self.assertIn('198.51.100.7/32', self.allowlist())  # the operator's entry, never up's to remove
+
+    def test_the_drift_problem_names_bridge_sync(self):
+        session, cluster, kube, _ = self.admit(admitInstallerHost=False)
+        session.admit(cluster, UID)
+        config = self.config(admitInstallerHost=False)
+        kube = FakeKube(self.caddy, {'worker-0': '203.0.113.20', 'worker-1': '203.0.113.11', 'worker-2': '203.0.113.10'})
+        report = bridge.status(self.cluster(config, kube), config, UID)
+        self.assertTrue(any(p.startswith(bridge.DRIFT) and 'openshift bridge-sync' in p for p in report['problems']))
+
+
 class AddressTests(unittest.TestCase):
     def test_parse_address(self):
         self.assertEqual(bridge.parse_address(' 203.0.113.10\n'), '203.0.113.10')
