@@ -1081,13 +1081,23 @@ class ScriptTests(unittest.TestCase):
 
     def test_failure_messages_cap_an_attribute_or_body_line_before_the_list(self):
         text = step('maven-build-test', 'summarize')['script']
-        self.assertIn('substr(xml(attr(tag, "message")), 1, 4096)', text,
+        self.assertIn('lost = (length(msg) > 4096); msg = substr(msg, 1, 4096)', text,
                       'an attribute of report size must not enter fmsgs')
-        self.assertIn('substr(t, 1, 4096)', text, 'a body line is capped for the same reason')
+        self.assertIn('if (length(t) > 4096) { if (usebody) lost = 1; t = substr(t, 1, 4096) }', text,
+                      'a body line is capped for the same reason')
         summary = self.run_summary('<testsuite tests="1" failures="1">\n<testcase name="t" classname="a.B">\n'
                                    '<failure message="%s" type="T"/>\n</testcase>\n</testsuite>\n' % ('y' * 5000))
         self.assertEqual(summary['failureMessages'][0]['message'], 'y' * 600)
         self.assertTrue(summary['truncated'], 'a capped message lost text')
+        # The cap itself marks the loss: here only collapsible spaces precede
+        # the cut, so the kept text alone would not show that a line was lost.
+        for task in ('maven-build-test', 'maven-dependencies'):
+            for failure, kept in (('<failure message="a%s&#10;b" type="T"/>' % (' ' * 5000), 'a'),
+                                  ('<failure type="T">a%sc\nb</failure>' % (' ' * 5000), 'a\nb')):
+                summary = self.run_summary('<testsuite tests="1" failures="1">\n<testcase name="t" classname="a.B">\n'
+                                           '%s\n</testcase>\n</testsuite>\n' % failure, task)
+                self.assertEqual(summary['failureMessages'][0]['message'], kept, (task, failure[:20]))
+                self.assertTrue(summary['truncated'], (task, failure[:20], 'the capped line lost text'))
 
     def test_summary_stays_within_the_result_bound(self):
         text = step('maven-build-test', 'summarize')['script']

@@ -529,7 +529,7 @@ spec:
             function bodyline(s,  t) {
               if (++read > 400) { if (usebody) lost = 1; return }
               sub(/^[ \t]*<!\[CDATA\[/, "", s); sub(/\]\]>.*$/, "", s); s = xml(s)
-              t = s; sub(/^[ \t]+/, "", t); t = substr(t, 1, 4096)
+              t = s; sub(/^[ \t]+/, "", t); if (length(t) > 4096) { if (usebody) lost = 1; t = substr(t, 1, 4096) }
               if (t ~ /^at /) { if (frame == "" && index(t, "at " cls ".") == 1) frame = t; return }
               if (t ~ /^\.\.\. [0-9]+ more/) return
               if (usebody && t != "") { if (kept < 6) { msg = msg (kept ? "\001" : "") t; kept++ } else lost = 1 }
@@ -540,9 +540,9 @@ spec:
             /<(failure|error)[ >\/]/ && name != "" {
               tag = $0; match(tag, /<(failure|error)[ >\/]/); tag = substr(tag, RSTART)
               # A message attribute or body line is capped before it enters
-              # fmsgs; a cut byte marks the summary truncated below.
-              test = cls "." name; name = ""; kind = xml(attr(tag, "type")); msg = substr(xml(attr(tag, "message")), 1, 4096)
-              usebody = (msg == ""); kept = 0; read = 0; frame = ""; lost = 0
+              # fmsgs; a cut byte marks the summary truncated (lost).
+              test = cls "." name; name = ""; kind = xml(attr(tag, "type")); msg = xml(attr(tag, "message"))
+              usebody = (msg == ""); kept = 0; read = 0; frame = ""; lost = (length(msg) > 4096); msg = substr(msg, 1, 4096)
               end = index(tag, ">"); rest = end ? substr(tag, end + 1) : ""
               if (end == 0) { finish(); next }
               if (substr(tag, end - 1, 1) == "/") { finish(); next }
