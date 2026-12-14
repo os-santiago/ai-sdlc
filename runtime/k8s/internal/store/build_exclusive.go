@@ -33,6 +33,15 @@ func (db *DB) WithBuildController(ctx context.Context, work func(context.Context
 	if !acquired {
 		return false, nil
 	}
+	defer func() {
+		unlock, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var released bool
+		if e := conn.QueryRowContext(unlock, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&released); e != nil || !released {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, ErrExecution)
+		}
+	}()
 	active, cancel := context.WithTimeout(ctx, 25*time.Minute)
 	done := make(chan struct{})
 	go func() {
@@ -44,7 +53,12 @@ func (db *DB) WithBuildController(ctx context.Context, work func(context.Context
 			case <-active.Done():
 				return
 			case <-ticker.C:
-				probe, stop := context.WithTimeout(active, 2*time.Second)
+				// Not derived from active: the deferred cancel must never
+				// interrupt a probe in flight, which closes the session and
+				// fails the unlock after committed work (#1239). The
+				// deferred <-done waits for it instead, so the unlock never
+				// shares the session with a probe.
+				probe, stop := context.WithTimeout(context.Background(), 2*time.Second)
 				var owned bool
 				e := conn.QueryRowContext(probe, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid() AND classid=$1::oid AND objid=$2::oid AND objsubid=1 AND mode='ExclusiveLock' AND granted)`, lockID>>32, lockID&0xffffffff).Scan(&owned)
 				stop()
@@ -56,19 +70,6 @@ func (db *DB) WithBuildController(ctx context.Context, work func(context.Context
 		}
 	}()
 	defer func() { cancel(); <-done }()
-	// The unlock must run before the probe is cancelled: a probe query
-	// interrupted by that cancel poisons the session and would fail a clean
-	// unlock after committed work.
-	defer func() {
-		unlock, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		var released bool
-		if e := conn.QueryRowContext(unlock, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&released); e != nil || !released {
-			// The lock response may have been lost. Discard the physical session.
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-			err = errors.Join(err, ErrExecution)
-		}
-	}()
 	err = work(active)
 	if active.Err() != nil {
 		err = errors.Join(err, active.Err())
