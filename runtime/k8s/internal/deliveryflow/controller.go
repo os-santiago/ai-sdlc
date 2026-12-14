@@ -1082,8 +1082,10 @@ func (c *Controller) deploy(ctx context.Context, inst Installed, module project.
 	// not-sent: nothing is patched, rolled out or probed.
 	fresh, err := c.Load()
 	if err != nil {
-		// A failed read: nothing was sent; the claim lapses and recovery
-		// quarantines the run (the patch intent is already open).
+		// A failed read: nothing was sent, so the patch intent is closed
+		// not-sent; the claim lapses and recovery stops the run as
+		// expired instead of quarantining an open intent as uncertain.
+		_ = c.complete(ctx, run, store.EffectPatch, store.DeliveryOutcome{Outcome: store.OutcomeNotSent})
 		return "claim-lost", ErrDeliveryFlow
 	}
 	if fresh.Frozen {

@@ -189,8 +189,10 @@ poll does these things:
    releases, but the freeze is checked again at the deploy boundary: the
    policy is reloaded right before the production patch, and a freeze set
    since the claim stops the run there (`policy-frozen`, the patch effect
-   `not-sent`): nothing is patched, rolled out or probed. An approved hold
-   resumed under the gate takes the same boundary. The flow console
+   `not-sent`): nothing is patched, rolled out or probed. A policy that
+   cannot be re-read there also sends nothing: the patch effect is recorded
+   `not-sent`, the claim lapses and recovery stops the run as `expired`. An
+   approved hold resumed under the gate takes the same boundary. The flow console
    derives delivery events from the journal rows, not from poll states, so
    during a freeze a run shows its plan with no build started, as any queued
    run does.

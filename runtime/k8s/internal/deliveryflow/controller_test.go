@@ -364,6 +364,31 @@ func TestFreezeSetAfterClaimStopsBeforeThePatch(t *testing.T) {
 	}
 }
 
+// A policy that cannot be re-read at the deploy boundary sends nothing and
+// closes the patch intent not-sent, so recovery stops the lapsed run as
+// expired rather than quarantining an open intent as uncertain.
+func TestPolicyReloadFailureBeforeThePatchSendsNothing(t *testing.T) {
+	h := newHarness(t)
+	reads := 0
+	h.c.Load = func() (Installed, error) {
+		reads++
+		if reads > 1 {
+			return Installed{}, errors.New("policy unavailable")
+		}
+		return h.installed, nil
+	}
+	state, run := h.deliverVillains(t)
+	if state != "delivery-claim-lost" || run == nil || run.Stage != store.StageDeploy {
+		t.Fatal(state, run)
+	}
+	if got := h.order(); got != releasedOrder+",patch,patch=not-sent" {
+		t.Fatal("effects", got)
+	}
+	if len(h.cluster.patches) != 0 || len(h.prober.urls) != 0 {
+		t.Fatal("a failed policy reload sent the production patch", h.cluster.patches, h.prober.urls)
+	}
+}
+
 // A freeze longer than the delivery window loses no merge: the run
 // recorded while frozen is still claimed and delivered once the policy is
 // unfrozen, however old the merge is by then.
