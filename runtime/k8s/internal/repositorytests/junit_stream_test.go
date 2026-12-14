@@ -618,3 +618,48 @@ func TestTheTagBoundSkipsMarkupWithoutAttributes(t *testing.T) {
 		compareParsers(t, report, true)
 	}
 }
+
+// Issue 963: namespace declarations stay bound until their element closes,
+// so nested tags, each under MaxTagBytes, could still bind millions of
+// prefixes (about seven times the stream bound in live heap). More than
+// MaxOpenNamespaces declarations on the open elements together are refused
+// as report-tag-too-large, while declarations that close again do not add
+// up.
+func TestNestedNamespaceDeclarationsAreBounded(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`<testsuites>`)
+	for d, n := 0, 0; d < 8; d++ {
+		b.WriteString(`<testsuite name="s" `)
+		for start := b.Len(); b.Len()-start < MaxTagBytes-64; n++ {
+			fmt.Fprintf(&b, `xmlns:p%d="u" `, n)
+		}
+		b.WriteString(`>`)
+	}
+	report := b.String()
+	runtime.GC()
+	var baseline runtime.MemStats
+	runtime.ReadMemStats(&baseline)
+	sampler := &heapSampler{r: strings.NewReader(report)}
+	if _, err := ParseJUnit(sampler); RefusalReason(err) != RunnerFailureReportTagTooLarge {
+		t.Fatal(err)
+	}
+	sampler.sample()
+	if growth := int64(sampler.peak) - int64(baseline.HeapAlloc); growth > int64(len(report)) {
+		t.Fatal("live heap grew by", growth, "for a report of", len(report))
+	}
+	// Declarations that close again do not add up: three per case, more
+	// than MaxOpenNamespaces over the report, parses exactly as before.
+	var honest strings.Builder
+	honest.WriteString(`<testsuite name="s" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">`)
+	for i := 0; i < MaxTests; i++ {
+		fmt.Fprintf(&honest, `<testcase xmlns:x="urn:x" xmlns:y="urn:y" xmlns="urn:z" classname="c" name="t%d"/>`, i)
+	}
+	honest.WriteString(`</testsuite>`)
+	if 3*MaxTests <= MaxOpenNamespaces {
+		t.Fatal("the honest report does not exceed the bound over its cases")
+	}
+	if got, err := ParseJUnit(strings.NewReader(honest.String())); err != nil || len(got) != MaxTests {
+		t.Fatal(len(got), err)
+	}
+	compareParsers(t, honest.String(), true)
+}

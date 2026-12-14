@@ -40,6 +40,11 @@ const (
 	MaxElementDepth      = 256
 	MaxNameBytes         = 1024
 	MaxTagBytes          = 1 << 20
+	// MaxOpenNamespaces bounds the namespace declarations (xmlns
+	// attributes) of the open elements together: the decoder keeps each
+	// one until its element closes, so nested tags each under MaxTagBytes
+	// could otherwise still bind millions of prefixes (issue 963).
+	MaxOpenNamespaces = 1024
 )
 
 // searchPath is the PATH the command and its lookup use unless the reviewed
@@ -954,6 +959,11 @@ var statusRank = map[string]int{Pass: 0, Skip: 1, Fail: 2}
 // counted.
 func (s *junitStream) decode(d *xml.Decoder) error {
 	open, ignored := 0, 0
+	// The namespace declarations of each open element, and their sum: past
+	// MaxOpenNamespaces the parse stops at once (report-tag-too-large), as
+	// past MaxElementDepth, so the decoder binds no more prefixes.
+	var declared [MaxElementDepth]int
+	namespaces := 0
 	for {
 		token, err := d.Token()
 		if err != nil {
@@ -964,6 +974,18 @@ func (s *junitStream) decode(d *xml.Decoder) error {
 			if open++; open > MaxElementDepth {
 				if s.refusal == nil {
 					s.refusal = refuse(RunnerFailureReportTooDeep)
+				}
+				return nil
+			}
+			declared[open-1] = 0
+			for _, a := range t.Attr {
+				if a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns") {
+					declared[open-1]++
+				}
+			}
+			if namespaces += declared[open-1]; namespaces > MaxOpenNamespaces {
+				if s.refusal == nil {
+					s.refusal = refuse(RunnerFailureReportTagTooLarge)
 				}
 				return nil
 			}
@@ -981,6 +1003,7 @@ func (s *junitStream) decode(d *xml.Decoder) error {
 				}
 			}
 		case xml.EndElement:
+			namespaces -= declared[open-1]
 			if open--; open == 0 {
 				return nil
 			}
