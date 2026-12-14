@@ -238,3 +238,47 @@ func TestReviewPublicationGetsItsBoundWithinTheMailboxWindow(t *testing.T) {
 		t.Fatal("publication bound", deadline.Sub(started))
 	}
 }
+
+// A publication that used up the shared deadline still leaves the
+// acknowledgement its own reserve: the ack runs on a context of its own,
+// bounded by live authority, so a confirmed publication is acknowledged and
+// journaled as handed off instead of stopping uncertain (#1020).
+func TestReviewAcknowledgementSurvivesAnExhaustedPublicationDeadline(t *testing.T) {
+	profile := []byte(`{"version":"ai-sdlc.reviewer-profile/v1","model":"review-model","maxSteps":4,"maxSeconds":90,"maxTokens":2048,"aDevSHA256":"` + strings.Repeat("a", 64) + `"}`)
+	f, db, run := reviewJournalFixture(t, authority.Digest(profile))
+	c := claimReview(t, db, run)
+	pod := startReviewFixture(t, db, c)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 131073))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "review-model", "choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "message": map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "call-1", "type": "function", "function": map[string]string{"name": "read_file", "arguments": `{"path":"src/a.js"}`}}}}}}})
+	}))
+	defer server.Close()
+	provider, e := modelbroker.NewProvider(modelbroker.ProviderConfig{Endpoint: server.URL + "/v1/chat/completions", BearerToken: strings.Repeat("x", 48), AllowLoopbackHTTP: true})
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx, exhaust := context.WithCancel(context.Background())
+	defer exhaust()
+	d := modelbroker.ReviewDispatcher{DB: db, Provider: provider, ConfigurationDigest: run.ConfigurationDigest,
+		Authority: reviewAuthorityFunc(func(_ context.Context, _ store.ReviewRun, claim store.ReviewClaim) (time.Time, error) {
+			return claim.Until, nil
+		}),
+		// The publication succeeds, but the shared deadline it ran under is
+		// gone by the time it returns.
+		Mailbox: reviewPublisherFunc(func(context.Context, modelmailbox.Envelope) error {
+			exhaust()
+			return nil
+		}),
+	}
+	raw := []byte(`{"model":"review-model","max_tokens":2048,"messages":[{"role":"user","content":"Inspect source"}]}`)
+	request := modelmailbox.Envelope{Version: modelmailbox.Version, Kind: "request", Attempt: fmt.Sprintf("%s-1", run.WorkItem), PodUID: pod, Sequence: 1, RequestSHA256: modelmailbox.Digest(raw), ExpiresAt: time.Now().Add(time.Minute).UnixMilli(), Payload: raw}
+	result, err := d.DeliverReview(ctx, c, profile, request)
+	if err != nil || !result.HandoffConfirmed {
+		t.Fatal("confirmed publication not acknowledged", result, err)
+	}
+	var state string
+	if e := f.Admin.Pool.QueryRow(`SELECT state FROM review_model_calls WHERE run_id=$1 AND sequence=1`, c.ID).Scan(&state); e != nil || state != "handed-off" {
+		t.Fatal("acknowledgement not journaled", state, e)
+	}
+}
