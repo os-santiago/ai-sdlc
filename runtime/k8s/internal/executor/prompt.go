@@ -745,7 +745,7 @@ test it reported, and only while a whole run still fits in the remaining
 time. Never start a run that cannot finish in time: finish with your summary
 instead. Do not run CI tools to explore.
 `)
-		b.WriteString(stepBudgetNotice(p.MaxSteps))
+		b.WriteString(stepBudgetNotice(p.MaxSteps, CallLimit(a)))
 	} else {
 		b.WriteString(`Once your change and its tests are complete, run a CI tool once for each
 module you changed. Run one again only to check a fix for a compiler error or
@@ -754,7 +754,7 @@ remaining time. Never start a run that cannot finish in time: finish with your
 summary instead. Do not run CI tools to explore or before the change is
 complete.
 `)
-		b.WriteString(stepBudgetNotice(p.MaxSteps))
+		b.WriteString(stepBudgetNotice(p.MaxSteps, CallLimit(a)))
 	}
 	if a.Toolchain == nil {
 		// ToolSurface is ci: the mailbox offers only these tools.
@@ -783,30 +783,57 @@ order: never depend on rows, counts or state that other tests leave behind.
 
 // LowSteps is the number of remaining steps at or below which a generation
 // offered CI tools is told to stop adding scope: max(3, 25% of its step
-// limit), the limit being the profile's after any clamp (StepsForCalls).
+// limit). The same share applies to its model turns (turnBudgetNotice).
 func LowSteps(steps int) int { return max(3, steps/4) }
 
 // stepBudgetNotice is the fixed, deterministic step notice of a generation
-// offered CI tools without a toolchain: its step limit (after any clamp) and
-// the step from which it must stop adding scope and make the tree compile
-// and pass (LowSteps). SCC does not tell the model its remaining steps, so
-// the notice names the step number to count to; it depends only on the
-// limit, never on the issue or the repository.
-func stepBudgetNotice(steps int) string {
+// offered CI tools without a toolchain: its step limit and the step from
+// which it must stop adding scope and make the tree compile and pass
+// (LowSteps), followed by the turn notice when the generation's call
+// allocation (CallLimit, calls) can end it before its steps do. SCC does not
+// tell the model its remaining steps, so the notice names the step number to
+// count to; it depends only on the limits, never on the issue or the
+// repository.
+func stepBudgetNotice(steps, calls int) string {
 	low := LowSteps(steps)
 	if steps <= low {
 		return fmt.Sprintf(`Your tool calls are limited to %d steps in total (each tool call is one step),
 and the generation ends when they run out. Add no scope beyond the smallest
 complete change: spend the steps making the changed modules compile and their
 tests pass with the CI tool, then finish with your summary.
-`, steps)
+`, steps) + turnBudgetNotice(steps, calls)
 	}
 	return fmt.Sprintf(`Your tool calls are limited to %d steps in total (each tool call is one step),
 and the generation ends when they run out. From step %d on (%d steps or fewer
 left), add no new scope: no new files, features or tests. Spend the remaining
 steps making the changed modules compile and their tests pass with the CI
 tool, then finish with your summary.
-`, steps, steps-low+1, low)
+`, steps, steps-low+1, low) + turnBudgetNotice(steps, calls)
+}
+
+// turnBudgetNotice is the fixed notice of a generation whose call allocation
+// (calls, enforced by the mailbox, #957) is smaller than one model turn per
+// step plus the final answer: each of its responses is one turn whatever
+// number of tool calls it makes, so it is told the turn limit, that several
+// independent tool calls in one turn save turns, and the turn from which it
+// must stop adding scope (LowSteps of the turns). A generation whose steps end
+// first gets no notice, so its prompt is unchanged.
+func turnBudgetNotice(steps, calls int) string {
+	if calls < 1 || calls > steps {
+		return ""
+	}
+	low := LowSteps(calls)
+	if calls <= low {
+		return fmt.Sprintf(`Your responses are also limited to %d model turns (each response is one turn,
+however many tool calls it makes), and the generation ends when they run out:
+request independent reads and edits together in one turn.
+`, calls)
+	}
+	return fmt.Sprintf(`Your responses are also limited to %d model turns (each response is one turn,
+however many tool calls it makes), and the generation ends when they run out:
+request independent reads and edits together in one turn. From turn %d on (%d
+turns or fewer left), add no new scope either.
+`, calls, calls-low+1, low)
 }
 
 // toolchainGuidance names the manifest's test command. The command and its

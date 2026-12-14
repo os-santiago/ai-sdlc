@@ -97,6 +97,11 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 		mailbox["command"] = append(mailbox["command"].([]string), "--tool-calls", fmt.Sprint(p.Tools.Calls),
 			"--tool-wait-seconds", fmt.Sprint(p.Tools.Seconds))
 	}
+	if calls := CallLimit(a); calls > 0 && p.Version == ProfileVersion {
+		// The generation's call allocation (CallLimit): the mailbox ends
+		// the generation on its step budget instead of sending one more.
+		mailbox["command"] = append(mailbox["command"].([]string), "--model-calls", fmt.Sprint(calls))
+	}
 	if surface := ToolSurface(p, a.Toolchain, a.Tools); surface != "" {
 		// SCC offers every tool it registers; the mailbox removes every tool
 		// outside the surface from each model request.
@@ -159,19 +164,28 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 // opt-in and a fenceable failure summary for a verification repair. The
 // workload compiler and the launcher both apply it, so a verification repair
 // never starts without its prompt block.
-// StepsForCalls is the SCC step budget of a generation whose model call
-// allocation is calls: a first attempt's Assignment.ModelCalls (0 when the
-// budget keeps no repair reserve and the profile's steps apply) or a repair
-// child's signed Repair.RemainingCalls. SCC counts each tool as a step and
-// makes at most one model call per step plus the final answer, so calls-1
-// steps end the generation on its step budget, which is exported and
-// captured, before the call ledger refuses a call, which is not. At least one
-// step is kept.
-func StepsForCalls(steps, calls int) int {
-	if calls < 1 {
-		return steps
+// CallLimit is the model call allocation the model mailbox enforces for a
+// generation (#957): a first attempt's Assignment.ModelCalls (a work item
+// budget that keeps a repair reserve, #955) or a repair child's signed
+// Repair.RemainingCalls, and 0 for any other generation, which keeps its
+// profile unchanged. The mailbox serves at most that many calls and then
+// publishes a CallBudget marker instead of the next request, so the
+// generation ends on its step budget, exported and captured, before the
+// controller's call ledger refuses a call (which would end it without a
+// candidate). SCC keeps the profile's step budget: it counts every tool as a
+// step, and an agent that requests several tools per model turn (2-3 on
+// average for the bundled Codex adapter and the hosted upstreams) would
+// otherwise stop on a step budget clamped to one tool per call while most of
+// its calls were left. An external review round keeps its own allowance and
+// no limit here.
+func CallLimit(a Assignment) int {
+	if a.ExternalReview != nil {
+		return 0
 	}
-	return max(1, min(steps, calls-1))
+	if a.Repair != nil {
+		return a.Repair.RemainingCalls
+	}
+	return a.ModelCalls
 }
 
 func RepairAllowed(a Assignment, p Profile) bool {

@@ -43,19 +43,25 @@ external review repair round has its own allowance and never uses the reserve.
 
 | Budget | First attempt (SCC steps) | Reserve (repair minimum) |
 |---|---|---|
-| 64 calls, 8 MiB in, 16 MiB out (`--generation-steps 64` with an upstream, the cap) | 48 calls, 6 MiB, 12 MiB (47 steps) | 16 calls, 2 MiB, 4 MiB |
-| 48 calls, 6 MiB in, 12 MiB out (`--generation-steps 48` with an upstream) | 36 calls, 4.5 MiB, 9 MiB (35 steps) | 12 calls, 1.5 MiB, 3 MiB |
-| 32 calls, 4 MiB in, 8 MiB out (`--generation-steps 32` with an upstream) | 24 calls, 3 MiB, 6 MiB (23 steps) | 8 calls, 1 MiB, 2 MiB |
-| 24 calls, 4 MiB in, 6 MiB out (upstream default) | 18 calls, 3 MiB, 4.5 MiB (17 steps) | 6 calls, 1 MiB, 1.5 MiB |
-| 16 calls, 2 MiB in, 4 MiB out (bundled Codex adapter, 24 steps) | 10 calls, 1.25 MiB, 2.5 MiB (9 steps) | 6 calls, 0.75 MiB, 1.5 MiB |
+| 64 calls, 8 MiB in, 16 MiB out (`--generation-steps 64` with an upstream, the cap) | 48 calls, 6 MiB, 12 MiB (64 steps) | 16 calls, 2 MiB, 4 MiB |
+| 48 calls, 6 MiB in, 12 MiB out (`--generation-steps 48` with an upstream) | 36 calls, 4.5 MiB, 9 MiB (48 steps) | 12 calls, 1.5 MiB, 3 MiB |
+| 32 calls, 4 MiB in, 8 MiB out (`--generation-steps 32` with an upstream) | 24 calls, 3 MiB, 6 MiB (32 steps) | 8 calls, 1 MiB, 2 MiB |
+| 24 calls, 4 MiB in, 6 MiB out (upstream default) | 18 calls, 3 MiB, 4.5 MiB (24 steps) | 6 calls, 1 MiB, 1.5 MiB |
+| 16 calls, 2 MiB in, 4 MiB out (bundled Codex adapter, 24 steps) | 10 calls, 1.25 MiB, 2.5 MiB (24 steps) | 6 calls, 0.75 MiB, 1.5 MiB |
 
 The first attempt's signed assignment carries its call allocation
-(`modelCalls`), and the launcher clamps SCC's step budget to one less
-(`executor.StepsForCalls`). A review or verification repair child gets the
-same clamp from its signed `remainingCalls`: 7 steps for an 8-call
-allowance, 11 for a 12-call one, 15 for a 16-call one. SCC counts every tool as a step and makes at most one model call
-per step plus the final answer, so a generation that uses its whole
-allocation ends on its step budget, and that candidate is exported, captured
+(`modelCalls`), and the executor Pod's model mailbox enforces it as a call
+limit (`executor.CallLimit`, `model-mailbox serve --model-calls`,
+[#957](https://github.com/os-santiago/ai-sdlc/issues/957)). A review or
+verification repair child gets the same limit from its signed
+`remainingCalls`. SCC keeps the profile's step budget. The mailbox serves at
+most that many calls; when the generation asks for one more, the mailbox
+does not publish the request, so it never reaches the controller's call
+ledger. It publishes a call budget marker instead (`call-budget.json` in the
+workspace volume, bound to the Pod and the limit), and the launcher ends SCC
+and exits on the step budget. SCC was waiting between steps, so the
+workspace holds what its completed steps wrote, and that candidate is
+exported, captured
 (`generationEnded=step-budget`; a generation that runs out of time instead is
 captured the same way with `generationEnded=time-budget`, see
 [time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26),
@@ -67,18 +73,45 @@ whose model call fails at the provider or its deadline with
 [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27))
 and goes through the same verification and
 review, instead of having a model call refused, which ends the generation
-without a candidate. `ActivateModel` derives the first attempt's allocation
+without a candidate. A generation whose steps run out first ends on SCC's own
+step budget as before. `ActivateModel` derives the first attempt's allocation
 from the same reviewed model policy and refuses an assignment that disagrees.
 An external review repair round keeps the profile's step budget.
+
+Before #957 the launcher clamped SCC's step budget to the call allocation
+minus one (`executor.StepsForCalls`) instead. SCC counts every tool as a
+step and makes at most one model call per step plus the final answer, so
+that clamp was safe, but it assumed one tool per model turn. The hosted
+upstreams and the bundled Codex adapter request 2-3 tools per turn on
+average, so the clamp ended first attempts with most of their calls unused.
+On the OpenShift beta (`--generation-steps 64` with an upstream, so 64 calls,
+a 16-call reserve and a 48-call first attempt), quarkus-super-heroes issue
+75 ended its first attempt on the clamped 47-step budget after 16 of its 48
+calls, with one `build_test` run and failing tests. The single repair then
+went to finishing the work, and both authorizations were refused
+(`delta-too-large`, then a terminal review `request-changes`). The bundled
+Codex adapter's first attempt had 9 steps for its 10 calls. Now each first
+attempt keeps the profile's steps (64 and 24 above), and only the call
+allocation ends it. A model that requests one tool per turn still ends at
+its allocation, as it did under the clamp. The reserve, the allocation, the
+budget, and `ActivateLifecycleModel`'s check are unchanged, so both attempts
+together still stay within the budget.
+
+When the call allocation is at most the step budget, a generation offered CI
+tools also gets a fixed turn notice after its step notice. The notice gives
+its turn limit, says that independent reads and edits can share one turn,
+and names the turn from which it adds no new scope (`LowSteps` of the turns).
+A generation whose steps end first keeps its prompt unchanged.
 
 The trade-off is that the first attempt has fewer calls and steps. Before the
 reserve, a repair got only the first allocation's leftover: on quarkus issue 21
 the first attempt used 29 of 32 calls, its repair got 3, spent them and stopped
 `uncertain`, so the review cycle was wasted. Now that first attempt would end
-on its 23-step budget with its candidate captured, and a review or
+at its 24-call allocation with its candidate captured, and a review or
 verification refusal would leave its repair at least 8 calls. A first attempt
 that fits keeps the same outcome. The bundled Codex adapter's first attempt
-drops from 24 steps to 9, because its 16 calls are shared with the reserve.
+gets 10 of its 16 calls, because the rest are shared with the reserve (it had
+9 steps under the step clamp before #957, and keeps its 24 steps since).
 On quarkus issue 23 the 32-call split was still too tight: the first attempt
 spent its 23 steps, saw its build fail and had no step left to fix it, and its
 8-call repair also ended on its step budget. The cap was therefore raised to
@@ -101,6 +134,19 @@ allocation, refuses any other split (the lower-level `CreateModelAllocation`
 ledger primitive still accepts any allocation within the budget). A candidate
 whose first allocation was the whole budget (activated before this change)
 keeps its old allowance, which is the same leftover as before.
+
+Upgrade note for the call limit (#957): nothing about the configuration
+changes. There is no schema, profile, profile digest, model policy or
+installer change, and no migration. The worker and model mailbox images
+must come from the same release as the execution controller, as they do
+from one image lock. The controller adds `--model-calls` to the mailbox
+command when it compiles an executor Pod. An older mailbox image refuses
+that flag, so the Pod fails to start and no work runs. A newer worker under
+an older controller runs without a call limit and without the old step
+clamp, so a generation that spent its whole allocation would have its next
+call refused and end without a candidate. That is fail-closed: the ledger
+still bounds every call. Pods that are already running keep the release
+they started with.
 
 The derivation itself must happen before the original request expires, while
 the original generation, its verification and the signed handoff are valid.

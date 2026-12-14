@@ -12,9 +12,9 @@ outside the repository's publication scope (`out-of-publication-scope` or
 `delta-too-large`, [below](#publication-scope-refusals), #982). Its calls and bytes come only from the original work item budget's
 remaining capacity, which always includes the
 [repair reserve](review-repair.md#repair-reserve) the first attempt could not
-use (its step budget is clamped below its allocation, so it still ends with a
-captured candidate; the repair child's step budget is clamped to its remaining
-calls the same way), under the original authority; it runs in its own window of at most
+use (the model mailbox ends it on its step budget at its call allocation, so
+it still ends with a captured candidate; the repair child is ended at its
+remaining calls the same way), under the original authority; it runs in its own window of at most
 55 minutes, like a review repair child. The repaired candidate goes through full verification and
 a fresh independent review. Exactly one repair is possible per issue, of
 either kind: a verification repair and a [review repair](review-repair.md)

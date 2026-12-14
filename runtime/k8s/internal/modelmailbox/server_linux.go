@@ -44,6 +44,29 @@ type Server struct {
 	toolSequence uint64 // accessed only while holding toolActive
 	// surface, when set, restricts each chat request's tools (RestrictTools).
 	surface string
+	// callLimit, when set, is the generation's call allocation (LimitCalls);
+	// callsEnded is called once, when a request beyond it arrives, and
+	// callsSignalled records that it was. Both accessed only while holding
+	// active.
+	callLimit      uint64
+	callsEnded     func() error
+	callsSignalled bool
+}
+
+// LimitCalls makes the server serve at most calls model requests, the
+// generation's call allocation (executor.CallLimit, #957). A request beyond
+// it is never published: ended is called once (it publishes the executor's
+// call budget marker, so the launcher ends the generation on its step budget
+// and exports it) and the request is refused with local_call_allocation.
+// The controller's durable ledger still bounds every call; this local bound
+// only ends the generation before the ledger would refuse a call, which
+// leaves no candidate.
+func (s *Server) LimitCalls(calls int, ended func() error) error {
+	if calls < 1 || calls > MaxRequests || ended == nil {
+		return errors.New("invalid mailbox call limit")
+	}
+	s.callLimit, s.callsEnded = uint64(calls), ended
+	return nil
 }
 
 // ToolLimits bounds the generator tool route: how many calls the attempt may
@@ -134,6 +157,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() { <-s.active }()
 	default:
 		failure(w, 429, "request_already_pending")
+		return
+	}
+	if s.callLimit != 0 && s.sequence >= s.callLimit {
+		if !s.callsSignalled {
+			s.callsSignalled = true
+			if err := s.callsEnded(); err != nil {
+				log.Printf("model call allocation marker not published calls=%d", s.callLimit)
+			} else {
+				log.Printf("model call allocation ended calls=%d", s.callLimit)
+			}
+		}
+		failure(w, 429, "local_call_allocation")
 		return
 	}
 	if s.sequence >= MaxRequests {

@@ -13,8 +13,7 @@ import (
 // Run starts a repair or external review child with RepairGenerationSeconds:
 // the generation ends CaptureSeconds before the command expires, never at
 // min(maxSeconds, remaining), which would leave no time to export a child
-// whose expiry was cut. Other generations keep their profile, apart from the
-// step clamp to their call allocation.
+// whose expiry was cut. Other generations keep their profile.
 func TestGenerationProfileCutsRepairChildrenBeforeCapture(t *testing.T) {
 	now := time.UnixMilli(1_800_000_000_000)
 	p := profileFixture()
@@ -41,13 +40,9 @@ func TestGenerationProfileCutsRepairChildrenBeforeCapture(t *testing.T) {
 		if ok != c.ok || (ok && got.MaxSeconds != c.seconds) {
 			t.Fatal(c.name, got.MaxSeconds, ok)
 		}
-		// A repair child's steps fit its signed remaining calls (#955);
-		// an external review round keeps the profile's steps.
-		steps := p.MaxSteps
-		if c.a.Repair != nil {
-			steps = StepsForCalls(p.MaxSteps, c.a.Repair.RemainingCalls)
-		}
-		if ok && (got.MaxSteps != steps || got.Model != p.Model) {
+		// Every generation keeps the profile's steps: a repair child's
+		// signed remaining calls are the mailbox's call limit (#957).
+		if ok && (got.MaxSteps != p.MaxSteps || got.Model != p.Model) {
 			t.Fatal("profile changed beyond its time and steps", c.name, got.MaxSteps)
 		}
 	}

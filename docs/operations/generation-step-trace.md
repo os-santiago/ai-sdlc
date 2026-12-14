@@ -83,8 +83,8 @@ its input bucket is 0.
   and are unknown (`-`) without a bound manifest. The paths are matched, never
   kept.
 
-A trace keeps the first 64 steps (the launcher's step clamp, the 64-call model
-cap of [#1003](https://github.com/os-santiago/ai-sdlc/issues/1003); 48 before)
+A trace keeps the first 64 steps (the largest generation step budget, the
+64-call model cap of [#1003](https://github.com/os-santiago/ai-sdlc/issues/1003); 48 before)
 and counts every step up to 9999. A generation can overshoot its step
 budget by one batch of tool calls.
 

@@ -108,12 +108,11 @@ type Assignment struct {
 	ContextPack *contextpack.Pack `json:"contextPack,omitempty"`
 	// ModelCalls is the first attempt's model call allocation when the
 	// work item budget keeps a repair reserve (the profile allows a repair,
-	// #955). The launcher clamps SCC's step budget to ModelCalls-1, so a
-	// generation ends on its step budget (exported and captured for
-	// verification and review) before the call ledger refuses a call: SCC
-	// counts every tool as a step and makes at most one model call per step
-	// plus the final answer. First attempts only; omitted keeps the original
-	// assignment bytes and step budget.
+	// #955). The model mailbox serves at most ModelCalls calls (CallLimit,
+	// #957) and then ends the generation on its step budget (exported and
+	// captured for verification and review) before the call ledger refuses
+	// a call; SCC keeps the profile's step budget. First attempts only;
+	// omitted keeps the original assignment bytes and no call limit.
 	ModelCalls int `json:"modelCalls,omitempty"`
 	// Publication is the reviewed manifest's publication scope: the paths a
 	// published change may touch and its size limits (#982). The prompt

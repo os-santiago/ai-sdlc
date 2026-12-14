@@ -221,10 +221,11 @@ func runRepairKind(t *testing.T, composition bool) {
 	if e != nil {
 		t.Fatal("actual child controller", execution.DiagnosticStage(e), "calls", calls.Load())
 	}
-	// The child's SCC steps fit its signed remaining calls (#955): with two
-	// steps the scripted read and write use them all and the generation ends
-	// on its step budget, its candidate captured, before a third call; with
-	// more steps the model's final answer is the third call.
+	// The child's signed remaining calls are its mailbox call limit (#957):
+	// with two calls the scripted read and write use them all and the
+	// mailbox ends the generation on its step budget, its candidate
+	// captured, before a third call; with more calls the model's final
+	// answer is the third call.
 	assignment, e := executor.ParseAssignment(prepared.Assignment(), authority.Digest(prepared.Assignment()), time.Now())
 	if e != nil || assignment.Repair == nil {
 		t.Fatal("child assignment", e)
@@ -234,7 +235,7 @@ func runRepairKind(t *testing.T, composition bool) {
 		t.Fatal(e)
 	}
 	wantCalls, wantEnded := int32(3), ""
-	if executor.StepsForCalls(profile.MaxSteps, assignment.Repair.RemainingCalls) == 2 {
+	if executor.CallLimit(assignment) == 2 || profile.MaxSteps == 2 {
 		wantCalls, wantEnded = 2, candidate.GenerationEndedStepBudget
 	}
 	if record.RequestID != child || record.Changes != 2 || record.ModelCalls != int(wantCalls) || calls.Load() != wantCalls || record.GenerationEnded != wantEnded || !feedbackSeen.Load() || !parentSeen.Load() {

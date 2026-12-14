@@ -26,8 +26,8 @@ import (
 	"strings"
 )
 
-// MaxSteps bounds the steps a trace keeps: the launcher's step clamp (the
-// 64-call model cap, modelmailbox.MaxRequests). A generation can overshoot its step budget by one
+// MaxSteps bounds the steps a trace keeps: the largest generation step
+// budget (64, the 64-call model cap, modelmailbox.MaxRequests). A generation can overshoot its step budget by one
 // batch of tool calls; Total still counts every step.
 const MaxSteps = 64
 

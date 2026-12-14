@@ -403,7 +403,7 @@ func TestLifecycleModelFixtureCannotRewriteActivationBindings(t *testing.T) {
 
 // With a profile that allows a repair, ActivateModel allocates the budget
 // minus the repair reserve and requires the signed assignment's ModelCalls
-// (which clamps the step budget) to be that allocation; a model policy that
+// (the mailbox's call limit) to be that allocation; a model policy that
 // changed after preparation would make them disagree and is refused.
 func TestLifecycleModelRepairProfileKeepsTheReserve(t *testing.T) {
 	f, l, load, _ := modelLifecycleFixture(t, func(f *fixture) { f.maxRepairs = 1 })

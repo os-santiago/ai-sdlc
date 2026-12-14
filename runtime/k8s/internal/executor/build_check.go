@@ -29,8 +29,10 @@ import (
 // Everything here is deterministic and makes no model call of its own: a
 // continuation is the same generator under the same allocation. Its step
 // budget keeps the generation within the steps the first run was given,
-// with one model call reserved for each earlier run's final answer
-// (StepsForCalls), so the call ledger still ends it on its step budget.
+// less one step for each earlier run's final answer. Its calls share the
+// mailbox's call limit with the earlier runs (CallLimit, #957): a
+// continuation that reaches it ends on the step budget, as the first run
+// would, and is exported with what its completed steps wrote.
 
 // UnbuiltFinalEditExitCode is the launcher's exit code for a clean generation
 // that ended with an unbuilt final edit (candidate.UnbuiltFinalEditExitCode).

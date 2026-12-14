@@ -233,10 +233,13 @@ execution controller (worker) ──pods/exec read-tool──┘
   fit, it also runs a CI tool as soon as a first complete edit exists, to
   catch compiler errors early
   ([#969](https://github.com/os-santiago/ai-sdlc/issues/969)). A fixed step
-  notice names the generation's step limit after any clamp (`StepsForCalls`)
+  notice names the generation's step limit
   and the step from which, with at most `LowSteps` = max(3, 25% of the limit)
   steps left, it adds no new scope and spends the rest making the changed
-  modules compile and pass. SCC does not tell the model its remaining steps,
+  modules compile and pass. When the generation's call allocation (a first
+  attempt's `modelCalls` or a repair child's `remainingCalls`) is at most its
+  steps, a turn notice follows with the same rule for its model turns
+  ([#957](https://github.com/os-santiago/ai-sdlc/issues/957)). SCC does not tell the model its remaining steps,
   so the notice is part of the prompt rather than a turn notice; it depends
   only on the limit. With a toolchain the local test command stays the check,
   a CI run is at most one final check, and the prompt is unchanged.

@@ -278,12 +278,15 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	}
 	started := time.Now()
 	tail := &stderrTail{}
-	stop := Stop{StopVersion, start.PodUID, assignmentDigest}
+	stop := ends{stop: Stop{StopVersion, start.PodUID, assignmentDigest}}
+	if calls := CallLimit(a); calls > 0 {
+		stop.calls = CallBudget{CallBudgetVersion, start.PodUID, calls}
+	}
 	end := runGeneration(runCtx, p, stop, env, args, tail)
 	// The build check (issue #1097): a clean exit with an unbuilt final edit
 	// continues while the generation's budgets allow, and is labeled
 	// otherwise. Every other exit of the first run is returned as before.
-	if end.err == nil && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
+	if end.err == nil && !end.byCallBudget && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
 		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end)
 	}
 	label, err := end.label, end.err
@@ -315,7 +318,8 @@ func Run(ctx context.Context, assignmentDigest string) int {
 // the generation's elapsed time on both clocks.
 func launcherExit(a Assignment, p Profile, end sccRun, runEnded bool, monotonic, wall time.Duration) int {
 	err, byStop := end.err, end.byStop
-	if err == nil {
+	spent := end.byCallBudget && !byStop
+	if err == nil && !spent {
 		if p.Version == ReviewProfileVersion && VerifySource(WorkspaceDirectory, a) != nil {
 			return 1
 		}
@@ -328,6 +332,13 @@ func launcherExit(a Assignment, p Profile, end sccRun, runEnded bool, monotonic,
 	// generation ended on a failed model call, not on an error of its own.
 	if stoppedOnRequest(byStop, err, runEnded) {
 		return ModelFailureExitCode
+	}
+	// The mailbox refused a call beyond the generation's call allocation
+	// (CallBudget, #957): it ended between steps, on its step budget, and
+	// is exported like SCC's own step budget end. A controller's stop
+	// above takes precedence.
+	if spent {
+		return StepBudgetExitCode
 	}
 	// A continuation that failed on its own, or that the run's own time
 	// cut, exports the earlier run's finished change, restored from its
@@ -360,22 +371,34 @@ func launcherExit(a Assignment, p Profile, end sccRun, runEnded bool, monotonic,
 type sccRun struct {
 	label  string
 	byStop bool
-	err    error
+	// byCallBudget: the mailbox ended the run at its call allocation
+	// (CallBudget).
+	byCallBudget bool
+	err          error
 	// unbuilt: the generation ended cleanly with an unbuilt final edit.
 	unbuilt bool
 	// salvage: a continuation failed on its own (continuationExit).
 	salvage bool
 }
 
+// ends are the markers that end a running generation from outside SCC: the
+// controller's stop after a failed model call (#1054) and, for a generation
+// with a call limit (CallLimit), the mailbox's call budget marker (#957).
+type ends struct {
+	stop  Stop
+	calls CallBudget
+}
+
 // runGeneration runs SCC once with args. A generation can be stopped by the
-// controller after a failed model call (#1054): the watch kills SCC's process
-// group.
-func runGeneration(runCtx context.Context, p Profile, stop Stop, env, args []string, tail *stderrTail) sccRun {
+// controller after a failed model call (#1054), or ended by the mailbox at
+// its call allocation (#957): each watch kills SCC's process group.
+func runGeneration(runCtx context.Context, p Profile, stop ends, env, args []string, tail *stderrTail) sccRun {
 	sccCtx, stopSCC := context.WithCancel(runCtx)
 	defer stopSCC()
-	stopped := watchStop(sccCtx, p, stop, stopSCC)
+	stopped := watchStop(sccCtx, p, stop.stop, stopSCC)
+	spent := watchCallBudget(sccCtx, p, stop.calls, stopSCC)
 	label, err := runObserved(sccCtx, "/usr/local/bin/scc", WorkspaceDirectory+"/repository", env, args, tail)
-	return sccRun{label: label, byStop: stopped(), err: err}
+	return sccRun{label: label, byStop: stopped(), byCallBudget: spent(), err: err}
 }
 
 // buildChecked runs the build check after a clean SCC exit (build_check.go):
@@ -387,7 +410,7 @@ func runGeneration(runCtx context.Context, p Profile, stop Stop, env, args []str
 // the run's own time cuts (runCtx), gets that candidate restored, within the
 // launcher's own bound (ctx), and is salvaged. It returns the last run's end,
 // unbuilt when the generation still ends cleanly with such an edit.
-func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Stop, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun) sccRun {
+func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun) sccRun {
 	diff := generatortools.GitCandidate("/usr/bin/git", WorkspaceDirectory+"/git", WorkspaceDirectory+"/repository", WorkspaceDirectory+"/tmp")
 	summary := SummaryFile(WorkspaceDirectory)
 	usedSteps, readable := 0, true
@@ -426,6 +449,12 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop Sto
 			return end
 		}
 		end = runGeneration(runCtx, p, stop, env, continuationArguments(p, continued, plan), tail)
+		if end.byCallBudget && !end.byStop {
+			// The continuation spent the generation's call allocation:
+			// it ended between steps, like SCC's budget exit 22, and the
+			// workspace holds what its completed steps wrote.
+			return end
+		}
 		if end.err != nil {
 			code := -1
 			var exit *exec.ExitError
@@ -522,15 +551,14 @@ func writeSCCTermination(t SCCTermination) {
 // external review child must be authorized for its profile, and its
 // generation is cut by RepairGenerationSeconds: it ends CaptureSeconds before
 // the command expires, so a child whose expiry was cut still has time to
-// export. The durable derived ledger enforces a repair child's
-// RemainingCalls, and its step budget is clamped by StepsForCalls to fit
-// them, as is a first attempt's with ModelCalls (a work item budget that
-// keeps a repair reserve): each generation ends on its step budget, and is
-// exported, before its call allocation runs out. An external review round
-// keeps the profile's steps. Any other generation keeps its profile.
+// export. Every generation keeps the profile's step budget: a repair
+// child's signed RemainingCalls and a first attempt's ModelCalls (a work item
+// budget that keeps a repair reserve) are enforced by the mailbox instead
+// (CallLimit, #957), which ends the generation on its step budget, exported,
+// before the controller's ledger would refuse a call. Any other generation
+// keeps its profile.
 func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
 	if a.Repair == nil && a.ExternalReview == nil {
-		p.MaxSteps = StepsForCalls(p.MaxSteps, a.ModelCalls)
 		return p, true
 	}
 	if p.Version != ProfileVersion || (a.Repair != nil && !RepairAllowed(a, p)) {
@@ -541,9 +569,6 @@ func generationProfile(a Assignment, p Profile, now time.Time) (Profile, bool) {
 		return Profile{}, false
 	}
 	p.MaxSeconds = seconds
-	if a.Repair != nil {
-		p.MaxSteps = StepsForCalls(p.MaxSteps, a.Repair.RemainingCalls)
-	}
 	return p, true
 }
 

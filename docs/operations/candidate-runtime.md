@@ -253,7 +253,10 @@ widens those checks and keeps every existing row, so it is a relaxation
 migration that a configuration upgrade applies.
 
 With `--generation-steps 64` and a repair reserve, the first attempt gets 48
-calls (47 SCC steps) and a repair at least 16 (see
+calls (with all 64 SCC steps, ended by the model mailbox at its 48th call
+when its steps last that long,
+[#957](https://github.com/os-santiago/ai-sdlc/issues/957)) and a repair at
+least 16 (see
 [review repair](review-repair.md#repair-reserve)). At 48 steps the split was
 36 / 12: on a medium Java change (quarkus-super-heroes issue 27) the first
 attempt ended on its step budget (35 of 35 steps, 18 of them reads) and so

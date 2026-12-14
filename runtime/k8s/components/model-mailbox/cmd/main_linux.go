@@ -13,8 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 )
+
+// controlDirectory is where the call budget marker is published: the
+// workspace volume the executor watches (executor.WorkspaceDirectory).
+const controlDirectory = executor.WorkspaceDirectory
 
 func run(ctx context.Context, args []string, input io.Reader, output io.Writer) error {
 	if len(args) == 0 {
@@ -34,6 +39,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	toolCalls := flags.Int("tool-calls", 0, "generator tool calls allowed in this attempt (0: route off)")
 	toolWait := flags.Int("tool-wait-seconds", 0, "window for one generator tool call")
 	surface := flags.String("tool-surface", "", "offer the model only this generator tool surface: ci or ci-shell (requires the tool route)")
+	modelCalls := flags.Int("model-calls", 0, "the generation's model call allocation; a request beyond it ends the generation on its step budget (0: no limit)")
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
 		return errors.New("invalid mailbox arguments")
 	}
@@ -46,6 +52,9 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	}
 	if (mode != "serve" && (*model != "" || *maxTokens != 0)) || ((*model == "") != (*maxTokens == 0)) {
 		return errors.New("invalid mailbox request limits")
+	}
+	if *modelCalls < 0 || *modelCalls > modelmailbox.MaxRequests || (mode != "serve" && *modelCalls != 0) {
+		return errors.New("invalid mailbox call limit")
 	}
 	id := modelmailbox.Identity{Attempt: *attempt, PodUID: *uid}
 	if id.Validate() != nil {
@@ -69,7 +78,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 	defer store.Close()
 	switch mode {
 	case "serve":
-		server, err := serveServer(store, id, wait, serveOptions{model: *model, maxTokens: *maxTokens, toolCalls: *toolCalls, toolWait: *toolWait, surface: *surface})
+		server, err := serveServer(store, id, wait, serveOptions{model: *model, maxTokens: *maxTokens, toolCalls: *toolCalls, toolWait: *toolWait, surface: *surface, modelCalls: *modelCalls, control: controlDirectory})
 		if err != nil {
 			return err
 		}
@@ -160,10 +169,14 @@ type serveOptions struct {
 	model                          string
 	maxTokens, toolCalls, toolWait int
 	surface                        string
+	// modelCalls is the generation's call allocation (0: none); a request
+	// beyond it publishes the executor's call budget marker in control.
+	modelCalls int
+	control    string
 }
 
 // serveServer builds the serving mailbox from its flags: the reviewed request
-// limits, the tool route and the tool surface.
+// limits, the tool route, the tool surface and the call limit.
 func serveServer(store *modelmailbox.Store, id modelmailbox.Identity, wait time.Duration, o serveOptions) (*modelmailbox.Server, error) {
 	var server *modelmailbox.Server
 	var err error
@@ -182,6 +195,12 @@ func serveServer(store *modelmailbox.Store, id modelmailbox.Identity, wait time.
 	}
 	if o.surface != "" {
 		if err := server.RestrictTools(o.surface); err != nil {
+			return nil, err
+		}
+	}
+	if o.modelCalls != 0 {
+		marker := executor.CallBudget{Version: executor.CallBudgetVersion, PodUID: id.PodUID, Calls: o.modelCalls}
+		if err := server.LimitCalls(o.modelCalls, func() error { return executor.PublishCallBudget(o.control, marker) }); err != nil {
 			return nil, err
 		}
 	}

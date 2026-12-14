@@ -342,12 +342,12 @@ func TestFailedExportNamesItsStep(t *testing.T) {
 
 // A first attempt whose profile allows a repair runs on the budget minus the
 // repair reserve (#955), and its signed assignment carries that allocation:
-// the launcher's step budget (executor.StepsForCalls) ends the
-// generation before the call ledger can refuse a call. A first attempt that
-// spends its whole allocation that way still ends on the step budget, and
-// its candidate is captured with the marker, leaving the reserve for the
-// repair.
-func TestFirstAttemptAtItsClampedStepBudgetIsCaptured(t *testing.T) {
+// the mailbox's call limit (executor.CallLimit, #957) ends the generation on
+// its step budget before the call ledger can refuse a call, while SCC keeps
+// the profile's steps. A first attempt that spends its whole allocation
+// that way is captured with the step-budget marker, leaving the reserve for
+// the repair.
+func TestFirstAttemptAtItsCallAllocationIsCaptured(t *testing.T) {
 	f, l, scope, raw, pod := exitedWorkerFixture(t, func(f *fixture) { f.maxRepairs = 1 })
 	candidatePrivileges(t, f.preparationFixture.fixture)
 	a, err := executor.ParseAssignment(l.prepared.assignment, workspacebundle.Digest(l.prepared.assignment), time.Now())
@@ -363,28 +363,27 @@ func TestFirstAttemptAtItsClampedStepBudgetIsCaptured(t *testing.T) {
 		t.Fatal(err)
 	}
 	reserve := store.RepairReserve(fixtureModelPolicy.Limits, fixtureModelPolicy.ResponseLimit)
-	steps := executor.StepsForCalls(profile.MaxSteps, a.ModelCalls)
-	if a.ModelCalls != allocation || budget != fixtureModelPolicy.Limits.Calls || allocation != budget-reserve.Calls || reserve.Calls < 1 ||
-		steps >= profile.MaxSteps || steps+1 > allocation {
-		t.Fatal("clamp", a.ModelCalls, allocation, budget, steps, profile.MaxSteps)
+	if a.ModelCalls != allocation || executor.CallLimit(a) != allocation || budget != fixtureModelPolicy.Limits.Calls || allocation != budget-reserve.Calls || reserve.Calls < 1 {
+		t.Fatal("call limit", a.ModelCalls, allocation, budget, profile.MaxSteps)
 	}
-	// Every step and the final answer: the whole allocation, never a refusal.
-	for sequence := 2; sequence <= steps+1; sequence++ {
+	// The whole allocation, never a refusal: the mailbox publishes no call
+	// beyond it.
+	for sequence := 2; sequence <= allocation; sequence++ {
 		if _, err = f.Admin.Pool.Exec(`INSERT INTO model_calls(allocation_id,sequence,request_sha256,input_bytes,response_limit,expires_at,state,output_bytes,response_sha256,response_status,response_handed_off_at)
  VALUES($1,$2,repeat('a',64),2,32,$3,'completed',2,repeat('b',64),200,clock_timestamp())`, scope.AllocationID, sequence, scope.ExpiresAt); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, table := range []string{"model_budgets", "model_allocations"} {
-		if _, err = f.Admin.Pool.Exec(`UPDATE `+table+` SET reserved_calls=$1,reserved_input_bytes=2*$1,reserved_output_bytes=32*$1`, steps+1); err != nil {
+		if _, err = f.Admin.Pool.Exec(`UPDATE `+table+` SET reserved_calls=$1,reserved_input_bytes=2*$1,reserved_output_bytes=32*$1`, allocation); err != nil {
 			t.Fatal(err)
 		}
 	}
 	end := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: candidate.StepBudgetExitCode, raw: raw}
 	stage := "execution"
 	record, err := finishGeneration(context.Background(), f.db, l, end, nonzeroWorkerExit{candidate.StepBudgetExitCode}, &stage)
-	if err != nil || stage != "capture" || record.GenerationEnded != candidate.GenerationEndedStepBudget || record.ModelCalls != steps+1 {
-		t.Fatal("clamped first attempt not captured", err, stage, record.GenerationEnded, record.ModelCalls)
+	if err != nil || stage != "capture" || record.GenerationEnded != candidate.GenerationEndedStepBudget || record.ModelCalls != allocation {
+		t.Fatal("first attempt at its call allocation not captured", err, stage, record.GenerationEnded, record.ModelCalls)
 	}
 	if f.Count(t, `SELECT count(*) FROM model_budgets WHERE state='stopped' AND stop_reason='candidate-captured' AND max_calls-reserved_calls>=`+fmt.Sprint(reserve.Calls)) != 1 {
 		t.Fatal("repair reserve not left")
