@@ -1,0 +1,55 @@
+# Optional: keep the remote model bridge allowlist (CLUSTER_EGRESS) matched to
+# an OpenShift beta cluster whose node egress changes, for example a demo
+# cluster that stops and starts (issue #1264). Started every 15 minutes by
+# ai-sdlc-bridge-sync.timer; it runs ./install.sh openshift bridge-sync,
+# which re-measures every node and rewrites the file and restarts Caddy only
+# when the set changed.
+# Guide: docs/operations/remote-model-bridge.md#keep-it-matched-bridge-sync
+#
+# Install (as root, the user that ran ./install.sh openshift up, after
+# reviewing every path). The checkout runs as root: it must be owned by root
+# and writable by no other user, or that user gets root.
+#   install -d -m 0700 /etc/ai-sdlc-bridge-sync
+#   printf 'AI_SDLC_CHECKOUT=/opt/ai-sdlc\nAI_SDLC_OPENSHIFT_CONFIG=/root/openshift-beta.json\n' \
+#     | install -m 0600 /dev/stdin /etc/ai-sdlc-bridge-sync/bridge-sync.env
+#   install -m 0644 ai-sdlc-bridge-sync.service ai-sdlc-bridge-sync.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ai-sdlc-bridge-sync.timer
+#
+# It needs what up's modelBridge step needs: root for the environment file
+# and systemctl, the configuration's administrator kubeconfig, the pinned
+# kubectl and helm in the tool cache (./install.sh tools; nothing is
+# downloaded) and the installer record up left for this cluster. While the
+# cluster is stopped the run fails and the next tick tries again; no file
+# changes on a failed measurement. While an up or down of the cluster runs,
+# it skips (exit 0) instead of dropping the host address up admitted.
+
+[Unit]
+Description=AI-SDLC remote model bridge: re-sync CLUSTER_EGRESS with the OpenShift node egress
+Documentation=https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/remote-model-bridge.md
+After=network-online.target ai-sdlc-remote-caddy.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/ai-sdlc-bridge-sync/bridge-sync.env
+WorkingDirectory=/
+# The installer state (~/.local/state/ai-sdlc) and tool cache (~/.cache) of
+# the root user that ran up; kubectl and helm keep their caches there too.
+Environment=HOME=/root
+ExecStart=/bin/sh -c 'cd "$AI_SDLC_CHECKOUT" && exec ./install.sh openshift bridge-sync --config "$AI_SDLC_OPENSHIFT_CONFIG"'
+# Root, not a DynamicUser: it rewrites the Caddy environment file in /etc,
+# restarts ai-sdlc-remote-caddy and reads the installer state of the user
+# that ran up. What it does not need is still taken away:
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+# The longest session (probeSeconds 900: measurement, lock wait, restart and
+# checks) stays under two hours; a oneshot still running is not started again.
+TimeoutStartSec=2h
