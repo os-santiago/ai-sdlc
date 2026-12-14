@@ -49,6 +49,7 @@ class DeliveryScopeTests(unittest.TestCase):
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['src/**'],
                                              dependencies={'cachePath': '/deps', 'keyGlobs': ['**/pom.xml']})),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['**'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['*/**'], dependencies=None)),
         ]
         for good in protected:
             with self.subTest(verification=good['verification']):
@@ -61,6 +62,9 @@ class DeliveryScopeTests(unittest.TestCase):
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['pom.xml'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['*/pom.xml'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['rest-villains/pom.xml'], dependencies=None)),
+            # A first segment matching pom.xml and mod, but not every directory.
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['*o*/**'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['??*/**'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['.mvn/**', 'mvnw'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=[],
                                              dependencies={'cachePath': '/deps', 'keyGlobs': ['package-lock.json']})),

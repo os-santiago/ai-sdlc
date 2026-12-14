@@ -32,6 +32,7 @@ func TestProtectsPOMsRequiresAGlobCoveringEveryDepth(t *testing.T) {
 		{Verification: &Verification{HarnessGlobs: []string{"**/pom.xml"}}},
 		{Verification: &Verification{HarnessGlobs: []string{"pom.xml", "*/pom.xml", "**/pom.xml"}}},
 		{Verification: &Verification{HarnessGlobs: []string{"**"}}},
+		{Verification: &Verification{HarnessGlobs: []string{"*/**"}}},
 		{Verification: &Verification{Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.xml", ".mvn/**", "mvnw"}}}},
 		{Verification: &Verification{HarnessGlobs: []string{"src/**"}, Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"**/pom.*"}}}},
 	} {
@@ -47,6 +48,9 @@ func TestProtectsPOMsRequiresAGlobCoveringEveryDepth(t *testing.T) {
 		{Verification: &Verification{HarnessGlobs: []string{"*/pom.xml"}}},
 		{Verification: &Verification{HarnessGlobs: []string{"pom.xml", "*/pom.xml", "*/*/pom.xml"}}},
 		{Verification: &Verification{HarnessGlobs: []string{"rest-villains/**/pom.xml"}}},
+		// A first segment matching pom.xml and mod, but not every directory.
+		{Verification: &Verification{HarnessGlobs: []string{"*o*/**"}}},
+		{Verification: &Verification{Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"??*/**"}}}},
 		{Verification: &Verification{HarnessGlobs: []string{".mvn/**", "mvnw", "mvnw.cmd"}}},
 		{Verification: &Verification{Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"package-lock.json", ".npmrc"}}}},
 		{Verification: &Verification{HarnessGlobs: []string{"src/**"}, Dependencies: &Dependencies{CachePath: "/deps", KeyGlobs: []string{"mvnw"}}}},

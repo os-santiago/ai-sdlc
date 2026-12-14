@@ -126,12 +126,18 @@ def delivery_scope(manifest, environment, registry=None):
     return {'namespace': delivery['namespace']}
 
 
+# project pomProbes: the paths a glob must match to cover pom.xml at every depth.
+POM_PROBES = ('pom.xml', 'mod/pom.xml', 'a/pom.xml', '_/pom.xml')
+
+
 def poms_protected(manifest):
     """project.Manifest.ProtectsPOMs: the manifest's verification guards every
     pom.xml a merge can carry when one of its verification.harnessGlobs or
-    verification.dependencies.keyGlobs matches a POM at the root and nested —
-    only a '**' segment spans directories, so one glob matching both probes
-    reaches pom.xml at every depth. The delivery dependency refresh compiles
+    verification.dependencies.keyGlobs matches pom.xml at every depth: it
+    matches every one of POM_PROBES (see pomProbes in
+    runtime/k8s/internal/project/dependency_refresh.go for why these probes
+    suffice; *o*/** matches pom.xml and mod/pom.xml, not src/pom.xml). The
+    delivery dependency refresh compiles
     and packages the merged POMs outside the sandbox (egress to the
     repository manager only), so it is safe only then
     (docs/operations/delivery-controller.md#dependency-refresh)."""
@@ -142,8 +148,7 @@ def poms_protected(manifest):
     dependencies = verification.get('dependencies')
     if isinstance(dependencies, dict):
         globs += [g for g in (dependencies.get('keyGlobs') or []) if isinstance(g, str)]
-    return any(dependency_cache_install.match_glob(g, 'pom.xml')
-               and dependency_cache_install.match_glob(g, 'mod/pom.xml') for g in globs)
+    return any(all(dependency_cache_install.match_glob(g, probe) for probe in POM_PROBES) for g in globs)
 
 
 # The Kubernetes default service node port range (project.MinDeliveryNodePort
