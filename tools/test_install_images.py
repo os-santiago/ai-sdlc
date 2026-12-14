@@ -520,6 +520,23 @@ class SignatureVerificationTests(unittest.TestCase):
             images.Cosign('cosign', sleep=lambda seconds: None).verify('worker', DIGEST_B, SHA)
         self.assertEqual(len(calls), 2)
 
+    def test_cosign_3_mismatch_causes_are_never_retried(self):
+        for cause in (b'no matching CertificateIdentity found, last error: expected SAN value "x", got "y"',
+                      b'expected issuer value "https://token.actions.githubusercontent.com", got "z"',
+                      b'failed to verify signature', b'x509: certificate signed by unknown authority'):
+            calls = []
+
+            def failing(command, stdout, stderr, **kwargs):
+                calls.append(command)
+                stderr.write(b'Error: ' + cause + b' (after: read: connection reset by peer)\n')
+                return subprocess.CompletedProcess(command, 1)
+
+            with self.subTest(cause=cause), patch.object(images.subprocess, 'run', side_effect=failing), \
+                    self.assertRaises(images.ImageSignatureRejected) as raised:
+                images.Cosign('cosign', sleep=lambda seconds: None).verify('worker', DIGEST_B, SHA)
+            self.assertNotIsInstance(raised.exception, images.ImageVerificationUnavailable)
+            self.assertEqual(len(calls), 1)
+
     def test_one_image_with_its_retries_stays_within_its_bound(self):
         clock = [1000.0]
         timeouts = []

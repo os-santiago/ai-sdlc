@@ -55,8 +55,12 @@ VERIFY_MIN_ATTEMPT_SECONDS = 10
 # network phrase appears beside it (one fetch failed, another did not match).
 # Only causes count: cosign also puts its "no matching signatures:" prefix in
 # front of a failed signature download, which stays retryable.
+# The cosign 2.x causes, then the sigstore-go wording of cosign 3.x bundles. A
+# broad "tlog" is left out: a failed Rekor download names it and is retryable.
 MISMATCH_VERIFY_ERRORS = (b'none of the expected identities', b'mismatch', b'not found in certificate',
-                          b'invalid signature', b'signature verification failed')
+                          b'invalid signature', b'signature verification failed', b'failed to verify signature',
+                          b'no matching certificateidentity', b'expected san', b'expected issuer',
+                          b'unknown authority', b'unable to verify sct')
 
 
 class SignatureError(ValueError):
