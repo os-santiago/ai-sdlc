@@ -232,7 +232,8 @@ class Cosign:
         """One image: each attempt within VERIFY_SECONDS, the image with its
         retries within VERIFY_IMAGE_SECONDS, all images within VERIFY_DEADLINE.
         A retry starts only with VERIFY_MIN_ATTEMPT_SECONDS left after its
-        backoff, so a late retry never turns the network cause into a timeout."""
+        backoff, so a retry does not start too late to be useful (one that then
+        hangs past its time is still reported as a timeout)."""
         deadline = min(time.monotonic() + VERIFY_IMAGE_SECONDS, self.deadline)
         for backoff in VERIFY_BACKOFF_SECONDS + (None,):
             try:

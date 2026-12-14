@@ -61,8 +61,9 @@ class KubectlReadRetryTests(unittest.TestCase):
                 self.assertEqual((result.returncode, calls), (0, 2))
                 self.assertIn('retrying the read', result.stderr)
 
-    def test_a_wait_failing_after_the_budget_is_not_retried(self):
-        # A failure that arrives after the 90 s budget (a long wait) runs once.
+    def test_a_retry_past_the_budget_is_not_started(self):
+        # The same condition that keeps a failure after a long wait from being
+        # retried: elapsed time plus the next backoff above 90 s.
         result, calls = self.run_wrapper(['rollout', 'status', 'deploy/x', '--timeout', '300s'], FAILS='1',
                                          KUBECTL_READ_RETRY_BACKOFFS='91')
         self.assertEqual((result.returncode, calls), (2, 1))
