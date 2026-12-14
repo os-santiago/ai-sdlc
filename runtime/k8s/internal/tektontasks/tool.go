@@ -315,11 +315,14 @@ func journaledRun(ctx context.Context, cluster Cluster, journal ToolJournal, req
 		c, cancel := cleanupContext()
 		defer cancel()
 		if err := journal.Finish(c, sequence, record); err != nil {
-			// A refused finish leaves the entry started — which the
-			// journal then uses to refuse the generation's next call —
-			// or committed while still reporting an error. One bounded
-			// retry within the same cleanup window reconciles either
-			// way; a finish is idempotent for the store (#1086).
+			// A refused finish leaves the entry started, which the
+			// journal then uses to refuse the generation's next call.
+			// One retry within the same cleanup window recovers a
+			// transient refusal (#1086). The store records an outcome
+			// exactly once: a finish that committed while reporting an
+			// error is refused by the retry and stays reported as an
+			// error, but its entry is finished, so the next call is not
+			// refused.
 			return journal.Finish(c, sequence, record)
 		}
 		return nil
