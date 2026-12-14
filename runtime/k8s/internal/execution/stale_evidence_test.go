@@ -18,22 +18,25 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
-// Unchanged evidence that is only older than its window is named apart from a
-// missing or changed snapshot. Both still refuse: neither authorizes anything.
+// Unchanged evidence behind a stale repository watermark is named apart from
+// a missing or changed snapshot. Both still refuse: neither authorizes
+// anything. One issue's old observation with a fresh watermark (audit F2) is
+// not named stale: no complete scan is known to refresh it.
 func TestExecutionReadinessNamesStaleEvidenceApartFromAChangedSnapshot(t *testing.T) {
 	cases := map[string]struct {
 		mutation string
 		stale    bool
 	}{
-		"stale-poller":                {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true},
-		"stale-observation":           {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true},
-		"stale-and-newer-intake":      {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false},
-		"stale-and-newer-plan":        {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE planning_heads SET generation=2`, false},
-		"stale-and-withdrawn":         {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false},
-		"stale-and-changed-criteria":  {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false},
-		"stale-and-observation-other": {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET authority_revision=repeat('d',64)`, false},
-		"missing-poll-proof":          {`UPDATE intake_cursors SET watermark=NULL`, false},
-		"future-poll-proof":           {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false},
+		"stale-poller":                 {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true},
+		"stale-observation":            {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, false},
+		"stale-poller-and-observation": {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true},
+		"stale-and-newer-intake":       {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false},
+		"stale-and-newer-plan":         {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE planning_heads SET generation=2`, false},
+		"stale-and-withdrawn":          {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false},
+		"stale-and-changed-criteria":   {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false},
+		"stale-and-observation-other":  {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET authority_revision=repeat('d',64)`, false},
+		"missing-poll-proof":           {`UPDATE intake_cursors SET watermark=NULL`, false},
+		"future-poll-proof":            {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -93,6 +96,26 @@ func TestLifecycleAuthorizeNamesStaleEvidenceAndRecovers(t *testing.T) {
 	var waits interface{ EvidenceWait() time.Duration }
 	if !errors.Is(err, ErrAuthority) || !errors.As(err, &named) || named.AuthorityStep() != "snapshot" || errors.As(err, &waits) {
 		t.Fatal("changed snapshot not refused at once by its own step", err)
+	}
+}
+
+// One issue's old observation with a fresh intake watermark stops the
+// running generation at once (step snapshot, no wait), as before #1283.
+func TestLifecycleAuthorizeObservationOnlyStaleStopsAtOnce(t *testing.T) {
+	f, l, load, pod := modelLifecycleFixture(t)
+	scope, err := l.ActivateModel(context.Background(), load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startModelLifecycle(t, l, pod)
+	if _, err = f.Admin.Pool.Exec(`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = l.Authorize(context.Background(), scope)
+	var named interface{ AuthorityStep() string }
+	var waits interface{ EvidenceWait() time.Duration }
+	if !errors.Is(err, ErrAuthority) || !errors.As(err, &named) || named.AuthorityStep() != "snapshot" || errors.As(err, &waits) {
+		t.Fatal("observation-only stale evidence did not stop at once", err)
 	}
 }
 
@@ -204,8 +227,25 @@ func TestOtherEvidenceReadersReturnNothingWhenStale(t *testing.T) {
 	}
 	for name, read := range returning {
 		e, err := read()
-		if !errors.Is(err, store.ErrEvidenceStale) || !errors.Is(err, store.ErrExecution) || e.IntakeEvent == "" {
-			t.Fatalf("%s: stale read must return the evidence with ErrEvidenceStale: %v", name, err)
+		if !errors.Is(err, store.ErrRepositoryEvidenceStale) || !errors.Is(err, store.ErrEvidenceStale) || !errors.Is(err, store.ErrExecution) || e.IntakeEvent == "" {
+			t.Fatalf("%s: stale read must return the evidence with ErrRepositoryEvidenceStale: %v", name, err)
+		}
+	}
+	// Only this issue's observation is old: plain ErrEvidenceStale, never
+	// the repository-wide sentinel; the other readers still return nothing.
+	if _, err := f.Admin.Pool.Exec(`UPDATE intake_cursors SET watermark=clock_timestamp(); UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	for name, read := range readers {
+		e, err := read()
+		if !errors.Is(err, store.ErrEvidenceStale) || !reflect.DeepEqual(e, store.ExecutionEvidence{}) {
+			t.Fatalf("%s: observation-stale read returned evidence or another error: %v", name, err)
+		}
+	}
+	for name, read := range returning {
+		e, err := read()
+		if !errors.Is(err, store.ErrEvidenceStale) || errors.Is(err, store.ErrRepositoryEvidenceStale) || e.IntakeEvent == "" {
+			t.Fatalf("%s: observation-stale read must be plain ErrEvidenceStale: %v", name, err)
 		}
 	}
 }
@@ -220,14 +260,15 @@ func TestCandidateSnapshotNamesStaleEvidenceAndRecovers(t *testing.T) {
 		mutation string
 		stale    bool
 	}{
-		"stale-poller":               {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true},
-		"stale-observation":          {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true},
-		"stale-and-newer-intake":     {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false},
-		"stale-and-withdrawn":        {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false},
-		"stale-and-changed-criteria": {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false},
-		"stale-and-not-running":      {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET status='blocked'`, false},
-		"missing-poll-proof":         {`UPDATE intake_cursors SET watermark=NULL`, false},
-		"future-poll-proof":          {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false},
+		"stale-poller":                 {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'`, true},
+		"stale-observation":            {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, false},
+		"stale-poller-and-observation": {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`, true},
+		"stale-and-newer-intake":       {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE intake_heads SET generation=2`, false},
+		"stale-and-withdrawn":          {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE admissions SET decision='rejected'`, false},
+		"stale-and-changed-criteria":   {`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET acceptance_criteria='["Different scope"]'`, false},
+		"stale-and-not-running":        {`UPDATE intake_cursors SET watermark=clock_timestamp()-interval '10 minutes'; UPDATE work_items SET status='blocked'`, false},
+		"missing-poll-proof":           {`UPDATE intake_cursors SET watermark=NULL`, false},
+		"future-poll-proof":            {`UPDATE intake_cursors SET watermark=clock_timestamp()+interval '1 hour'`, false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

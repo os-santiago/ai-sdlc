@@ -196,16 +196,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	}
 	claim, e := Claim(ctx, r.Component.DB, ready, id)
 	if e != nil {
-		if RetainQueued(e) {
-			// Stale or unobservable evidence is not a revocation: the
-			// request stays queued, within its own expiry (#1286).
-			if errors.Is(e, errSnapshotStale) {
-				return "source-deferred", ControllerError{"source-preflight-snapshot-stale"}
-			}
-			return "source-deferred", ControllerError{"source-preflight-authority"}
-		}
-		_ = r.Component.DB.RejectQueuedExecution(ctx, id)
-		return "rejected", ErrAuthority
+		return claimRefusal(ctx, r.Component.DB, id, e)
 	}
 	prep, e := prepare(ctx, r.Component.DB, func(ctx context.Context) (PreparationInputs, error) { v, _, e := load(ctx); return v, e }, claim, func(ctx context.Context, repository, sha string) (workspacebundle.Bundle, error) {
 		if ctx.Err() != nil || repository != source.repository || sha != source.bundle.SourceSHA {
@@ -317,4 +308,20 @@ func (r Runtime) gateway() (*modelbroker.Provider, error) {
 		endpoint = "http://127.0.0.1:8787/v1/chat/completions"
 	}
 	return modelbroker.NewProvider(modelbroker.ProviderConfig{Endpoint: endpoint, BearerToken: string(secret), AllowLoopbackHTTP: true, TimeoutSeconds: r.ProviderTimeoutSeconds})
+}
+
+// claimRefusal maps a refused Claim to the poll state. Repository-wide stale
+// or unobservable evidence is not a revocation: the request stays queued,
+// within its own expiry (#1286). Anything else, including one issue's stale
+// observation while intake scans are healthy, retires the request so it does
+// not hold the global queue head.
+func claimRefusal(ctx context.Context, db *store.DB, id string, e error) (string, error) {
+	if RetainQueued(e) {
+		if errors.Is(e, ErrSnapshotStale) {
+			return "source-deferred", ControllerError{"source-preflight-snapshot-stale"}
+		}
+		return "source-deferred", ControllerError{"source-preflight-authority"}
+	}
+	_ = db.RejectQueuedExecution(ctx, id)
+	return "rejected", ErrAuthority
 }

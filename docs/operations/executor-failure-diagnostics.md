@@ -506,8 +506,8 @@ steps:
 
 | Step | Meaning |
 |---|---|
-| `snapshot` | The issue evidence is missing or changed: a new issue revision or labels, a withdrawn or changed admission or plan, other criteria, or another authority revision |
-| `snapshot-stale` | The issue evidence is unchanged, but the intake poll watermark or the issue's observation is older than the evidence window (twice `pollSeconds`, at most 300 s) |
+| `snapshot` | The issue evidence is missing or changed: a new issue revision or labels, a withdrawn or changed admission or plan, other criteria, or another authority revision. Also unchanged evidence whose own observation is older than the evidence window while the repository's intake watermark is fresh |
+| `snapshot-stale` | The issue evidence is unchanged, but the repository's intake poll watermark is older than the evidence window (twice `pollSeconds`, at most 300 s): intake scans are failing |
 
 Intake records the poll watermark only after a complete scan. One incomplete
 scan (`intake scan incomplete at <step>; cursor retained`, see
@@ -524,6 +524,13 @@ changed. Battery 29 lost a 16-call attempt to this at the publication check
 scans in a row (then retried after 1 and 2 minutes) stopped a generation as
 `execution-authority-snapshot-stale` and a verification as
 `candidate-import-fence`.
+
+Only this repository-wide staleness is `snapshot-stale`. With a fresh
+watermark (scans complete) an issue whose own observation is older than the
+window is held behind another issue's lane, deleted or transferred: no
+complete scan is known to refresh it, so it is `snapshot` and refuses at once,
+as before. Nothing below waits for it, and a queued generation in that state
+is retired instead of retained ([source availability](source-availability.md)).
 
 ### Bounded wait for stale evidence
 
@@ -594,7 +601,8 @@ step existed, stale evidence was reported as `snapshot` by the broker and as
 The verifier repeats its current proof (the signed request, the candidate, the
 issue evidence and the installed policy) before every effect: before each
 create, before each import, around collecting results and before it records
-the outcome (its fence). When the only fault is stale issue evidence, the
+the outcome (its fence). When the only fault is repository-wide stale issue
+evidence (the intake watermark is old because scans are failing), the
 fence waits the same way: it checks the complete proof again every 3 seconds
 until the evidence is fresh, the same bound (`2 × pollSeconds + 90 s`, at most
 5 minutes) ends, the verification claim has 15 seconds left, or the
@@ -616,19 +624,23 @@ the fence stops as before at its own step (for example
 The verifier reads stale evidence like the worker does: a changed snapshot
 (another issue revision, a withdrawn admission or plan, other criteria, work
 that is no longer running) and every other refusal (policy, receipt, recipe,
-claim) still stop at once, also during a wait. Stale evidence is unavailable
+claim) still stop at once, also during a wait, and so does one issue's old
+observation while the watermark is fresh: it is rejected as before.
+Repository-wide stale evidence is unavailable
 evidence, never a rejection: a queued verification or review whose proof is
 only stale is observed again on the next poll (`observation-unavailable`)
 instead of being rejected, and a verification-failure repair handoff stays
 pending instead of ending as `stale`.
 
 Queued verifications and reviews are taken oldest first, so a request whose
-evidence stays stale for a long time (its issue was transferred or deleted and
-is no longer listed, or intake cannot scan at all because of a DNS outage or a
-rate limit) holds the head of its queue: newer requests of the repository wait
+evidence stays stale repository-wide for a long time (intake cannot scan at
+all because of a DNS outage or a rate limit) holds the head of its queue: newer requests of the repository wait
 behind it until the evidence is fresh again or the request expires
 (`verification.MaxCommandAge`, 30 minutes). Before, such a request was rejected
 at once. Nothing is authorized meanwhile; the hold is bounded by the expiry.
+An issue that was transferred or deleted and is no longer listed while the
+other scans complete has only its own observation stale, so its request is
+rejected at once and does not hold the queue.
 
 The independent review, publication and merge stages do not wait yet: stale
 evidence still stops their in-flight checks at once (review as `uncertain`,
@@ -1065,7 +1077,7 @@ step, for example `candidate-import-transfer-timeout`:
 
 | Step | Meaning |
 |---|---|
-| `import-renew`, `import-fence` | The claim renewal or the authority fence before an import failed. A fence whose only fault is stale issue evidence first waits for a complete intake scan (see [verification and stale evidence](#verification-and-stale-evidence)) |
+| `import-renew`, `import-fence` | The claim renewal or the authority fence before an import failed. A fence whose only fault is repository-wide stale issue evidence (failing intake scans) first waits for a complete intake scan (see [verification and stale evidence](#verification-and-stale-evidence)) |
 | `unimported-success` | The pod succeeded before its source was imported |
 | `observe-request`, `observe-permission`, `observe-status` | Reading the pod failed, was denied, or returned another status |
 | `observe-template`, `observe-phase`, `observe-container`, `observe-progress` | The pod differs from its template, failed, has a refused container state, or ended without a completed tests container |

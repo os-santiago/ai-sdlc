@@ -106,8 +106,9 @@ func currentProof(ctx context.Context, db *store.DB, load PolicyLoader, id strin
 	if errors.Is(err, store.ErrObservationUnavailable) {
 		return unavailable()
 	}
-	// Unchanged evidence older than its window (only CandidateSnapshot
-	// reports it, with the validated snapshot) still runs every check below,
+	// Unchanged evidence behind a stale repository watermark (only
+	// CandidateSnapshot reports it, with the validated snapshot) still runs
+	// every check below,
 	// so a changed revision, recipe, policy or receipt refuses at once; it is
 	// reported as stale only when all of them pass.
 	stale := false
@@ -134,10 +135,11 @@ func currentProof(ctx context.Context, db *store.DB, load PolicyLoader, id strin
 	return c, candidate, snapshot, nil
 }
 
-// evidenceStale refuses a proof whose only fault is issue evidence older than
-// its window: the snapshot is unchanged and every other check passed, but no
-// complete intake scan has refreshed it (for example while GitHub answers
-// 5xx). It unwraps to store.ErrObservationUnavailable, so a queued request is
+// evidenceStale refuses a proof whose only fault is issue evidence behind a
+// stale repository intake watermark (execution.ErrSnapshotStale): the
+// snapshot is unchanged and every other check passed, but no complete intake
+// scan has run (for example while GitHub answers 5xx). A single issue's old
+// observation while scans are healthy is rejected instead. It unwraps to store.ErrObservationUnavailable, so a queued request is
 // observed again before its expiry instead of being rejected, and every
 // caller that requires a current proof still refuses. EvidenceWait bounds how
 // long an in-flight step may wait for a complete scan (awaitFreshProof);

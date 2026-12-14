@@ -56,7 +56,10 @@ func verifiedSnapshotStatus(ctx context.Context, db *store.DB, p authority.Polic
 	if errors.Is(err, store.ErrEvidenceStale) {
 		// Stale evidence never authorizes. A changed snapshot still refuses
 		// at once; only otherwise unchanged evidence is reported as stale.
-		if _, err := validateSnapshotEvidence(p, config, c, expectedStatus, e); err != nil {
+		// Only repository-wide staleness (failing intake scans) is worth
+		// waiting for; a single issue's old observation with healthy scans
+		// refuses as any other authority stop.
+		if _, verr := validateSnapshotEvidence(p, config, c, expectedStatus, e); verr != nil || !errors.Is(err, store.ErrRepositoryEvidenceStale) {
 			return intake.Snapshot{}, ErrAuthority
 		}
 		return intake.Snapshot{}, ErrSnapshotStale
@@ -70,10 +73,15 @@ func verifiedSnapshotStatus(ctx context.Context, db *store.DB, p authority.Polic
 	return validateSnapshotEvidence(p, config, c, expectedStatus, e)
 }
 
-// ErrSnapshotStale: the signed issue evidence is unchanged, but its intake
-// poll watermark or issue observation is older than the evidence window, for
-// example after one incomplete intake scan. A later complete scan can refresh
-// it; until then nothing is authorized.
+// ErrSnapshotStale: the signed issue evidence is unchanged, but the
+// repository's intake poll watermark is older than the evidence window
+// (store.ErrRepositoryEvidenceStale), for example while intake scans fail on
+// GitHub 5xx. The next complete scan refreshes every issue of the repository;
+// until then nothing is authorized. A single issue whose observation alone is
+// old while scans are healthy (held behind a lane, deleted or transferred) is
+// not reported as stale: it refuses with plain ErrAuthority, because no
+// complete scan is known to refresh it and waiting on it would only hold the
+// queue.
 // It wraps ErrAuthority, so every caller that refused before still refuses.
 // CandidateSnapshot returns it with the validated stale snapshot, so the
 // verifier can still refuse a changed revision at once.
@@ -84,8 +92,10 @@ var ErrSnapshotStale = fmt.Errorf("%w: issue evidence older than the window", Er
 // own expiry; a verification command cannot extend generation authority.
 //
 // Evidence that is only older than its window is validated like fresh
-// evidence: a changed snapshot refuses with ErrAuthority at once, and an
-// unchanged one returns ErrSnapshotStale together with the snapshot, which
+// evidence: a changed snapshot refuses with ErrAuthority at once, as does an
+// unchanged one whose staleness is only its own observation; an unchanged one
+// behind a stale repository watermark returns ErrSnapshotStale together with
+// the snapshot, which
 // authorizes nothing and lets the caller finish its own checks before it
 // waits for a complete intake scan.
 func CandidateSnapshot(ctx context.Context, db *store.DB, p authority.Policy, config intake.Config, c Command) (intake.Snapshot, error) {
@@ -98,8 +108,8 @@ func CandidateSnapshot(ctx context.Context, db *store.DB, p authority.Policy, co
 	}
 	e, err := db.ReadVerificationEvidence(ctx, c.WorkItemID, c.Repository, c.IssueNumber, age)
 	if errors.Is(err, store.ErrEvidenceStale) {
-		observed, err := validateSnapshotEvidence(p, config, c, "running", e)
-		if err != nil {
+		observed, verr := validateSnapshotEvidence(p, config, c, "running", e)
+		if verr != nil || !errors.Is(err, store.ErrRepositoryEvidenceStale) {
 			return intake.Snapshot{}, ErrAuthority
 		}
 		return observed, ErrSnapshotStale

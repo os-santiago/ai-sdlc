@@ -223,8 +223,10 @@ func (e authorityStop) Unwrap() error         { return ErrAuthority }
 func (e authorityStop) AuthorityStep() string { return string(e) }
 
 // staleEvidence refuses like any authority stop, at the step snapshot-stale:
-// the issue evidence is unchanged but older than the evidence window (for
-// example after one incomplete intake scan). EvidenceWait bounds how long a
+// the issue evidence is unchanged but the repository's intake watermark is
+// older than the evidence window (ErrSnapshotStale: intake scans are failing).
+// A single issue's old observation while scans are healthy is never this
+// step; it refuses at snapshot at once. EvidenceWait bounds how long a
 // caller may wait for a later complete scan to refresh it before refusing
 // with the same step. Waiting never extends the claim, scope or call deadline,
 // and a changed snapshot is the step snapshot instead, never this one.
