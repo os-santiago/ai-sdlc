@@ -124,8 +124,12 @@ func TestRunChecksScopeBeforeTheFetch(t *testing.T) {
 	if first["scopeBeforeSource"] == 0 || first["fetch"] == 0 || first["scopeBeforeSource"] > first["fetch"] || first["ClaimPublication"] < first["refuse"] {
 		t.Fatal("scope is not checked before the fetch and the claim", first)
 	}
-	// The scope refusal, the source bound and both tree plan refusals.
-	if refusals != 4 {
+	// The scope refusal, the source bound, both tree plan refusals and the
+	// moved base (issue #1265), which is checked before the claim.
+	if refusals != 5 {
 		t.Fatal("refusal sites", refusals)
+	}
+	if first["baseMoved"] == 0 || first["baseMoved"] > first["ClaimPublication"] {
+		t.Fatal("the base is not checked before the claim", first)
 	}
 }

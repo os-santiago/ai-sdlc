@@ -189,7 +189,7 @@ the instant of the `404`.
 | tree | `GET /git/trees/<sha>` is 200, same SHA, not truncated | 404: `not-sent` | `mismatch` or `unavailable` |
 | commit | `GET /git/commits/<sha>` is 200 with the planned tree, single parent, message, and the plan's identity as author and committer | 404: `not-sent` | `mismatch` or `unavailable` |
 | branch | `GET /git/ref/heads/<branch>` is 200: a commit ref at exactly the planned SHA | 404: `unproven` (stays quarantined) | at another SHA: `mismatch` |
-| pull request | `GET /pulls?state=all&head=<owner>:<branch>` lists exactly one PR: open, not draft, head is the branch at the planned SHA in this repository, base `main` at the planned source SHA (the check the writer applies to the creation response), body carries the plan digest | the list is empty and `GET /git/ref/heads/<branch>` still shows the branch at the planned SHA: `not-sent` | several PRs; a closed, edited, retargeted or differently based one; or an empty list while the branch is gone or moved: `mismatch` |
+| pull request | `GET /pulls?state=all&head=<owner>:<branch>` lists exactly one PR: open, not draft, head is the branch at the planned SHA in this repository, base `main` at the planned source SHA (the check the writer applies to the creation response), body carries the plan digest. The same PR with any other valid commit SHA as its base is `base-moved` | the list is empty and `GET /git/ref/heads/<branch>` still shows the branch at the planned SHA: `not-sent` | several PRs; a closed, edited, retargeted one; a base SHA that is not a valid commit SHA; or an empty list while the branch is gone or moved: `mismatch` |
 
 Outcome names are closed:
 
@@ -200,6 +200,13 @@ Outcome names are closed:
   current state, not about the network. A request may have left and been rejected
   or never applied; what matters is that the planned object does not exist and,
   after the settle window, cannot appear.
+- `base-moved` (pull request only, issue #1265): the planned pull request
+  exists, on a base that moved after the source was read. GitHub records the
+  tip of `main` at creation as the base, so a PR opened after another lane
+  merged has a newer base; its head is still the planned commit, whose only
+  parent is the source. The effect is known: its receipt is recorded as for
+  `completed`. The request stays failed and is never merged; close the PR
+  before re-delivering the issue ([main moved since the source](publication-controller.md#main-moved-since-the-source)).
 - `mismatch`: something exists that is not the planned effect. The publication stays quarantined.
 - `unavailable`: the forge, the source or the journal could not be read or
   written, including any non-200, non-404 status. The publication stays quarantined.
@@ -366,10 +373,11 @@ this change. The bounded log line names the effect kind and the reason.
   recorded as not sent. Confirm read-only that it is the runtime's PR (head branch
   and head SHA). Then record its receipt by hand and leave the PR closed, or
   reopen and restore it so that the next observation completes it.
-- **Pull request on another base** (`effect=pull-request outcome=mismatch`): the
-  PR's recorded base is not the planned source commit. GitHub may have opened it
-  after `main` moved, which the writer would have refused. Decide by hand whether
-  it is acceptable; the current `main` never proves the original base.
+- **Pull request on another base**: a PR that matches the plan in every other
+  field, on a valid other base commit, is no longer a mismatch: it is
+  `effect=pull-request outcome=base-moved` and resolves itself (see the outcome
+  list). Only a base that is not a valid commit SHA, or a base change together
+  with any other difference, stays a `mismatch`.
 - **Pull request absent but branch gone** (`effect=pull-request outcome=mismatch`):
   the list is empty, but the head branch was deleted or moved, so a PR opened
   from it may no longer match the head filter. Search the PRs for the plan digest.

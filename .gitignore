@@ -24,3 +24,6 @@ node_modules/
 /.actionlint-sweep.*.yml
 __pycache__/
 *.py[cod]
+# The project manifest variant ./install.sh openshift up writes beside its
+# configuration (production.bootstrap.manifestOutput default).
+*.project-manifest.openshift.json
