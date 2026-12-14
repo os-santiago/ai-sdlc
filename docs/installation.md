@@ -261,14 +261,17 @@ all services to observation without deleting issue history, credentials or data.
 The installer only configures infrastructure; it does not manufacture issue
 events or complete a workflow stage.
 
-Keep the same `--cluster` name when switching profiles and checking the
-result; the name selects the installation while `--profile` selects its
-authority:
+The table below addresses a separate installation named `ai-sdlc-dev`; the
+commands above, which omit `--cluster`, address the default `ai-sdlc`. Keep the
+same `--cluster` name and `--provider` when switching profiles and checking the
+result: the name selects the installation, `--provider` the container runtime
+it was created with (`auto` prefers Docker when both are installed), and
+`--profile` its authority:
 
 | Step | Maintenance | Shadow |
 | --- | --- | --- |
-| Apply | `./install.sh local --cluster ai-sdlc-dev --profile maintenance` | `./install.sh local --cluster ai-sdlc-dev --profile shadow --github-auth gh-cli` |
-| Check | `./install.sh status --cluster ai-sdlc-dev` | `./install.sh status --cluster ai-sdlc-dev` |
+| Apply | `./install.sh local --cluster ai-sdlc-dev --provider podman --profile maintenance` | `./install.sh local --cluster ai-sdlc-dev --provider podman --profile shadow --github-auth gh-cli` |
+| Check | `./install.sh status --cluster ai-sdlc-dev --provider podman` | `./install.sh status --cluster ai-sdlc-dev --provider podman` |
 
 Under `shadow` an accepted issue produces a signed, blocked plan: the profile
 grants no execution authority, so nothing is merged, released or deployed and
