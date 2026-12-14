@@ -1,7 +1,8 @@
 // Package publicationrecovery resolves an uncertain publication effect by a
 // read-only observation of the forge. It never writes to the forge, never
 // resumes or retries the original publication, and never weakens the journal:
-// an effect changes only to a receipt (it exists exactly as planned) or to a
+// an effect changes only to a receipt (it exists exactly as planned, or for a
+// pull request, as planned on a base that has since moved) or to a
 // known no-send (the forge proves it absent, which a missing branch cannot;
 // for a republish, the branch is read away from the repaired commit, so the
 // conditional update is not applied). Every other observation keeps the
@@ -48,6 +49,11 @@ const (
 	// deleted, so its absence does not prove the request was not applied.
 	// Quarantined.
 	Unproven = "unproven"
+	// BaseMoved: the planned pull request exists on a base that moved after
+	// the source was read (publication.ObservedBaseMoved, issue #1265). The
+	// effect is known: its receipt is recorded as for Completed, so it never
+	// quarantines. The request stays failed and is never merged.
+	BaseMoved = "base-moved"
 )
 
 // Step reports one reconciliation attempt. It carries no body, token or URL.
@@ -198,7 +204,7 @@ func (r *Reconciler) Step(ctx context.Context, observer Observer) (Step, bool, e
 	}
 	step := Step{selected.Kind, r.reconcile(ctx, observer, *selected)}
 	r.mu.Lock()
-	if step.Outcome == Completed || step.Outcome == NotSent {
+	if step.Outcome == Completed || step.Outcome == NotSent || step.Outcome == BaseMoved {
 		delete(r.failures, selected.EffectToken)
 		delete(r.next, selected.EffectToken)
 	} else {
@@ -237,7 +243,7 @@ func (r *Reconciler) reconcile(ctx context.Context, observer Observer, c store.P
 		return Unavailable
 	}
 	switch outcome := Classify(c.Kind, seen.State); outcome {
-	case Completed:
+	case Completed, BaseMoved:
 		receipt := store.PublicationReceipt{Version: "ai-sdlc.publication-receipt/v1", Kind: c.Kind, SHA: x.SHA, Observed: true}
 		if c.Kind == publication.EffectBranch || c.Kind == publication.EffectPullRequest || c.Kind == publication.EffectRepublish {
 			receipt.Branch = x.Branch
@@ -262,7 +268,7 @@ func (r *Reconciler) reconcile(ctx context.Context, observer Observer, c store.P
 		if r.DB.ResolvePublicationEffect(ctx, c, &receipt) != nil {
 			return Unavailable
 		}
-		return Completed
+		return outcome
 	case NotSent:
 		if r.DB.ResolvePublicationEffect(ctx, c, nil) != nil {
 			return Unavailable
@@ -287,13 +293,21 @@ func (r *Reconciler) reconcile(ctx context.Context, observer Observer, c store.P
 //     does not hold the repaired commit and can no longer take it. It is
 //     not applied (NotSent): the round stays unpushed, and the merge and
 //     replies keep expecting the chain head, which the branch no longer is.
-//     Quarantining every publication on it would never end.
+//     Quarantining every publication on it would never end;
+//   - base-moved (a pull request only): BaseMoved. The planned pull request
+//     exists, on a base that moved after the source was read; its receipt
+//     is recorded as for exact. For any other kind it is Unavailable.
 //
 // Any other state is Unavailable.
 func Classify(kind, state string) string {
 	switch state {
 	case publication.ObservedExact:
 		return Completed
+	case publication.ObservedBaseMoved:
+		if kind == publication.EffectPullRequest {
+			return BaseMoved
+		}
+		return Unavailable
 	case publication.ObservedAbsent:
 		if kind == publication.EffectBranch {
 			return Unproven

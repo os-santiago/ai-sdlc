@@ -1,4 +1,4 @@
-"""One command for the OpenShift beta: ./install.sh openshift up|down|status --config FILE.
+"""One command for the OpenShift beta: ./install.sh openshift up|down|status|bridge-sync --config FILE.
 
 The beta runs on a disposable OpenShift cluster on the internet (epic #1141,
 item O13). One reviewed JSON file (spec/openshift-beta.schema.json, example
@@ -8,12 +8,15 @@ examples/openshift-beta.json) describes the whole stack:
   when selected, OpenShift sandboxed containers with its KataConfig, or the
   evaluation-only crun RuntimeClass, each waited for with a bounded timeout;
   (2) with an internal delivery registry, the integrated registry's
-  read-only preflight, and the opt-in disableRedirect patch; (3) the existing
-  installer, ./install.sh local --platform openshift, with the flags the file
-  derives (storage classes and the console Route included, and, once the
-  production role has exposed it, --production-url from the admitted
-  production Route); (4) a
-  summary with the console and production URLs routers admitted.
+  read-only preflight, and the opt-in disableRedirect patch; with
+  production.bootstrap, the runtime base image seeded into the integrated
+  registry and the project manifest variant that names it (#1210); (3) the
+  existing installer, ./install.sh local --platform openshift, with the flags
+  the file derives (storage classes, the console Route and that variant
+  included, and, once the production role has exposed it, --production-url
+  from the admitted production Route), then the production role with
+  production.bootstrap; (4) a summary with the console and production URLs
+  routers admitted.
   Idempotent: an existing object is never replaced or
   adopted, so a rerun creates only what is missing. Every invalid file or
   option combination is refused before any change: the file is validated
@@ -37,23 +40,41 @@ whoami) and admins.users, right before the installer (whether the identity
 can be covered is checked before any change); down removes it when up
 created it.
 
---plan prints what up or down would do. For up it is offline: it reads no
-cluster and runs no tool. Every cluster call goes through kubectl or helm with
-the file's kubeconfig and context; no Secret is ever read, and credential
-files are passed to the installer by path only.
+Two privilege tiers (installerIdentity, #1205): the configured kubeconfig
+and context (a cluster administrator) do the bootstrap above and create the
+dedicated installer service account ai-sdlc-system/ai-sdlc-installer with its
+least-privilege roles and the installation's namespaces
+(tools/openshift_installer_identity.py); the installer, Helm, the
+production role and down's removal of the installation then run with a
+short-lived TokenRequest token of it, minted per run, refreshed before it
+expires and kept in a private temporary kubeconfig removed on exit.
+installerIdentity.mode kubeconfig runs everything with the configured
+kubeconfig instead.
+
+--plan prints what up or down would do, and as which identity. For up it is
+offline: it reads no cluster and runs no tool. Every cluster call goes
+through kubectl or helm with the file's kubeconfig and context, or the
+installer identity's private kubeconfig; no Secret is ever read, and
+credential files are passed to the installer by path only.
 
 Unit-tested with a mocked cluster; not yet run against a live cluster
 (docs/operations/openshift.md#quick-start-one-command).
 """
 import argparse
+from contextlib import contextmanager
 import copy
+import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 import candidate_install
@@ -61,9 +82,14 @@ import console_route_options
 import delivery_registry
 import dependency_cache_warm_install as dependency_cache_warm
 import dependency_proxy_install
+import functools
 import install
 import install_console
+import openshift_bridge_egress as bridge_egress
 import openshift_install
+import openshift_installer_identity as installer_identity
+import openshift_production_manifest
+import project_install
 import repository_manager_install
 import tekton_ci_install
 
@@ -102,8 +128,21 @@ CLUSTER_SCOPED_KINDS = ('validatingadmissionpolicies.admissionregistration.k8s.i
                         'priorityclasses.scheduling.k8s.io', 'clusterroles.rbac.authorization.k8s.io',
                         'clusterrolebindings.rbac.authorization.k8s.io', 'runtimeclasses.node.k8s.io')
 POLL_SECONDS = 10
-# Every kubectl request is bounded, so each wait stays within its timeout.
+# Every kubectl request is bounded, so each wait stays within its timeout
+# (plus at most one request: a read inside a wait stops retrying at its
+# deadline).
 REQUEST_TIMEOUT = '30s'
+# Reads (get, the cluster identity) retry these kubectl errors: a host
+# resolver or network blip, or an API server briefly unavailable. Reads have
+# no side effects, so retrying them is safe; any other error raises at once,
+# so a failed read is never taken for an absence (#1243).
+TRANSIENT_READ_ERRORS = install.TRANSIENT_READ_ERRORS
+READ_ATTEMPTS = 6
+READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
+# The retries of one read stop once this much time has passed since its first
+# attempt, so a read inside a wait cannot overshoot that wait's timeout by
+# more than this budget plus one request.
+READ_RETRY_SECONDS = 90
 HELM_LIST_SECONDS = 60
 KATA_WARNING = ('Deleting the KataConfig removes the kata runtime from the worker nodes: the Machine Config Operator '
                 'reverts and reboots every node of the selected pools, one at a time.')
@@ -121,9 +160,14 @@ DEFAULT_TIMEOUTS = {'operatorSeconds': 900, 'kataSeconds': 3600, 'deleteSeconds'
 # OAuth token review (user and groups): one whoami that shows the Group can
 # come from a refreshed instance while the installer's next request reaches
 # a stale one (#1195), so up waits for ADMIN_GROUP_CONFIRMATIONS consecutive
-# reviews that show it, POLL_SECONDS apart.
+# reviews that show it, POLL_SECONDS apart. On a fresh 3-node control plane
+# the last instance took more than 120 s to see a new Group (q8npx beta,
+# #1246), so the wait allows 600 s; it ends as soon as the reviews agree.
 GROUP = 'groups.user.openshift.io'
-ADMIN_GROUP_SECONDS = 120
+ADMIN_GROUP_SECONDS = 600
+# No review has shown the Group after this long: Group objects are not
+# consulted (external OIDC), which never converges, so up refuses early.
+ADMIN_GROUP_UNSEEN_SECONDS = 180
 ADMIN_GROUP_CONFIRMATIONS = 3
 MAX_ADMIN_USERS = 32
 # An OpenShift user name a Group may list: no ':' or '/' (kube:admin and
@@ -266,7 +310,8 @@ def validate(config):
     """Every structural and cross-field rule, before anything runs. The
     installer's offline plan then checks the derived flags (up only)."""
     _fields(config, 'The configuration', ('apiVersion', 'kind', 'cluster', 'kubeconfig', 'context', 'install'),
-            ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage', 'admins'))
+            ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage', 'admins',
+             'installerIdentity', 'modelBridge'))
     if config['apiVersion'] != API_VERSION or config['kind'] != KIND:
         raise ValueError('Unsupported configuration: apiVersion must be ' + API_VERSION + ' and kind ' + KIND)
     _string(config['cluster'], 'cluster', install.CLUSTER_NAME)
@@ -391,9 +436,11 @@ def validate(config):
         raise ValueError('configureImageRegistry applies to install.deliveryRegistry mode internal only')
     validate_dependencies_and_repairs(spec, tekton)
     validate_admins(config)
+    validate_installer_identity(config)
     validate_console(config)
     validate_production(config)
     validate_storage(config)
+    bridge_egress.validate(config)
     return config
 
 
@@ -416,6 +463,37 @@ def validate_admins(config):
         _string_list(admins['users'], 'admins.users', _USER, 0, MAX_ADMIN_USERS, 253)
         if len(set(admins['users'])) != len(admins['users']):
             raise ValueError('admins.users must not repeat a user')
+
+
+def validate_installer_identity(config):
+    """installerIdentity (#1205): which identity installs. serviceaccount
+    (default): the bootstrap tier, with the configured kubeconfig, creates
+    the dedicated installer service account; the installer, Helm and the
+    production role then run with a short-lived token of it. kubeconfig:
+    everything runs with the configured kubeconfig, as before."""
+    if 'installerIdentity' not in config:
+        return
+    identity = config['installerIdentity']
+    _fields(identity, 'installerIdentity', (), ('mode', 'tokenSeconds'))
+    if identity.get('mode', installer_identity.DEFAULT_MODE) not in installer_identity.MODES:
+        raise ValueError('installerIdentity.mode must be ' + ' or '.join(installer_identity.MODES))
+    if 'tokenSeconds' in identity:
+        _integer(identity['tokenSeconds'], 'installerIdentity.tokenSeconds', installer_identity.MIN_TOKEN_SECONDS,
+                 installer_identity.MAX_TOKEN_SECONDS)
+        if identity.get('mode', installer_identity.DEFAULT_MODE) != 'serviceaccount':
+            raise ValueError('installerIdentity.tokenSeconds applies to mode serviceaccount only')
+
+
+def installer_mode(config):
+    return config.get('installerIdentity', {}).get('mode', installer_identity.DEFAULT_MODE)
+
+
+def service_account_mode(config):
+    return installer_mode(config) == 'serviceaccount'
+
+
+def token_seconds(config):
+    return config.get('installerIdentity', {}).get('tokenSeconds', installer_identity.DEFAULT_TOKEN_SECONDS)
 
 
 def admin_group(config):
@@ -600,19 +678,45 @@ def production_role_vars(config):
 
 
 
-# --- production bootstrap (#1165) --------------------------------------------
-# production.bootstrap: up runs the production role on OpenShift
-# (deploy/ansible/local-evaluation/production.yml with
-# ai_sdlc_production_platform openshift) after the installer, which created
-# the delivery pusher and the image pipeline it needs. The role seeds the base
-# image into the integrated registry, writes the project manifest variant
-# that names it, and deploys and smoke-checks each module through its Route
+# --- production bootstrap (#1165, #1210) --------------------------------------
+# production.bootstrap: up seeds the runtime base image into the integrated
+# registry BEFORE the installer, as the administrator (the bootstrap tier has
+# created the production namespace), and installs the project manifest
+# variant that names the seeded digest (tools/openshift_production_manifest.py),
+# so the first install already binds it: one up, no down. After the installer
+# (which creates the delivery pusher and the image pipeline) it runs the
+# production role on OpenShift (deploy/ansible/local-evaluation/production.yml
+# with ai_sdlc_production_platform openshift), which finds the base present
+# and deploys and smoke-checks each module through its Route
 # (docs/operations/openshift.md#production-bootstrap).
+#
+# The seed pushes as a dedicated ServiceAccount (BASE_SEEDER) in the
+# production namespace, bound to system:image-builder there only: the
+# administrator creates both, mints its 10-minute token (TokenRequest, passed
+# to skopeo login on standard input by the role's script) and deletes both
+# right after the seed, which also revokes the token. The chart's delivery
+# pusher does not exist before the installer, and the installer service
+# account holds no registry rights of its own.
+#
+# The variant lives outside the state directory that down deletes:
+# production.bootstrap.manifestOutput, by default beside the configuration
+# file (<file stem>.project-manifest.openshift.json). install.projectManifest
+# stays the operator's source manifest.
 
 PRODUCTION_PLAYBOOK = install.ROOT / 'deploy/ansible/local-evaluation/production.yml'
-PRODUCTION_BOOTSTRAP_FIELDS = ('imageRegistryEndpoint', 'routeCAFile', 'revision')
+SEED_PLAYBOOK = install.ROOT / 'deploy/ansible/local-evaluation/production-seed.yml'
+PRODUCTION_BOOTSTRAP_FIELDS = ('imageRegistryEndpoint', 'routeCAFile', 'revision', 'manifestOutput')
 _REGISTRY_ENDPOINT = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+(:[1-9][0-9]{0,4})?')
 _REVISION = re.compile(r'[0-9a-f]{40}')
+BASE_SEEDER = 'ai-sdlc-base-seeder'
+# The role's ai_sdlc_production_base_repository (roles/production/defaults).
+BASE_REPOSITORY = 'superheroes-jvm-base'
+IMAGE_BUILDER = 'system:image-builder'
+# Before the first seed, the installer's offline validation reads a variant
+# with this digest (the installer checks the registry, not the digest).
+PLACEHOLDER_DIGEST = 'sha256:' + '0' * 64
+SEED_ACCESS_SECONDS = 120
+MANIFEST_SUFFIX = '.project-manifest.openshift.json'
 
 
 def validate_production_bootstrap(config):
@@ -626,26 +730,165 @@ def validate_production_bootstrap(config):
         _string(bootstrap['routeCAFile'], 'production.bootstrap.routeCAFile')
     if 'revision' in bootstrap:
         _string(bootstrap['revision'], 'production.bootstrap.revision', _REVISION, 40)
+    if 'manifestOutput' in bootstrap:
+        _string(bootstrap['manifestOutput'], 'production.bootstrap.manifestOutput')
     spec = config['install']
     if config['production']['exposure'] != 'route':
         raise ValueError('production.bootstrap requires production.exposure route')
     if not (spec.get('tektonCI') and spec.get('delivery')) or (spec.get('deliveryRegistry') or {}).get('mode') != 'internal':
         raise ValueError('production.bootstrap requires install.tektonCI, install.delivery and install.deliveryRegistry.mode '
-                         'internal (the image pipeline and the delivery pusher the role uses)')
+                         'internal')
+
+
+def seeds_base(config):
+    """Whether up seeds the base image before the installer: with
+    production.bootstrap (which requires install.delivery, and so
+    install.projectManifest)."""
+    return 'bootstrap' in config.get('production', {}) and 'projectManifest' in config['install']
 
 
 def production_manifest_variant(config):
-    return install.state_dir(config['cluster']) / 'production/project-manifest.openshift.json'
+    """The project manifest variant up writes and installs (resolved by
+    load: production.bootstrap.manifestOutput, or beside the file)."""
+    return Path(config['production']['bootstrap']['manifestOutput'])
+
+
+def default_manifest_output(config, path):
+    """production.bootstrap.manifestOutput, absolute but with its last
+    component unresolved (a symbolic link there stays visible and is
+    refused), defaulting to <file stem>.project-manifest.openshift.json
+    beside the configuration file."""
+    bootstrap = config['production']['bootstrap']
+    if 'manifestOutput' not in bootstrap:
+        bootstrap['manifestOutput'] = str(path.resolve().parent / (path.stem + MANIFEST_SUFFIX))
+
+
+def check_bootstrap_paths(config, path):
+    """Before any change (up only): the refusals of paths that down would
+    delete (neither install.projectManifest nor the variant may lie inside
+    the state directory), of a variant path that is a symbolic link, a
+    directory, in a missing directory, the configuration or a file it names,
+    or an existing file that is not already a variant (up overwrites it)."""
+    bootstrap = config['production']['bootstrap']
+    state = install.state_dir(config['cluster']).resolve()
+    for name, value in (('install.projectManifest', config['install'].get('projectManifest')),
+                        ('production.bootstrap.manifestOutput', bootstrap['manifestOutput'])):
+        if value and (Path(value) == state or state in Path(value).parents):
+            raise ValueError(name + ' must not be inside the state directory ' + str(state) + ', which down deletes: name '
+                             'the source project manifest in install.projectManifest; up writes the variant it installs '
+                             'to production.bootstrap.manifestOutput (default: beside this file)')
+    # up overwrites the variant after the seed changed the cluster: never
+    # the configuration itself or another file it names (install.projectManifest
+    # may be the variant: seed_production_base allows that one only when it
+    # already names the integrated registry).
+    output = Path(bootstrap['manifestOutput'])
+    named = {'the configuration file': str(path.resolve()), 'kubeconfig': config['kubeconfig'],
+             'production.bootstrap.routeCAFile': bootstrap.get('routeCAFile')}
+    named.update({'install.' + key: config['install'].get(key) for key in PATH_FIELDS if key != 'projectManifest'})
+    if config['install'].get('images', 'auto') != 'auto':
+        named['install.images'] = config['install']['images']
+    for name, value in named.items():
+        if value and (output == Path(value) or same_file(output, Path(value))):
+            raise ValueError('production.bootstrap.manifestOutput must not be ' + name + ' (' + value + '): up overwrites '
+                             'it with the project manifest variant')
+    if output.is_symlink():
+        raise ValueError('production.bootstrap.manifestOutput must not be a symbolic link: ' + str(output))
+    if not output.parent.is_dir():
+        raise ValueError('The directory of production.bootstrap.manifestOutput does not exist: ' + str(output.parent))
+    if output.exists():
+        registry = delivery_registry.select('internal', platform='openshift',
+                                            namespace=installer_identity.production_namespace(config))['registry']
+        try:
+            current = json.loads(output.read_text()) if output.is_file() else None
+        except (OSError, ValueError):
+            current = None
+        found = current['delivery'].get('registry') if (isinstance(current, dict)
+                                                          and isinstance(current.get('delivery'), dict)) else None
+        prefix = delivery_registry.OPENSHIFT_REGISTRY + '/'
+        if isinstance(found, str) and found.startswith(prefix) and found != registry:
+            raise ValueError('production.bootstrap.manifestOutput is the variant of another production namespace ('
+                             + found[len(prefix):] + ', not ' + registry[len(prefix):] + ' of install.environment): '
+                             + str(output) + '; choose another path, or remove it if that namespace is gone')
+        if found != registry:
+            raise ValueError('production.bootstrap.manifestOutput exists and is not a project manifest variant of the '
+                             'integrated registry (' + registry + '), which up would overwrite: ' + str(output)
+                             + '; remove it or choose another path')
+
+
+def known_base_image(config):
+    """The seeded base the existing variant names (an image of the
+    production namespace's integrated registry pinned by digest), or None."""
+    try:
+        manifest = json.loads(production_manifest_variant(config).read_text())
+    except (OSError, ValueError):
+        return None
+    image = ((manifest or {}).get('delivery') or {}).get('baseImage') if isinstance(manifest, dict) else None
+    registry = delivery_registry.select('internal', platform='openshift',
+                                        namespace=installer_identity.production_namespace(config))['registry']
+    if isinstance(image, str) and re.fullmatch(re.escape(registry + '/' + BASE_REPOSITORY) + r'@sha256:[0-9a-f]{64}', image):
+        return image
+    return None
+
+
+def source_manifest(config):
+    """install.projectManifest, read as the installer reads it: bounded,
+    and a duplicate field refused (project_install.load), so the variant
+    never hides a duplicate the installer would have refused in the source."""
+    path = config['install']['projectManifest']
+    try:
+        with Path(path).open('rb') as source:
+            raw = source.read(project_install.MAX_BYTES + 1)
+    except OSError:
+        raise ValueError('Cannot read install.projectManifest: ' + path) from None
+    if len(raw) > project_install.MAX_BYTES:
+        raise ValueError('install.projectManifest exceeds 16 KiB: ' + path)
+    try:
+        return json.loads(raw, object_pairs_hook=project_install._unique)
+    except ValueError as error:
+        detail = str(error) if str(error) == 'Duplicate project manifest field' else 'not valid JSON'
+        raise ValueError('Cannot read install.projectManifest (' + detail + '): ' + path) from None
+
+
+def manifest_variant(config, base_image):
+    """The variant of install.projectManifest for base_image."""
+    try:
+        return openshift_production_manifest.variant(source_manifest(config),
+                                                     installer_identity.production_namespace(config), base_image)
+    except ValueError as error:
+        raise ValueError('install.projectManifest: ' + str(error)) from None
+
+
+def with_project_manifest(config, path):
+    result = dict(config, install=dict(config['install'], projectManifest=str(path)))
+    return result
+
+
+@contextmanager
+def validation_config(config):
+    """The configuration the installer's offline plan validates: with the
+    base seed, install.projectManifest becomes a variant in a private
+    temporary directory, naming the base the existing variant names or, before
+    the first seed, a placeholder digest (the seed runs after this check)."""
+    if not seeds_base(config):
+        yield config
+        return
+    registry = delivery_registry.select('internal', platform='openshift',
+                                        namespace=installer_identity.production_namespace(config))['registry']
+    image = known_base_image(config) or registry + '/' + BASE_REPOSITORY + '@' + PLACEHOLDER_DIGEST
+    text = openshift_production_manifest.render(manifest_variant(config, image))
+    with tempfile.TemporaryDirectory(prefix='ai-sdlc-plan-') as directory:
+        path = Path(directory) / 'project-manifest.json'
+        path.write_text(text)
+        yield with_project_manifest(config, path)
 
 
 def production_bootstrap_vars(config):
     """The role's variables: the platform, the route exposure, the
-    installation's runtime class and the paths the file names."""
+    installation's runtime class and the paths the file names. No project
+    manifest: up writes the variant itself (seed_production_base)."""
     bootstrap = config['production']['bootstrap']
     values = dict(production_role_vars(config), ai_sdlc_cluster=config['cluster'], ai_sdlc_production_platform='openshift',
                   ai_sdlc_production_runtime_class=runtime_class(config))
-    if 'projectManifest' in config['install']:
-        values['ai_sdlc_production_project_manifest'] = config['install']['projectManifest']
     for key, name in (('imageRegistryEndpoint', 'ai_sdlc_production_image_registry_endpoint'),
                       ('routeCAFile', 'ai_sdlc_production_route_ca_file'), ('revision', 'ai_sdlc_production_revision')):
         if key in bootstrap:
@@ -653,16 +896,230 @@ def production_bootstrap_vars(config):
     return values
 
 
-def production_bootstrap_argv(config):
-    return ['ansible-playbook', str(PRODUCTION_PLAYBOOK), '-e', json.dumps(production_bootstrap_vars(config), sort_keys=True)]
+def production_bootstrap_argv(config, keep=''):
+    values = production_bootstrap_vars(config)
+    if keep:
+        values['ai_sdlc_production_base_keep_digest'] = keep
+    return ['ansible-playbook', str(PRODUCTION_PLAYBOOK), '-e', json.dumps(values, sort_keys=True)]
+
+
+def production_seed_vars(config, cluster_uid, known_digest='', keep=''):
+    """The seed's variables: the role's, the administrator kubeconfig and
+    context (the configured ones; the installer has no state copy yet), the
+    cluster UID up read, the seeder account and the digest the variant names."""
+    values = production_bootstrap_vars(config)
+    namespace = values['ai_sdlc_production_namespace']
+    values.update(ai_sdlc_production_seed_kubeconfig=config['kubeconfig'], ai_sdlc_production_seed_context=config['context'],
+                  ai_sdlc_production_seed_cluster_uid=cluster_uid, ai_sdlc_production_base_pusher=namespace + '/' + BASE_SEEDER)
+    if known_digest:
+        values['ai_sdlc_production_base_known_digest'] = known_digest
+    if keep:
+        values['ai_sdlc_production_base_keep_digest'] = keep
+    return values
+
+
+def production_seed_argv(config, cluster_uid, known_digest='', keep=''):
+    return ['ansible-playbook', str(SEED_PLAYBOOK), '-e',
+            json.dumps(production_seed_vars(config, cluster_uid, known_digest, keep), sort_keys=True)]
+
+
+def seeder_objects(config, cluster_uid='CLUSTER_UID'):
+    """(resource, owned object) of the seed's push identity, in creation
+    order: the ServiceAccount, then its RoleBinding to system:image-builder
+    in the production namespace (push and pull of that namespace's image
+    streams, nothing else)."""
+    namespace = seed_namespace(config)
+    rbac = 'rbac.authorization.k8s.io'
+    account = {'apiVersion': 'v1', 'kind': 'ServiceAccount', 'metadata': {'name': BASE_SEEDER, 'namespace': namespace},
+               'automountServiceAccountToken': False}
+    binding = {'apiVersion': rbac + '/v1', 'kind': 'RoleBinding', 'metadata': {'name': BASE_SEEDER, 'namespace': namespace},
+               'roleRef': {'apiGroup': rbac, 'kind': 'ClusterRole', 'name': IMAGE_BUILDER},
+               'subjects': [{'kind': 'ServiceAccount', 'name': BASE_SEEDER, 'namespace': namespace}]}
+    return [('serviceaccounts', _owned(account, cluster_uid, config['cluster'])),
+            ('rolebindings.' + rbac, _owned(binding, cluster_uid, config['cluster']))]
+
+
+def seed_namespace(config):
+    """The production namespace the seeder lives in, also when the file no
+    longer selects production.bootstrap (down still removes a leftover)."""
+    return config['install'].get('environment', installer_identity.DEFAULT_PRODUCTION_NAMESPACE)
+
+
+def seeder_identity(config):
+    namespace = installer_identity.production_namespace(config)
+    return ('system:serviceaccount:' + namespace + ':' + BASE_SEEDER + ' (' + IMAGE_BUILDER + ' in ' + namespace
+            + ' only; created by the administrator before the seed and deleted right after it, which revokes its '
+              '10-minute TokenRequest token; the token reaches only skopeo login, on standard input)')
+
+
+def seeder_access_check(config):
+    namespace = installer_identity.production_namespace(config)
+    return ['auth', 'can-i', 'update', 'imagestreams.image.openshift.io', '--subresource', 'layers', '-n', namespace,
+            '--as', 'system:serviceaccount:' + namespace + ':' + BASE_SEEDER]
+
+
+def ensure_seed_namespace(cluster, config):
+    """The production namespace: the bootstrap tier created it with the
+    installer service account; with installerIdentity.mode kubeconfig it may
+    not exist yet, so it is applied exactly as the installer would
+    (install.ensure_production_namespace: server-side, under the production
+    field manager). Returns created or present."""
+    namespace = installer_identity.production_namespace(config)
+    if cluster.get('namespaces', namespace) is not None:
+        return 'present'
+    install.ensure_production_namespace(cluster.kubectl, namespace, installer=cluster)
+    return 'applied'
+
+
+def delete_seeder(cluster, config, cluster_uid):
+    """Delete the seeder's RoleBinding, then its ServiceAccount, when they
+    are up's (re-read first)."""
+    results = {}
+    for resource, item in reversed(seeder_objects(config, cluster_uid)):
+        meta = item['metadata']
+        current = cluster.get(resource, meta['name'], meta['namespace'])
+        label = item['kind'] + ' ' + meta['namespace'] + '/' + meta['name']
+        if current is None:
+            results[label] = 'absent'
+        elif not is_up_owned(current, cluster_uid, config['cluster']):
+            results[label] = 'kept (not created by up)'
+        else:
+            cluster.delete(resource, meta['name'], meta['namespace'])
+            results[label] = 'deleted'
+    return results
+
+
+def owned_seeder(cluster, config, cluster_uid):
+    """What an interrupted seed left (down removes it): up's seeder objects,
+    in deletion order. Looked for whatever the file selects now: a seed
+    interrupted before production.bootstrap was removed still leaves them."""
+    found = []
+    for resource, item in reversed(seeder_objects(config, cluster_uid)):
+        meta = item['metadata']
+        current = cluster.get(resource, meta['name'], meta['namespace'])
+        if current is not None and is_up_owned(current, cluster_uid, config['cluster']):
+            found.append({'resource': resource, 'name': meta['name'], 'namespace': meta['namespace']})
+    return found
+
+
+def read_base_record(config):
+    record_path = install.state_dir(config['cluster']) / 'production/base-image.json'
+    try:
+        record = json.loads(record_path.read_text())
+    except (OSError, ValueError):
+        raise ValueError('The base image seed wrote no readable record (' + str(record_path) + ')') from None
+    image = record.get('image') if isinstance(record, dict) else None
+    if not isinstance(image, str):
+        raise ValueError('The base image record ' + str(record_path) + ' names no image')
+    return image, record.get('stale') is True
+
+
+def seed_production_base(cluster, config, cluster_uid, bootstrapper=None):
+    """Before the installer, as the administrator: seed the base image and
+    write the variant that names it. Idempotent: the role copies nothing
+    while the registry serves the recorded digest (or the digest the
+    existing variant names), and the variant is rewritten only when its
+    content changes. While an installation exists, the digest the variant
+    names is kept (the installed authority binds it): no build, a warning
+    when the current Containerfile would build another base, and a refusal
+    when the registry no longer serves it. Rotation is down, then up. The
+    path checks ran before any change (check_bootstrap_paths, in load)."""
+    output = production_manifest_variant(config)
+    source_manifest(config)  # Readable (and free of duplicate fields) before any change.
+    known = known_base_image(config)
+    installed = helm_release(cluster) is not None
+    # An existing installation binds the variant's base: keep that digest
+    # (looked up by digest, not by the current tag) instead of building a
+    # new one the installer would refuse. Rotation is a reinstall (down,
+    # then up), which seeds the current Containerfile.
+    keep = known.rsplit('@', 1)[1] if known is not None and installed else ''
+    report = {'identity': seeder_identity(config), 'namespace': ensure_seed_namespace(cluster, config)}
+    objects = seeder_objects(config, cluster_uid)
+    for resource, item in objects:
+        current = cluster.get(resource, item['metadata']['name'], item['metadata']['namespace'])
+        if current is not None and not is_up_owned(current, cluster_uid, config['cluster']):
+            raise ValueError(item['kind'] + ' ' + item['metadata']['namespace'] + '/' + BASE_SEEDER + ' exists but up '
+                             'did not create it, so it cannot be the base image seeder. Nothing was seeded; remove it')
+    try:
+        created = [ensure(cluster, resource, item, cluster_uid)['action'] == 'created' for resource, item in objects]
+        needed = ADMIN_GROUP_CONFIRMATIONS if any(created) else 1
+        streak = []
+
+        def allowed():
+            result = cluster.run(cluster.kubectl + seeder_access_check(config), capture_output=True, check=False)
+            if (result.stdout or '').strip() != 'yes':
+                streak.clear()
+                return False, 'the seeder may not push to the production namespace yet (kubectl auth can-i exit %d)' % (
+                    result.returncode)
+            streak.append(True)
+            return len(streak) >= needed, '%d of %d consecutive checks passed' % (len(streak), needed)
+
+        cluster.wait('the base image seeder\'s ' + IMAGE_BUILDER + ' binding to take effect', SEED_ACCESS_SECONDS, allowed)
+        result = (bootstrapper or run_production_bootstrap)(
+            production_seed_argv(config, cluster_uid, known.rsplit('@', 1)[1] if known else '', keep))
+        if result.returncode != 0:
+            raise ValueError('The base image seed (production-seed.yml) failed (exit %d) before the installer ran; up is '
+                             'idempotent: fix the cause above and rerun' % result.returncode)
+    finally:
+        # Never instead of the failure (or interruption) being reported: a
+        # failed removal is a warning, a signal during it is deferred.
+        with deferred_signals() as received:
+            try:
+                report['seeder'] = delete_seeder(cluster, config, cluster_uid)
+            except Exception as error:
+                warning = ('cannot remove the base image seeder ' + seed_namespace(config) + '/' + BASE_SEEDER + ' ('
+                           + str(error) + '); down or the next up removes it, and its token expires within 10 minutes')
+                report['seederWarning'] = warning
+                print('WARNING: ' + warning, file=sys.stderr, flush=True)
+        if received:
+            print('WARNING: signal %s received while removing the base image seeder' % ', '.join(str(n) for n in received),
+                  file=sys.stderr, flush=True)
+    if received:
+        _exit_on_signal(received[0], None)
+    image, stale = read_base_record(config)
+    if keep:
+        report['keptBase'] = known
+        if image != known:
+            raise ValueError('The base image seed did not keep the installed base ' + known + ' (record: ' + image + ')')
+        if stale:
+            warning = ('the installed base ' + known + ' is not the current base image (Containerfile.base.j2 or its '
+                       'upstream pin changed): it stays bound; rebuild it with ./install.sh openshift down, then up')
+            report['baseWarning'] = warning
+            print('WARNING: ' + warning, file=sys.stderr, flush=True)
+    text = openshift_production_manifest.render(manifest_variant(config, image))
+    report.update(baseImage=image, projectManifest=str(output),
+                  changed=openshift_production_manifest.write(output, text), installationExisted=installed)
+    return report
+
+
+def production_seed_plan_step(config):
+    namespace = installer_identity.production_namespace(config)
+    known = known_base_image(config)
+    return {'step': 'production-seed', 'before': 'installer',
+            'namespace': namespace + (' (created by the installer-identity step)' if service_account_mode(config) else
+                                      ' (server-side applied as the installer would, when absent)'),
+            'createIfAbsent': [item for _, item in seeder_objects(config)],
+            'waitFor': 'kubectl ' + ' '.join(seeder_access_check(config)) + ' (consecutive yes after a create)',
+            'run': production_seed_argv(config, 'CLUSTER_UID', known.rsplit('@', 1)[1] if known else ''),
+            'pushesAs': seeder_identity(config),
+            'deleteAfter': ['RoleBinding ' + namespace + '/' + BASE_SEEDER, 'ServiceAccount ' + namespace + '/' + BASE_SEEDER],
+            'writes': str(production_manifest_variant(config)) + ' (the variant of install.projectManifest that names '
+                      'the seeded base; outside the state directory, kept by down)',
+            'skipsPushWhen': 'the registry serves, under the base tag, the digest of <state>/production/base-image.json '
+                             'or, without it, the digest the variant names' + (' (' + known + ')' if known else ''),
+            'keepsWhen': 'an installation exists and the variant names a base: that digest is kept (checked by digest '
+                         'in the registry, no build), with a warning when the current Containerfile differs; '
+                         'rotating the installed base requires down, then up',
+            'refusedWhen': 'the registry no longer serves the kept digest'}
 
 
 def production_bootstrap_plan(config):
     plan = {'bootstrap': {'after': 'installer', 'run': production_bootstrap_argv(config),
-                          'does': 'seeds the base image into the integrated registry, deploys each module and smoke-checks '
-                                  'it through its Route (docs/operations/openshift.md#production-bootstrap)'},
-            'note': 'up runs the production role after the installer (production.bootstrap)'}
-    if 'projectManifest' in config['install']:
+                          'does': 'finds the seeded base image present, deploys each module and smoke-checks it '
+                                  'through its Route (docs/operations/openshift.md#production-bootstrap)'},
+            'note': 'up seeds the base image before the installer (step production-seed), installs the variant that '
+                    'names it, then runs the production role after the installer (production.bootstrap)'}
+    if seeds_base(config):
         plan['bootstrap']['projectManifest'] = str(production_manifest_variant(config))
     return plan
 
@@ -673,48 +1130,32 @@ def run_production_bootstrap(argv):
     if shutil.which(argv[0]) is None:
         raise ValueError('production.bootstrap needs ansible-playbook on PATH: install the pinned Ansible '
                          '(deploy/ansible/local-evaluation/requirements.txt)')
-    return subprocess.run(argv, cwd=str(PRODUCTION_PLAYBOOK.parent), text=True, check=False)
+    return run_process_group(argv, cwd=str(PRODUCTION_PLAYBOOK.parent))
 
 
-def production_bootstrap(config, bootstrapper=None):
-    """Run the role; report the manifest variant and whether the installed
-    manifest already names the seeded base."""
-    bootstrap = config['production']['bootstrap']
-    if 'routeCAFile' in bootstrap and not Path(bootstrap['routeCAFile']).is_file():
-        raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
-    # What the installer just installed: the role may rewrite this very file
-    # (install.projectManifest naming the variant), so compare the variant
-    # with the content read before it runs.
-    installed = None
-    if 'projectManifest' in config['install']:
-        try:
-            installed = json.loads(Path(config['install']['projectManifest']).read_text())
-        except (OSError, ValueError):
-            raise ValueError('Cannot read install.projectManifest: ' + config['install']['projectManifest']) from None
-    result = (bootstrapper or run_production_bootstrap)(production_bootstrap_argv(config))
+def production_bootstrap(config, bootstrapper=None, keep=''):
+    """Run the role after the installer (keeping the installed base digest
+    when the seed kept it); report the variant it installed."""
+    result = (bootstrapper or run_production_bootstrap)(production_bootstrap_argv(config, keep))
     if result.returncode != 0:
         raise ValueError('The production bootstrap (production.yml) failed (exit %d); the installation stays in place and '
                          'up is idempotent: fix the cause above and rerun' % result.returncode)
     report = {'roleVars': production_bootstrap_vars(config)}
-    if 'projectManifest' in config['install']:
-        variant = production_manifest_variant(config)
-        report['projectManifest'] = str(variant)
-        try:
-            seeded = json.loads(variant.read_text())
-        except (OSError, ValueError):
-            raise ValueError('Cannot read the project manifest variant the production role wrote: ' + str(variant)) from None
-        if installed != seeded and Path(config['install']['projectManifest']).resolve() == variant.resolve():
-            report['next'] = ('rerun up: the seeded base digest changed and ' + str(variant) + ' now names it, so the '
-                              'installation must install it')
-        elif installed != seeded:
-            report['next'] = ('set install.projectManifest to ' + str(variant) + ' and rerun up, so the delivery station '
-                              'builds on the seeded base image')
+    if seeds_base(config):
+        report['projectManifest'] = str(production_manifest_variant(config))
     return report
 
 
-def load(path):
+def check_route_ca(config):
+    bootstrap = config.get('production', {}).get('bootstrap', {})
+    if 'routeCAFile' in bootstrap and not Path(bootstrap['routeCAFile']).is_file():
+        raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
+
+
+def load(path, action='up'):
     """The validated configuration with every path resolved against the
-    file's directory (and ~ expanded). Credential files are never opened."""
+    file's directory (and ~ expanded). Credential files are never opened.
+    The variant path checks run for up only (down and status never write it)."""
     path = Path(path).expanduser()
     try:
         with path.open('rb') as source:
@@ -739,6 +1180,15 @@ def load(path):
         resolved['install']['images'] = str(resolve(config['install']['images']))
     if 'routeCAFile' in config.get('production', {}).get('bootstrap', {}):
         resolved['production']['bootstrap']['routeCAFile'] = str(resolve(config['production']['bootstrap']['routeCAFile']))
+    if 'bootstrap' in config.get('production', {}):
+        if 'manifestOutput' in config['production']['bootstrap']:
+            # Absolute, but the last component is not resolved: a symbolic
+            # link there must stay visible to the refusal below.
+            output = base / Path(config['production']['bootstrap']['manifestOutput']).expanduser()
+            resolved['production']['bootstrap']['manifestOutput'] = str(output.parent.resolve() / output.name)
+        default_manifest_output(resolved, path)
+        if action == 'up':
+            check_bootstrap_paths(resolved, path)
     return resolved
 
 
@@ -767,10 +1217,23 @@ def relative_kubeconfig_references(path):
     return sorted({m.group(1) for m in _KUBECONFIG_FILE_FIELD.finditer(text) if not m.group(2).startswith(('/', '~'))})
 
 
+def same_file(path, other):
+    try:
+        return path.exists() and other.exists() and os.path.samefile(path, other)
+    except OSError:
+        return False
+
+
 def require_files(config):
     missing = [key + ' (' + item['path'] + ')' for key, item in local_files(config).items() if not item['exists']]
     if missing:
         raise ValueError('Files named by the configuration do not exist: ' + ', '.join(missing))
+    if service_account_mode(config) and same_file(Path(config['kubeconfig']), install.state_dir(config['cluster']) / 'kubeconfig'):
+        # The installer overwrites its state copy with the installer
+        # identity's kubeconfig, and up restores the copy from the configured
+        # file: with both the same file the administrator kubeconfig is lost.
+        raise ValueError('The kubeconfig is the installer\'s own state copy (' + config['kubeconfig'] + '), which the '
+                         'installer service account mode overwrites; point kubeconfig at the original file')
     relative = relative_kubeconfig_references(config['kubeconfig'])
     if relative:
         raise ValueError('The kubeconfig references files by relative path (' + ', '.join(relative) + '). The installer '
@@ -879,7 +1342,16 @@ def installer_args(config, command='local'):
         argv += ['--tekton-ci-node-selector', label + '=' + value]
     if admin_group(config):
         argv += ['--admin-group', admin_group(config)]
-    if spec.get('configureOpenShiftPipelines') and 'configureOpenShiftPipelines' not in skip:
+    if spec.get('tektonCI') and service_account_mode(config):
+        # The installer identity is exempt by its user name: no OpenShift
+        # Group applies to a service account token.
+        argv += ['--admin-user', installer_identity.USERNAME]
+    if spec.get('configureOpenShiftPipelines') and 'configureOpenShiftPipelines' not in skip \
+            and not service_account_mode(config):
+        # With the installer identity the bootstrap tier applies it
+        # (bootstrap_pipelines_configuration): the installer holds no
+        # TektonConfig patch, which could set the pipeline service account's
+        # default SCC (spec.platforms.openshift.scc.default).
         argv.append('--configure-openshift-pipelines')
     registry = spec.get('deliveryRegistry')
     if registry is not None:
@@ -1001,6 +1473,7 @@ def plan_up(config):
             step['patchIfNeeded'] = {'resource': delivery_registry.IMAGE_REGISTRY_CONFIG + '/cluster',
                                      'patch': {'spec': {'disableRedirect': True}}, 'warning': IMAGE_REGISTRY_WARNING}
         steps.append(step)
+    steps += bridge_egress.plan_steps(config, 'before')
     if admin_group(config):
         steps.append({'step': 'admin-group',
                       'createIfAbsent': [admin_group_object(config, ['INSTALLING_USER'] + config.get('admins', {}).get('users', []))],
@@ -1014,8 +1487,30 @@ def plan_up(config):
                       'warning': tekton_ci_install.ADMIN_GROUP_WARNING,
                       'administratorGroups': list(tekton_ci_install.openshift_admin_groups([admin_group(config)])),
                       'timeoutSeconds': ADMIN_GROUP_SECONDS, 'confirmations': ADMIN_GROUP_CONFIRMATIONS})
-    installer_step = {'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(config, 'plan'),
-                      'run': ['./install.sh'] + installer_args(config, 'local')}
+    if service_account_mode(config):
+        steps.append(installer_identity_plan_step(config))
+    install_base = config
+    if seeds_base(config):
+        steps.append(production_seed_plan_step(config))
+        install_base = with_project_manifest(config, production_manifest_variant(config))
+    for step in steps:
+        step['identity'] = 'admin'
+    install_config = dict(install_base, kubeconfig='INSTALLER_KUBECONFIG') if service_account_mode(config) else install_base
+    installer_step = {'step': 'installer', 'validateFirst': ['./install.sh'] + installer_args(install_base, 'plan'),
+                      'run': ['./install.sh'] + installer_args(install_config, 'local'),
+                      'identity': 'installer' if service_account_mode(config) else 'admin'}
+    predicted = predicted_production_link(config)
+    if predicted is not None and config['install'].get('flowConsole') and 'productionUrl' not in config['install']:
+        # The same URL an admitted Route of that module would give (the
+        # role's shape fixes its host), so the first up links production.
+        installer_step['run'] += ['--production-url', predicted['url']]
+        installer_step['productionUrl'] = (predicted['url'] + ': predicted from ' + predicted['from'] + ' and '
+                                           'production.appsDomain; confirmed after the production role')
+    if seeds_base(config):
+        installer_step['projectManifest'] = (
+            str(production_manifest_variant(config)) + ': the variant of install.projectManifest with the seeded base, '
+            'written by production-seed before this step; the offline validation reads a temporary variant with the '
+            'digest the existing variant names, or a placeholder digest before the first seed')
     if 'repositoryManager' in config['install']:
         installer_step['notice'] = REPOSITORY_MANAGER_NOTICE
     warm = warm_options(config['install'])
@@ -1029,10 +1524,64 @@ def plan_up(config):
             'revision, waiting up to ciSeconds and then requesting the remaining runs; rerun up when the report\'s '
             'ciCache is not filled (install.dependencyCacheWarm)'))
     steps.append(installer_step)
+    steps += bridge_egress.plan_steps(config, 'after')
     return {'apiVersion': API_VERSION, 'cluster': config['cluster'], 'context': config['context'],
-            'offline': True, 'files': local_files(config), 'steps': steps,
+            'offline': True, 'files': local_files(config), 'identities': identities(config), 'steps': steps,
             'console': console_plan(config), **({'production': production_plan(config)} if 'production' in config else {}),
             'teardown': './install.sh openshift down --config FILE [--remove-operators]'}
+
+
+def identities(config):
+    """Who each step runs as (--plan, status)."""
+    admin = 'the configured kubeconfig and context ' + config['context'] + ' (a cluster administrator)'
+    seed = {'baseImagePush': seeder_identity(config)} if seeds_base(config) else {}
+    if not service_account_mode(config):
+        return dict({'mode': 'kubeconfig', 'admin': admin, 'installer': admin}, **seed)
+    return {'mode': 'serviceaccount', 'admin': admin, 'installer': installer_identity.USERNAME, **seed,
+            'token': ('minted per run with the TokenRequest API by the admin identity (%d s, refreshed before it '
+                      'expires), kept in a private temporary kubeconfig (0600, tokenFile) removed on exit; never '
+                      'printed, logged or passed as an argument' % token_seconds(config)),
+            'installerSteps': ['installer (./install.sh local: Helm release, Tekton CI catalog, namespaced changes)',
+                               'production bootstrap (production.yml)', 'down: Helm uninstall, installer-owned cluster '
+                               'objects and namespaces'],
+            'adminSteps': ['operators, KataConfig, RuntimeClass, image registry patch, administrator Group, the '
+                           'installation\'s namespaces, the installer identity itself and its guard policies, the '
+                           'TektonConfig patch (install.configureOpenShiftPipelines) and the verifier namespace\'s MCS '
+                           'level', 'the production base image seed before the installer (production-seed.yml, with '
+                           'production.bootstrap), which pushes as baseImagePush', 'down: operators (--remove-operators), administrator Group, the installer '
+                           'identity and its guard policies (last)']}
+
+
+def bootstrap_settings_plan(config):
+    """bootstrap_installation_settings, offline."""
+    spec = config['install']
+    steps = []
+    if spec.get('tektonCI') and spec.get('configureOpenShiftPipelines'):
+        steps.append('the TektonConfig merge patch (install.configureOpenShiftPipelines; the installer holds only get)')
+    if spec.get('profile') == 'verification':
+        steps.append('the MCS level of ai-sdlc-verifiers from ai-sdlc-ci (openshift_install.align_verifier_mcs)')
+    return steps
+
+
+def installer_identity_plan_step(config):
+    objects = installer_identity_objects(config)
+    return {'step': 'installer-identity',
+            'namespacesIfAbsent': [item['metadata']['name'] for item in prepared_namespace_objects(config)],
+            'createIfAbsent': [item for _, item in objects.values()],
+            'updateIfOwned': 'the rules of the owned ClusterRoles and Roles, the subjects of the owned bindings and '
+                             'the spec of the owned guard policies, when they differ from this version\'s',
+            'deleteIfOwned': 'the identity\'s RoleBindings and Roles in a namespace this configuration no longer '
+                             'binds it in (a previous install.environment)',
+            'guardPolicies': list(installer_identity.GUARD_POLICIES),
+            'guardWait': 'before the installer runs, a server-side dry run as the installer that each guard policy '
+                         'must deny by name (installer_identity.guard_checks), with the RBAC checks',
+            **({'thenAsAdmin': bootstrap_settings_plan(config)} if bootstrap_settings_plan(config) else {}),
+            'refusedWhen': 'any of these objects exists but up did not create it, or one of the namespaces exists but '
+                           'is not this installation\'s (nothing is changed)',
+            'escalationNote': installer_identity.ESCALATION_NOTE,
+            **({'administratorExemption': 'the installer passes --admin-user ' + installer_identity.USERNAME
+                + ': the Tekton CI admission policies exempt that user name (no OpenShift Group applies to a service '
+                'account token)'} if config['install'].get('tektonCI') else {})}
 
 
 def console_plan(config):
@@ -1051,7 +1600,12 @@ def production_plan(config):
     if 'bootstrap' in config['production']:
         plan.update(production_bootstrap_plan(config))
     if production_exposure(config) == 'route' and config['install'].get('flowConsole'):
+        predicted = predicted_production_link(config)
         plan['consoleLink'] = (config['install']['productionUrl'] + ' (install.productionUrl)' if 'productionUrl' in config['install']
+                               else 'predicted as --production-url ' + predicted['url'] + ' (' + predicted['from']
+                                    + ': the Route ' + predicted['module'] + ' production.bootstrap creates on this up, '
+                                    'unless an admitted Route of that module already exists), confirmed after the '
+                                    'production role' if predicted is not None
                                else 'derived as --production-url from the admitted production Route '
                                     + (config['production'].get('linkModule') or '(the only module Route; set production.linkModule when there are several)')
                                     + ' in ' + config['install'].get('environment', 'ai-sdlc-production')
@@ -1073,10 +1627,32 @@ class Cluster:
     """kubectl and helm bound to the configuration's kubeconfig and context."""
 
     def __init__(self, config, binaries, runner=install.run, sleep=time.sleep, clock=time.monotonic):
-        self.config, self.run, self.sleep, self.clock = config, runner, sleep, clock
+        if runner is install.run:
+            # Reads retry in Cluster.read, bounded by the enclosing wait's
+            # deadline; other reads made in a wait (auth can-i) treat a
+            # failure as not yet. install.run's own read retry stays off.
+            # A change whose request was not sent retries in install.run,
+            # never past the enclosing wait's deadline (bounded_run).
+            runner = self.bounded_run
+        self.config, self.run, self.sleep, self.clock, self.binaries = config, runner, sleep, clock, binaries
+        # Deadlines of the waits in progress: a read inside a wait never
+        # retries past the wait's deadline.
+        self.deadlines = []
         self.kubectl = [binaries['kubectl'], '--kubeconfig', config['kubeconfig'], '--context', config['context'],
                         '--request-timeout', REQUEST_TIMEOUT]
         self.helm = [binaries.get('helm', 'helm'), '--kubeconfig', config['kubeconfig'], '--kube-context', config['context']]
+
+    def bounded_run(self, command, **options):
+        """install.run without its read retry, with this cluster's sleep and
+        clock, and an unsent change retried no later than the innermost
+        deadline in progress (a wait's, or a caller's pushed one)."""
+        limit = min(self.deadlines) if self.deadlines else None
+        return install.run(command, sleep=self.sleep, clock=self.clock, retry_reads=False, retry_limit=limit, **options)
+
+    def bound(self, config):
+        """The same tools bound to another kubeconfig (the installer's)."""
+        runner = install.run if self.run == self.bounded_run else self.run
+        return Cluster(config, self.binaries, runner, self.sleep, self.clock)
 
     def get(self, resource, name=None, namespace=None, selector=None, all_namespaces=False):
         """One object (None when absent) or, without a name, the items of a
@@ -1087,7 +1663,7 @@ class Cluster:
         command = self.kubectl + ['get', resource] + ([name] if name else []) + (['-n', namespace] if namespace else [])
         command += ['-A'] if all_namespaces else []
         command += (['-l', selector] if selector else []) + ['--ignore-not-found', '-o', 'json']
-        result = self.run(command, capture_output=True, check=False)
+        result = self.read(command)
         if result.returncode != 0:
             error = (result.stderr or '').strip()
             if "doesn't have a resource type" in error or 'no matches for kind' in error:
@@ -1099,6 +1675,30 @@ class Cluster:
         document = json.loads(result.stdout)
         return document if name else document.get('items', [])
 
+    def read(self, command, **options):
+        """Run a side-effect-free kubectl or helm command, retrying a
+        transient connectivity error (TRANSIENT_READ_ERRORS) with backoff
+        within READ_RETRY_SECONDS, and inside a wait never past its
+        deadline; the last result is returned either way. Usable as a runner
+        (read_runner) for reads made by other modules."""
+        limit = min([self.clock() + READ_RETRY_SECONDS] + self.deadlines)
+        for attempt in range(READ_ATTEMPTS):
+            result = self.run(command, capture_output=True, check=False, **options)
+            error = (result.stderr or '').lower()
+            if (result.returncode == 0 or attempt == READ_ATTEMPTS - 1
+                    or self.clock() + READ_BACKOFF_SECONDS[attempt] > limit
+                    or not any(marker in error for marker in TRANSIENT_READ_ERRORS)):
+                return result
+            print('transient API error, retrying the read: ' + (result.stderr or '').strip().splitlines()[-1],
+                  file=sys.stderr, flush=True)
+            self.sleep(READ_BACKOFF_SECONDS[attempt])
+        return result
+
+    def read_runner(self, command, **options):
+        options.pop('capture_output', None)
+        options.pop('check', None)
+        return self.read(command, **options)
+
     def create(self, item):
         self.run(self.kubectl + ['create', '-f', '-'], input=json.dumps(item, sort_keys=True), capture_output=True)
 
@@ -1109,21 +1709,32 @@ class Cluster:
     def wait(self, what, seconds, check):
         """check() returns (done, detail); raises with the last detail on timeout."""
         deadline = self.clock() + seconds
-        while True:
-            done, detail = check()
-            if done:
-                return detail
-            if self.clock() >= deadline:
-                raise ValueError('Timed out after %d s waiting for %s (last state: %s)' % (seconds, what, detail))
-            self.sleep(POLL_SECONDS)
+        self.deadlines.append(deadline)
+        try:
+            while True:
+                done, detail = check()
+                if done:
+                    return detail
+                if self.clock() >= deadline:
+                    raise ValueError('Timed out after %d s waiting for %s (last state: %s)' % (seconds, what, detail))
+                self.sleep(POLL_SECONDS)
+        finally:
+            self.deadlines.pop()
 
     def identity(self):
-        result = self.run(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'],
-                          capture_output=True, check=False)
-        uid = (result.stdout or '').strip() if result.returncode == 0 else ''
+        result = self.read(self.kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'])
+        if result.returncode != 0:
+            error = (result.stderr or '').strip()
+            raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context (kubectl exit '
+                             '%d): %s' % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
+        uid = (result.stdout or '').strip()
         if not uid:
             raise ValueError('Cannot read the cluster identity with the configured kubeconfig and context')
-        groups = self.run(self.kubectl + ['api-versions'], capture_output=True, check=False)
+        groups = self.read(self.kubectl + ['api-versions'])
+        if groups.returncode != 0:
+            error = (groups.stderr or '').strip()
+            raise ValueError('Cannot read the API groups (kubectl exit %d): %s'
+                             % (groups.returncode, error.splitlines()[-1] if error else 'no detail'))
         if 'security.openshift.io/v1' not in (groups.stdout or '').split():
             raise ValueError('The selected cluster is not OpenShift (no security.openshift.io/v1 API)')
         return uid
@@ -1154,7 +1765,7 @@ def plan_admin_group(cluster, config, cluster_uid):
     up did not create unless admins.adoptExisting selects it."""
     group = admin_group(config)
     admins = config.get('admins', {})
-    username, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
+    username, groups = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
     built_in = sorted(set(groups) & set(tekton_ci_install.OPENSHIFT_ADMIN_GROUPS))
     member = _USER.fullmatch(username) is not None
     # Already covered (a built-in group, or the configured Group as whoami
@@ -1230,27 +1841,46 @@ def ensure_admin_group(cluster, config, cluster_uid, planned):
     # Runs for every action (created, members-added, present, adopted): the
     # installer is passed the same kubeconfig file and context (it reads a
     # private copy of that file), so these reviews see its identity.
-    streak = []
+    streak, seen, started = [], [], cluster.clock()
+    unseen_bound = min(ADMIN_GROUP_UNSEEN_SECONDS, ADMIN_GROUP_SECONDS)
+
+    class Unseen(Exception):
+        pass
 
     def covered():
-        _, groups = tekton_ci_install.whoami(cluster.run, cluster.kubectl)
+        _, groups = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
         found = sorted(set(groups) & administrators)
+        if found:
+            seen.append(True)
         if not found:
             streak.clear()
+            if not seen and cluster.clock() - started >= unseen_bound:
+                raise Unseen('groups ' + ', '.join(groups))
             return False, 'groups ' + ', '.join(groups)
         streak.append(found)
         if len(streak) < ADMIN_GROUP_CONFIRMATIONS:
             return False, '%d of %d consecutive reviews show %s' % (len(streak), ADMIN_GROUP_CONFIRMATIONS, ', '.join(found))
         return True, found
 
+    oidc = ('. The cluster may authenticate this identity without OpenShift Group objects (external OIDC): select a '
+            'group of its token with admins.group (adoptExisting does not apply to token groups). Group ' + group
+            + ' stays in place and up is idempotent')
+    what = 'the installing identity to carry an administrator group in %d consecutive reviews' % ADMIN_GROUP_CONFIRMATIONS
     try:
-        report['administratorGroups'] = cluster.wait(
-            'the installing identity to carry an administrator group in %d consecutive reviews' % ADMIN_GROUP_CONFIRMATIONS,
-            ADMIN_GROUP_SECONDS, covered)
+        report['administratorGroups'] = cluster.wait(what, ADMIN_GROUP_SECONDS, covered)
+    except Unseen as unseen:
+        raise ValueError('No review showed an administrator group within %d s waiting for %s (last state: %s)%s'
+                         % (unseen_bound, what, unseen, oidc)) from None
     except ValueError as error:
-        raise ValueError(str(error) + '. The cluster may authenticate this identity without OpenShift Group objects '
-                         '(external OIDC): select a group of its token with admins.group (adoptExisting does not apply '
-                         'to token groups). Group ' + group + ' stays in place and up is idempotent') from None
+        if not str(error).startswith('Timed out after'):
+            raise  # a failed review, not the wait: its own message stands
+        if seen:
+            # Some kube-apiserver already reports the Group: Group objects
+            # work, one instance's token cache is still stale.
+            raise ValueError(str(error) + '. Some reviews already show the Group, so the cluster resolves Group '
+                             'objects but not every kube-apiserver has refreshed its token cache yet; rerun up (Group '
+                             + group + ' stays in place and up is idempotent)') from None
+        raise ValueError(str(error) + oidc) from None
     return report
 
 
@@ -1281,6 +1911,393 @@ def delete_admin_group(cluster, item, cluster_uid, cluster_name):
         return 'kept (its uid changed since the plan: the uid precondition refused the deletion)'
     raise ValueError('Cannot delete Group ' + item['name'] + ' (kubectl exit %d): %s'
                      % (result.returncode, error.splitlines()[-1] if error else 'no detail'))
+
+
+# --- installer identity (#1205) ----------------------------------------------
+
+INSTALLER_ACCESS_SECONDS = 120
+
+
+def identity_objects(config):
+    """key -> (resource, unowned object) of the installer identity for this
+    configuration (its production namespace and Tekton CI)."""
+    return installer_identity.bootstrap_objects(installer_identity.production_namespace(config),
+                                                bool(config['install'].get('tektonCI')))
+
+
+def installer_identity_objects(config, cluster_uid='CLUSTER_UID'):
+    """key -> (resource, owned object) of the installer identity."""
+    return {key: (resource, _owned(item, cluster_uid, config['cluster']))
+            for key, (resource, item) in identity_objects(config).items()}
+
+
+def prepared_namespace_objects(config, cluster_uid='CLUSTER_UID'):
+    """The installation's namespaces as the bootstrap tier creates them
+    when absent: installation-owned (the cluster UID, so the installer
+    adopts them and down deletes them as before), marked as prepared by up,
+    never with up's created-by marker. Production carries no ownership: it
+    is never deleted."""
+    production = installer_identity.production_namespace(config)
+    objects = installer_identity.prepared_namespaces(production)
+    for item in objects:
+        if item['metadata']['name'] != production:
+            item['metadata'].setdefault('annotations', {}).update({
+                OWNER_ANNOTATION: cluster_uid, installer_identity.PREPARED_ANNOTATION: installer_identity.PREPARED_BY,
+                UP_CLUSTER_ANNOTATION: config['cluster']})
+    return objects
+
+
+def installation_namespace(item, cluster_uid, production):
+    """An existing namespace the installer identity may be bound in: this
+    installation's (its cluster UID or the release's Helm metadata), the
+    runtime namespace the installer labels, or the configured production
+    namespace, which the installer writes in by design."""
+    meta = _meta(item)
+    name = meta.get('name')
+    return (name == production or installer_owned(item, cluster_uid)
+            or (name == RELEASE_NAMESPACE and (meta.get('labels') or {}).get('app.kubernetes.io/part-of') == 'ai-sdlc'))
+
+
+def plan_installer_identity(cluster, config, cluster_uid):
+    """Read-only, before any change: each namespace and object of the
+    installer identity and its current state. A namespace that is not this
+    installation's, or an object of that name up did not create, is refused:
+    the identity would gain rights in someone else's namespace, or whoever
+    owns the object could mint tokens of, or rebind, the identity."""
+    production = installer_identity.production_namespace(config)
+    planned = {'namespaces': [], 'objects': [], 'clusterUID': cluster_uid, 'clusterName': config['cluster'],
+               'production': production}
+    for item in prepared_namespace_objects(config, cluster_uid):
+        name = item['metadata']['name']
+        current = cluster.get('namespaces', name)
+        if current is not None and not installation_namespace(current, cluster_uid, production):
+            raise ValueError('Namespace ' + name + ' exists but is not this installation\'s, so the installer identity '
+                             'cannot be bound in it. Nothing was changed. Remove it, or set installerIdentity.mode to '
+                             'kubeconfig')
+        planned['namespaces'].append((item, current))
+    for key, (resource, item) in installer_identity_objects(config, cluster_uid).items():
+        meta = item['metadata']
+        current = cluster.get(resource, meta['name'], meta.get('namespace'))
+        if current is not None and not is_up_owned(current, cluster_uid, config['cluster']):
+            raise ValueError(item['kind'] + ' ' + (meta.get('namespace', '') + '/' if meta.get('namespace') else '')
+                             + meta['name'] + ' exists but up did not create it, so it cannot be the installer identity '
+                             '(whoever owns it could mint its tokens or change its permissions). Nothing was changed. '
+                             'Remove it, or set installerIdentity.mode to kubeconfig')
+        planned['objects'].append((key, resource, item, current))
+    planned['stale'] = stale_installer_roles(cluster, config, cluster_uid)
+    return planned
+
+
+PSA_LABEL_SYNC = 'security.openshift.io/scc.podSecurityLabelSync'
+
+
+def ensure_installer_identity(cluster, planned):
+    """Create the absent namespaces, then what is absent of the identity;
+    bring the rules and subjects of the objects up owns to this version's
+    (kubectl replace, guarded by the resourceVersion read in the plan)."""
+    report, namespaces = {}, {}
+    for item, current in planned['namespaces']:
+        name = item['metadata']['name']
+        if current is None:
+            cluster.create(item)
+            namespaces[name] = 'created'
+            continue
+        namespaces[name] = 'present'
+        # A namespace prepared before its Pod Security labels were (#1251):
+        # OpenShift's label synchronizer owns warn and audit, and the
+        # installer's server-side apply of the catalog conflicts with it. As
+        # the administrator, set the labels the installer applies (only
+        # restricted / latest values, as the guard permits the installer).
+        # Only the namespaces the installer applies server-side with these
+        # labels (CI, vulnerability intake, production); only the Pod
+        # Security keys change, every other label stays as it is.
+        # Production (install.ensure_production_namespace) is not the
+        # installation's: only warn and audit, which the synchronizer sets, are
+        # taken over; an enforce level someone chose is left as it is (the
+        # installer's apply then refuses it, as before).
+        wanted = {k: v for k, v in (item['metadata'].get('labels') or {}).items()
+                  if k.startswith(installer_identity.POD_SECURITY_PREFIX)}
+        if name == planned.get('production'):
+            wanted = {k: v for k, v in wanted.items() if k.rsplit('/', 1)[1].split('-')[0] in ('warn', 'audit')}
+        elif name not in installer_identity.SERVER_SIDE_POD_SECURITY_NAMESPACES:
+            wanted = {}
+        labels = _meta(current).get('labels') or {}
+        drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
+        if drift:
+            # Re-read right before the change (the plan read it minutes ago;
+            # controllers such as the label synchronizer update it): the
+            # same namespace (its UID), not one deleted and recreated
+            # meanwhile, and the patch tests the fresh resourceVersion.
+            fresh = cluster.get('namespaces', name)
+            if fresh is None or _meta(fresh).get('uid') != _meta(current).get('uid'):
+                raise ValueError('Namespace ' + name + ' was deleted or replaced since up read it; its labels were not '
+                                 'changed. Rerun up')
+            labels = _meta(fresh).get('labels') or {}
+            drift = {k: v for k, v in wanted.items() if labels.get(k) != v}
+        if drift:
+            if labels.get(PSA_LABEL_SYNC) == 'true':
+                # Forced synchronization: the synchronizer reapplies warn and
+                # audit over any manager, so the installer's apply would
+                # conflict again. The owner's choice is not changed.
+                raise ValueError('Namespace ' + name + ' sets ' + PSA_LABEL_SYNC + '=true, so OpenShift keeps '
+                                 'overwriting its Pod Security warn and audit labels and the installer\'s apply '
+                                 'conflicts with it. Remove that label (or set it to false), then rerun up')
+            ops = [{'op': 'test', 'path': '/metadata/uid', 'value': _meta(fresh).get('uid')},
+                   {'op': 'test', 'path': '/metadata/resourceVersion', 'value': _meta(fresh).get('resourceVersion')}]
+            if 'labels' not in _meta(fresh):
+                ops.append({'op': 'add', 'path': '/metadata/labels', 'value': {}})
+            ops += [{'op': 'add', 'path': '/metadata/labels/' + key.replace('~', '~0').replace('/', '~1'), 'value': value}
+                    for key, value in sorted(drift.items())]
+            result = cluster.run(cluster.kubectl + ['patch', 'namespace', name, '--type', 'json', '-p',
+                                                    json.dumps(ops)], capture_output=True, check=False)
+            if result.returncode != 0:
+                # The body holds only label keys and values: stderr carries no secret.
+                error = (result.stderr or '').strip()
+                raise ValueError('Cannot align the Pod Security labels of namespace ' + name + ' (kubectl exit %d): %s; '
+                                 'its labels were not changed. Rerun up' % (
+                                     result.returncode, error.splitlines()[-1] if error else 'no detail'))
+            namespaces[name] = 'present (pod security labels aligned: ' + ', '.join(sorted(drift)) + ')'
+    for key, _, item, current in planned['objects']:
+        if current is None:
+            cluster.create(item)
+            report[key] = 'created'
+            continue
+        drift = [field for field in ('rules', 'subjects') if field in item and current.get(field) != item[field]]
+        if 'spec' in item and not _subset(item['spec'], current.get('spec')):
+            drift.append('spec')
+        if not drift:
+            report[key] = 'present'
+            continue
+        desired = copy.deepcopy(item)
+        if _meta(current).get('resourceVersion'):
+            desired['metadata']['resourceVersion'] = _meta(current)['resourceVersion']
+        cluster.run(cluster.kubectl + ['replace', '-f', '-'], input=json.dumps(desired, sort_keys=True), capture_output=True)
+        report[key] = 'updated (' + ', '.join(drift) + ')'
+    report['namespaces'] = namespaces
+    if planned.get('stale'):
+        # After the new bindings exist: what the identity held in a namespace
+        # it is no longer bound in.
+        report['staleRemoved'] = delete_installer_identity(cluster, planned['stale'], planned['clusterUID'],
+                                                           planned['clusterName'])
+    return report
+
+
+def _subset(desired, current):
+    """Whether current holds every field of desired with the same value;
+    fields the API server defaults (matchPolicy, scope) are ignored."""
+    if isinstance(desired, dict):
+        return isinstance(current, dict) and all(_subset(v, current.get(k)) for k, v in desired.items())
+    if isinstance(desired, list):
+        return isinstance(current, list) and len(desired) == len(current) and all(
+            _subset(d, c) for d, c in zip(desired, current))
+    return desired == current
+
+
+def stale_installer_roles(cluster, config, cluster_uid):
+    """Up-owned RoleBindings and Roles of the installer identity in a
+    namespace this configuration no longer binds it in (for example the
+    previous production namespace after install.environment changed), in
+    deletion order: bindings first."""
+    expected = {(item['kind'], item['metadata'].get('namespace'), item['metadata']['name'])
+                for _, item in identity_objects(config).values()}
+    names = {installer_identity.NAME, installer_identity.LOCAL_ROLE}
+    found = []
+    for resource, kind in (('rolebindings.' + installer_identity.RBAC, 'RoleBinding'),
+                           ('roles.' + installer_identity.RBAC, 'Role')):
+        for item in cluster.get(resource, selector=UP_LABEL + '=' + UP_LABEL_VALUE, all_namespaces=True):
+            meta = _meta(item)
+            if (meta.get('name') in names and meta.get('namespace')
+                    and (kind, meta['namespace'], meta['name']) not in expected
+                    and is_up_owned(item, cluster_uid, config['cluster'])):
+                found.append({'resource': resource, 'name': meta['name'], 'namespace': meta['namespace']})
+    return found
+
+
+def access_checks(config, report):
+    """(check, changed) per binding of the identity: one kubectl auth can-i
+    each, as the service account, for a verb only that binding grants."""
+    changed = lambda *keys: any(report.get(key) != 'present' for key in keys)
+    checks = [(['create', 'validatingadmissionpolicies.admissionregistration.k8s.io'],
+               changed('clusterRole', 'clusterRoleBinding'))]
+    production = installer_identity.production_namespace(config)
+    local = installer_identity.local_rules(production)
+    for namespace in installer_identity.bound_namespaces(production):
+        checks.append((['create', 'configmaps', '-n', namespace],
+                       changed('namespacedClusterRole', 'roleBinding:' + namespace)
+                       or (report.get('namespaces') or {}).get(namespace) == 'created'))
+        if namespace in local:
+            checks.append((['create', 'secrets', '-n', namespace],
+                           changed('localRole:' + namespace, 'localRoleBinding:' + namespace)))
+    for key, namespace, _, rules in installer_identity.EXTERNAL_ROLES:
+        if key + 'Role' not in report:
+            continue
+        groups, resources, verbs, names, _ = rules[-1]
+        # kubectl auth can-i reads TYPE/NAME: a subresource (pods/portforward)
+        # must go as --subresource, or it checks a pod named portforward and
+        # never passes (#1248).
+        resource, _, subresource = resources[0].partition('/')
+        checks.append(([verbs[0], resource + ('/' + names[0] if names else '')]
+                       + (['--subresource', subresource] if subresource else []) + ['-n', namespace],
+                       changed(key + 'Role', key + 'RoleBinding')))
+    return checks
+
+
+def guard_report_changed(report):
+    return any(v != 'present' for k, v in report.items() if k.startswith('guardPolicy'))
+
+
+def wait_installer_access(cluster, checks, guards=False, guards_changed=False):
+    """With the installer's kubeconfig: its RBAC is in effect, every
+    binding (checks: access_checks), and with guards every guard policy
+    denies it (installer_identity.guard_checks: a server-side dry run the
+    policy must refuse by name). Each kube-apiserver has its own RBAC and
+    policy caches, so after a binding or policy was just created or changed
+    every check must pass ADMIN_GROUP_CONFIRMATIONS consecutive times. The
+    installer never runs before its guards are in effect."""
+    needed = ADMIN_GROUP_CONFIRMATIONS if guards_changed or any(changed for _, changed in checks) else 1
+    streak = []
+
+    def allowed():
+        for check, _ in checks:
+            result = cluster.run(cluster.kubectl + ['auth', 'can-i'] + check, capture_output=True, check=False)
+            if (result.stdout or '').strip() != 'yes':
+                streak.clear()
+                return False, 'not yet allowed: ' + ' '.join(check) + ' (kubectl auth can-i exit %d)' % result.returncode
+        for arguments, document, policy in installer_identity.guard_checks() if guards else ():
+            result = cluster.run(cluster.kubectl + arguments, capture_output=True, check=False,
+                                 **({'input': document} if document is not None else {}))
+            if result.returncode == 0 or policy not in (result.stderr or ''):
+                streak.clear()
+                return False, 'guard policy ' + policy + ' does not deny the installer yet (dry run exit %d)' % result.returncode
+        streak.append(True)
+        return len(streak) >= needed, '%d of %d consecutive checks passed' % (len(streak), needed)
+
+    return cluster.wait('the installer identity\'s roles and guard policies to take effect', INSTALLER_ACCESS_SECONDS,
+                        allowed)
+
+
+def owned_installer_identity(cluster, config, cluster_uid):
+    """The installer identity's objects up created, in deletion order."""
+    objects, found = identity_objects(config), []
+    for key in installer_identity.teardown_order(objects):
+        resource, item = objects[key]
+        meta = item['metadata']
+        current = cluster.get(resource, meta['name'], meta.get('namespace'))
+        if current is not None and is_up_owned(current, cluster_uid, config['cluster']):
+            found.append((installer_identity.TEARDOWN_KINDS.index(item['kind']),
+                          dict({'resource': resource, 'name': meta['name']},
+                               **({'namespace': meta['namespace']} if meta.get('namespace') else {}))))
+    # A namespace an earlier configuration bound it in (install.environment
+    # changed): its RoleBinding and Role go too.
+    for stale in stale_installer_roles(cluster, config, cluster_uid):
+        kind = 'RoleBinding' if stale['resource'].startswith('rolebindings.') else 'Role'
+        found.append((installer_identity.TEARDOWN_KINDS.index(kind), stale))
+    return [entry for _, entry in sorted(found, key=lambda pair: pair[0])]
+
+
+def delete_installer_identity(cluster, items, cluster_uid, cluster_name):
+    """Delete each listed object that is still up's (ownership re-read just
+    before)."""
+    results = {}
+    for item in items:
+        label = item['resource'] + ' ' + (item['namespace'] + '/' if item.get('namespace') else '') + item['name']
+        current = cluster.get(item['resource'], item['name'], item.get('namespace'))
+        if current is None:
+            results[label] = 'absent'
+        elif not is_up_owned(current, cluster_uid, cluster_name):
+            results[label] = 'kept (changed since the plan: not this configuration\'s any more)'
+        else:
+            cluster.delete(item['resource'], item['name'], item.get('namespace'))
+            results[label] = 'deleted'
+    return results
+
+
+def installer_session(cluster, config):
+    return installer_identity.Session(cluster.run, cluster.kubectl, config['context'], token_seconds(config))
+
+
+def restore_state_kubeconfig(config):
+    """The installer keeps a private copy of the kubeconfig it was given in
+    its state directory (the production role and ./install.sh console read
+    it). After the install tier that copy names the removed token file, so
+    it becomes the configured kubeconfig again, as before #1205: no
+    installer token outlives the run."""
+    state = install.state_dir(config['cluster'])
+    target = state / 'kubeconfig'
+    if state.is_dir() and not state.is_symlink() and (target.exists() or target.is_symlink()):
+        openshift_install.private_copy(Path(config['kubeconfig']), target)
+
+
+def recover_previous_session(config):
+    """What a previous run killed before its cleanup (SIGKILL, power loss)
+    left behind: the state kubeconfig copy naming a session token file that
+    no longer exists becomes the configured kubeconfig again, and session
+    directories of this user whose process is gone are removed. The copy is
+    only parsed when it is JSON (a session kubeconfig is; the configured
+    kubeconfig copied there is left alone). Returns what it did."""
+    done = {}
+    target = install.state_dir(config['cluster']) / 'kubeconfig'
+    try:
+        document = json.loads(target.read_text()) if target.is_file() and not target.is_symlink() else None
+    except (OSError, ValueError):
+        document = None
+    token_files = [((user or {}).get('user') or {}).get('tokenFile') for user in
+                   (document.get('users') or [] if isinstance(document, dict) else [])]
+    stale = [t for t in token_files if isinstance(t, str) and Path(t).parent.name.startswith(installer_identity.SESSION_PREFIX)
+             and not Path(t).exists()]
+    if stale:
+        restore_state_kubeconfig(config)
+        done['stateKubeconfig'] = 'restored (it named a removed installer token file)'
+    removed = installer_identity.sweep_stale_sessions()
+    if removed:
+        done['staleSessions'] = removed
+    if done:
+        print(json.dumps({'recovered': done}, indent=2), file=sys.stderr, flush=True)
+    return done
+
+
+def record_installed_by(config, cluster_uid, identity):
+    """The installing identity in the installer's ownership record
+    (installedBy); the record's cluster and context fields are unchanged."""
+    marker = install.state_dir(config['cluster']) / openshift_install.MARKER
+    try:
+        record = json.loads(marker.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get('clusterUID') != cluster_uid:
+        return None
+    record['installedBy'] = identity
+    temporary = marker.with_name('.' + marker.name + '.new')
+    temporary.write_text(json.dumps(record, sort_keys=True) + '\n')
+    os.replace(temporary, marker)
+    return identity
+
+
+def installing_identity(cluster, config, report):
+    if service_account_mode(config):
+        return {'mode': 'serviceaccount', 'username': installer_identity.USERNAME}
+    username = (report.get('adminGroup') or {}).get('username')
+    if username is None:
+        try:
+            username = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)[0]
+        except ValueError:
+            username = None
+    return dict({'mode': 'kubeconfig', 'context': config['context']}, **({'username': username} if username else {}))
+
+
+def installer_identity_status(cluster, config, cluster_uid, recorded):
+    objects = {}
+    for key, (resource, item) in identity_objects(config).items():
+        meta = item['metadata']
+        current = cluster.get(resource, meta['name'], meta.get('namespace'))
+        objects[key] = ('absent' if current is None else 'present' if is_up_owned(current, cluster_uid, config['cluster'])
+                        else 'present-not-owned')
+    report = {'mode': installer_mode(config), 'objects': objects}
+    if service_account_mode(config):
+        report['username'] = installer_identity.USERNAME
+    if recorded is not None and recorded.get('clusterUID') == cluster_uid and recorded.get('installedBy'):
+        report['installedBy'] = recorded['installedBy']
+    return report
 
 
 def wait_csv(cluster, subscription, seconds):
@@ -1650,11 +2667,78 @@ def ensure_image_registry(cluster, config):
 
 # --- installer --------------------------------------------------------------
 
+GROUP_STOP_SECONDS = 10
+
+
+def run_process_group(argv, capture=False, **kwargs):
+    """argv in a child process of its own process group (stdin closed, as
+    nothing it runs prompts). When up ends while it runs (failure, SIGINT,
+    SIGTERM, SIGHUP), the whole group stops, and when the child returns its
+    remaining members get SIGTERM, so no helm or kubectl grandchild keeps
+    acting with the installer identity after the session is removed."""
+    pipe = subprocess.PIPE if capture else None
+    process = subprocess.Popen([str(a) for a in argv], text=True, process_group=0, stdin=subprocess.DEVNULL,
+                               stdout=pipe, stderr=pipe, **kwargs)
+    try:
+        stdout, stderr = process.communicate()
+    except BaseException:
+        stop_process_group(process)
+        raise
+    # The child is done; a member it left behind (a detached helm or kubectl
+    # that kept the installer's kubeconfig) stops too. None left: nothing to do.
+    stop_leftover_group(process.pid)
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+
+def stop_leftover_group(group, grace=None):
+    """SIGTERM to the members a reaped child left in its process group, and
+    SIGKILL to those still there after the grace period, as
+    stop_process_group does. With the leader reaped the group id is no
+    longer held by a process of ours: once the group is gone it may name
+    another user's group, which kill refuses (PermissionError); either way
+    nothing of ours is left to stop."""
+    grace = GROUP_STOP_SECONDS if grace is None else grace
+    try:
+        os.killpg(group, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(group, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_process_group(process, grace=None):
+    """SIGTERM to the child's process group, SIGKILL to what is left after
+    the grace period (also members that outlive the child)."""
+    grace = GROUP_STOP_SECONDS if grace is None else grace
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        process.wait()
+        return
+    try:
+        process.wait(grace)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
 def run_installer(argv, capture=False):
-    """./install.sh with argv in a child process; its output streams through
-    unless captured."""
-    return subprocess.run([sys.executable, str(install.ROOT / 'tools/install.py'), *argv], text=True,
-                          capture_output=capture, check=False)
+    """./install.sh with argv in a child process group; its output streams
+    through unless captured."""
+    return run_process_group([sys.executable, str(install.ROOT / 'tools/install.py'), *argv], capture=capture)
 
 
 def ownership_record(config):
@@ -1777,30 +2861,94 @@ def production_report(urls, pending, skipped):
                 **({'skipped': skipped} if skipped else {}))
 
 
+def predicted_production_link(config):
+    """The production Route the role will create on this very up, when its
+    host is deterministic (#1217): production.bootstrap with route exposure
+    and production.appsDomain, and the module production.linkModule names or
+    the project manifest's only delivery module. {'module', 'host', 'url',
+    'from'} in the shape production_route_shape enforces and the role's
+    module.yaml.j2 renders (<module>-<namespace>.<domain>), or None."""
+    production = config.get('production', {})
+    if not ('bootstrap' in production and production_exposure(config) == 'route' and production.get('appsDomain')):
+        return None
+    module, origin = production.get('linkModule'), 'production.linkModule'
+    if not module:
+        try:
+            modules = (source_manifest(config).get('delivery') or {}).get('modules') or []
+        except (ValueError, AttributeError):
+            return None
+        names = [m.get('name') for m in modules if isinstance(m, dict)] if isinstance(modules, list) else []
+        if len(names) != 1 or not isinstance(names[0], str):
+            return None
+        module, origin = names[0], 'the project manifest\'s only delivery module'
+    namespace = config['install'].get('environment', 'ai-sdlc-production')
+    host = module + '-' + namespace + '.' + production['appsDomain']
+    url = 'https://' + host + '/'
+    if (not _MODULE.fullmatch(module) or len(module + '-' + namespace) > 63 or len(host) > 253
+            or not install.valid_production_url(url)):
+        return None
+    return {'module': module, 'host': host, 'url': url, 'from': origin}
+
+
 def derived_production_url(cluster, config):
-    """--production-url from the admitted production Route, when the console
-    links production, the role exposes it by Route and the file sets no
-    install.productionUrl: (url, report) or (None, report). With several
-    module Routes and no production.linkModule nothing is chosen."""
+    """--production-url when the console links production, the role exposes
+    it by Route and the file sets no install.productionUrl: (url, report) or
+    (None, report). In order: the admitted production Route (of
+    production.linkModule, or the only one), else the Route the production
+    bootstrap will create on this up when its host is deterministic
+    (predicted_production_link, confirmed after the role by
+    confirm_predicted_link). With several module Routes and no module
+    chosen nothing is linked."""
     if not (config['install'].get('flowConsole') and production_exposure(config) == 'route'
             and 'productionUrl' not in config['install']):
         return None, None
     urls, pending, skipped = production_routes(cluster, config)
     extra = dict(**({'notAdmitted': pending} if pending else {}), **({'skipped': skipped} if skipped else {}))
+    predicted = predicted_production_link(config)
     wanted = config['production'].get('linkModule')
     usable = [u for u in urls if install.valid_production_url(u['url'])]
+    # The admitted Routes first, by the rules before #1217; the prediction
+    # only when they choose nothing (then an admitted Route of the predicted
+    # module still wins over the prediction).
     if wanted:
         chosen = [u for u in usable if u['name'] == wanted]
     elif len(usable) > 1:
-        return None, dict({'source': 'none', 'reason': 'several production Routes (' + ', '.join(u['name'] for u in usable)
-                           + '): set production.linkModule to the one the console links'}, **extra)
+        chosen = [u for u in usable if predicted is not None and u['name'] == predicted['module']]
+        if not chosen and predicted is None:
+            return None, dict({'source': 'none', 'reason': 'several production Routes (' + ', '.join(u['name'] for u in usable)
+                               + '): set production.linkModule to the one the console links'}, **extra)
     else:
         chosen = usable
+    if not chosen and predicted is not None:
+        return predicted['url'], dict({'source': 'predicted', 'route': predicted['module'], 'url': predicted['url'],
+                                       'from': predicted['from'],
+                                       'note': 'the Route production.bootstrap creates on this up; confirmed after the '
+                                               'production role'}, **extra)
     if not chosen:
         return None, dict({'source': 'none', 'reason': 'no admitted production Route' + (' ' + wanted if wanted else '')
-                           + ' yet; run the production role with production.exposure route, then rerun up to link it'},
-                          **extra)
+                           + ' yet; run the production role with production.exposure route, then rerun up to link it'
+                           + ('' if 'bootstrap' in config['production'] else ' (or set production.bootstrap, with '
+                              'production.appsDomain, so up predicts it)')}, **extra)
     return chosen[0]['url'], dict({'source': 'route', 'route': chosen[0]['name'], 'url': chosen[0]['url']}, **extra)
+
+
+def confirm_predicted_link(link, found):
+    """After the production role: whether an admitted Route of the role's
+    shape serves the predicted host. Returns a warning naming the Route, or
+    None (link['confirmed'] records the outcome)."""
+    if not link or link.get('source') != 'predicted':
+        return None
+    urls, pending, skipped = found
+    if any(u['name'] == link['route'] and u['url'] == link['url'] for u in urls):
+        link['confirmed'] = True
+        return None
+    link['confirmed'] = False
+    state = ('not admitted by a router yet' if link['route'] in pending else
+             'skipped: ' + next((s['reason'] for s in skipped if s['name'] == link['route']), '')
+             if any(s['name'] == link['route'] for s in skipped) else
+             'admitted for another host' if any(u['name'] == link['route'] for u in urls) else 'absent')
+    return ('the console links ' + link['url'] + ' (predicted), but the production Route ' + link['route'] + ' is '
+            + state + '; check the production role\'s modules (the Route ' + link['route'] + ') and the router')
 
 
 def console_report(cluster, config):
@@ -1816,22 +2964,59 @@ def console_report(cluster, config):
     return {'access': './install.sh console --cluster ' + config['cluster'], **note}
 
 
-def foreign_installation(cluster):
+def bootstrap_pipelines_configuration(cluster, config):
+    """install.configureOpenShiftPipelines with the installer identity: the
+    reviewed TektonConfig merge patch, as the administrator (the installer
+    holds only get on TektonConfig). None when not configured."""
+    spec = config['install']
+    if not (spec.get('tektonCI') and spec.get('configureOpenShiftPipelines')):
+        return None
+    return tekton_ci_install.configure_openshift_pipelines(cluster.run, cluster.kubectl)
+
+
+def bootstrap_installation_settings(cluster, config):
+    """What the installer identity may not change itself, applied by the
+    administrator after the namespaces exist and before the installer runs:
+    the TektonConfig patch, and on the verification profile the verifier
+    namespace's MCS level (openshift_install.align_verifier_mcs, #1201; the
+    installer then finds it aligned and changes nothing)."""
+    report = {}
+    pipelines = bootstrap_pipelines_configuration(cluster, config)
+    if pipelines is not None:
+        report['openshiftPipelinesConfiguration'] = pipelines
+    if config['install'].get('profile') == 'verification':
+        report['verifierMCS'] = openshift_install.align_verifier_mcs(cluster.run, cluster.kubectl, sleep=cluster.sleep)
+    return report
+
+
+def foreign_installation(cluster, cluster_uid):
     """Whether the release or its namespace exist although this cluster
-    name has no installer record (installed from elsewhere)."""
-    return helm_release(cluster) is not None or cluster.get('namespace', RELEASE_NAMESPACE) is not None
+    name has no installer record (installed from elsewhere). A namespace
+    up's bootstrap prepared for this cluster (an earlier up that failed
+    before the installer recorded it) is not foreign."""
+    if helm_release(cluster) is not None:
+        return True
+    namespace = cluster.get('namespace', RELEASE_NAMESPACE)
+    annotations = _meta(namespace or {}).get('annotations') or {}
+    return namespace is not None and not (
+        annotations.get(installer_identity.PREPARED_ANNOTATION) == installer_identity.PREPARED_BY
+        and annotations.get(OWNER_ANNOTATION) == cluster_uid)
 
 
 def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
     require_files(config)
-    validation = installer(installer_args(config, 'plan'), capture=True)
+    check_route_ca(config)
+    recover_previous_session(config)
+    with validation_config(config) as checked:
+        validation = installer(installer_args(checked, 'plan'), capture=True)
     if validation.returncode != 0:
         detail = (validation.stderr or '').strip().splitlines()[-1:] or ['exit %d' % validation.returncode]
         raise ValueError('The installer refused the derived options before any change: ' + detail[0])
+    bridge = bridge_egress.prepare(config)  # modelBridge: checked before any change (#1191)
     cluster_uid = cluster.identity()
-    if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster):
+    if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster, cluster_uid):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
@@ -1839,6 +3024,7 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     # Planned (and refused) before any Subscription, so a refusal changes nothing.
     kata_plan = (plan_kata(cluster, config, cluster_uid)
                  if config.get('operators', {}).get('sandbox', {}).get('mode') == 'kata' else None)
+    identity_plan = plan_installer_identity(cluster, config, cluster_uid) if service_account_mode(config) else None
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
@@ -1847,24 +3033,94 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     registry = ensure_image_registry(cluster, config)
     if registry is not None:
         report['imageRegistry'] = registry
+    if bridge is not None:
+        # As the admin identity: probe pods per node, then the host's allowlist.
+        report['modelBridge'] = bridge.admit(cluster, cluster_uid)
     if planned is not None:
         # Planned (and refused when impossible) before any change; applied
         # last, so a failed prerequisite leaves no Group behind.
         report['adminGroup'] = ensure_admin_group(cluster, config, cluster_uid, planned)
+    if identity_plan is not None:
+        # Last of the bootstrap tier, as the administrator: the namespaces,
+        # the guard policies and the identity, then what the installer may
+        # not do itself (namespace security keys, the TektonConfig).
+        report['installerIdentity'] = ensure_installer_identity(cluster, identity_plan)
+        report.update(bootstrap_installation_settings(cluster, config))
+    install_base = config
+    if seeds_base(config):
+        # Last of the bootstrap tier, as the administrator (#1210): the base
+        # image, then the variant the installer installs on this very run.
+        report['productionSeed'] = seed_production_base(cluster, config, cluster_uid, bootstrapper)
+        for key in ('baseWarning', 'seederWarning'):
+            if key in report['productionSeed']:
+                report.setdefault('warnings', []).append(report['productionSeed'][key])
+        install_base = with_project_manifest(config, report['productionSeed']['projectManifest'])
     print(json.dumps({'prerequisites': report}, indent=2), file=sys.stderr, flush=True)
-    argv = installer_args(config, 'local')
     production_url, link = derived_production_url(cluster, config)
-    if production_url is not None:
-        argv += ['--production-url', production_url]
-    result = installer(argv)
-    if result.returncode != 0:
-        raise ValueError('./install.sh local failed (exit %d); the prerequisites stay in place and up is idempotent: '
-                         'fix the cause above and rerun' % result.returncode)
-    if 'bootstrap' in config.get('production', {}):
-        report['productionBootstrap'] = production_bootstrap(config, bootstrapper)
+
+    def install_tier(install_config):
+        argv = installer_args(install_config, 'local')
+        if production_url is not None:
+            argv += ['--production-url', production_url]
+        result = installer(argv)
+        if result.returncode != 0:
+            seed = report.get('productionSeed') or {}
+            hint = ('. The installer installed ' + seed['projectManifest'] + ' for an existing installation: if it '
+                    'refused because the installed authority binds a different project manifest, rotating it requires '
+                    './install.sh openshift down, then up') if seed.get('installationExisted') else ''
+            raise ValueError('./install.sh local failed (exit %d); the prerequisites stay in place and up is idempotent: '
+                             'fix the cause above and rerun%s' % (result.returncode, hint))
+        report['installedBy'] = record_installed_by(config, cluster_uid, installing_identity(cluster, config, report))
+        if 'bootstrap' in config.get('production', {}):
+            # The role uses the installer's kubeconfig copy: the same identity.
+            # The installer now binds the variant's base: the role keeps that
+            # digest (checked by digest) and never rebuilds after the install.
+            installed_base = (report.get('productionSeed') or {}).get('baseImage')
+            report['productionBootstrap'] = production_bootstrap(config, bootstrapper,
+                                                                 installed_base.rsplit('@', 1)[1] if installed_base else '')
+
+    if identity_plan is None:
+        install_tier(install_base)
+    else:
+        with installer_session(cluster, config) as session:
+            install_config = dict(install_base, kubeconfig=str(session.kubeconfig))
+            wait_installer_access(cluster.bound(install_config), access_checks(config, report['installerIdentity']),
+                                  guards=True, guards_changed=guard_report_changed(report['installerIdentity']))
+            try:
+                install_tier(install_config)
+            except BaseException:
+                # The original failure is what the operator must see: a
+                # failed restore, or a signal while restoring, is reported
+                # beside it, never instead of it.
+                with deferred_signals() as received:
+                    try:
+                        restore_state_kubeconfig(config)
+                    except Exception as error:
+                        print('WARNING: cannot restore the installer state kubeconfig (the next up restores it): '
+                              + str(error), file=sys.stderr, flush=True)
+                if received:
+                    print('WARNING: signal %s received while restoring the installer state kubeconfig; the original '
+                          'failure follows' % ', '.join(str(n) for n in received), file=sys.stderr, flush=True)
+                raise
+            with deferred_signals() as received:
+                restore_state_kubeconfig(config)
+            if received:
+                _exit_on_signal(received[0], None)
     report['console'] = console_report(cluster, config)
+    if bridge is not None:
+        # Best effort: the installation is complete; a failed release keeps
+        # the installer host admitted and is a warning, not a failed up.
+        release = report['modelBridgeRelease'] = bridge.release(cluster, cluster_uid)
+        if release and release.get('warning'):
+            warning = release['warning'] + ': ' + release['detail'] + ' (' + release['remedy'] + ')'
+            report.setdefault('warnings', []).append(warning)
+            print('WARNING: ' + warning, file=sys.stderr, flush=True)
     if 'production' in config:
         found = production_routes(cluster, config) if production_exposure(config) == 'route' else ([], [], [])
+        warning = confirm_predicted_link(link, found)
+        if warning:
+            report.setdefault('warnings', []).append(warning)
+            print('WARNING: ' + warning, file=sys.stderr, flush=True)
         report['production'] = dict({'exposure': production_exposure(config), 'roleVars': production_role_vars(config)},
                                     **production_report(*found), **({'consoleLink': link} if link else {}))
     report['next'] = ['./install.sh openshift status --config FILE',
@@ -1890,8 +3146,8 @@ def installer_owned(item, cluster_uid):
 
 
 def helm_release(cluster):
-    result = cluster.run(cluster.helm + ['list', '-n', RELEASE_NAMESPACE, '--filter', '^' + RELEASE + '$', '-o', 'json'],
-                         capture_output=True, check=False, timeout=HELM_LIST_SECONDS)
+    result = cluster.read(cluster.helm + ['list', '-n', RELEASE_NAMESPACE, '--filter', '^' + RELEASE + '$', '-o', 'json'],
+                          timeout=HELM_LIST_SECONDS)
     if result.returncode != 0:
         error = (result.stderr or '').strip()
         raise ValueError('Cannot list the Helm release (helm exit %d): %s'
@@ -1975,6 +3231,8 @@ def owned_operators(cluster, cluster_uid, cluster_name):
         for item in cluster.get(resource, selector=selector, **({'namespace': OSC_NAMESPACE} if namespaced else {})):
             if not is_up_owned(item, cluster_uid, cluster_name):
                 continue
+            if resource == 'namespaces' and (_meta(item).get('labels') or {}).get(bridge_egress.PROBE_LABEL):
+                continue  # a modelBridge probe namespace, maybe in use: plan_down lists the stale ones apart
             entry = {'resource': resource, 'name': _meta(item)['name']}
             if namespaced:
                 entry['namespace'] = _meta(item)['namespace']
@@ -2037,6 +3295,22 @@ def plan_down(config, cluster, remove_operators=False):
         plan.update(helmRelease=None, namespaces=[], clusterScoped=[],
                     note='no installer ownership record for this cluster name: the installer created nothing here')
     plan['adminGroups'] = owned_admin_groups(cluster, cluster_uid, config['cluster'])
+    plan['installerIdentity'] = owned_installer_identity(cluster, config, cluster_uid)
+    seeder = owned_seeder(cluster, config, cluster_uid)
+    if seeder:
+        plan['baseSeeder'] = seeder
+    usable = {i['resource'].split('.', 1)[0] for i in plan['installerIdentity']} >= {'serviceaccounts', 'clusterroles',
+                                                                                       'clusterrolebindings'}
+    installer_who = installer_identity.USERNAME if service_account_mode(config) and usable else 'admin'
+    plan['identities'] = {'helmRelease': installer_who, 'clusterScoped': installer_who, 'namespaces': installer_who,
+                          'operators': 'admin', 'adminGroups': 'admin', 'installerIdentity': 'admin (last)',
+                          **({'baseSeeder': 'admin'} if seeder else {})}
+    if service_account_mode(config) and not usable:
+        plan['identityNote'] = ('the installer service account (or its ClusterRole or binding) up created is absent, so '
+                                'down removes the installation with the configured kubeconfig')
+    # modelBridge probe namespaces an interrupted session left behind; a
+    # recent one may belong to a running up or status and is never listed.
+    plan['probeNamespaces'] = bridge_egress.stale_namespaces(cluster, cluster_uid, config['cluster'])
     operators = owned_operators(cluster, cluster_uid, config['cluster'])
     if remove_operators:
         plan['operators'] = operators
@@ -2052,29 +3326,61 @@ def plan_down(config, cluster, remove_operators=False):
                           'volume and the Helm-kept database backup PersistentVolumeClaim in ' + RELEASE_NAMESPACE]
                          if plan['namespaces'] else [])
     plan['kept'] = ['namespace ' + config['install'].get('environment', 'ai-sdlc-production') + ' (production)',
-                    'the TektonConfig feature-flag patch (--configure-openshift-pipelines)',
+                    'the TektonConfig feature-flag patch (install.configureOpenShiftPipelines)',
                     'the image registry disableRedirect patch (configureImageRegistry)',
                     'operators and objects up did not create, and CRDs that OLM leaves after an operator is removed',
                     'GitHub state (labels, issues, pull requests)']
+    if seeds_base(config):
+        plan['kept'].insert(1, 'the project manifest variant ' + str(production_manifest_variant(config)) + ' (outside the '
+                            'state directory) and the seeded base image in the production namespace\'s registry')
     return plan
 
 
-def down(config, cluster, plan, installer=None):
+def uses_installer_identity(plan):
+    return plan.get('identities', {}).get('helmRelease', 'admin') != 'admin' and bool(
+        plan['helmRelease'] is not None or plan['namespaces'] or plan['clusterScoped'])
+
+
+def down(config, cluster, plan, installer=None, installer_cluster=None):
+    """The whole teardown with one identity per tier: installer_cluster
+    (the installer identity's kubeconfig) or else cluster removes the
+    installation, cluster (the configured administrator) the bootstrap."""
+    namespaces = down_installation(config, installer_cluster or cluster, plan)
+    return down_bootstrap(config, cluster, plan, namespaces,
+                          installer_identity.USERNAME if installer_cluster is not None else None)
+
+
+def down_installation(config, tier, plan):
+    """The installer tier of down: the Helm release, the installer's
+    cluster-scoped objects and its namespaces (waited for). Returns the
+    namespaces deleted."""
     limits = timeouts(config)
     if plan['helmRelease'] is not None:
-        cluster.run(cluster.helm + ['uninstall', RELEASE, '-n', RELEASE_NAMESPACE, '--wait', '--timeout',
-                                    '%ds' % limits['deleteSeconds']], capture_output=True)
+        # --wait=legacy, as the installer's upgrade: Helm 4's default
+        # watcher lists and watches each kind cluster-wide for a release
+        # across namespaces, which the installer identity may not.
+        tier.run(tier.helm + ['uninstall', RELEASE, '-n', RELEASE_NAMESPACE, '--wait=legacy', '--timeout',
+                              '%ds' % limits['deleteSeconds']], capture_output=True)
     cluster_uid = plan['clusterUID']
     # Re-read after Helm: its kept namespaces still carry the release metadata.
-    namespaces = owned_namespaces(cluster, config, cluster_uid) if plan['installerRecord'] else []
-    for item in owned_cluster_objects(cluster, cluster_uid) if plan['installerRecord'] else []:
-        cluster.delete(item['resource'], item['name'])
+    namespaces = owned_namespaces(tier, config, cluster_uid) if plan['installerRecord'] else []
+    for item in owned_cluster_objects(tier, cluster_uid) if plan['installerRecord'] else []:
+        tier.delete(item['resource'], item['name'])
     for name in namespaces:
-        cluster.delete('namespace', name)
+        tier.delete('namespace', name)
     if namespaces:
-        remaining = lambda: sorted(set(namespaces) & {_meta(i).get('name') for i in cluster.get('namespaces')})
-        cluster.wait('namespaces ' + ', '.join(namespaces) + ' to be deleted', limits['deleteSeconds'],
-                     lambda: (not remaining(), 'remaining: ' + ', '.join(remaining())))
+        remaining = lambda: sorted(set(namespaces) & {_meta(i).get('name') for i in tier.get('namespaces')})
+        tier.wait('namespaces ' + ', '.join(namespaces) + ' to be deleted', limits['deleteSeconds'],
+                  lambda: (not remaining(), 'remaining: ' + ', '.join(remaining())))
+    return namespaces
+
+
+def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
+    """The administrator tier of down, after the installer session is
+    closed: operators (--remove-operators), the Group and, last, the
+    installer identity."""
+    limits = timeouts(config)
+    cluster_uid = plan['clusterUID']
     leftovers = []
     operators = [i for i in plan.get('operators', []) if not i.get('kept')]
     csvs = [{'name': i['name'], 'namespace': i['namespace'], 'package': csv_package(i, operators)}
@@ -2110,17 +3416,27 @@ def down(config, cluster, plan, installer=None):
     if csvs:
         record_pending(config['cluster'], [p for p in pending_csvs(config['cluster'])
                                            if (p['namespace'], p['name']) not in done])
+    for name in plan.get('probeNamespaces', []):
+        cluster.delete('namespace', name)
     # Last: until the policies are gone the Group is the administrator
     # exemption of whoever runs down.
     groups_removed = {item['name']: delete_admin_group(cluster, item, cluster_uid, config['cluster'])
                       for item in plan.get('adminGroups', [])}
+    # Very last: the identity that removed the installation above.
+    identity_removed = delete_installer_identity(cluster, plan.get('installerIdentity', []), cluster_uid, config['cluster'])
+    # What an interrupted base image seed left in production.
+    seeder_removed = delete_installer_identity(cluster, plan.get('baseSeeder', []), cluster_uid, config['cluster'])
     kept = [i['resource'] + ' ' + i['name'] + ' (' + i['kept'] + ')' for i in plan.get('operators', []) if i.get('kept')]
     if plan['installerRecord']:
         forget_state(config)
-    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups') if plan.get(k)},
+    removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups', 'probeNamespaces')
+                    if plan.get(k)},
                    **({'operators': operators} if operators else {}))
     return dict({'deleted': removed, 'namespaces': namespaces}, **({'leftovers': leftovers} if leftovers else {}),
                 **({'adminGroupResults': groups_removed} if groups_removed else {}),
+                **({'installerIdentityResults': identity_removed} if identity_removed else {}),
+                **({'baseSeederResults': seeder_removed} if seeder_removed else {}),
+                **({'removedAs': removed_as} if removed_as else {}),
                 **({'keptInUse': kept} if kept else {}))
 
 
@@ -2243,6 +3559,7 @@ def status(config, cluster, installer=None):
         report['installer'] = {'installed': False, 'note': 'the local record belongs to another cluster (recreated?)'}
     else:
         report['installer'] = dict(workloads(cluster, config), recorded=True)
+    report['installerIdentity'] = installer_identity_status(cluster, config, cluster_uid, recorded)
     if config['install'].get('tektonCI'):
         observation = tekton_ci_install.observe_openshift(cluster.run, cluster.kubectl)
         report['tektonCI'] = {'pipelines': len(observation['pipelines']), 'tasks': len(observation['tasks']),
@@ -2254,7 +3571,69 @@ def status(config, cluster, installer=None):
     report['ready'] = bool(report['installer'].get('installed') and report['runtimeClass']['present']
                            and (report.get('tektonCI', {}).get('ready', True))
                            and not report.get('kata', {}).get('problems'))
+    bridge = bridge_egress.status(cluster, config, cluster_uid)
+    if bridge is not None:
+        report['modelBridge'] = bridge
+        report['ready'] = report['ready'] and not bridge['problems']
     return report
+
+
+SESSION_LOCK_SUFFIX = '.openshift-session.lock'
+
+
+def session_lock_path(config):
+    """Beside the cluster's state directory (never inside it: an empty state
+    directory must not look like an installation)."""
+    return install.state_dir(config['cluster']).parent / ('.' + config['cluster'] + SESSION_LOCK_SUFFIX)
+
+
+@contextmanager
+def session_lock(config, wait=True):
+    """One up, down or bridge-sync of a cluster name at a time (#1264): a
+    bridge-sync (the timer) during up would drop the installer host that up
+    admitted for the installer run. Yields whether the lock is held; wait
+    blocks until the running session ends."""
+    path = session_lock_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
+        except BlockingIOError:
+            held = False
+            if wait:
+                print('Another up, down or bridge-sync of cluster ' + config['cluster'] + ' is running; waiting for it '
+                      'to end', file=sys.stderr, flush=True)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                held = True
+        yield held
+    finally:
+        os.close(fd)
+
+
+def bridge_sync(config, cluster, prepare=None):
+    """Only up's modelBridge step (#1264): measure every node, rewrite
+    CLUSTER_EGRESS when it differs, restart Caddy and check 401 from every
+    node, for an installation this workstation recorded on this cluster. It
+    is what a cluster restart that changed the node egress needs, without
+    the operators, the installer or a release. The installer host stays
+    admitted only when a successful up would keep it there."""
+    if bridge_egress.settings(config) is None:
+        raise ValueError('bridge-sync needs the modelBridge block in the configuration (' + bridge_egress.DOCS
+                         + '). Nothing was changed')
+    cluster_uid = cluster.identity()
+    recorded = ownership_record(config)
+    if recorded is None or recorded.get('clusterUID') != cluster_uid:
+        raise ValueError('This workstation has no installer record of cluster ' + config['cluster'] + ' with identity '
+                         + cluster_uid + ' (run ./install.sh openshift up first, or the cluster was recreated); '
+                         'bridge-sync only corrects the allowlist of an installation it owns. Nothing was changed')
+    settings = bridge_egress.settings(config)
+    keep_host = settings['admitInstallerHost'] and not settings['releaseInstallerHost']
+    # Without the host, its public address is not looked up either.
+    bridge = (prepare or bridge_egress.prepare)(config, with_host=keep_host)
+    return {'cluster': config['cluster'], 'clusterUID': cluster_uid,
+            'modelBridge': bridge.admit(cluster, cluster_uid, with_host=keep_host)}
 
 
 def expected_workloads(config):
@@ -2301,10 +3680,49 @@ def cluster_tools(download):
     return binaries
 
 
+def _exit_on_signal(number, frame):
+    raise SystemExit(128 + number)
+
+
+@contextmanager
+def deferred_signals():
+    """SIGINT, SIGTERM and SIGHUP are recorded, not raised, inside the
+    block (the restore of the state kubeconfig), so a signal can neither
+    interrupt the restore nor replace the failure being reported. Yields the
+    list of signals received; outside the main thread it records nothing."""
+    received = []
+    if threading.current_thread() is not threading.main_thread():
+        yield received
+        return
+    previous = {number: signal.signal(number, lambda number, frame: received.append(number))
+                for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield received
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler if handler is not None else signal.SIG_DFL)
+
+
 def main(argv=None, binaries=None, runner=install.run, installer=run_installer, prompt=input, interactive=None,
          sleep=time.sleep, clock=time.monotonic):
+    """SIGTERM and SIGHUP end the run as SystemExit, like SIGINT's
+    KeyboardInterrupt: every finally and __exit__ runs, so the installer
+    session's directory is removed and the state kubeconfig restored."""
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            previous[number] = signal.signal(number, _exit_on_signal)
+    try:
+        return _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser = argparse.ArgumentParser(prog='install.sh openshift', description=__doc__.split('\n\n')[0])
-    parser.add_argument('action', choices=['up', 'down', 'status'])
+    parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync'],
+                        help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264)')
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration (examples/openshift-beta.json)')
     parser.add_argument('--plan', action='store_true', help='up: print every step offline; down: list what would be deleted (read-only)')
     parser.add_argument('--yes', action='store_true', help='down: delete without the confirmation prompt')
@@ -2317,45 +3735,68 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
         raise ValueError('--yes, --remove-operators and --forget-state apply to down only')
     if args.action == 'status' and args.plan:
         raise ValueError('status is read-only; --plan applies to up and down')
+    if args.action == 'bridge-sync' and args.plan:
+        raise ValueError('--plan applies to up and down; ./install.sh openshift status shows the drift bridge-sync corrects')
     if args.forget_state and (args.plan or args.remove_operators):
         raise ValueError('--forget-state touches no cluster; it takes no --plan or --remove-operators')
-    config = load(args.config)
+    config = load(args.config, args.action)
     if args.action == 'up' and args.plan:
         print(json.dumps(plan_up(config), indent=2))
         return 0
     if args.forget_state:
         if not args.yes:
             confirm(config, None, prompt, interactive)
-        print(json.dumps({'forgotten': forget_state(config)}, indent=2))
+        with session_lock(config):  # never under a running up or bridge-sync
+            print(json.dumps({'forgotten': forget_state(config)}, indent=2))
         return 0
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
     cluster = Cluster(config, binaries or cluster_tools(args.action == 'up'), runner, sleep, clock)
-    if args.action == 'up':
-        print(json.dumps(up(config, cluster, installer), indent=2))
-        return 0
     if args.action == 'status':
         report = status(config, cluster, installer)
         print(json.dumps(report, indent=2))
         return 0 if report['ready'] else 1
-    plan = plan_down(config, cluster, args.remove_operators)
-    print(json.dumps(plan, indent=2))
+    if args.action == 'bridge-sync':
+        with session_lock(config, wait=False) as held:
+            if not held:
+                # The timer's next tick corrects what the running session leaves.
+                print(json.dumps({'cluster': config['cluster'], 'skipped': 'another up, down or bridge-sync of this '
+                                  'cluster is running'}, indent=2))
+                return 0
+            print(json.dumps(bridge_sync(config, cluster), indent=2))
+            return 0
     if args.plan:
+        # down --plan is read-only: it never waits for a running session.
+        print(json.dumps(plan_down(config, cluster, args.remove_operators), indent=2))
         return 0
-    if not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups'):
-        return 0  # Nothing this installation created is listed.
-    if not args.yes:
-        confirm(config, plan, prompt, interactive)
-    else:
-        for warning in plan['warnings']:
-            print('WARNING: ' + warning, file=sys.stderr)
-    print(json.dumps(down(config, cluster, plan), indent=2))
-    return 0
+    with session_lock(config):
+        if args.action == 'up':
+            print(json.dumps(up(config, cluster, installer), indent=2))
+            return 0
+        plan = plan_down(config, cluster, args.remove_operators)
+        print(json.dumps(plan, indent=2))
+        if (not plan['installerRecord'] and not plan.get('operators') and not plan.get('adminGroups')
+                and not plan.get('installerIdentity') and not plan.get('baseSeeder') and not plan.get('probeNamespaces')):
+            return 0  # Nothing this installation created is listed.
+        if not args.yes:
+            confirm(config, plan, prompt, interactive)
+        else:
+            for warning in plan['warnings']:
+                print('WARNING: ' + warning, file=sys.stderr)
+        if uses_installer_identity(plan):
+            with installer_session(cluster, config) as session:
+                namespaces = down_installation(config, cluster.bound(dict(config, kubeconfig=str(session.kubeconfig))), plan)
+            # The installer token is gone before any administrator step.
+            result = down_bootstrap(config, cluster, plan, namespaces, installer_identity.USERNAME)
+        else:
+            result = down(config, cluster, plan)
+        print(json.dumps(result, indent=2))
+        return 0
 
 
 if __name__ == '__main__':
     try:
         sys.exit(main())
     except (ValueError, OSError, subprocess.SubprocessError) as error:
-        print('openshift: ' + str(error), file=sys.stderr)
+        print('openshift: ' + install.failure_message(error), file=sys.stderr)
         sys.exit(1)

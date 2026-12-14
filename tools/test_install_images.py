@@ -424,7 +424,7 @@ class SignatureVerificationTests(unittest.TestCase):
                 images.verify_command('cosign', digest, revision)
 
     def test_cosign_outcomes_map_to_named_fail_closed_errors(self):
-        verifier = images.Cosign('cosign')
+        verifier = images.Cosign('cosign', sleep=lambda seconds: None)
         with patch.object(images.subprocess, 'run', side_effect=completed(0)) as child:
             verifier.verify('worker', DIGEST_B, SHA)
         self.assertEqual(child.call_args.args[0], images.verify_command('cosign', DIGEST_B, SHA))
@@ -438,7 +438,7 @@ class SignatureVerificationTests(unittest.TestCase):
             return fake_run
         cases = [(b'Error: no signatures found\n', images.ImageUnsigned),
                  (b'Error: no matching signatures: certificate identity mismatch\n', images.ImageSignatureRejected),
-                 (b'Error: GET https://quay.io/v2/: connection refused\n', images.ImageSignatureRejected),
+                 (b'Error: GET https://quay.io/v2/: connection refused\n', images.ImageVerificationUnavailable),
                  (b'', images.ImageSignatureRejected)]
         for message, error in cases:
             with self.subTest(message=message), patch.object(images.subprocess, 'run', side_effect=failing(message)):
@@ -452,6 +452,123 @@ class SignatureVerificationTests(unittest.TestCase):
         with patch.object(images.subprocess, 'run') as child, self.assertRaises(images.ImageVerificationTimeout):
             verifier.verify('worker', DIGEST_B, SHA)
         child.assert_not_called()
+
+    def test_a_transient_lookup_failure_is_verified_again(self):
+        # A resolver failure made the first up of a deployment refuse with
+        # ImageSignatureRejected; the next run verified every image (#1271).
+        slept, calls = [], []
+
+        def flaky(command, stdout, stderr, **kwargs):
+            calls.append(command)
+            if len(calls) < 3:
+                stderr.write(b'Error: Get "https://rekor.sigstore.dev/api/v1/log": dial tcp: lookup rekor.sigstore.dev '
+                             b'on 127.0.0.53:53: server misbehaving\n')
+                return subprocess.CompletedProcess(command, 1)
+            return subprocess.CompletedProcess(command, 0)
+
+        verifier = images.Cosign('cosign', sleep=slept.append)
+        with patch.object(images.subprocess, 'run', side_effect=flaky):
+            verifier.verify('worker', DIGEST_B, SHA)
+        self.assertEqual((len(calls), slept), (3, [2, 5]))
+
+    def test_a_lasting_transient_failure_and_a_mismatch_fail_closed(self):
+        def failing(message, calls):
+            def fake_run(command, stdout, stderr, **kwargs):
+                calls.append(command)
+                stderr.write(message)
+                return subprocess.CompletedProcess(command, 1)
+            return fake_run
+
+        slept, calls = [], []
+        with patch.object(images.subprocess, 'run', side_effect=failing(b'dial tcp: i/o timeout\n', calls)), \
+                self.assertRaises(images.ImageVerificationUnavailable) as raised:
+            images.Cosign('cosign', sleep=slept.append).verify('worker', DIGEST_B, SHA)
+        self.assertIsInstance(raised.exception, images.ImageSignatureRejected)  # still a rejection
+        self.assertEqual((len(calls), slept), (len(images.VERIFY_BACKOFF_SECONDS) + 1, list(images.VERIFY_BACKOFF_SECONDS)))
+        # A real mismatch is never retried, even when a network phrase appears beside it.
+        slept, calls = [], []
+        mixed = (b'Error: fetching bundle: unexpected EOF\n'
+                 b'Error: no matching signatures: none of the expected identities matched\n')
+        with patch.object(images.subprocess, 'run', side_effect=failing(mixed, calls)), \
+                self.assertRaises(images.ImageSignatureRejected) as raised:
+            images.Cosign('cosign', sleep=slept.append).verify('worker', DIGEST_B, SHA)
+        self.assertNotIsInstance(raised.exception, images.ImageVerificationUnavailable)
+        self.assertEqual((len(calls), slept), (1, []))
+        # No retry once the deadline cannot hold the backoff and a useful attempt.
+        slept, calls = [], []
+        verifier = images.Cosign('cosign', sleep=slept.append)
+        verifier.deadline = time.monotonic() + 2 + images.VERIFY_MIN_ATTEMPT_SECONDS - 1
+        with patch.object(images.subprocess, 'run', side_effect=failing(b'no such host\n', calls)), \
+                self.assertRaises(images.ImageVerificationUnavailable):
+            verifier.verify('worker', DIGEST_B, SHA)
+        self.assertEqual((len(calls), slept), (1, []))
+
+    def test_a_download_failure_behind_the_mismatch_prefix_is_retried(self):
+        # cosign reports a failed signature layer download under its
+        # "no matching signatures:" prefix; that is a network failure.
+        calls = []
+
+        def flaky(command, stdout, stderr, **kwargs):
+            calls.append(command)
+            if len(calls) == 1:
+                stderr.write(b'Error: no matching signatures: fetching signatures: Get "https://quay.io/v2/x/blobs/'
+                             b'sha256:ab": read tcp 10.0.0.2:5000->1.2.3.4:443: read: connection reset by peer\n')
+                return subprocess.CompletedProcess(command, 1)
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(images.subprocess, 'run', side_effect=flaky):
+            images.Cosign('cosign', sleep=lambda seconds: None).verify('worker', DIGEST_B, SHA)
+        self.assertEqual(len(calls), 2)
+
+    def test_cosign_3_mismatch_causes_are_never_retried(self):
+        for cause in (b'no matching CertificateIdentity found, last error: expected SAN value "x", got "y"',
+                      b'expected issuer value "https://token.actions.githubusercontent.com", got "z"',
+                      b'failed to verify signature', b'x509: certificate signed by unknown authority'):
+            calls = []
+
+            def failing(command, stdout, stderr, **kwargs):
+                calls.append(command)
+                stderr.write(b'Error: ' + cause + b' (after: read: connection reset by peer)\n')
+                return subprocess.CompletedProcess(command, 1)
+
+            with self.subTest(cause=cause), patch.object(images.subprocess, 'run', side_effect=failing), \
+                    self.assertRaises(images.ImageSignatureRejected) as raised:
+                images.Cosign('cosign', sleep=lambda seconds: None).verify('worker', DIGEST_B, SHA)
+            self.assertNotIsInstance(raised.exception, images.ImageVerificationUnavailable)
+            self.assertEqual(len(calls), 1)
+
+    def test_one_image_with_its_retries_stays_within_its_bound(self):
+        clock = [1000.0]
+        timeouts = []
+
+        def slow_failure(command, stdout, stderr, timeout, **kwargs):
+            timeouts.append(timeout)
+            clock[0] += 85  # each attempt fails after 85 s
+            stderr.write(b'dial tcp: i/o timeout\n')
+            return subprocess.CompletedProcess(command, 1)
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with patch.object(images.time, 'monotonic', lambda: clock[0]):
+            verifier = images.Cosign('cosign', sleep=sleep)
+            with patch.object(images.subprocess, 'run', side_effect=slow_failure), \
+                    self.assertRaises(images.ImageVerificationUnavailable):
+                verifier.verify('worker', DIGEST_B, SHA)
+        self.assertLessEqual(clock[0] - 1000.0, images.VERIFY_IMAGE_SECONDS)
+        self.assertTrue(all(t <= images.VERIFY_SECONDS for t in timeouts))
+        self.assertEqual(len(timeouts), 2)  # 85 + 2 + 85 = 172; a third would pass 180
+
+    def test_unsigned_is_matched_on_the_exact_message(self):
+        def failing(message):
+            def fake_run(command, stdout, stderr, **kwargs):
+                stderr.write(message)
+                return subprocess.CompletedProcess(command, 10)
+            return fake_run
+        verifier = images.Cosign('cosign', sleep=lambda seconds: None)
+        with patch.object(images.subprocess, 'run', side_effect=failing(b'Error: NO SIGNATURES FOUND\n')), \
+                self.assertRaises(images.ImageSignatureRejected):
+            verifier.verify('worker', DIGEST_B, SHA)
 
     def test_real_child_output_is_bounded(self):
         with tempfile.TemporaryDirectory() as directory:

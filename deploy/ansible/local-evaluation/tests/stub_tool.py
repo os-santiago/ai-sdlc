@@ -185,8 +185,16 @@ def skopeo(s):
     if ARGS[:1] == ['copy']:
         s.setdefault('copies', []).append(ARGS)
         s['servedBase'] = s.get('copyDigest', s['pushDigest'])
+        s.setdefault('servedDigests', []).append(s['servedBase'])
         save(s)
+    elif ARGS[:1] == ['inspect'] and '@sha256:' in ARGS[-1]:
+        # By digest: any digest the registry holds (copied earlier or listed).
+        digest = ARGS[-1].rsplit('@', 1)[1]
+        if digest not in s.get('servedDigests', []) + [s.get('servedBase')]:
+            sys.exit(1)
+        print(digest)
     elif ARGS[:1] == ['inspect']:
+        # By tag: what the tag serves.
         if not s.get('servedBase'):
             sys.exit(1)
         print(s['servedBase'])

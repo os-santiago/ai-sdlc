@@ -14,13 +14,17 @@ be recreated whenever needed:
 cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, credential paths
 ./install.sh openshift up     --config ocp.json --plan   # offline: every step, nothing read or changed
 ./install.sh openshift up     --config ocp.json          # operators, sandbox, registry check, installer
-./install.sh openshift status --config ocp.json          # read-only, per layer
+./install.sh openshift status --config ocp.json          # read-only per layer (modelBridge: probe pods)
 ./install.sh openshift down   --config ocp.json          # lists, then asks for the cluster name
 ```
 
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it
 would delete and stop, and `--forget-state` for a cluster that is already gone.
+Helm leaves the chart's namespaces to `down`, which deletes them after the
+release (#1262). An installation last upgraded before that change lacks this
+in its stored release: its first `down` can stop at a forbidden RoleBinding in
+`ai-sdlc-verifiers`. Run `up` once first, or run `down` again.
 
 The example selects `install.images: auto`, the verified signed image lock of
 your checkout's commit ([automatic image lock](../installation.md#automatic-image-lock)).
@@ -65,7 +69,9 @@ Three optional blocks complete the file:
 - `production` selects how the production role exposes each module
   ([production routes](#production-routes)): `exposure` is `route` (the
   example) or `nodeport`, and `appsDomain` (route only) sets the hosts. With
-  `bootstrap`, up also runs that role on OpenShift after the installer
+  `bootstrap`, up seeds the runtime base image before the installer, installs
+  the project manifest variant that names it on the same run, and runs that
+  role on OpenShift after the installer: one up, no second up and no down
   ([production bootstrap](#production-bootstrap)). Otherwise the
   installer does not run that role, so up prints its variables
   (`ai_sdlc_production_exposure`, `ai_sdlc_production_apps_domain`,
@@ -75,11 +81,24 @@ Three optional blocks complete the file:
   admitted, if that Route has the role's shape
   ([flow console route](#flow-console-route)). With several module Routes
   it requires `linkModule` and otherwise links nothing. On the first up,
-  before the role has run, no Route exists yet: up reports that and links
+  before the role has run, no Route exists yet. With `bootstrap`,
+  `appsDomain` and a deterministic module (`linkModule`, or the project
+  manifest's only delivery module), up predicts the link instead
+  ([production link on the first up](#production-link-on-the-first-up)), so
+  the first up links production. Otherwise up reports that and links
   nothing, so rerun up after the role.
 - `storage` passes `--storage-class` and `--shared-storage-class`
   ([storage.md](storage.md)). Set them at the first install: claims cannot
   change class.
+
+By default up installs in two tiers: the operators, the sandbox runtime,
+the Group below and a dedicated `ai-sdlc-installer` service account as the
+configured administrator, then the installer, Helm and the production role
+with a short-lived token of that service account, minted per run and kept
+in a private temporary kubeconfig
+([installer service account](#installer-service-account)).
+`installerIdentity.mode: kubeconfig` runs everything with the configured
+kubeconfig instead.
 
 With `install.tektonCI`, up also creates the administrator Group the CI
 admission policies exempt (`admins.group`, default `ai-sdlc-admins`) and
@@ -87,6 +106,27 @@ puts the installing user and any `admins.users` in it. Every member is a CI
 administrator. A Group that up did not create needs `admins.adoptExisting`.
 `down` removes the Group when up created it
 ([administrator group](#administrator-group)).
+
+When the model upstream is the [remote model bridge](remote-model-bridge.md)
+running on the installer host itself, the optional `modelBridge` block
+(`{"mode": "local-caddy"}`; off when absent) keeps Caddy's `CLUSTER_EGRESS`
+allowlist matched to the cluster. Before the installer, up measures each
+schedulable node's public egress with one short-lived pod per node, in a
+temporary namespace it creates and deletes as the configured administrator.
+It then admits those addresses, plus the installer host while it installs,
+and by default keeps the entries it did not add (another cluster's, an
+operator's). It rewrites the environment file under a lock only when it
+changed, restarts Caddy, and checks from every node that `/v1/models`
+answers 401 and not 403. After a successful install it removes the host
+address again, best effort: a failure there is a warning, not a failed up.
+`status` reports `model-bridge-egress-drift` when node addresses changed,
+for example after a cluster restart, and
+`./install.sh openshift bridge-sync --config FILE` corrects it by running
+only that step (an optional timer can run it every 15 minutes,
+[bridge-sync](remote-model-bridge.md#keep-it-matched-bridge-sync)). This needs root on the installer host
+and a cluster without an `EgressIP`. Where an `EgressIP` is available, it
+remains the stable choice
+([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).
 
 The installer options of the documented demo (the kind evaluation's
 repository manager, dependency overlay and cache, generator tools and
@@ -273,7 +313,9 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
 4. **The installer**: `./install.sh local --platform openshift` with the flags
    the file derives (profile, runtime class, review, publication, merge,
    `--github-auth`, model and manifest paths, `--tekton-ci`,
-   `--configure-openshift-pipelines`, delivery and delivery registry,
+   `--configure-openshift-pipelines` (only with `installerIdentity.mode:
+   kubeconfig`; with the [installer service account](#installer-service-account)
+   the bootstrap tier applies that patch), delivery and delivery registry,
    vulnerability intake, flow console, repository manager, dependency proxy,
    overlay and cache, generator limits and tools, the review and verification
    repairs, storage classes, console Route, timeout, and the derived
@@ -312,7 +354,11 @@ down refuse a configuration in these cases:
 
 The release and namespaces therefore belong to the only record of that cluster.
 
-`status` is read-only, including the local state. It does not run the
+`status` is read-only, including the local state, with one exception: with
+`modelBridge`, it creates and deletes a temporary probe namespace and pods
+as the configured administrator to measure the node egress
+([automated allowlist](remote-model-bridge.md#automated-installsh-openshift-up-with-modelbridge)).
+It does not run the
 installer's `status`, which rewrites the saved kubeconfig. It reports `ready`
 only when the installer record matches, the RuntimeClass exists, every
 workload the configuration installs is present with all replicas ready
@@ -450,7 +496,33 @@ JSON patch that tests the current value first. The report records the change
 as `verifierMCS` (`changed`, `level`, `previous`). Pods created afterwards get
 the new level, and claims sealed earlier become readable without a refill.
 When the levels already match, nothing changes, and without `ai-sdlc-ci`
-there is no filled cache to read.
+there is no filled cache to read. With the
+[installer service account](#installer-service-account), `./install.sh
+openshift up` applies the same alignment in its bootstrap tier, as the
+administrator, right after it creates the namespaces (`verifierMCS` in the
+prerequisites report). The installer then finds the levels aligned and
+changes nothing; its guard policy would deny it the change.
+
+The bootstrap tier also creates `ai-sdlc-ci` and `ai-sdlc-vuln-intake` with
+the Pod Security labels of the Namespace the installer later applies
+server-side (`enforce`, `enforce-version`, `warn`, `audit`: restricted /
+latest), as it already did for production. Created without them, OpenShift's
+Pod Security label synchronizer takes `warn` and `audit` first, and the
+installer's non-forced server-side apply fails with a field-manager conflict
+(#1251). When one of these three namespaces already exists with other Pod
+Security values, up sets those keys as the administrator (reported as `pod
+security labels aligned`); its other labels stay as they are. Right before
+the change up re-reads the namespace; the patch tests its UID and that fresh
+`resourceVersion`, so a namespace deleted and recreated meanwhile is not
+changed. A namespace labelled `security.openshift.io/scc.podSecurityLabelSync=true`
+(forced synchronization, which rewrites `warn` and `audit` over any manager)
+is refused with that remedy instead. Production is
+not the installation's: there up takes over only `warn` and `audit`, and an
+`enforce` level someone set is left alone (the installer's apply then
+refuses it with a conflict, as before). With `installerIdentity.mode:
+kubeconfig` up prepares no namespaces, so a pre-existing production
+namespace without these labels must be labelled by its owner first. The
+chart's namespaces set only `enforce`, which the synchronizer never manages.
 
 Other fixes were considered and not chosen, because each needs more privilege:
 
@@ -1001,7 +1073,14 @@ nothing. It never installs the operator or creates the TektonConfig: a
 missing or unready operator, or a missing `config` TektonConfig, is refused
 before any change. The patch is not rolled back if the reconcile wait times
 out or a later installation step fails. To revert it, remove the keys from
-the TektonConfig by hand.
+the TektonConfig by hand. With the
+[installer service account](#installer-service-account),
+`install.configureOpenShiftPipelines` is applied by `./install.sh openshift
+up`'s bootstrap tier with the same function, as the administrator, and the
+installer gets no `--configure-openshift-pipelines`: it holds only `get` on
+TektonConfig, because a TektonConfig patch could also set
+`spec.platforms.openshift.scc.default` and run every `pipeline` service
+account's pods privileged.
 
 To review the rendering offline:
 
@@ -1174,7 +1253,7 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   identity (`kubectl auth whoami`). It refuses, naming the remedy, unless
   one of the identity's groups is exempt. When a `--admin-group` Group
   exists and lists the user but the review does not show it yet (the API
-  server's group cache, #1195), `local` retries the review for up to 120
+  server's group cache, #1195), `local` retries the review for up to 600
   seconds, every 5 seconds, until three consecutive reviews show it,
   before it refuses:
 
@@ -1192,12 +1271,19 @@ The OpenShift rendering can therefore also exempt administrator Group(s).
   - **Create.** Right before the installer, up creates the Group with the
     installing user and any `admins.users`. The Group is labelled and
     annotated as up-owned, like up's other objects.
-  - **Wait.** Up then waits up to 120 seconds until three consecutive
+  - **Wait.** Up then waits up to 600 seconds until three consecutive
     `kubectl auth whoami` reviews, with the kubeconfig and context it
     passes to the installer, report the membership. Each kube-apiserver
     caches a token's groups, so one review that shows the Group does not
     prove the next request sees it (#1195). The wait runs on every up,
     whether the Group was created, gained members, or was already there.
+    On a fresh three-node control plane the last instance can need more
+    than two minutes to refresh. If the wait times out after some reviews
+    already showed the Group, the message says so (rerun up). When no
+    review has shown it after 180 seconds, up stops early and points at
+    external OIDC and `admins.group`. A review that fails outright keeps its
+    own message. The installer's own preflight review
+    (`./install.sh local`, kubeconfig identity) waits the same 600 seconds.
   - **Rerun.** Up adds missing members to the Group it owns with a JSON
     patch. The patch carries a `test` of the `resourceVersion` it re-read
     just before, so a concurrent change fails the patch instead of being
@@ -1246,6 +1332,416 @@ Its runs then set no fixed UID, GID or fsGroup, the build-test pod takes
 node checks are skipped. The controllers' Tekton runs omit the fixed
 identity under `AI_SDLC_PLATFORM=openshift` (#1143).
 
+## Installer service account
+
+`./install.sh openshift up` splits the installation into two privilege tiers
+(#1205), so neither the Helm release nor any later change depends on a
+personal token that expires mid-session:
+
+- **Bootstrap**, with the configured `kubeconfig` and `context` (a cluster
+  administrator): the OLM Subscriptions and their operators, the KataConfig
+  or crun RuntimeClass, the image registry patch, the
+  [administrator Group](#administrator-group), the installation's
+  namespaces, and the installer identity itself: Namespace
+  `ai-sdlc-system`, ServiceAccount `ai-sdlc-installer` (no automounted
+  token), ClusterRole `ai-sdlc-installer` with its ClusterRoleBinding,
+  ClusterRole `ai-sdlc-installer-namespaced` with a RoleBinding in each
+  installation namespace, Roles `ai-sdlc-installer-local` where a namespace
+  needs more, and Roles in `openshift-image-registry`, `default` and (with
+  Tekton CI) `openshift-pipelines` (see
+  [the roles](#roles-of-the-installer-service-account)), and the
+  [guard policies](#guard-policies). Then, as the administrator, what the
+  installer may not do itself: the TektonConfig patch
+  (`install.configureOpenShiftPipelines`) and, on the verification profile,
+  the [verifier namespace's MCS level](#dependency-caches-and-selinux). Each
+  identity object is labelled and annotated as up-owned. One that exists but that up
+  did not create is refused before any change, and so is an existing
+  installation namespace that is not this installation's. On a rerun, up
+  brings the rules and subjects of the objects it owns to the current
+  version (`kubectl replace`, guarded by the `resourceVersion` it read), and
+  removes its RoleBinding and Role from a namespace the configuration no
+  longer binds it in (the previous production namespace after
+  `install.environment` changed).
+- **Install, upgrade and teardown**, as
+  `system:serviceaccount:ai-sdlc-system:ai-sdlc-installer`. Up mints a token
+  with the TokenRequest API (`kubectl create token ai-sdlc-installer -n
+  ai-sdlc-system --duration ...`, run as the administrator). It writes the
+  token to a file (0600) in a private temporary directory (0700), next to a
+  kubeconfig that keeps the configured context's name and cluster (server
+  and CA, read with one jsonpath per field so the administrator's
+  credentials never reach up) and authenticates with `tokenFile`. The
+  installer (`./install.sh local`: Helm, the Tekton CI catalog, every
+  namespaced change), the [production bootstrap](#production-bootstrap) and
+  `down`'s removal of the release, namespaces and installer-owned
+  cluster-scoped objects all run with it. The installer's private copy of
+  the kubeconfig in its state directory names the token file, so the
+  production role uses the same identity. When up ends, successfully or
+  not, the directory is removed and the state copy is the configured
+  kubeconfig again.
+
+The token is minted per run and never printed, logged, passed as an
+argument or written anywhere else. kubectl and Helm reread a `tokenFile`,
+and a refresher thread mints a new token after a third of the lifetime the
+server granted (the token's `exp` minus `iat`, decoded in memory: both come
+from the server's clock, so a skewed workstation clock does not shift the
+cadence, and the API server may grant less than
+`installerIdentity.tokenSeconds`; default 3600, 600 to 86400), at least 60
+seconds apart, so a phase longer than one token
+keeps working. **Each refresh is a TokenRequest by the configured
+administrator kubeconfig**: the service account cannot mint its own
+tokens. If the administrator's credential expires during the run, refreshes
+fail with a warning on stderr (without the token) and the current token
+stays valid until its own expiry. A run therefore outlives the
+administrator credential by at most one installer token, and up still needs
+a valid administrator credential when it starts.
+
+Before the installer, up checks with `kubectl auth can-i` as the service
+account that each of its bindings is in effect: the ClusterRole, the
+namespaced role in every installation namespace, each local Role and each
+Role outside them (for example `create pods/portforward -n
+openshift-image-registry`). After a binding was just created or changed,
+every check must pass three consecutive times, because each kube-apiserver
+has its own RBAC cache. In the same loop, a server-side dry run as the
+service account must be refused by each [guard policy](#guard-policies), by
+name, so the installer never runs before its guards are in effect. The
+delegation paths have their own dry runs: a ClusterRoleBinding of
+`ai-sdlc-installer` and a RoleBinding of `ai-sdlc-installer-namespaced` to
+a service account, a Role that grants RoleBinding creation, and a token
+Secret of another account (each one RBAC alone would allow).
+
+**Interruptions.** SIGINT, SIGTERM and SIGHUP end up and down through their
+cleanup: the private directory is removed and the state kubeconfig copy
+restored. A failed restore is reported next to the original error, never
+instead of it, and a signal that arrives during the restore is recorded and
+reported, never raised in its place. The installer and the production role
+run in their own process group: when up ends while they run, the whole group
+gets SIGTERM and, 10 seconds later, SIGKILL, so no helm or kubectl
+grandchild keeps acting with the installer identity after its token file is
+gone. Their standard input is closed (neither prompts). A run killed with SIGKILL cannot clean up, so each up first
+restores a state kubeconfig copy that names a removed session token file,
+and removes session directories (`$TMPDIR/ai-sdlc-installer-*`) of the same
+user whose owner process is gone. A running session's directory is kept. The configured `kubeconfig` cannot be the installer's
+own state copy in this mode (up refuses before any change), because the
+installer overwrites that copy with the session's kubeconfig.
+
+**Administrator exemption.** OpenShift Group objects apply to OAuth users,
+not to service account tokens, whose groups come from the token
+(`system:serviceaccounts`, `system:serviceaccounts:ai-sdlc-system`). Adding
+the service account to `ai-sdlc-admins` would therefore exempt nothing (and
+`admins.users` refuses names with `:`), and exempting the namespace group
+would exempt every service account of the namespace. Up passes
+`--admin-user system:serviceaccount:ai-sdlc-system:ai-sdlc-installer` to the
+installer instead. The OpenShift rendering of the Tekton CI admission
+policies then exempts that exact user name wherever it exempts the
+administrator groups (`tektonCI.administratorUsers` in the plan), and the
+installer's identity preflight accepts it. `--admin-user` takes only
+`system:serviceaccount:NAMESPACE:NAME` names, up to 4, checked before they
+reach a CEL expression. Up still creates the Group, for the human
+administrators.
+
+**Ownership record and status.** After the installer succeeds, up adds
+`installedBy` (`{"mode": "serviceaccount", "username": ...}`, or the
+configured context and user with `kubeconfig`) to the installer's
+`openshift-ownership.json`. The installer compares only the record's
+cluster, platform, context and cluster UID, so the field survives reruns.
+`status` reports `installerIdentity`: the mode, the recorded `installedBy`
+and whether each object is present and up-owned. It only reads, with the
+configured kubeconfig, and mints no token.
+
+**Teardown.** `down --plan` lists `identities`: the installer identity for
+the Helm release, the cluster-scoped objects and the namespaces, and the
+administrator for the operators (`--remove-operators`), the Group and the
+installer identity. `down` removes the installer identity last, after the
+Group: bindings first (including a RoleBinding left in a namespace an
+earlier configuration bound it in), then the roles, the service account,
+the guard policies and the `ai-sdlc-system` namespace. The Helm release is
+removed with `helm uninstall --wait=legacy`, as the installer's upgrade
+waits: Helm 4's default watcher lists and watches each kind cluster-wide
+for a release that spans namespaces, which the service account may not.
+The installer session ends before the first
+administrator step, so no installer token exists while the administrator
+removes the identity. When the service account, its ClusterRole or
+its binding is missing (for example, an installation made with
+`installerIdentity.mode: kubeconfig`), down uses the configured kubeconfig
+and says so in `identityNote`.
+
+```json
+"installerIdentity": {"mode": "serviceaccount", "tokenSeconds": 3600}
+```
+
+`mode: kubeconfig` opts out: everything runs with the configured
+kubeconfig, as before, and up creates no installer identity. The `--plan`
+output names the identity of every step (`identity`: `admin` or
+`installer`), and the installer step's `run` shows `INSTALLER_KUBECONFIG`
+for the private kubeconfig.
+
+### Roles of the installer service account
+
+The rules are in `tools/openshift_installer_identity.py`: `RULES`
+(ClusterRole `ai-sdlc-installer`, bound cluster-wide), `NAMESPACED_RULES`
+(ClusterRole `ai-sdlc-installer-namespaced`, bound by a RoleBinding in each
+installation namespace and in production only), `LOCAL_RULES` (Role
+`ai-sdlc-installer-local`) and `EXTERNAL_ROLES`. No rule uses a wildcard or
+`escalate`. Unit tests check that this table matches them, render the chart
+with the OpenShift options (internal, zot and external delivery registry,
+console route, generator tools, dependency caches, another production
+namespace) and check that:
+
+- every rule of every chart Role is held by the installer in that Role's
+  namespace, and every rule of every chart ClusterRole cluster-wide, so the
+  API server creates them without `escalate`;
+- every ClusterRole a chart binding names is the chart's own or one of
+  `BIND_CLUSTER_ROLES`, bound only by a RoleBinding;
+- every chart object lands in a namespace the installer is bound in, and
+  every cluster-scoped object the chart or the Tekton CI catalog creates is
+  named in the grants that change or delete it;
+- every rendered object of a kind granted by name (Secrets, Pods,
+  LimitRanges, Namespaces) is held by its name for what Helm does to it
+  (create, get, update, patch, delete). The chart's
+  `ai-sdlc-ci/ai-sdlc-delivery-pusher-token` (#1207) is in the `ai-sdlc-ci`
+  Secret grants, which the production role also uses to read it.
+
+**Namespaces.** The installer holds no namespace `create`. Its namespaced
+writes are bound only in `ai-sdlc-runtime`, `ai-sdlc-ci`,
+`ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`,
+`ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck` and the
+production namespace (`install.environment`, with delivery or the
+production role). The bootstrap tier creates the absent ones before the
+RoleBindings. A RoleBinding needs its namespace, and an installer that
+could bind itself in namespaces it creates could bind itself anywhere. The
+prepared namespaces carry the cluster UID, so the installer adopts them as
+it adopts namespaces it created. The chart's namespaces also carry the Helm
+release metadata, so Helm adopts them. Production carries only its labels.
+`down` deletes them as before, as the service account (`namespaces`
+`delete` only on these names, never production), and their RoleBindings go
+with them. The network probe runs in the prepared `ai-sdlc-netcheck`
+namespace instead of a namespace of its own, and removes only its own pods
+and policies there. It leaves `runAsUser` to the restricted-v2 SCC, which
+assigns one from the namespace's range. An installation made earlier with
+`kubeconfig` mode may own namespaces outside this list; remove those with
+that mode.
+
+**Namespace patches.** The installer keeps `update` and `patch` on its
+namespaces (by name). Removing them is not possible without changing how
+the installation applies its namespaces: Helm adopts and upgrades the
+chart's namespaces, and the installer server-side applies production, the
+Tekton CI namespace and the vulnerability intake namespace. Every apply is
+a patch request, even when nothing changes, and RBAC cannot limit a patch
+to some keys. So the bootstrap tier does every namespace security change
+itself (the MCS alignment), and a guard policy denies the installer the
+rest.
+
+#### Guard policies
+
+The bootstrap tier creates six ValidatingAdmissionPolicies with their
+bindings (`failurePolicy: Fail`, `validationActions: [Deny]`), before any
+role or binding of the identity. They match only requests whose user name
+is `system:serviceaccount:ai-sdlc-system:ai-sdlc-installer`, so the
+administrator, the namespace allocator and the operators are unaffected.
+Their names are outside the admission policy names the installer may
+change or delete, so it can do neither. They are up-owned like the other
+identity objects (drift in their `spec` is replaced on a rerun), and down
+removes them after the service account.
+
+- `ai-sdlc-installer-guard-namespaces` (namespace UPDATE): the annotations
+  and labels with the prefixes `openshift.io/sa.scc.` (UID range, MCS
+  level, supplemental groups), `operator.tekton.dev/scc` (the `pipeline`
+  service account's SCC), `security.openshift.io/` (the SCC label sync),
+  `openshift.io/node-selector` and `scheduler.alpha.kubernetes.io/node-selector`
+  keep their values and are never added or removed. The
+  `pod-security.kubernetes.io/` labels may be set only to `restricted`
+  (their `-version` labels only to `latest`), never removed, which is what
+  the chart and the installer's namespaces declare.
+- `ai-sdlc-installer-guard-bindings` (RoleBinding and ClusterRoleBinding
+  CREATE and UPDATE): no subject may be the group `system:authenticated`,
+  `system:authenticated:oauth`, `system:unauthenticated` or
+  `system:serviceaccounts`, or the user `system:anonymous`. The chart binds
+  only its service accounts, the console route's group (which cannot
+  contain `:`) and the `system:serviceaccounts:NAMESPACE` group of its own
+  namespaces.
+- `ai-sdlc-installer-guard-clusterroles` (ClusterRole CREATE and UPDATE): no
+  label containing `aggregate-to-` (which would add the role's rules to
+  `admin`, `edit`, `view` or another aggregated role) and no
+  `aggregationRule`.
+
+The other three close delegation: without them the installer could bind
+what it holds (its own ClusterRole `ai-sdlc-installer` or
+`ai-sdlc-installer-namespaced` above all) to another service account or a
+`system:serviceaccounts:NAMESPACE` group, obtain that account's token (a
+`kubernetes.io/service-account-token` Secret in `ai-sdlc-runtime`, or a pod
+and `pods/exec`) and act as an identity no guard matches.
+
+- `ai-sdlc-installer-guard-role-references` (RoleBinding and
+  ClusterRoleBinding CREATE and UPDATE): the role a binding names must be
+  one the installer applies, in the namespace it applies it in. A
+  ClusterRoleBinding may name only the chart's ClusterRoles
+  (`ai-sdlc-sandbox-runtime-class`, `ai-sdlc-ci-cache-sealer`,
+  `ai-sdlc-ci-overlay-sealer`); a RoleBinding only the platform ClusterRoles
+  `system:openshift:scc:nonroot-v2`, `system:image-builder`,
+  `system:image-puller`, or a Role in its namespace: the chart's
+  (`ai-sdlc-runtime/ai-sdlc-flow-console-viewer`,
+  `ai-sdlc-ci/ai-sdlc-ci-cache-sealer`, `ai-sdlc-ci/ai-sdlc-ci-overlay-sealer`,
+  `ai-sdlc-ci/ai-sdlc-delivery-controller`, `ai-sdlc-ci/ai-sdlc-generator-tools`,
+  `ai-sdlc-ci/ai-sdlc-verification-controller`,
+  `ai-sdlc-executors/execution-controller`, `ai-sdlc-reviewers/review-controller`,
+  `ai-sdlc-verifiers/ai-sdlc-ci-cache-sealer`,
+  `ai-sdlc-verifiers/ai-sdlc-ci-overlay-sealer`,
+  `ai-sdlc-verifiers/verification-controller`, and
+  `ai-sdlc-delivery-controller` in production), and the vulnerability
+  intake's `ai-sdlc-vuln-intake/vulnerability-intake-scheduler`, which
+  `install.vulnerabilityIntake` applies outside the chart. Production's
+  name is configurable, so its Role is admitted in any namespace outside
+  the installation's; RBAC lets the installer create RoleBindings only in
+  the installation's namespaces and production. Never `ai-sdlc-installer`,
+  `ai-sdlc-installer-namespaced`, `cluster-admin`, `admin`, `edit`, any
+  other role, or a listed Role in another namespace. The allowlist is a
+  constant of `tools/openshift_installer_identity.py`; a unit test renders
+  the chart for every supported option combination (registry modes, console
+  route, generator tools, dependency refresh, another production
+  namespace), adds the RBAC the installer applies outside the chart (the
+  vulnerability intake; the Tekton CI catalog refuses RBAC kinds), and
+  requires the allowlist to equal the roles those bindings name.
+- `ai-sdlc-installer-guard-role-rules` (Role and ClusterRole CREATE and
+  UPDATE): no rule may grant a wildcard (verb, API group, resource or
+  subresource), `create`, `update`, `patch`, `delete` or `deletecollection`
+  of namespaces, of any `rbac.authorization.k8s.io` or
+  `admissionregistration.k8s.io` resource (with `bind` and `escalate`),
+  any verb on Secrets or `serviceaccounts/token`, changes of
+  PersistentVolumes, or `impersonate`; and no ClusterRole may grant
+  `pods/exec` or `pods/attach` (command execution in every pod of the
+  cluster). A resource stands for its subresources too. The only exempt
+  rule is the chart's own: `get` and `patch` of PersistentVolumes, exactly,
+  in the ClusterRoles `ai-sdlc-ci-cache-sealer` and
+  `ai-sdlc-ci-overlay-sealer`. The chart's controller Roles keep their
+  namespaced `pods/exec`.
+- `ai-sdlc-installer-guard-service-account-tokens` (Secret CREATE and
+  UPDATE): the only `kubernetes.io/service-account-token` Secret the
+  installer may create or change is the chart's
+  `ai-sdlc-ci/ai-sdlc-delivery-pusher-token`, annotated
+  `kubernetes.io/service-account.name: ai-sdlc-delivery-pusher`; changing or
+  removing that annotation is refused. Other Secret types (Helm's release
+  storage, the credentials) are not affected.
+
+No guard limits the service account of the pods the installer creates. A
+guard on Pod objects alone would be bypassed by any Deployment, Job,
+CronJob, TaskRun or PipelineRun the installer creates (their pods are
+created by controllers, under the controllers' identities), the chart's own
+workloads must run as the chart's service accounts, and the installer can
+run commands in those pods anyway. The only pods the installer creates
+itself are the network probe's, as `default` without a mounted token. That
+residual is listed below.
+
+The expressions are compiled and evaluated with the API server's CEL in
+`runtime/k8s/internal/tektontasks/openshift_installer_guard_cel_test.go`,
+against a fixture a unit test keeps equal to the rendering, including the
+third audit's paths (a ClusterRoleBinding of `ai-sdlc-installer` and a
+RoleBinding of `ai-sdlc-installer-namespaced` to another service account,
+a token Secret of another account: all refused; the pusher's token Secret:
+admitted), and against every Role, ClusterRole, binding and token Secret
+the chart renders (a second fixture the unit test keeps equal to `helm
+template`): none is refused.
+
+**Admission policy grants (a documented residual).** Admission policies
+never apply to admission policy objects themselves, so no guard can limit
+what the installer does with the `create` and the named `update`, `patch`
+and `delete` it holds on ValidatingAdmissionPolicies and their bindings. It
+needs them because the chart and the Tekton CI catalog render 19 policies
+and the installer applies and upgrades them. Moving them to the bootstrap
+tier would split the chart's rendering between two identities on every
+upgrade, so they stay with the installer, and the residual is accepted: a
+token holder could create a policy (or rewrite one of the chart's) that
+denies requests cluster-wide with `failurePolicy: Fail`. That is an
+availability risk, not an escalation, and an administrator can always
+delete such a policy, because policies never apply to policy objects.
+
+| Scope | API groups | Resources | Verbs | Names | Why |
+| --- | --- | --- | --- | --- | --- |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | get, list, watch | all | the cluster UID, namespace preflights and down's wait |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | update, patch | `ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck`, `ai-sdlc-production` | Helm's adoption and server-side applies of the installation's namespaces (every apply is a patch, even unchanged); the guard policy denies changes of security keys (NAMESPACE_GUARD_PREFIXES) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `namespaces` | delete | `ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-dependencies`, `ai-sdlc-vuln-intake`, `ai-sdlc-netcheck` | down deletes the installation's namespaces (never production) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `nodes` | get, list, watch | all | node selection and capacity preflights |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `pods` | list | all | the in-cluster repository manager's per-node memory preflight (all namespaces) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `core` | `persistentvolumes` | get, list, watch, patch | all | the chart's dependency cache sealer ClusterRoles grant get and patch, so the installer holds them |
+| cluster (ClusterRole `ai-sdlc-installer`) | `admissionregistration.k8s.io` | `validatingadmissionpolicies`, `validatingadmissionpolicybindings` | get, list, watch, create | all | the chart's and the Tekton CI catalog's admission policies |
+| cluster (ClusterRole `ai-sdlc-installer`) | `admissionregistration.k8s.io` | `validatingadmissionpolicies`, `validatingadmissionpolicybindings` | update, patch, delete | `ai-sdlc-ci-candidate-configmap-deletes`, `ai-sdlc-ci-candidate-configmaps`, `ai-sdlc-ci-pipelinerun-labels`, `ai-sdlc-ci-pipelineruns`, `ai-sdlc-ci-taskrun-step-images`, `ai-sdlc-ci-taskrun-task-labels`, `ai-sdlc-ci-cache-sealer-claims`, `ai-sdlc-ci-cache-sealer-pods`, `ai-sdlc-ci-cache-sealer-runs`, `ai-sdlc-ci-cache-sealer-volumes`, `ai-sdlc-ci-overlay-sealer-claims`, `ai-sdlc-ci-overlay-sealer-pods`, `ai-sdlc-ci-overlay-sealer-runs`, `ai-sdlc-ci-overlay-sealer-volumes`, `ai-sdlc-delivery-controller-deployments`, `ai-sdlc-delivery-controller-pipelineruns`, `ai-sdlc-verifier-dependency-cache-runs`, `ai-sdlc-verifier-dependency-overlay-runs`, `ai-sdlc-verifier-pipelineruns` | only the policies the chart and the catalog render |
+| cluster (ClusterRole `ai-sdlc-installer`) | `scheduling.k8s.io` | `priorityclasses` | get, list, watch, create | all | the Tekton CI PriorityClass |
+| cluster (ClusterRole `ai-sdlc-installer`) | `scheduling.k8s.io` | `priorityclasses` | update, patch, delete | `ai-sdlc-ci-candidate` | only that PriorityClass |
+| cluster (ClusterRole `ai-sdlc-installer`) | `rbac.authorization.k8s.io` | `clusterroles`, `clusterrolebindings` | get, list, watch, create | all | the chart's ClusterRoles and their bindings (create is checked against the rules the installer holds) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `rbac.authorization.k8s.io` | `clusterroles`, `clusterrolebindings` | update, patch, delete | `ai-sdlc-sandbox-runtime-class`, `ai-sdlc-ci-cache-sealer`, `ai-sdlc-ci-overlay-sealer` | only the chart's |
+| cluster (ClusterRole `ai-sdlc-installer`) | `node.k8s.io` | `runtimeclasses` | get, list, watch | all | the sandbox RuntimeClass preflight (bootstrap creates it) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `storage.k8s.io` | `storageclasses` | get, list, watch | all | storage preflight |
+| cluster (ClusterRole `ai-sdlc-installer`) | `apiextensions.k8s.io` | `customresourcedefinitions` | get, list, watch | all | Tekton API preflight |
+| cluster (ClusterRole `ai-sdlc-installer`) | `operator.tekton.dev` | `tektonconfigs` | get, list, watch | all | the OpenShift Pipelines preflight (the bootstrap tier applies install.configureOpenShiftPipelines) |
+| cluster (ClusterRole `ai-sdlc-installer`) | `config.openshift.io` | `featuregates` | get | `cluster` | the exec protocol check |
+| cluster (ClusterRole `ai-sdlc-installer`) | `imageregistry.operator.openshift.io` | `configs` | get | `cluster` | the internal delivery registry preflight |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `configmaps`, `services`, `serviceaccounts`, `persistentvolumeclaims`, `resourcequotas` | get, list, watch, create, update, patch, delete | all | chart, Tekton CI catalog and production role objects |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `endpoints` | get, list, watch | all | Helm's readiness wait |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `pods` | get, list, watch, create, delete | all | the network probe and readiness waits; the chart's controller and sealer Roles |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `pods/log` | get | all | probe results; the verification controller's Role |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `core` | `pods/exec` | get, create | all | the network probe; the execution, review and verification controllers' Roles grant it |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `apps` | `deployments`, `statefulsets` | get, list, watch, create, update, patch, delete | all | the release workloads and the production modules |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `apps` | `replicasets` | get, list, watch | all | rollout status; the delivery controller's Role |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `batch` | `jobs`, `cronjobs` | get, list, watch, create, update, patch, delete | all | migrator Job, backup and vulnerability intake CronJobs |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `networking.k8s.io` | `networkpolicies` | get, list, watch, create, update, patch, delete | all | chart, catalog and production network policies |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `rbac.authorization.k8s.io` | `roles`, `rolebindings` | get, list, watch, create, update, patch, delete | all | the chart's Roles and RoleBindings (checked against the rules the installer holds here) |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `rbac.authorization.k8s.io` | `clusterroles` | bind | `system:openshift:scc:nonroot-v2`, `system:image-builder`, `system:image-puller` | the chart's RoleBindings to these platform ClusterRoles, only in these namespaces |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `route.openshift.io` | `routes` | get, list, watch, create, update, patch, delete | all | console and production Routes |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `route.openshift.io` | `routes/custom-host` | create, update, patch | all | Routes with a configured host (console.route.host, production.appsDomain) |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `tekton.dev` | `tasks`, `pipelines`, `pipelineruns`, `taskruns` | get, list, watch, create, update, patch, delete | all | the Tekton CI catalog, the dependency cache fill and the base image build |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `monitoring.coreos.com` | `podmonitors` | get, list, watch, create, update, patch, delete | all | the chart's PodMonitor |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `postgresql.cnpg.io` | `clusters` | get, list, watch, create, update, patch, delete | all | the chart's CloudNativePG Cluster (when selected) |
+| installation namespaces and production (ClusterRole `ai-sdlc-installer-namespaced`) | `ai-sdlc.os-santiago.dev` | `flowconsoles` | get | `ai-sdlc` | the flow console viewer Role grants it (a virtual resource) |
+| ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, list, create, update, delete | all | Helm's release storage (named per revision), the credentials the installer creates and the database role Secrets it reads on upgrade; no watch |
+| ai-sdlc-runtime (Role `ai-sdlc-installer-local`) | `core` | `secrets` | patch | `ai-sdlc-codex-auth`, `ai-sdlc-model-upstream-credential` | the model credentials it refreshes |
+| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the external repository manager credential and the chart's pusher token Secret |
+| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, update, patch, delete | `ai-sdlc-repository-manager-credential`, `ai-sdlc-delivery-pusher-token` | only these Secrets (Helm upgrades and removes the token Secret; the production role reads it) |
+| ai-sdlc-ci (Role `ai-sdlc-installer-local`) | `core` | `serviceaccounts/token` | create | `ai-sdlc-delivery-pusher` | the production role's short-lived push token for the base image |
+| ai-sdlc-dependencies (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the in-cluster repository manager's administrator Secret |
+| ai-sdlc-dependencies (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get, delete | `repository-manager-admin` | only that Secret |
+| production (Role `ai-sdlc-installer-local`) | `core` | `secrets` | create | all | the production role creates the module database Secrets |
+| production (Role `ai-sdlc-installer-local`) | `core` | `secrets` | get | `rest-villains-database`, `rest-heroes-database` | and checks they exist, by name |
+| openshift-image-registry (Role `ai-sdlc-installer-registry-forward`) | `core` | `services`, `pods` | get, list | all | resolve the registry Service's pod |
+| openshift-image-registry (Role `ai-sdlc-installer-registry-forward`) | `core` | `pods/portforward` | create, get | all | port-forward to the integrated registry (production bootstrap) |
+| default (Role `ai-sdlc-installer-api-endpoints`) | `core` | `services`, `endpoints` | get | `kubernetes` | the API server addresses for egress rules (candidate, console route, vulnerability intake) |
+| openshift-pipelines (Role `ai-sdlc-installer-pipelines`) | `apps` | `deployments` | get | `tekton-pipelines-controller`, `tekton-pipelines-remote-resolvers`, `tekton-pipelines-webhook` | the OpenShift Pipelines preflight |
+| openshift-pipelines (Role `ai-sdlc-installer-pipelines`) | `core` | `configmaps` | get | `pipelines-info`, `feature-flags`, `resolvers-feature-flags` | the OpenShift Pipelines feature preflight |
+
+**Residual escalation paths.** The installer holds no escalate, no wildcard and no namespace create. It creates the Roles and ClusterRoles it applies (the chart's, and the vulnerability intake scheduler's Role) only because it already holds every rule they grant, in the same scope, and binds without holding the rules only the platform ClusterRoles system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller, and only inside the installation's namespaces. The bootstrap tier applies the TektonConfig patch and the verifier namespace's MCS level, and its guard policies (ai-sdlc-installer-guard-namespaces, ai-sdlc-installer-guard-bindings, ai-sdlc-installer-guard-clusterroles, ai-sdlc-installer-guard-role-references, ai-sdlc-installer-guard-role-rules, ai-sdlc-installer-guard-service-account-tokens) deny the installer any change of the SCC, Pipelines SCC, node selector and Pod Security keys of a namespace, any binding of system:authenticated, system:authenticated:oauth, system:unauthenticated, system:serviceaccounts, system:anonymous, any aggregated ClusterRole, any binding of a role it does not apply (its own ClusterRoles ai-sdlc-installer and ai-sdlc-installer-namespaced, cluster-admin, admin, edit and every other role) or of a Role outside the namespace it applies that Role in, any Role or ClusterRole that grants wildcards, namespace, RBAC, admission policy or PersistentVolume changes, Secrets, service account tokens or impersonation (beyond the chart's sealer rule) or command execution cluster-wide, and any service account token Secret but ai-sdlc-ci/ai-sdlc-delivery-pusher-token of ai-sdlc-delivery-pusher. So it cannot hand what it holds to another identity that no guard matches: a role it binds to another subject is one it applies, the chart's or the vulnerability intake scheduler's (whose rules it can only change within what it holds and those guards allow) or a platform role above. What a holder of its token can still do, by design: run commands in and read the logs of any pod of the installation's namespaces and production (pods/exec), including the database and the controllers, and so act with their mounted credentials and their service accounts' rights; create pods there, directly or through a Deployment, Job, CronJob, TaskRun or PipelineRun, that run as any service account of those namespaces: the chart's, default with the nonroot-v2 SCC it binds, or the pipeline service account. OpenShift Pipelines creates pipeline in every namespace it does not exclude, the installation's and production included, with the pipelines-scc (non-root, SETFCAP) and a RoleBinding of ClusterRole edit; so through pods that run as pipeline a holder reaches edit in each of those namespaces: every Secret there (not only the named ones below), the token Secret of any of their service accounts (a request of pipeline, which the ai-sdlc-installer-guard-service-account-tokens guard, matched only for the installer, never sees), the impersonation of their service accounts, and every namespaced write edit grants. That stays inside those namespaces: edit grants no RBAC, and nothing grants cluster-wide RBAC. An administrator can close it with the TektonConfig parameter createRbacResource set to false, which stops those RoleBindings in every namespace of the cluster (ai-sdlc's PipelineRuns name their own service accounts, but other PipelineRuns of the cluster that rely on pipeline lose its rights), so up does not set it. Also: exempt from the Tekton CI admission policies (--admin-user), create TaskRuns, PipelineRuns and pods in ai-sdlc-ci with any step image and seal or overwrite the dependency caches the verifiers read (dependency cache poisoning); read and replace every Secret of ai-sdlc-runtime (Helm's release storage), and as itself the named Secrets of ai-sdlc-ci, ai-sdlc-dependencies and production; mint a token of ai-sdlc-delivery-pusher (push to production's image streams); patch any PersistentVolume (the chart's sealer ClusterRoles grant it), which could rebind another workload's volume into an installation namespace; list every pod and node of the cluster, and so read every pod's inline environment values; bind the roles it applies and system:openshift:scc:nonroot-v2, system:image-builder, system:image-puller to any other named user, group or service account, after changing those roles within the limits above; and create a ValidatingAdmissionPolicy and binding, or rewrite one of the chart's, that denies requests cluster-wide with failurePolicy Fail (an availability risk, not an escalation: admission policies never apply to admission policies, so an administrator can always delete it). Only a cluster administrator can mint its token, which lasts installerIdentity.tokenSeconds and never leaves a private temporary directory.
+
+The only pods the installer creates itself are the network probe's
+(`server-a`, `server-b` and `client` in `ai-sdlc-netcheck`). They run as the
+namespace's `default` service account under restricted-v2: non-root with the
+UID the SCC assigns, no privilege escalation, all capabilities dropped, the
+RuntimeDefault seccomp profile, a read-only root file system and no service
+account token. Every other pod comes from a Deployment, Job, CronJob or
+PipelineRun, so SCC admission judges the controller's service account, not
+the installer.
+
+**State: unit-tested only.** `tools/test_openshift_up_install.py` covers the
+split against the mocked cluster: which kubeconfig each call uses, the
+token request and its failure, the private kubeconfig's modes, its removal
+after success, after an installer failure, after a production bootstrap
+failure and on SIGTERM or SIGHUP, that the token appears in no argv, output
+or other file, the refresher's cadence from the token's `exp` and `iat` and its race
+with close, the recovery after a killed run, the prepared namespaces and
+the per-binding RBAC wait and the guard policies' dry runs, reruns and
+drift (guard policy defaults are not drift), refusal of foreign objects and
+namespaces, the TektonConfig patch and the MCS alignment as the
+administrator, the stale production binding after `install.environment`
+changes, a signal during the restore, the process group stop of the
+installer's grandchildren, the plan, the ownership record, status and down
+(the session closed before the administrator steps, `--wait=legacy`). The role tests render the chart as
+described above. `tools/test_tekton_ci_install.py` covers the
+`--admin-user` rendering. Nothing here has run against a live cluster. In
+particular, the completeness of the roles for every option and code path
+(the tests cover the rendered chart and the installer's known calls, not a
+live install), the token duration the API server accepts, the
+attribution in the audit log and `managedFields`, and the guard policies on
+a live API server (their CEL is evaluated with the dynamic environment of
+the Go test, not the API server's typed schema) are unverified. A missing
+rule fails the installer with a Forbidden error that names the resource.
+Set `installerIdentity.mode` to `kubeconfig` to install as before.
+
 ## Production routes
 
 On kind, each production module is reached on a NodePort of the production
@@ -1292,7 +1788,8 @@ With `ai_sdlc_production_exposure: route`:
   installer derives the link only on kind, from the NodePort, and warns
   `production-url-not-kind` otherwise. `./install.sh openshift up` with
   `production.exposure: route` derives it from the admitted Route
-  ([quick start](#quick-start-one-command)).
+  ([quick start](#quick-start-one-command)), or predicts it on the first
+  up ([production link on the first up](#production-link-on-the-first-up)).
 
 The default, `nodeport`, renders the module manifests byte for byte as
 before.
@@ -1381,9 +1878,11 @@ production namespace, and its token Secret. The role checks, in order:
   `--project-manifest` (`install.projectManifest`), so the delivery station
   builds on the seeded base. Changing the manifest changes its digest, which
   the policy binds, so this is a reinstall. The source may be that file
-  itself, as after following up's next step. The role then updates it in
-  place, and only when the seeded digest changed. A source that is not
-  already a variant (another `delivery.registry`) is never overwritten.
+  itself. The role then updates it in place, and only when the seeded digest
+  changed. A source that is not already a variant (another
+  `delivery.registry`) is never overwritten. `./install.sh openshift up`
+  does not use this step: it writes the variant itself, outside the state
+  directory, before the installer (below).
 - **Bootstrap images.** One `ai-sdlc-maven-image` run per module, with
   `tools/tekton_ci_run.py maven-image --platform openshift
   --delivery-registry internal`, the seeded base and
@@ -1418,30 +1917,133 @@ production namespace, and its token Secret. The role checks, in order:
 - **Not used.** No zot registry, push credential, containerd mapping,
   production node or `crictl` pull.
 
-`./install.sh openshift up` runs the role after the installer when the file
-sets `production.bootstrap` (an object, possibly empty). This requires
+### Production bootstrap with openshift up
+
+`./install.sh openshift up` bootstraps production when the file sets
+`production.bootstrap` (an object, possibly empty). This requires
 `production.exposure: route`, `install.tektonCI`, `install.delivery` and
 `install.deliveryRegistry.mode: internal`. The optional fields are
-`imageRegistryEndpoint`, `routeCAFile` (a path, resolved against the file)
-and `revision` (the source commit). up passes the role the configuration's
-cluster, exposure, apps domain, namespace, runtime class and
-`install.projectManifest`. It needs `ansible-playbook` on PATH, from
-`deploy/ansible/local-evaluation/requirements.txt`. When the manifest
-variant differs from `install.projectManifest`, the summary says to point
-`install.projectManifest` at the variant and rerun up. On the first
-install, the manifest's `baseImage` must already name the integrated
-registry; any digest is accepted. `--plan` lists the role run after the
-installer.
+`imageRegistryEndpoint`, `routeCAFile` (a path, resolved against the file),
+`revision` (the source commit) and `manifestOutput` (below). It needs
+`ansible-playbook` on PATH, from
+`deploy/ansible/local-evaluation/requirements.txt`.
+
+A first install is one `up` (#1210). The installer binds the project
+manifest's digest into the installed authority, so the manifest it installs
+must already name the seeded base image. up therefore splits the role:
+
+1. **Validation.** The installer's offline plan reads a temporary variant of
+   `install.projectManifest`. It names the integrated registry and the digest
+   that the existing variant names, or a placeholder digest before the first
+   seed. `install.projectManifest` can therefore stay the kind manifest
+   (zot registry, node ports).
+2. **Bootstrap tier**, as the configured administrator, as before. With the
+   installer service account this tier also creates the production
+   namespace. With `installerIdentity.mode: kubeconfig`, up applies that
+   namespace server-side when it is absent, exactly as the installer would.
+3. **Base image seed**, still as the administrator, before the installer
+   (`deploy/ansible/local-evaluation/production-seed.yml`, which runs only
+   the role's base image step, `roles/production/tasks/seed.yml`). The
+   chart's delivery pusher does not exist yet, so up uses a dedicated push
+   identity:
+   - up creates ServiceAccount `ai-sdlc-base-seeder` in the production
+     namespace and a RoleBinding there to ClusterRole `system:image-builder`.
+     That role allows pushing and pulling that namespace's image streams and
+     nothing else. Both carry up's ownership markers. An existing object of
+     that name that up did not create is refused.
+   - up waits until `kubectl auth can-i update
+     imagestreams.image.openshift.io --subresource layers --as
+     system:serviceaccount:<production>:ai-sdlc-base-seeder` answers yes,
+     three consecutive times after a create.
+   - The seed then runs with the administrator kubeconfig and context. The
+     installer has written neither its state kubeconfig nor its ownership
+     record yet, so the seed checks the live kube-system UID against the one
+     up read. The script requests a 10-minute token for the seeder
+     (TokenRequest) and passes it to `skopeo login` on standard input only,
+     as described above.
+   - Right after the seed, whether it succeeded or not, up deletes the
+     RoleBinding and the ServiceAccount, which also revokes the token. A
+     killed run can leave them behind. The next up reuses them, and `down`
+     deletes them.
+
+   Least privilege, compared with the alternatives: the installer service
+   account holds `bind` on `system:image-builder` but no registry rights of
+   its own, and pushing as the installer would give it standing push rights
+   to production images. The chart's pusher cannot be created before Helm
+   owns it.
+4. **Variant.** up writes the variant of `install.projectManifest` that names
+   the seeded base (`tools/openshift_production_manifest.py`) to
+   `production.bootstrap.manifestOutput`. By default this is `<file
+   stem>.project-manifest.openshift.json` beside the configuration file, for
+   example `ocp.project-manifest.openshift.json` for `ocp.json`. A relative
+   path resolves against the file. up refuses a `manifestOutput` or an
+   `install.projectManifest` inside the state directory
+   (`~/.local/state/ai-sdlc/<cluster>`), which `down` deletes. The
+   configuration never names a file there, and the operator never edits it
+   after up. Before any change, up also refuses a `manifestOutput` that is a
+   symbolic link, a directory, in a missing directory, the configuration
+   file, the kubeconfig or another file the configuration names, or an
+   existing file that is not already a variant of the integrated registry.
+   `down` and `status` skip these checks. The default file lands beside the
+   configuration (for `cp examples/openshift-beta.json ocp.json` at the
+   checkout root, `ocp.project-manifest.openshift.json` there); `.gitignore`
+   ignores `*.project-manifest.openshift.json`.
+5. **Installer**, with `--project-manifest` set to that variant, so the
+   first install already binds the seeded digest.
+6. **Production role** (`production.yml`) after the installer, with the
+   installer identity: the pusher checks, the base step (which keeps the
+   digest the installer just bound, checked by digest, and never rebuilds),
+   the bootstrap images, the modules, the Routes and the smoke checks.
+
+Reruns are idempotent. The seed copies nothing while the registry serves the
+recorded digest under the base tag (`<state>/production/base-image.json`).
+Without that record, for example after `down` removed the state directory,
+it tries the digest that the variant names in the same way. `down` keeps the
+production namespace, its images and the variant, so the next up reuses the
+same digest. The variant is rewritten only when its content changes, so
+an unchanged digest installs the same manifest. The script requests the
+seeder's token only when it uses the registry: for the served-digest check
+and again after the build, right before the copy, so a slow first build
+cannot outlive the 10-minute token.
+
+While an installation exists, the installed authority binds the base the
+variant names, so up keeps that digest (`ai_sdlc_production_base_keep_digest`
+for the seed and for the role after the installer). The registry must still
+serve it, looked up by digest rather than by tag. Nothing is built or copied, and the
+variant stays unchanged. If the current `Containerfile.base.j2` or base image
+pin would build another base (its tag does not serve the kept digest), up
+warns that the base is stale. If the registry no longer serves the kept
+digest, up stops before the installer. Rotating the base is the explicit
+reinstall: `./install.sh openshift down`, then up, which seeds the current
+Containerfile because no installation binds a base any more. `--plan` lists the seed as step
+`production-seed` before the installer, with the push identity
+(`identities.baseImagePush`) and the variant the installer installs, then
+the role run after the installer.
+
+Migrating from the earlier two-step flow (#1165): point
+`install.projectManifest` back at the source manifest, or at a variant
+outside the state directory. A variant is its own source and converges. An
+existing installation that was installed with the source manifest (the
+placeholder base, before the operator switched to the variant) binds that
+manifest, not the variant up now writes, so it needs one
+`./install.sh openshift down`, then up; the installer refuses it otherwise
+(`Installed authority binds a different project manifest`).
 
 **State: unit-tested only.** The playbook guard tests
 (`tests/test_playbook_guards.py`) run the OpenShift mode against stub
 kubectl, podman and skopeo. They check the seeded digest, that the token is
 never printed, the rendered pods without fixed identities, the Route, the
 manifest variant, the idempotent rerun and the refusals before any change.
+They also run `production-seed.yml` as up does before the installer: the
+administrator context, the seeder's token only on `skopeo login`'s standard
+input, no re-copy with the record or the known digest, and its refusals.
 They also check that the kind render is unchanged.
 `tools/test_openshift_production_manifest_install.py`,
 `tools/test_tekton_ci_pipeline.py` and `tools/test_openshift_up_install.py`
-cover the tools. Nothing here has run against a live OpenShift cluster. In
+cover the tools; the last checks the one-up order (validation, seed as the
+seeder, installer with the variant, role), the seeder's removal, idempotent
+reruns, the refused digest change and that `down` keeps the variant.
+Nothing here has run against a live OpenShift cluster. In
 particular, the postgres image under `restricted-v2` with a read-only root
 filesystem, the port-forward push to the integrated registry, the
 TokenRequest permission and the image pipeline's push on the beta cluster
@@ -1593,6 +2195,33 @@ the same name, labelled `app.kubernetes.io/part-of: ai-sdlc`, and, with
 Routes, including malformed ones, are listed under `skipped` with a reason
 and never stop up or status. With several module Routes, set
 `production.linkModule`; up does not choose one by name.
+
+### Production link on the first up
+
+On a first up with `production.bootstrap`, the installer runs before the
+production role has created the module Routes, so there is no admitted
+Route to link yet (#1217). When the host is deterministic, up predicts it
+before the installer instead. That is the case with `production.exposure:
+route`, `production.appsDomain`, and a module: `production.linkModule`, or
+the project manifest's only delivery module. The link is then
+`https://<module>-<install.environment>.<appsDomain>/`, the host the role's
+`module.yaml.j2` renders and the shape check above enforces. The order is
+unchanged:
+
+1. `install.productionUrl`, when set;
+2. an admitted production Route, chosen as before: `linkModule`'s, or the
+   only one (even of another module); with several, the predicted module's;
+3. the predicted Route, reported as `consoleLink.source: predicted`.
+
+After the production role, in the same up, the report confirms that an
+admitted Route of the role's shape serves that host (`consoleLink.confirmed`).
+If none does (the Route is absent, not admitted by a router yet, or skipped
+for its shape), up adds a warning that names the Route; the console keeps
+the link, which starts to work once the Route serves it. Without an apps
+domain, with several modules and no `linkModule`, or without
+`production.bootstrap`, nothing is predicted and the behaviour is as before.
+`--plan` shows the predicted `--production-url` on the installer step and in
+`production.consoleLink`.
 
 Validation so far: chart renders and their unit tests
 (`tools/test_helm.py`: Route, TLS, proxy and access review, NetworkPolicy,

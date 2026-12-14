@@ -304,6 +304,239 @@ MODEL_SERVICE_PORT=18091
 Add the address you test from (step 9), and the installer host's public
 address while you install (step 9), temporarily; then remove them.
 
+### Automated: `./install.sh openshift up` with `modelBridge`
+
+When this kit runs on the installer host itself, the one-command OpenShift
+install ([quick start](openshift.md#quick-start-one-command)) can do this step
+and the temporary installer-host admission of step 9 for you. It is off
+unless the configuration names it:
+
+```json
+"modelBridge": {"mode": "local-caddy"}
+```
+
+The defaults are `envFile: /etc/ai-sdlc-remote-caddy/caddy.env`,
+`service: ai-sdlc-remote-caddy`, `admitInstallerHost: true`,
+`releaseInstallerHost: true`, `additionalCIDRs: []`, `allowlist: merge`,
+`egressEchoURL: https://api.ipify.org`, `probeSeconds: 180` and
+`probeImage`: `registry.access.redhat.com/ubi9/ubi-minimal` 9.9 pinned by
+digest (`@sha256:969c614c…`; it has `/bin/sh` and `curl`). With the block,
+`up`:
+
+1. Before any change, checks that the environment file is readable and
+   writable, that the unit is loaded, and that `install.modelUpstream` is the
+   HTTPS endpoint. With `admitInstallerHost`, it also reads the host's public
+   address from `egressEchoURL`.
+2. After the operators and before the installer, runs as the configured
+   (administrator) identity. It creates a temporary namespace of its own,
+   `ai-sdlc-egress-probe-<id>` and labelled as up's, so a concurrent
+   `status` never deletes its pods. It also removes owned probe namespaces
+   that an interrupted run left behind more than six hours ago. Six hours is
+   well above the longest session (about 1 h 45 min with `probeSeconds: 900`:
+   the measurement, the lock wait, the restarts and every verification
+   round), so this age-based cleanup never removes the namespace of an `up`
+   or `status` still running. `down` removes the same stale namespaces, and
+   never a recent one, even with `--remove-operators`. A fresh
+   namespace gets its `default` ServiceAccount and its SCC UID range
+   (`openshift.io/sa.scc.uid-range`) from controllers a moment after it is
+   created, and admission refuses a pod created before then. So up waits up
+   to 60 seconds for both, and creates a pod again (up to 5 times, with
+   backoff) when admission still refuses it for one of those reasons. Then
+   it starts one short-lived pod on each schedulable node, pinned with
+   `nodeName`. Each pod reads that node's egress address from
+   `egressEchoURL`. The pods require `restricted-v2` through
+   `openshift.io/required-scc` (OpenShift 4.14 or later): non-root with no
+   fixed UID, every capability dropped, `RuntimeDefault` seccomp and a
+   read-only root. Every node must answer within `probeSeconds`, a window
+   that starts before the first pod is created: pod creation (with its
+   retries), the image pull and the answer all count against it, and a pod
+   created late gets only the time left as its `activeDeadlineSeconds`.
+   Deleting the pods afterwards is cleanup, outside the window. Otherwise
+   up stops with `model-bridge-egress-incomplete` and leaves the file as it
+   was, the same rule as the loop above.
+3. Updates `CLUSTER_EGRESS` under an exclusive lock
+   (`.caddy.env.ai-sdlc-up.lock` beside the file), so two concurrent runs
+   never lose each other's entries. This cluster's entries become the
+   measured `/32` addresses, plus `additionalCIDRs`, plus the installer host
+   while up installs. A node that exists but is cordoned, tainted or
+   NotReady cannot be measured: it keeps the address recorded when it was
+   last measured, and the report lists it under `skippedNodes` (`kept: null`
+   when it was never measured; rerun up once it is schedulable).
+   - With `allowlist: merge` (the default), up replaces only the entries it
+     added for this cluster. A comment line just above `CLUSTER_EGRESS`
+     (`# ai-sdlc-up managed CLUSTER_EGRESS entries (do not edit): {...}`)
+     records them per cluster identity, together with each node's last
+     address. Entries up did not add, such as another cluster's or an
+     address you added by hand, stay, and the report lists them as
+     `keptForeign`. An entry that was already in the file before up needed
+     it stays yours: up never removes it. Merge is the default because the
+     bridge often serves more than one client (a second cluster, a kind
+     evaluation, a test address), and a run for one cluster must not cut
+     the others off. Its cost is that up never removes an old address it
+     did not add itself.
+   - With `allowlist: exact`, the value becomes exactly this cluster's
+     entries. Every other entry, and every other cluster's record, is
+     removed. Use it when this cluster is the bridge's only client.
+
+   The comment line and the value change in one atomic replace, so they
+   never disagree. A damaged comment line counts as empty, which only ever
+   keeps entries. When the file's content changes, up writes a temporary
+   file beside it with the same mode, owner and SELinux label (copied when
+   SELinux is present), syncs it, renames it over the file and syncs the
+   directory. The previous file is kept as `caddy.env.ai-sdlc-up.bak`. A
+   replace rather than an in-place write means a reader never sees half a
+   file. When `envFile` is a symbolic link, up writes its target and keeps
+   the link; the backup, the lock and the pending marker sit beside the
+   target. When the `CLUSTER_EGRESS` set changed, it runs
+   `systemctl restart ai-sdlc-remote-caddy` and waits until the unit is
+   active. A change to the comment line alone needs no restart, and when
+   nothing changed nothing is written. A marker file
+   (`caddy.env.ai-sdlc-up.pending`) exists from just before the write until
+   the restart succeeds. If a run stops in between, the next run restarts
+   the unit even though the file already holds the set.
+4. Checks from every node, again with probe pods, that
+   `GET <upstream>/v1/models` answers 401: admitted, token required. The
+   probe sends no credential and never reads the token file. After a few
+   rounds, further apart each time, a 403 stops up with
+   `model-bridge-egress-refused`. Any other code stops it with
+   `model-bridge-upstream-unavailable`. A `502` or another HTTP code came
+   from Caddy, which admitted the node, so check the model service behind
+   it. `000` means no HTTP answer at all (TLS, DNS or connection failure
+   between the nodes and the bridge), so admission could not be checked:
+   check that the nodes reach the bridge. Then up deletes the namespace. If
+   only that deletion fails, the allowlist stays in place and the report
+   carries `probeCleanup` (`model-bridge-probe-cleanup-incomplete`); the
+   namespace is removed later as a stale one.
+5. After a successful installer run, measures every node again. It then
+   removes the installer host address when up added it and no node (now),
+   `additionalCIDRs`, other cluster or foreign entry needs it. When the set
+   changed, it restarts Caddy and repeats the 401 check. This step is best
+   effort: the installation is already complete, so a failure here
+   (measurement, restart or check) puts the previous file back, keeps the
+   host admitted, and becomes the `model-bridge-release-incomplete` warning
+   in `warnings` and `modelBridgeRelease` with its remedy, not a failed up.
+   Rerun `up` to remove the address, or remove it by hand. A failed up also
+   keeps the host admitted for the rerun. If putting the previous file back
+   fails too, the warning carries `restored: false` and says that admission
+   is not confirmed: compare the file with its `.bak` copy. `released` is
+   true only when no entry still covers the host address: an
+   `additionalCIDRs` or foreign network that contains it keeps it admitted
+   (`released: false`, `entryRemoved: true`, and a note naming the network).
+   When the release succeeded but the probe namespace could not be deleted,
+   `released` stays true and the namespace failure is reported apart as
+   `model-bridge-probe-cleanup-incomplete`.
+
+`./install.sh openshift status` takes the same measurement, but only reads
+the file. It is not read-only on the cluster: like up, it creates the
+temporary probe namespace and one pod per schedulable node, reads their
+logs, deletes them, and removes stale probe namespaces. So `status` with
+`modelBridge` needs the same configured (administrator) kubeconfig as up:
+list nodes and `egressips.k8s.ovn.org`, create, get and delete namespaces,
+create, list and delete pods, and get pod logs. Run it without
+`modelBridge` in the configuration for a read-only check. It reads the file
+before and after the measurement; when a concurrent up rewrote it, or its
+pending-activation marker came or went, meanwhile, it measures once more,
+then reports `model-bridge-egress-inconsistent` instead of comparing the
+probes with the wrong list. A marker left by an interrupted up is reported
+the same way: rerun up. It reports `model-bridge-egress-drift` with the `observed` node
+addresses, the `allowed` entries, the `missing` ones (refused with 403), the
+`stale` ones that up would remove (by up's own rule: an entry another
+cluster's record still holds is never stale), and the `keptForeign` ones it
+keeps. A
+missing address makes the installation not ready. So do a 403
+(`model-bridge-egress-refused`) and any other code than 401
+(`model-bridge-upstream-unavailable`) from a node. This is how a cluster
+restart that brings new node addresses shows up. Run
+`./install.sh openshift bridge-sync` (below) or rerun `up` to correct it.
+
+Limits:
+
+- It requires the bridge on the installer host, and `up` run as root, for the
+  environment file and `systemctl`. On a remote bridge host, use the manual
+  loop above.
+- The pods measure the nodes' own egress from a namespace no `EgressIP`
+  selects. When the cluster has an `EgressIP`, up refuses: put its addresses
+  in `CLUSTER_EGRESS` (or `additionalCIDRs`) and leave `modelBridge` out.
+  Pinning `ai-sdlc-runtime` with an `EgressIP` is still the recommended,
+  stable setup on clusters that support it.
+- The nodes must reach `egressEchoURL` and pull `probeImage`. On a
+  restricted network, set both to reachable equivalents.
+- Probes run when `up`, `bridge-sync` or `status` runs. Between runs, a
+  changed address still shows up only as 403s in Caddy's access log, unless
+  the [bridge-sync timer](#keep-it-matched-bridge-sync) runs it.
+- A cordoned, tainted or NotReady node keeps its last measured address,
+  which may no longer be its egress. Rerun `up` once it is schedulable again.
+
+#### Keep it matched: `bridge-sync`
+
+A cluster that stops and starts again (a demo cluster that stops itself
+after some hours, for example) often comes back with new node egress
+addresses. Caddy then answers 403, the model gateways crash-loop, and
+`status` reports `model-bridge-egress-drift`. Rerunning the whole `up`
+corrects it, but it also revisits every operator and runs the installer.
+`bridge-sync` runs only the allowlist step (2 to 4 above):
+
+```bash
+sudo ./install.sh openshift bridge-sync --config openshift-beta.json
+```
+
+- It runs as the configured administrator, needs root for the environment
+  file and `systemctl`, and uses the pinned `kubectl` and `helm` from the
+  tool cache (`./install.sh tools`); it downloads nothing.
+- It refuses, before any change, without the `modelBridge` block, or when
+  this workstation has no installer record of this cluster (another or a
+  recreated cluster): it only corrects the allowlist of an installation
+  `up` recorded.
+- It measures every node with the same probe pods, rewrites
+  `CLUSTER_EGRESS` under the same lock only when it differs, restarts Caddy
+  only when the set changed, and checks 401 from every node. An incomplete
+  measurement, a 403 or another code fails it with the same reasons as `up`,
+  and an incomplete measurement leaves the file unchanged.
+- The installer host is admitted only where a successful `up` keeps it
+  (`admitInstallerHost` without `releaseInstallerHost`). With the defaults,
+  an entry `up` added for the host is removed, so the list ends as `up`
+  leaves it.
+- It prints a JSON report (`modelBridge`: the nodes, `before` drift,
+  `changed`, `allowed`, `verification`). It exits 0 on success and 1 with
+  `Installation failed: <reason>` otherwise.
+- `up`, `down` and `bridge-sync` of one cluster name never overlap: each
+  holds a lock beside the cluster's installer state
+  (`~/.local/state/ai-sdlc/.<cluster>.openshift-session.lock`). `up` and
+  `down` wait for a running session; `bridge-sync` does not wait: it prints
+  `skipped` and exits 0. So the timer never removes the installer host
+  address that a running `up` admitted for its installer run. `down --plan`
+  is read-only and does not wait; `down --forget-state` waits too. The lock
+  is per cluster name, not per bridge: with `allowlist: exact`, which keeps
+  only one cluster's entries, use one cluster per bridge, or each timer run
+  removes the other cluster's nodes.
+
+To correct the drift without anyone running a command, install the
+optional timer. It runs `bridge-sync` five minutes after boot and every 15
+minutes, as root (the user that ran `up`, whose installer state it reads).
+While the cluster is stopped, each run fails and the next one tries again.
+Each run starts one short-lived pod per node, twice (the measurement and
+the 401 check), and restarts Caddy only when an address changed. The unit
+header has the same steps:
+
+```bash
+install -d -m 0700 /etc/ai-sdlc-bridge-sync
+printf 'AI_SDLC_CHECKOUT=/opt/ai-sdlc\nAI_SDLC_OPENSHIFT_CONFIG=/root/openshift-beta.json\n' \
+  | install -m 0600 /dev/stdin /etc/ai-sdlc-bridge-sync/bridge-sync.env
+install -m 0644 tools/local_model_service/deploy/ai-sdlc-bridge-sync.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ai-sdlc-bridge-sync.timer
+systemctl start ai-sdlc-bridge-sync.service && journalctl -u ai-sdlc-bridge-sync -n 20
+```
+
+Use absolute paths in the environment file. The unit runs `./install.sh`
+from that checkout as root, so the checkout must be owned by root and
+writable by no other user. It sets `HOME=/root` and assumes the default
+state and cache directories (`~/.local/state`, `~/.cache`) of the root
+user that ran `up`. Disable the timer
+(`systemctl disable --now ai-sdlc-bridge-sync.timer`) before `down`, or
+when the cluster is gone, so it stops probing a cluster that no longer
+exists.
+
 ## 8. TLS front end: Caddy
 
 [`Caddyfile`](../../tools/local_model_service/deploy/Caddyfile) terminates TLS
@@ -381,8 +614,9 @@ sudo systemctl restart ai-sdlc-remote-caddy
 ```
 
 Remove it (and restart Caddy again) once the installation and any `doctor`
-probe are done. When the installer host is the workstation itself behind the
-same router, its public address is the router's, which the probe reaches only
+probe are done. `./install.sh openshift up` with `modelBridge` does both for
+you ([automated](#automated-installsh-openshift-up-with-modelbridge)). When
+the installer host is the workstation itself behind the same router, its public address is the router's, which the probe reaches only
 with hairpin NAT; then pass `--skip-model-probe` to `local` and check from
 outside (above) instead.
 
