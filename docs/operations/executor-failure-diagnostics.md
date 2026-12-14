@@ -711,8 +711,12 @@ observed this poll" and read again on the next drive cycle:
   termination signal;
 - `before-observation` or `after-observation` only when the pod GET itself
   failed (a transport error or a 429/5xx answer after the pod read's own
-  repeats) while the session was still valid. Nothing was read, so nothing
-  was validated.
+  repeats) while the session was still valid. A certificate or TLS
+  verification failure on the pod GET is a configuration fault, as on the
+  exec path, and is never tolerated. An `after-observation` failure may
+  follow a request the read already validated: it is not delivered, it is
+  read again on the next cycle, and until it is delivered a zero worker exit
+  stops the run as `execution-sequence` instead of passing it unanswered.
 
 The third consecutive transient failure on the same read stops the run, as
 `execution-read-<step>` or `execution-tool-read-<step>`. Any read that
@@ -721,8 +725,10 @@ streak is also bounded in time, measured from the start of its first failed
 read: 110 seconds for tool reads (the shortest tool window, 120 seconds, less
 the 10-second answer margin) and 50 seconds for model reads (the shortest
 model call window, 60 seconds, less the same margin). A transient failure
-after that bound stops the run, so tolerance never pushes a request that was
-already pending when the streak began past its answer deadline.
+after that bound stops the run. The bound is checked only when a failure
+ends, so a request read right after a long streak may have waited longer;
+that stays safe, because an expired request fails envelope validation and a
+live one's run ends at its own deadline.
 
 Every other failure still stops at once: an invalid or misbound envelope
 (`envelope`), any other helper exit, a permission refusal, a refused upgrade

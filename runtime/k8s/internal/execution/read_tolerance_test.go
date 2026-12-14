@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
@@ -243,19 +244,46 @@ func TestModelReadToleratesTransientFailures(t *testing.T) {
 
 // A tolerated after-observation failure can still carry the request it
 // validated. It was not delivered, so it keeps the unanswered-request guard:
-// the run stops as execution-sequence instead of letting a later zero exit
-// pass it. A carried request equal to the last delivered one stays tolerated.
+// a zero exit before it is delivered stops as execution-sequence, while the
+// next read delivers it as usual. A carried request equal to the last
+// delivered one stays tolerated.
 func TestModelReadKeepsTheGuardOnACarriedRequest(t *testing.T) {
 	captureReadLog(t)
 	allow := func(context.Context) error { return nil }
-	t.Run("unanswered", func(t *testing.T) {
-		s := &driverSession{requests: []modelmailbox.Envelope{req(1)}, exitAfter: -1, readErr: fakeReadError{"after-observation", true}, errorOnRead: 1}
+	t.Run("unanswered at a zero exit", func(t *testing.T) {
+		s := &driverSession{requests: []modelmailbox.Envelope{req(1)}, exitAfter: 1, readErr: fakeReadError{"after-observation", true}, errorOnRead: 1}
 		err := driveModel(context.Background(), s, allow, func(context.Context, modelmailbox.Envelope) error {
 			t.Fatal("delivered a request the read did not hand off")
 			return nil
 		})
 		if stopStage(err) != "execution-sequence" {
 			t.Fatalf("got %v, want the unanswered-request guard", err)
+		}
+	})
+	t.Run("unanswered at an exit seen by the read", func(t *testing.T) {
+		s := &scriptedExitSession{driverSession: driverSession{requests: []modelmailbox.Envelope{req(1)}, exitAfter: -1, readErr: fakeReadError{"after-observation", true}, errorOnRead: 1}}
+		err := driveModel(context.Background(), s, allow, func(context.Context, modelmailbox.Envelope) error {
+			t.Fatal("delivered a request the read did not hand off")
+			return nil
+		})
+		if stopStage(err) != "execution-sequence" {
+			t.Fatalf("got %v, want the unanswered-request guard", err)
+		}
+	})
+	t.Run("delivered on the next read", func(t *testing.T) {
+		s := &driverSession{requests: []modelmailbox.Envelope{req(1), req(1), req(1)}, exitAfter: 3, readErr: fakeReadError{"after-observation", true}, errorOnRead: 1}
+		delivered := 0
+		err := driveModel(context.Background(), s, allow, func(context.Context, modelmailbox.Envelope) error { delivered++; return nil })
+		if err != nil || delivered != 1 {
+			t.Fatalf("delivered %d, err %v", delivered, err)
+		}
+	})
+	t.Run("substituted on the next read", func(t *testing.T) {
+		changed := req(1)
+		changed.Payload = []byte("substitution")
+		s := &driverSession{requests: []modelmailbox.Envelope{req(1), changed}, exitAfter: 3, readErr: fakeReadError{"after-observation", true}, errorOnRead: 1}
+		if err := driveModel(context.Background(), s, allow, func(context.Context, modelmailbox.Envelope) error { return nil }); stopStage(err) != "execution-sequence" {
+			t.Fatalf("got %v, want the substituted carried request refused", err)
 		}
 	})
 	t.Run("delivered duplicate", func(t *testing.T) {
@@ -266,6 +294,20 @@ func TestModelReadKeepsTheGuardOnACarriedRequest(t *testing.T) {
 			t.Fatalf("delivered %d, err %v", delivered, err)
 		}
 	})
+}
+
+// scriptedExitSession is a driverSession whose second read sees the
+// writer's exit (podtransport.ErrWorkerExited) with nothing to read.
+type scriptedExitSession struct {
+	driverSession
+}
+
+func (s *scriptedExitSession) ReadRequest(ctx context.Context) (modelmailbox.Envelope, error) {
+	if s.read >= 1 {
+		s.read++
+		return modelmailbox.Envelope{}, podtransport.ErrWorkerExited
+	}
+	return s.driverSession.ReadRequest(ctx)
 }
 
 // The model read's streak is bounded the same way as the tool read's: the
