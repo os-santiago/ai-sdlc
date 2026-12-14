@@ -6,9 +6,12 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 )
@@ -145,7 +148,8 @@ func TestRunWithMailboxFenceWaitsForFreshEvidence(t *testing.T) {
 		if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
 			return true
 		}
-		if id, ok := assign.Lhs[0].(*ast.Ident); !ok || id.Name != "fence" {
+		// fence is fenceBy without an extra limit; fenceBy holds the wait.
+		if id, ok := assign.Lhs[0].(*ast.Ident); !ok || id.Name != "fenceBy" {
 			return true
 		}
 		calls := map[string]bool{}
@@ -165,5 +169,45 @@ func TestRunWithMailboxFenceWaitsForFreshEvidence(t *testing.T) {
 	})
 	if !found {
 		t.Fatal("the verification fence does not wait for fresh evidence through awaitFreshProof")
+	}
+}
+
+// A runner waits repositorytests.ReadySeconds for its import marker. An
+// evidence wait before the import ends by importFenceLimit, so at least
+// importTransferReserve of that wait (plus the claim reserve) is left for the
+// import, even when the claim would allow a longer wait.
+func TestImportFenceWaitEndsWithinTheRunnersMarkerWait(t *testing.T) {
+	readySince := time.Now()
+	limit := importFenceLimit(readySince)
+	runnerEnd := readySince.Add(time.Duration(repositorytests.ReadySeconds) * time.Second)
+	if left := runnerEnd.Sub(limit); left < importTransferReserve {
+		t.Fatalf("import fence leaves %s of the runner's wait, want at least %s", left, importTransferReserve)
+	}
+	// The stale wait honours the limit as its claim bound: with a claim far
+	// in the future it still returns stale before limit - evidenceClaimReserve.
+	fastEvidenceRetry(t)
+	short := time.Now().Add(evidenceClaimReserve + 150*time.Millisecond)
+	checks := 0
+	start := time.Now()
+	_, err := awaitFreshProof(context.Background(), func() time.Time { return short }, staleProofs(time.Minute, -1, nil, &checks))
+	var stale interface{ EvidenceWait() time.Duration }
+	if !errors.As(err, &stale) || time.Since(start) > time.Second {
+		t.Fatalf("err %v after %s", err, time.Since(start))
+	}
+}
+
+func TestImportFencesUseTheRunnersBound(t *testing.T) {
+	src, err := os.ReadFile("controller.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	for _, want := range []string{"limit := importFenceLimit(readySince[kind])", "renewBy(limit) != nil", "fenceBy(limit) != nil"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("import path lost %q", want)
+		}
+	}
+	if strings.Count(text, "renewBy(limit) != nil") != 2 {
+		t.Fatal("both import renewals must use the runner's bound")
 	}
 }

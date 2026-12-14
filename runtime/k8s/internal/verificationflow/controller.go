@@ -300,8 +300,17 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 	// sole refusal is stale issue evidence (an intake scan that did not
 	// complete, for example on a GitHub 5xx); it acts on nothing meanwhile.
 	// Any other refusal, a changed proof or a lost claim stops at once.
-	fence := func() error {
-		current, e := awaitFreshProof(ctx, func() time.Time { return claim.Until }, func() (verification.Command, error) {
+	// fenceBy is fence with an extra deadline for its wait: a ready runner
+	// waits only repositorytests.ReadySeconds for its import marker, so the
+	// fences before an import end their wait while the import can finish.
+	fenceBy := func(limit time.Time) error {
+		until := func() time.Time {
+			if !limit.IsZero() && limit.Before(claim.Until) {
+				return limit
+			}
+			return claim.Until
+		}
+		current, e := awaitFreshProof(ctx, until, func() (verification.Command, error) {
 			current, _, _, e := CurrentProof(ctx, db, load, id)
 			return current, e
 		})
@@ -310,6 +319,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		}
 		return nil
 	}
+	fence := func() error { return fenceBy(time.Time{}) }
 	if fence() != nil {
 		return proof, ControllerError{stage}
 	}
@@ -387,7 +397,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		var bounded context.CancelFunc
 		ctx, bounded = context.WithDeadline(parent, time.UnixMilli(c.ExpiresAt))
 		defer bounded()
-		renew := func() error {
+		renewBy := func(limit time.Time) error {
 			if time.Until(claim.Until) > 150*time.Second {
 				return nil
 			}
@@ -396,8 +406,9 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 				return e
 			}
 			claim = renewed
-			return fence()
+			return fenceBy(limit)
 		}
+		renew := func() error { return renewBy(time.Time{}) }
 		// A manifest with dependencies reads the sealed cache of the base
 		// tree's dependency files on every run. A candidate can change
 		// those files only by a dependency version update, whose releases
@@ -471,6 +482,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		// candidate-import-transfer-timeout). The stop itself is unchanged,
 		// and the stage is kept for a failed cleanup's diagnostic.
 		imported, finished := map[string]bool{}, map[string]bool{}
+		readySince := map[string]time.Time{}
 		for len(finished) < len(testRuns) {
 			if time.Now().After(deadline) {
 				stage = "runs-deadline"
@@ -499,15 +511,21 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 					// and again after the fence: a fence that waited for
 					// fresh evidence used part of the claim (it never
 					// renews it), and the renewal repeats the fence.
-					if renew() != nil {
+					// Every wait here also ends by importFenceLimit, so the
+					// import still fits in the runner's marker wait.
+					if readySince[kind].IsZero() {
+						readySince[kind] = time.Now()
+					}
+					limit := importFenceLimit(readySince[kind])
+					if renewBy(limit) != nil {
 						stage += "-import-renew"
 						return proof, ControllerError{stage}
 					}
-					if fence() != nil {
+					if fenceBy(limit) != nil {
 						stage += "-import-fence"
 						return proof, ControllerError{stage}
 					}
-					if renew() != nil {
+					if renewBy(limit) != nil {
 						stage += "-import-renew"
 						return proof, ControllerError{stage}
 					}

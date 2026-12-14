@@ -549,8 +549,10 @@ const MaxEvidenceRefreshWait = 5 * time.Minute
 // refused only as stale (unchanged, but older than its window) may wait for a
 // complete scan to refresh it: two poll intervals plus one scan bound, at
 // most MaxEvidenceRefreshWait. Because a transient failure is retried after
-// at most one poll interval (ScanDelay), it covers the next scan failing as
-// well and the one after it completing, within its 90-second bound. A longer
+// at most one poll interval (ScanDelay), it usually covers the next scan
+// failing as well and the one after it completing. That is not guaranteed:
+// the bound counts one scan duration, so failed scans that themselves run
+// long (up to their 90-second bound) can outlast it. A longer
 // outage, a DNS failure, a rate limit or a longer Retry-After still ends the
 // wait first, and the stage then stops as before. Waiting never refreshes or
 // authorizes anything itself: only a complete scan refreshes the evidence.

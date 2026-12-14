@@ -531,9 +531,11 @@ On `snapshot-stale` the authorization is checked again instead of refusing at
 once. The bound of one wait is `2 × pollSeconds + 90 s`, at most 5 minutes:
 150 seconds with the installed configuration (`intake.EvidenceRefreshWait`).
 Intake retries a transient GitHub failure after at most one poll interval, so
-the bound covers the next scan failing as well and the one after it
-completing within its 90-second scan bound; with short scans it covers
-about four failed scans in a row. It does not cover more: a longer outage, a
+with short failed scans (a quick 5xx) the bound covers the next scan failing
+as well and the one after it completing, about four failed scans in a row.
+This coverage is conditional, not guaranteed: the bound counts one scan
+duration, so failed scans that themselves run long (up to the 90-second scan
+bound each) can outlast it. Nor does it cover: a longer outage, a
 DNS failure or a rate limit (both keep the exponential backoff), a longer
 `Retry-After`, or with `pollSeconds` above 105 the 5-minute cap, can end the
 wait before a complete scan, and the stop is then `snapshot-stale`.
@@ -600,7 +602,11 @@ verification's own deadline ends, whichever comes first. The wait never renews
 the claim, so it is in practice at most about 165 seconds (the claim lasts
 180 seconds). While it waits nothing is created, imported, collected or
 recorded. Before an import the claim is renewed again after the fence, as
-before the import itself. If the evidence is still stale when the wait ends,
+before the import itself. A runner waits only 120 seconds
+(`repositorytests.ReadySeconds`) for its import marker, so the waits before an
+import (the fence and both renewals) also end 60 seconds after the run was
+first seen ready, leaving at least 45 seconds of the runner's wait for the
+import itself. If the evidence is still stale when the wait ends,
 the fence stops as before at its own step (for example
 `candidate-import-fence`).
 

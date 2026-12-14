@@ -10,6 +10,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verification"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -155,6 +156,19 @@ var evidenceRetry = 3 * time.Second
 // evidenceClaimReserve is the claim time an evidence wait leaves for the
 // check that follows it and the caller's renewal.
 const evidenceClaimReserve = 15 * time.Second
+
+// importTransferReserve is the part of the runner's marker wait
+// (repositorytests.ReadySeconds) kept for the import transfer and the ready
+// step after an evidence wait before an import.
+const importTransferReserve = 45 * time.Second
+
+// importFenceLimit is the bound an evidence wait before an import passes to
+// awaitFreshProof in place of a later claim end, counted from when the run
+// was first seen ready. The wait ends evidenceClaimReserve before it, so at
+// least importTransferReserve of the runner's own wait is left for the import.
+func importFenceLimit(readySince time.Time) time.Time {
+	return readySince.Add(time.Duration(repositorytests.ReadySeconds)*time.Second - importTransferReserve)
+}
 
 // awaitFreshProof calls check until it returns anything other than a
 // stale-evidence refusal (evidenceStale), and returns that result. While the

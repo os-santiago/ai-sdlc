@@ -237,8 +237,9 @@ func (e staleEvidence) EvidenceWait() time.Duration { return e.wait }
 
 // staleEvidenceWait is intake.EvidenceRefreshWait: two poll intervals plus the
 // 90-second scan bound, at most five minutes. The intake retries a transient
-// GitHub failure after at most one poll interval, so the wait covers the next
-// scan failing too and the following one completing.
+// GitHub failure after at most one poll interval, so the wait usually covers
+// the next scan failing too and the following one completing; failed scans
+// that run long themselves can outlast it (see intake.EvidenceRefreshWait).
 func staleEvidenceWait(pollSeconds int) time.Duration {
 	return intake.EvidenceRefreshWait(pollSeconds)
 }
