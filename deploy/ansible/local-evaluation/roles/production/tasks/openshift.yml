@@ -35,7 +35,8 @@
   ansible.builtin.set_fact:
     ai_sdlc_kube_context: "{{ ai_sdlc_production_openshift_record.context }}"
     ai_sdlc_kubectl: >-
-      {{ [ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_production_openshift_record.context,
+      {{ ['bash', playbook_dir + '/roles/common/files/kubectl-read-retry.sh',
+          ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_production_openshift_record.context,
           '--request-timeout=30s'] }}
 
 - name: Read the live cluster identity

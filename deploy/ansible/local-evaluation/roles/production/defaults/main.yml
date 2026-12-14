@@ -131,3 +131,28 @@ ai_sdlc_production_project_manifest: ""
 # to fill the pusher's token Secret (ai-sdlc-ci/ai-sdlc-delivery-pusher-token,
 # which the chart renders) before it refuses to start an image run; 0 to 600.
 ai_sdlc_production_pusher_token_wait_seconds: 60
+# openshift only: the ServiceAccount (namespace/name) whose short-lived token
+# (TokenRequest, 10 minutes) pushes the base image. The chart's delivery
+# pusher, bound to system:image-builder in the production namespace, after
+# the installer; ./install.sh openshift up seeds before the installer
+# (production-seed.yml) as a dedicated account it creates and removes
+# (docs/operations/openshift.md#production-bootstrap).
+ai_sdlc_production_base_pusher: ai-sdlc-ci/ai-sdlc-delivery-pusher
+# openshift only: a base digest known from an earlier seed (the project
+# manifest variant up keeps outside the state directory), used when
+# <state>/production/base-image.json records none for the current tag, so a
+# rerun after the state was lost copies nothing while the registry still
+# serves it under that tag. Empty: none.
+ai_sdlc_production_base_known_digest: ""
+# openshift only: the base digest an existing installation binds (its project
+# manifest variant): kept as is, looked up in the registry by digest, with
+# no build or copy; a current Containerfile that would build another base is
+# reported as stale. ./install.sh openshift up sets it while an installation
+# exists; rotating the base is a reinstall (down, then up). Empty: none.
+ai_sdlc_production_base_keep_digest: ""
+# seed.yml only (production-seed.yml, run by ./install.sh openshift up before
+# the installer, which has not written its state kubeconfig yet): the
+# administrator kubeconfig and context, and the cluster UID it must reach.
+ai_sdlc_production_seed_kubeconfig: ""
+ai_sdlc_production_seed_context: ""
+ai_sdlc_production_seed_cluster_uid: ""
