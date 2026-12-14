@@ -403,6 +403,18 @@ class OfflineProbeRetryTests(unittest.TestCase):
         self.assertEqual(result['probeAttempts'], 2)
         self.assertEqual(calls.count('cleanup'), 3, 'only the second attempt cleans up')
 
+    def test_an_unreadable_lookup_leaves_the_create_failure_standing(self):
+        # Output that is no object, or no labelled one, adopts nothing: the
+        # lookup never replaces the create failure with an error of its own.
+        label = {'app.kubernetes.io/part-of': probe.PART_OF_LABEL}
+        for output in ('', 'not json', '[]', '{"metadata": []}', '{"metadata": {"name": "n", "labels": []}}',
+                       json.dumps({'metadata': {'name': 'n', 'labels': label}}),
+                       json.dumps({'metadata': {'name': 'n', 'labels': label, 'uid': ''}})):
+            with self.subTest(output=output):
+                self.assertIsNone(probe.adopted_uid(lambda _args: output, ['get'], 'n'))
+        self.assertEqual(probe.adopted_uid(lambda _args: json.dumps({'metadata': {'name': 'n', 'labels': label,
+                                                                                  'uid': 'u'}}), ['get'], 'n'), 'u')
+
     def test_a_timed_out_runtimeclass_create_is_adopted_and_removed(self):
         found = subprocess.CompletedProcess([], 0, json.dumps({'metadata': {
             'name': 'ai-sdlc-missing-x', 'uid': 'rc-leak',

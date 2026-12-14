@@ -198,14 +198,17 @@ def adopted_uid(call, args, name):
     so a retry never leaks it and a foreign namesake is never deleted. None
     when absent or unreachable: the original create failure stands."""
     try:
-        metadata = json.loads(call(args)).get('metadata', {})
-    except ProbeLaunchError:
+        found = json.loads(call(args))
+    except (ProbeLaunchError, ValueError):
         return None
-    if metadata.get('name') != name:
+    metadata = found.get('metadata') if isinstance(found, dict) else None
+    if not isinstance(metadata, dict) or metadata.get('name') != name:
         return None
-    if metadata.get('labels', {}).get('app.kubernetes.io/part-of') != PART_OF_LABEL:
+    labels = metadata.get('labels')
+    if not isinstance(labels, dict) or labels.get('app.kubernetes.io/part-of') != PART_OF_LABEL:
         return None
-    return metadata.get('uid')
+    uid = metadata.get('uid')
+    return uid if isinstance(uid, str) and uid else None
 
 
 def pod(namespace, name, image, runtime_class=None):
