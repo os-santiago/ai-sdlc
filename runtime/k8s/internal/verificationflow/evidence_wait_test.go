@@ -211,7 +211,7 @@ func TestNoEvidenceWaitWhileRunsAwaitTheirImport(t *testing.T) {
 			t.Fatalf("the runs loop lost %q", want)
 		}
 	}
-	if !strings.Contains(text, `createFence = func() error { return fenceBy(time.Now()) }`) {
-		t.Fatal("test pods must be created with a no-wait fence")
+	if !strings.Contains(text, `createFence := func() error { return fenceBy(time.Now()) }`) {
+		t.Fatal("creates must use a no-wait fence")
 	}
 }

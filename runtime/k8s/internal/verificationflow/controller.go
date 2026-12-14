@@ -332,13 +332,11 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 	}
 	create := func(kind string, apply func(context.Context) (string, error)) error {
 		// claim is read at the call: a renewed claim bounds the create.
-		// Once a test pod exists its runner may soon wait for its import
-		// marker (repositorytests.ReadySeconds), so the fences of the pods
-		// created after the config never wait for fresh evidence.
-		createFence := fence
-		if kind != "config" {
-			createFence = func() error { return fenceBy(time.Now()) }
-		}
+		// A create never waits for fresh evidence: a test pod's runner may
+		// soon wait for its import marker (repositorytests.ReadySeconds), and
+		// a wait at the config would leave the following pod creates only
+		// the claim reserve, with no renewal in between.
+		createFence := func() error { return fenceBy(time.Now()) }
 		return createEffect(ctx, db, claim, kind, createFence, apply, func(uid string) {
 			if kind == "config" {
 				configUID = uid
