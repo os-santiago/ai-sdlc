@@ -446,7 +446,8 @@ keeps. A
 missing address makes the installation not ready. So do a 403
 (`model-bridge-egress-refused`) and any other code than 401
 (`model-bridge-upstream-unavailable`) from a node. This is how a cluster
-restart that brings new node addresses shows up. Rerun `up` to correct it.
+restart that brings new node addresses shows up. Run
+`./install.sh openshift bridge-sync` (below) or rerun `up` to correct it.
 
 Limits:
 
@@ -460,10 +461,81 @@ Limits:
   stable setup on clusters that support it.
 - The nodes must reach `egressEchoURL` and pull `probeImage`. On a
   restricted network, set both to reachable equivalents.
-- Probes run when `up` or `status` runs. Between runs, a changed address
-  still shows up only as 403s in Caddy's access log.
+- Probes run when `up`, `bridge-sync` or `status` runs. Between runs, a
+  changed address still shows up only as 403s in Caddy's access log, unless
+  the [bridge-sync timer](#keep-it-matched-bridge-sync) runs it.
 - A cordoned, tainted or NotReady node keeps its last measured address,
   which may no longer be its egress. Rerun `up` once it is schedulable again.
+
+#### Keep it matched: `bridge-sync`
+
+A cluster that stops and starts again (a demo cluster that stops itself
+after some hours, for example) often comes back with new node egress
+addresses. Caddy then answers 403, the model gateways crash-loop, and
+`status` reports `model-bridge-egress-drift`. Rerunning the whole `up`
+corrects it, but it also revisits every operator and runs the installer.
+`bridge-sync` runs only the allowlist step (2 to 4 above):
+
+```bash
+sudo ./install.sh openshift bridge-sync --config openshift-beta.json
+```
+
+- It runs as the configured administrator, needs root for the environment
+  file and `systemctl`, and uses the pinned `kubectl` and `helm` from the
+  tool cache (`./install.sh tools`); it downloads nothing.
+- It refuses, before any change, without the `modelBridge` block, or when
+  this workstation has no installer record of this cluster (another or a
+  recreated cluster): it only corrects the allowlist of an installation
+  `up` recorded.
+- It measures every node with the same probe pods, rewrites
+  `CLUSTER_EGRESS` under the same lock only when it differs, restarts Caddy
+  only when the set changed, and checks 401 from every node. An incomplete
+  measurement, a 403 or another code fails it with the same reasons as `up`,
+  and an incomplete measurement leaves the file unchanged.
+- The installer host is admitted only where a successful `up` keeps it
+  (`admitInstallerHost` without `releaseInstallerHost`). With the defaults,
+  an entry `up` added for the host is removed, so the list ends as `up`
+  leaves it.
+- It prints a JSON report (`modelBridge`: the nodes, `before` drift,
+  `changed`, `allowed`, `verification`). It exits 0 on success and 1 with
+  `Installation failed: <reason>` otherwise.
+- `up`, `down` and `bridge-sync` of one cluster name never overlap: each
+  holds a lock beside the cluster's installer state
+  (`~/.local/state/ai-sdlc/.<cluster>.openshift-session.lock`). `up` and
+  `down` wait for a running session; `bridge-sync` does not wait: it prints
+  `skipped` and exits 0. So the timer never removes the installer host
+  address that a running `up` admitted for its installer run. `down --plan`
+  is read-only and does not wait; `down --forget-state` waits too. The lock
+  is per cluster name, not per bridge: with `allowlist: exact`, which keeps
+  only one cluster's entries, use one cluster per bridge, or each timer run
+  removes the other cluster's nodes.
+
+To correct the drift without anyone running a command, install the
+optional timer. It runs `bridge-sync` five minutes after boot and every 15
+minutes, as root (the user that ran `up`, whose installer state it reads).
+While the cluster is stopped, each run fails and the next one tries again.
+Each run starts one short-lived pod per node, twice (the measurement and
+the 401 check), and restarts Caddy only when an address changed. The unit
+header has the same steps:
+
+```bash
+install -d -m 0700 /etc/ai-sdlc-bridge-sync
+printf 'AI_SDLC_CHECKOUT=/opt/ai-sdlc\nAI_SDLC_OPENSHIFT_CONFIG=/root/openshift-beta.json\n' \
+  | install -m 0600 /dev/stdin /etc/ai-sdlc-bridge-sync/bridge-sync.env
+install -m 0644 tools/local_model_service/deploy/ai-sdlc-bridge-sync.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ai-sdlc-bridge-sync.timer
+systemctl start ai-sdlc-bridge-sync.service && journalctl -u ai-sdlc-bridge-sync -n 20
+```
+
+Use absolute paths in the environment file. The unit runs `./install.sh`
+from that checkout as root, so the checkout must be owned by root and
+writable by no other user. It sets `HOME=/root` and assumes the default
+state and cache directories (`~/.local/state`, `~/.cache`) of the root
+user that ran `up`. Disable the timer
+(`systemctl disable --now ai-sdlc-bridge-sync.timer`) before `down`, or
+when the cluster is gone, so it stops probing a cluster that no longer
+exists.
 
 ## 8. TLS front end: Caddy
 

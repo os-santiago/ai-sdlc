@@ -39,6 +39,28 @@ CUTOVER_PATH = CUTOVER_DIRECTORY + '/' + CUTOVER_FILE
 OBJECT = re.compile('[a-f0-9]{40}')
 VERIFY_SECONDS = 90
 VERIFY_DEADLINE = 900
+# A verification that could not reach the registry, Rekor or the trust root
+# is tried again within the overall deadline (#1271); every other failure
+# fails closed at once. Matched in cosign's stderr, lower-cased.
+TRANSIENT_VERIFY_ERRORS = (b'server misbehaving', b'no such host', b'temporary failure in name resolution',
+                           b'connection refused', b'connection reset', b'i/o timeout', b'tls handshake timeout',
+                           b'no route to host', b'network is unreachable', b'unexpected eof',
+                           b'context deadline exceeded', b'net/http: request canceled', b'service unavailable',
+                           b'too many requests', b'502 bad gateway', b'503 service unavailable', b'504 gateway timeout')
+VERIFY_BACKOFF_SECONDS = (2, 5, 10, 20)
+# One image, its retries included, and the least time a retry must still have.
+VERIFY_IMAGE_SECONDS = 180
+VERIFY_MIN_ATTEMPT_SECONDS = 10
+# A signature that cosign found but could not match is a rejection even when a
+# network phrase appears beside it (one fetch failed, another did not match).
+# Only causes count: cosign also puts its "no matching signatures:" prefix in
+# front of a failed signature download, which stays retryable.
+# The cosign 2.x causes, then the sigstore-go wording of cosign 3.x bundles. A
+# broad "tlog" is left out: a failed Rekor download names it and is retryable.
+MISMATCH_VERIFY_ERRORS = (b'none of the expected identities', b'mismatch', b'not found in certificate',
+                          b'invalid signature', b'signature verification failed', b'failed to verify signature',
+                          b'no matching certificateidentity', b'expected san', b'expected issuer',
+                          b'unknown authority', b'unable to verify sct')
 
 
 class SignatureError(ValueError):
@@ -56,6 +78,12 @@ class ImageUnsigned(SignatureError):
 class ImageSignatureRejected(SignatureError):
     """A signature exists but does not verify for the expected identity, or
     verification could not complete (registry, Rekor or trust root failure)."""
+
+
+class ImageVerificationUnavailable(ImageSignatureRejected):
+    """Verification kept failing on a transient network error (registry,
+    Rekor or trust root unreachable) after its retries: still a rejection,
+    named apart so it is not mistaken for a signature that does not verify."""
 
 
 class ImageVerificationTimeout(SignatureError):
@@ -203,13 +231,28 @@ def verify_command(cosign, digest, revision):
 
 
 class Cosign:
-    def __init__(self, binary):
-        self.binary = binary
+    def __init__(self, binary, sleep=time.sleep):
+        self.binary, self.sleep = binary, sleep
         self.deadline = time.monotonic() + VERIFY_DEADLINE
 
     def verify(self, component, digest, revision):
+        """One image: each attempt within VERIFY_SECONDS, the image with its
+        retries within VERIFY_IMAGE_SECONDS, all images within VERIFY_DEADLINE.
+        A retry starts only with VERIFY_MIN_ATTEMPT_SECONDS left after its
+        backoff, so a retry does not start too late to be useful (one that then
+        hangs past its time is still reported as a timeout)."""
+        deadline = min(time.monotonic() + VERIFY_IMAGE_SECONDS, self.deadline)
+        for backoff in VERIFY_BACKOFF_SECONDS + (None,):
+            try:
+                return self._verify_once(component, digest, revision, deadline)
+            except ImageVerificationUnavailable:
+                if backoff is None or deadline - time.monotonic() < backoff + VERIFY_MIN_ATTEMPT_SECONDS:
+                    raise
+                self.sleep(backoff)
+
+    def _verify_once(self, component, digest, revision, deadline=None):
         command = verify_command(self.binary, digest, revision)
-        remaining = self.deadline - time.monotonic()
+        remaining = min(self.deadline, deadline or self.deadline) - time.monotonic()
         if remaining <= 0:
             raise ImageVerificationTimeout(component)
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
@@ -225,8 +268,14 @@ class Cosign:
             # from cosign's message. Any other failure, including a changed
             # message, is a rejection: it fails closed and never becomes legacy.
             errors.seek(0)
-            if result.returncode != 0 and b'no signatures found' in errors.read(MAX_RESPONSE):
+            message = errors.read(MAX_RESPONSE)
+            # Exact bytes: ImageUnsigned is the only legacy-eligible outcome.
+            if result.returncode != 0 and b'no signatures found' in message:
                 raise ImageUnsigned(component)
+            lowered = message.lower()
+            if (result.returncode != 0 and not any(error in lowered for error in MISMATCH_VERIFY_ERRORS)
+                    and any(error in lowered for error in TRANSIENT_VERIFY_ERRORS)):
+                raise ImageVerificationUnavailable(component)
             raise ImageSignatureRejected(component)
 
 
