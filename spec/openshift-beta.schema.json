@@ -646,7 +646,7 @@
         "bootstrap": {
           "type": "object",
           "additionalProperties": false,
-          "description": "route only, with install.tektonCI, install.delivery and install.deliveryRegistry.mode internal: up runs the production role on OpenShift after the installer. It seeds the base image into the integrated registry, writes the project manifest variant that names it, and deploys and smoke-checks each module through its Route (docs/operations/openshift.md#production-bootstrap)",
+          "description": "route only, with install.tektonCI, install.delivery and install.deliveryRegistry.mode internal: before the installer, up seeds the base image into the integrated registry as a short-lived seeder ServiceAccount and writes the project manifest variant that names it, which the installer installs on the same run; after the installer it runs the production role on OpenShift, which deploys and smoke-checks each module through its Route (docs/operations/openshift.md#production-bootstrap)",
           "properties": {
             "imageRegistryEndpoint": {
               "type": "string",
@@ -664,6 +664,12 @@
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
               "description": "The source commit to bootstrap from; default the base-branch head"
+            },
+            "manifestOutput": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Where up writes the project manifest variant it installs, by path (resolved against the file; never inside the state directory, which down deletes); default <file stem>.project-manifest.openshift.json beside the file"
             }
           }
         }

@@ -5,9 +5,15 @@
 # manifest digest; the integrated registry may refuse OCI manifests) and
 # copied with skopeo --preserve-digests into the integrated registry under
 # the production namespace. A rerun reuses the recorded digest while the
-# registry still serves it under the same tag. The script authenticates with
-# a short-lived token it requests for the delivery pusher (TokenRequest,
-# system:image-builder in the production namespace) and never prints it.
+# registry still serves it under the same tag; without a record for the tag,
+# ai_sdlc_production_base_known_digest (the digest the project manifest
+# variant names, which outlives the state directory) is tried the same way.
+# With ai_sdlc_production_base_keep_digest (the base an existing installation
+# binds), nothing is built: the registry must serve that digest, and a
+# current Containerfile that would build another base is only reported.
+# The script authenticates with a short-lived token it requests for
+# ai_sdlc_production_base_pusher (TokenRequest, system:image-builder in the
+# production namespace) and never prints it.
 - name: Create the base image build context
   ansible.builtin.file:
     path: "{{ ai_sdlc_production_state_dir }}/base"
@@ -35,7 +41,8 @@
     ai_sdlc_production_base_recorded: >-
       {{ record.digest if record.tag | default('') == ai_sdlc_production_base_tag
                           and record.registry | default('') == ai_sdlc_production_image_registry
-                          and record.digest | default('') is match('^sha256:[0-9a-f]{64}$') else '' }}
+                          and record.digest | default('') is match('^sha256:[0-9a-f]{64}$')
+         else ai_sdlc_production_base_known_digest }}
   vars:
     record: "{{ (ai_sdlc_production_base_record_raw.content | b64decode | from_json) if ai_sdlc_production_base_record_raw.content is defined else {} }}"
 
@@ -44,7 +51,8 @@
     argv: >-
       {{ ['bash', role_path + '/files/openshift-base-image.sh', ai_sdlc_production_namespace, ai_sdlc_production_base_repository,
           ai_sdlc_production_base_tag, ai_sdlc_production_base_recorded, ai_sdlc_production_state_dir + '/base',
-          ai_sdlc_production_image_registry_endpoint, ai_sdlc_production_route_ca_file, '--']
+          ai_sdlc_production_image_registry_endpoint, ai_sdlc_production_route_ca_file, ai_sdlc_production_base_pusher,
+          ai_sdlc_production_base_keep_digest, '--']
          + (ai_sdlc_kubectl | reject('match', '^--request-timeout') | list) }}
   register: ai_sdlc_production_base_push
   changed_when: ai_sdlc_production_base_push.stdout is match('^pushed ')
@@ -54,26 +62,46 @@
   ansible.builtin.assert:
     that:
       - ai_sdlc_production_base_push.rc == 0
-      - ai_sdlc_production_base_push.stdout is match('^(present|pushed) sha256:[0-9a-f]{64}$')
+      - >-
+        ai_sdlc_production_base_push.stdout is match('^(present|pushed) sha256:[0-9a-f]{64}$')
+        or (ai_sdlc_production_base_keep_digest != ''
+            and ai_sdlc_production_base_push.stdout is match('^kept ' + ai_sdlc_production_base_keep_digest + ' (current|stale)$'))
     fail_msg: "The base image step failed: {{ ai_sdlc_production_base_push.stderr_lines | default([]) | last | default('no output') }}"
     quiet: true
 
 - name: Record the base digest
   ansible.builtin.set_fact:
     ai_sdlc_production_base_digest: "{{ ai_sdlc_production_base_push.stdout.split(' ')[1] }}"
+    ai_sdlc_production_base_stale: "{{ ai_sdlc_production_base_push.stdout is match('^kept .* stale$') }}"
 
-- name: Write the base image record
-  ansible.builtin.copy:
-    dest: "{{ ai_sdlc_production_state_dir }}/base-image.json"
-    mode: "0600"
-    content: >-
-      {{ {'tag': ai_sdlc_production_base_tag, 'digest': ai_sdlc_production_base_digest,
-          'from': ai_sdlc_production_base_from, 'registry': ai_sdlc_production_image_registry} | to_json }}
+- name: Report a kept base that is not the current one
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: kept the installed base {{ ai_sdlc_production_base_digest }}; the current Containerfile.base.j2
+      (tag {{ ai_sdlc_production_base_tag }}) would build another one. Rebuild it with ./install.sh openshift down,
+      then up.
+  when: ai_sdlc_production_base_stale | bool
 
 - name: Name the pinned base image
   ansible.builtin.set_fact:
     ai_sdlc_production_base_image: >-
       {{ ai_sdlc_production_image_registry }}/{{ ai_sdlc_production_base_repository }}@{{ ai_sdlc_production_base_digest }}
+
+# image: the pinned reference ./install.sh openshift up writes into the
+# project manifest variant after the seed.
+# A stale kept base is not what the current tag (or upstream pin) builds:
+# its record names no tag and no upstream, so nothing reads the pair as the
+# current Containerfile's digest.
+- name: Write the base image record
+  ansible.builtin.copy:
+    dest: "{{ ai_sdlc_production_state_dir }}/base-image.json"
+    mode: "0600"
+    content: >-
+      {{ {'tag': '' if ai_sdlc_production_base_stale | bool else ai_sdlc_production_base_tag,
+          'digest': ai_sdlc_production_base_digest,
+          'from': '' if ai_sdlc_production_base_stale | bool else ai_sdlc_production_base_from, 'registry': ai_sdlc_production_image_registry,
+          'image': ai_sdlc_production_base_image, 'kept': ai_sdlc_production_base_keep_digest != '',
+          'stale': ai_sdlc_production_base_stale | bool} | to_json }}
 
 - name: Report the base image
   ansible.builtin.debug:
