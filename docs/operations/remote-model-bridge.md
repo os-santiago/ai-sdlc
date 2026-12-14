@@ -498,7 +498,13 @@ sudo ./install.sh openshift bridge-sync --config openshift-beta.json
   leaves it.
 - It prints a JSON report (`modelBridge`: the nodes, `before` drift,
   `changed`, `allowed`, `verification`). It exits 0 on success and 1 with
-  `openshift: <reason>` otherwise.
+  `Installation failed: <reason>` otherwise.
+- `up`, `down` and `bridge-sync` of one cluster name never overlap: each
+  holds a lock beside the cluster's installer state
+  (`~/.local/state/ai-sdlc/.<cluster>.openshift-session.lock`). `up` and
+  `down` wait for a running session; `bridge-sync` does not wait: it prints
+  `skipped` and exits 0. So the timer never removes the installer host
+  address that a running `up` admitted for its installer run.
 
 To correct the drift without anyone running a command, install the
 optional timer. It runs `bridge-sync` five minutes after boot and every 15
@@ -518,7 +524,11 @@ systemctl enable --now ai-sdlc-bridge-sync.timer
 systemctl start ai-sdlc-bridge-sync.service && journalctl -u ai-sdlc-bridge-sync -n 20
 ```
 
-Use absolute paths in the environment file. Disable the timer
+Use absolute paths in the environment file. The unit runs `./install.sh`
+from that checkout as root, so the checkout must be owned by root and
+writable by no other user. It sets `HOME=/root` and assumes the default
+state and cache directories (`~/.local/state`, `~/.cache`) of the root
+user that ran `up`. Disable the timer
 (`systemctl disable --now ai-sdlc-bridge-sync.timer`) before `down`, or
 when the cluster is gone, so it stops probing a cluster that no longer
 exists.

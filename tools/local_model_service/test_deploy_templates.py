@@ -134,6 +134,8 @@ class UnitTests(unittest.TestCase):
         for key in ("NoNewPrivileges", "PrivateTmp", "PrivateDevices", "RestrictSUIDSGID"):
             self.assertEqual(section[key], "yes", key)
         self.assertEqual(section["TimeoutStartSec"], "2h")
+        self.assertEqual(section["Environment"], "HOME=/root")
+        self.assertIn("owned by root", text)
         self.assertIn("docs/operations/remote-model-bridge.md#keep-it-matched-bridge-sync", text)
         timer = unit("ai-sdlc-bridge-sync.timer")
         self.assertEqual(timer["Timer"]["OnUnitActiveSec"], "15min")

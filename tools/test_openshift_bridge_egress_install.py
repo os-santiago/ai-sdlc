@@ -1232,7 +1232,12 @@ class BridgeSyncTests(up_tests.Base):
                 return {'changed': True}
 
         installer = up_tests.Installer()
-        with patch.object(up.bridge_egress, 'prepare', lambda config: Recording([])):
+
+        def prepare(config, with_host=True):
+            calls.append(('prepare', with_host))
+            return Recording([])
+
+        with patch.object(up.bridge_egress, 'prepare', prepare):
             code, out = self.main(['bridge-sync', '--config', str(self.write(modelBridge=dict({'mode': 'local-caddy'}, **block)))],
                                   fake or up_tests.FakeCluster(), installer)
         return code, out, calls, installer
@@ -1242,15 +1247,41 @@ class BridgeSyncTests(up_tests.Base):
         fake = up_tests.FakeCluster()
         code, out, calls, installer = self.sync(fake)
         self.assertEqual(code, 0)
-        self.assertEqual(calls, [(UID, False)])  # the default releases the host after up: not admitted
+        # The default releases the host after up: neither looked up nor admitted.
+        self.assertEqual(calls, [('prepare', False), (UID, False)])
         self.assertEqual(installer.calls, [])
         self.assertEqual(fake.mutations, [])
         self.assertEqual(json.loads(out), {'cluster': 'ai-sdlc-beta', 'clusterUID': UID, 'modelBridge': {'changed': True}})
 
     def test_sync_keeps_the_host_only_where_up_keeps_it(self):
         self.record()
-        self.assertEqual(self.sync(releaseInstallerHost=False)[2], [(UID, True)])
-        self.assertEqual(self.sync(admitInstallerHost=False, releaseInstallerHost=False)[2], [(UID, False)])
+        self.assertEqual(self.sync(releaseInstallerHost=False)[2], [('prepare', True), (UID, True)])
+        self.assertEqual(self.sync(admitInstallerHost=False, releaseInstallerHost=False)[2],
+                         [('prepare', False), (UID, False)])
+
+    def test_sync_skips_while_another_session_runs(self):
+        self.record()
+        with up.session_lock(up.load(self.write(), 'up')) as held:
+            self.assertTrue(held)
+            code, out, calls, installer = self.sync()
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
+        self.assertIn('skipped', json.loads(out))
+        self.assertEqual(self.sync()[2], [('prepare', False), (UID, False)])  # free again
+
+    def test_up_holds_the_session_lock_for_the_whole_run(self):
+        held, path = [], self.write(modelBridge={'mode': 'local-caddy'})
+
+        class Probing(FakeBridge):
+            def admit(self, cluster, cluster_uid):
+                with up.session_lock(up.load(path, 'up'), wait=False) as free:
+                    held.append(not free)
+                return {'changed': True}
+
+        with patch.object(up.bridge_egress, 'prepare', lambda config: Probing([])):
+            code, _ = self.main(['up', '--config', str(path)], ready_cluster())
+        self.assertEqual(code, 0)
+        self.assertEqual(held, [True])
 
     def test_sync_refuses_without_a_record_of_this_cluster(self):
         for uid in (None, '0f0e0d0c-0000-4000-8000-0000000000b2'):
@@ -1286,6 +1317,29 @@ class BridgeSyncAllowlistTests(Base):
         self.assertFalse(again['changed'])
         self.assertEqual(len(host.restarts), 3)
         self.assertEqual(again['verification'], {n: '401' for n in self.NODES})
+
+    def test_sync_after_a_failed_release_drops_the_host_like_release(self):
+        for allowlist, expected in (('merge', ['203.0.113.10/32', '203.0.113.11/32', '203.0.113.99/32']),
+                                    ('exact', ['203.0.113.10/32', '203.0.113.11/32'])):
+            with self.subTest(allowlist=allowlist):
+                self.env.write_text(ENV)
+                session, cluster, _, _ = self.admit(allowlist=allowlist)
+                session.admit(cluster, UID)  # up admitted the host; its release never ran
+                self.assertIn('198.51.100.7/32', self.allowlist())
+                with patch.object(bridge.shutil, 'which', lambda name: '/usr/bin/' + name):
+                    looked_up = FakeHost(self.caddy)
+                    looked_up.public_address = lambda url: self.fail('bridge-sync without the host never looks it up')
+                    sync = bridge.prepare(self.config(allowlist=allowlist), looked_up, with_host=False)
+                report = sync.admit(cluster, UID, with_host=False)
+                self.assertNotIn('installerHost', report)
+                self.assertEqual(self.allowlist(), expected)
+
+    def test_sync_keeps_a_host_entry_that_was_there_before_up(self):
+        self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.99/32 198.51.100.7/32'))
+        session, cluster, _, _ = self.admit()
+        session.admit(cluster, UID)
+        session.admit(cluster, UID, with_host=False)
+        self.assertIn('198.51.100.7/32', self.allowlist())  # the operator's entry, never up's to remove
 
     def test_the_drift_problem_names_bridge_sync(self):
         session, cluster, kube, _ = self.admit(admitInstallerHost=False)

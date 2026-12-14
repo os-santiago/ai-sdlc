@@ -926,7 +926,7 @@ class Bridge:
         self.nodes = {}
         self.restored = None
 
-    def preflight(self):
+    def preflight(self, with_host=True):
         path, real = self.bridge['envFile'], self.real
         if not os.path.isfile(real):
             raise ValueError('modelBridge.envFile does not exist: ' + path + ' (' + DOCS + ')')
@@ -937,7 +937,7 @@ class Bridge:
         read_env(real)
         if shutil.which('systemctl') is None or not self.host.loaded(self.bridge['service']):
             raise ValueError('modelBridge.service ' + self.bridge['service'] + ' is not a loaded systemd unit on this host')
-        if self.bridge['admitInstallerHost']:
+        if with_host and self.bridge['admitInstallerHost']:
             self.host_address = self.host.public_address(self.bridge['egressEchoURL'])
         return self
 
@@ -1103,11 +1103,12 @@ class Bridge:
         return report
 
 
-def prepare(config, host=None):
-    """None without modelBridge; otherwise the checked Bridge, before any change."""
+def prepare(config, host=None, with_host=True):
+    """None without modelBridge; otherwise the checked Bridge, before any change.
+    Without with_host (bridge-sync) the host's public address is not looked up."""
     if settings(config) is None:
         return None
-    return Bridge(config, host or Host()).preflight()
+    return Bridge(config, host or Host()).preflight(with_host)
 
 
 def _activation(real):

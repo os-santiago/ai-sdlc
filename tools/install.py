@@ -947,7 +947,7 @@ def _main(argv, stack):
         import install_uninstall
         return install_uninstall.main(selected[1:])
     if selected and selected[0] == 'openshift':
-        # The OpenShift beta in one command: up, down, status --config FILE
+        # The OpenShift beta in one command: up, down, status, bridge-sync --config FILE
         # (docs/operations/openshift.md#quick-start-one-command).
         import openshift_up
         return openshift_up.main(selected[1:])

@@ -7,7 +7,8 @@
 # Guide: docs/operations/remote-model-bridge.md#keep-it-matched-bridge-sync
 #
 # Install (as root, the user that ran ./install.sh openshift up, after
-# reviewing every path):
+# reviewing every path). The checkout runs as root: it must be owned by root
+# and writable by no other user, or that user gets root.
 #   install -d -m 0700 /etc/ai-sdlc-bridge-sync
 #   printf 'AI_SDLC_CHECKOUT=/opt/ai-sdlc\nAI_SDLC_OPENSHIFT_CONFIG=/root/openshift-beta.json\n' \
 #     | install -m 0600 /dev/stdin /etc/ai-sdlc-bridge-sync/bridge-sync.env
@@ -19,7 +20,8 @@
 # kubectl and helm in the tool cache (./install.sh tools; nothing is
 # downloaded) and the installer record up left for this cluster. While the
 # cluster is stopped the run fails and the next tick tries again; no file
-# changes on a failed measurement.
+# changes on a failed measurement. While an up or down of the cluster runs,
+# it skips (exit 0) instead of dropping the host address up admitted.
 
 [Unit]
 Description=AI-SDLC remote model bridge: re-sync CLUSTER_EGRESS with the OpenShift node egress
@@ -31,6 +33,9 @@ Wants=network-online.target
 Type=oneshot
 EnvironmentFile=/etc/ai-sdlc-bridge-sync/bridge-sync.env
 WorkingDirectory=/
+# The installer state (~/.local/state/ai-sdlc) and tool cache (~/.cache) of
+# the root user that ran up; kubectl and helm keep their caches there too.
+Environment=HOME=/root
 ExecStart=/bin/sh -c 'cd "$AI_SDLC_CHECKOUT" && exec ./install.sh openshift bridge-sync --config "$AI_SDLC_OPENSHIFT_CONFIG"'
 # Root, not a DynamicUser: it rewrites the Caddy environment file in /etc,
 # restarts ai-sdlc-remote-caddy and reads the installer state of the user
