@@ -26,7 +26,11 @@ credentials), and the CI job to require (`--check` to choose). The required
 job is the pull request job whose steps run the ecosystem's tests; a matrix
 job contributes one check per combination (`build (17)`, or its name with
 `${{ matrix.* }}` expanded), and a workflow whose `pull_request` trigger has a
-`paths` filter is not required. The notes list the commands that job runs and
+`paths` filter, or a `branches` filter without `main`, is not required. When
+the exact check names cannot be derived (a computed matrix, a matrix value
+GitHub renders differently, colliding names, an expression in the name, a
+reusable workflow), the job id stands in and a warning asks for the real
+names. The notes list the commands that job runs and
 its toolchain version, to compare with `verification.command` and the image,
 and warn when the checkout's branch is not `main`. The
 [bring your own repository](../bring-your-own-repository.md) guide walks

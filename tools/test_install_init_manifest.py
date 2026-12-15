@@ -412,11 +412,12 @@ class ReviewFindingTests(unittest.TestCase):
     def test_check_context_is_bounded_in_bytes(self):
         with self.assertRaisesRegex(ValueError, 'merge.required'):
             self.propose({'go.mod': 'module x\n', 'a_test.go': ''}, check='\u00e1' * 65)
-        # A long detected name is cut to 128 bytes, not refused.
+        # A detected name over 128 bytes is not cut (a cut name would never be
+        # reported): the job id stands in, flagged for replacement.
         manifest, _ = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
                                     '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  test:\n'
                                     '    name: ' + '\U0001f528' * 40 + '\n'})
-        self.assertEqual(manifest['merge']['required'][0]['context'], '\U0001f528' * 32)
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'test')
 
     def test_review_target_must_be_a_regular_file(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -470,7 +471,8 @@ class CiParityTests(unittest.TestCase):
                                         '.github/workflows/ci.yml': head + '        go: [1]\n        exclude:\n'
                                         '          - go: 1\n    steps:\n      - run: go test ./...\n'})
         self.assertEqual(manifest['merge']['required'][0]['context'], 'test')
-        self.assertTrue(any('cannot expand' in n for n in notes))
+        self.assertTrue(any(n.startswith('WARNING: the check names of the CI job test (ci.yml) cannot be derived')
+                            and 'include/exclude' in n for n in notes))
 
     def test_path_filtered_workflows_are_not_required(self):
         filtered = ('on:\n  pull_request:\n    paths:\n      - docs/**\njobs:\n  test:\n    steps:\n'
@@ -480,7 +482,8 @@ class CiParityTests(unittest.TestCase):
                                         '.github/workflows/b.yml': 'on: [pull_request]\njobs:\n  lint:\n'
                                         '    steps:\n      - run: true\n'})
         self.assertEqual(manifest['merge']['required'][0]['context'], 'lint')
-        self.assertTrue(any('a-docs.yml run on pull requests only when certain paths change' in n for n in notes))
+        self.assertTrue(any('a-docs.yml do not report on every pull request into main (a paths filter)' in n
+                            for n in notes))
         # paths under push only do not filter pull requests.
         [job] = self.jobs('on:\n  push:\n    paths: [src/**]\n  pull_request:\n    branches: [main]\njobs:\n'
                           '  test:\n    steps:\n      - run: true\n')
@@ -512,10 +515,127 @@ class CiParityTests(unittest.TestCase):
                                         '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  test:\n'
                                         '    name: "unit\u202e"\n    steps:\n'
                                         '      - run: go test ./... \x1b[2J`rm`\n'})
-        self.assertEqual(manifest['merge']['required'][0]['context'], 'unit')
+        # The name is not altered into one GitHub never reports: flagged instead.
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'test')
+        self.assertTrue(any('has characters or a length this proposal does not copy' in n for n in notes))
         [described] = [n for n in notes if 'runs:' in n]
         self.assertIn("`go test ./... [2J'rm'`", described)
         self.assertFalse(any(init._hidden(n) for n in notes))
+
+    def test_colliding_or_unrendered_matrix_names_are_flagged_not_required(self):
+        """Audit B1/B2: a name using only some axes, repeated values, or YAML
+        values GitHub renders differently never yield a crash or a guessed
+        name; the proposal keeps the job id and warns."""
+        head = 'on: [pull_request]\njobs:\n  t:\n'
+        cases = {
+            '    name: T ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [a, b]\n        java: [1, 2]\n':
+                'report the same check name',
+            '    strategy:\n      matrix:\n        os: [a, a]\n': 'report the same check name',
+            '    strategy:\n      matrix:\n        go: [1.20, 1.21]\n': 'render differently',
+            '    strategy:\n      matrix:\n        py:\n          - 3.10\n': 'render differently',
+            '    strategy:\n      matrix:\n        x: [true, yes, 0x10, 1e3, ~, 010]\n': 'render differently',
+            '    strategy:\n      matrix:\n        v: ["a, b", c]\n': 'render differently',
+            '    strategy:\n      matrix:\n        cfg:\n          - {a: 1}\n': 'render differently',
+            '    name: Test ${{ github.event_name }}\n': 'its name uses an expression',
+            '    uses: ./.github/workflows/r.yml\n': '"<caller> / <called job>"',
+        }
+        for body, why in cases.items():
+            with self.subTest(body=body):
+                [job] = self.jobs(head + body + '    steps:\n      - run: go test ./...\n')
+                self.assertEqual((job['contexts'], job['matrix']), (['t'], 'unresolved'))
+                self.assertIn(why, job['unresolved'])
+        # Quoted values and plain integers are rendered as written.
+        [job] = self.jobs(head + '    strategy:\n      matrix:\n        go: ["1.20", 22, lts/*, 20.x]\n')
+        self.assertEqual(job['contexts'], ['t (1.20)', 't (22)', 't (lts/*)', 't (20.x)'])
+        # The auditor's crash case: a proposal, with a warning.
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'main_test.go': 'package main\n',
+                                        '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  t:\n'
+                                        '    name: Test on ${{ matrix.os }}\n    strategy:\n      matrix:\n'
+                                        '        os: [ubuntu-latest, macos-latest]\n        go: ["1.25", "1.26"]\n'
+                                        '    steps:\n      - run: go test ./...\n'})
+        self.assertEqual(manifest['merge']['required'], [{'context': 't', 'appID': 15368}])
+        self.assertTrue(any(n.startswith('WARNING: the check names of the CI job t (ci.yml)') for n in notes))
+
+    def test_the_job_that_runs_the_test_phase_wins_over_skipping_and_narrower_jobs(self):
+        """Audit B3: steps that skip tests, install test tools or run a
+        narrower script do not make a job the test job."""
+        mvn = {'pom.xml': pom('b'), 'src/test/java/A.java': '', 'src/main/java/B.java': ''}
+        for step in ('./mvnw -B package -DskipTests', 'mvn -Dmaven.test.skip=true install',
+                     './mvnw -B -DskipTests package && docker build .'):
+            with self.subTest(step=step):
+                manifest, _ = self.propose(dict(mvn, **{
+                    '.github/workflows/a-image.yml': 'on: [pull_request]\njobs:\n  image:\n    steps:\n'
+                                                     '      - run: %s\n' % step,
+                    '.github/workflows/b-ci.yml': 'on: [pull_request]\njobs:\n  ci:\n    steps:\n'
+                                                  '      - run: ./mvnw -B verify\n'}))
+                self.assertEqual(manifest['merge']['required'][0]['context'], 'ci')
+        gradle = {'settings.gradle': '', 'build.gradle': '', 'gradlew': '', 'src/test/java/T.java': '',
+                  '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  assemble:\n    steps:\n'
+                  '      - run: ./gradlew build -x test\n  checks:\n    steps:\n      - run: ./gradlew check\n'}
+        self.assertEqual(self.propose(gradle)[0]['merge']['required'][0]['context'], 'checks')
+        npm = {'package.json': json.dumps({'scripts': {'test': 'jest'}}), 'src/a.js': '',
+               'package-lock.json': '{"lockfileVersion":3}',
+               '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  e2e:\n    steps:\n'
+               '      - run: npm run test:e2e\n  unit:\n    name: unit tests\n    steps:\n'
+               '      - run: npm ci && npm test\n'}
+        self.assertEqual(self.propose(npm)[0]['merge']['required'][0]['context'], 'unit tests')
+        py = {'pyproject.toml': '[project]\nname="x"\n', 'x/__init__.py': '', 'tests/test_x.py': '',
+              '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  lint:\n    steps:\n'
+              '      - run: pip install ruff pytest\n      - run: ruff check\n  tests:\n    steps:\n'
+              '      - run: python -m pytest\n'}
+        self.assertEqual(self.propose(py)[0]['merge']['required'][0]['context'], 'tests')
+
+    def test_file_and_package_names_reach_the_notes_without_control_characters(self):
+        """Audit B4: a workflow file name and a lockfile package name are
+        repository text too."""
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                        '.github/workflows/\x1b[2J\x1b[Hevil.yml':
+                                        'on:\n  pull_request:\n    paths: [a]\njobs:\n  t:\n    steps:\n'
+                                        '      - run: go test ./...\n'})
+        self.assertTrue(any('[2J[Hevil.yml do not report' in n for n in notes))
+        _, notes2 = self.propose({'package.json': json.dumps({'scripts': {'test': 'jest'}}), 'src/a.js': '',
+                                  'package-lock.json': json.dumps({'lockfileVersion': 3, 'packages': {
+                                      '': {}, 'node_modules/\x1b]0;x\x07evil': {'version': '1'}}}),
+                                  'docker-compose.yml': 'services:\n  a:\n    image: "redis\x1b[31m:7"\n'})
+        self.assertTrue(any('(for example ]0;xevil)' in n for n in notes2))
+        for note in notes + notes2:
+            self.assertFalse(init._hidden(note), note)
+
+    def test_trigger_filters_and_job_level_keys(self):
+        def job(workflow):
+            [only] = self.jobs(workflow + 'jobs:\n  t:\n    steps:\n      - run: go test\n')
+            return only
+        self.assertEqual(job('on:\n  pull_request: {paths: [a]}\n')['filtered'], 'a paths filter')
+        self.assertEqual(job('on:\n  pull_request:\n    paths-ignore:\n      - docs/**\n')['filtered'], 'a paths filter')
+        self.assertEqual(job('on:\n  pull_request:\n    branches: [develop]\n')['filtered'],
+                         'a branches filter that leaves out main')
+        self.assertEqual(job('on:\n  pull_request:\n    branches:\n      - develop\n')['filtered'],
+                         'a branches filter that leaves out main')
+        self.assertEqual(job('on:\n  pull_request:\n    branches-ignore: [main]\n')['filtered'],
+                         'a branches filter that leaves out main')
+        self.assertEqual(job('on:\n  pull_request:\n    branches: ["**", "!main"]\n')['filtered'],
+                         'a branches filter that leaves out main')
+        for admitted in ('on:\n  pull_request:\n    branches: [main, develop]\n',
+                         'on:\n  pull_request:\n    branches: ["releases/**", "ma*"]\n',
+                         'on:\n  push:\n    paths: [a]\n  pull_request:\n    branches: [main]\n'):
+            self.assertIsNone(job(admitted)['filtered'], admitted)
+        # A step's `with: strategy:` is not the job's strategy.
+        [only] = self.jobs('on: [pull_request]\njobs:\n  t:\n    steps:\n      - uses: x\n        with:\n'
+                           '          strategy:\n            matrix:\n              a: [1]\n      - run: go test\n')
+        self.assertEqual((only['contexts'], only['matrix']), (['t'], 'none'))
+
+    def test_spring_driver_without_a_default_postgres_url_is_noted(self):
+        _, notes = GoldenProposalTests().propose('spring-petclinic')
+        self.assertTrue(any('has a PostgreSQL driver, but its default profile sets no PostgreSQL datasource URL '
+                            '(H2 is on the classpath)' in n for n in notes))
+        # A PostgreSQL URL only in a profile document of application.yml is
+        # not the default profile's.
+        files = dict(FIXTURES['spring-petclinic'])
+        files['src/main/resources/application.yml'] = (
+            'spring:\n  sql:\n    init:\n      mode: always\n---\nspring:\n  config:\n    activate:\n'
+            '      on-profile: postgres\n  datasource:\n    url: jdbc:postgresql://db:5432/clinic\n')
+        manifest, _ = self.propose(files)
+        self.assertNotIn('services', manifest['verification'])
 
     def test_spring_postgres_only_in_a_profile_gets_no_service(self):
         manifest, notes = GoldenProposalTests().propose('spring-petclinic')

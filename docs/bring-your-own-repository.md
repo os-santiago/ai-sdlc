@@ -52,6 +52,8 @@ edits:
 |---|---|
 | `merge.rulesetID is a placeholder` | Leave it: the first install prints the real ID and stops; set it and rerun. |
 | `merge.required names the check(s) ...` | Compare with the checks a pull request shows. A matrix job reports one check per combination (`build (17)`, `Node.js 22`); the proposal requires every combination of the chosen job, so keep only those your branch rules require. Override with `--check`. |
+| `WARNING: the check names of the CI job ... cannot be derived exactly` | The job's checks could not be named for sure: a computed or `include`/`exclude` matrix, an unquoted matrix value GitHub renders differently (`1.20` is reported as `1.2`), a name with an expression or with combinations that share one name, a reusable workflow (reported as `<caller> / <called job>`), or a name with control characters or over 128 bytes. The job id stands in as a placeholder: replace it with the exact names a pull request shows. |
+| `... do not report on every pull request into main` | That workflow has a `paths` filter or a `branches` filter without `main`, so its check would block pull requests it never runs on; it is not required. |
 | `<job> (<workflow>) runs: ...` | The commands of the required job. Make `verification.command` run the same tests (next section). |
 | `CI sets up java 17; the proposed image provides JDK 25` | Replace `verification.image` with an image pinned by digest that has the CI version, when the difference matters to the tests. |
 | `WARNING: the checkout is on branch "master"` | Rename the default branch to `main`. |
@@ -220,7 +222,12 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
   a custom image.
 - JUnit is proposed for Maven, Gradle and Vitest. Jest (jest-junit), Mocha,
   `node --test`, Go and unittest need a reporter you configure.
-- The workflow scan reads plain job definitions: reusable workflows,
-  computed matrices and `include`/`exclude` are flagged, not expanded.
+- The workflow scan reads plain job definitions with an indentation scan.
+  Reusable workflows (job-level `uses:`, whose checks GitHub reports as
+  `<caller> / <called job>`), computed matrices, `include`/`exclude`,
+  matrix values GitHub renders differently and expressions in job names are
+  flagged with the job id as a placeholder, not expanded. The test job is
+  recognized by its `run:` steps; a job that tests only through an action
+  (`uses:` steps) is chosen by its name.
 - At most 512 test cases per report, a 600-second command timeout, a 1 GiB
   workspace for the tree and build output, and the publication limits above.
