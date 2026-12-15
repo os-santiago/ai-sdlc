@@ -154,7 +154,9 @@ func TestSecretsStraddlingTheCutAreDropped(t *testing.T) {
 	tokens := map[string]string{
 		"github": "ghp_" + strings.Repeat("A1b2C3d4", 5),
 		"aws":    "AKIA" + "IOSFODNN7EXAMPLQ",
-		"jwt":    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+		// Synthetic JWT, built from parts so the repository's secret
+		// scanner does not match the source.
+		"jwt": strings.Join([]string{"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"}, "."),
 	}
 	for name, token := range tokens {
 		// The whole token must be one the scanner recognizes.
