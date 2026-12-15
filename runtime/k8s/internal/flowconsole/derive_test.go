@@ -1,7 +1,9 @@
 package flowconsole
 
 import (
+	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -413,6 +415,77 @@ func TestRequiredCheckFailedStopsAtMerged(t *testing.T) {
 	// The bar reads "stopped at merged: required-check-failed".
 	if m := milestoneOf(t, f, MilestoneMerged); m.State != MilestoneFailed || m.Diagnostic != "required-check-failed" || f.Progress.StoppedAt != MilestoneMerged || f.Progress.Cause != "required-check-failed" {
 		t.Fatal("merged milestone", m, f.Progress, bar(f))
+	}
+}
+
+// Issue #1299: a merge request inserted already failed with
+// required-check-failed was never queued, so the merge stage emits no
+// queued event for it, only the failed verdict.
+func TestRequiredCheckFailedMergeEmitsNoQueuedEvent(t *testing.T) {
+	base := time.Date(2026, 12, 15, 13, 41, 19, 0, time.UTC)
+	link := store.FlowLink{WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Repository: "example/app"}
+	j := store.FlowJournal{
+		ObservedAt: base.Add(time.Hour),
+		Merges: []store.FlowVerdict{
+			{ID: "merge-refused", FlowLink: link, State: "failed", Reason: "required-check-failed", CreatedAt: base, ExpiresAt: base.Add(25 * time.Second)},
+			// A request that was queued and then failed keeps its queued
+			// interval.
+			{ID: "merge-expired", FlowLink: link, State: "failed", Reason: "expired", CreatedAt: base, ExpiresAt: base.Add(25 * time.Second)},
+		},
+	}
+	var refused, expired []string
+	for _, e := range Derive(j, DeriveOptions{}) {
+		if e.Stage != "merge" {
+			continue
+		}
+		step := e.Step + "/" + e.Kind
+		if e.ID == flowevent.NewID("merge", e.Kind, e.Step, "merge-refused") {
+			refused = append(refused, step)
+		} else {
+			expired = append(expired, step)
+		}
+	}
+	if !slices.Equal(refused, []string{"verdict/" + flowevent.KindFailed}) {
+		t.Fatal("refused merge events", refused)
+	}
+	if !slices.Contains(expired, "queued/"+flowevent.KindWaiting) {
+		t.Fatal("expired merge events", expired)
+	}
+}
+
+// Issue #1299: the release manager's refusal and the merge request's
+// creation share one timestamp. Whatever the event ids (the tie-break of
+// equal times), the flow stops at merged: required-check-failed instead of
+// showing the merge as in progress.
+func TestRequiredCheckFailedStopsAtMergedWithEqualTimestamps(t *testing.T) {
+	base := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b"
+	link := store.FlowLink{WorkItem: item, Attempt: 1, Repository: "example/app"}
+	at := base.Add(41*time.Minute + 19*time.Second)
+	for i := range 32 {
+		id := fmt.Sprintf("merge-%d", i)
+		j := store.FlowJournal{
+			ObservedAt: base.Add(time.Hour),
+			WorkItems:  []store.FlowWorkItem{{UUID: item, Repository: "example/app", Issues: []int{82}, Status: "running", CreatedAt: base, UpdatedAt: base}},
+			Merges:     []store.FlowVerdict{{ID: id, FlowLink: link, State: "failed", Reason: "required-check-failed", CreatedAt: at, ExpiresAt: at.Add(25 * time.Second)}},
+		}
+		events := Derive(j, DeriveOptions{})
+		var verdict *flowevent.Event
+		for k, e := range events {
+			if e.Stage == "merge" && e.Step == "verdict" {
+				verdict = &events[k]
+			}
+		}
+		if verdict == nil || !verdict.Time.Equal(at) {
+			t.Fatal(id, "verdict not at the request's creation", verdict)
+		}
+		f := flowWith(t, events, false)
+		if f.Outcome != OutcomeFailed || f.Category != "merge-refused" || f.Cause != "required-check-failed" {
+			t.Fatal(id, "outcome", f.Outcome, f.Category, f.Cause, bar(f))
+		}
+		if m := milestoneOf(t, f, MilestoneMerged); m.State != MilestoneFailed || m.Diagnostic != "required-check-failed" || f.Progress.StoppedAt != MilestoneMerged || f.Progress.Cause != "required-check-failed" {
+			t.Fatal(id, "merged milestone", m, f.Progress, bar(f))
+		}
 	}
 }
 

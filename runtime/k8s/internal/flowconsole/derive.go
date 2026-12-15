@@ -661,7 +661,15 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 		if c := calls[r.ID]; len(c) > 0 && c[0].CreatedAt != nil && (first == nil || c[0].CreatedAt.Before(*first)) {
 			first = c[0].CreatedAt
 		}
-		d.wait(l, stage, r.CreatedAt, first, r.State == "queued", key)
+		// A merge request stopped by a failed required check
+		// (store.MergeJournal.RefuseMerge, issue #964) is inserted already
+		// failed in one transaction: it was never queued, so it has no
+		// queued interval. Emitting one would date it at the verdict's own
+		// time, and a queued event that sorts after the terminal verdict
+		// reopens the flow as in progress (issue #1299).
+		if stage != "merge" || r.State != "failed" || r.Reason != store.MergeRequiredCheckFailed {
+			d.wait(l, stage, r.CreatedAt, first, r.State == "queued", key)
+		}
 		start := r.CreatedAt
 		if first != nil {
 			start = *first
