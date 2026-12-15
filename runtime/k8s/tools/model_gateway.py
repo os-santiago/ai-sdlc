@@ -105,7 +105,8 @@ BUSY_WAIT_SECONDS = (2, 5)
 
 def log_call(outcome, started, seconds, reason=None, prompt=None, completion=None, estimated=None, recounted=0,
              degenerate_retries=0, withheld=0, rewrite_retries=0, rewrite_passed=0, copy_retries=0, copy_passed=0,
-             delete_retries=0, delete_passed=0, retried_reason=None, request_bytes=None, compacted=0, size_retries=0):
+             delete_retries=0, delete_passed=0, retried_reason=None, request_bytes=None, compacted=0, size_retries=0,
+             upstream_status=None, retried_status=None):
     """One bounded event per completion: outcome, duration, the call budget,
     token counts, how many edit_file patches had their hunk counts repaired,
     when the degenerate-output guard fired, how many retries it spent
@@ -117,7 +118,11 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
     narrows the tools, how many tool definitions the model did not see
     (``toolsWithheld``). A call attempted once more after a transient upstream
     failure records ``"retried": 1`` and the first attempt's bounded class
-    (``retriedReason``). Never request or response content, tool names or paths.
+    (``retriedReason``) and, when it was an upstream HTTP status, that status
+    (``retriedStatus``); a failed call answered by the upstream with an HTTP
+    error records the status (``upstreamStatus``: 401, 403, 429, ...), so an
+    operator can tell a refused credential from a rate limit. Never request or
+    response content, tool names or paths.
     Logging never changes the response: a failed write is ignored."""
     event = {"event": "model-call", "outcome": outcome, "seconds": round(time.monotonic() - started, 1), "budgetSeconds": seconds}
     if reason is not None:
@@ -138,6 +143,10 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
         event["toolsWithheld"] = withheld
     if retried_reason in TRANSIENT_CLASSES:
         event["retried"], event["retriedReason"] = 1, retried_reason
+        if type(retried_status) is int and 100 <= retried_status <= 599:
+            event["retriedStatus"] = retried_status
+    if outcome == "failed" and type(upstream_status) is int and 100 <= upstream_status <= 599:
+        event["upstreamStatus"] = upstream_status
     if type(request_bytes) is int and 0 < request_bytes <= 64 * 1024 * 1024:
         event["requestBytes"] = request_bytes
     if type(compacted) is int and 0 < compacted <= 256:
@@ -260,7 +269,8 @@ class GatewayHandler(Handler):
                      rewrite_retries=_retries(first, error, "rewrite_retries"),
                      copy_retries=_retries(first, error, "copy_retries"),
                      delete_retries=_retries(first, error, "delete_retries"), retried_reason=retried_reason,
-                     **_sizes(first, error))
+                     upstream_status=getattr(error, "upstream_status", None),
+                     retried_status=getattr(first, "upstream_status", None), **_sizes(first, error))
             raise
         log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens, estimated=completion.estimated,
                  recounted=getattr(completion, "edit_patches_recounted", 0),
@@ -271,7 +281,7 @@ class GatewayHandler(Handler):
                  copy_passed=getattr(completion, "copy_passed", 0),
                  delete_retries=_retries(first, completion, "delete_retries"),
                  delete_passed=getattr(completion, "delete_passed", 0), retried_reason=retried_reason,
-                 **_sizes(first, completion))
+                 retried_status=getattr(first, "upstream_status", None), **_sizes(first, completion))
         return completion.message
 
     def retry_seconds(self, error, started, seconds):

@@ -505,6 +505,27 @@ class ConfigTests(Base):
         for word in ('token":', 'password', 'bearer', 'apikey'):
             self.assertNotIn(word, text)
 
+    def test_up_requires_the_team_model_endpoint_for_a_generating_profile(self):
+        def without_model(**install):
+            path = self.write(install=install)
+            config = json.loads(path.read_text())
+            for key in ('modelUpstream', 'modelCredentialFile'):
+                config['install'].pop(key)
+            path.write_text(json.dumps(config))
+            return path
+        for profile in ('candidate', 'verification'):
+            with self.subTest(profile=profile):
+                path = without_model(profile=profile)
+                with self.assertRaisesRegex(ValueError, r'install\.profile %s generates code with a model: set '
+                                            r'install\.modelUpstream.*bring-your-own-model\.md' % profile):
+                    up.load(path)
+                # down and status need no model.
+                for action in ('down', 'status'):
+                    self.assertNotIn('modelUpstream', up.load(path, action)['install'])
+        # The development Codex login still satisfies it.
+        self.assertIn('codexAuthFile', up.load(without_model(codexAuthFile='auth.json'))['install'])
+        self.assertEqual(up.require_model({'install': {'profile': 'shadow'}}), None)
+
     def test_schema_and_loader_agree_on_the_fields(self):
         schema = json.loads(up.SCHEMA.read_text())
         self.assertEqual(set(schema['properties']['install']['properties']), up.INSTALL_FIELDS)
@@ -630,6 +651,21 @@ class ConfigTests(Base):
         self.assertIn('--model-upstream', plan)
         self.assertEqual(up.installer_args(config, 'status')[0], 'status')
         self.assertNotIn('--profile', up.installer_args(config, 'status'))
+
+    def test_a_token_rotation_is_an_up_flag_never_a_configuration_field(self):
+        config = up.load(self.write())
+        self.assertNotIn('--refresh-model-credential', up.installer_args(config, 'local'))
+        rotated = dict(config, refreshModelCredential=True)
+        self.assertIn('--refresh-model-credential', up.installer_args(rotated, 'local'))
+        self.assertNotIn('--refresh-model-credential', up.installer_args(rotated, 'plan'))
+        with self.assertRaisesRegex(ValueError, 'applies to up only'):
+            up.main(['status', '--config', str(self.write()), '--refresh-model-credential'], runner=None, installer=None)
+        path = self.write()
+        document = json.loads(path.read_text())
+        document['install'].pop('modelCredentialFile')
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ValueError, 'needs install.modelCredentialFile'):
+            up.main(['up', '--config', str(path), '--refresh-model-credential', '--plan'], runner=None, installer=None)
 
     def test_installer_parser_accepts_every_derived_flag(self):
         # Parse only: every flag exists in ./install.sh (the parser exits on an unknown flag).

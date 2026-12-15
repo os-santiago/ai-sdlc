@@ -29,6 +29,10 @@ Start here:
 - [Runtime upgrades and installation details](operations/runtime-upgrades.md).
 - [Quickstart timed run](operations/quickstart-timed-run.md): the A14
   checklist for timing the quickstart on a clean machine (not yet run).
+- [Bring your own model endpoint](operations/bring-your-own-model.md): the
+  required model step. What a team's endpoint must offer (OpenAI-compatible,
+  HTTPS on 443 with a public certificate, bearer token), supported providers,
+  credential rotation, egress, size and time limits, and troubleshooting.
 - [Expose the local model service to a remote cluster](operations/remote-model-bridge.md):
   publish the agent-CLI model service on a public HTTPS name for a remote
   (OpenShift) cluster, with router, firewall, CGNAT, rotation and teardown steps.

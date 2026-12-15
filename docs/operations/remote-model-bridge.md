@@ -1,6 +1,8 @@
 # Expose the local model service to a remote cluster
 
 Development and evaluation only (issue #1142, OpenShift beta epic #1141).
+Teams adopting ai-sdlc connect their own endpoint instead:
+[Bring your own model endpoint](bring-your-own-model.md).
 
 The [local model service](../../tools/local_model_service/README.md) serves an
 OpenAI-compatible API on your workstation and answers each call with a local

@@ -54,6 +54,15 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             presets.build_upstream('local-bridge', seconds=20)
 
+    def test_a_declared_upstream_request_limit_is_recorded_only_when_given(self):
+        url = 'https://models.example.com/v1/chat/completions'
+        self.assertNotIn('maxRequestBytes', presets.build_upstream('openai-compatible', url=url, model='m'))
+        limited = presets.build_upstream('openai-compatible', url=url, model='m', maxRequestBytes=65536)
+        self.assertEqual(limited['maxRequestBytes'], 65536)
+        for bad in (1024, 32 * 1024 * 1024, '65536'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'maxRequestBytes'):
+                presets.build_upstream('openai-compatible', url=url, model='m', maxRequestBytes=bad)
+
     def test_refused_endpoints(self):
         for url in ('http://models.example.com:80/v1/chat/completions',  # plain HTTP to a DNS name
                     'http://8.8.8.8:80/v1/chat/completions',             # public address
@@ -289,6 +298,16 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertNotIn(KEY, output)
             self.assertEqual(Path(directory, 'model-credential').read_text(), KEY + '\n')
+
+    def test_max_request_bytes_reaches_the_document_the_installer_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, output = self.run_main(['openai-compatible', '--url', 'https://models.team.example/v1/chat/completions',
+                                          '--model', 'team-model', '--max-request-bytes', '65536', '--output-dir',
+                                          directory], {'OPENAI_API_KEY': KEY})
+            self.assertEqual(code, 0)
+            self.assertNotIn(KEY, output)
+            gateway = installer_accepts(Path(directory, 'model-upstream.json'), credential=True)['modelGateway']
+            self.assertEqual(gateway['upstream']['maxRequestBytes'], 65536)
 
     def test_unattended_anthropic_without_a_key_fails(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):

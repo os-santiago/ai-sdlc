@@ -48,6 +48,11 @@ enters the cluster.
 
 ## Choosing the model service at installation
 
+For a team connecting its own endpoint, start with
+[Bring your own model endpoint](bring-your-own-model.md): requirements,
+providers, credentials, egress and troubleshooting in one place. This section
+holds the details.
+
 A local candidate or verification installation can select an OpenAI-compatible
 model service directly:
 
@@ -988,7 +993,19 @@ the allowlist (absent otherwise).
 A call attempted once more after a transient upstream failure carries
 `"retried": 1` and `"retriedReason"`, on success and on failure (see
 [Transient upstream failures](#transient-upstream-failures)); both are absent
-otherwise.
+otherwise. When the first attempt was answered with an HTTP error, the event
+also carries its status as `"retriedStatus"` (for example 429 or 503).
+
+A failed call whose last attempt the upstream answered with an HTTP error
+carries that status as `"upstreamStatus"` (for example 401 for a refused
+credential, 403 for a key without access to the model, 404 for an unknown
+model, 429 for a rate limit). `reason` stays `backend`, so the status is what
+separates a credential problem from a busy provider:
+
+```json
+{"event": "model-call", "outcome": "failed", "seconds": 0.1, "budgetSeconds": 300, "reason": "backend", "requestBytes": 4543, "upstreamStatus": 401}
+{"event": "model-call", "outcome": "ok", "seconds": 2.3, "budgetSeconds": 300, "promptTokens": 1135, "completionTokens": 8, "estimated": false, "retried": 1, "retriedReason": "backend", "retriedStatus": 429, "requestBytes": 4543}
+```
 
 Every call that sent an upstream body carries its size in `"requestBytes"`.
 `"toolResultsCompacted": N` is present when that body had earlier tool

@@ -1318,7 +1318,9 @@ def _main(argv, stack):
         raise ValueError('--profile shadow/candidate/verification is valid only with plan or local')
     if ((args.codex_auth_file is not None or args.refresh_model_credential or args.model_credential_file is not None)
             and (args.command != 'local' or args.profile not in ('candidate', 'verification'))):
-        raise ValueError('Model credentials are only accepted by an explicit local candidate installation')
+        raise ValueError('Model credentials (--codex-auth-file, --model-credential-file, --refresh-model-credential) '
+                         'are accepted only by local with the candidate or verification profile; plan reads no '
+                         'credential and sends no model request, so leave the file out of plan')
     if args.model_credential_file is not None and (args.model_upstream is None or args.configure_prepared):
         raise ValueError('--model-credential-file requires --model-upstream (not a prepared configuration)')
     if args.bridge_config is not None and (args.model_upstream is None or args.command != 'local'

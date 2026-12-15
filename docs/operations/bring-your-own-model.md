@@ -1,0 +1,273 @@
+# Bring your own model endpoint
+
+Every candidate or verification installation calls a model to generate and
+review code. Your team provides that model as an HTTPS endpoint that it
+operates and pays for. This guide covers what the endpoint must offer, how to
+connect it, how to check it, and what each failure means. On OpenShift it is a
+required step: `./install.sh openshift up` refuses a candidate or verification
+configuration without `install.modelUpstream`, before it changes anything in
+the cluster.
+
+> **The maintainer's remote model bridge is not the enterprise path.** The
+> [remote model bridge kit](remote-model-bridge.md) (DuckDNS, Caddy on the
+> maintainer's workstation, an agent CLI behind an OpenAI-compatible service)
+> and the `modelBridge` block of the OpenShift configuration exist for
+> development and demos. Do not depend on them. Point the installation at a
+> model endpoint that your organization runs or buys.
+
+## What you provide
+
+| Item | Requirement |
+|---|---|
+| API | OpenAI **Chat Completions**: `POST /v1/chat/completions` with streaming (`stream: true`, server-sent events) and `stream_options.include_usage`, OpenAI **tool calling** (`tools` in, `tool_calls` out), `max_tokens`, `temperature` and `tool_choice`. Token `usage` in the answer is recommended; without it, the counts are estimated. |
+| Endpoint URL | `https://HOST/v1/chat/completions`. `HOST` is one lowercase, fully qualified DNS name; the port is 443 only (`:443` may be written). There is no path prefix, query, fragment or user info. The other accepted form is `http://PRIVATE-ADDRESS:PORT/v1/chat/completions`, with a literal RFC 1918 or ULA address (see [Private HTTP](#private-http-endpoints)). |
+| Certificate | Valid for `HOST` and issued by a public CA in the gateway image's system trust store. A private or self-signed CA is not supported. Redirects are refused, and proxy variables are ignored. |
+| Authentication | `Authorization: Bearer <token>`, or none. The token is one line of printable ASCII, without spaces, up to 4096 bytes. Other header styles (`api-key`, `x-api-key`) need a proxy. |
+| Model name | The `model` value your endpoint expects: 1 to 128 characters from letters, digits and `. _ : / -`. |
+| Speed | The startup benchmark must derive a per-call timeout within `seconds` (default 300) for 16,384 prompt tokens plus 4,096 answer tokens (8,192 with `--generation-answer-tokens 8192`). With the defaults, that takes roughly 25 output tokens per second or more ([Startup benchmark](model-gateway-adapters.md#startup-benchmark)). |
+| Request size | Bodies of up to 144 KiB (147,456 bytes). If a proxy in front accepts less, declare its limit as `maxRequestBytes` (at least 32 KiB). See [Size and time limits](#size-and-time-limits). |
+| Concurrency | Each model gateway sends one call at a time. The installation has a generator gateway in each worker pod and a review gateway in the verifier. Size the provider's rate limits and concurrency for that many parallel calls. |
+| Reachability | The endpoint is reachable from the cluster's pods on TCP 443. To pass the preflight probe, it is also reachable from the host that runs the installer (see [Network](#network-egress-and-allowlists)). |
+
+## Supported providers
+
+The installer configures the gateway's `openai` adapter, so it accepts any
+service that meets the table above. The gateway also has a native
+`anthropic` (Messages API) adapter, but the installer does not select it. The
+`anthropic` preset uses Anthropic's OpenAI-compatible endpoint instead.
+
+| Provider | How |
+|---|---|
+| Any OpenAI-compatible service on HTTPS (LiteLLM, a vendor API, your own gateway) | Direct. The service must serve `/v1/chat/completions` at the root of its host. |
+| vLLM | Direct, behind HTTPS with a public certificate. Start it with tool calling on (`--enable-auto-tool-choice --tool-call-parser <parser for your model>`) and `--api-key` for bearer authentication. For models that emit a reasoning trace, set `directAnswers: true`. |
+| OpenShift AI / KServe (vLLM runtime) | Through a Route whose certificate is publicly trusted. With token authentication, the bearer is a token the InferenceService accepts, for example a ServiceAccount token. An in-cluster Service is **not supported yet** ([#1305](https://github.com/os-santiago/ai-sdlc/issues/1305)); see [example (b)](#b-openshift-ai-or-vllm-in-the-cluster). |
+| OpenAI | Direct: `https://api.openai.com/v1/chat/completions`. Use a model that accepts `max_tokens`. Models that require `max_completion_tokens` instead fail with HTTP 400 ([#1306](https://github.com/os-santiago/ai-sdlc/issues/1306)). |
+| Anthropic | Direct, with the preset: `./install.sh model-upstream anthropic` (`https://api.anthropic.com/v1/chat/completions`). |
+| Azure OpenAI | Through an OpenAI-compatible proxy such as LiteLLM. Azure's paths (`/openai/deployments/...?api-version=...`, `/openai/v1/...`) and its `api-key` header do not match the fixed endpoint. |
+| Google Gemini or Vertex AI | Through an OpenAI-compatible proxy. Their OpenAI-compatible paths differ (`/v1beta/openai/...`, `.../endpoints/openapi/...`), and Vertex AI uses short-lived OAuth tokens, which the proxy holds and refreshes. |
+| Ollama, llama.cpp, LM Studio | Direct, behind HTTPS with a public certificate, or as a [private HTTP endpoint](#private-http-endpoints). |
+
+## (a) Any OpenAI-compatible endpoint
+
+1. Generate the endpoint document and the token file. The key comes from an
+   environment variable, a file (`--key-file`) or a prompt that does not
+   echo. It is never printed or placed on a command line:
+
+   ```bash
+   read -rs OPENAI_API_KEY && export OPENAI_API_KEY   # or --key-file /secure/path
+   ./install.sh model-upstream openai-compatible \
+     --url https://models.example.com/v1/chat/completions --model team-model \
+     --output-dir ~/ai-sdlc-model            # add --max-request-bytes N for a proxy below 144 KiB
+   unset OPENAI_API_KEY
+   ```
+
+   This writes `model-upstream.json` (mode 0644) and `model-credential` (mode
+   0600). You can also write the document yourself:
+
+   ```json
+   {"adapter": "openai", "url": "https://models.example.com/v1/chat/completions", "model": "team-model",
+    "cidr": "", "port": 443, "seconds": 300, "directAnswers": false,
+    "callSeconds": 330, "reviewCallSeconds": 170, "credentialSecret": ""}
+   ```
+
+   `adapter` is always `openai`. `cidr` stays empty for a name that
+   resolves to a public address. `credentialSecret` stays empty: the
+   credential file sets it.
+
+2. Name both files in the OpenShift configuration. Paths are relative to the
+   configuration file:
+
+   ```json
+   "install": {"profile": "verification", "modelUpstream": "model/model-upstream.json",
+               "modelCredentialFile": "model/model-credential", "...": "..."}
+   ```
+
+   On kind or with `./install.sh local`, pass `--model-upstream FILE
+   --model-credential-file FILE` instead.
+
+3. Check, then install:
+
+   ```bash
+   ./install.sh plan --platform openshift --kubeconfig KUBECONFIG --context CONTEXT --repository OWNER/REPO \
+     --profile verification --model-upstream model/model-upstream.json   # validates the document, sends nothing
+   ./install.sh openshift up --config ocp.json
+   ```
+
+   `openshift up` runs the same validation before it changes anything in the
+   cluster. `openshift up --plan` only lists the steps and does not read the
+   document.
+
+## (b) OpenShift AI or vLLM in the cluster
+
+**Limitation.** The installer cannot target a cluster-internal Service
+directly today:
+
+- A Service DNS name over plain HTTP is refused, because nothing would
+  authenticate the host that DNS returns.
+- HTTPS to a Service fails TLS, because the OpenShift service CA is a
+  private CA.
+- A literal ClusterIP passes validation, but the egress NetworkPolicy would
+  name the ClusterIP. Kubernetes leaves policy matching of Service addresses
+  undefined, so expect the call to be dropped. This form is untested, and the
+  address changes whenever the Service is recreated.
+
+[#1305](https://github.com/os-santiago/ai-sdlc/issues/1305) tracks an
+in-cluster form (a Service reference, a selector-based egress rule and service
+CA trust).
+
+What works today is exposing the model through a Route with a publicly
+trusted certificate, for example when the cluster's ingress certificate comes
+from a public CA:
+
+```json
+{"adapter": "openai", "url": "https://team-model-models.apps.cluster.example.com/v1/chat/completions",
+ "model": "team-model", "cidr": "", "port": 443, "seconds": 300, "directAnswers": true,
+ "callSeconds": 330, "reviewCallSeconds": 170, "credentialSecret": ""}
+```
+
+- If the Route's name resolves to a **private** address from the pods (an
+  internal ingress load balancer), put that one address in `cidr`, for
+  example `"cidr": "10.0.12.34/32"`. Only one address is accepted.
+- With token authentication on the InferenceService, put the accepted token in
+  the credential file. A token with an expiry must be
+  [rotated](#rotate-the-token) before it expires.
+- If the installer host cannot resolve or reach the Route, add
+  `"skipModelProbe": true`. The gateways' startup benchmark still checks the
+  endpoint from inside the cluster.
+
+## Credentials
+
+- The token lives only in a file you own: `--model-credential-file` or
+  `install.modelCredentialFile`. Never put it on a command line, in the
+  endpoint document, or in the OpenShift configuration. The document refuses
+  unknown fields such as `apiKey`, and says so.
+- The installer reads the file and stores the token in the installer-owned
+  Opaque Secret `ai-sdlc-model-upstream-credential` (key `credential`) in
+  `ai-sdlc-runtime`. It sends the value to the API server on standard input,
+  and the Secret is mounted only into the gateway containers. The token is
+  never printed or logged. Error messages redact token-like words, including
+  a provider's echo of a rejected key.
+- `./install.sh plan` takes no credential and refuses
+  `--model-credential-file`.
+- A later run with a **different** file is refused until you ask for a
+  rotation.
+
+### Rotate the token
+
+1. Issue a new key at the provider. Keep the old one valid if the provider
+   allows two at once.
+2. Write the new key to the file the configuration names, with mode 0600.
+3. Replace the Secret and roll the gateways:
+
+   ```bash
+   ./install.sh openshift up --config ocp.json --refresh-model-credential
+   # without openshift up: ./install.sh local ... --model-credential-file NEW --refresh-model-credential
+   ```
+
+4. Revoke the old key. Calls that still use it fail with 401 until the
+   gateways have rolled.
+
+## Network: egress and allowlists
+
+- **From the cluster.** Only the worker and verifier pods, which run the
+  gateways, reach the model. For an HTTPS endpoint with `cidr` empty, they use
+  the chart's existing rule: TCP 443 to any **public** address. Private,
+  loopback, link-local and CGNAT ranges are excluded. A name that resolves to
+  a private address needs that one address in `cidr` (on 443). Names are
+  resolved through cluster DNS. The chart does not filter by name: to limit
+  egress to your endpoint's name, use your cluster's own controls, such as an
+  OpenShift `EgressFirewall` on `ai-sdlc-runtime`.
+- **At your endpoint.** If it admits callers by source address, allow the
+  cluster's egress addresses: the nodes' public egress, or your EgressIP or
+  NAT gateway. While `./install.sh local` or `openshift up` runs, also allow
+  the installer host, which sends the probe, or set `skipModelProbe`. The
+  `modelBridge` block automates such an allowlist only for the maintainer's
+  local Caddy kit. It does not apply to your endpoint.
+
+### Private HTTP endpoints
+
+A model on a private network outside the cluster, such as a GPU host in the
+same VPC, can use
+`http://10.0.5.20:8000/v1/chat/completions` with `"cidr": "10.0.5.20/32",
+"port": 8000`. The chart then opens exactly that address and port. Plain HTTP
+encrypts neither the token nor the prompts, so use it only on an isolated
+network.
+
+## Size and time limits
+
+| Limit | Value | Behaviour |
+|---|---|---|
+| Request from the generator or reviewer | 128 KiB | Larger requests are refused with 400 before any upstream call. The mailbox compacts older tool results to stay under it. |
+| Body sent upstream | 144 KiB, or `maxRequestBytes` when lower (32 KiB to 16 MiB; values above 144 KiB have no effect) | Older tool results are compacted to fit, and the newest stays verbatim. An upstream 413, or a 400 that names a size bound, is retried once at three quarters of the size. If it still does not fit, the gateway answers `upstream-request-too-large`. |
+| Answer | 256 KiB per completion | Larger answers fail as `oversized`. |
+| `seconds` | 30 to 570 (default 300) | The ceiling of one upstream call. The benchmark derives the timeout actually used. |
+| `callSeconds` | max(60, `seconds` + 20) to 600 (default 330) | The generator's window per call. |
+| `reviewCallSeconds` | 60 to 180 (default 170) | The reviewer's window per call. |
+| Transient failures | One retry inside the same call | Applies to 429 (after a `Retry-After` of up to 30 s), 502, 503, 504, 529 and dropped connections. 400, 401, 403 and 404 are never retried. |
+
+## Verify
+
+1. **Offline.** `./install.sh plan --model-upstream model-upstream.json ...`
+   validates the document and reports what `local` will probe:
+
+   ```json
+   "modelUpstream": {"url": "https://models.example.com/v1/chat/completions", "model": "team-model",
+                     "probe": "before-chart", "seconds": 30, "credential": "model-credential-file"}
+   ```
+
+2. **Preflight probe.** Before it changes the installation, `./install.sh
+   local` sends one minimal completion request from the installer host, with
+   your token, and prints the result on standard error. `openshift up` runs
+   it at its installer step, after the operators and the sandbox:
+
+   ```json
+   {"modelUpstreamProbe": {"url": "https://models.example.com/v1/chat/completions", "model": "team-model",
+                           "result": "reachable", "httpStatus": 200, "seconds": 0.4}}
+   ```
+
+   A failure stops the installation with the class, the status, the
+   provider's own message (redacted) and the likely cause, for example:
+
+   ```text
+   Installation failed: Model upstream unavailable (model-upstream-unavailable): http-status: HTTP 401:
+   Incorrect API key provided: [redacted]; likely cause: the upstream refused the credential: pass
+   --model-credential-file with one bearer token the endpoint accepts as "Authorization: Bearer <token>"
+   (docs/operations/bring-your-own-model.md#troubleshooting); ...
+   ```
+
+3. **Gateways ready.** Each gateway benchmarks the model before it reports
+   ready and logs the measured profile:
+   `oc logs -n ai-sdlc-runtime deploy/ai-sdlc-worker -c model-gateway`
+   shows `{"event": "model-benchmark", "profile": {"toolCall": true,
+   "timeoutSeconds": ...}}`. `./install.sh doctor` reports the
+   `model-upstream` check.
+
+The probe sends a non-streaming request without tools. An endpoint that
+passes it can still fail the benchmark if it cannot stream or call tools
+([#1306](https://github.com/os-santiago/ai-sdlc/issues/1306)).
+
+## Troubleshooting
+
+Where each failure shows up: in the **probe** (installer output), in the
+**benchmark** (the gateway's termination message, `model-upstream-unavailable:
+model unavailable (upstream HTTP 401) after 5 startup benchmark attempts`), or
+in a **call** (the gateway's `model-call` event, `reason` and
+`upstreamStatus`).
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| 401 | No token, a wrong token, or a header style other than Bearer | Check the credential file; rotate with `--refresh-model-credential`. For `api-key` or `x-api-key` providers, put an OpenAI-compatible proxy in front. |
+| 403 | The key is valid but has no access to this model or project, or a source-address allowlist rejects the cluster | Grant model access; allow the cluster's and the installer host's egress addresses. |
+| 404 | Wrong `model` name, or the service does not serve `/v1/chat/completions` at the root of its host | Fix `model`; use a proxy for providers with other paths. |
+| 400 | The request shape is refused, for example `max_tokens`, `stream_options` or `tools` | Use a model and server with streaming and tool calling (vLLM: `--enable-auto-tool-choice`); see #1306. |
+| 413 | A proxy limits request bodies below 144 KiB | Raise the proxy's limit, or declare it as `maxRequestBytes`. Calls then compact older tool results, and only a request that still does not fit fails as `upstream-request-too-large`. |
+| 429 | Rate limit or quota | Raise the quota or concurrency for the number of gateways. A `Retry-After` of up to 30 s is retried once. |
+| `timeout` (probe) or `deadline` (call) | The endpoint is unreachable, overloaded or too slow for the window | Check the address and firewalls. Raise `seconds` and `callSeconds` within their bounds, or use a faster model. |
+| `model-benchmark-failed: model too slow ...` | The derived timeout exceeds `seconds` | Use a faster model, or raise `seconds` (up to 570). |
+| `model-benchmark-failed: model did not propose a valid tool call` | Tool calling is off or unsupported | Enable tool calling on the server or choose another model. |
+| `tls` | Certificate not valid for the name, or from a private CA | Use a certificate from a public CA. |
+| `name-resolution` | The installer host cannot resolve the name | Fix DNS, or set `skipModelProbe` when only the cluster can resolve it. |
+| `Exact reviewed model upstream document required: ...` or `... bounded settings: ...` | The document is invalid | The message names the missing, unknown or out-of-range field and its bound. |
+
+See also [model gateway adapters](model-gateway-adapters.md) for the gateway
+internals and [OpenShift](openshift.md) for the rest of the configuration.

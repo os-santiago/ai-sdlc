@@ -11,12 +11,20 @@ whole stack and one command stands it up or tears it down, so the cluster can
 be recreated whenever needed:
 
 ```bash
-cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, credential paths
+cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, model endpoint, credential paths
 ./install.sh openshift up     --config ocp.json --plan   # offline: every step, nothing read or changed
 ./install.sh openshift up     --config ocp.json          # operators, sandbox, registry check, installer
 ./install.sh openshift status --config ocp.json          # read-only per layer (modelBridge: probe pods)
 ./install.sh openshift down   --config ocp.json          # lists, then asks for the cluster name
 ```
+
+**Model endpoint (required).** The candidate and verification profiles
+generate code with a model, so `up` refuses a configuration without
+`install.modelUpstream` before it changes anything. Point it at your team's
+endpoint document, and `install.modelCredentialFile` at its token file:
+[Bring your own model endpoint](bring-your-own-model.md). To rotate the
+token, run `up --refresh-model-credential`. The remote model bridge and
+`modelBridge` below are a development convenience, not the path for teams.
 
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it
@@ -717,7 +725,8 @@ conflicting `--runtime-class` is refused. It renders the chart with
 
 The model endpoint must be reachable from the cluster's pods, either at a
 literal private address or over HTTPS on a public DNS name on 443
-([two endpoint forms](model-gateway-adapters.md#two-endpoint-forms)). On
+([two endpoint forms](model-gateway-adapters.md#two-endpoint-forms); a team's
+own endpoint: [Bring your own model endpoint](bring-your-own-model.md)). On
 OpenShift Local with user-mode networking, pods reach the host's addresses
 through the VM's network proxy, and the host sees the connection as coming
 from its own address. For a cluster on the internet that should use the

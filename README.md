@@ -41,8 +41,11 @@ issue ──► admission ──► plan ──► generation ──► behaviou
   record.
 - **Model as a service:** generation and review reach models only through
   gateway adapters (OpenAI-compatible, Anthropic Messages, or an agent CLI
-  wrapper), with a startup benchmark that sets per-call timeouts. See
-  [model gateway adapters](docs/operations/model-gateway-adapters.md).
+  wrapper), with a startup benchmark that sets per-call timeouts. Your team
+  brings its own model endpoint:
+  **[Bring your own model endpoint](docs/operations/bring-your-own-model.md)**
+  (requirements, providers, credentials, egress, limits, troubleshooting). See
+  also [model gateway adapters](docs/operations/model-gateway-adapters.md).
 
 `ai-sdlc` is the Kubernetes/OpenShift runtime and portable contract for
 bounded, evidence-driven AI-assisted software delivery. See the

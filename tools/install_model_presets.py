@@ -162,12 +162,16 @@ def _remote_endpoint(url):
 
 
 def build_upstream(preset, *, url=None, model=None, cidr=None, bridge_address=BRIDGE_ADDRESS, port=BRIDGE_PORT,
-                   credential=False, seconds=None, callSeconds=None, reviewCallSeconds=None, directAnswers=None):
+                   credential=False, seconds=None, callSeconds=None, reviewCallSeconds=None, directAnswers=None,
+                   maxRequestBytes=None):
     """The validated upstream document of one preset.
 
     credential: whether the gateways send a bearer token. It names the
     installer-owned Secret, so later runs without --model-credential-file
-    keep the installed token. Required for `anthropic`."""
+    keep the installed token. Required for `anthropic`. maxRequestBytes
+    declares the upstream's largest request body (for example a proxy in
+    front of it that accepts less than the gateways' 144 KiB); omitted when
+    None, so the document stays as before."""
     if preset not in PRESETS:
         raise ValueError('Unknown model preset; choose one of ' + ', '.join(PRESETS))
     settings = {'seconds': seconds, 'callSeconds': callSeconds, 'reviewCallSeconds': reviewCallSeconds,
@@ -197,6 +201,8 @@ def build_upstream(preset, *, url=None, model=None, cidr=None, bridge_address=BR
     document = {'adapter': 'openai', 'url': url, 'model': model, 'cidr': cidr, 'port': endpoint_port}
     document.update(_windows(preset, settings))
     document['credentialSecret'] = CREDENTIAL_SECRET if credential else ''
+    if maxRequestBytes is not None:
+        document['maxRequestBytes'] = maxRequestBytes
     return _validator()(document)
 
 
@@ -700,6 +706,9 @@ def main(argv=None):
     parser.add_argument('--seconds', type=int)
     parser.add_argument('--call-seconds', type=int)
     parser.add_argument('--review-call-seconds', type=int)
+    parser.add_argument('--max-request-bytes', type=int,
+                        help='The upstream\'s largest request body in bytes (32768-16777216), when a proxy in front '
+                        'of it accepts less than the gateways\' 144 KiB; recorded as maxRequestBytes')
     parser.add_argument('--direct-answers', action=argparse.BooleanOptionalAction, default=None,
                         help='Send chat_template_kwargs.enable_thinking=false (llama.cpp, vLLM)')
     parser.add_argument('--force', action='store_true', help='Replace existing files')
@@ -710,6 +719,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     windows = {'seconds': args.seconds, 'callSeconds': args.call_seconds,
                'reviewCallSeconds': args.review_call_seconds, 'directAnswers': args.direct_answers}
+    if args.max_request_bytes is not None:
+        windows['maxRequestBytes'] = args.max_request_bytes
     key = None
     extra_notes = None
     if args.regenerate_service_config and (args.preset != 'remote-bridge' or args.force):
