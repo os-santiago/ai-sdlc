@@ -3,7 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -315,5 +319,54 @@ func TestCIFailureGateRunsOnlyWhenEnabled(t *testing.T) {
 		if runs != c.runs {
 			t.Errorf("%s: runs=%d", name, runs)
 		}
+	}
+}
+
+// ciFailureDisabledCount reads ai_sdlc_ci_failure_repair_steps_total for
+// state="disabled" from the metrics registry (0 when absent).
+func ciFailureDisabledCount(t *testing.T) int {
+	t.Helper()
+	w := httptest.NewRecorder()
+	metrics.Default.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	m := regexp.MustCompile(`(?m)^ai_sdlc_ci_failure_repair_steps_total\{state="disabled"\} ([0-9]+)$`).FindStringSubmatch(w.Body.String())
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+// The external review gate never counts a CI-failure repair decision,
+// whatever its policy says (audit B2).
+func TestExternalReviewGateCountsNoCIFailureState(t *testing.T) {
+	before := ciFailureDisabledCount(t)
+	thread := &mergeflow.Wait{Reasons: []string{"review-threads-unresolved"}}
+	for _, cfg := range []externalreview.Config{externalreview.Default(), {}} {
+		externalReviewGate(context.Background(), thread, func() (externalreview.Config, error) { return cfg, nil }, func(context.Context, *mergeflow.Wait) {})
+	}
+	if after := ciFailureDisabledCount(t); after != before {
+		t.Fatal("external review gate counted a CI-failure state", before, after)
+	}
+}
+
+// With the policy off, ciFailureGate counts "disabled" exactly once per
+// failed-check observation and runs nothing; enabled or invalid, it counts
+// no disabled decision.
+func TestCIFailureGateCountsDisabledOncePerObservation(t *testing.T) {
+	enabled := cifailure.Default()
+	enabled.Enabled = true
+	for i := 1; i <= 3; i++ {
+		before := ciFailureDisabledCount(t)
+		ciFailureGate(context.Background(), mergeflow.Wait{PullRequest: 84}, func() (cifailure.Config, error) { return cifailure.Default(), nil },
+			func(context.Context, mergeflow.Wait) { t.Fatal("disabled step ran") })
+		if after := ciFailureDisabledCount(t); after != before+1 {
+			t.Fatal("disabled not counted once", i, before, after)
+		}
+	}
+	before := ciFailureDisabledCount(t)
+	ciFailureGate(context.Background(), mergeflow.Wait{}, func() (cifailure.Config, error) { return enabled, nil }, func(context.Context, mergeflow.Wait) {})
+	ciFailureGate(context.Background(), mergeflow.Wait{}, func() (cifailure.Config, error) { return cifailure.Config{}, errors.New("invalid") }, func(context.Context, mergeflow.Wait) {})
+	if after := ciFailureDisabledCount(t); after != before {
+		t.Fatal("enabled or invalid policy counted disabled", before, after)
 	}
 }

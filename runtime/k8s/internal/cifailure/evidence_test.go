@@ -230,3 +230,34 @@ func TestNamesBeyondTheBoundAreRefused(t *testing.T) {
 		t.Fatal("oversized names accepted", err)
 	}
 }
+
+// A token split by markup in the raw text, joined by Sanitize, and cut
+// again by the length bound is caught only on the sanitized form; it is
+// dropped whole.
+func TestTokensJoinedByMarkupRemovalAreDropped(t *testing.T) {
+	token := "ghp_" + strings.Repeat("A1b2C3d4", 5)
+	for _, c := range []struct {
+		pad  int
+		line bool
+	}{{150, true}, {590, false}} {
+		raw := strings.Repeat("x", c.pad) + " " + token[:20] + "<b></b>" + token[20:]
+		text, _ := externalreview.Sanitize(raw)
+		if failuresummary.CredentialShaped(raw) || failuresummary.CredentialShaped(strings.Join(strings.Fields(raw), " ")) || !failuresummary.CredentialShaped(text) {
+			t.Fatal("fixture does not isolate the sanitized-form check", c.pad)
+		}
+		if kept, cut := clean(raw, c.line); kept != "" || !cut {
+			t.Fatalf("pad %d kept %q", c.pad, kept)
+		}
+	}
+}
+
+// A title is cut to failuresummary.MaxMessage bytes.
+func TestTitlesAreCutToTheMessageBound(t *testing.T) {
+	kept, cut := clean("VillainResourceIT."+strings.Repeat("a", 300), true)
+	if len(kept) != failuresummary.MaxMessage || !cut || !strings.HasPrefix(kept, "VillainResourceIT.aaa") {
+		t.Fatal(len(kept), cut)
+	}
+	if kept, cut := clean(strings.Repeat("b", failuresummary.MaxMessage), true); len(kept) != failuresummary.MaxMessage || cut {
+		t.Fatal("title at the bound cut", len(kept), cut)
+	}
+}

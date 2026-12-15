@@ -634,7 +634,6 @@ func externalReviewGate(ctx context.Context, wait *mergeflow.Wait, policy func()
 		return
 	}
 	if !cfg.Enabled {
-		metrics.CIFailureRepair("disabled")
 		return
 	}
 	run(ctx, wait)
