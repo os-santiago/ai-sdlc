@@ -99,7 +99,8 @@ hand? `./install.sh sample-target --owner YOU` copies a small sample with its
 manifest, and `./install.sh first-issue` prints a ready first issue (both are
 dry runs unless `--yes`). See **[Quickstart in one command](docs/quickstart.md)**
 for the prerequisites, what each prompt means, the bootstrap's trust chain,
-troubleshooting and uninstall.
+troubleshooting and uninstall, and **[Bring your own repository](docs/bring-your-own-repository.md)**
+to prepare your repository's manifest so verification runs what its CI runs.
 
 Then label an issue in your repository and watch it become a merged pull
 request in the read-only flow console: **[TL;DR](docs/try-it.md)** (five steps)

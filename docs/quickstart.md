@@ -31,7 +31,7 @@ It is unit-tested only so far.
 | A GitHub repository you administer | `delivery`, `shadow` | No repository yet? [Create a sample target](sample-target.md) with `./install.sh sample-target --owner YOU`. The first install creates a native merge rule (ruleset), which needs admin rights. |
 | [GitHub CLI](https://cli.github.com/) logged in (`gh auth login`) as that account | `delivery` | The installation acts with this account; `gh auth status` output is discarded, never printed. |
 | A model service | `delivery` | A preset generates the upstream document and credential file: `anthropic` (API key from `ANTHROPIC_API_KEY` or a no-echo prompt), `openai-compatible` (URL and optional key), `local-bridge` (an agent CLI on this host), `remote-bridge` (that agent CLI published on a public HTTPS name, `--model-url`; [remote model bridge](operations/remote-model-bridge.md)). Or pass a reviewed upstream JSON ([model gateway adapters](operations/model-gateway-adapters.md)). |
-| A project manifest | `delivery` | Generated from the repository and stopped for your review (`--generate-manifest`, or Enter at the prompt), or a reviewed file ([project manifest](operations/project-manifest-installation.md)). `sample-target` writes one for the samples. |
+| A project manifest | `delivery` | Generated from the repository and stopped for your review (`--generate-manifest`, or Enter at the prompt), or a reviewed file ([project manifest](operations/project-manifest-installation.md), [bring your own repository](bring-your-own-repository.md)). `sample-target` writes one for the samples. |
 | Signed images for the checkout's commit | `delivery`, or any profile with `--flow-console` | Nothing to pass: by default quickstart resolves and verifies the images of the commit you checked out (a release tag's commit or a `main` commit) from the signed `containers` run. `--release TAG` (from a checkout of that release) or a reviewed `--images` lock override it; see [release images](#review-stop-and-release-images). |
 
 The `maintenance` profile needs only the first five rows: it installs the
@@ -444,7 +444,9 @@ Filing alone does nothing; the `ai-sdlc:shadow` label, added by the account
 the installation authorized, starts the delivery. Watch it in the console:
 type the issue number in the Issue filter. For your own repository, write an
 issue in the same shape ([issue format](try-it.md#issue-format)) or pass it
-with `--title` and `--body FILE`.
+with `--title` and `--body FILE`. To prepare your own repository's manifest
+so that verification runs what its CI runs, follow
+[bring your own repository](bring-your-own-repository.md).
 
 ## Troubleshooting
 

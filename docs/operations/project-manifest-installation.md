@@ -18,9 +18,19 @@ the repository (a local checkout, or a temporary shallow clone without
 
 It detects the build tool (Maven, Gradle, npm/pnpm/yarn, Python, Go), the
 modules with tests (`--module` to choose), an offline test command with a
-merged JUnit report where the build writes one, conservative test and harness
-globs, PostgreSQL sidecars for Quarkus and Spring datasources (throwaway
-credentials), and the CI job to require (`--check` to choose). The proposal
+merged JUnit report where the build writes one (Maven and Gradle reports, and
+Vitest's built-in junit reporter for an npm `test` script that is Vitest),
+conservative test and harness globs, PostgreSQL sidecars for Quarkus
+datasources and for Spring datasources set in the default profile (throwaway
+credentials), and the CI job to require (`--check` to choose). The required
+job is the pull request job whose steps run the ecosystem's tests; a matrix
+job contributes one check per combination (`build (17)`, or its name with
+`${{ matrix.* }}` expanded), and a workflow whose `pull_request` trigger has a
+`paths` filter is not required. The notes list the commands that job runs and
+its toolchain version, to compare with `verification.command` and the image,
+and warn when the checkout's branch is not `main`. The
+[bring your own repository](../bring-your-own-repository.md) guide walks
+through the review and making verification match CI. The proposal
 keeps every default (no network, required exit code, strict checks, resolved
 threads, zero human approvals). Because the manifest format refuses unknown
 fields, the **review before use** notes go to `REPO.project.json.review.md`

@@ -144,7 +144,16 @@ A test run mounts the cache read-only and never writes it:
   The tail is read-only, and new files would go to the pod-local head. In
   the measured run below nothing was written to the head (0 bytes).
 - **npm.** Use `npm ci --offline --ignore-scripts --cache <cache>`. npm
-  reads a read-only cache without writing to it.
+  reads a read-only cache without writing to it when every package of
+  `package-lock.json` has `resolved` and `integrity`. For a package without
+  them, npm resolves the version from the cached registry metadata and
+  writes the cache index, which a read-only cache refuses (`ENOTCACHED`;
+  observed with kentcdodds/cross-env, 192 such packages). Install from a
+  pod-local copy instead:
+  `mkdir -p /tmp/npm-cache && cp -R <cache>/. /tmp/npm-cache/ && npm ci --offline --ignore-scripts --cache /tmp/npm-cache`.
+  The sealed cache stays read-only; the copy counts against
+  `verification.ephemeralStorage`. `init-manifest` proposes it when the
+  lockfile needs it.
 
 ## 3. ai-sdlc verification with a sealed cache
 

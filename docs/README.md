@@ -9,6 +9,10 @@ Start here:
   `./install.sh console` and `./install.sh uninstall` reach and remove an
   installation. With prerequisites, prompts, estimated timings and
   troubleshooting.
+- [Bring your own repository](bring-your-own-repository.md): generate and
+  review a project manifest for your repository, make its verification run
+  what the required CI check runs, fill the dependency cache, and the scope
+  limits, with two measured public examples.
 - [Sample target](sample-target.md): `./install.sh sample-target` copies a
   small sample repository with its manifest and label, and
   `./install.sh first-issue` prints (or with `--yes` files) a ready first issue.
