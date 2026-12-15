@@ -211,6 +211,7 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 	MergeAttemptsExhausted()
 	CIFailureRepair("plan-ready")
 	CIFailureRepair("check build failed: see log")
+	CIFailureRepair("plan-ready-x")
 	Quarantined("merge", true)
 	Quarantined("os-santiago/saferus", false)
 	// An unknown reason is dropped, not recorded (and never folded to "other").
@@ -230,6 +231,12 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 	queue := set(append(QueueStages, Other)...)
 	w := httptest.NewRecorder()
 	Default.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	// A well-formed value outside the closed set is "other", never its own
+	// series.
+	if !regexp.MustCompile(`(?m)^ai_sdlc_ci_failure_repair_steps_total\{state="other"\} 2$`).MatchString(w.Body.String()) ||
+		strings.Contains(w.Body.String(), `state="plan-ready-x"`) {
+		t.Fatal("ci failure repair state not bounded")
+	}
 	if !regexp.MustCompile(`(?m)^ai_sdlc_merge_attempts_exhausted_total [1-9]`).MatchString(w.Body.String()) {
 		t.Fatal("merge attempt exhaustion not rendered")
 	}

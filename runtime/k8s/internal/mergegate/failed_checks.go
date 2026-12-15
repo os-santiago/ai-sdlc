@@ -38,8 +38,8 @@ type annotation struct {
 // failed for good on the expected head, for CI-failure repair
 // (docs/operations/ci-failure-repair.md): for each required check of the
 // reviewed policy whose runs the gate judges failed (requiredFailed, in
-// policy order, at most cifailure.MaxChecks), the newest failed run's
-// conclusion, its output summary and its annotations (path, start line,
+// policy order), the newest failed run's conclusion and, for the first
+// cifailure.MaxChecks, its output summary and its annotations (path, start line,
 // level, title and message; one page of at most
 // cifailure.MaxAnnotationsRead, none when the run has more). It reads only
 // documented check-run fields, never a job log, with the merge gate's
@@ -66,11 +66,18 @@ func (c *Client) FailedChecks(ctx context.Context, e Expected, p Policy) ([]cifa
 	if c.read(ctx, c.repoPath("/commits/"+e.HeadSHA+"/check-runs?filter=latest&per_page=100"), nil, &runs) != nil || runs.Total == nil || *runs.Total < 0 || *runs.Total > 100 || len(runs.Runs) != *runs.Total || runs.Runs == nil {
 		return nil, ErrGate
 	}
+	// The same shape checks() requires: unique run IDs and one app per
+	// check name.
 	names := map[string][]checkRun{}
+	ids := map[int64]bool{}
 	for _, r := range runs.Runs {
-		if r.ID <= 0 || r.Name == "" || len(r.Name) > 256 || r.HeadSHA != e.HeadSHA || r.App.ID <= 0 {
+		if r.ID <= 0 || r.Name == "" || len(r.Name) > 256 || r.HeadSHA != e.HeadSHA || r.App.ID <= 0 || ids[r.ID] {
 			return nil, ErrGate
 		}
+		if existing := names[r.Name]; len(existing) > 0 && existing[0].App.ID != r.App.ID {
+			return nil, ErrGate
+		}
+		ids[r.ID] = true
 		names[r.Name] = append(names[r.Name], r)
 	}
 	out := []cifailure.RawCheck{}
@@ -79,10 +86,14 @@ func (c *Client) FailedChecks(ctx context.Context, e Expected, p Policy) ([]cifa
 		if len(group) == 0 || group[0].App.ID != expected.AppID || !requiredFailed(group) {
 			continue
 		}
-		if len(out) == cifailure.MaxChecks {
-			break
-		}
 		newest := newestRun(group)
+		if len(out) >= cifailure.MaxChecks {
+			// Beyond the detail bound: named with its conclusion only, so
+			// the evidence reports the drop (cifailure.Build truncates it)
+			// without another read.
+			out = append(out, cifailure.RawCheck{Name: expected.Context, Conclusion: newest.Conclusion, Annotations: []cifailure.RawAnnotation{}})
+			continue
+		}
 		check, err := c.failedRun(ctx, e, expected, newest)
 		if err != nil {
 			return nil, ErrGate

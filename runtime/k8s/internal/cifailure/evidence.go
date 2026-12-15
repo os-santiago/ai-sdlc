@@ -107,14 +107,29 @@ func (e Evidence) Counts() (annotations, summaries int) {
 	return
 }
 
-// clean reduces one untrusted forge text: externalreview.Sanitize removes
-// markup and invisible characters, then a failure summary cleaner keeps a
-// bounded printable ASCII form; a text the secret scanner would rewrite is
-// dropped. cut reports a drop or a cut.
+// terminalEscape is a terminal control sequence (CSI, OSC or a two-byte
+// escape), as the verification failure summary removes it
+// (repositorytests), so "\x1b[31m" leaves nothing behind.
+var terminalEscape = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[@-Z\\\\-_])")
+
+// clean reduces one untrusted forge text: terminal escapes are removed,
+// externalreview.Sanitize removes markup and invisible characters, then a
+// failure summary cleaner keeps a bounded printable ASCII form. A line
+// (title) is rewritten rather than dropped when it holds non-ASCII text
+// (CleanTestMessage, first line, cut to failuresummary.MaxMessage). A text
+// the secret scanner would rewrite is dropped, checked on the text as
+// reported, with white space collapsed, as sanitized and as kept, so a cut
+// can neither hide a secret from the check (a token cut below the
+// scanner's threshold) nor keep part of one. A text over maxRawText is
+// dropped alone. cut reports a drop or a cut.
 func clean(raw string, line bool) (string, bool) {
 	if raw == "" {
 		return "", false
 	}
+	if len(raw) > maxRawText {
+		return "", true
+	}
+	raw = terminalEscape.ReplaceAllString(raw, "")
 	text, e := externalreview.Sanitize(raw)
 	if errors.Is(e, externalreview.ErrEmpty) {
 		return "", false
@@ -122,15 +137,22 @@ func clean(raw string, line bool) (string, bool) {
 	if e != nil {
 		return "", true
 	}
-	var kept string
-	var cut bool
-	if line {
-		kept, cut = failuresummary.CleanMessage(text)
-	} else {
-		kept, cut = failuresummary.CleanTestMessage(text)
+	kept, cut := failuresummary.CleanTestMessage(text)
+	if line && kept != "" {
+		first, _, more := strings.Cut(kept, "\n")
+		first = strings.Join(strings.Fields(first), " ")
+		if len(first) > failuresummary.MaxMessage {
+			first, cut = strings.TrimRight(first[:failuresummary.MaxMessage], " "), true
+		}
+		kept, cut = first, cut || more
 	}
-	if kept != "" && failuresummary.CredentialShaped(kept) {
-		return "", true
+	if kept == "" {
+		return "", cut
+	}
+	for _, v := range []string{raw, strings.Join(strings.Fields(raw), " "), text, strings.Join(strings.Fields(text), " "), kept} {
+		if failuresummary.CredentialShaped(v) {
+			return "", true
+		}
 	}
 	return kept, cut
 }
@@ -139,7 +161,8 @@ func clean(raw string, line bool) (string, bool) {
 // refuses an empty or malformed list (no check, a repeated or empty name,
 // a conclusion the gate does not count as failed); checks beyond MaxChecks,
 // annotations beyond MaxAnnotations, notice annotations and texts that do
-// not survive cleaning are dropped. The result fits MaxEncodedBytes.
+// not survive cleaning are dropped. The result fits MaxEncodedBytes; check
+// names that alone exceed it are refused.
 func Build(raw []RawCheck) (Evidence, error) {
 	if len(raw) == 0 || len(raw) > 16 {
 		return Evidence{}, ErrEvidence
@@ -147,8 +170,7 @@ func Build(raw []RawCheck) (Evidence, error) {
 	out := Evidence{Checks: []Check{}}
 	seen, cleaned := map[string]bool{}, map[string]bool{}
 	for _, r := range raw {
-		if r.Name == "" || len(r.Name) > maxName || seen[r.Name] || !concluded[r.Conclusion] || r.Total < len(r.Annotations) || len(r.Annotations) > MaxAnnotationsRead ||
-			len(r.Summary) > maxRawText {
+		if r.Name == "" || len(r.Name) > maxName || seen[r.Name] || !concluded[r.Conclusion] || r.Total < len(r.Annotations) || len(r.Annotations) > MaxAnnotationsRead {
 			return Evidence{}, ErrEvidence
 		}
 		seen[r.Name] = true
@@ -201,7 +223,13 @@ func Build(raw []RawCheck) (Evidence, error) {
 		}
 		out.Checks = append(out.Checks, c)
 	}
-	return fit(out), nil
+	out = fit(out)
+	// fit never drops a name; names that alone exceed the bound are
+	// refused rather than returned oversized.
+	if encodedSize(out) > MaxEncodedBytes {
+		return Evidence{}, ErrEvidence
+	}
+	return out, nil
 }
 
 func validPath(p string) bool {

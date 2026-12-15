@@ -124,3 +124,26 @@ func TestCIFailureRepairHookOnlyForAFailedCheck(t *testing.T) {
 		t.Fatal(state, e, checks.reads, *outcomes)
 	}
 }
+
+// A hook that ignores its context cannot delay the stop beyond the bound:
+// the poll waits at most RequiredCheckFailedTimeout, then signs and records
+// the refusal on the still-fresh observation.
+func TestCIFailureRepairHookBoundHoldsForAHookIgnoringItsContext(t *testing.T) {
+	h := newRetryHarness(t)
+	h.gateObserving(false, true, []string{mergegate.ReasonChecksNotPassed}, nil)
+	release := make(chan struct{})
+	defer close(release)
+	h.r.RequiredCheckFailed = func(context.Context, mergeflow.Wait) { <-release }
+	start := time.Now()
+	state, e := h.r.PollOnce(context.Background())
+	elapsed := time.Since(start)
+	if e != nil || state != mergeflow.StateRequiredCheckFailed {
+		t.Fatal(state, e)
+	}
+	if elapsed < mergeflow.RequiredCheckFailedTimeout || elapsed > mergeflow.RequiredCheckFailedTimeout+5*time.Second {
+		t.Fatal("hook bound", elapsed)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='`+store.MergeRequiredCheckFailed+`'`) != 1 {
+		t.Fatal("stop not recorded after the bound")
+	}
+}

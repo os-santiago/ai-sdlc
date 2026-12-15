@@ -14,7 +14,7 @@ CI-failure repair lets the factory learn from that check in a bounded way, with 
 
 The trigger is a merge gate observation with `requiredCheckFailed` on the expected head: a required check from its required app whose newest run concluded `failure`, `timed_out`, `action_required` or `startup_failure`, with no run of that check still pending ([merge controller](merge-controller.md#a-required-check-failed)). A pending, cancelled, stale, neutral or skipped check, a failed check that is not required, and a failed commit status never trigger it.
 
-The merge controller calls the step (`mergeflow.Runtime.RequiredCheckFailed`) right before it signs and records the refusal. The step has at most 10 seconds (`mergeflow.RequiredCheckFailedTimeout`), so the gate observation is still fresh enough to sign afterwards. The merge journal always decides the outcome: `RefuseMerge` records the stop unless a repair round of the publication is planned and before its deadline, in which case the publication waits (`store.ErrMergeRoundOpen`). Stage 1 records no round, so the stop is always recorded.
+The merge controller calls the step (`mergeflow.Runtime.RequiredCheckFailed`) right before it signs and records the refusal. The step has at most 10 seconds (`mergeflow.RequiredCheckFailedTimeout`); the controller stops waiting at that deadline even for a step that ignores its context, so the gate observation is still fresh enough to sign afterwards. The merge journal always decides the outcome: `RefuseMerge` records the stop unless a repair round of the publication is planned and before its deadline, in which case the publication waits (`store.ErrMergeRoundOpen`). Stage 1 records no round, so the stop is always recorded.
 
 ## Evidence
 
@@ -31,7 +31,7 @@ It never reads a job log, a workflow artifact or any Actions API. The pull reque
 Bounds (`cifailure.Build`), the same as the [verification failure summary](verification-failure-summary.md):
 - at most 5 failing required checks, in merge policy order;
 - one page of at most 50 annotations read per check. A run that reports more is read without annotations, and the evidence is marked truncated. Only `failure` and `warning` annotations are kept, at most 8 per check;
-- every text first goes through `externalreview.Sanitize`. That removes HTML comments, `<details>` blocks, tags, control, format and private-use characters, so the rules are the external review ones. A title is then cut to a compiler message's bound: 160 bytes, one line, printable ASCII (`failuresummary.CleanMessage`). An annotation message or a summary is cut to a test failure message's bound: 600 bytes and 6 lines (`failuresummary.CleanTestMessage`). A text the secret scanner would rewrite is dropped (`failuresummary.CredentialShaped`);
+- every text first loses its terminal escape sequences, as in the verification failure summary, then goes through `externalreview.Sanitize`. That removes HTML comments, `<details>` blocks, tags, control, format and private-use characters, so the rules are the external review ones. The text is then rewritten to printable ASCII (`failuresummary.CleanTestMessage`; non-ASCII characters are removed, not the whole text). A title is cut to a compiler message's bound: its first line, 160 bytes. An annotation message or a summary is cut to a test failure message's bound: 600 bytes and 6 lines. A text the secret scanner would rewrite (`failuresummary.CredentialShaped`) is dropped whole. The scanner checks it as reported, with white space collapsed, as sanitized and as kept, so a token that straddles a cut can neither escape the check nor leave a prefix behind. A single text over 64 KiB (GitHub allows a 65535-character summary) is dropped alone;
 - a path is kept only when it is a clean relative path;
 - the encoded evidence fits 3072 bytes. Annotation messages go first, then summaries, then annotations. A check name is never dropped.
 
@@ -49,7 +49,7 @@ So structured evidence for a plain Maven workflow names the failed check and not
 
 | State | Meaning |
 |---|---|
-| `disabled` | The policy is off. The step read nothing |
+| `disabled` | The policy is off. The step read nothing; the decision is still counted, so the metric shows failed required checks the feature could have acted on |
 | `round-open` | A repair round of the publication is planned and before its deadline. No forge read; the merge journal turns the refusal into a wait |
 | `budget-exhausted` | An earlier round ended without a push, or the lineage already holds 3 rounds (`externalreview.MaxRoundsLimit`). No forge read. In stage 2, also: the publication already had its CI-failure round |
 | `lineage-refused` | The observed head is not the chain head: the published head, or the last pushed round's result (`externalreview.AuthorizeChain`) |
@@ -73,7 +73,7 @@ The installation policy document (`ai-sdlc.ci-failure-repair/v1`, parsed strictl
 {"version":"ai-sdlc.ci-failure-repair/v1","enabled":true,"deadlineSeconds":2700}
 ```
 
-`deadlineSeconds` bounds a round from planning to push. It has the external review bounds: default 45 minutes, from 5 minutes to 2 hours. A publication gets at most one CI-failure round. That bound is not configurable.
+`deadlineSeconds` will bound a round from planning to push once stage 2 runs rounds; stage 1 only validates it and uses it for the candidate lineage the decision checks. It has the external review bounds: default 45 minutes, from 5 minutes to 2 hours. In stage 2 a publication will get at most one CI-failure round, a bound that is not configurable; stage 1 records no round.
 
 The installer renders the document into the merge ConfigMap as `ci-failure-repair.json` (chart value `merge.ciFailureRepairJSON`, empty by default). The release manager reads it at `/etc/ai-sdlc/merge/ci-failure-repair.json`. An absent file (the default) means the feature is off and the step reads nothing. An invalid file stops the step safely, and the stop is recorded as before.
 

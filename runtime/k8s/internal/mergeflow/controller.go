@@ -59,7 +59,8 @@ type Runtime struct {
 	// RequiredCheckFailed, when set, receives a publication whose gate
 	// observed a required check that failed for good on the expected head,
 	// before the refusal is signed and recorded, with at most
-	// RequiredCheckFailedTimeout to act. CI-failure repair decides there
+	// RequiredCheckFailedTimeout to act: the poll stops waiting for it at
+	// that deadline even if it ignores its context. CI-failure repair decides there
 	// (cifailureflow). The journal still decides the outcome: RefuseMerge
 	// stops the publication unless a repair round of it is open.
 	RequiredCheckFailed func(context.Context, Wait)
@@ -382,8 +383,19 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			if r.RequiredCheckFailed != nil {
 				failed := waitFor(observed)
 				failed.State, failed.PublicationID, failed.CandidateID, failed.ProjectSHA256, failed.Expected = StateRequiredCheckFailed, publicationID, c.CandidateID, p.ProjectSHA256, want
+				// The bound holds even for a hook that ignores its context:
+				// the poll stops waiting at the deadline and the journal
+				// decides with whatever the hook recorded by then.
 				hookCtx, cancel := context.WithTimeout(ctx, RequiredCheckFailedTimeout)
-				r.RequiredCheckFailed(hookCtx, failed)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					r.RequiredCheckFailed(hookCtx, failed)
+				}()
+				select {
+				case <-done:
+				case <-hookCtx.Done():
+				}
 				cancel()
 			}
 			request, state, e := r.sign(ctx, publicationID, c, fact, want, observed)

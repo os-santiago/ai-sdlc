@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 )
 
 // The shape GitHub Actions gave for quarkus-super-heroes#84 (2026-12-15): a
@@ -145,3 +146,87 @@ func TestItemIDs(t *testing.T) {
 }
 
 func mustJSON(v any) string { raw, _ := json.Marshal(v); return string(raw) }
+
+// Audit B1: a token that straddles the title (160 B) or message and summary
+// (600 B) cut is dropped whole, never kept as a prefix the scanner no
+// longer recognizes.
+func TestSecretsStraddlingTheCutAreDropped(t *testing.T) {
+	tokens := map[string]string{
+		"github": "ghp_" + strings.Repeat("A1b2C3d4", 5),
+		"aws":    "AKIA" + "IOSFODNN7EXAMPLQ",
+		"jwt":    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+	}
+	for name, token := range tokens {
+		// The whole token must be one the scanner recognizes.
+		if kept, _ := clean(token, false); kept != "" {
+			t.Fatal(name, "token not recognized", kept)
+		}
+		for _, c := range []struct {
+			pad  int
+			line bool
+		}{{150, true}, {155, true}, {590, false}, {595, false}} {
+			raw := strings.Repeat("x", c.pad) + " " + token
+			kept, cut := clean(raw, c.line)
+			if kept != "" || !cut {
+				t.Errorf("%s pad %d line %v kept %q", name, c.pad, c.line, kept)
+			}
+		}
+		e, err := Build([]RawCheck{{Name: "build", Conclusion: "failure", Total: 1, Summary: strings.Repeat("s", 590) + " " + token,
+			Annotations: []RawAnnotation{{Level: "failure", Title: strings.Repeat("t", 150) + " " + token, Message: strings.Repeat("m", 590) + " " + token}}}})
+		raw, _ := json.Marshal(e)
+		if err != nil || !e.Truncated || e.Checks[0].Summary != "" || e.Checks[0].Annotations[0].Title != "" || e.Checks[0].Annotations[0].Message != "" ||
+			strings.Contains(string(raw), token[:6]) {
+			t.Errorf("%s evidence %s %v", name, raw, err)
+		}
+	}
+}
+
+// A summary over the raw bound (GitHub allows 65535 characters, more than
+// 64 KiB in bytes) is dropped alone; the check keeps its other evidence.
+func TestAnOversizedSummaryIsDroppedAlone(t *testing.T) {
+	e, err := Build([]RawCheck{{Name: "build", Conclusion: "failure", Total: 1, Summary: strings.Repeat("é", 40000),
+		Annotations: []RawAnnotation{{Level: "failure", Title: "kept"}}}})
+	if err != nil || e.Checks[0].Summary != "" || e.Checks[0].Annotations[0].Title != "kept" || !e.Truncated {
+		t.Fatal(e, err)
+	}
+}
+
+// Terminal escapes leave nothing behind, and a title with non-ASCII text is
+// rewritten to its ASCII part instead of dropped.
+func TestEscapesAndNonASCIITitles(t *testing.T) {
+	if kept, _ := clean("\x1b[31mFAILED\x1b[0m \x1b]0;title\x07done", false); kept != "FAILED done" {
+		t.Fatalf("escapes %q", kept)
+	}
+	if kept, cut := clean("VillainResourceIT.shouldRejectPictureé", true); kept != "VillainResourceIT.shouldRejectPicture" || !cut {
+		t.Fatalf("title %q", kept)
+	}
+	if kept, cut := clean("first line\nsecond line", true); kept != "first line" || !cut {
+		t.Fatalf("one line %q", kept)
+	}
+}
+
+// A secret the scanner recognizes only with its markup (an XML credential
+// element) is checked before Sanitize strips the tags, so it is dropped.
+func TestElementSecretsAreCheckedBeforeMarkupIsRemoved(t *testing.T) {
+	raw := "<password>fixture-pass-7</password>"
+	if !failuresummary.CredentialShaped(raw) {
+		t.Skip("the scanner does not recognize this element")
+	}
+	for _, line := range []bool{true, false} {
+		if kept, cut := clean(raw, line); kept != "" || !cut {
+			t.Fatal("element secret kept", line, kept)
+		}
+	}
+}
+
+// Names that alone exceed the encoded bound are refused, never returned
+// oversized.
+func TestNamesBeyondTheBoundAreRefused(t *testing.T) {
+	raw := []RawCheck{}
+	for i := 0; i < MaxChecks; i++ {
+		raw = append(raw, RawCheck{Name: strings.Repeat("<>", 79) + string(rune('a'+i)), Conclusion: "failure"})
+	}
+	if _, err := Build(raw); err != ErrEvidence {
+		t.Fatal("oversized names accepted", err)
+	}
+}

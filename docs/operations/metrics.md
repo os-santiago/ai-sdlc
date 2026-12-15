@@ -247,7 +247,8 @@ a published pull request's expected head. `state` is one of `disabled`,
 `round-open`, `budget-exhausted`, `lineage-refused` and `plan-ready`
 (`cifailureflow.States`); any other value is recorded as `other`. A step that
 stopped safely counts in `ai_sdlc_stops_total{loop="ci-failure-repair"}`
-instead. With the feature off nothing is counted.
+instead. With the feature off, each failed required check the merge loop sees
+counts `state="disabled"` and nothing is read.
 
 ### Merge attempts exhausted
 
@@ -408,7 +409,7 @@ Expected series per component:
 | `ai_sdlc_intake_lane_check_unavailable_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_hold_release_failures_total` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
-| `ai_sdlc_ci_failure_repair_steps_total` | 5 | 0 unless the feature is enabled (release manager only) |
+| `ai_sdlc_ci_failure_repair_steps_total` | 5 | 1 (`disabled`) unless the feature is enabled (release manager only) |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A
 labelled series appears only at its first increment, with no earlier zero

@@ -570,8 +570,9 @@ func loadCIFailurePolicy(path string) (cifailure.Config, error) {
 }
 
 // ciFailureGate runs the enabled step only for an installed, enabled
-// policy. A disabled policy reads nothing; an invalid policy stops safely,
-// and the merge controller then records the stop as before.
+// policy. A disabled policy reads nothing and counts the decision
+// "disabled"; an invalid policy stops safely. Either way the merge
+// controller then records the stop as before.
 func ciFailureGate(ctx context.Context, wait mergeflow.Wait, policy func() (cifailure.Config, error), run func(context.Context, mergeflow.Wait)) {
 	cfg, e := policy()
 	if e != nil {
@@ -580,6 +581,7 @@ func ciFailureGate(ctx context.Context, wait mergeflow.Wait, policy func() (cifa
 		return
 	}
 	if !cfg.Enabled {
+		metrics.CIFailureRepair("disabled")
 		return
 	}
 	run(ctx, wait)
@@ -632,6 +634,7 @@ func externalReviewGate(ctx context.Context, wait *mergeflow.Wait, policy func()
 		return
 	}
 	if !cfg.Enabled {
+		metrics.CIFailureRepair("disabled")
 		return
 	}
 	run(ctx, wait)

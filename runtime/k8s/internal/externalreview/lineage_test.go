@@ -117,3 +117,21 @@ func TestAssignmentBindsItsFeedback(t *testing.T) {
 		t.Fatal("empty assignment accepted")
 	}
 }
+
+// AuthorizeChain bounds its own round and deadline arguments, whatever
+// policy the caller holds (CI-failure repair passes its own).
+func TestAuthorizeChainBoundsItsArguments(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	first := round(1, published, "", 'c', now)
+	if e := AuthorizeChain(MaxRoundsLimit, DefaultDeadlineSeconds, published, nil, first, now); e != nil {
+		t.Fatal("valid round refused", e)
+	}
+	for _, c := range []struct{ rounds, deadline int }{
+		{0, DefaultDeadlineSeconds}, {MaxRoundsLimit + 1, DefaultDeadlineSeconds},
+		{1, MinDeadlineSeconds - 1}, {1, MaxDeadlineSeconds + 1},
+	} {
+		if e := AuthorizeChain(c.rounds, c.deadline, published, nil, first, now); e != ErrBudget {
+			t.Error("out-of-bounds arguments accepted", c, e)
+		}
+	}
+}
