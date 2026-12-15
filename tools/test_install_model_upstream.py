@@ -43,6 +43,38 @@ class ModelUpstreamInstallTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 candidate_install.apply_model_upstream(values(), write(document))
 
+    def test_each_refusal_names_the_field_and_its_bound_for_a_team_bringing_its_endpoint(self):
+        https = dict(UPSTREAM, url='https://models.team.example/v1/chat/completions', cidr='', port=443)
+        guide = 'docs/operations/bring-your-own-model.md'
+        cases = (
+            (dict(https, adapter='anthropic'), 'adapter must be "openai"', True),
+            ({k: v for k, v in https.items() if k != 'directAnswers'}, 'missing directAnswers', True),
+            (dict(https, apiKey='sk-not-a-real-key'), 'unknown apiKey; a credential never goes in this document', True),
+            (dict(https, **{'bad name': 1}), 'unknown <invalid name>', True),
+            (dict(https, url='https://acme.openai.azure.com/openai/deployments/m/chat/completions'),
+             'needs an OpenAI-compatible proxy', True),
+            (dict(https, url='https://models.team.example/v1'), 'https://HOST/v1/chat/completions', True),
+            (dict(https, url='https://models.team.example:8443/v1/chat/completions', port=8443), 'on port 443', True),
+            (dict(https, url='https://Models.Team.Example/v1/chat/completions'), 'lowercase fully qualified', True),
+            (dict(UPSTREAM, url='http://10.89.0.1:8000/v1/chat/completions'), 'port equal to "port"', True),
+            (dict(UPSTREAM, url='http://8.8.8.8:18090/v1/chat/completions', cidr='8.8.8.8/32'),
+             'private (RFC 1918 or ULA)', False),
+            (dict(https, seconds=600), 'seconds (the per-call upstream ceiling) must be an integer from 30 to 570', False),
+            (dict(https, directAnswers='no'), 'directAnswers must be true or false', False),
+            (dict(https, callSeconds=300), 'callSeconds must be an integer from max(60, seconds + 20) = 320 to 600', False),
+            (dict(https, reviewCallSeconds=200), 'reviewCallSeconds must be an integer from 60 to 180', False),
+            (dict(https, model='my model'), 'model must be 1 to 128 characters', False),
+            (dict(https, credentialSecret='Bad_Name'), 'credentialSecret must be "" or a Secret name', False),
+        )
+        for document, message, names_guide in cases:
+            with self.subTest(message=message), self.assertRaises(ValueError) as refused:
+                candidate_install.apply_model_upstream(values(), write(document))
+            text = str(refused.exception)
+            self.assertIn(message, text)
+            self.assertEqual(guide in text, names_guide)
+            # Field names and bounds only: a value is never echoed.
+            self.assertNotIn('sk-not-a-real-key', text)
+            self.assertNotIn('my model', text)
 
     def test_reconciliation_cannot_switch_the_model_service(self):
         from unittest.mock import patch
@@ -267,6 +299,10 @@ class HttpsUpstreamInstallTests(unittest.TestCase):
                          ['local', '--profile', 'shadow', '--model-upstream', str(write(HTTPS)), '--model-credential-file', source]):
                 with self.subTest(args=args[:3]), self.assertRaises(ValueError):
                     install.main(args)
+            # plan names why: it reads no credential.
+            with self.assertRaisesRegex(ValueError, 'plan reads no credential'):
+                install.main(['plan', '--profile', 'candidate', '--model-upstream', str(write(HTTPS)),
+                              '--model-credential-file', source])
             tools.assert_not_called()
 
 

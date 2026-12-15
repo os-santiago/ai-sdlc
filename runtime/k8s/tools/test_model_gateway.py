@@ -1057,6 +1057,28 @@ class TransientRetryTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual((event["reason"], event["retried"], event["retriedReason"], event["degenerateRetries"]), ("degenerate", 1, "backend", 1))
 
+    def test_the_upstream_http_status_is_recorded_so_a_credential_is_told_from_a_rate_limit(self):
+        # A failed call answered with an HTTP error names its status.
+        for failure, expected in ((backend_failure(401), 401), (backend_failure(403), 403), (backend_failure(404), 404),
+                                  (backend_failure(), None), (backend_failure(0), None),
+                                  (RuntimeError("completion deadline exceeded"), None)):
+            self.script((5, failure))
+            _, _, event = self.post()
+            self.assertEqual(event.get("upstreamStatus"), expected, failure)
+        # A retried call names the first attempt's status, whatever the outcome.
+        self.script((0, self.busy(1)), (1, None))
+        _, _, event = self.post()
+        self.assertEqual((event["outcome"], event["retriedStatus"]), ("ok", 429))
+        self.assertNotIn("upstreamStatus", event)
+        self.script((0, self.busy(1)), (0, backend_failure(503)))
+        _, _, event = self.post()
+        self.assertEqual((event["outcome"], event["retriedStatus"], event["upstreamStatus"]), ("failed", 429, 503))
+        # A connection failure has no status to record.
+        self.script((0, backend_failure()), (1, None))
+        _, _, event = self.post()
+        self.assertEqual(event["retried"], 1)
+        self.assertNotIn("retriedStatus", event)
+
     def test_policy_and_contract_failures_are_never_retried(self):
         for failure, status in ((ValueError("invalid completion"), 400), (ValueError("invalid proposed tool"), 400),
                                 (ValueError("truncated completion"), 400), (adapters.DegenerateCompletion(1), 400),

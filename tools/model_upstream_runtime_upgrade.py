@@ -61,8 +61,13 @@ SECRET_NAME = re.compile(r'[a-z0-9]([-a-z0-9]{0,251}[a-z0-9])?\Z')
 FQDN = re.compile(r'(?=.{4,253}\Z)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]([-a-z0-9]{0,61}[a-z0-9])?\Z')
 PRIVATE = tuple(ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7'))
 HTTPS_PORT = 443
-HTTPS_ERROR = ('HTTPS model upstream must name one fully qualified DNS host on port 443, '
-               'with no CIDR or one private address')
+# The guide a team follows to bring its own endpoint; named in every refusal.
+GUIDE = 'docs/operations/bring-your-own-model.md'
+HTTPS_ERROR = ('HTTPS model upstream must name one lowercase fully qualified DNS host on port 443 '
+               '(no IP literal, no other port), with cidr "" or one private address (see ' + GUIDE + ')')
+# Field names quoted in a refusal: a name of another shape is not echoed.
+_FIELD_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,63}\Z')
+_CREDENTIAL_LIKE = re.compile(r'(?i)key|token|secret|password|auth|bearer')
 
 
 def https_upstream(parts, value):
@@ -85,16 +90,62 @@ def https_upstream(parts, value):
         raise ValueError(HTTPS_ERROR)
 
 
+def _field_names(keys):
+    return ', '.join(sorted({k if isinstance(k, str) and _FIELD_NAME.fullmatch(k) else '<invalid name>' for k in keys}))
+
+
+def _document_error(value):
+    """Why value is not the exact document shape, or None: field names only,
+    never a value."""
+    if not isinstance(value, dict):
+        return 'a JSON object is required'
+    missing, unknown = UPSTREAM_KEYS - set(value), set(value) - UPSTREAM_KEYS - OPTIONAL_UPSTREAM_KEYS
+    problems = (['missing ' + _field_names(missing)] if missing else []) + (['unknown ' + _field_names(unknown)] if unknown else [])
+    if any(isinstance(k, str) and _CREDENTIAL_LIKE.search(k) for k in unknown):
+        problems.append('a credential never goes in this document: pass it with --model-credential-file')
+    if problems:
+        return '; '.join(problems)
+    if value['adapter'] != 'openai':
+        return ('adapter must be "openai": the installer configures the OpenAI-compatible Chat Completions adapter '
+                'only (for Anthropic use the anthropic preset, which targets its OpenAI-compatible endpoint)')
+    return None
+
+
+def _settings_error(value, host, network):
+    """The first out-of-bounds setting, or None. Checked in this order so each
+    bound may rely on the fields before it."""
+    if host is not None and (host not in network or network.num_addresses != 1 or not any(host in n for n in PRIVATE)):
+        return 'cidr must be exactly the URL\'s private (RFC 1918 or ULA) address as /32 or /128'
+    if type(value['port']) is not int or not 1 <= value['port'] <= 65535:
+        return 'port must be an integer from 1 to 65535 matching the URL'
+    if type(value['seconds']) is not int or not UPSTREAM_SECONDS[0] <= value['seconds'] <= UPSTREAM_SECONDS[1]:
+        return 'seconds (the per-call upstream ceiling) must be an integer from %d to %d' % UPSTREAM_SECONDS
+    if type(value['directAnswers']) is not bool:
+        return 'directAnswers must be true or false'
+    # The worker adopts a benchmarked timeout only within callSeconds - 20.
+    if type(value['callSeconds']) is not int or not max(60, value['seconds'] + 20) <= value['callSeconds'] <= 600:
+        return 'callSeconds must be an integer from max(60, seconds + 20) = %d to 600' % max(60, value['seconds'] + 20)
+    if type(value['reviewCallSeconds']) is not int or not 60 <= value['reviewCallSeconds'] <= 180:
+        return 'reviewCallSeconds must be an integer from 60 to 180'
+    if not isinstance(value['model'], str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', value['model']):
+        return 'model must be 1 to 128 characters: letters, digits and . _ : / -'
+    if (not isinstance(value['credentialSecret'], str)
+            or (value['credentialSecret'] and not SECRET_NAME.fullmatch(value['credentialSecret']))):
+        return 'credentialSecret must be "" or a Secret name'
+    return None
+
+
 def validate_upstream(value):
     """The reviewed model-as-a-service document: one OpenAI-compatible
     endpoint with bounded windows and an optional Secret holding the service's
     bearer token. The endpoint is either plain HTTP to a literal private
     address whose URL, egress CIDR and port agree, or HTTPS to one fully
     qualified DNS name on port 443 (https_upstream). Plain HTTP to a DNS name
-    is refused: nothing would authenticate the host DNS answers with."""
-    if (not isinstance(value, dict) or not UPSTREAM_KEYS <= set(value) <= UPSTREAM_KEYS | OPTIONAL_UPSTREAM_KEYS
-            or value['adapter'] != 'openai'):
-        raise ValueError('Exact reviewed model upstream document required')
+    is refused: nothing would authenticate the host DNS answers with.
+    Each refusal names the field and its bound (never a value) and the guide."""
+    problem = _document_error(value)
+    if problem:
+        raise ValueError('Exact reviewed model upstream document required: ' + problem + ' (see ' + GUIDE + ')')
     if not isinstance(value['url'], str) or not isinstance(value['cidr'], str) or len(value['url']) > 512:
         raise ValueError('Model upstream URL and CIDR must be bounded strings')
     # urlsplit silently removes tab, CR and LF; the chart and the gateway
@@ -106,30 +157,27 @@ def validate_upstream(value):
         # The literal lowercase prefix: the chart selects the egress by it.
         if (not value['url'].startswith('https://') or parts.path != '/v1/chat/completions' or parts.query
                 or parts.fragment or parts.username or parts.password or '?' in value['url'] or '#' in value['url']):
-            raise ValueError('Model upstream URL must be a fixed HTTPS completions endpoint')
+            raise ValueError('Model upstream URL must be a fixed HTTPS completions endpoint: '
+                             'https://HOST/v1/chat/completions, with no query, fragment or credentials. A provider '
+                             'whose endpoint has another path (Azure OpenAI deployments, Google Gemini or Vertex AI) '
+                             'needs an OpenAI-compatible proxy in front of it (see ' + GUIDE + ')')
         https_upstream(parts, value)
         host = network = None
     else:
         if (parts.scheme != 'http' or parts.path != '/v1/chat/completions' or parts.query or parts.fragment
                 or parts.username or parts.password or parts.port != value['port']):
-            raise ValueError('Model upstream URL must be a fixed private HTTP completions endpoint')
+            raise ValueError('Model upstream URL must be a fixed private HTTP completions endpoint: '
+                             'http://PRIVATE-ADDRESS:PORT/v1/chat/completions, with the port equal to "port" '
+                             '(see ' + GUIDE + ')')
         try:
             host = ipaddress.ip_address(parts.hostname)
             network = ipaddress.ip_network(value['cidr'], strict=True)
         except (TypeError, ValueError):
             raise ValueError('Literal model upstream address and CIDR required (plain HTTP never names a DNS host; '
-                             'use https)') from None
-    if ((host is not None and (host not in network or network.num_addresses != 1 or not any(host in n for n in PRIVATE)))
-            or type(value['port']) is not int or not 1 <= value['port'] <= 65535
-            or type(value['seconds']) is not int or not UPSTREAM_SECONDS[0] <= value['seconds'] <= UPSTREAM_SECONDS[1]
-            or type(value['directAnswers']) is not bool
-            # The worker adopts a benchmarked timeout only within callSeconds - 20.
-            or type(value['callSeconds']) is not int or not max(60, value['seconds'] + 20) <= value['callSeconds'] <= 600
-            or type(value['reviewCallSeconds']) is not int or not 60 <= value['reviewCallSeconds'] <= 180
-            or not isinstance(value['model'], str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', value['model'])
-            or not isinstance(value['credentialSecret'], str)
-            or (value['credentialSecret'] and not SECRET_NAME.fullmatch(value['credentialSecret']))):
-        raise ValueError('Model upstream must be one reviewed host with bounded settings')
+                             'use https; see ' + GUIDE + ')') from None
+    problem = _settings_error(value, host, network)
+    if problem:
+        raise ValueError('Model upstream must be one reviewed host with bounded settings: ' + problem)
     if 'maxRequestBytes' in value and (type(value['maxRequestBytes']) is not int
                                        or not MAX_REQUEST_BYTES[0] <= value['maxRequestBytes'] <= MAX_REQUEST_BYTES[1]):
         raise ValueError('Model upstream maxRequestBytes must be an integer from %d to %d' % MAX_REQUEST_BYTES)

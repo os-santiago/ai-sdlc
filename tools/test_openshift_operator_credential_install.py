@@ -705,6 +705,14 @@ class ConfigTests(Base):
         self.assertEqual(self.api.calls, [])
 
 
+class ModelCredentialFlagTests(Base):
+    def test_refresh_model_credential_is_refused_for_credentials(self):
+        _, credential, _ = self.bootstrap()
+        with self.assertRaisesRegex(ValueError, 'applies to up only'):
+            up.main(['credentials', 'refresh', '--refresh-model-credential', '--config', str(self.config_path)],
+                    binaries={'kubectl': 'kubectl'}, runner=self.api)
+
+
 class TimerTemplateTests(unittest.TestCase):
     DEPLOY = install.ROOT / 'deploy/openshift'
 

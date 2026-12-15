@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -202,6 +203,8 @@ class ProbeTests(unittest.TestCase):
             'the token expired; key rotation failed': 'the token expired; key rotation failed',
             'authorization=Basic dXNlcjpwYXNz': 'authorization=[redacted] [redacted]',
             'model claude-sonnet retired': 'model claude-sonnet retired',
+            # A provider echoing a masked prefix of the presented key.
+            'Incorrect API key provided: team-fak***abcd. See the docs.': 'Incorrect API key provided: [redacted] See the docs.',
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -222,6 +225,29 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'model-upstream-unavailable\): http-status: HTTP 502: model retired.*'
                                     r'--skip-model-probe'):
             probe.preflight(gateway_values(), None, False, None, probe_fn=lambda upstream, credential: result)
+
+    def test_a_refusal_names_the_likely_cause_for_a_team_endpoint(self):
+        cases = (({'errorClass': 'http-status', 'httpStatus': 401}, '--model-credential-file with one bearer token'),
+                 ({'errorClass': 'http-status', 'httpStatus': 403}, 'not allowed this model'),
+                 ({'errorClass': 'http-status', 'httpStatus': 404}, 'model name or the endpoint path'),
+                 ({'errorClass': 'http-status', 'httpStatus': 400}, 'refused the request shape'),
+                 ({'errorClass': 'http-status', 'httpStatus': 413}, 'maxRequestBytes'),
+                 ({'errorClass': 'http-status', 'httpStatus': 429}, 'rate limiting or out of quota'),
+                 ({'errorClass': 'http-status', 'httpStatus': 503}, 'failed or is unavailable'),
+                 ({'errorClass': 'tls'}, 'public CA'),
+                 ({'errorClass': 'name-resolution'}, '--skip-model-probe'),
+                 ({'errorClass': 'timeout'}, 'probe window'),
+                 ({'errorClass': 'connection-refused'}, 'nothing listens'),
+                 ({'errorClass': 'invalid-response'}, 'choices list'))
+        for result, cause in cases:
+            with self.subTest(result=result):
+                with self.assertRaises(ValueError) as refused:
+                    probe.preflight(gateway_values(), None, False, None,
+                                    probe_fn=lambda u, c: dict(result, status='unavailable'))
+                self.assertRegex(str(refused.exception), r'; likely cause: [^;]*' + re.escape(cause))
+                self.assertIn(probe.GUIDE, str(refused.exception))
+        self.assertIsNone(probe.hint({'errorClass': 'http-status', 'httpStatus': 418}))
+        self.assertIsNone(probe.hint({'errorClass': 'connection-failed'}))
 
     def test_a_reachable_upstream_is_reported(self):
         calls = []

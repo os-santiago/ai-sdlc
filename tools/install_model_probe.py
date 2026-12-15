@@ -73,6 +73,8 @@ _SECRET_LIKE = (
     re.compile(r'()\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*'),
     re.compile(r'()\b(?:sk|gsk|rk|pk|key|token)[-_](?:[a-z]+_)?[A-Za-z0-9_-]{8,}'),
     re.compile(r'()\bAIza[0-9A-Za-z_-]{20,}'),
+    # A provider echoing (part of) the presented key: "Incorrect API key provided: sk-pr****abcd".
+    re.compile(r'(?i)(\bapi[ _-]?key provided:?\s*)[^\s,;"\']+'),
 )
 
 
@@ -222,6 +224,42 @@ def safe_target(url):
     return any(address.version == n.version and address in n for n in map(ipaddress.ip_network, _PRIVATE))
 
 
+# The likely remedy for a failed probe, by error class and HTTP status, for a
+# team bringing its own endpoint (docs/operations/bring-your-own-model.md).
+GUIDE = 'docs/operations/bring-your-own-model.md#troubleshooting'
+HINTS = {
+    401: 'the upstream refused the credential: pass --model-credential-file with one bearer token the endpoint '
+         'accepts as "Authorization: Bearer <token>"',
+    403: 'the credential is valid but not allowed this model or endpoint: check the key\'s project, model access '
+         'and any source-address allowlist',
+    404: 'the model name or the endpoint path is unknown to the upstream: check "model" and that the service serves '
+         '/v1/chat/completions',
+    400: 'the upstream refused the request shape: check "model" and that it accepts OpenAI Chat Completions with '
+         'max_tokens',
+    413: 'a proxy in front of the upstream refuses even this small request: raise its body limit (the gateways '
+         'send up to 144 KiB, or declare a lower limit of at least 32 KiB as maxRequestBytes)',
+    429: 'the upstream is rate limiting or out of quota: raise the quota or retry later',
+}
+CLASS_HINTS = {
+    'name-resolution': 'this host cannot resolve the name: when only the cluster can, pass ' + SKIP_FLAG,
+    'tls': 'the certificate must be valid for the name and chain to a public CA in the system trust store '
+           '(a private CA is not supported)',
+    'timeout': 'no answer within the probe window: check the address, firewalls and that the model is loaded',
+    'connection-refused': 'nothing listens at that address and port',
+    'invalid-response': 'the answer is not an OpenAI Chat Completions response with a choices list',
+}
+
+
+def hint(result):
+    """One remedy for a failed probe result, or None."""
+    status = result.get('httpStatus')
+    if result.get('errorClass') == 'http-status' and status in HINTS:
+        return HINTS[status]
+    if result.get('errorClass') == 'http-status' and isinstance(status, int) and status >= 500:
+        return 'the upstream failed or is unavailable: check the model server and anything in front of it'
+    return CLASS_HINTS.get(result.get('errorClass'))
+
+
 def describe(result):
     """One line for people: the error class, the HTTP status and message."""
     parts = [result.get('errorClass', result['status'])]
@@ -256,7 +294,9 @@ def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=N
         credential = read_credential(credential_file)
     result = (probe_fn or probe)(upstream, credential)
     if result['status'] != 'reachable':
+        remedy = hint(result)
         raise ValueError('Model upstream unavailable (' + REASON + '): ' + describe(result)
+                         + ('; likely cause: ' + remedy + ' (' + GUIDE + ')' if remedy else '')
                          + '; the model gateways would fail their startup benchmark and the rollout would time out. '
                          'Fix the upstream or select another model (' + DOCS + '), or pass ' + SKIP_FLAG
                          + ' when this host cannot reach an upstream the cluster can')
