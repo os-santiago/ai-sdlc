@@ -1,4 +1,4 @@
-"""One command for the OpenShift beta: ./install.sh openshift up|down|status|bridge-sync --config FILE.
+"""One command for the OpenShift beta: ./install.sh openshift up|down|status|bridge-sync|credentials --config FILE.
 
 The beta runs on a disposable OpenShift cluster on the internet (epic #1141,
 item O13). One reviewed JSON file (spec/openshift-beta.schema.json, example
@@ -88,6 +88,7 @@ import install_console
 import openshift_bridge_egress as bridge_egress
 import openshift_install
 import openshift_installer_identity as installer_identity
+import openshift_operator_credential as operator_credential
 import openshift_production_manifest
 import project_install
 import repository_manager_install
@@ -312,7 +313,7 @@ def validate(config):
     installer's offline plan then checks the derived flags (up only)."""
     _fields(config, 'The configuration', ('apiVersion', 'kind', 'cluster', 'kubeconfig', 'context', 'install'),
             ('operators', 'configureImageRegistry', 'timeouts', 'console', 'production', 'storage', 'admins',
-             'installerIdentity', 'modelBridge'))
+             'installerIdentity', 'modelBridge', 'operatorCredential'))
     if config['apiVersion'] != API_VERSION or config['kind'] != KIND:
         raise ValueError('Unsupported configuration: apiVersion must be ' + API_VERSION + ' and kind ' + KIND)
     _string(config['cluster'], 'cluster', install.CLUSTER_NAME)
@@ -438,6 +439,7 @@ def validate(config):
     validate_dependencies_and_repairs(spec, tekton)
     validate_admins(config)
     validate_installer_identity(config)
+    operator_credential.validate(config, _integer, _string, _bool, _fields)
     validate_console(config)
     validate_production(config)
     validate_storage(config)
@@ -1176,6 +1178,8 @@ def load(path, action='up'):
     resolved = copy.deepcopy(config)
     resolve = lambda value: (base / Path(value).expanduser()).resolve()
     resolved['kubeconfig'] = str(resolve(config['kubeconfig']))
+    if 'kubeconfig' in config.get('operatorCredential', {}):
+        resolved['operatorCredential']['kubeconfig'] = str(resolve(config['operatorCredential']['kubeconfig']))
     for key in PATH_FIELDS:
         if key in config['install']:
             resolved['install'][key] = str(resolve(config['install'][key]))
@@ -1537,6 +1541,14 @@ def plan_up(config):
 def identities(config):
     """Who each step runs as (--plan, status)."""
     admin = 'the configured kubeconfig and context ' + config['context'] + ' (a cluster administrator)'
+    if operator_credential.enabled(config):
+        options = operator_credential.settings(config)
+        admin = (operator_credential.USERNAME + ' through the operator credential ' + str(options['kubeconfig'])
+                 + (' (a long-lived Secret token)' if options['mode'] == 'long-lived' else
+                    ' (a %d s TokenRequest token, renewed by itself before every command once half its lifetime has '
+                    'passed)' % options['tokenSeconds'])
+                 + '; bootstrapped once with the configured kubeconfig and context ' + config['context']
+                 + ' (a cluster administrator) when absent (docs/operations/openshift-operator-credential.md)')
     seed = {'baseImagePush': seeder_identity(config)} if seeds_base(config) else {}
     if not service_account_mode(config):
         return dict({'mode': 'kubeconfig', 'admin': admin, 'installer': admin}, **seed)
@@ -1777,6 +1789,11 @@ def plan_admin_group(cluster, config, cluster_uid):
     group = admin_group(config)
     admins = config.get('admins', {})
     username, groups = tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
+    if username == operator_credential.USERNAME:
+        # The operator credential bootstraps; the installer service account
+        # installs (exempt by --admin-user), so no Tekton CI exemption is
+        # needed for the operator, which is never made a CI administrator.
+        return plan_operator_admin_group(cluster, config, cluster_uid, username)
     built_in = sorted(set(groups) & set(tekton_ci_install.OPENSHIFT_ADMIN_GROUPS))
     member = _USER.fullmatch(username) is not None
     # Already covered (a built-in group, or the configured Group as whoami
@@ -1816,6 +1833,30 @@ def plan_admin_group(cluster, config, cluster_uid):
     return report, change
 
 
+def plan_operator_admin_group(cluster, config, cluster_uid, username):
+    """plan_admin_group when the operator credential runs up: the Group
+    lists admins.users (people), never the operator service account."""
+    group = admin_group(config)
+    admins = config.get('admins', {})
+    desired = list(dict.fromkeys(admins.get('users', [])))
+    current = cluster.get(GROUP, group)
+    report = {'group': group, 'username': username, 'operatorCredential': True}
+    if current is None:
+        change = ('create', admin_group_object(config, desired, cluster_uid))
+    elif is_up_owned(current, cluster_uid, config['cluster']):
+        missing = [u for u in desired if u not in (current.get('users') or [])]
+        change = ('add', missing) if missing else None
+    elif admins.get('adoptExisting') is not True:
+        raise ValueError('Group ' + group + ' exists but up did not create it (members: '
+                         + (', '.join(current.get('users') or []) or 'none') + '). Every member would become a Tekton CI '
+                         'administrator. Nothing was changed. Choose another admins.group, or set admins.adoptExisting '
+                         'to true to select it as it is')
+    else:
+        report.update(action='adopted', adoptedMembers=list(current.get('users') or []))
+        change = None
+    return report, change
+
+
 def ensure_admin_group(cluster, config, cluster_uid, planned):
     """Apply the planned Group change, then wait (bounded) until the API
     server reports the identity in an administrator group. Members are added
@@ -1847,6 +1888,9 @@ def ensure_admin_group(cluster, config, cluster_uid, planned):
     if report['action'] in ('created', 'present', 'members-added') and not report.get('users', True):
         report['note'] = ('the Group up owns has no member: whoever can add one becomes a Tekton CI administrator, so '
                           'treat write access to it like cluster-admin')
+    if report.get('operatorCredential'):
+        # The operator is not a CI administrator: nothing to wait for.
+        return report
     administrators = set(tekton_ci_install.openshift_admin_groups([group]))
 
     # Runs for every action (created, members-added, present, adopted): the
@@ -3600,6 +3644,12 @@ def status(config, cluster, installer=None):
     if bridge is not None:
         report['modelBridge'] = bridge
         report['ready'] = report['ready'] and not bridge['problems']
+    if operator_credential.enabled(config):
+        credential = operator_credential.Credential(config, cluster.binaries['kubectl'], cluster.run)
+        try:
+            report['operatorCredential'] = operator_credential.status(credential)
+        except operator_credential.CredentialError as error:
+            report['operatorCredential'] = {'configured': True, 'problem': str(error)}
     return report
 
 
@@ -3746,16 +3796,40 @@ def main(argv=None, binaries=None, runner=install.run, installer=run_installer, 
 
 def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser = argparse.ArgumentParser(prog='install.sh openshift', description=__doc__.split('\n\n')[0])
-    parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync'],
-                        help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264)')
+    parser.add_argument('action', choices=['up', 'down', 'status', 'bridge-sync', 'credentials'],
+                        help='bridge-sync: only re-measure the node egress and correct the modelBridge allowlist (#1264); '
+                             'credentials: the operator credential (docs/operations/openshift-operator-credential.md)')
+    parser.add_argument('operation', nargs='?', choices=CREDENTIAL_OPERATIONS,
+                        help='credentials only: bootstrap (once, as a cluster administrator), refresh, status or revoke')
     parser.add_argument('--config', type=Path, required=True, help='OpenShift beta configuration (examples/openshift-beta.json)')
     parser.add_argument('--plan', action='store_true', help='up: print every step offline; down: list what would be deleted (read-only)')
-    parser.add_argument('--yes', action='store_true', help='down: delete without the confirmation prompt')
+    parser.add_argument('--yes', action='store_true', help='down, credentials revoke: delete without the confirmation prompt')
     parser.add_argument('--remove-operators', action='store_true',
                         help='down: also remove the operators, KataConfig and RuntimeClass that up created (never others)')
     parser.add_argument('--forget-state', action='store_true',
                         help='down: only remove the local installer state of this cluster name (for a cluster already destroyed)')
+    parser.add_argument('--admin-user', help='credentials bootstrap or revoke: log in once as this cluster administrator '
+                        '(OpenShift OAuth); the password comes from --password-stdin or --password-fd, never an argument')
+    parser.add_argument('--password-stdin', action='store_true', help='with --admin-user: read the password from stdin '
+                        '(a terminal prompts without echo)')
+    parser.add_argument('--password-fd', type=int, metavar='N', help='with --admin-user: read the password from file '
+                        'descriptor N')
+    parser.add_argument('--oauth-ca-file', type=Path, help='with --admin-user: the CA of the OAuth server\'s certificate, '
+                        'when neither the system roots nor the kubeconfig\'s CA sign it')
+    parser.add_argument('--if-due', action='store_true', help='credentials refresh: renew only once half the token '
+                        'lifetime has passed (the timer)')
+    parser.add_argument('--local-only', action='store_true', help='credentials revoke: only remove the local files '
+                        '(for a cluster that no longer exists)')
     args = parser.parse_args(argv)
+    credential_flags = (args.admin_user is not None or args.password_stdin or args.password_fd is not None
+                        or args.oauth_ca_file is not None or args.if_due or args.local_only)
+    if (args.action == 'credentials') != (args.operation is not None):
+        raise ValueError('credentials takes one operation (' + ', '.join(CREDENTIAL_OPERATIONS) + '); other actions take none')
+    if args.action != 'credentials' and credential_flags:
+        raise ValueError('--admin-user, --password-stdin, --password-fd, --oauth-ca-file, --if-due and --local-only apply '
+                         'to credentials only')
+    if args.action == 'credentials':
+        return credentials(args, load(args.config, 'credentials'), binaries, runner, prompt, interactive, sleep, clock)
     if args.action != 'down' and (args.yes or args.remove_operators or args.forget_state):
         raise ValueError('--yes, --remove-operators and --forget-state apply to down only')
     if args.action == 'status' and args.plan:
@@ -3774,9 +3848,11 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         with session_lock(config):  # never under a running up or bridge-sync
             print(json.dumps({'forgotten': forget_state(config)}, indent=2))
         return 0
+    binaries = binaries or cluster_tools(args.action == 'up')
+    config = activate_operator_credential(config, args, binaries, runner, sleep, clock)
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
-    cluster = Cluster(config, binaries or cluster_tools(args.action == 'up'), runner, sleep, clock)
+    cluster = Cluster(config, binaries, runner, sleep, clock)
     if args.action == 'status':
         report = status(config, cluster, installer)
         print(json.dumps(report, indent=2))
@@ -3815,8 +3891,123 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
             result = down_bootstrap(config, cluster, plan, namespaces, installer_identity.USERNAME)
         else:
             result = down(config, cluster, plan)
+        if operator_credential.enabled(config):
+            result['operatorCredential'] = ('kept: the operator identity (' + operator_credential.USERNAME + ') and its '
+                                            'kubeconfig survive down, so the next up needs no administrator login; '
+                                            './install.sh openshift credentials revoke --config FILE removes them')
         print(json.dumps(result, indent=2))
         return 0
+
+
+CREDENTIAL_OPERATIONS = ('bootstrap', 'refresh', 'status', 'revoke')
+
+
+def recorded_cluster_uid(config):
+    recorded = ownership_record(config)
+    return recorded.get('clusterUID') if isinstance(recorded, dict) else None
+
+
+def activate_operator_credential(config, args, binaries, runner, sleep=time.sleep, clock=time.monotonic):
+    """The configuration every command then uses: with operatorCredential,
+    its kubeconfig (renewed first when due), bootstrapped by the first up
+    with the configured administrator kubeconfig. Without the block, or
+    before the bootstrap for other commands, the configuration as it is."""
+    if not operator_credential.enabled(config):
+        return config
+    credential = operator_credential.Credential(config, binaries['kubectl'], runner)
+    if not credential.exists():
+        if args.action != 'up':
+            print('NOTE: operatorCredential is configured but not bootstrapped yet; using the configured kubeconfig. '
+                  'The next up, or ' + operator_credential.bootstrap_command(args.config) + ', bootstraps it',
+                  file=sys.stderr, flush=True)
+            return config
+        if not Path(config['kubeconfig']).is_file():
+            raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'] + ' (the first up bootstraps the '
+                             'operator credential with it)')
+        with session_lock(config):
+            report = operator_credential.bootstrap(credential, config['kubeconfig'], args.config,
+                                                   recorded_cluster_uid(config), sleep=sleep, clock=clock)
+    else:
+        report = operator_credential.ensure(credential, args.config)
+    print(json.dumps({'operatorCredential': report}, indent=2), file=sys.stderr, flush=True)
+    return dict(config, kubeconfig=str(credential.kubeconfig))
+
+
+@contextmanager
+def bootstrap_administrator(args, config, binaries, runner):
+    """The administrator kubeconfig of a bootstrap or revoke: a one-time
+    login (--admin-user, the password from stdin or a descriptor, the OAuth
+    token revoked on exit) or the configured kubeconfig."""
+    if args.admin_user is None:
+        if args.password_stdin or args.password_fd is not None or args.oauth_ca_file is not None:
+            raise ValueError('--password-stdin, --password-fd and --oauth-ca-file need --admin-user')
+        yield config['kubeconfig']
+        return
+    if not _USER.fullmatch(args.admin_user):
+        raise ValueError('--admin-user is not a valid OpenShift user name')
+    if args.password_stdin and args.password_fd is not None:
+        raise ValueError('Choose one of --password-stdin and --password-fd')
+    if not Path(config['kubeconfig']).is_file():
+        raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'] + ' (the login reads the cluster\'s '
+                         'server and CA from it; an expired token in it is fine)')
+    with operator_credential.administrator_login(
+            runner, binaries['kubectl'], config['kubeconfig'], config['context'], args.admin_user,
+            lambda: operator_credential.read_password(args.password_stdin, args.password_fd),
+            ca_file=args.oauth_ca_file) as kubeconfig:
+        yield str(kubeconfig)
+
+
+def credentials(args, config, binaries, runner, prompt=input, interactive=None, sleep=time.sleep, clock=time.monotonic):
+    """./install.sh openshift credentials bootstrap|refresh|status|revoke."""
+    if args.plan or args.remove_operators or args.forget_state:
+        raise ValueError('credentials takes no --plan, --remove-operators or --forget-state')
+    if args.operation != 'revoke' and (args.yes or args.local_only):
+        raise ValueError('--yes and --local-only apply to credentials revoke only')
+    if args.operation != 'refresh' and args.if_due:
+        raise ValueError('--if-due applies to credentials refresh only')
+    if args.operation not in ('bootstrap', 'revoke') and args.admin_user is not None:
+        raise ValueError('--admin-user applies to credentials bootstrap and revoke only')
+    if args.operation == 'bootstrap' and not operator_credential.enabled(config):
+        # The block the bootstrap records must be valid for this file.
+        operator_credential.validate(dict(config, operatorCredential={}), _integer, _string, _bool, _fields)
+    elif not operator_credential.enabled(config):
+        raise ValueError('The configuration has no operatorCredential block; run ' + operator_credential.bootstrap_command(
+            args.config))
+    binaries = binaries or cluster_tools(False)
+    credential = operator_credential.Credential(config, binaries['kubectl'], runner)
+    if args.operation == 'status':
+        report = operator_credential.status(credential)
+        print(json.dumps(report, indent=2))
+        return 0 if report.get('valid') else 1
+    if args.operation == 'refresh':
+        if not credential.exists():
+            raise ValueError('The operator credential is not bootstrapped (' + str(credential.kubeconfig) + '); run '
+                             + operator_credential.bootstrap_command(args.config))
+        print(json.dumps(operator_credential.ensure(credential, args.config, force=not args.if_due, if_due=args.if_due),
+                         indent=2))
+        return 0
+    if args.operation == 'bootstrap':
+        with session_lock(config), bootstrap_administrator(args, config, binaries, runner) as admin:
+            report = operator_credential.bootstrap(credential, admin, args.config, recorded_cluster_uid(config),
+                                                   sleep=sleep, clock=clock)
+        print(json.dumps(report, indent=2))
+        return 0
+    if not args.yes:
+        interactive = sys.stdin.isatty() if interactive is None else interactive
+        if not interactive or args.password_stdin:
+            raise ValueError('Refusing to revoke without confirmation: rerun with --yes')
+        answer = prompt('Type the cluster name (' + config['cluster'] + ') to revoke its operator credential: ')
+        if answer.strip() != config['cluster']:
+            raise ValueError('Confirmation did not match; nothing was revoked')
+    with session_lock(config):
+        if args.local_only:
+            report = operator_credential.revoke(credential, local_only=True)
+        else:
+            with bootstrap_administrator(args, config, binaries, runner) as admin:
+                report = operator_credential.revoke(credential, admin)
+        report['configBlockRemoved'] = operator_credential.remove_from_config(args.config)
+    print(json.dumps(report, indent=2))
+    return 0
 
 
 if __name__ == '__main__':

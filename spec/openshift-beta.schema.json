@@ -238,6 +238,56 @@
         }
       }
     },
+    "operatorCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The installer-managed operator credential (docs/operations/openshift-operator-credential.md). When present, a cluster administrator bootstraps once (./install.sh openshift credentials bootstrap, or the first up): the ServiceAccount ai-sdlc-operator/ai-sdlc-operator, bound to clusterRole and allowed to create only its own token, and a private kubeconfig (0600) that authenticates as it with a bounded TokenRequest token. Every later up, down, status and bridge-sync uses that kubeconfig and renews the token before it expires, so no interactive login is needed again. Requires installerIdentity.mode serviceaccount.",
+      "properties": {
+        "kubeconfig": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Where the operator kubeconfig is written (its token file and metadata sit beside it, in a 0700 directory). Default ~/.config/ai-sdlc/operator/<cluster>/kubeconfig; the bootstrap records the path here."
+        },
+        "tokenSeconds": {
+          "type": "integer",
+          "minimum": 3600,
+          "maximum": 2592000,
+          "default": 604800,
+          "description": "Requested lifetime of each operator token (default 7 days, 1 hour to 30 days). Commands renew it once half the lifetime the server granted has passed; the API server may grant less."
+        },
+        "clusterRole": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9.:]{0,251}[a-z0-9])?$",
+          "default": "cluster-admin",
+          "description": "The ClusterRole bound to the operator service account. up's bootstrap tier needs cluster-admin-equivalent rights (it creates ClusterRoles, bindings, OLM Subscriptions and admission policies); a narrower role makes the steps it lacks fail."
+        },
+        "longLivedToken": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in, not recommended: store the token of a kubernetes.io/service-account-token Secret, which never expires and stays valid until the Secret or the service account is deleted. A copy of the file is then a permanent credential of the operator identity."
+        }
+      },
+      "if": {
+        "properties": {
+          "longLivedToken": {
+            "const": true
+          }
+        },
+        "required": [
+          "longLivedToken"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "tokenSeconds"
+          ]
+        }
+      }
+    },
     "install": {
       "type": "object",
       "additionalProperties": false,
@@ -803,6 +853,22 @@
           "maximum": 900,
           "default": 180,
           "description": "How long a probe round waits for every pod to finish"
+        }
+      }
+    }
+  },
+  "if": {
+    "required": [
+      "operatorCredential"
+    ]
+  },
+  "then": {
+    "properties": {
+      "installerIdentity": {
+        "properties": {
+          "mode": {
+            "const": "serviceaccount"
+          }
         }
       }
     }

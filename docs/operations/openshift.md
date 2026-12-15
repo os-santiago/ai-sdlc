@@ -18,6 +18,16 @@ cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, reposito
 ./install.sh openshift down   --config ocp.json          # lists, then asks for the cluster name
 ```
 
+**Log in once.** With an `operatorCredential` block in the file, a cluster
+administrator bootstraps a dedicated operator service account once (the
+first `up`, or `./install.sh openshift credentials bootstrap --config ocp.json
+--admin-user USER --password-stdin`). Every later command authenticates with
+its private kubeconfig and renews its bounded token by itself, so an expired
+`oc login` token no longer stops `up`, `status` or `down`. This is part of
+the install requirements: see
+[OpenShift operator credential](openshift-operator-credential.md) for what
+to provide, the process, rotation, revocation and troubleshooting.
+
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it
 would delete and stop, and `--forget-state` for a cluster that is already gone.
@@ -99,7 +109,9 @@ with a short-lived token of that service account, minted per run and kept
 in a private temporary kubeconfig
 ([installer service account](#installer-service-account)).
 `installerIdentity.mode: kubeconfig` runs everything with the configured
-kubeconfig instead.
+kubeconfig instead. With `operatorCredential`, the administrator tier runs as
+the [operator credential](openshift-operator-credential.md) instead of a
+personal login.
 
 With `install.tektonCI`, up also creates the administrator Group the CI
 admission policies exempt (`admins.group`, default `ai-sdlc-admins`) and
@@ -1397,7 +1409,10 @@ tokens. If the administrator's credential expires during the run, refreshes
 fail with a warning on stderr (without the token) and the current token
 stays valid until its own expiry. A run therefore outlives the
 administrator credential by at most one installer token, and up still needs
-a valid administrator credential when it starts.
+a valid administrator credential when it starts. The
+[operator credential](openshift-operator-credential.md) provides one that
+does not expire between runs: a dedicated service account whose bounded
+token up renews before it acts.
 
 Before the installer, up checks with `kubectl auth can-i` as the service
 account that each of its bindings is in effect: the ClusterRole, the

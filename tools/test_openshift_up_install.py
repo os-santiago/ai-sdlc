@@ -458,6 +458,9 @@ class Base(unittest.TestCase):
     def write(self, **changes):
         config = json.loads(EXAMPLE.read_text())
         config.update(kubeconfig='kubeconfig')
+        # The mocked cluster models the administrator kubeconfig, not the
+        # operator credential (test_openshift_operator_credential_install.py).
+        config.pop('operatorCredential', None)
         for key, value in changes.items():
             if key == 'install':
                 config['install'].update(value)
@@ -3738,6 +3741,7 @@ class InstallerIdentityTests(Base):
         import jsonschema
         schema = json.loads(up.SCHEMA.read_text())
         base = json.loads(EXAMPLE.read_text())
+        base.pop('operatorCredential')  # which requires mode serviceaccount
         for value in ({'mode': 'serviceaccount', 'tokenSeconds': 600}, {'mode': 'kubeconfig'}, {}, {'tokenSeconds': 86400}):
             with self.subTest(value):
                 jsonschema.validate(dict(base, installerIdentity=value), schema)

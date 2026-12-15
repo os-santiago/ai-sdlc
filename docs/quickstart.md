@@ -17,7 +17,9 @@ On an existing OpenShift cluster (the disposable beta), use
 `./install.sh openshift up --config FILE` instead. It installs the operators,
 then the stack, and `down` tears it down; see
 [OpenShift: quick start, one command](operations/openshift.md#quick-start-one-command).
-It is unit-tested only so far.
+A cluster administrator logs in once to bootstrap the
+[operator credential](operations/openshift-operator-credential.md); later
+commands renew it themselves and need no login. It is unit-tested only so far.
 
 ## Prerequisites
 
