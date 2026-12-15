@@ -244,10 +244,24 @@ def _maven_modules(root, files):
     return modules
 
 
+def _strip_block_comments(text):
+    """text without its closed /* ... */ comments (an unclosed /* is kept),
+    by searching for the delimiters: linear on any input."""
+    kept, at = [], 0
+    while True:
+        start = text.find('/*', at)
+        end = text.find('*/', start + 2) if start >= 0 else -1
+        if end < 0:
+            kept.append(text[at:])
+            return ''.join(kept)
+        kept.append(text[at:start])
+        at = end + 2
+
+
 def _gradle_modules(root):
     text = _read(root / 'settings.gradle') or _read(root / 'settings.gradle.kts')
     # Commented-out includes declare no project.
-    text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
+    text = _strip_block_comments(text)
     text = re.sub(r'(^|\s)//[^\n]*', r'\1', text)
     candidates = []
     for call in re.findall(r'include\s*\(?([^)\n]*)', text):
@@ -468,22 +482,23 @@ def _inline_list(value):
     """The raw items of a one-line [a, b] list, split at commas outside
     quotes, or None when the list nests, a quote is unbalanced, or a quoted
     item contains a comma (GitHub's value and the scan's could differ)."""
-    items, current, quote = [], [], None
+    items, current, quote, started = [], [], None, False
     for c in value[1:-1]:
         if quote:
             if c == ',':
                 return None
             if c == quote:
                 quote = None
-        elif c in ('"', "'") and not ''.join(current).strip():
+        elif c in ('"', "'") and not started:
             quote = c
         elif c in '[]{}':
             return None
         elif c == ',':
             items.append(''.join(current))
-            current = []
+            current, started = [], False
             continue
         current.append(c)
+        started = started or not c.isspace()
     if quote:
         return None
     items.append(''.join(current))
@@ -845,7 +860,7 @@ def _take_deeper(lines, indent):
 def _compose_images(root):
     images = []
     for name in ('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'):
-        images += re.findall(r'^\s*image:\s*["\']?([^\s"\']+)', _read(root / name), re.M)
+        images += re.findall(r'^[ \t]*image:[ \t]*["\']?([^\s"\']+)', _read(root / name), re.M)
     return images
 
 
@@ -860,7 +875,7 @@ _SKIPS_TESTS = re.compile(r'-D(skipTests|maven\.test\.skip|skipUTs)(=true)?(?![=
 # tasks (a Gradle task may carry its project path, :app:test). Whole words
 # only, so test-compile, -Dtest=... and testClasses are not the test phase.
 _BUILD_TOOLS = {
-    'maven': (('mvn', 'mvnw'), [(3, {'verify', 'test'}), (2, {'install', 'package'})]),
+    'maven': (('mvn', 'mvnw', 'mvnw.cmd'), [(3, {'verify', 'test'}), (2, {'install', 'package'})]),
     'gradle': (('gradle', 'gradlew'), [(3, {'test', 'check'}), (2, {'build'})]),
 }
 _TEST_STEP = {
@@ -1369,7 +1384,7 @@ def _python(root, notes):
         notes.append('The repository mentions pytest, which is not in the pinned Python image: the proposal runs '
                      'unittest discovery. Use a toolchain image with pytest and the dependencies, then change '
                      'verification.command.')
-    if re.search(r'^\s*(dependencies|install_requires)\s*=', text, re.M) or _read(root / 'requirements.txt').strip():
+    if re.search(r'^[ \t]*(dependencies|install_requires)[ \t]*=', text, re.M) or _read(root / 'requirements.txt').strip():
         notes.append('The project declares dependencies: tests run offline, so they must be in the toolchain image.')
     verification = {'image': IMAGES['python'],
                     'command': ['python3', '-I', '-B', '-m', 'unittest', 'discover', '-s', '.', '-t', '.', '-p', 'test_*.py'],

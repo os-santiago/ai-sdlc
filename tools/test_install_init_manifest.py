@@ -763,6 +763,32 @@ class CiParityTests(unittest.TestCase):
                     self.propose(dict(files, **{'.github/workflows/ci.yml': workflow}), ecosystem=ecosystem)
                     self.assertLess(time.monotonic() - started, 1.0)
 
+    def test_hostile_repository_files_are_read_in_linear_time(self):
+        """Re-audit: ~256 KiB repository files built to make a backtracking
+        pattern quadratic (quote runs, blank lines, unclosed comments)."""
+        import time
+        quotes = "a" + "'" * 262144
+        go = {'go.mod': 'module example.com/x\n\ngo 1.26\n', 'x_test.go': 'package x\n'}
+        cases = (
+            ('go', dict(go, **{'.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  t:\n    strategy:\n'
+                                                           '      matrix:\n        v: [' + quotes + ']\n'})),
+            ('go', dict(go, **{'.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  t:\n    strategy:\n'
+                                                           '      matrix: { v: [' + quotes + '] }\n'})),
+            ('go', dict(go, **{'docker-compose.yml': '\n' * 262144 + 'x'})),
+            ('python', {'pyproject.toml': '\n' * 262144 + 'x', 'tests/test_a.py': ''}),
+            ('python', {'setup.cfg': '\n' * 262144 + 'x', 'setup.py': '\n' * 262144 + 'x', 'tests/test_a.py': ''}),
+            ('gradle', {'settings.gradle': '/* ' * 87382, 'gradlew': '', 'src/test/java/T.java': ''}),
+        )
+        for ecosystem, files in cases:
+            with self.subTest(ecosystem=ecosystem, files=sorted(files)):
+                started = time.monotonic()
+                self.propose(files, ecosystem=ecosystem)
+                self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_block_comments_are_stripped_by_delimiter(self):
+        self.assertEqual(init._strip_block_comments("a/* x */b/* y\n*/c/* open"), 'abc/* open')
+        self.assertEqual(init._build_tool_score('maven', 'mvnw.cmd verify'), 3)
+
     def test_inline_matrix_lists_split_outside_quotes(self):
         head = 'on: [pull_request]\njobs:\n  t:\n    strategy:\n      matrix:\n        v: '
         for value, contexts in (("['17','21']", ['t (17)', 't (21)']),
