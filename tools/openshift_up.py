@@ -186,6 +186,8 @@ _LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?'
 _TIMEOUT = re.compile(r'[1-9][0-9]{0,4}[sm]')
 _CIDR = re.compile(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}')
 
+# How a team brings its own model endpoint (the required model step).
+BYO_MODEL_GUIDE = 'docs/operations/bring-your-own-model.md'
 PATH_FIELDS = ('codexAuthFile', 'modelUpstream', 'modelCredentialFile', 'projectManifest')
 BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', '--publication'), ('merge', '--merge'),
                  ('reviewRepair', '--review-repair'), ('reviewVerdictReask', '--review-verdict-reask'),
@@ -1155,6 +1157,20 @@ def check_route_ca(config):
         raise ValueError('production.bootstrap.routeCAFile does not exist: ' + bootstrap['routeCAFile'])
 
 
+def require_model(config):
+    """up only (down and status need no model): a candidate or verification
+    installation generates code with a model, so the configuration must name
+    the team's model endpoint (install.modelUpstream) before any cluster
+    change. Without it the installer would refuse only after the operators
+    and the sandbox are in place. install.codexAuthFile (a personal Codex CLI
+    login) is still accepted for development."""
+    spec = config['install']
+    if spec['profile'] in ('candidate', 'verification') and not spec.get('modelUpstream') and not spec.get('codexAuthFile'):
+        raise ValueError('install.profile ' + spec['profile'] + ' generates code with a model: set install.modelUpstream '
+                         'to your team\'s model endpoint document (and install.modelCredentialFile to its token file); '
+                         'see ' + BYO_MODEL_GUIDE)
+
+
 def load(path, action='up'):
     """The validated configuration with every path resolved against the
     file's directory (and ~ expanded). Credential files are never opened.
@@ -1172,6 +1188,8 @@ def load(path, action='up'):
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError('The OpenShift beta configuration is not valid JSON') from None
     validate(config)
+    if action == 'up':
+        require_model(config)
     base = path.resolve().parent
     resolved = copy.deepcopy(config)
     resolve = lambda value: (base / Path(value).expanduser()).resolve()
@@ -1372,6 +1390,9 @@ def installer_args(config, command='local'):
         argv += ['--production-url', spec['productionUrl']]
     if 'timeout' in spec and 'timeout' not in skip:
         argv += ['--timeout', spec['timeout']]
+    if command == 'local' and config.get('refreshModelCredential'):
+        # up --refresh-model-credential (a rotation, never recorded in the file).
+        argv.append('--refresh-model-credential')
     return argv + storage_args(config) + console_route_args(config)
 
 
@@ -3753,6 +3774,9 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser.add_argument('--yes', action='store_true', help='down: delete without the confirmation prompt')
     parser.add_argument('--remove-operators', action='store_true',
                         help='down: also remove the operators, KataConfig and RuntimeClass that up created (never others)')
+    parser.add_argument('--refresh-model-credential', action='store_true',
+                        help='up: replace the installed model endpoint token with install.modelCredentialFile '
+                        '(rotation; docs/operations/bring-your-own-model.md#rotate-the-token)')
     parser.add_argument('--forget-state', action='store_true',
                         help='down: only remove the local installer state of this cluster name (for a cluster already destroyed)')
     args = parser.parse_args(argv)
@@ -3764,7 +3788,13 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         raise ValueError('--plan applies to up and down; ./install.sh openshift status shows the drift bridge-sync corrects')
     if args.forget_state and (args.plan or args.remove_operators):
         raise ValueError('--forget-state touches no cluster; it takes no --plan or --remove-operators')
+    if args.refresh_model_credential and args.action != 'up':
+        raise ValueError('--refresh-model-credential applies to up only')
     config = load(args.config, args.action)
+    if args.refresh_model_credential:
+        if not config['install'].get('modelCredentialFile'):
+            raise ValueError('--refresh-model-credential needs install.modelCredentialFile: the file with the new token')
+        config['refreshModelCredential'] = True
     if args.action == 'up' and args.plan:
         print(json.dumps(plan_up(config), indent=2))
         return 0

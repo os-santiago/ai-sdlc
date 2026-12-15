@@ -316,12 +316,14 @@
         "modelUpstream": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 4096
+          "maxLength": 4096,
+          "description": "Path to your team's model endpoint document (docs/operations/bring-your-own-model.md), relative to this file. up requires it for the candidate and verification profiles unless install.codexAuthFile (a development login) is set"
         },
         "modelCredentialFile": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 4096
+          "maxLength": 4096,
+          "description": "Path to a file holding the model endpoint's bearer token (one line, never in this file); stored in the installer-owned Secret ai-sdlc-model-upstream-credential"
         },
         "projectManifest": {
           "type": "string",
