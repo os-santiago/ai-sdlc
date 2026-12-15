@@ -295,10 +295,11 @@ its own and changes no rule:
    applies to the exported delta, so the counts match what verification and
    publication count for the same tree. A rename counts as a deletion and a
    new file (`--no-renames`), and only the owner's execute bit makes a file
-   0755, as in the export. A node the export refuses outright (a link, a
-   nested repository, a hard-linked or setuid file) counts as one changed
-   path with a mode violation, although the export of such a workspace fails
-   as a whole. The check writes nothing to the repository. The baseline
+   0755, as in the export. A link or a nested repository, which the export
+   refuses outright, counts as one changed path with a mode violation,
+   although the export of such a workspace fails as a whole. A regular file
+   with several hard links or a setuid, setgid or sticky bit is not detected
+   by the check (it reads as 0644 or 0755); the export refuses it instead. The check writes nothing to the repository. The baseline
    commit holds the imported files' exact bytes (it is created without
    attributes, like every trusted git call), so a CRLF file under a
    normalizing `.gitattributes` rule is not counted as changed when the
