@@ -155,8 +155,9 @@ func testExclusions(args []string) []project.TestExclusion {
 
 // Publication is installation-controlled assignment context: the allow and
 // deny patterns and size limits of the repository's reviewed manifest
-// (project.Publication without its commit identity). It only informs the
-// prompt; verification and publication enforce the manifest itself.
+// (project.Publication without its commit identity). It informs the prompt
+// and the launcher's scope check before handoff (scope_check.go), which
+// grants nothing; verification and publication enforce the manifest itself.
 type Publication struct {
 	Allow           []string `json:"allow"`
 	Deny            []string `json:"deny,omitempty"`
@@ -168,7 +169,7 @@ type Publication struct {
 // valid applies the manifest's own publication rules (bounded counts, safe
 // glob characters), so every pattern the prompt states is reviewed data.
 func (p Publication) valid() bool {
-	return project.Publication{Allow: p.Allow, Deny: p.Deny, MaxChangedFiles: p.MaxChangedFiles, MaxChangedBytes: p.MaxChangedBytes, MaxFileBytes: p.MaxFileBytes}.Validate() == nil
+	return p.project().Validate() == nil
 }
 
 // Verification is installation-controlled assignment context, never issue or

@@ -17,7 +17,9 @@ type snapshotFixture struct {
 	ctx    context.Context
 }
 
-func newSnapshotFixture(t *testing.T, files map[string]string) snapshotFixture {
+// newSnapshotFixture commits files as the baseline; the executable ones are
+// committed with mode 0755.
+func newSnapshotFixture(t *testing.T, files map[string]string, executable ...string) snapshotFixture {
 	t.Helper()
 	if _, err := os.Stat("/usr/bin/git"); err != nil {
 		t.Fatal("real Git required for the snapshot test")
@@ -34,6 +36,11 @@ func newSnapshotFixture(t *testing.T, files map[string]string) snapshotFixture {
 	f.ctx = ctx
 	for name, body := range files {
 		f.write(name, body)
+	}
+	for _, name := range executable {
+		if err := os.Chmod(filepath.Join(f.repo, name), 0755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := InitializeBaseline(ctx, parent, t.TempDir()); err != nil {
 		t.Fatal(err)

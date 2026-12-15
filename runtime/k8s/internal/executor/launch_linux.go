@@ -283,11 +283,20 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		stop.calls = CallBudget{CallBudgetVersion, start.PodUID, calls}
 	}
 	end := runGeneration(runCtx, p, stop, env, args, tail)
+	// The scope check (issue #1296): a clean exit whose candidate is
+	// outside the publication scope continues once while the generation's
+	// budgets allow. It runs before the build check, so the change it
+	// reverts or consolidates is built before handoff; the build check
+	// counts its steps and run (priorSteps, priorRuns).
+	priorSteps, priorRuns := 0, 0
+	if end.err == nil && !end.byCallBudget && scopeCheckApplies(a, p) {
+		end, priorSteps, priorRuns = scopeChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end)
+	}
 	// The build check (issue #1097): a clean exit with an unbuilt final edit
 	// continues while the generation's budgets allow, and is labeled
 	// otherwise. Every other exit of the first run is returned as before.
 	if end.err == nil && !end.byCallBudget && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
-		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end)
+		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, priorSteps, priorRuns)
 	}
 	label, err := end.label, end.err
 	// SCC's original termination, for the operator log only (issue #1030):
@@ -425,10 +434,13 @@ func collectEnds(p Profile, stop ends, stopped, spent func() bool) (byStop, byCa
 // the run's own time cuts (runCtx), gets that candidate restored, within the
 // launcher's own bound (ctx), and is salvaged. It returns the last run's end,
 // unbuilt when the generation still ends cleanly with such an edit.
-func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun) sccRun {
+// priorSteps and priorRuns are the steps and runs of a scope check
+// continuation before it (scopeChecked), 0 when none ran: the build check's
+// continuations stay within the steps the first run was given.
+func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun, priorSteps, priorRuns int) sccRun {
 	diff := generatortools.GitCandidate("/usr/bin/git", WorkspaceDirectory+"/git", WorkspaceDirectory+"/repository", WorkspaceDirectory+"/tmp")
 	summary := SummaryFile(WorkspaceDirectory)
-	usedSteps, readable := 0, true
+	usedSteps, readable := priorSteps, true
 	for n := 0; ; n++ {
 		steps, ok := summarySteps(summary)
 		usedSteps, readable = usedSteps+steps, readable && ok
@@ -444,7 +456,7 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop end
 		if err != nil || len(modules) == 0 {
 			return end
 		}
-		plan, fits := buildNudge(p, n, n+1, usedSteps, len(records), time.Since(started))
+		plan, fits := buildNudge(p, n, priorRuns+n+1, usedSteps, len(records), time.Since(started))
 		if !readable || !fits {
 			end.unbuilt = true
 			return end
@@ -458,7 +470,7 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop end
 		finished, err := snapshotWorkspace(runCtx, WorkspaceDirectory)
 		// The snapshot takes time of its own: the continuation's budget is
 		// measured again after it.
-		plan, fits = buildNudge(p, n, n+1, usedSteps, len(records), time.Since(started))
+		plan, fits = buildNudge(p, n, priorRuns+n+1, usedSteps, len(records), time.Since(started))
 		if err != nil || !fits || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", WorkspaceDirectory, n)) != nil {
 			end.unbuilt = true
 			return end
@@ -494,7 +506,13 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop end
 // continuationArguments are sccArguments for a continuation: its prompt and
 // the step and time budget buildNudge allowed.
 func continuationArguments(p Profile, prompt string, plan nudgePlan) []string {
-	args := sccArguments(p, prompt, WorkspaceDirectory)
+	return continuationArgumentsAt(p, WorkspaceDirectory, prompt, plan)
+}
+
+// continuationArgumentsAt is continuationArguments for the generation whose
+// state directory is stateDirectory.
+func continuationArgumentsAt(p Profile, stateDirectory, prompt string, plan nudgePlan) []string {
+	args := sccArguments(p, prompt, stateDirectory)
 	for i := 0; i+1 < len(args); i++ {
 		switch args[i] {
 		case "--max-seconds":

@@ -398,6 +398,31 @@ honors it. With either one older, a model-provider failure stops as before.
 This changes no configuration: the execution configuration, its digest and
 every compiled workload are unchanged.
 
+#### Scope check continuation (no exit code of its own)
+
+Issue #1296. For a first attempt with generator tools and a publication scope,
+the launcher runs the
+[scope check](verification-repair.md#scope-check-before-handoff) after SCC's
+clean exit and before the build check: when the workspace's changes are
+outside the publication scope (counted exactly as verification counts the
+exported delta) and the generation's budgets fit, SCC runs once more with a
+fixed note listing the violations. It adds no exit code and no capture label.
+The continuation's own end maps as the build check's does: a clean end goes
+on to the build check (and possibly exit 28), a call-budget, step-budget,
+livelock or controller stop end keeps its code (25, 26, 23 or 27), and one
+that fails on its own gets the finished candidate restored and goes on with
+the first run's clean end, where the build check can then only label (exit 28
+when the candidate holds an unbuilt final edit or the restore fails). A candidate still
+outside the scope is exported unchanged, and verification refuses it as
+`out-of-publication-scope` or `delta-too-large` as before.
+
+To tell whether a scope continuation ran, look in the generation's state
+directory for `run/prompt-scope-check.md` and `run/summary-scope.json` (the
+first run's summary, moved aside). The step trace includes the
+continuation's steps, since SCC appends every run to one audit log. A
+candidate inside the scope, or a check that could not tell, leaves neither
+file.
+
 #### Unbuilt-final-edit exit 28
 
 Issue #1097. With generator tools offered, the launcher runs the

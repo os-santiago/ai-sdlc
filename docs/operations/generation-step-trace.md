@@ -121,7 +121,9 @@ release.
   passing `build_test` run covered (exit 28,
   [build check](verification-repair.md#build-before-finishing-build-check))
   logs `generationEnded=unbuilt-final-edit`; its trace includes the steps of
-  any continuation the build check started (SCC appends to one audit log).
+  any continuation the build check or the
+  [scope check](verification-repair.md#scope-check-before-handoff) started
+  (SCC appends to one audit log). The scope check adds no trace field.
   A step-budget or livelock run that left no change, and so was not captured, adds
   `trace=...` to its `stopped safely: worker-exit` line. So does a generation
   whose capture was refused, for example

@@ -33,13 +33,20 @@ import (
 // mailbox's call limit with the earlier runs (CallLimit, #957): a
 // continuation that reaches it ends on the step budget, as the first run
 // would, and is exported with what its completed steps wrote.
+//
+// The publication scope check (scope_check.go, issue #1296) runs before the
+// build check, with at most one continuation of its own. When it ran, the
+// build check starts from its end and counts its steps and its run, so the
+// whole generation still stays within the first run's steps.
 
 // UnbuiltFinalEditExitCode is the launcher's exit code for a clean generation
 // that ended with an unbuilt final edit (candidate.UnbuiltFinalEditExitCode).
 const UnbuiltFinalEditExitCode = candidate.UnbuiltFinalEditExitCode
 
-// MaxBuildNudges bounds the continuations of one generation, so a generator
-// that keeps editing after its last build cannot keep the launcher looping.
+// MaxBuildNudges bounds the build check's continuations of one generation,
+// so a generator that keeps editing after its last build cannot keep the
+// launcher looping. A scope check continuation before them is not counted
+// here; it is at most one, and its steps are.
 const MaxBuildNudges = 2
 
 // MinNudgeSteps is the least step budget a continuation starts with: one
