@@ -114,6 +114,66 @@ FIXTURES = {
                                     '    steps:\n      - run: true\n  test:\n    name: Go tests\n'
                                     '    runs-on: ubuntu-latest\n    steps:\n      - run: true\n',
     },
+    # Shaped like spring-projects/spring-petclinic (bring-your-own-repository trial): Maven and Gradle
+    # builds, H2 by default and PostgreSQL/MySQL only in profile files,
+    # Docker-gated Testcontainers tests, a path-filtered deployment workflow
+    # and matrix build jobs whose check is "build (17)".
+    'spring-petclinic': {
+        'pom.xml': pom('spring-petclinic', ['org.springframework.boot:spring-boot-starter-data-jpa',
+                                            'com.h2database:h2', 'org.postgresql:postgresql',
+                                            'org.springframework.boot:spring-boot-testcontainers',
+                                            'org.springframework.boot:spring-boot-docker-compose']),
+        'build.gradle': "plugins { id 'org.springframework.boot' version '4.2.0' }\n",
+        'settings.gradle': "rootProject.name = 'spring-petclinic'\n",
+        'gradlew': '#!/bin/sh\n',
+        'mvnw': '#!/bin/sh\n',
+        'src/main/resources/application.properties': 'database=h2\n'
+                                                     'spring.sql.init.schema-locations=classpath*:db/${database}/schema.sql\n',
+        'src/main/resources/application-postgres.properties':
+            'spring.datasource.url=${POSTGRES_URL:jdbc:postgresql://localhost/petclinic}\n',
+        'src/main/java/org/springframework/samples/petclinic/PetClinicApplication.java': 'package x;\n',
+        'src/test/java/org/springframework/samples/petclinic/PostgresIntegrationTests.java': 'package x;\n',
+        'docker-compose.yml': 'services:\n  mysql:\n    image: mysql:9.5\n  postgres:\n    image: postgres:18.1\n',
+        '.github/workflows/deploy-and-test-cluster.yml':
+            'name: Deploy and Test Cluster\non:\n  push:\n    branches: [main]\n    paths:\n      - k8s/**\n'
+            '  pull_request:\n    branches: [main]\n    paths:\n      - k8s/**\njobs:\n  deploy-and-test-cluster:\n'
+            '    runs-on: ubuntu-latest\n    steps:\n      - run: kubectl apply -f k8s/\n',
+        '.github/workflows/gradle-build.yml':
+            "name: Java CI with Gradle\non:\n  pull_request:\n    branches: [ main ]\njobs:\n  build:\n"
+            "    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        java: [ '17' ]\n    steps:\n"
+            "      - uses: actions/setup-java@v5\n        with:\n          java-version: ${{matrix.java}}\n"
+            "      - name: Build with Gradle\n        run: ./gradlew build\n",
+        '.github/workflows/maven-build.yml':
+            "name: Java CI with Maven\non:\n  pull_request:\n    branches: [ main ]\njobs:\n  build:\n"
+            "    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        java: [ '17' ]\n    steps:\n"
+            "      - uses: actions/setup-java@v5\n        with:\n          java-version: ${{matrix.java}}\n"
+            "      - name: Build with Maven\n        run: ./mvnw -B verify\n",
+    },
+    # Shaped like kentcdodds/cross-env (bring-your-own-repository trial): npm and Vitest, a lockfile
+    # whose entries lack resolved/integrity, and a matrix job with a name.
+    'npm-vitest': {
+        'package.json': json.dumps({'name': 'cross-env', 'scripts': {'test': 'vitest', 'lint': 'eslint .',
+                                                                     'typecheck': 'tsc --noEmit'},
+                                    'devDependencies': {'vitest': '^3.2.4', 'typescript': '^5.8.3'}}),
+        'package-lock.json': json.dumps({'lockfileVersion': 3, 'packages': {
+            '': {'name': 'cross-env'},
+            'node_modules/vitest': {'version': '3.2.4', 'resolved': 'https://registry.npmjs.org/vitest/-/vitest-3.2.4.tgz',
+                                    'integrity': 'sha512-x'},
+            'node_modules/word-wrap': {'version': '1.2.5', 'dev': True}}}),
+        'vitest.config.ts': 'export default {}\n',
+        'src/index.ts': 'export {};\n',
+        'src/__tests__/index.test.ts': "test('ok', () => {});\n",
+        '.github/workflows/validate.yml':
+            'name: Validate\non:\n  pull_request:\n    branches: [main]\njobs:\n  build:\n'
+            '    name: Build and Validate\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n'
+            '        node-version: [lts/-1, lts/*, latest]\n    steps:\n      - uses: actions/setup-node@v6\n'
+            '        with:\n          node-version: ${{ matrix.node-version }}\n      - name: Install\n'
+            '        run: npm ci\n      - run: npm run typecheck\n      - run: npm run lint\n'
+            '      - run: npm run test:coverage\n'
+            '  e2e:\n    name: E2E Tests\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n'
+            '        os:\n          - ubuntu-latest\n          - windows-latest\n    steps:\n'
+            '      - run: |\n          npm ci\n          node e2e/test.js\n',
+    },
 }
 
 
@@ -265,6 +325,8 @@ class ReviewFindingTests(unittest.TestCase):
             files['m%d/build.gradle' % i] = ("implementation 'org.springframework.boot:spring-boot-starter'\n"
                                              "runtimeOnly 'org.postgresql:postgresql'\n")
             files['m%d/src/test/java/T.java' % i] = 'class T {}\n'
+            files['m%d/src/main/resources/application.properties' % i] = \
+                'spring.datasource.url=jdbc:postgresql://db:5432/m%d\n' % i
         manifest, notes = self.propose(files)
         v = manifest['verification']
         self.assertEqual([s['name'] for s in v['services']], ['m0-db'])
@@ -350,6 +412,11 @@ class ReviewFindingTests(unittest.TestCase):
     def test_check_context_is_bounded_in_bytes(self):
         with self.assertRaisesRegex(ValueError, 'merge.required'):
             self.propose({'go.mod': 'module x\n', 'a_test.go': ''}, check='\u00e1' * 65)
+        # A long detected name is cut to 128 bytes, not refused.
+        manifest, _ = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                    '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  test:\n'
+                                    '    name: ' + '\U0001f528' * 40 + '\n'})
+        self.assertEqual(manifest['merge']['required'][0]['context'], '\U0001f528' * 32)
 
     def test_review_target_must_be_a_regular_file(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -359,6 +426,145 @@ class ReviewFindingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'not a regular file'):
                 init.init_manifest('example/x', path=root, output=output, force=True)
             self.assertFalse(output.exists())
+
+
+class CiParityTests(unittest.TestCase):
+    """Bring-your-own-repository trial (2026-12-15): the proposal must require the checks CI really reports
+    and state what the required job runs, so verification can match it."""
+
+    def propose(self, files, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            return init.propose_manifest('example/edge', materialize(files, directory), **options)
+
+    def jobs(self, workflow):
+        with tempfile.TemporaryDirectory() as directory:
+            return init._workflow_jobs(materialize({'.github/workflows/ci.yml': workflow}, directory))
+
+    def test_matrix_jobs_report_one_check_per_combination(self):
+        head = 'on: [pull_request]\njobs:\n  test:\n'
+        cases = {
+            # No name: "<id> (<values>)", in axis order.
+            "    strategy:\n      matrix:\n        java: [ '17', 21 ]\n        os: [linux]\n":
+                ['test (17, linux)', 'test (21, linux)'],
+            # A static name keeps the values suffix; block lists work too.
+            '    name: Unit\n    strategy:\n      matrix:\n        node:\n          - 20\n          - "22"\n':
+                ['Unit (20)', 'Unit (22)'],
+            # A name that uses the matrix is expanded instead.
+            '    name: Node.js ${{ matrix.node-version }}\n    strategy:\n      matrix:\n'
+            '        node-version:\n          - 22\n          - latest\n': ['Node.js 22', 'Node.js latest'],
+        }
+        for body, contexts in cases.items():
+            with self.subTest(body=body):
+                [job] = self.jobs(head + body + '    steps:\n      - run: true\n')
+                self.assertEqual((job['contexts'], job['matrix']), (contexts, 'expanded'))
+
+    def test_matrices_that_cannot_be_expanded_are_flagged(self):
+        head = 'on: [pull_request]\njobs:\n  test:\n    strategy:\n      matrix:\n'
+        for body in ('        node: [20]\n        include:\n          - node: 22\n',
+                     '        node: ${{ fromJSON(needs.setup.outputs.versions) }}\n',
+                     '        node: [' + ', '.join(str(n) for n in range(17)) + ']\n'):
+            with self.subTest(body=body):
+                [job] = self.jobs(head + body)
+                self.assertEqual((job['contexts'], job['matrix']), (['test'], 'unresolved'))
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                        '.github/workflows/ci.yml': head + '        go: [1]\n        exclude:\n'
+                                        '          - go: 1\n    steps:\n      - run: go test ./...\n'})
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'test')
+        self.assertTrue(any('cannot expand' in n for n in notes))
+
+    def test_path_filtered_workflows_are_not_required(self):
+        filtered = ('on:\n  pull_request:\n    paths:\n      - docs/**\njobs:\n  test:\n    steps:\n'
+                    '      - run: go test ./...\n')
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                        '.github/workflows/a-docs.yml': filtered,
+                                        '.github/workflows/b.yml': 'on: [pull_request]\njobs:\n  lint:\n'
+                                        '    steps:\n      - run: true\n'})
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'lint')
+        self.assertTrue(any('a-docs.yml run on pull requests only when certain paths change' in n for n in notes))
+        # paths under push only do not filter pull requests.
+        [job] = self.jobs('on:\n  push:\n    paths: [src/**]\n  pull_request:\n    branches: [main]\njobs:\n'
+                          '  test:\n    steps:\n      - run: true\n')
+        self.assertFalse(job['filtered'])
+        # With nothing else, the filtered job is proposed with a warning.
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': '', '.github/workflows/a.yml': filtered})
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'test')
+        self.assertTrue(any('no other pull request job was found' in n for n in notes))
+
+    def test_the_job_that_runs_the_tests_is_required_and_described(self):
+        manifest, notes = GoldenProposalTests().propose('spring-petclinic')
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build (17)', 'appID': 15368}])
+        self.assertTrue(any('build (maven-build.yml) runs: `./mvnw -B verify`' in n for n in notes))
+        self.assertTrue(any(n.startswith('CI sets up java 17; the proposed image provides JDK 25') for n in notes))
+        manifest, notes = GoldenProposalTests().propose('npm-vitest')
+        self.assertEqual([c['context'] for c in manifest['merge']['required']],
+                         ['Build and Validate (lts/-1)', 'Build and Validate (lts/*)', 'Build and Validate (latest)'])
+        self.assertTrue(any('`npm run typecheck`; `npm run lint`; `npm run test:coverage`' in n
+                            and 'verification.analysis' in n for n in notes))
+        self.assertTrue(any('is a matrix' in n for n in notes))
+
+    def test_block_run_steps_are_listed(self):
+        [_, e2e] = self.jobs(FIXTURES['npm-vitest']['.github/workflows/validate.yml'])
+        self.assertEqual(e2e['runs'], ['npm ci', 'node e2e/test.js'])
+        self.assertEqual(e2e['contexts'], ['E2E Tests (ubuntu-latest)', 'E2E Tests (windows-latest)'])
+
+    def test_workflow_text_in_the_notes_has_no_control_characters(self):
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                        '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  test:\n'
+                                        '    name: "unit\u202e"\n    steps:\n'
+                                        '      - run: go test ./... \x1b[2J`rm`\n'})
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'unit')
+        [described] = [n for n in notes if 'runs:' in n]
+        self.assertIn("`go test ./... [2J'rm'`", described)
+        self.assertFalse(any(init._hidden(n) for n in notes))
+
+    def test_spring_postgres_only_in_a_profile_gets_no_service(self):
+        manifest, notes = GoldenProposalTests().propose('spring-petclinic')
+        v = manifest['verification']
+        self.assertNotIn('services', v)
+        self.assertNotIn('env', v)
+        self.assertTrue(any('Testcontainers and Spring Boot Docker Compose' in n and 'fewer tests than CI' in n
+                            for n in notes))
+        # A default-profile PostgreSQL datasource in application.yml does get one.
+        files = dict(FIXTURES['spring-petclinic'])
+        files['src/main/resources/application.yml'] = 'spring:\n  datasource:\n    url: jdbc:postgresql://db:5432/clinic\n'
+        manifest, _ = self.propose(files)
+        self.assertEqual(manifest['verification']['services'][0]['env']['POSTGRES_DB'], 'clinic')
+        self.assertEqual(manifest['verification']['env']['SPRING_DATASOURCE_URL'],
+                         'jdbc:postgresql://localhost:5432/clinic')
+
+    def test_vitest_writes_junit_and_incomplete_lockfiles_use_a_local_cache_copy(self):
+        manifest, notes = GoldenProposalTests().propose('npm-vitest')
+        v = manifest['verification']
+        self.assertEqual(v['result']['junitPath'], 'ai-sdlc-junit.xml')
+        self.assertEqual(v['command'][2],
+                         'mkdir -p /tmp/npm-cache && cp -R /deps/. /tmp/npm-cache/ && npm ci --offline --ignore-scripts '
+                         '--cache /tmp/npm-cache && npm test -- --run --reporter=default --reporter=junit '
+                         '--outputFile.junit=ai-sdlc-junit.xml')
+        self.assertTrue(any('1 package(s) without "resolved" and "integrity" (for example word-wrap)' in n
+                            for n in notes))
+        # A complete lockfile installs from the read-only cache; `vitest run`
+        # gets no second --run; a compound script is left alone.
+        files = dict(FIXTURES['npm-vitest'])
+        files['package-lock.json'] = json.dumps({'lockfileVersion': 3, 'packages': {
+            '': {}, 'node_modules/a': {'resolved': 'https://r/a.tgz', 'integrity': 'sha512-a'},
+            'node_modules/b': {'link': True}}})
+        files['package.json'] = json.dumps({'scripts': {'test': 'vitest run --coverage'}})
+        manifest, _ = self.propose(files)
+        self.assertEqual(manifest['verification']['command'][2],
+                         'npm ci --offline --ignore-scripts --cache /deps && npm test -- --reporter=default '
+                         '--reporter=junit --outputFile.junit=ai-sdlc-junit.xml')
+        files['package.json'] = json.dumps({'scripts': {'test': 'vitest run && npm run size'}})
+        manifest, notes = self.propose(files)
+        self.assertNotIn('junitPath', manifest['verification']['result'])
+        self.assertTrue(any('No JUnit report is configured' in n for n in notes))
+
+    def test_a_default_branch_other_than_main_is_flagged(self):
+        files = {'go.mod': 'module x\n', 'a_test.go': '', '.git/HEAD': 'ref: refs/heads/master\n'}
+        _, notes = self.propose(files)
+        self.assertTrue(notes[2].startswith('WARNING: the checkout is on branch "master"'))
+        files['.git/HEAD'] = 'ref: refs/heads/main\n'
+        _, notes = self.propose(files)
+        self.assertFalse(any('WARNING: the checkout' in n for n in notes))
 
 
 class ValidationTests(unittest.TestCase):

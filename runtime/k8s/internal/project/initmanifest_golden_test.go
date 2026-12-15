@@ -12,7 +12,7 @@ import (
 // here, strictly, and keep the merge floor and the offline network.
 func TestInitManifestGoldenProposalsParse(t *testing.T) {
 	paths, err := filepath.Glob("testdata/initmanifest/*.project.json")
-	if err != nil || len(paths) < 7 {
+	if err != nil || len(paths) < 9 {
 		t.Fatalf("golden proposals missing: %v %v", paths, err)
 	}
 	for _, path := range paths {

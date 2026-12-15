@@ -7,9 +7,12 @@ no build tool, script or test of the repository runs.
 
 What it detects: the build tool (Maven, Gradle, npm/pnpm/yarn, Python, Go),
 the test-bearing modules, the offline test command, the test and harness
-globs, a merged JUnit report where the build writes one, backing services the
-tests expect (PostgreSQL from Quarkus or Spring datasources and from a
-docker-compose file), and the CI job to require for merge.
+globs, a merged JUnit report where the build writes one (or Vitest's built-in
+reporter can), backing services the tests expect (PostgreSQL from Quarkus or
+default-profile Spring datasources and from a docker-compose file), and the
+CI job to require for merge: the pull request job that runs the tests, with
+one check per matrix combination, described in the notes (its commands and
+toolchain version) so verification can be made to match it.
 
 The proposal never weakens the manifest defaults: network stays `none`, the
 exit code is always required, the merge section requires strict checks,
@@ -85,6 +88,10 @@ MAX_SERVICES = 6
 MAX_WORKFLOWS = 64
 MAX_WORKFLOW_BYTES = 2 * 1024 * 1024
 MAX_COMMAND_ARG = 1024
+# Matrix checks of one job, run commands and their length kept for the review notes.
+MAX_CHECKS = 16
+MAX_RUNS = 12
+MAX_RUN_TEXT = 200
 
 HARNESS = {
     'maven': ['pom.xml', '**/pom.xml', '.mvn/**', 'mvnw', 'mvnw.cmd', '**/src/test/resources/**',
@@ -284,17 +291,40 @@ def inspect_repository(root):
         modules['maven'] = _maven_modules(root, files)
     if 'gradle' in found:
         modules['gradle'] = _gradle_modules(root)
+    jobs = _workflow_jobs(root)
     return {'ecosystems': found, 'modules': modules, 'files': len(files),
-            'workflowChecks': _workflow_checks(root), 'compose': _compose_images(root)}
+            'workflowChecks': [c for job in jobs for c in job['contexts']], 'workflowJobs': jobs,
+            'compose': _compose_images(root), 'defaultBranch': _checkout_branch(root)}
+
+
+def _checkout_branch(root):
+    """The branch the checkout's HEAD names (a fresh clone's is the default
+    branch), or None (detached, a worktree's .git file, unreadable)."""
+    match = re.fullmatch(r'ref: refs/heads/([A-Za-z0-9._/-]{1,255})\s*', _read(root / '.git' / 'HEAD'))
+    return match.group(1) if match else None
 
 
 def _workflow_checks(root):
-    """Check names of the repository's GitHub Actions jobs (the job `name`, or
-    its id), read with an indentation scan: no YAML library is needed."""
-    checks = []
+    """Check contexts of the repository's pull request jobs, in workflow order
+    (see _workflow_jobs)."""
+    return [context for job in _workflow_jobs(root) for context in job['contexts']]
+
+
+def _workflow_jobs(root):
+    """The GitHub Actions jobs that run on pull requests, read with an
+    indentation scan (no YAML library is needed), in workflow file order:
+
+        {'id', 'workflow', 'contexts': [...check contexts...], 'runs': [...run commands...],
+         'versions': {'java': ..., 'node': ...}, 'filtered': bool, 'matrix': 'none'|'expanded'|'unresolved'}
+
+    A job reports one check per matrix combination: "<name> (<values>)", or
+    its name with ${{ matrix.<axis> }} replaced when the name uses them.
+    filtered marks a workflow whose pull_request trigger has a paths filter,
+    so it does not report on every pull request."""
+    jobs = []
     directory = root / '.github' / 'workflows'
     if not _direct(directory):
-        return checks
+        return jobs
     try:
         workflows = []
         for entry in directory.iterdir():
@@ -303,52 +333,224 @@ def _workflow_checks(root):
             if len(workflows) > MAX_WORKFLOWS:
                 break
     except OSError:
-        return checks
+        return jobs
     budget = MAX_WORKFLOW_BYTES
     for workflow in sorted(workflows)[:MAX_WORKFLOWS]:
         text = _read(workflow)[:budget]
         budget -= len(text)
         if budget <= 0:
             break
-        if not _runs_on_pull_requests(text):
+        runs, filtered = _pull_request_trigger(text)
+        if not runs:
             # A push-only workflow never reports a check on a pull request.
             continue
-        lines = text.splitlines()
-        in_jobs, job_indent, current = False, None, None
-        for line in lines:
-            if not line.strip() or line.lstrip().startswith('#'):
-                continue
-            indent = len(line) - len(line.lstrip(' '))
-            if indent == 0:
-                in_jobs = line.rstrip() == 'jobs:'
-                job_indent = current = None
-                continue
-            if not in_jobs:
-                continue
-            if job_indent is None:
-                job_indent = indent
-            if indent == job_indent:
-                match = re.fullmatch(r'\s*([A-Za-z0-9_-]+):\s*', line)
-                current = match.group(1) if match else None
-                if current:
-                    checks.append(current)
-            elif current and indent == job_indent + 2:
-                match = re.fullmatch(r'\s*name:\s*["\']?([^"\'#${}]+?)["\']?\s*(#.*)?', line)
-                if match:
-                    checks[-1] = match.group(1).strip()
-    return checks
+        for job_id, block in _job_blocks(text):
+            job = _job(job_id, block)
+            job.update(workflow=workflow.name, filtered=filtered)
+            jobs.append(job)
+    return jobs
+
+
+def _significant(lines):
+    """(indent, text) of the non-blank, non-comment lines."""
+    for line in lines:
+        if line.strip() and not line.lstrip().startswith('#'):
+            yield len(line) - len(line.lstrip(' ')), line
+
+
+def _job_blocks(text):
+    """(job id, lines of its body) of each job under the top-level jobs key."""
+    blocks, in_jobs, job_indent, current = [], False, None, None
+    for indent, line in _significant(text.splitlines()):
+        if indent == 0:
+            in_jobs = line.rstrip() == 'jobs:'
+            job_indent = current = None
+            continue
+        if not in_jobs:
+            continue
+        if job_indent is None:
+            job_indent = indent
+        if indent == job_indent:
+            match = re.fullmatch(r'\s*([A-Za-z0-9_-]+):\s*', line)
+            current = None
+            if match:
+                current = []
+                blocks.append((match.group(1), current))
+        elif indent > job_indent and current is not None:
+            current.append(line)
+    return blocks
+
+
+def _scalar(value):
+    """A plain or quoted YAML scalar without its quotes and trailing comment."""
+    value = value.strip()
+    if value[:1] in ('"', "'"):
+        end = value.find(value[0], 1)
+        return value[1:end] if end > 0 else value[1:]
+    return re.sub(r'\s+#.*$', '', value).strip()
+
+
+def _child(block, key):
+    """(indent, lines) of the mapping under the first `key:` of the block, or
+    (None, [])."""
+    for index, line in enumerate(block):
+        if not re.fullmatch(r'\s*%s:\s*(#.*)?' % re.escape(key), line):
+            continue
+        indent = len(line) - len(line.lstrip(' '))
+        body = []
+        for deeper, item in _significant(block[index + 1:]):
+            if deeper <= indent:
+                break
+            body.append(item)
+        return indent, body
+    return None, []
+
+
+def _matrix(block):
+    """[(axis, [values])] of a literal strategy matrix, None when the job has
+    no matrix, or 'unresolved' when it is computed or uses include/exclude."""
+    _, strategy = _child(block, 'strategy')
+    if not strategy:
+        return None
+    _, matrix = _child(strategy, 'matrix')
+    if not matrix:
+        inline = [l for l in strategy if re.match(r'\s*matrix:\s*\S', l)]
+        return 'unresolved' if inline else None
+    lines = list(_significant(matrix))
+    axis_indent = lines[0][0]
+    axes, current = [], None
+    for indent, line in lines:
+        if indent == axis_indent:
+            match = re.fullmatch(r'\s*([A-Za-z0-9_-]+):\s*(.*?)\s*', line)
+            if not match or match.group(1) in ('include', 'exclude') or '${{' in line:
+                return 'unresolved'
+            value = re.sub(r'\s+#.*$', '', match.group(2))
+            if value.startswith('['):
+                if not value.endswith(']'):
+                    return 'unresolved'
+                values = [_scalar(v) for v in value[1:-1].split(',') if v.strip()]
+                axes.append((match.group(1), values))
+                current = None
+            elif value:
+                return 'unresolved'
+            else:
+                current = (match.group(1), [])
+                axes.append(current)
+        elif current is not None and re.match(r'\s*-\s+\S', line) and indent > axis_indent:
+            item = re.sub(r'^\s*-\s+', '', line)
+            if ':' in item and not item.lstrip().startswith(('"', "'")):
+                return 'unresolved'
+            current[1].append(_scalar(item))
+        else:
+            return 'unresolved'
+    if not axes or any(not values for _, values in axes):
+        return 'unresolved'
+    return axes
+
+
+def _job(job_id, block):
+    name = None
+    child = min((indent for indent, _ in _significant(block)), default=0)
+    for indent, line in _significant(block):
+        if indent == child:
+            match = re.fullmatch(r'\s*name:\s*(.+?)\s*', line)
+            if match:
+                name = _scalar(match.group(1)) or None
+                break
+    matrix = _matrix(block)
+    base = name if name and '${{' not in name else job_id
+    if matrix is None:
+        contexts, state = [base], 'none'
+    elif matrix == 'unresolved':
+        contexts, state = [base], 'unresolved'
+    else:
+        combinations = [[]]
+        for axis, values in matrix:
+            combinations = [c + [(axis, v)] for c in combinations for v in values][:MAX_CHECKS + 1]
+        contexts, state = [], 'expanded'
+        for combination in combinations:
+            values = dict(combination)
+            if name and '${{' in name:
+                expanded = re.sub(r'\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}',
+                                  lambda m: values.get(m.group(1), m.group(0)), name)
+                if '${{' in expanded:
+                    contexts, state = [job_id], 'unresolved'
+                    break
+                contexts.append(expanded)
+            else:
+                contexts.append('%s (%s)' % (base, ', '.join(v for _, v in combination)))
+        if len(contexts) > MAX_CHECKS:
+            contexts, state = [base], 'unresolved'
+    runs, versions = [], {}
+    lines = list(_significant(block))
+    for index, (indent, line) in enumerate(lines):
+        match = re.fullmatch(r'(\s*(?:-\s+)?)run:\s*(.*?)\s*', line)
+        if match:
+            value = match.group(2)
+            key_indent = len(match.group(1))
+            if re.fullmatch(r'[|>][-+]?', value):
+                for deeper, item in lines[index + 1:]:
+                    if deeper <= key_indent:
+                        break
+                    runs.append(item.strip())
+            elif value:
+                runs.append(_scalar(value))
+        match = re.fullmatch(r'\s*(java|node|go|python)-version:\s*(.+?)\s*', line)
+        if match and match.group(1) not in versions:
+            value = match.group(2)
+            axis = re.fullmatch(r'["\']?\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}["\']?', value)
+            if value.startswith('['):
+                # The matrix axis itself (for example node-version: [20, 22]).
+                versions[match.group(1)] = ', '.join(_scalar(v) for v in value.strip('[]').split(',') if v.strip())
+            elif axis and isinstance(matrix, list) and axis.group(1) in dict(matrix):
+                versions[match.group(1)] = ', '.join(dict(matrix)[axis.group(1)])
+            elif '${{' not in value:
+                versions[match.group(1)] = _scalar(value)
+    # Workflow text is repository content shown on a terminal and in the
+    # review file: control and format characters (escape sequences,
+    # bidirectional overrides) are dropped, and backticks, which would end
+    # the notes' code spans, become quotes.
+    runs = [_visible(r)[:MAX_RUN_TEXT] for r in runs if _visible(r)][:MAX_RUNS]
+    versions = {k: _visible(v)[:64] for k, v in versions.items() if _visible(v)}
+    # A check context is at most 128 bytes in the manifest.
+    contexts = [_visible(c).encode()[:128].decode('utf-8', 'ignore') or job_id for c in contexts]
+    return {'id': job_id, 'contexts': contexts, 'runs': runs, 'versions': versions, 'matrix': state}
+
+
+def _visible(text):
+    return ''.join(c for c in text if unicodedata.category(c) not in ('Cc', 'Cf')).replace('`', "'").strip()
 
 
 def _runs_on_pull_requests(text):
     """Whether a workflow's top-level `on` names pull_request (or
     pull_request_target / merge_group) events."""
+    return _pull_request_trigger(text)[0]
+
+
+def _pull_request_trigger(text):
+    """(runs on pull requests, path-filtered): whether a workflow's top-level
+    `on` names pull_request (or pull_request_target / merge_group) events, and
+    whether its pull_request trigger has a paths or paths-ignore filter, so it
+    reports a check only when the pull request touches those paths."""
     block, inside = [], False
     for line in text.splitlines():
         if line and not line[0].isspace() and not line.startswith('#'):
             inside = bool(re.match(r'["\']?(on|true)["\']?\s*:', line))
         if inside:
             block.append(line)
-    return bool(re.search(r'\b(pull_request|pull_request_target|merge_group)\b', '\n'.join(block)))
+    runs = bool(re.search(r'\b(pull_request|pull_request_target|merge_group)\b', '\n'.join(block)))
+    filtered, trigger = False, None
+    for indent, line in _significant(block[1:]):
+        match = re.fullmatch(r'\s*(pull_request|pull_request_target):\s*(#.*)?', line)
+        if match:
+            trigger = indent
+            continue
+        if trigger is not None:
+            if indent <= trigger:
+                trigger = None
+            elif re.match(r'\s*paths(-ignore)?:', line):
+                filtered = True
+    return runs, filtered
 
 
 def _compose_images(root):
@@ -358,16 +560,68 @@ def _compose_images(root):
     return images
 
 
-def _choose_check(checks, notes):
+# What a CI step runs when it builds and tests with the ecosystem's tool.
+CI_TEST_STEP = {
+    'maven': r'\bmvnw?\b.*\b(verify|test|install|package)\b',
+    'gradle': r'\bgradlew?\b.*\b(build|test|check)\b',
+    'go': r'\bgo\s+test\b',
+    'node': r'\b(npm|pnpm|yarn)\s+(run\s+)?test\b|\bnpm\s+t\b|\b(vitest|jest|mocha)\b',
+    'python': r'\b(pytest|unittest|tox|nox)\b',
+}
+# The runtime of the pinned images, to compare with the CI toolchain.
+IMAGE_RUNTIME = {'maven': ('java', 'JDK 25 (Maven 3.9)'), 'gradle': ('java', 'JDK 25'), 'node': ('node', 'Node.js 24')}
+
+
+def _choose_job(jobs, ecosystem, notes):
+    """The pull request job to require, or None: the first job whose steps run
+    the ecosystem's tests, else the first whose name says test, build, ci or
+    verify, else the first. A path-filtered workflow reports only on some pull
+    requests, so its jobs are chosen only when nothing else runs."""
+    every = [j for j in jobs if not j['filtered']]
+    filtered = [j for j in jobs if j['filtered']]
+    if filtered:
+        notes.append('Workflow(s) %s run on pull requests only when certain paths change (a paths filter), so their '
+                     'checks are not proposed as required%s.'
+                     % (', '.join(sorted({j['workflow'] for j in filtered})), '' if every else
+                        ': no other pull request job was found, check that the proposed check reports on every '
+                        'pull request'))
+    candidates = every or filtered
+    pattern = re.compile(CI_TEST_STEP.get(ecosystem, r'(?!)'))
+    for job in candidates:
+        if any(pattern.search(run) for run in job['runs']):
+            return job
     for word in ('test', 'build', 'ci', 'verify'):
-        for check in checks:
-            if word in check.lower():
-                return check
-    if checks:
-        return checks[0]
-    notes.append('No GitHub Actions job that runs on pull requests was found. merge.required names the check '
-                 'context "test": add a pull_request CI job with that name (or pass --check) before installing.')
-    return 'test'
+        for job in candidates:
+            if any(word in context.lower() for context in job['contexts']):
+                return job
+    return candidates[0] if candidates else None
+
+
+def _required_checks(found, ecosystem, notes):
+    """The check contexts of the chosen CI job, and review notes that state
+    what that job runs, so verification can be compared with it."""
+    job = _choose_job(found['workflowJobs'], ecosystem, notes)
+    if job is None:
+        notes.append('No GitHub Actions job that runs on pull requests was found. merge.required names the check '
+                     'context "test": add a pull_request CI job with that name (or pass --check) before installing.')
+        return ['test'], None
+    if job['matrix'] == 'expanded' and len(job['contexts']) > 1:
+        notes.append('The CI job %s (%s) is a matrix: it reports one check per combination, and every one is '
+                     'required. Keep only those your branch rules require.' % (job['id'], job['workflow']))
+    elif job['matrix'] == 'unresolved':
+        notes.append('The CI job %s (%s) has a matrix this scan cannot expand (include/exclude or a computed '
+                     'value): GitHub reports its checks as "<name> (<values>)". Replace merge.required with the '
+                     'exact check names shown on a pull request.' % (job['id'], job['workflow']))
+    if job['runs']:
+        notes.append('Verification must run the tests of the required CI job. %s (%s) runs: %s. Compare '
+                     'verification.command with it (same goal or script, no excluded tests), and run the other '
+                     'checks it makes (lint, type check, build) as verification.analysis commands.'
+                     % (job['id'], job['workflow'], '; '.join('`%s`' % r for r in job['runs'])))
+    runtime = IMAGE_RUNTIME.get(ecosystem)
+    if runtime and runtime[0] in job['versions']:
+        notes.append('CI sets up %s %s; the proposed image provides %s. Use an image with the CI version when '
+                     'they differ in a way the tests notice.' % (runtime[0], job['versions'][runtime[0]], runtime[1]))
+    return job['contexts'], job
 
 
 # ------------------------------------------------------------- ecosystems ---
@@ -381,9 +635,8 @@ def _datasource(module_root, pom_text):
     jdbc = 'quarkus-jdbc-postgresql' in pom_text or (spring and 'org.postgresql' in pom_text)
     if not (reactive or jdbc) or not (quarkus or spring):
         return None
-    props = {}
-    for name in ('application.properties',):
-        props.update(_properties(_read(module_root / 'src' / 'main' / 'resources' / name)))
+    resources = module_root / 'src' / 'main' / 'resources'
+    props = _properties(_read(resources / 'application.properties'))
     database = None
     for key in ('quarkus.datasource.reactive.url', '%prod.quarkus.datasource.reactive.url',
                 'quarkus.datasource.jdbc.url', '%prod.quarkus.datasource.jdbc.url', 'spring.datasource.url'):
@@ -391,6 +644,18 @@ def _datasource(module_root, pom_text):
         if match:
             database = match.group(1)
             break
+    if not quarkus:
+        # Spring Boot has no Dev Services default: the tests use the default
+        # profile's datasource. A PostgreSQL driver alone (for example only
+        # for an application-postgres profile, with H2 as the default) needs
+        # no service, and pointing the default profile at one breaks its
+        # schema initialization.
+        yaml = _read(resources / 'application.yml') or _read(resources / 'application.yaml')
+        match = re.search(r'jdbc:postgresql://[^/\s]+/([A-Za-z0-9_]+)', yaml)
+        if database is None and match:
+            database = match.group(1)
+        if database is None:
+            return None
     return ('reactive' if reactive and not jdbc else 'jdbc', database, 'quarkus' if quarkus else 'spring')
 
 
@@ -474,11 +739,21 @@ def _jvm(ecosystem, root, modules, notes):
             if 'quarkus-opentelemetry' in text:
                 env['QUARKUS_OTEL_SDK_DISABLED'] = 'true'
         for marker, what in (('quarkus-jdbc-mysql', 'MySQL'), ('quarkus-jdbc-mariadb', 'MariaDB'),
-                             ('mongodb', 'MongoDB'), ('kafka', 'Kafka'), ('testcontainers', 'Testcontainers')):
+                             ('mongodb', 'MongoDB'), ('kafka', 'Kafka')):
             if marker in text:
                 notes.append('%s uses %s: the offline verifier has no container engine and the proposal declares no '
                              'service for it. Add a reviewed verification.services entry (pinned image, throwaway '
                              'credentials) or exclude those tests.' % (module, what))
+        docker = [what for marker, what in (('testcontainers', 'Testcontainers'),
+                                            ('spring-boot-docker-compose', 'Spring Boot Docker Compose'))
+                  if marker in text]
+        if docker:
+            notes.append('%s uses %s: the offline verifier has no container engine, so tests that start containers '
+                         'fail, or are skipped when they are disabled without Docker (disabledWithoutDocker, '
+                         'assumeTrue on Docker). A hosted CI runner has Docker and runs them, so verification then '
+                         'runs fewer tests than CI. Check the skipped tests in the first JUnit report; where a test '
+                         'can use a reviewed verification.services entry instead, configure it, and accept the rest '
+                         'as a known gap.' % (module, ' and '.join(docker)))
         source = _datasource(root / _prefix(module), text)
         if source is None:
             continue
@@ -595,24 +870,75 @@ def _node(root, notes):
     verification = {'image': IMAGES['node'], 'timeoutSeconds': 300, 'cpu': '1', 'memory': '1Gi',
                     'ephemeralStorage': '2Gi', 'network': 'none', 'result': {'exitCode': True}, 'repeat': 2,
                     'testGlobs': list(TEST_GLOBS['node']), 'harnessGlobs': list(HARNESS['node'])}
+    junit = _node_junit(test if isinstance(test, str) else '') if manager == 'npm' else None
     if manager == 'npm':
-        verification['command'] = ['sh', '-c', 'npm ci --offline --ignore-scripts --cache %s && npm test'
-                                   % DEPENDENCY_CACHE]
+        missing = _lockfile_without_integrity(root)
+        if missing:
+            # npm records in the cache index every package it resolves from a
+            # cached packument; a read-only cache makes that a miss
+            # (ENOTCACHED). A pod-local copy keeps the sealed cache read-only.
+            cache = '/tmp/npm-cache'
+            install = 'mkdir -p %s && cp -R %s/. %s/ && npm ci --offline --ignore-scripts --cache %s' % (
+                cache, DEPENDENCY_CACHE, cache, cache)
+            notes.append('package-lock.json has %d package(s) without "resolved" and "integrity" (for example %s). npm '
+                         'resolves them from cached registry metadata and writes the cache index while doing so, '
+                         'which a read-only cache refuses (ENOTCACHED), so the command installs from a pod-local copy '
+                         'of /deps in /tmp (it counts against verification.ephemeralStorage). A lockfile with both '
+                         'fields for every package installs straight from /deps.' % (len(missing), missing[0]))
+        else:
+            install = 'npm ci --offline --ignore-scripts --cache %s' % DEPENDENCY_CACHE
+        verification['command'] = ['sh', '-c', '%s && npm test%s' % (install, junit[0] if junit else '')]
         verification['dependencies'] = {'cachePath': DEPENDENCY_CACHE,
                                         'keyGlobs': ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', '.npmrc']}
         notes.append('npm installs offline from the sealed cache at /deps (npm ci --offline --ignore-scripts). '
-                     'The automated cache refresh covers Maven only: fill and seal the npm cache as in '
-                     'docs/operations/dependency-cache.md before the first verification.')
+                     'The automated cache refresh covers Maven only: fill the npm cache on the base revision with '
+                     '`npm ci --ignore-scripts --cache <cache>` in verification.image (the same platform, so the '
+                     'same optional native packages), and seal it, as in docs/operations/dependency-cache.md, before '
+                     'the first verification.')
     else:
         verification['command'] = ['sh', '-c', '%s install --offline --frozen-lockfile --ignore-scripts && %s test'
                                    % (manager, manager)]
         notes.append('%s is not in the pinned Node.js image and has no dependency cache support: use a toolchain image '
                      'that provides %s and its offline store, or the command fails on the base revision.'
                      % (manager, manager))
-    notes.append('No JUnit report is configured, so decisions are weak; configure a JUnit reporter (for example '
-                 'jest-junit) writing one file and set verification.result.junitPath.')
+    if junit:
+        verification['result']['junitPath'] = JUNIT_REPORT
+        notes.append(junit[1])
+    else:
+        notes.append('No JUnit report is configured, so decisions are weak; configure a JUnit reporter (for example '
+                     'Vitest\'s built-in junit reporter, or jest-junit) writing one file and set '
+                     'verification.result.junitPath.')
     allow = [d + '/**' for d in NODE_SOURCE_DIRS if (root / d).is_dir()] or list(NODE_SOURCE_FALLBACK)
     return verification, {'allow': allow}
+
+
+def _node_junit(test):
+    """(arguments appended to `npm test`, review note) that make the test
+    script's runner write JUnit to JUNIT_REPORT, or None. Only a script that
+    is Vitest itself is extended (its junit reporter is built in); other
+    runners need a reporter package the project chooses."""
+    words = test.split()
+    if words[:1] == ['vitest'] and not set(words) & {'&&', '||', ';', '|', '--ui', '--watch', 'bench'}:
+        run = '' if 'run' in words[1:2] or '--run' in words else ' --run'
+        return (' --%s --reporter=default --reporter=junit --outputFile.junit=%s' % (run, JUNIT_REPORT),
+                'The test script runs Vitest, so the command adds its built-in junit reporter (with the default '
+                'console reporter) writing %s, and decisions are strong (per test).' % JUNIT_REPORT)
+    return None
+
+
+def _lockfile_without_integrity(root):
+    """Registry packages of package-lock.json (v2/v3) that lack a resolved URL
+    or an integrity hash, in lockfile order."""
+    try:
+        lock = json.loads(_read(root / 'package-lock.json') or '{}')
+    except json.JSONDecodeError:
+        return []
+    packages = lock.get('packages') if isinstance(lock, dict) else None
+    if not isinstance(packages, dict):
+        return []
+    return [name.rsplit('node_modules/', 1)[-1] for name, entry in packages.items()
+            if name and isinstance(entry, dict) and not entry.get('link') and not entry.get('inBundle')
+            and 'node_modules/' in name and not (entry.get('resolved') and entry.get('integrity'))]
 
 
 def _package_path(root, directory):
@@ -702,15 +1028,22 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
         verification, publication = {'go': _go, 'node': _node, 'python': _python}[ecosystem](root, notes)
     _compose_notes(found['compose'], verification.get('services'), notes)
     publication.update(PUBLICATION_LIMITS)
-    context = check or _choose_check(found['workflowChecks'], notes)
+    contexts = [check] if check else _required_checks(found, ecosystem, notes)[0]
     manifest = {'version': VERSION, 'repository': repository, 'baseBranch': 'main', 'verification': verification,
                 'publication': publication,
                 'merge': dict({'rulesetID': RULESET_PLACEHOLDER,
-                               'required': [{'context': context, 'appID': GITHUB_ACTIONS_APP_ID}]}, **MERGE_FLOOR)}
+                               'required': [{'context': c, 'appID': GITHUB_ACTIONS_APP_ID} for c in contexts]},
+                              **MERGE_FLOOR)}
     notes.insert(0, 'merge.rulesetID is a placeholder (%d): the first installation creates the merge rule, prints its '
                  'ID and stops; set it and run the same command again.' % RULESET_PLACEHOLDER)
-    notes.insert(1, 'merge.required names the check "%s" from the GitHub Actions app (%d): confirm it is the '
-                 'check that must pass on every pull request.' % (context, GITHUB_ACTIONS_APP_ID))
+    notes.insert(1, 'merge.required names the check%s %s from the GitHub Actions app (%d): confirm %s the '
+                 'check%s that must pass on every pull request.'
+                 % ('s' if len(contexts) > 1 else '', ', '.join('"%s"' % c for c in contexts), GITHUB_ACTIONS_APP_ID,
+                    'they are' if len(contexts) > 1 else 'it is', 's' if len(contexts) > 1 else ''))
+    branch = found.get('defaultBranch')
+    if branch and branch != 'main':
+        notes.insert(2, 'WARNING: the checkout is on branch "%s", but ai-sdlc delivers only to main (baseBranch). '
+                     'If "%s" is the default branch, rename it to main before installing.' % (branch, branch))
     notes.append('The toolchain image is pinned by digest from this repository\'s reviewed examples; replace it with '
                  'the image your tests need (same JDK/runtime version as CI).')
     notes.append('Check publication.allow: it lists only source directories a candidate may change.')
