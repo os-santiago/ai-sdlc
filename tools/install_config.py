@@ -27,9 +27,9 @@ def load(path):
     fields = {'apiVersion', 'kind', 'cluster', 'provider', 'repository',
               'environment', 'profile', 'images'}
     budget = ('generationSeconds', 'generationSteps', 'generationAnswerTokens')
-    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'delivery', 'platform', 'buildBundle', 'projectManifest', 'runtimeClass', *budget} != fields:
+    if not isinstance(config, dict) or set(config) - {'independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'ciFailureRepair', 'publication', 'merge', 'delivery', 'platform', 'buildBundle', 'projectManifest', 'runtimeClass', *budget} != fields:
         raise ValueError('Installation configuration requires exactly the documented fields')
-    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'publication', 'merge', 'delivery', *budget)):
+    if any(not isinstance(value, str) for key, value in config.items() if key not in ('independentReview', 'reviewRepair', 'reviewVerdictReask', 'externalReviewRepair', 'externalReviewActors', 'externalReviewResolveNotApplicable', 'ciFailureRepair', 'publication', 'merge', 'delivery', *budget)):
         raise ValueError('Installation configuration fields must be strings')
     if 'projectManifest' in config and (not config['projectManifest'] or '\x00' in config['projectManifest']
             or config['profile'] != 'verification' or config['repository'] in ('os-santiago/homedir', 'os-santiago/saferus')):
@@ -81,6 +81,9 @@ def load(path):
         raise ValueError('externalReviewResolveNotApplicable requires external review repair and a boolean')
     if config.get('externalReviewRepair') is True and not config.get('externalReviewActors'):
         raise ValueError('External review repair requires externalReviewActors')
+    if 'ciFailureRepair' in config and (type(config['ciFailureRepair']) is not bool or (config['ciFailureRepair'] and (
+            config.get('publication') is not True or config.get('merge') is not True or config.get('independentReview') is not True))):
+        raise ValueError('CI-failure repair requires a boolean, publication, merge and independent review')
     if 'generationSeconds' in config and (type(config['generationSeconds']) is not int or not 600 <= config['generationSeconds'] <= 1800):
         raise ValueError('generationSeconds must be an integer from 600 to 1800')
     if 'generationSteps' in config and (type(config['generationSteps']) is not int or not 24 <= config['generationSteps'] <= 64):
@@ -104,7 +107,7 @@ def load(path):
         if 'platform' in config and config['runtimeClass'] != 'ai-sdlc-offline':
             raise ValueError('runtimeClass selects a platform sandbox class only with --platform openshift (kind and Konflux use ai-sdlc-offline)')
     digest = 'sha256:' + hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'reviewVerdictReask': 'review_verdict_reask', 'externalReviewRepair': 'external_review_repair', 'externalReviewActors': 'external_review_actor', 'externalReviewResolveNotApplicable': 'external_review_resolve_not_applicable', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens', 'runtimeClass': 'runtime_class'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
+    values = {({'independentReview': 'independent_review', 'reviewRepair': 'review_repair', 'reviewVerdictReask': 'review_verdict_reask', 'externalReviewRepair': 'external_review_repair', 'externalReviewActors': 'external_review_actor', 'externalReviewResolveNotApplicable': 'external_review_resolve_not_applicable', 'ciFailureRepair': 'ci_failure_repair', 'buildBundle': 'build_bundle', 'projectManifest': 'project_manifest', 'generationSeconds': 'generation_seconds', 'generationSteps': 'generation_steps', 'generationAnswerTokens': 'generation_answer_tokens', 'runtimeClass': 'runtime_class'}.get(key, key)): value for key, value in config.items() if key not in ('apiVersion', 'kind')}
     values['images'] = (path.parent / config['images']).resolve()
     if 'buildBundle' in config:
         values['build_bundle'] = (path.parent / config['buildBundle']).resolve()

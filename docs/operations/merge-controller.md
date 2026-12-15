@@ -168,8 +168,17 @@ doubling), so the stop is not logged and counted on every poll. To deliver the i
 Migration 0054 admits the reason. It only relaxes the reason check, so it is
 listed in `store.RelaxationMigrations` and a configuration upgrade applies it.
 
-ai-sdlc does not yet feed the failing check back to the generator for a
-repair round; an opt-in CI-failure repair round is tracked in issue #966.
+With [CI-failure repair](ci-failure-repair.md) enabled (off by default), the
+release manager first reads the failed check's structured evidence (check
+names, check-run annotations and output summary, never job logs) and decides
+whether one bounded repair round may start (`mergeflow.Runtime.RequiredCheckFailed`,
+at most 10 seconds, before the refusal is signed). It logs, for example,
+`ci failure repair: plan-ready pull_request=84 checks=1 annotations=1 summaries=0 truncated=false`.
+The journal still decides: `RefuseMerge` records the stop unless a repair
+round of the publication is open. The current stage records no round, so
+the stop above is still the outcome; running the round is stage 2 of
+issue #966. With the feature off, nothing is read and the stop is recorded
+exactly as before.
 
 ## Stopping before the send
 

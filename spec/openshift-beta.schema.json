@@ -295,6 +295,10 @@
         "admissionFeedback": {
           "type": "boolean"
         },
+        "ciFailureRepair": {
+          "type": "boolean",
+          "description": "Decide a bounded CI-failure repair round when a required check fails on a published pull request (docs/operations/ci-failure-repair.md); off by default. Requires publication, merge and independentReview."
+        },
         "skipModelProbe": {
           "type": "boolean"
         },

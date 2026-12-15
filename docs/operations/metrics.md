@@ -59,6 +59,7 @@ credentials or error text.
 | `ai_sdlc_intake_lane_check_unavailable_total` | counter | none | Eligible revisions the intake recorded without the repository lane check because it could not run (see below) |
 | `ai_sdlc_intake_hold_release_failures_total` | counter | none | Complete intake scans that could not release the holds they no longer renewed (see below) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
+| `ai_sdlc_ci_failure_repair_steps_total` | counter | `state` | Each CI-failure repair decision for a failed required check (release manager; see below) |
 
 ### Queue depth
 
@@ -115,6 +116,14 @@ line names:
   when external review repair is enabled: `configuration` (the credential,
   manifest scope or clients are unavailable) or `unclassified` (see
   [external review repair](external-review-repair.md)).
+- release manager `ci-failure-repair`, with merge enabled and a required
+  check failed: `policy` (an installed policy file is invalid; an absent
+  file is the disabled default and counts nothing). Only when
+  [CI-failure repair](ci-failure-repair.md) is enabled: `credential`,
+  `configuration` (the merge policy or gate client is unavailable) or
+  `unclassified` (the journal or the check-run evidence could not be read or
+  bounded). Each such stop leaves the required-check-failed stop to be
+  recorded as before.
 - release manager `admission-feedback`, only when admission feedback is
   enabled: `configuration` (the publication credential does not build a
   comment writer) or `unclassified` (the journal sweep, begin or finish
@@ -228,6 +237,17 @@ increase(ai_sdlc_merge_reconciliations_total{outcome=~"completed|not-sent|mismat
 ```
 
 A persistent `unavailable` shows as the quarantine gauge staying at `1` (below).
+
+### CI-failure repair
+
+`ai_sdlc_ci_failure_repair_steps_total{state}` counts each
+[CI-failure repair](ci-failure-repair.md) decision of the release manager,
+made only when the feature is enabled and a required check failed for good on
+a published pull request's expected head. `state` is one of `disabled`,
+`round-open`, `budget-exhausted`, `lineage-refused` and `plan-ready`
+(`cifailureflow.States`); any other value is recorded as `other`. A step that
+stopped safely counts in `ai_sdlc_stops_total{loop="ci-failure-repair"}`
+instead. With the feature off nothing is counted.
 
 ### Merge attempts exhausted
 
@@ -360,7 +380,7 @@ increase(ai_sdlc_receiver_rejections_total[15m]) > 0
 Every label value is bounded twice:
 
 1. **Allowlists.** `component`, `loop`, `role`, `effect`, `outcome`, `journal`,
-   `reason`, `operation` and the queue `stage` accept only fixed values. The stop `stage` accepts only the output
+   `reason`, `operation`, `state` and the queue `stage` accept only fixed values. The stop `stage` accepts only the output
    of the diagnostic functions above, each of which returns a fixed constant
    or `unknown`.
 2. **Registry.** Any value outside its allowlist, or outside
@@ -388,6 +408,7 @@ Expected series per component:
 | `ai_sdlc_intake_lane_check_unavailable_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_hold_release_failures_total` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |
+| `ai_sdlc_ci_failure_repair_steps_total` | 5 | 0 unless the feature is enabled (release manager only) |
 
 Counters reset when a process starts: use `rate()` and `increase()`. A
 labelled series appears only at its first increment, with no earlier zero

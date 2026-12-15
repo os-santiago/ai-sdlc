@@ -294,6 +294,10 @@ For example, `tests/ttl.test.mjs` in the saferus reference repository is harness
 
 0044 is admitted from sources without it by the same argument as 0043. A reserved or active child allowance is in-flight work that the fence refuses.
 
+## CI-failure repair
+
+[CI-failure repair](ci-failure-repair.md) (issue #966, off by default) decides from the same lineage: one per publication, read with `store.ExternalRepairRounds`, under the same budget, lineage, feedback and time rule (`externalreview.AuthorizeChain`, which `Authorize` applies under this policy). An open external review round makes its decision wait (`round-open`). Its items use the same `Item` shape and fence, with `CHECK_` IDs instead of thread IDs; stage 2 records them as a round of this lineage.
+
 ## Not yet automated
 
 - A round whose child fails, expires or is rejected is not stopped early: it ends at its deadline, and the budget stays spent.

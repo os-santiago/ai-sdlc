@@ -7,6 +7,8 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/buildflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/building"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailure"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailureflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/deploymentflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
@@ -176,6 +178,40 @@ func main() {
 	externalReviewStep := func(ctx context.Context, wait *mergeflow.Wait) {
 		externalReviewGate(ctx, wait, externalReviewPolicy, externalReviewRun)
 	}
+	// CI-failure repair decides only when the installed policy enables it
+	// (the file is absent by default: disabled, nothing read).
+	ciFailurePolicy := func() (cifailure.Config, error) {
+		return loadCIFailurePolicy("/etc/ai-sdlc/merge/ci-failure-repair.json")
+	}
+	// ciFailureRun is the enabled step: credential, the installed merge
+	// policy of the publication's manifest, and the planner.
+	ciFailureRun := func(ctx context.Context, wait mergeflow.Wait) {
+		value, e := credential()
+		if e != nil {
+			metrics.Stop("release-manager", "ci-failure-repair", "credential")
+			log.Print("ci failure repair stopped safely: credential")
+			return
+		}
+		gatePolicy, e1 := mergegate.LoadInstalledForRepository("/etc/ai-sdlc/merge/policy.json", value.Repository, wait.ProjectSHA256)
+		client, e2 := mergegate.New(value)
+		if e1 != nil || e2 != nil {
+			metrics.Stop("release-manager", "ci-failure-repair", "configuration")
+			log.Print("ci failure repair stopped safely: configuration")
+			return
+		}
+		planner := cifailureflow.Planner{Rounds: c.DB, Policy: ciFailurePolicy, Checks: gateFailedChecks{client: client, policy: gatePolicy}}
+		outcome, e := planner.Step(ctx, cifailureflow.Subject{PublicationID: wait.PublicationID, CandidateID: wait.CandidateID, Expected: wait.Expected})
+		if e != nil {
+			metrics.Stop("release-manager", "ci-failure-repair", metrics.Unclassified)
+			log.Print("ci failure repair stopped safely")
+			return
+		}
+		metrics.CIFailureRepair(outcome.State)
+		log.Print(ciFailureLine(wait.PullRequest, outcome))
+	}
+	ciFailureStep := func(ctx context.Context, wait mergeflow.Wait) {
+		ciFailureGate(ctx, wait, ciFailurePolicy, ciFailureRun)
+	}
 	releaseMounts := releaseflow.InstalledMounts(os.Getenv("AI_SDLC_PROVENANCE_VERIFIER_IMAGE"))
 	releaseMounts.Inner, releaseMounts.Identity = c.PolicyPath, c.IdentityPath
 	loadRelease := func() (releasing.Configuration, error) {
@@ -341,6 +377,7 @@ func main() {
 				return nil
 			}
 			r.Rotation = rotation
+			r.RequiredCheckFailed = ciFailureStep
 			var wait, stopped *mergeflow.Wait
 			r.Waiting = func(w mergeflow.Wait) { wait = &w }
 			r.Stopped = func(w mergeflow.Wait) { stopped = &w }
@@ -512,6 +549,64 @@ func loadExternalReviewPolicy(path string) (externalreview.Config, error) {
 		return externalreview.Config{}, e
 	}
 	return externalreview.ParseConfig(raw)
+}
+
+// loadCIFailurePolicy reads the installed CI-failure repair policy. An
+// absent file is the default policy (disabled); any other problem refuses.
+func loadCIFailurePolicy(path string) (cifailure.Config, error) {
+	f, e := os.Open(path)
+	if errors.Is(e, os.ErrNotExist) {
+		return cifailure.Default(), nil
+	}
+	if e != nil {
+		return cifailure.Config{}, e
+	}
+	defer f.Close()
+	raw, e := io.ReadAll(io.LimitReader(f, 1025))
+	if e != nil {
+		return cifailure.Config{}, e
+	}
+	return cifailure.ParseConfig(raw)
+}
+
+// ciFailureGate runs the enabled step only for an installed, enabled
+// policy. A disabled policy reads nothing; an invalid policy stops safely,
+// and the merge controller then records the stop as before.
+func ciFailureGate(ctx context.Context, wait mergeflow.Wait, policy func() (cifailure.Config, error), run func(context.Context, mergeflow.Wait)) {
+	cfg, e := policy()
+	if e != nil {
+		metrics.Stop("release-manager", "ci-failure-repair", "policy")
+		log.Print("ci failure repair stopped safely: policy")
+		return
+	}
+	if !cfg.Enabled {
+		return
+	}
+	run(ctx, wait)
+}
+
+// gateFailedChecks reads the failed required checks under the installed
+// merge policy (mergegate.Client.FailedChecks).
+type gateFailedChecks struct {
+	client *mergegate.Client
+	policy mergegate.Policy
+}
+
+func (g gateFailedChecks) FailedChecks(ctx context.Context, e mergegate.Expected) ([]cifailure.RawCheck, error) {
+	return g.client.FailedChecks(ctx, e, g.policy)
+}
+
+// ciFailureLine is the bounded log line of one CI-failure repair decision:
+// a fixed state and counts only, never check or annotation text.
+func ciFailureLine(pullRequest int, o cifailureflow.Outcome) string {
+	state := "unknown"
+	for _, s := range cifailureflow.States {
+		if s == o.State {
+			state = s
+		}
+	}
+	return "ci failure repair: " + state + " pull_request=" + strconv.Itoa(pullRequest) + " checks=" + strconv.Itoa(o.Checks) +
+		" annotations=" + strconv.Itoa(o.Annotations) + " summaries=" + strconv.Itoa(o.Summaries) + " truncated=" + strconv.FormatBool(o.Truncated)
 }
 
 // mergeTick is one merge loop poll: the journal sweep first, whatever the

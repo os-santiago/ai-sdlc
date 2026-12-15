@@ -190,6 +190,7 @@ PATH_FIELDS = ('codexAuthFile', 'modelUpstream', 'modelCredentialFile', 'project
 BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', '--publication'), ('merge', '--merge'),
                  ('reviewRepair', '--review-repair'), ('reviewVerdictReask', '--review-verdict-reask'),
                  ('verificationRepair', '--verification-repair'), ('admissionFeedback', '--admission-feedback'),
+                 ('ciFailureRepair', '--ci-failure-repair'),
                  ('skipModelProbe', '--skip-model-probe'), ('tektonCI', '--tekton-ci'), ('delivery', '--delivery'),
                  ('deliveryApproval', '--delivery-approval'), ('flowConsole', '--flow-console'),
                  ('dependencyOverlay', '--dependency-overlay'), ('dependencyCacheAuto', '--dependency-cache-auto'),
@@ -552,6 +553,8 @@ def validate_dependencies_and_repairs(spec, tekton):
         if not (spec.get('publication') and spec.get('merge') and spec.get('independentReview')):
             raise ValueError('install.externalReviewRepair requires install.publication, install.merge and '
                              'install.independentReview')
+    if spec.get('ciFailureRepair') and not (spec.get('publication') and spec.get('merge') and spec.get('independentReview')):
+        raise ValueError('install.ciFailureRepair requires install.publication, install.merge and install.independentReview')
     verification = spec['profile'] == 'verification'
     for key in ('dependencyOverlay', 'dependencyCacheAuto'):
         if spec.get(key) and not (verification and tekton and spec.get('projectManifest') and manager):

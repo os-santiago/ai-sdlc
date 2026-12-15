@@ -1430,6 +1430,10 @@
         "externalReviewJSON": {
           "type": "string",
           "maxLength": 4096
+        },
+        "ciFailureRepairJSON": {
+          "type": "string",
+          "maxLength": 1024
         }
       }
     },

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailure"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailureflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
@@ -254,5 +256,64 @@ func TestExternalReviewPlannerUsesTheCredentialLogin(t *testing.T) {
 	p := externalReviewPlanner(nil, nil, nil, nil, forge.Credential{ActorLogin: "publisher-bot"})
 	if p.Self != "publisher-bot" {
 		t.Fatal("self", p.Self)
+	}
+}
+
+// The CI-failure repair policy file is optional (absent: disabled) and
+// strict; the log line holds a closed state and counts only.
+func TestCIFailurePolicyLoadAndLine(t *testing.T) {
+	dir := t.TempDir()
+	if c, e := loadCIFailurePolicy(dir + "/absent.json"); e != nil || c.Enabled {
+		t.Fatal("absent policy", c, e)
+	}
+	path := dir + "/ci-failure-repair.json"
+	if e := os.WriteFile(path, []byte(`{"version":"ai-sdlc.ci-failure-repair/v1","enabled":true,"deadlineSeconds":2700}`), 0o600); e != nil {
+		t.Fatal(e)
+	}
+	if c, e := loadCIFailurePolicy(path); e != nil || !c.Enabled {
+		t.Fatal("installed policy", c, e)
+	}
+	for _, bad := range []string{`{"enabled":true}`, strings.Repeat(" ", 2000), "not json"} {
+		if e := os.WriteFile(path, []byte(bad), 0o600); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := loadCIFailurePolicy(path); e == nil {
+			t.Fatal("invalid policy accepted", bad)
+		}
+	}
+	got := ciFailureLine(84, cifailureflow.Outcome{State: "plan-ready", Checks: 1, Annotations: 1})
+	if got != "ci failure repair: plan-ready pull_request=84 checks=1 annotations=1 summaries=0 truncated=false" {
+		t.Fatal(got)
+	}
+	if got := ciFailureLine(84, cifailureflow.Outcome{State: "VillainResourceIT failed"}); !strings.HasPrefix(got, "ci failure repair: unknown ") {
+		t.Fatal("unbounded state echoed", got)
+	}
+}
+
+// The step runs only for an installed, enabled policy; an invalid policy
+// stops safely without running it.
+func TestCIFailureGateRunsOnlyWhenEnabled(t *testing.T) {
+	enabled := cifailure.Default()
+	enabled.Enabled = true
+	for name, c := range map[string]struct {
+		cfg  cifailure.Config
+		err  error
+		runs int
+	}{
+		"enabled":  {enabled, nil, 1},
+		"disabled": {cifailure.Default(), nil, 0},
+		"invalid":  {cifailure.Config{}, errors.New("invalid"), 0},
+	} {
+		runs := 0
+		ciFailureGate(context.Background(), mergeflow.Wait{PullRequest: 84}, func() (cifailure.Config, error) { return c.cfg, c.err },
+			func(_ context.Context, w mergeflow.Wait) {
+				runs++
+				if w.PullRequest != 84 {
+					t.Error(name, "other wait")
+				}
+			})
+		if runs != c.runs {
+			t.Errorf("%s: runs=%d", name, runs)
+		}
 	}
 }

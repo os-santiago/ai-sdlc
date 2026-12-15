@@ -530,6 +530,10 @@ merge:
   # External review repair policy JSON (ai-sdlc.external-review/v1); empty
   # (the default) renders nothing and leaves the feature off.
   externalReviewJSON: ""
+  # CI-failure repair policy JSON (ai-sdlc.ci-failure-repair/v1); empty
+  # (the default) renders nothing and leaves the feature off
+  # (docs/operations/ci-failure-repair.md).
+  ciFailureRepairJSON: ""
 
 build:
   enabled: false

@@ -15,4 +15,8 @@ data:
   {{- /* External review repair policy (off unless set); see docs/operations/external-review-repair.md. */}}
   external-review.json: {{ . | quote }}
   {{- end }}
+  {{- with .Values.merge.ciFailureRepairJSON }}
+  {{- /* CI-failure repair policy (off unless set); see docs/operations/ci-failure-repair.md. */}}
+  ci-failure-repair.json: {{ . | quote }}
+  {{- end }}
 {{- end }}

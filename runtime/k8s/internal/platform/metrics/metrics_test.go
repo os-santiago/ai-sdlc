@@ -209,6 +209,8 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 	MergeReconciliation("completed")
 	MergeReconciliation("merge commit deadbeef")
 	MergeAttemptsExhausted()
+	CIFailureRepair("plan-ready")
+	CIFailureRepair("check build failed: see log")
 	Quarantined("merge", true)
 	Quarantined("os-santiago/saferus", false)
 	// An unknown reason is dropped, not recorded (and never folded to "other").
@@ -222,6 +224,7 @@ func TestRuntimeMetricsKeepLabelsBounded(t *testing.T) {
 		"effect":    set(append(ReconciliationEffects, Other)...),
 		"journal":   set(append(QuarantineJournals, Other)...),
 		"reason":    set(append(append(MergeWaitReasons, MergeParkReasons...), Other)...),
+		"state":     set(append(CIFailureRepairStates, Other)...),
 		"stage":     nil, // bounded by the diagnostic functions and the charset
 	}
 	queue := set(append(QueueStages, Other)...)

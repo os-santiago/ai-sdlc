@@ -20,7 +20,7 @@ var Loops = []string{
 	// provenance verifier
 	"provenance", "promotion-dispatch",
 	// release manager
-	"publication", "merged-source-dispatch", "merge", "external-review", "admission-feedback", "terminal", "production-dispatch", "promotion", "planned-release-dispatch",
+	"publication", "merged-source-dispatch", "merge", "external-review", "ci-failure-repair", "admission-feedback", "terminal", "production-dispatch", "promotion", "planned-release-dispatch",
 	// build controller
 	"build",
 	// deployer
@@ -116,9 +116,20 @@ var (
 		OneOf("reason", IntakeHoldReasons...))
 	intakeHoldReleaseFailures = Default.NewCounter("ai_sdlc_intake_hold_release_failures_total",
 		"Complete intake scans that could not release the repository lane holds they no longer renewed; ai_sdlc_intake_held keeps its previous value.")
+	ciFailureRepairSteps = Default.NewCounter("ai_sdlc_ci_failure_repair_steps_total",
+		"CI-failure repair decisions of the release manager for a failed required check, by state (docs/operations/ci-failure-repair.md).",
+		OneOf("state", CIFailureRepairStates...))
 	intakeLaneCheckUnavailable = Default.NewCounter("ai_sdlc_intake_lane_check_unavailable_total",
 		"Eligible issue revisions the intake recorded without the repository lane check because it could not run (one lane per repository was not enforced for them).")
 )
+
+// CIFailureRepairStates is the closed label set of CI-failure repair
+// decisions (cifailureflow.States).
+var CIFailureRepairStates = []string{"disabled", "round-open", "budget-exhausted", "lineage-refused", "plan-ready"}
+
+// CIFailureRepair counts one CI-failure repair decision by its state.
+// Values outside the closed set are recorded as "other".
+func CIFailureRepair(state string) { ciFailureRepairSteps.Inc(state) }
 
 // IntakeHoldReasons is the closed label set of intake holds
 // (store.LaneHoldReason).

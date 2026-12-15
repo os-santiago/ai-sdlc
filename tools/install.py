@@ -879,6 +879,17 @@ def external_review_policy(actors, resolve_not_applicable=None):
             'maxRounds': 1, 'deadlineSeconds': 2700, 'resolveNotApplicable': bool(resolve_not_applicable)}
 
 
+CI_FAILURE_REPAIR_DEADLINE_SECONDS = 2700
+
+
+def ci_failure_repair_policy():
+    """The enabled ai-sdlc.ci-failure-repair/v1 policy with the conservative
+    deadline (45 minutes); a publication gets at most one round, which is
+    not configurable (docs/operations/ci-failure-repair.md)."""
+    return {'version': 'ai-sdlc.ci-failure-repair/v1', 'enabled': True,
+            'deadlineSeconds': CI_FAILURE_REPAIR_DEADLINE_SECONDS}
+
+
 def verify_publication_pull_request_write(kubectl, cluster_uid, repository, installer=None):
     """Verify the existing publication credential's pull_requests write for
     external review repair; never import or replace a credential."""
@@ -1004,6 +1015,7 @@ def _main(argv, stack):
     parser.add_argument('--review-verdict-reask', action='store_true', default=None, help='Permit the review broker one bounded re-ask of a reviewer turn whose answer broke only the verdict format (docs/operations/review-model-guard.md); off by default; requires independent review')
     parser.add_argument('--review-repair', action='store_true', default=None, help='Permit one repair using the original remaining generation budget; requires independent review')
     parser.add_argument('--external-review-repair', action='store_true', default=None, help='Verify the publication credential for external review repair (reply to and resolve third-party review threads on published pull requests; docs/operations/external-review-repair.md); off by default; requires publication, merge and independent review')
+    parser.add_argument('--ci-failure-repair', action='store_true', default=None, help='Decide a bounded CI-failure repair round when a required check fails on a published pull request, from the check run\'s structured evidence (annotations and output summary, never job logs; docs/operations/ci-failure-repair.md); off by default; requires publication, merge and independent review')
     parser.add_argument('--external-review-actor', action='append', help='Reviewer login whose review threads external review repair may address (for example coderabbitai); repeatable, 1-8; requires --external-review-repair')
     parser.add_argument('--external-review-resolve-not-applicable', action='store_true', default=None, help='Also resolve a listed reviewer\'s thread that external review repair answers as outdated (the forge reports the commented lines changed); every other thread, and every thread by a login not on --external-review-actor, is never resolved and stays for a person (default: resolve none)')
     parser.add_argument('--verification-repair', action='store_true', default=None, help='Derive one bounded repair generation from a "candidate-failed" verification refusal, from the refused candidate\'s failing test names and compiler error locations, or from a "no-test-change" or "no-failing-test" refusal, with fixed feedback to add tests, or from an "out-of-publication-scope" or "delta-too-large" refusal, with fixed feedback naming the manifest\'s publication scope, in its own window of at most 55 minutes with only the original remaining calls and bytes (docs/operations/verification-repair.md); off by default; requires --review-repair and the verification profile, and enables verification failure summaries; needs a project manifest whose verification has a JUnit report')
@@ -1211,6 +1223,10 @@ def _main(argv, stack):
         raise ValueError('External review actors and resolution require --external-review-repair')
     if args.external_review_repair and args.command in ('plan', 'local'):
         external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable)
+    if getattr(args, 'ci_failure_repair', None) and not (args.publication and args.merge and args.independent_review):
+        raise ValueError('CI-failure repair requires publication, merge and independent review')
+    if getattr(args, 'ci_failure_repair', None) is not None and args.command not in ('plan', 'local', 'status', 'credentials', 'sandbox'):
+        raise ValueError('--ci-failure-repair requires an installation scope')
     delivery = None
     if args.delivery and (args.command not in ('plan', 'local') or args.configure_prepared):
         # The prepared transition renders from its durable intent, which does
@@ -1400,6 +1416,10 @@ def _main(argv, stack):
             # the release manager's external review step off.
             execution_values['merge']['externalReviewJSON'] = json.dumps(
                 external_review_policy(args.external_review_actor, args.external_review_resolve_not_applicable), sort_keys=True)
+        if getattr(args, 'ci_failure_repair', None):
+            # Rendered into the merge ConfigMap; absent (the default) keeps
+            # the release manager's CI-failure repair step off.
+            execution_values['merge']['ciFailureRepairJSON'] = json.dumps(ci_failure_repair_policy(), sort_keys=True)
         if getattr(args, 'admission_feedback', None):
             # Rendered as AI_SDLC_ADMISSION_FEEDBACK for every component and
             # the migrator (journal grants); absent keeps the feature off.
@@ -1558,6 +1578,8 @@ def _main(argv, stack):
                           **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
+                          **({'ciFailureRepair': {'enabled': True, 'deadlineSeconds': CI_FAILURE_REPAIR_DEADLINE_SECONDS}}
+                             if getattr(args, 'ci_failure_repair', None) else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
                           **({'verificationDependencyMaintenanceEnabled': True}
@@ -2156,6 +2178,8 @@ def _main(argv, stack):
                           **({'externalReviewRepair': {'enabled': True, 'actors': args.external_review_actor,
                                                        'resolveNotApplicable': bool(args.external_review_resolve_not_applicable)}}
                              if args.external_review_repair else {}),
+                          **({'ciFailureRepair': {'enabled': True, 'deadlineSeconds': CI_FAILURE_REPAIR_DEADLINE_SECONDS}}
+                             if getattr(args, 'ci_failure_repair', None) else {}),
                           **({'admissionFeedbackEnabled': True} if getattr(args, 'admission_feedback', None) else {}),
                           **({'verificationRepairEnabled': True} if getattr(args, 'verification_repair', None) else {}),
                           **({'verificationDependencyMaintenanceEnabled': True}

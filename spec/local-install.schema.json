@@ -111,6 +111,10 @@
       "type": "boolean",
       "description": "Also resolve a listed reviewer's thread answered as outdated; no other thread, and no thread by a login outside externalReviewActors, is ever resolved as not applicable. Default false. Requires externalReviewRepair."
     },
+    "ciFailureRepair": {
+      "type": "boolean",
+      "description": "Decide a bounded CI-failure repair round when a required check fails on a published pull request, from the check run's structured evidence only (docs/operations/ci-failure-repair.md); disabled by default. Requires publication, merge and independent review."
+    },
     "externalReviewRepair": {
       "type": "boolean",
       "description": "Verify the publication credential for external review repair (reply to and resolve third-party review threads); disabled by default. Requires publication, merge and independent review."
@@ -376,6 +380,36 @@
           },
           "profile": {
             "const": "verification"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "ciFailureRepair"
+        ],
+        "properties": {
+          "ciFailureRepair": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "publication",
+          "merge",
+          "independentReview"
+        ],
+        "properties": {
+          "publication": {
+            "const": true
+          },
+          "merge": {
+            "const": true
+          },
+          "independentReview": {
+            "const": true
           }
         }
       }

@@ -84,13 +84,25 @@ func Authorize(c Config, published string, prior []Lineage, next Lineage, now ti
 	if !c.Valid() || !c.Enabled {
 		return ErrBudget
 	}
+	return AuthorizeChain(c.MaxRounds, c.DeadlineSeconds, published, prior, next, now)
+}
+
+// AuthorizeChain is Authorize's budget, lineage, feedback and time rule for
+// a round under a reviewed round bound (maxRounds, at most MaxRoundsLimit)
+// and deadline bound (deadlineSeconds), without the external review policy:
+// CI-failure repair (cifailureflow) shares the publication's lineage and
+// applies the same rule with its own policy.
+func AuthorizeChain(maxRounds, deadlineSeconds int, published string, prior []Lineage, next Lineage, now time.Time) error {
+	if maxRounds < 1 || maxRounds > MaxRoundsLimit || deadlineSeconds < MinDeadlineSeconds || deadlineSeconds > MaxDeadlineSeconds {
+		return ErrBudget
+	}
 	if !next.shape() || next.ResultHeadSHA != "" || !sha1Hex.MatchString(published) {
 		return ErrLineage
 	}
-	if next.Round != len(prior)+1 || next.Round > c.MaxRounds {
+	if next.Round != len(prior)+1 || next.Round > maxRounds {
 		return ErrBudget
 	}
-	if next.DeadlineAt-next.StartedAt > int64(c.DeadlineSeconds)*1000 || now.UnixMilli() < next.StartedAt || now.UnixMilli() >= next.DeadlineAt {
+	if next.DeadlineAt-next.StartedAt > int64(deadlineSeconds)*1000 || now.UnixMilli() < next.StartedAt || now.UnixMilli() >= next.DeadlineAt {
 		return ErrBudget
 	}
 	parent := published

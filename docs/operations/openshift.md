@@ -207,6 +207,9 @@ each is omitted from the installer's argv when absent:
   `--external-review-resolve-not-applicable`
   ([external-review-repair.md](external-review-repair.md)). It requires
   `publication`, `merge` and `independentReview`.
+- `ciFailureRepair: true` passes `--ci-failure-repair`
+  ([ci-failure-repair.md](ci-failure-repair.md)). It requires `publication`,
+  `merge` and `independentReview`.
 - `verificationDependencyMaintenance` requires the verification profile and
   `independentReview`.
 - The kind evaluation's `--workers` has no field: OpenShift brings its own

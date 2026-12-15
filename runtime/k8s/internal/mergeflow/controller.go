@@ -56,7 +56,19 @@ type Runtime struct {
 	// this poll stopped for good (StateRequiredCheckFailed), so the caller
 	// can log its pull request. Like Waiting, it never carries forge text.
 	Stopped func(Wait)
+	// RequiredCheckFailed, when set, receives a publication whose gate
+	// observed a required check that failed for good on the expected head,
+	// before the refusal is signed and recorded, with at most
+	// RequiredCheckFailedTimeout to act. CI-failure repair decides there
+	// (cifailureflow). The journal still decides the outcome: RefuseMerge
+	// stops the publication unless a repair round of it is open.
+	RequiredCheckFailed func(context.Context, Wait)
 }
+
+// RequiredCheckFailedTimeout bounds the RequiredCheckFailed hook, so the
+// gate observation is still fresh enough to sign the refusal after it
+// (sign requires five seconds of its 25-second validity left).
+const RequiredCheckFailedTimeout = 10 * time.Second
 
 // StateRequiredCheckFailed is the PollOnce state of a publication whose gate
 // observed a required check on the expected head that concluded as failed
@@ -367,6 +379,13 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			// here. A refusal that cannot be recorded is retried next poll.
 			// While an external review round may still push a new head
 			// (store.ErrMergeRoundOpen) the publication waits instead.
+			if r.RequiredCheckFailed != nil {
+				failed := waitFor(observed)
+				failed.State, failed.PublicationID, failed.CandidateID, failed.ProjectSHA256, failed.Expected = StateRequiredCheckFailed, publicationID, c.CandidateID, p.ProjectSHA256, want
+				hookCtx, cancel := context.WithTimeout(ctx, RequiredCheckFailedTimeout)
+				r.RequiredCheckFailed(hookCtx, failed)
+				cancel()
+			}
 			request, state, e := r.sign(ctx, publicationID, c, fact, want, observed)
 			if e != nil {
 				return state, e
