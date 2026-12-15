@@ -564,9 +564,11 @@ the new tests failed). Now:
     drop it; a command substitution (`$(...)` or backquotes) anywhere in
     the script drops every exclusion.
 
-  The quarkus UI script, whose two Maven `test` runs both exclude `*IT` and
-  whose other commands are `[`, `exit`, `echo`, loop keywords and
-  `sed -e '1{/^<?xml/d}' -- "$f"`, keeps it. (Its earlier form
+  The former quarkus UI script, whose two Maven `test` runs both excluded
+  `*IT` and whose other commands are `[`, `exit`, `echo`, loop keywords and
+  `sed -e '1{/^<?xml/d}' -- "$f"`, kept it. The current one runs `verify`
+  with no `-Dtest`, integration tests included, and states no exclusion
+  ([required CI tests](project-manifest-installation.md#run-the-tests-of-the-required-ci-check-integration-tests)). (Its earlier form
   `sed '1{/^<?xml/d}' "$f"` passes an expanded file word before `--` and
   states no exclusion.) A backslash keeps the next character in the word, and an
   unquoted `#` that starts a word starts a comment. This is not a shell
@@ -623,8 +625,8 @@ differences are:
 | | `build_test` (catalog `maven-build-test`) | Verification (manifest `verification`) |
 |---|---|---|
 | Scope | One module, the generator's `target`, run from the module directory | The manifest command, here both `rest-villains` and `rest-heroes` with `-f <module>/pom.xml`, one after the other |
-| Maven goal | `verify` | `test` |
-| Test selection | The module's `tekton.modules.<module>.mavenArgs` | The `-Dtest` and other switches in `verification.command` |
+| Maven goal | `verify` | `verify` in the UI-tests example (Failsafe integration tests included, as the fork's required check runs them); `test` in the plain `rest-villains` example |
+| Test selection | The module's `tekton.modules.<module>.mavenArgs` (the examples pass `-DskipITs=true`, so a call runs the unit tests only) | The `-Dtest` and other switches in `verification.command` (none in the UI-tests example) |
 | Toolchain image | The catalog's pinned Maven image; with `tekton.modules.<module>.browser`, the `-browser` pipeline's pinned Playwright Java image (#992) | `verification.image` |
 | Browser UI tests | Only with `browser`: then `mavenArgs` can include them (for example `-Dtest=!*IT`), and they run with the image's Chromium; without it they must stay excluded | Whatever `verification.command` selects, with the browser of `verification.image` (for example the Playwright `UIResourceTests`, #965) |
 | Services | Catalog sidecars by name: one `postgres` on `127.0.0.1:5432`, database and user `ci`, trust authentication | The manifest's `verification.services`, for example `villains-db` on 5432 and `heroes-db` on 5433, each with its own database and user |

@@ -220,7 +220,7 @@ The parts that differ from a Maven-only manifest are:
 
 ```json
 "image": "quay.io/os-santiago/ai-sdlc@sha256:fe07d3e8cf9489245d02854c9830a8b9c5c688005669210512911ba37d2be849",
-"command": ["sh", "-c", "mvn -B -o -C ... '-Dtest=!*IT' ... -f rest-villains/pom.xml test; ..."],
+"command": ["sh", "-c", "mvn -B -o -C ... -f rest-villains/pom.xml verify; ..."],
 "env": {
   "PLAYWRIGHT_BROWSERS_PATH": "/ms-playwright",
   "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"
@@ -394,6 +394,150 @@ example's hardening.
 - Unchanged `main`, with jQuery loaded from the CDN: `rest-heroes`
   `UIResourceTests.tableFilters` failed (expected 1 row, found 100), and the
   other 71 tests passed.
+
+### Run the tests of the required CI check (integration tests)
+
+Verification must run the same tests as the target repository's required CI
+check, integration tests included, so that a candidate that would fail CI is
+refused before a pull request is published. quarkus-super-heroes#82 showed
+the gap: its candidate passed verification (Surefire unit tests only:
+`mvn ... '-Dtest=!*IT' ... test`) and the independent review, and its pull
+request #84 then failed the fork's required `build` check, which runs
+`./mvnw -B clean verify -pl rest-villains,rest-heroes` with Dev Services:
+`VillainResourceIT` (Failsafe) had 4 failures and 3 errors.
+
+The UI-tests example
+([`examples/quarkus-super-heroes-ui-tests.project.json`](../../examples/quarkus-super-heroes-ui-tests.project.json))
+therefore runs `verify` for each module and merges both report directories:
+
+```sh
+mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-villains/pom.xml verify; v=$?
+mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f rest-heroes/pom.xml verify; h=$?
+{ echo '<testsuites>'
+  for f in rest-villains/target/surefire-reports/TEST-*.xml rest-villains/target/failsafe-reports/TEST-*.xml \
+           rest-heroes/target/surefire-reports/TEST-*.xml rest-heroes/target/failsafe-reports/TEST-*.xml; do
+    [ -f "$f" ] && sed -e '1{/^<?xml/d}' -- "$f"; done
+  echo '</testsuites>'; } > ai-sdlc-junit.xml
+[ $h = 0 ] || exit 1; exit $v
+```
+
+(one line in the manifest). The design:
+
+- **Both modules, every time.** The required check builds both modules on
+  every pull request, so a candidate that breaks either one fails it. The
+  two POMs are independent (no parent, no inter-module dependency), so
+  `-f <module>/pom.xml verify` per module builds exactly what CI's
+  `-pl rest-villains,rest-heroes` builds. A reactor selection (`-pl`) is
+  refused with a dependency cache, and selecting only the changed modules
+  would need repository state the static, deterministic command does not
+  read. Running both also keeps the baseline, cross and candidate reports
+  comparable.
+- **No test exclusion.** The command has no `-Dtest` and no `-DskipITs`:
+  Surefire runs its default includes, UI tests included, and Failsafe runs
+  the `*IT` classes, `UIResourceIT` (Playwright, with the image's Chromium)
+  and `VillainResourceIT`/`HeroResourceIT` included. The derived test
+  exclusions ([only executed tests count](verification-repair.md#only-executed-tests-count-as-coverage))
+  are now none for this manifest, so the generator and the reviewer may count
+  integration tests as coverage. CI's `-Dquarkus.http.host=0.0.0.0` and
+  `-Dmaven.compiler.release=25` change no test result (the POMs already set
+  release 25) and are left out.
+- **The datasource reaches the packaged application.**
+  `@QuarkusIntegrationTest` starts the packaged application
+  (`java -jar target/quarkus-app/quarkus-run.jar`) in the `prod` profile as a
+  child process. That process inherits the environment of the Failsafe JVM,
+  which inherits Maven's, so `verification.env` (`QUARKUS_DATASOURCE_*`,
+  `QUARKUS_DEVSERVICES_ENABLED=false`, `QUARKUS_OTEL_SDK_DISABLED=true`)
+  configures it with no `quarkus.test.arg-line` or other change. The
+  application's `quarkus.http.test-port=0` picks a free loopback port, and
+  its `%prod` `import.sql` loads the 100 rows `VillainResourceIT` counts.
+  Each module's application uses its own service (villains on 5432, heroes
+  on 5433), and the schema is dropped and created at each start, so the unit
+  tests and the integration tests of one run do not see each other's rows.
+- **One JUnit report.** Failsafe writes the same `TEST-*.xml` format as
+  Surefire. A case's identity includes its suite and class, so
+  `UIResourceIT.tableFilters` and the `UIResourceTests.tableFilters` it
+  inherits are separate tests. The merged report holds 319 cases on
+  `main`, within the 512-case bound (`MaxTests`).
+- **Deterministic.** Plain Maven lifecycle phases, no generative step.
+
+How the decision rules read integration tests (no rule changed; pinned by
+`runtime/k8s/internal/repositorytests/integration_reports_test.go`):
+
+- **Candidate.** A failing integration test fails Failsafe's `verify` goal,
+  so the run exits non-zero with the failing cases in its report:
+  `candidate-failed`, repairable, with those tests in the repair feedback.
+  On PR #84's head the report held 7 failing `VillainResourceIT` cases, the
+  ones CI reported.
+- **Cross run** (base code, candidate tests). Maven stops after a Surefire
+  failure, so when the candidate's new unit tests fail on the base code (the
+  usual fail-to-pass), Failsafe does not run and the integration tests are
+  missing from the cross report. A missing test is neither a regression nor
+  fail-to-pass evidence: the unit tests carry the evidence. A new
+  integration test alone is evidence too: with the unit tests green, the
+  cross run reaches Failsafe and reports it failing.
+- **Baseline and regressions.** The baseline runs the whole suite, so an
+  integration test that passed on the base code and no longer passes is a
+  `regression`, and a base that already fails one is visible as such.
+- **Already satisfied.** It needs the baseline, cross and candidate runs to
+  exit zero; integration tests are just more tests there.
+- **Repetition** (`repeat` > 1) runs each repetition on a fresh copy of the
+  tree, against the same services; `drop-and-create` resets the schema at
+  every application start, so repetitions agree unless a test is flaky
+  (`uncertain`).
+
+**Dependency cache.** The key does not include the command, so an existing
+sealed cache serves the new command. Its fill (`maven-dependencies`,
+`no-tests` resolution, which the verifier's automated fill uses) already
+runs `-DskipTests -DskipITs verify`: that loads the Failsafe plugin with its
+declared dependencies, packages the application (Quarkus augmentation and
+`quarkus-maven-plugin`, `maven-jar-plugin`), resolves every test-scoped
+dependency, runs `quarkus:go-offline`, and resolves the JUnit Platform
+provider for every Surefire and Failsafe version in the build. The fill runs
+in both the Maven image and the verification image (the `-browser` fill),
+so the lifecycle plugin versions of both Maven versions are cached. No
+change to the fill was needed; the local proof below filled an empty cache
+with that exact step script and then ran the new command offline.
+
+**Runtime.** Locally (below) the new command took 220 seconds on `main`,
+against 164 seconds for the former unit-only command (+34 %), with the same
+2 CPUs and 3 GiB. `timeoutSeconds` stays at 600, which is also the schema's
+maximum (30–600). A Kata VM over network storage is slower than this
+measurement (the Tekton `build_test` of one module takes about 4–5 minutes
+there): measure the first verification of an installation (the run pods'
+start and completion times) before relying on the margin. If the runs time
+out (exit code 124), do not drop the integration tests: more CPU helps little
+(4 CPUs measured 198 seconds against 220, because the run is mostly a
+sequence of JVM starts and tests that wait on I/O), and the remaining
+options are a faster storage class for the dependency cache and workspace,
+or running the two modules' builds concurrently in the command (not
+measured; it needs the memory of two Maven builds at once).
+
+Measured on 2026-12-15 with podman (runc, not Kata) on a 16-core host: one
+pod with network `none` (loopback only) per run, the two PostgreSQL
+services of the manifest (same image, environment, uid and port), and the
+verification image as uid 1000 with a read-only root, 2 CPUs, a 3 GiB
+memory limit, the runner's clean environment plus `verification.env`, the
+filled cache read-only at `/deps` and an empty `/deps-overlay`. The cache was
+filled first, online, by the extracted maven step of `maven-dependencies`
+(`no-tests`, flat layout) for each module, in the Maven image and then the
+verification image, as the verifier's fill pipeline runs it (116, 41, 38
+and 37 seconds; 636 MB).
+
+| Tree | Command | Result | Duration | Peak memory (cgroup, page cache included) |
+|---|---|---|---|---|
+| `main` (`c70eb40`) | former, `test` | exit 0; 140 + 129 unit tests | 164 s | 2.46 GB |
+| `main` (`c70eb40`) | new, `verify` | exit 0; 140 + 25 (villains), 129 + 25 (heroes); 319 cases, all pass | 220 s | 2.72 GB |
+| PR #84 head (`a26cfcf`) | new, `verify` | exit 1; `VillainResourceIT` 4 failures and 3 errors (the tests and lines CI reported), rest-heroes passes; 319 cases, 7 fail | 219 s | 2.66 GB |
+| `main` (`c70eb40`) | new, `verify`, 4 CPUs | exit 0; 319 cases, all pass | 198 s | 2.70 GB |
+
+Nothing was written to the pod-local Maven head (`/tmp` held 272 KB), and the
+workspace grew to 215 MB (1 GiB `emptyDir`).
+
+The `rest-villains` example
+([`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json))
+stays the minimal, plain Maven image variant: without a browser it cannot
+run `UIResourceTests` or `UIResourceIT`, so it does not match the fork's
+required check. Use the UI-tests example's command for that repository.
 
 ### Optional: a toolchain for the generator
 

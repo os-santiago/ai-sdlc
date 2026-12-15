@@ -416,28 +416,40 @@ def _postgres(name, database, port):
     return service
 
 
-def _jvm_script(ecosystem, root, modules, report):
+def _jvm_script(ecosystem, root, modules, reports):
     """One sh -c script that runs every module's tests (Maven: one
-    `mvn -f <module>/pom.xml` each, since a reactor selection is refused with a
-    dependency cache; Gradle: one wrapper run of the selected test tasks), fails
-    when any module fails, and merges the JUnit reports into one file."""
+    `mvn -f <module>/pom.xml verify` each, since a reactor selection is refused
+    with a dependency cache; Gradle: one wrapper run of the selected test
+    tasks), fails when any module fails, and merges the JUnit reports of every
+    directory in reports into one file.
+
+    Maven runs `verify`, not `test`, so Failsafe's integration tests run as a
+    typical required CI check (`mvn verify`) runs them, and their reports are
+    merged next to Surefire's: the decision rules then see them too."""
     listed = ' '.join(modules)
     if ecosystem == 'maven':
         run = ('s=0; for m in $M; do mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=%s '
-               '-f "$m/pom.xml" test || s=1; done' % DEPENDENCY_CACHE)
+               '-f "$m/pom.xml" verify || s=1; done' % DEPENDENCY_CACHE)
     else:
         tasks = ' '.join(':test' if m == '.' else ':' + m.replace('/', ':') + ':test' for m in modules)
         run = 's=0; sh ./gradlew --offline --no-daemon %s || s=1' % tasks
-    merge = ("{ echo '<testsuites>'; for m in $M; do for f in \"$m\"/%s/TEST-*.xml; do [ -f \"$f\" ] && "
-             "sed -e '1{/^<?xml/d}' -- \"$f\"; done; done; echo '</testsuites>'; } > %s" % (report, JUNIT_REPORT))
+    files = ' '.join('"$m"/%s/TEST-*.xml' % report for report in reports)
+    merge = ("{ echo '<testsuites>'; for m in $M; do for f in %s; do [ -f \"$f\" ] && "
+             "sed -e '1{/^<?xml/d}' -- \"$f\"; done; done; echo '</testsuites>'; } > %s" % (files, JUNIT_REPORT))
     return "M='%s'; %s; %s; exit $s" % (listed, run, merge)
+
+
+def _reports(ecosystem):
+    """The JUnit report directories, relative to a module, that the script
+    merges: Surefire's and Failsafe's for Maven, the test task's for Gradle."""
+    return ['target/surefire-reports', 'target/failsafe-reports'] if ecosystem == 'maven' else ['build/test-results/test']
 
 
 def _fit_modules(ecosystem, root, modules, notes):
     """The leading modules whose script fits one command argument."""
-    report = 'target/surefire-reports' if ecosystem == 'maven' else 'build/test-results/test'
+    reports = _reports(ecosystem)
     kept = list(modules)
-    while len(kept) > 1 and len(_jvm_script(ecosystem, root, kept, report).encode()) > MAX_COMMAND_ARG:
+    while len(kept) > 1 and len(_jvm_script(ecosystem, root, kept, reports).encode()) > MAX_COMMAND_ARG:
         kept.pop()
     if len(kept) < len(modules):
         notes.append('Only %d of %d modules fit one verification command; pass --module to choose.'
@@ -449,7 +461,7 @@ def _jvm(ecosystem, root, modules, notes):
     """verification, publication and testGlobs of a Maven or Gradle repository."""
     modules = _fit_modules(ecosystem, root, modules, notes)
     env, services, taken = {}, [], set()
-    report = 'target/surefire-reports' if ecosystem == 'maven' else 'build/test-results/test'
+    reports = _reports(ecosystem)
     harness = list(HARNESS[ecosystem])
     quarkus = False
     verified = []
@@ -508,7 +520,12 @@ def _jvm(ecosystem, root, modules, notes):
     modules = verified
     if quarkus:
         harness.append('**/src/main/resources/import.sql')
-    script = _jvm_script(ecosystem, root, modules, report)
+    script = _jvm_script(ecosystem, root, modules, reports)
+    if ecosystem == 'maven':
+        notes.append('Verification runs `mvn verify` for each module, so Failsafe integration tests run with the unit '
+                     'tests, offline and against the declared services only, and both report directories are merged. '
+                     'Make it run the same tests as the required CI check: if that check runs another goal or '
+                     'excludes integration tests, edit verification.command to match.')
     if ecosystem == 'gradle':
         if not (root / 'gradlew').is_file():
             notes.append('No Gradle wrapper (gradlew) was found: the command needs one, or a toolchain image with '

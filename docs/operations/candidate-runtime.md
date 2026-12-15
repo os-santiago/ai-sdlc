@@ -561,7 +561,10 @@ because they run in the plain Maven image; with `"browser": true` and
 ([enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)), and each
 result adds `"browser": true`. `-DskipITs=true` keeps a tool call to the
 unit tests, so it fits the per-call window; the independent verification still
-runs the manifest's full `verification` command. Each tool run is one module in
+runs the manifest's full `verification` command, which in the UI-tests example
+also runs the integration tests (`mvn verify`, as the fork's required check
+does), so an integration failure reaches the generator as verification
+feedback. Each tool run is one module in
 its own pod, so the catalog's single `postgres` sidecar on port 5432 serves
 both modules: the task sets `QUARKUS_DATASOURCE_JDBC_URL` and
 `QUARKUS_DATASOURCE_REACTIVE_URL` to it (database and user `ci`, no password).

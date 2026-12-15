@@ -1353,6 +1353,18 @@ Image `maven:3.9-eclipse-temurin-25` (Maven 3.9.16). Kind and podman, 2026-11-27
 | npm (ui-super-heroes webui, 1397 packages) | `npm ci --offline --ignore-scripts` from a read-only cache, then `react-scripts test`: 35/35 passed with no network |
 | npm lockfile update through the proxy | `npm update <pkg> --package-lock-only --ignore-scripts` exits 0 and writes no `node_modules` |
 
+Integration tests offline (podman, 2026-12-15, both modules of `main`
+`c70eb40`): an empty flat cache filled by the extracted maven step of
+`maven-dependencies` (`no-tests`), in the Maven image and then the
+verification image as the verifier's fill pipeline runs it, held everything
+`mvn -o ... -f <module>/pom.xml verify` needs: Failsafe and its JUnit
+Platform provider, the packaged Quarkus application, and the
+`@QuarkusIntegrationTest` launcher (140 + 25 and 129 + 25 tests passed, 0
+bytes written to the local repository). An existing sealed cache therefore
+serves a manifest that moves from `test` to `verify`; the key does not
+include the command. See
+[required CI tests](project-manifest-installation.md#run-the-tests-of-the-required-ci-check-integration-tests).
+
 ## Security analysis
 
 - **Candidate code never has network.** Verification pods are still

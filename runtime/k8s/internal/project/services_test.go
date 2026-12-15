@@ -213,8 +213,11 @@ func TestServicesMustFitTheVerificationCommandLifetime(t *testing.T) {
 
 // The quarkus UI-tests example is the reference for Playwright tests in
 // verification (issue #965): the browsers come from the pinned image, never a
-// download, and only the integration tests stay excluded. Its Tekton modules
-// opt into the browser pipelines (#992), so build_test runs the UI tests too.
+// download. It runs the tests of the fork's required CI check, integration
+// tests included: mvn verify for each module, no test excluded, and the
+// Failsafe reports merged into the JUnit report next to Surefire's (#82).
+// Its Tekton modules opt into the browser pipelines (#992), so build_test
+// runs the UI tests too.
 func TestQuarkusUITestsExampleParses(t *testing.T) {
 	raw, err := os.ReadFile("../../../../examples/quarkus-super-heroes-ui-tests.project.json")
 	if err != nil {
@@ -228,7 +231,9 @@ func TestQuarkusUITestsExampleParses(t *testing.T) {
 	script := strings.Join(v.Command, " ")
 	if !strings.HasPrefix(v.Image, "quay.io/os-santiago/ai-sdlc@sha256:") ||
 		v.Env["PLAYWRIGHT_BROWSERS_PATH"] != "/ms-playwright" || v.Env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] != "1" ||
-		strings.Contains(script, "UIResourceTests") || strings.Count(script, "'-Dtest=!*IT'") != 2 ||
+		strings.Contains(script, "UIResourceTests") || strings.Contains(script, "-Dtest") || strings.Contains(script, "skipITs") ||
+		strings.Count(script, "/pom.xml verify;") != 2 || strings.Contains(script, " test;") ||
+		strings.Count(script, "/target/failsafe-reports/TEST-*.xml") != 2 || strings.Count(script, "/target/surefire-reports/TEST-*.xml") != 2 ||
 		v.Network != "none" || v.Dependencies == nil || len(v.Services) != 2 || v.Result.JUnitPath == "" {
 		t.Fatalf("unexpected UI-tests example: %+v", v)
 	}

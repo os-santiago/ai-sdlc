@@ -174,7 +174,9 @@ class GoldenProposalTests(unittest.TestCase):
         # the UI module has no tests and is not verified.
         script = v['command'][2]
         self.assertTrue(script.startswith("M='rest-villains rest-heroes rest-fights'; "))
-        self.assertIn('-f "$m/pom.xml" test || s=1', script)
+        self.assertIn('-f "$m/pom.xml" verify || s=1', script)
+        self.assertIn('for f in "$m"/target/surefire-reports/TEST-*.xml "$m"/target/failsafe-reports/TEST-*.xml; do', script)
+        self.assertTrue(any('mvn verify' in n for n in notes))
         self.assertNotIn('-pl', script.split())
         self.assertNotIn('ui-super-heroes', script)
         self.assertTrue(script.endswith('exit $s'))
