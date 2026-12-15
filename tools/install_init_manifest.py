@@ -433,7 +433,7 @@ def _matrix_value(raw):
     differently (a number other than a plain integer, a boolean or null, a
     mapping or a sequence, a quoted value with a comma)."""
     raw = re.sub(r'\s+#.*$', '', raw.strip()).strip()
-    if not raw or raw[0] in '{[&*!|>':
+    if not raw or raw[0] in '{[&*!|>' or '${{' in raw:
         return None
     if raw[0] in ('"', "'"):
         if len(raw) < 2 or raw[-1] != raw[0] or ',' in raw:
@@ -1078,7 +1078,11 @@ def _node_junit(test):
     is Vitest itself is extended (its junit reporter is built in); other
     runners need a reporter package the project chooses."""
     words = test.split()
-    if words[:1] == ['vitest'] and not set(words) & {'&&', '||', ';', '|', '--ui', '--watch', 'bench'}:
+    # Any shell operator or expansion, spaced or not (`vitest run&&echo`),
+    # would send the added arguments to another program.
+    if re.search(r'[;&|<>`$()\\\n]', test):
+        return None
+    if words[:1] == ['vitest'] and not set(words) & {'--ui', '--watch', 'bench'}:
         run = '' if 'run' in words[1:2] or '--run' in words else ' --run'
         return (' --%s --reporter=default --reporter=junit --outputFile.junit=%s' % (run, JUNIT_REPORT),
                 'The test script runs Vitest, so the command adds its built-in junit reporter (with the default '

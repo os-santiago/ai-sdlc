@@ -535,6 +535,8 @@ class CiParityTests(unittest.TestCase):
             '    strategy:\n      matrix:\n        py:\n          - 3.10\n': 'render differently',
             '    strategy:\n      matrix:\n        x: [true, yes, 0x10, 1e3, ~, 010]\n': 'render differently',
             '    strategy:\n      matrix:\n        v: ["a, b", c]\n': 'render differently',
+            "    strategy:\n      matrix:\n        flags: ['-Dgroups=fast,unit', '-Dgroups=slow']\n": 'render differently',
+            '    strategy:\n      matrix:\n        node:\n          - ${{ vars.NODE_VERSION }}\n': 'render differently',
             '    strategy:\n      matrix:\n        cfg:\n          - {a: 1}\n': 'render differently',
             '    name: Test ${{ github.event_name }}\n': 'its name uses an expression',
             '    uses: ./.github/workflows/r.yml\n': '"<caller> / <called job>"',
@@ -673,9 +675,10 @@ class CiParityTests(unittest.TestCase):
         self.assertEqual(manifest['verification']['command'][2],
                          'npm ci --offline --ignore-scripts --cache /deps && npm test -- --reporter=default '
                          '--reporter=junit --outputFile.junit=ai-sdlc-junit.xml')
-        files['package.json'] = json.dumps({'scripts': {'test': 'vitest run && npm run size'}})
-        manifest, notes = self.propose(files)
-        self.assertNotIn('junitPath', manifest['verification']['result'])
+        for script in ('vitest run && npm run size', 'vitest run&&echo done', 'vitest run;echo', 'vitest $ARGS'):
+            files['package.json'] = json.dumps({'scripts': {'test': script}})
+            manifest, notes = self.propose(files)
+            self.assertNotIn('junitPath', manifest['verification']['result'], script)
         self.assertTrue(any('No JUnit report is configured' in n for n in notes))
 
     def test_a_default_branch_other_than_main_is_flagged(self):

@@ -53,7 +53,7 @@ edits:
 | `merge.rulesetID is a placeholder` | Leave it: the first install prints the real ID and stops; set it and rerun. |
 | `merge.required names the check(s) ...` | Compare with the checks a pull request shows. A matrix job reports one check per combination (`build (17)`, `Node.js 22`); the proposal requires every combination of the chosen job, so keep only those your branch rules require. Override with `--check`. |
 | `WARNING: the check names of the CI job ... cannot be derived exactly` | The job's checks could not be named for sure: a computed or `include`/`exclude` matrix, an unquoted matrix value GitHub renders differently (`1.20` is reported as `1.2`), a name with an expression or with combinations that share one name, a reusable workflow (reported as `<caller> / <called job>`), or a name with control characters or over 128 bytes. The job id stands in as a placeholder: replace it with the exact names a pull request shows. |
-| `... do not report on every pull request into main` | That workflow has a `paths` filter or a `branches` filter without `main`, so its check would block pull requests it never runs on; it is not required. |
+| `... do not report on every pull request into main` | That workflow has a `paths` filter or a `branches` filter without `main`, so its check would block pull requests it never runs on; it is not required. When no other pull request job exists, the proposal still names it, with a note: choose or add a check that runs on every pull request. |
 | `<job> (<workflow>) runs: ...` | The commands of the required job. Make `verification.command` run the same tests (next section). |
 | `CI sets up java 17; the proposed image provides JDK 25` | Replace `verification.image` with an image pinned by digest that has the CI version, when the difference matters to the tests. |
 | `WARNING: the checkout is on branch "master"` | Rename the default branch to `main`. |
@@ -72,9 +72,12 @@ Open the workflow of the required check and compare it with
 
 1. **Same phase or script.** Maven: CI's `mvn verify` runs Failsafe
    integration tests too, so the proposal runs `verify` for each module and
-   merges both report directories. npm: CI's `npm run test:coverage` runs
-   the same tests as `npm test`; a coverage threshold, however, can fail CI
-   alone, so keep it in the command if the project sets one.
+   merges both report directories. npm: compare the script CI runs with the
+   one in `verification.command`. In cross-env, CI's `npm run test:coverage`
+   is `vitest run --coverage`, the same tests as `npm test`; in another
+   project the two scripts can select different suites. Use the script the
+   required job runs, and keep a coverage threshold in the command if the
+   project sets one, because it can fail CI alone.
 2. **No excluded tests.** Do not add `-Dtest=!*IT`, `-DskipITs`,
    `--ignore=` or similar unless CI excludes them too. Exclusions are
    reported to the generator and the reviewer, which then count only the
@@ -83,13 +86,21 @@ Open the workflow of the required check and compare it with
    without failing a test. Run them as `verification.analysis` commands: they
    run offline on the base and on the candidate, and a command that passes on
    the base and fails on the candidate refuses it
-   (`refused-candidate-analysis`). The analysis runs on a fresh copy of the
-   tree, so it installs dependencies again. For an npm project:
+   (`refused-candidate-analysis`). The commands run in order on one fresh
+   copy of the tree, so the first one installs dependencies again. Give each
+   check its own entry: in one `&&` chain, a step that already fails on the
+   base hides every later step, so a new lint failure would go unnoticed.
+   For an npm project (four entries, so at most 150 seconds each):
 
    ```json
    "analysis": {
-     "commands": [["sh", "-c", "mkdir -p /tmp/npm-cache && cp -R /deps/. /tmp/npm-cache/ && npm ci --offline --ignore-scripts --cache /tmp/npm-cache && npm run build && npm run typecheck && npm run lint"]],
-     "timeoutSeconds": 300
+     "commands": [
+       ["sh", "-c", "mkdir -p /tmp/npm-cache && cp -R /deps/. /tmp/npm-cache/ && npm ci --offline --ignore-scripts --cache /tmp/npm-cache"],
+       ["npm", "run", "build"],
+       ["npm", "run", "typecheck"],
+       ["npm", "run", "lint"]
+     ],
+     "timeoutSeconds": 150
    }
    ```
 
