@@ -46,6 +46,8 @@ class LimitedUpstream(BaseHTTPRequestHandler):
     sizes = []
     bodies = []
     anthropic = False
+    # Statuses answered first, one per request, before the limit applies.
+    script = []
 
     def log_message(self, *_):
         pass
@@ -54,6 +56,12 @@ class LimitedUpstream(BaseHTTPRequestHandler):
         size = int(self.headers["Content-Length"])
         body = self.rfile.read(size)
         LimitedUpstream.sizes.append(size)
+        if LimitedUpstream.script:
+            status = LimitedUpstream.script.pop(0)
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if LimitedUpstream.limit is not None and size > LimitedUpstream.limit:
             self.send_response(LimitedUpstream.status)
             self.send_header("Content-Length", str(len(LimitedUpstream.error)))
@@ -78,6 +86,7 @@ class LimitCase(unittest.TestCase):
         self.base = "http://127.0.0.1:%d" % self.server.server_address[1]
         LimitedUpstream.limit, LimitedUpstream.status, LimitedUpstream.error = None, 413, b""
         LimitedUpstream.sizes, LimitedUpstream.bodies, LimitedUpstream.anthropic = [], [], False
+        LimitedUpstream.script = []
 
     def openai(self, limit=wrapper.MAX_UPSTREAM_REQUEST_BYTES):
         return adapters.OpenAIAdapter(self.base + "/v1/chat/completions", "local-model", 120, upstream_limit=limit)
@@ -146,6 +155,34 @@ class DeclaredLimitTests(LimitCase):
         # The conversation stays well formed and the caller's request is unchanged.
         self.assertEqual(len(LimitedUpstream.bodies[0]["messages"]), len(request["messages"]))
         self.assertEqual(json.dumps(request), original)
+
+    def test_the_newest_tool_result_is_never_compacted(self):
+        """#1015: the result the model is about to act on stays verbatim; a
+        body that fits only without it is refused, so the broker salvages."""
+        request = conversation(1, 12 * 1024, text="x")
+        request["messages"][1]["content"] = "y" * (24 * 1024)
+        wrapper.validate_request(request)
+        for adapter in (self.openai(32 * 1024), self.anthropic(32 * 1024)):
+            with self.subTest(adapter=adapter.name), self.assertRaises(wrapper.UpstreamRequestTooLarge):
+                adapter.complete(request)
+        self.assertEqual(LimitedUpstream.sizes, [])
+
+    def test_a_resent_payload_keeps_its_compaction_count(self):
+        """A degenerate retry sends the same, already compacted payload: it
+        fits without more compaction, and the count still describes it."""
+        adapter = self.openai(40 * 1024)
+        messages = [dict(m) for m in conversation(10, 6000)["messages"]]
+        results = [(m, "content") for m in messages if m["role"] == "tool"]
+        payload = {"model": "local-model", "messages": messages}
+        call = adapters._Call(0)
+        adapter.send(lambda body, left: None, payload, results, 60, call)
+        first = call.compacted
+        self.assertGreater(first, 0)
+        adapter.send(lambda body, left: None, payload, results, 60, call)
+        self.assertEqual(call.compacted, first)
+        fresh = {"model": "local-model", "messages": [{"role": "user", "content": "x"}]}
+        adapter.send(lambda body, left: None, fresh, [], 60, call)
+        self.assertEqual(call.compacted, 0)
 
     def test_compaction_is_deterministic(self):
         request = conversation(10, 6000)
@@ -255,7 +292,8 @@ class GatewaySizeTests(LimitCase):
                 with urllib.request.urlopen(request, timeout=10) as response:
                     status, answer = response.status, json.loads(response.read())
             except urllib.error.HTTPError as error:
-                status, answer = error.code, json.loads(error.read())
+                with error:
+                    status, answer = error.code, json.loads(error.read())
         return status, answer, [json.loads(line) for line in out.getvalue().splitlines() if '"model-call"' in line]
 
     def test_a_request_too_large_for_the_upstream_is_answered_413_with_its_own_reason(self):
@@ -269,6 +307,20 @@ class GatewaySizeTests(LimitCase):
         self.assertEqual(LimitedUpstream.sizes, [])
         # Never retried as transient by the gateway.
         self.assertNotIn("retried", events[0])
+
+    def test_a_size_retry_is_kept_across_a_transient_retry(self):
+        """413 (size retry), then 502 (the gateway's transient retry), then
+        200: the call's one event keeps sizeRetried; requestBytes is the last
+        body's size."""
+        sleep = unittest.mock.patch.object(model_gateway.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        url = self.gateway(self.openai())
+        LimitedUpstream.script = [413, 502]
+        status, _, events = self.post(url, conversation(10, 6000))
+        self.assertEqual((status, len(LimitedUpstream.sizes)), (200, 3))
+        self.assertEqual((events[0]["sizeRetried"], events[0]["retried"], events[0]["requestBytes"]),
+                         (1, 1, LimitedUpstream.sizes[-1]))
 
     def test_each_call_records_its_upstream_body_size_and_compaction(self):
         url = self.gateway(self.openai(40 * 1024))

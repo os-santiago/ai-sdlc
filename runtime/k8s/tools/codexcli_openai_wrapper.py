@@ -24,8 +24,12 @@ MAX_REQUEST_BYTES = 128 * 1024
 # The most an adapter's upstream body can add to a validated request, with
 # the compact UTF-8 encoding every adapter sends (``model_adapters``): the
 # openai adapter only adds its fixed fields (model alias, max_tokens, stream
-# options, about 320 bytes); the anthropic translation adds at most about
-# 40 bytes of block framing per message (256 messages). Issue #1015.
+# options, about 320 bytes); the anthropic translation adds about 40 bytes of
+# block framing per message (256 messages) and re-encodes tool-call arguments
+# as objects, which drops their escaped quotes but can lengthen a number in
+# exponent notation (1e15 becomes 1000000000000000.0). This is the planning
+# allowance, not a proof: MAX_UPSTREAM_REQUEST_BYTES is enforced on every
+# body, which is fitted or refused (model_adapters.fit_payload). Issue #1015.
 UPSTREAM_OVERHEAD_BYTES = 16 * 1024
 # The largest upstream request body the gateway ever sends, whatever the
 # installation declares: an upstream (or the remote model bridge kit) that

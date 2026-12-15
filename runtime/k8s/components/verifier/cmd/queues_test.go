@@ -12,6 +12,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repairflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/secretscan"
@@ -191,5 +192,31 @@ func TestRunnerFailureCodeReachesTheStopLineOnlyWhenEnumerated(t *testing.T) {
 		if after, _ := metrics.Default.Sample("ai_sdlc_stops_total", "verifier", "verification", "tests-observe-container"); after != before+1 {
 			t.Fatal("stop not counted under its stage alone", message)
 		}
+	}
+}
+
+// A repair handoff failure is counted once under repair-handoff with its
+// bounded stage, with or without publication, and never as a publication
+// stop (#1015). Publication still runs and keeps its own error.
+func TestRepairFailureIsNeverAPublicationStop(t *testing.T) {
+	count := func(loop, stage string) float64 {
+		v, _ := metrics.Default.Sample("ai_sdlc_stops_total", "verifier", loop, stage)
+		return v
+	}
+	failed := func(context.Context) (bool, error) {
+		_, err := repairflow.VerificationHandoff(context.Background(), nil, nil)
+		return false, err
+	}
+	verify := func(context.Context) (string, error) { return "", nil }
+	repair, publication := count("repair-handoff", "configuration"), count("publication-handoff", metrics.Unclassified)
+	reconcileQueues(context.Background(), nil, verify, repairThenPublish(failed, nil))
+	if count("repair-handoff", "configuration") != repair+1 || count("publication-handoff", metrics.Unclassified) != publication {
+		t.Fatal("repair failure without publication")
+	}
+	published := 0
+	publish := func(context.Context) (bool, error) { published++; return true, errors.New("publication") }
+	sent, err := repairThenPublish(failed, publish)(context.Background())
+	if !sent || err == nil || err.Error() != "publication" || published != 1 || count("repair-handoff", "configuration") != repair+2 {
+		t.Fatal("repair failure with publication", sent, err, published)
 	}
 }

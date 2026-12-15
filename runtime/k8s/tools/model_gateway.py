@@ -216,11 +216,14 @@ def _retries(first, second, name):
                getattr(second, name, 0) if type(getattr(second, name, 0)) is int else 0)
 
 
-def _sizes(outcome):
-    """The upstream body size fields of an attempt's completion or error."""
+def _sizes(first, outcome):
+    """The upstream body size fields of one call: the last attempt's body
+    size and compaction (``outcome``, its completion or error), and a size
+    retry spent by either attempt (``first`` is the failed attempt before a
+    transient retry, or None), like the guard counters (``_retries``)."""
     return {"request_bytes": getattr(outcome, "request_bytes", None),
             "compacted": getattr(outcome, "tool_results_compacted", 0),
-            "size_retries": getattr(outcome, "size_retries", 0)}
+            "size_retries": _retries(first, outcome, "size_retries")}
 
 
 class GatewayHandler(Handler):
@@ -257,7 +260,7 @@ class GatewayHandler(Handler):
                      rewrite_retries=_retries(first, error, "rewrite_retries"),
                      copy_retries=_retries(first, error, "copy_retries"),
                      delete_retries=_retries(first, error, "delete_retries"), retried_reason=retried_reason,
-                     **_sizes(error))
+                     **_sizes(first, error))
             raise
         log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens, estimated=completion.estimated,
                  recounted=getattr(completion, "edit_patches_recounted", 0),
@@ -268,7 +271,7 @@ class GatewayHandler(Handler):
                  copy_passed=getattr(completion, "copy_passed", 0),
                  delete_retries=_retries(first, completion, "delete_retries"),
                  delete_passed=getattr(completion, "delete_passed", 0), retried_reason=retried_reason,
-                 **_sizes(completion))
+                 **_sizes(first, completion))
         return completion.message
 
     def retry_seconds(self, error, started, seconds):

@@ -43,7 +43,8 @@ most the validated request plus the adapter's fixed framing
 installation's declared ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``, bounded
 by ``MAX_UPSTREAM_REQUEST_BYTES`` (``Adapter.send``). A body over that limit
 has its earlier tool results replaced by a fixed marker, oldest first, as the
-mailbox does (``fit_payload``); one that still does not fit is refused before
+mailbox does, except that the newest result is always kept (``fit_payload``);
+one that still does not fit is refused before
 anything is sent (``UpstreamRequestTooLarge``). An upstream refusal on size
 (HTTP 413, or a 400 recognizable as one) is retried once with the body
 compacted to three quarters of its size, inside the same call budget.
@@ -739,6 +740,8 @@ class _Call:
         self.request_bytes = None
         self.compacted = 0
         self.size_retries = 0
+        # The payload whose compaction ``compacted`` counts.
+        self.fitted = None
 
 
 class RewriteGuard:
@@ -1272,17 +1275,21 @@ def fit_payload(payload, results, limit):
     """The encoded ``payload`` in at most ``limit`` bytes, and how many tool
     results it compacted. ``results`` lists the ``(holder, key)`` of each tool
     result's text, oldest first; the caller owns those holders (they are
-    replaced in place). While the body is over ``limit``, each result is
-    replaced by ``compacted_tool_result`` when that shrinks it; the system and
-    user prompts, assistant turns, tool calls and their ids keep their bytes,
-    so the conversation stays well formed. Deterministic: the same payload and
-    limit always give the same bytes. A body that does not fit even then is
-    refused (``UpstreamRequestTooLarge``) and nothing is sent."""
+    replaced in place). While the body is over ``limit``, each result except
+    the newest is replaced by ``compacted_tool_result`` when that shrinks it.
+    The newest result (the one the model is about to act on, issue #1015),
+    the system and user prompts, assistant turns, tool calls and their ids
+    keep their bytes, so the conversation stays well formed. Unlike the
+    mailbox (modelmailbox.CompactRequest), which may compact every result
+    to keep its own bound, the gateway never compacts the newest. Deterministic:
+    the same payload and limit always give the same bytes. A body that does
+    not fit even then is refused (``UpstreamRequestTooLarge``) and nothing is
+    sent; the broker then salvages the generation."""
     raw = encode_payload(payload)
     if len(raw) <= limit:
         return raw, 0
     size, compacted = len(raw), 0
-    for holder, key in results:
+    for holder, key in results[:-1]:
         if size <= limit:
             break
         content = holder.get(key)
@@ -1644,7 +1651,12 @@ class Adapter:
         ``SIZE_RETRY_MIN_SECONDS`` remain; the retry ends at the same
         deadline. A body that cannot fit is refused before anything is sent."""
         deadline = time.monotonic() + seconds
+        # A payload sent again (a degenerate retry) already carries its
+        # earlier compaction: keep that count, since it fits without more.
+        base = call.compacted if call.fitted is payload else 0
+        call.fitted = payload
         raw, compacted = self._fit(payload, results, self.upstream_limit, call)
+        compacted += base
         call.request_bytes, call.compacted = len(raw), compacted
         try:
             return post(raw, max(deadline - time.monotonic(), 0.001))

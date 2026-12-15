@@ -16,7 +16,6 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/memlimit"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/bootstrap"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/service"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationflow"
@@ -231,9 +230,7 @@ func main() {
 		if reviewEnabled {
 			publish := handoff
 			loadRepair := repairflow.InstalledLoader(c.Authority, os.Getenv("AI_SDLC_EXECUTION_CONFIG_PATH"), os.Getenv("AI_SDLC_INTAKE_CONFIG_PATH"), "/etc/ai-sdlc/review/config.json")
-			handoff = func(ctx context.Context) (bool, error) {
-				// A repair failure cannot starve approved publication, and neither
-				// handoff runs before the existing cleanup reconcilers.
+			handoff = repairThenPublish(func(ctx context.Context) (bool, error) {
 				repaired, repairErr := repairflow.Handoff(ctx, c.DB, loadRepair)
 				if verificationRepair && repairErr == nil {
 					// One verification repair decision per cycle, after
@@ -242,18 +239,8 @@ func main() {
 					verified, repairErr = repairflow.VerificationHandoff(ctx, c.DB, loadRepair)
 					repaired = repaired || verified
 				}
-				if publish == nil {
-					return repaired, repairErr
-				}
-				published, publishErr := publish(ctx)
-				if repairErr != nil {
-					// The bounded step that stopped (#1015), never error text.
-					stage := repairflow.FailureStage(repairErr)
-					metrics.Stop("verifier", "repair-handoff", stage)
-					log.Printf("repair handoff stopped safely: %s", stage)
-				}
-				return repaired || published, publishErr
-			}
+				return repaired, repairErr
+			}, publish)
 		}
 		reconcileQueues(ctx, reviewPoll, r.PollOnce, handoff)
 	})

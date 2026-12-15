@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repairflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
@@ -66,5 +67,28 @@ func reconcileQueues(ctx context.Context, review, verify queuePoll, handoff func
 		} else if sent {
 			log.Print("publication handoff dispatched")
 		}
+	}
+}
+
+// repairThenPublish runs the repair handoffs, then publication when it is
+// enabled. A repair failure is recorded once under the repair-handoff loop
+// with its bounded stage (#1015), whether or not publication runs, and never
+// reaches the caller: the reconciler would count it as a publication-handoff
+// stop that did not happen. It cannot starve approved publication, and the
+// next cycle retries the repair as before.
+func repairThenPublish(repair, publish func(context.Context) (bool, error)) func(context.Context) (bool, error) {
+	return func(ctx context.Context) (bool, error) {
+		repaired, repairErr := repair(ctx)
+		if repairErr != nil {
+			// The bounded step that stopped, never error text.
+			stage := repairflow.FailureStage(repairErr)
+			metrics.Stop("verifier", "repair-handoff", stage)
+			log.Printf("repair handoff stopped safely: %s", stage)
+		}
+		if publish == nil {
+			return repaired, nil
+		}
+		published, publishErr := publish(ctx)
+		return repaired || published, publishErr
 	}
 }

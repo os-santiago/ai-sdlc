@@ -629,10 +629,14 @@ Now the gateway keeps the upstream body within a declared bound:
 - **Compact UTF-8.** Every adapter sends compact UTF-8 JSON, and the shared
   request contract measures a request the same way (`encoded_size`). The
   `openai` body is then the validated request plus its fixed fields (model
-  alias, `max_tokens`, stream options, about 320 bytes); the `anthropic`
-  translation adds at most about 40 bytes of block framing per message.
-  `UPSTREAM_OVERHEAD_BYTES` (16 KiB) bounds both, so no valid request needs
-  more than `MAX_UPSTREAM_REQUEST_BYTES` = 144 KiB (147,456 bytes) upstream.
+  alias, `max_tokens`, stream options, about 320 bytes). The `anthropic`
+  translation adds about 40 bytes of block framing per message and
+  re-encodes tool-call arguments as objects: that drops their escaped quotes,
+  but a number in exponent notation can grow (`1e15` becomes
+  `1000000000000000.0`). `UPSTREAM_OVERHEAD_BYTES` (16 KiB) is the planning
+  allowance for both, giving `MAX_UPSTREAM_REQUEST_BYTES` = 144 KiB
+  (147,456 bytes). It is enforced on every body, not assumed: a body over it
+  is fitted or refused as below.
 - **A declared limit.** The installation may declare the upstream's largest
   request body: `maxRequestBytes` in the model upstream document (32,768 to
   16,777,216; chart value `modelGateway.upstream.maxRequestBytes`, gateway
@@ -641,14 +645,17 @@ Now the gateway keeps the upstream body within a declared bound:
   than 144 KiB to any upstream. A malformed value stops the gateway at start.
 - **Fit before sending.** A body over the limit has its earlier tool results
   replaced by a fixed marker (sizes only, never content), oldest first, until
-  it fits, exactly like the mailbox's compaction: the system and user
-  prompts, assistant turns, tool calls and their ids keep their bytes, so the
-  conversation stays well formed, and the same request always yields the same
-  body. The broker's request and its ledger record are unchanged; the model
+  it fits, with the mailbox's marker and order. Unlike the mailbox, which may
+  compact every result to keep its own bound, the gateway always keeps the
+  newest tool result verbatim: it is the one the model is about to act on.
+  The system and user prompts, assistant turns, tool calls and their ids also
+  keep their bytes, so the conversation stays well formed, and the same
+  request always yields the same body. The broker's request and its ledger record are unchanged; the model
   sees less of the old results and can read them again.
 - **Refuse what cannot fit.** A body that is still over the limit (a prompt
-  larger than the limit, with no tool result left to compact) is refused
-  before anything is sent, as `upstream-request-too-large`.
+  or a newest tool result too large for it, with no earlier result left to
+  compact) is refused before anything is sent, as
+  `upstream-request-too-large`.
 - **Upstream size refusals.** An upstream `413`, or a `400` recognizable as a
   size refusal (its first 512 bytes name a size bound, such as `too large` or
   `max_size`, or the body was over 128 KiB, which the pre-#1015 bridge kit
@@ -669,11 +676,15 @@ salvaged like any other
 exported, captured with `generationEnded=model-failure`, verified, reviewed
 and, after a refusal, repaired.
 
-Each call's event records the upstream body's size (`requestBytes`), the tool
-results it compacted (`toolResultsCompacted`, when nonzero) and the size
-retry (`sizeRetried: 1`), so growth toward the limit is visible per call. On
-a refusal before sending, `requestBytes` is the smallest body it could have
-sent:
+Each call's event records the last upstream body's size (`requestBytes`), so
+growth toward the limit is visible per call. Two further fields are
+independent: `toolResultsCompacted` (N > 0) whenever that body had earlier
+tool results compacted, including a body that fitted the limit at once after
+its first compaction, with no upstream refusal; and `sizeRetried: 1` only
+when the upstream refused a body on its size and the call was attempted
+again compacted, also when a later transient retry of the same call
+succeeded. On a refusal before sending, `requestBytes` is the smallest body
+it could have sent:
 
 ```json
 {"event": "model-call", "outcome": "ok", "seconds": 41.0, "budgetSeconds": 250, "promptTokens": 33012, "completionTokens": 211, "estimated": false, "requestBytes": 129870}
@@ -979,9 +990,11 @@ A call attempted once more after a transient upstream failure carries
 [Transient upstream failures](#transient-upstream-failures)); both are absent
 otherwise.
 
-Every call that sent an upstream body carries its size in `"requestBytes"`,
-plus `"toolResultsCompacted": N` and `"sizeRetried": 1` when the body was
-fitted to the upstream's limit (see
+Every call that sent an upstream body carries its size in `"requestBytes"`.
+`"toolResultsCompacted": N` is present when that body had earlier tool
+results compacted to fit the limit, whether or not the upstream refused
+anything; `"sizeRetried": 1` is present only when the upstream refused a body
+on its size and the call was attempted once more (see
 [Upstream request limits](#upstream-request-limits)).
 
 `reason` is a fixed class: `truncated` (the answer reached its token bound),
