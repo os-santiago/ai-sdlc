@@ -755,13 +755,13 @@ class LoginTests(Base):
     def test_login_sends_the_password_once_over_tls_and_revokes_the_token(self):
         seen, request = self.requests()
         stanza = {'server': SERVER}
-        token = oc.oauth_login(stanza, 'kubeadmin', PASSWORD, request)
+        token = login(stanza, 'kubeadmin', PASSWORD, request)
         self.assertEqual(token, 'sha256~fake-oauth-token-for-the-bootstrap')
         self.assertTrue(all(url.startswith('https://') for _, url, _ in seen))
         basic = base64.b64encode(('kubeadmin:' + PASSWORD).encode()).decode()
         self.assertEqual([h.get('Authorization') for _, _, h in seen], [None, 'Basic ' + basic])
         self.assertIn('client_id=openshift-challenging-client', seen[1][1])
-        self.assertTrue(oc.oauth_logout(stanza, token, request))
+        self.assertTrue(logout(stanza, token, request))
         method, url, headers = seen[-1]
         self.assertEqual(method, 'DELETE')
         self.assertTrue(url.startswith(SERVER + '/apis/oauth.openshift.io/v1/useroauthaccesstokens/sha256~'))
@@ -770,14 +770,14 @@ class LoginTests(Base):
     def test_refusals(self):
         _, request = self.requests(authorize_status=401)
         with self.assertRaisesRegex(ValueError, 'refused the user name or password'):
-            oc.oauth_login({'server': SERVER}, 'kubeadmin', PASSWORD, request)
+            login({'server': SERVER}, 'kubeadmin', PASSWORD, request)
         with self.assertRaisesRegex(ValueError, 'never sent over unverified TLS'):
-            oc.oauth_login({'server': SERVER, 'insecure-skip-tls-verify': True}, 'kubeadmin', PASSWORD, request)
+            login({'server': SERVER, 'insecure-skip-tls-verify': True}, 'kubeadmin', PASSWORD, request)
 
     def test_administrator_login_is_temporary(self):
         seen, request = self.requests()
-        with oc.administrator_login(self.api, 'kubectl', self.admin_kubeconfig, 'admin', 'kubeadmin', lambda: PASSWORD,
-                                    request) as kubeconfig:
+        with patch.object(oc, 'https_request', request), oc.administrator_login(
+                self.api, 'kubectl', self.admin_kubeconfig, 'admin', 'kubeadmin', lambda: PASSWORD) as kubeconfig:
             self.assertEqual(stat.S_IMODE(kubeconfig.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(kubeconfig.parent.stat().st_mode), 0o700)
             document = json.loads(kubeconfig.read_text())
@@ -822,6 +822,16 @@ class LoginTests(Base):
         self.assert_no_secret(out.getvalue(), err.getvalue(), path.read_text())
         self.assertEqual(seen[-1][0], 'DELETE')  # the one-time OAuth token is revoked
         self.assertEqual(list(temporary.iterdir()), [])  # the login directory is gone
+
+
+def login(stanza, username, password, request):
+    with patch.object(oc, 'https_request', request):
+        return oc.oauth_login(stanza, username, password)
+
+
+def logout(stanza, token, request):
+    with patch.object(oc, 'https_request', request):
+        return oc.oauth_logout(stanza, token)
 
 
 def self_signed_ca(directory):
@@ -904,13 +914,13 @@ class GuardTests(Base):
         for field, value in (('proxy-url', 'http://proxy.example:3128'), ('tls-server-name', 'api.other.example')):
             seen, request = self.requests()
             with self.assertRaisesRegex(ValueError, field):
-                oc.oauth_login({'server': SERVER, field: value}, 'kubeadmin', PASSWORD, request)
+                login({'server': SERVER, field: value}, 'kubeadmin', PASSWORD, request)
             self.assertEqual(seen, [])  # nothing was sent anywhere
 
     def test_the_oauth_endpoint_must_be_https(self):
         seen, request = self.requests(endpoint='http://oauth.apps.beta.example/oauth/authorize')
         with self.assertRaisesRegex(ValueError, 'no HTTPS OAuth authorization endpoint'):
-            oc.oauth_login({'server': SERVER}, 'kubeadmin', PASSWORD, request)
+            login({'server': SERVER}, 'kubeadmin', PASSWORD, request)
         self.assertFalse(any('Authorization' in headers for _, _, headers in seen))
 
     def test_the_api_ca_is_pinned(self):
@@ -957,6 +967,10 @@ class GuardTests(Base):
                 oc._check_private_file(credential.token_file)
             with self.assertRaisesRegex(oc.CredentialError, 'belongs to another user'):
                 oc.status(credential)
+            with self.assertRaisesRegex(oc.CredentialError, 'credential directory .* belongs to another user'):
+                oc._check_directory(credential.directory)
+            with self.assertRaisesRegex(oc.CredentialError, 'credential directory .* belongs to another user'):
+                oc.ensure(credential, read_only=True)
 
     def test_the_directory_is_forced_to_0700_and_status_refuses_a_loose_one(self):
         _, credential, _ = self.bootstrap()
@@ -987,8 +1001,8 @@ class GuardTests(Base):
             with redirect_stderr(err), self.assertRaises(RuntimeError, msg=failure):
                 with patch.object(oc.tempfile, 'mkdtemp', side_effect=RuntimeError('no space')) if failure == 'mkdtemp' \
                         else patch.object(oc, 'MAX_PASSWORD_BYTES', oc.MAX_PASSWORD_BYTES):
-                    with oc.administrator_login(self.api, 'kubectl', self.admin_kubeconfig, 'admin', 'kubeadmin',
-                                                lambda: PASSWORD, request) as kubeconfig:
+                    with patch.object(oc, 'https_request', request), oc.administrator_login(
+                            self.api, 'kubectl', self.admin_kubeconfig, 'admin', 'kubeadmin', lambda: PASSWORD) as kubeconfig:
                         directories.append(kubeconfig.parent)
                         raise RuntimeError('the bootstrap failed')
             self.assertEqual(seen[-1][0], 'DELETE', failure)
@@ -1000,7 +1014,7 @@ class GuardTests(Base):
     def test_an_unexpected_token_is_revoked_not_kept(self):
         seen, request = self.requests(location='https://oauth.apps.beta.example/implicit#access_token=sha256~short')
         with self.assertRaisesRegex(ValueError, 'no usable access token'):
-            oc.oauth_login({'server': SERVER}, 'kubeadmin', PASSWORD, request)
+            login({'server': SERVER}, 'kubeadmin', PASSWORD, request)
         self.assertEqual(seen[-1][0], 'DELETE')
         self.assertNotIn('sha256~short', seen[-1][1])
 

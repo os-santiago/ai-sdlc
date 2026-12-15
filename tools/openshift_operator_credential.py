@@ -984,13 +984,12 @@ def _oauth_context(stanza, ca_file=None):
     return context
 
 
-def oauth_login(stanza, username, password, request=None, ca_file=None):
+def oauth_login(stanza, username, password, ca_file=None):
     """An OAuth access token of username, by OpenShift's challenging client
     (what oc login does), in memory only."""
-    request = request or https_request
     check_login_stanza(stanza)
     server = stanza['server'].rstrip('/')
-    status_, _, body = request('GET', server + '/.well-known/oauth-authorization-server', {'Accept': 'application/json'},
+    status_, _, body = https_request('GET', server + '/.well-known/oauth-authorization-server', {'Accept': 'application/json'},
                                lambda: _api_context(stanza))
     try:
         endpoint = json.loads(body).get('authorization_endpoint') if status_ == 200 else None
@@ -1002,7 +1001,7 @@ def oauth_login(stanza, username, password, request=None, ca_file=None):
     basic = base64.b64encode((username + ':' + password).encode('utf-8')).decode('ascii')
     query = urllib.parse.urlencode({'response_type': 'token', 'client_id': OAUTH_CLIENT})
     try:
-        status_, headers, _ = request('GET', endpoint + ('&' if '?' in endpoint else '?') + query,
+        status_, headers, _ = https_request('GET', endpoint + ('&' if '?' in endpoint else '?') + query,
                                       {'Authorization': 'Basic ' + basic, 'X-CSRF-Token': '1'},
                                       lambda: _oauth_context(stanza, ca_file))
     except ssl.SSLError as error:
@@ -1018,26 +1017,27 @@ def oauth_login(stanza, username, password, request=None, ca_file=None):
     if not _OAUTH_TOKEN.fullmatch(token) and not _TOKEN.fullmatch(token):
         if token:
             # Something that may be a token after all: revoke it, never keep it.
-            oauth_logout(stanza, token, request)
+            oauth_logout(stanza, token)
         raise ValueError('The OAuth server returned no usable access token (HTTP %d)' % status_)
     return token
 
 
 def oauth_token_name(token):
-    """The OAuthAccessToken object name of a sha256~ token (a hash: the
-    token itself never goes into a URL)."""
+    """The OAuthAccessToken object name of a sha256~ token, as oc logout
+    derives it: OpenShift names each access token object by the SHA-256 of
+    the token. This names an object; it is not password storage, and the
+    token itself never goes into a URL."""
     secret = token[len('sha256~'):] if token.startswith('sha256~') else token
     return 'sha256~' + base64.urlsafe_b64encode(hashlib.sha256(secret.encode('utf-8', 'replace')).digest()).decode(
         'ascii').rstrip('=')
 
 
-def oauth_logout(stanza, token, request=None):
+def oauth_logout(stanza, token):
     """Delete the OAuth access token (what oc logout does); best effort."""
-    request = request or https_request
     try:
         url = (stanza['server'].rstrip('/') + '/apis/oauth.openshift.io/v1/useroauthaccesstokens/'
                + urllib.parse.quote(oauth_token_name(token), safe='~'))
-        status_, _, _ = request('DELETE', url, {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'},
+        status_, _, _ = https_request('DELETE', url, {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'},
                                 lambda: _api_context(stanza))
     except (OSError, ValueError, ssl.SSLError, http.client.HTTPException):
         return False
@@ -1045,7 +1045,7 @@ def oauth_logout(stanza, token, request=None):
 
 
 @contextmanager
-def administrator_login(run, binary, admin_kubeconfig, context, username, read_secret, request=None, ca_file=None):
+def administrator_login(run, binary, admin_kubeconfig, context, username, read_secret, ca_file=None):
     """A private temporary administrator kubeconfig from a one-time login:
     the server and CA of the configured kubeconfig (one field at a time,
     never its user), the OAuth token in a 0600 file in a 0700 directory.
@@ -1055,7 +1055,7 @@ def administrator_login(run, binary, admin_kubeconfig, context, username, read_s
     check_login_stanza(stanza)
     token = directory = None
     try:
-        token = oauth_login(stanza, username, read_secret(), request, ca_file)
+        token = oauth_login(stanza, username, read_secret(), ca_file)
         directory = Path(tempfile.mkdtemp(prefix='ai-sdlc-operator-bootstrap-'))
         directory.chmod(0o700)
         token_file = directory / 'token'
@@ -1066,7 +1066,7 @@ def administrator_login(run, binary, admin_kubeconfig, context, username, read_s
         write_private(kubeconfig, json.dumps(document, indent=2) + '\n')
         yield kubeconfig
     finally:
-        revoked = token is None or oauth_logout(stanza, token, request)
+        revoked = token is None or oauth_logout(stanza, token)
         token = None
         if directory is not None:
             shutil.rmtree(directory, ignore_errors=True)
