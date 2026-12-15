@@ -131,8 +131,23 @@ the repository as untrusted code: run its build only in containers.
    platform's optional native packages are fetched):
    - Maven: run the `maven` step script of
      [`task-maven-dependencies.yaml`](../runtime/k8s/deploy/tekton-ci/ci/task-maven-dependencies.yaml)
-     with `RESOLUTION=no-tests` and `CACHE_LAYOUT=flat`, once per module,
-     as the verifier's fill does;
+     (the `script:` of the step named `maven`, saved as `fill.sh`) once per
+     module, as the verifier's fill does. It runs with `set -u`, so set every
+     variable it reads, and mount a copy of the tree, the empty cache and a
+     writable home:
+
+     ```bash
+     podman run --rm --user 65532:65532 --read-only \
+       -e HOME=/home/ci -e SOURCE=/w/source -e MODULE=. -e SERVICES=none \
+       -e CACHE=/cache -e RESOLUTION=no-tests -e CACHE_LAYOUT=flat \
+       -e MAVEN_MIRROR_URL= -e MAVEN_SETTINGS_FILE= -e MAVEN_CONFIG= -e MAVEN_OPTS=-Xmx1g \
+       -v ./fill:/w:z -v ./cache:/cache:z -v ./home:/home/ci:z --tmpfs /tmp \
+       -v ./fill.sh:/fill.sh:ro,z IMAGE /bin/bash /fill.sh
+     ```
+
+     `./fill/source` is a copy of the tree (the fill builds in it), owned
+     by uid 65532 like `./cache` and `./home`; `MODULE` is the module
+     directory (`.` for the root) and `IMAGE` is `verification.image`;
    - npm: `npm ci --ignore-scripts --cache /cache` in a copy of the tree.
 2. **Run the command offline** in a pod with `--network none`, the manifest's
    services as containers of the same pod, and the test container as uid

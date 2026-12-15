@@ -639,6 +639,114 @@ class CiParityTests(unittest.TestCase):
         manifest, _ = self.propose(files)
         self.assertNotIn('services', manifest['verification'])
 
+    def test_review_round_two_scan_cases(self):
+        """Second review round: YAML escapes, a one-line strategy or `on`,
+        activity types, Actions branch pattern syntax and steps past the
+        notes' bound are never read as a plain, unfiltered job."""
+        head = 'on: [pull_request]\njobs:\n  t:\n'
+        for body, why in (('    name: "Unit \\"API\\""\n', 'YAML escape'),
+                          ("    name: 'it''s'\n", 'YAML escape'),
+                          ('    strategy:\n      matrix:\n        v: ["a\\"b"]\n', 'render differently'),
+                          ('    strategy: {matrix: {node: [20, 22]}}\n', 'strategy written on one line')):
+            with self.subTest(body=body):
+                [job] = self.jobs(head + body + '    steps:\n      - run: go test\n')
+                self.assertEqual((job['contexts'], job['matrix']), (['t'], 'unresolved'))
+                self.assertIn(why, job['unresolved'])
+
+        def filtered(on):
+            [job] = self.jobs(on + 'jobs:\n  t:\n    steps:\n      - run: go test\n')
+            return job['filtered']
+        self.assertEqual(filtered("on: {pull_request: {paths: ['docs/**']}}\n"), 'a paths filter')
+        self.assertEqual(filtered('on: {pull_request: {branches: [develop]}}\n'), 'a branches filter that leaves out main')
+        self.assertEqual(filtered('on: {pull_request: {types: [{a: b}]}}\n'), 'a pull_request trigger this scan cannot read')
+        self.assertIsNone(filtered('on: {push: {branches: [main]}, pull_request: {}}\n'))
+        self.assertIsNone(filtered('on: {pull_request: null}\n'))
+        self.assertIn('activity types without synchronize', filtered('on:\n  pull_request:\n    types: [closed]\n'))
+        self.assertIn('activity types without synchronize',
+                      filtered('on:\n  pull_request:\n    types:\n      - opened\n      - labeled\n'))
+        self.assertIsNone(filtered('on:\n  pull_request:\n    types: [opened, synchronize, reopened]\n'))
+        self.assertEqual(filtered("on:\n  pull_request:\n    branches-ignore: ['mai+n']\n"),
+                         'a branches filter that leaves out main')
+        self.assertEqual(filtered("on:\n  pull_request:\n    branches: ['m?ain']\n"), None)
+        self.assertEqual(filtered("on:\n  pull_request:\n    branches: ['[lm]ain']\n"), None)
+        self.assertEqual(filtered("on:\n  pull_request:\n    branches: ['re*/**', 'feature/*']\n"),
+                         'a branches filter that leaves out main')
+        self.assertEqual(filtered("on:\n  pull_request:\n    branches: ['+main']\n"),
+                         'a branches filter this scan cannot evaluate')
+        # A types-filtered test job loses to an unfiltered job, as the base did.
+        manifest, _ = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                    '.github/workflows/a.yml': 'on:\n  pull_request:\n    types: [closed]\n'
+                                    'jobs:\n  docs:\n    steps:\n      - run: go test ./...\n',
+                                    '.github/workflows/b.yml': 'on: [pull_request]\njobs:\n  ci:\n    steps:\n'
+                                    '      - run: golangci-lint run\n'})
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'ci')
+        # The test step is scored even past the MAX_RUNS commands the notes keep.
+        steps = ''.join('      - run: echo %d\n' % i for i in range(init.MAX_RUNS)) + '      - run: go test ./...\n'
+        manifest, notes = self.propose({'go.mod': 'module x\n', 'a_test.go': '',
+                                        '.github/workflows/ci.yml': 'on: [pull_request]\njobs:\n  ci:\n'
+                                        '    steps:\n      - run: golangci-lint run\n  unit:\n    steps:\n' + steps})
+        self.assertEqual(manifest['merge']['required'][0]['context'], 'unit')
+
+    def test_test_step_scoring_edges(self):
+        """Follow-up #1312: goal words inside longer words, explicit
+        -DskipTests=false and npm's install-and-test commands."""
+        cases = [('maven', 'mvn test-compile', 0), ('maven', 'mvn -Dtest=Foo package', 2),
+                 ('maven', 'mvn -DskipTests=false verify', 3), ('maven', 'mvn -DskipTests verify', 0),
+                 ('gradle', './gradlew :app:test', 3), ('gradle', './gradlew testClasses', 0),
+                 ('node', 'npm cit', 3), ('node', 'npm install-test', 3), ('node', 'npm it', 3),
+                 ('node', 'npm install', 0)]
+        for ecosystem, run, score in cases:
+            with self.subTest(run=run):
+                self.assertEqual(init._test_score({'runs': [run]}, ecosystem), score)
+
+    def test_spring_reads_only_the_default_datasource_url(self):
+        """Second review round and #1312: only spring.datasource.url of the
+        default profile counts, application.properties wins, and flat or
+        nested profile keys mark a profile document."""
+        base = dict(FIXTURES['spring-petclinic'])
+        yml = 'src/main/resources/application.yml'
+        props = 'src/main/resources/application.properties'
+        cases = [
+            ({yml: 'example:\n  archive-url: jdbc:postgresql://a:5432/archive\n'}, None),
+            ({yml: 'spring:\n  datasource:\n    url: jdbc:postgresql://db:5432/clinic\n',
+              props: 'spring.datasource.url=jdbc:h2:mem:test\n'}, None),
+            ({yml: 'spring.datasource.url: jdbc:postgresql://db:5432/flat\n'}, 'flat'),
+            ({yml: 'spring:\n  profiles:\n    active: local\n  datasource:\n    url: jdbc:postgresql://db:5432/act\n'},
+             'act'),
+            ({yml: 'x: 1\n---\nspring.config.activate.on-profile: pg\nspring.datasource.url: '
+                   'jdbc:postgresql://db:5432/pg\n'}, None),
+            ({yml: 'x: 1\n---\nspring.profiles: pg\nspring:\n  datasource:\n    url: jdbc:postgresql://db:5432/pg\n'},
+             None),
+        ]
+        for extra, database in cases:
+            with self.subTest(extra=extra):
+                files = dict(base)
+                files[props] = 'database=h2\n'
+                files.update(extra)
+                manifest, _ = self.propose(files)
+                services = manifest['verification'].get('services', [])
+                self.assertEqual([s['env']['POSTGRES_DB'] for s in services], [database] if database else [])
+
+    def test_vitest_script_with_a_shell_comment_is_not_extended(self):
+        files = dict(FIXTURES['npm-vitest'])
+        files['package.json'] = json.dumps({'scripts': {'test': 'vitest run # local comment'}})
+        manifest, notes = self.propose(files)
+        self.assertNotIn('junitPath', manifest['verification']['result'])
+
+    def test_an_uninspected_lockfile_uses_the_local_cache_copy(self):
+        files = dict(FIXTURES['npm-vitest'])
+        for lock in ('{"lockfileVersion": 3, "packages": {', '{"lockfileVersion": 1, "dependencies": {}}'):
+            with self.subTest(lock=lock):
+                files['package-lock.json'] = lock
+                manifest, notes = self.propose(files)
+                self.assertIn('cp -R /deps/. /tmp/npm-cache/', manifest['verification']['command'][2])
+                self.assertTrue(any('could not be inspected' in n for n in notes))
+        with patch.object(init, 'MAX_LOCKFILE', 64):
+            files['package-lock.json'] = json.dumps({'lockfileVersion': 3, 'packages': {'': {}, 'node_modules/a': {
+                'resolved': 'https://r/a.tgz', 'integrity': 'sha512-' + 'a' * 80}}})
+            manifest, notes = self.propose(files)
+            self.assertTrue(any('could not be inspected' in n for n in notes))
+
     def test_spring_postgres_only_in_a_profile_gets_no_service(self):
         manifest, notes = GoldenProposalTests().propose('spring-petclinic')
         v = manifest['verification']

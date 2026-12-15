@@ -41,7 +41,6 @@ Functions for the quickstart wizard (Q1):
 """
 import argparse
 from contextlib import contextmanager
-import fnmatch
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -82,6 +81,8 @@ MERGE_FLOOR = {'strictChecks': True, 'resolveThreads': True, 'humanApprovals': 0
 SKIP_DIRS = {'.git', 'node_modules', 'target', 'build', 'dist', 'out', '.venv', 'venv', '.tox', '.gradle',
              '.idea', '.mvn', '__pycache__', 'vendor', '.next', 'coverage'}
 MAX_READ = 256 * 1024
+# package-lock.json is read whole to check every package's resolved/integrity.
+MAX_LOCKFILE = 32 * 1024 * 1024
 MAX_ENTRIES = 20000
 MAX_DEPTH = 4
 MAX_MODULES = 8
@@ -389,6 +390,13 @@ def _job_blocks(text):
     return blocks
 
 
+def _escaped(value):
+    """Whether a quoted YAML scalar uses an escape this scan does not decode
+    (a backslash in double quotes, a doubled quote in single quotes)."""
+    value = value.strip()
+    return (value[:1] == '"' and '\\' in value) or (value[:1] == "'" and "''" in value)
+
+
 def _scalar(value):
     """A plain or quoted YAML scalar without its quotes and trailing comment."""
     value = value.strip()
@@ -436,7 +444,7 @@ def _matrix_value(raw):
     if not raw or raw[0] in '{[&*!|>' or '${{' in raw:
         return None
     if raw[0] in ('"', "'"):
-        if len(raw) < 2 or raw[-1] != raw[0] or ',' in raw:
+        if len(raw) < 2 or raw[-1] != raw[0] or ',' in raw or _escaped(raw):
             return None
         return raw[1:-1]
     if ': ' in raw or raw.endswith(':') or raw.lower() in _YAML_SPECIAL:
@@ -460,7 +468,9 @@ def _matrix(block):
     (None, why) when the scan cannot expand it."""
     strategy = _child(block, 'strategy')
     if not strategy:
-        return None, None
+        level = _level(block)
+        inline = [l for i, l in _significant(block) if i == level and re.match(r'\s*strategy:\s*[^\s#]', l)]
+        return (None, 'a strategy written on one line') if inline else (None, None)
     matrix = _child(strategy, 'matrix')
     if not matrix:
         inline = [l for l in strategy if re.match(r'\s*matrix:\s*\S', l)]
@@ -507,18 +517,22 @@ def _check_text_ok(text):
 
 def _job(job_id, block):
     level = _level(block)
-    name, reusable = None, False
+    name, reusable, escaped_name = None, False, False
     for indent, line in _significant(block):
         if indent != level:
             continue
         match = re.fullmatch(r'\s*name:\s*(.+?)\s*', line)
         if match and name is None:
             name = _scalar(match.group(1)) or None
+            if _escaped(match.group(1)):
+                escaped_name = True
         if re.fullmatch(r'\s*uses:\s*\S.*', line):
             reusable = True
     axes, why = _matrix(block)
     contexts, state = [], 'expanded' if axes else ('unresolved' if why else 'none')
-    if reusable:
+    if escaped_name:
+        why = 'its name uses a YAML escape'
+    elif reusable:
         why = 'it calls a reusable workflow, whose checks GitHub reports as "<caller> / <called job>"'
     elif axes:
         combinations = [[]]
@@ -579,9 +593,13 @@ def _job(job_id, block):
     # review file: control and format characters (escape sequences,
     # bidirectional overrides) are dropped, and backticks, which would end
     # the notes' code spans, become quotes.
+    # Scoring reads every command in full (bounded by the workflow budget);
+    # only the notes are cut to MAX_RUNS commands of MAX_RUN_TEXT.
+    commands = runs
     runs = [_visible(r)[:MAX_RUN_TEXT] for r in runs if _visible(r)][:MAX_RUNS]
     versions = {k: _visible(v)[:64] for k, v in versions.items() if _visible(v)}
-    return {'id': job_id, 'contexts': contexts, 'runs': runs, 'versions': versions, 'matrix': state,
+    return {'id': job_id, 'contexts': contexts, 'runs': runs, 'commands': commands, 'versions': versions,
+            'matrix': state,
             'unresolved': why}
 
 
@@ -606,30 +624,128 @@ def _branch_list(value, following):
     return [_scalar(re.sub(r'^\s*-\s+', '', l)) for l in following if re.match(r'\s*-\s+\S', l)]
 
 
+def _actions_pattern(pattern):
+    """A compiled regex for a GitHub Actions branch filter pattern, or None
+    when the pattern uses syntax this scan does not translate. `**` matches
+    any characters, `*` any but `/`, `?` and `+` repeat the preceding
+    character zero-or-one and one-or-more times, `[...]` is a character
+    class, and a backslash escapes the next character."""
+    out, index = [], 0
+    while index < len(pattern):
+        c = pattern[index]
+        if pattern.startswith('**', index):
+            out.append('.*')
+            index += 2
+            continue
+        if c == '*':
+            out.append('[^/]*')
+        elif c in '?+':
+            if not out or out[-1].endswith(('*', '?', '+')):
+                return None
+            out[-1] += c
+        elif c == '[':
+            end = pattern.find(']', index + 1)
+            if end < 0 or not re.fullmatch(r'[A-Za-z0-9._/-]+', pattern[index + 1:end]):
+                return None
+            out.append('[' + pattern[index + 1:end].replace('\\', '\\\\') + ']')
+            index = end
+        elif c == '\\':
+            if index + 1 == len(pattern):
+                return None
+            index += 1
+            out.append(re.escape(pattern[index]))
+        else:
+            out.append(re.escape(c))
+        index += 1
+    try:
+        return re.compile(''.join(out) + r'\Z')
+    except re.error:
+        return None
+
+
 def _main_selected(branches, ignored):
-    """Whether a pull_request branches / branches-ignore filter admits main."""
+    """Whether a pull_request branches / branches-ignore filter admits main,
+    or None when a pattern cannot be evaluated."""
     def matches(pattern):
-        return fnmatch.fnmatchcase('main', pattern.replace('**', '*'))
+        compiled = _actions_pattern(pattern)
+        return None if compiled is None else bool(compiled.match('main'))
     if branches is not None:
         # Patterns apply in order; a later !pattern excludes again.
         admitted = False
         for pattern in branches:
+            hit = matches(pattern[1:] if pattern.startswith('!') else pattern)
+            if hit is None:
+                return None
             if pattern.startswith('!'):
-                admitted = admitted and not matches(pattern[1:])
-            elif matches(pattern):
+                admitted = admitted and not hit
+            elif hit:
                 admitted = True
         if not admitted:
             return False
-    return not (ignored and any(matches(p) for p in ignored))
+    for pattern in ignored or []:
+        hit = matches(pattern)
+        if hit is None:
+            return None
+        if hit:
+            return False
+    return True
+
+
+# Activity types that run a pull_request workflow on every new commit of an
+# open pull request; GitHub's default (opened, synchronize, reopened)
+# includes synchronize.
+_PR_UPDATE_TYPES = {'synchronize'}
+
+
+class _Trigger:
+    """The filters of the pull_request triggers of one workflow."""
+
+    def __init__(self):
+        self.paths = self.unreadable = self.types_skip = False
+        self.branches, self.ignored = None, None
+
+    def flow(self, body):
+        """Read a one-line {key: value, ...} trigger body."""
+        if re.search(r'\{|\}', body):
+            self.unreadable = True
+            return
+        if re.search(r'\bpaths(-ignore)?\s*:', body):
+            self.paths = True
+        for key, value in re.findall(r'\b(branches(?:-ignore)?|types)\s*:\s*(\[[^\]]*\]|[^,\[]+)', body):
+            self.set(key, _branch_list(value, []))
+
+    def set(self, key, values):
+        if key == 'branches':
+            self.branches = values
+        elif key == 'branches-ignore':
+            self.ignored = values
+        elif not _PR_UPDATE_TYPES & set(values):
+            self.types_skip = True
+
+    def why(self):
+        if self.unreadable:
+            return 'a pull_request trigger this scan cannot read'
+        if self.paths:
+            return 'a paths filter'
+        if self.types_skip:
+            return 'activity types without synchronize, so it does not run on new commits'
+        if self.branches is not None or self.ignored:
+            selected = _main_selected(self.branches, self.ignored)
+            if selected is None:
+                return 'a branches filter this scan cannot evaluate'
+            if not selected:
+                return 'a branches filter that leaves out main'
+        return None
 
 
 def _pull_request_trigger(text):
     """(runs on pull requests, why it does not report on every pull request
     into main or None): whether a workflow's top-level `on` names
     pull_request (or pull_request_target / merge_group) events, and whether
-    its pull_request trigger has a paths or paths-ignore filter, so it reports
-    a check only when the pull request touches those paths, or a branches
-    filter that leaves main out."""
+    its pull_request trigger only reports on some of them: a paths filter,
+    activity types without synchronize, or a branches filter that leaves main
+    out. A trigger written in a form this scan cannot read is reported as
+    such, never as unfiltered."""
     block, inside = [], False
     for line in text.splitlines():
         if line and not line[0].isspace() and not line.startswith('#'):
@@ -637,17 +753,27 @@ def _pull_request_trigger(text):
         if inside:
             block.append(line)
     runs = bool(re.search(r'\b(pull_request|pull_request_target|merge_group)\b', '\n'.join(block)))
-    filtered, trigger = None, None
-    branches, ignored = None, None
+    trigger_state = _Trigger()
+    if block:
+        # The `on:` line itself: a list or a scalar names events only; a
+        # one-line mapping may carry the filters.
+        head = re.sub(r'\s+#.*$', '', block[0].split(':', 1)[1]).strip()
+        if head.startswith('{'):
+            pr = re.search(r'\bpull_request(_target)?\s*:\s*(\{[^{}]*\}|[^,{}]*)', head)
+            rest = head[pr.end():].lstrip() if pr else ''
+            if pr and pr.group(2).strip().startswith('{'):
+                trigger_state.flow(pr.group(2).strip()[1:-1])
+            elif pr and (pr.group(2).strip() not in ('', 'null', '~') or rest.startswith(('{', '['))):
+                # A value this scan does not read (nested mappings, lists).
+                trigger_state.unreadable = True
+            elif re.search(r'\bpull_request(_target)?\b', head) and not pr:
+                trigger_state.unreadable = True
+    trigger = None
     lines = list(_significant(block[1:]))
     for index, (indent, line) in enumerate(lines):
         flow = re.fullmatch(r'\s*(pull_request|pull_request_target):\s*\{(.*)\}\s*(#.*)?', line)
         if flow:
-            if re.search(r'\bpaths(-ignore)?\s*:', flow.group(2)):
-                filtered = 'a paths filter'
-            for key, value in re.findall(r'\b(branches(?:-ignore)?)\s*:\s*(\[[^\]]*\]|[^,}]+)', flow.group(2)):
-                patterns = _branch_list(value, [])
-                branches, ignored = (patterns, ignored) if key == 'branches' else (branches, patterns)
+            trigger_state.flow(flow.group(2))
             continue
         if re.fullmatch(r'\s*(pull_request|pull_request_target):\s*(#.*)?', line):
             trigger = indent
@@ -657,15 +783,12 @@ def _pull_request_trigger(text):
                 trigger = None
                 continue
             if re.match(r'\s*paths(-ignore)?:', line):
-                filtered = 'a paths filter'
-            match = re.fullmatch(r'\s*(branches(?:-ignore)?):\s*(.*?)\s*', line)
+                trigger_state.paths = True
+            match = re.fullmatch(r'\s*(branches(?:-ignore)?|types):\s*(.*?)\s*', line)
             if match:
                 following = [] if match.group(2) else list(_take_deeper(lines[index + 1:], indent))
-                patterns = _branch_list(match.group(2), following)
-                branches, ignored = (patterns, ignored) if match.group(1) == 'branches' else (branches, patterns)
-    if runs and not filtered and (branches is not None or ignored) and not _main_selected(branches, ignored):
-        filtered = 'a branches filter that leaves out main'
-    return runs, filtered
+                trigger_state.set(match.group(1), _branch_list(match.group(2), following))
+    return runs, trigger_state.why() if runs else None
 
 
 def _take_deeper(lines, indent):
@@ -686,14 +809,19 @@ def _compose_images(root):
 # repository's test phase or script (3 surely, 2 likely). A step that skips
 # the tests (-DskipTests, -x test), installs a test tool, or runs a narrower
 # script (test:e2e) scores 0.
-_SKIPS_TESTS = re.compile(r'-DskipTests\b|-Dmaven\.test\.skip(=true)?\b|-DskipUTs\b|(^|\s)-x\s+[\w:]*test\b'
+# A Maven or Gradle goal or task word: not part of a longer word such as
+# test-compile, -Dtest=... or test:e2e.
+_GOAL = r'(?<![\w.=-])(%s)(?![\w:.=-])'
+_SKIPS_TESTS = re.compile(r'-D(skipTests|maven\.test\.skip|skipUTs)(=true)?(?![=\w.])|(^|\s)-x\s+[\w:]*test\b'
                           r'|--exclude-task[ =][\w:]*test\b|\b(pip3?|uv\s+pip|poetry|pipx)\s+(install|add)\b'
-                          r'|\bpython3?\s+-m\s+pip\b|\b(npm|pnpm|yarn)\s+(i|ci|install|add)\b')
+                          r'|\bpython3?\s+-m\s+pip\b|\b(npm|pnpm|yarn)\s+(i|ci|install|add)(?![\w-])')
 _TEST_STEP = {
-    'maven': [(3, r'\bmvnw?\b.*\b(verify|test)\b'), (2, r'\bmvnw?\b.*\b(install|package)\b')],
-    'gradle': [(3, r'\bgradlew?\b.*\b(test|check)\b'), (2, r'\bgradlew?\b.*\bbuild\b')],
+    'maven': [(3, r'\bmvnw?\b.*' + _GOAL % 'verify|test'), (2, r'\bmvnw?\b.*' + _GOAL % 'install|package')],
+    # A Gradle task may carry its project path (:app:test).
+    'gradle': [(3, r'\bgradlew?\b.*(?<![\w.=-])(?:[\w-]*:)*(test|check)(?![\w:.=-])'),
+               (2, r'\bgradlew?\b.*' + _GOAL % 'build')],
     'go': [(3, r'\bgo\s+test\b')],
-    'node': [(3, r'\b(npm|pnpm|yarn)\s+(run\s+)?test(?![\w:-])|\bnpm\s+t\b'),
+    'node': [(3, r'\b(npm|pnpm|yarn)\s+(run\s+)?test(?![\w:-])|\bnpm\s+(t|it|cit|install-test|install-ci-test)(?![\w-])'),
              (2, r'\b(npm|pnpm|yarn)\s+(run\s+)?test:(unit|ci|coverage|run|all|node)(?![\w:-])'
                  r'|^\s*(npx\s+)?(vitest|jest|mocha)\b(?!\s+(bench|--ui|--watch))')],
     'python': [(3, r'\b(pytest|py\.test)\b|\bpython3?\s+-m\s+(pytest|unittest)\b|\b(tox|nox)\b')],
@@ -706,7 +834,7 @@ def _test_score(job, ecosystem):
     """How surely a job runs the ecosystem's tests: the best score of its
     steps (see _TEST_STEP), 0 when none does."""
     best = 0
-    for run in job['runs']:
+    for run in job.get('commands', job['runs']):
         # Each command of a step on its own: `npm ci && npm test` runs the
         # tests, `mvn -DskipTests package && docker build .` does not.
         for command in re.split(r'&&|\|\||;', run):
@@ -794,22 +922,58 @@ def _datasource(module_root, pom_text):
             break
     if not quarkus:
         # Spring Boot has no Dev Services default: the tests use the default
-        # profile's datasource. A PostgreSQL driver alone (for example only
-        # for an application-postgres profile, with H2 as the default) needs
-        # no service, and pointing the default profile at one breaks its
-        # schema initialization.
-        yaml = _read(resources / 'application.yml') or _read(resources / 'application.yaml')
-        # Only documents without a profile condition configure the default
-        # profile (a `---` document with spring.config.activate.on-profile or
-        # the legacy spring.profiles key belongs to its profile).
-        default = '\n'.join(d for d in re.split(r'^---[^\n]*$', yaml, flags=re.M)
-                            if not re.search(r'^\s*(on-profile|profiles)\s*:\s*\S', d, re.M))
-        match = re.search(r'jdbc:postgresql://[^/\s]+/([A-Za-z0-9_]+)', default)
-        if database is None and match:
-            database = match.group(1)
-        if database is None:
+        # profile's spring.datasource.url. A PostgreSQL driver alone (for
+        # example only for an application-postgres profile, with H2 as the
+        # default) needs no service, and pointing the default profile at one
+        # breaks its schema initialization. application.properties takes
+        # precedence over application.yml, whatever database it names.
+        url = props.get('spring.datasource.url')
+        if url is None:
+            yaml = _read(resources / 'application.yml') or _read(resources / 'application.yaml')
+            url = _spring_yaml_datasource_url(yaml)
+        match = re.search(r'jdbc:postgresql://[^/\s]+/([A-Za-z0-9_]+)', url or '')
+        if not match:
             return None
+        database = match.group(1)
     return ('reactive' if reactive and not jdbc else 'jdbc', database, 'quarkus' if quarkus else 'spring')
+
+
+def _yaml_paths(document):
+    """(dotted key path, scalar value) of the `key: value` lines of a
+    block-style YAML document, with nesting from indentation and flat dotted
+    keys kept as written (spring.datasource.url: x and the nested form both
+    give spring.datasource.url). Lists and flow collections are skipped."""
+    stack, pairs = [], []
+    for indent, line in _significant(document.splitlines()):
+        match = re.fullmatch(r'([ ]*)([A-Za-z0-9_.\-]+)[ \t]*:(?:[ \t]+(.*?))?[ \t]*', line)
+        if not match:
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = '.'.join([k for _, k in stack] + [match.group(2)])
+        value = match.group(3)
+        if value is None or value.startswith('#'):
+            stack.append((indent, match.group(2)))
+        else:
+            pairs.append((path, _scalar(value)))
+    return pairs
+
+
+def _spring_yaml_datasource_url(yaml):
+    """spring.datasource.url of the default profile in an application.yml:
+    the last value among documents without a profile condition
+    (spring.config.activate.on-profile, or the legacy spring.profiles with a
+    value; spring.profiles.active is not one), or None."""
+    url = None
+    for document in re.split(r'^---[^\n]*$', yaml, flags=re.M):
+        pairs = _yaml_paths(document)
+        if any(path in ('spring.config.activate.on-profile', 'spring.profiles') and value
+               for path, value in pairs):
+            continue
+        for path, value in pairs:
+            if path == 'spring.datasource.url':
+                url = value
+    return url
 
 
 def _service_name(module, taken):
@@ -1033,7 +1197,16 @@ def _node(root, notes):
     junit = _node_junit(test if isinstance(test, str) else '') if manager == 'npm' else None
     if manager == 'npm':
         missing = _lockfile_without_integrity(root)
-        if missing:
+        if missing is None:
+            cache = '/tmp/npm-cache'
+            install = 'mkdir -p %s && cp -R %s/. %s/ && npm ci --offline --ignore-scripts --cache %s' % (
+                cache, DEPENDENCY_CACHE, cache, cache)
+            notes.append('package-lock.json could not be inspected (larger than %d MiB, not JSON, or a lockfile '
+                         'version without a "packages" map), so the command installs from a pod-local copy of /deps '
+                         'in /tmp, which works whether or not npm needs to write the cache index. If every package '
+                         'has "resolved" and "integrity", installing straight from /deps (npm ci --offline '
+                         '--ignore-scripts --cache /deps) saves the copy.' % (MAX_LOCKFILE // (1024 * 1024)))
+        elif missing:
             # npm records in the cache index every package it resolves from a
             # cached packument; a read-only cache makes that a miss
             # (ENOTCACHED). A pod-local copy keeps the sealed cache read-only.
@@ -1080,7 +1253,7 @@ def _node_junit(test):
     words = test.split()
     # Any shell operator or expansion, spaced or not (`vitest run&&echo`),
     # would send the added arguments to another program.
-    if re.search(r'[;&|<>`$()\\\n]', test):
+    if re.search(r'[;&|<>`$()#\\\n]', test):
         return None
     if words[:1] == ['vitest'] and not set(words) & {'--ui', '--watch', 'bench'}:
         run = '' if 'run' in words[1:2] or '--run' in words else ' --run'
@@ -1092,14 +1265,31 @@ def _node_junit(test):
 
 def _lockfile_without_integrity(root):
     """Registry packages of package-lock.json (v2/v3) that lack a resolved URL
-    or an integrity hash, in lockfile order."""
+    or an integrity hash, in lockfile order; [] when there is no lockfile or
+    every package has both; None when the lockfile was not inspected (over
+    MAX_LOCKFILE bytes, unreadable, not JSON, or a format without a
+    `packages` map), so the caller cannot rely on a direct install."""
+    path = root / 'package-lock.json'
     try:
-        lock = json.loads(_read(root / 'package-lock.json') or '{}')
-    except json.JSONDecodeError:
+        if not _direct(path) or not path.is_file():
+            return []
+        with path.open('rb') as stream:
+            raw = stream.read(MAX_LOCKFILE + 1)
+    except OSError:
+        return None
+    if len(raw) > MAX_LOCKFILE:
+        return None
+    try:
+        lock = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        return None
+    if not isinstance(lock, dict):
+        return None
+    packages = lock.get('packages')
+    if packages is None and lock.get('lockfileVersion') in (2, 3):
         return []
-    packages = lock.get('packages') if isinstance(lock, dict) else None
     if not isinstance(packages, dict):
-        return []
+        return None
     return [name.rsplit('node_modules/', 1)[-1] for name, entry in packages.items()
             if name and isinstance(entry, dict) and not entry.get('link') and not entry.get('inBundle')
             and 'node_modules/' in name and not (entry.get('resolved') and entry.get('integrity'))]
@@ -1175,7 +1365,8 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
         if modules:
             selected = [_clean_module(m) for m in modules]
             if any(m is None or m not in detected for m in selected):
-                raise ValueError('Unknown module; detected test-bearing modules: ' + (', '.join(detected) or 'none'))
+                raise ValueError('Unknown module; detected test-bearing modules: '
+                                 + (', '.join(_visible(d) for d in detected) or 'none'))
         else:
             selected = detected
         if not selected:
