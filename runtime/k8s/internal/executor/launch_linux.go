@@ -438,13 +438,20 @@ func collectEnds(p Profile, stop ends, stopped, spent func() bool) (byStop, byCa
 // continuation before it (scopeChecked), 0 when none ran: the build check's
 // continuations stay within the steps the first run was given.
 func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun, priorSteps, priorRuns int) sccRun {
-	diff := generatortools.GitCandidate("/usr/bin/git", WorkspaceDirectory+"/git", WorkspaceDirectory+"/repository", WorkspaceDirectory+"/tmp")
-	summary := SummaryFile(WorkspaceDirectory)
+	run := func(args []string) sccRun { return runGeneration(runCtx, p, stop, env, args, tail) }
+	return buildCheck(ctx, runCtx, WorkspaceDirectory, a, p, prompt, started, end, priorSteps, priorRuns, run)
+}
+
+// buildCheck is buildChecked on the workspace under parent, with each
+// continuation started by run.
+func buildCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, priorSteps, priorRuns int, run func(args []string) sccRun) sccRun {
+	diff := generatortools.GitCandidate("/usr/bin/git", parent+"/git", parent+"/repository", parent+"/tmp")
+	summary := SummaryFile(parent)
 	usedSteps, readable := priorSteps, true
 	for n := 0; ; n++ {
 		steps, ok := summarySteps(summary)
 		usedSteps, readable = usedSteps+steps, readable && ok
-		records, _ := generatortools.ReadBuildRecords(generatortools.BuildRecordFile(WorkspaceDirectory))
+		records, _ := generatortools.ReadBuildRecords(generatortools.BuildRecordFile(parent))
 		current, diffErr := diff(runCtx)
 		if errors.Is(diffErr, generatortools.ErrGitAttributes) {
 			// The generation planted Git attributes the check cannot
@@ -462,20 +469,20 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop end
 			return end
 		}
 		original, err := os.ReadFile(prompt)
-		continued := fmt.Sprintf("%s/run/prompt-build-check-%d.md", WorkspaceDirectory, n+1)
+		continued := fmt.Sprintf("%s/run/prompt-build-check-%d.md", parent, n+1)
 		if err != nil || os.WriteFile(continued, append(original, BuildCheckNote(modules)...), 0600) != nil {
 			end.unbuilt = true
 			return end
 		}
-		finished, err := snapshotWorkspace(runCtx, WorkspaceDirectory)
+		finished, err := snapshotWorkspace(runCtx, parent)
 		// The snapshot takes time of its own: the continuation's budget is
 		// measured again after it.
 		plan, fits = buildNudge(p, n, priorRuns+n+1, usedSteps, len(records), time.Since(started))
-		if err != nil || !fits || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", WorkspaceDirectory, n)) != nil {
+		if err != nil || !fits || os.Rename(summary, fmt.Sprintf("%s/run/summary-%d.json", parent, n)) != nil {
 			end.unbuilt = true
 			return end
 		}
-		end = runGeneration(runCtx, p, stop, env, continuationArguments(p, continued, plan), tail)
+		end = run(continuationArgumentsAt(p, parent, continued, plan))
 		if end.byCallBudget && !end.byStop {
 			// The continuation spent the generation's call allocation:
 			// it ended between steps, like SCC's budget exit 22, and the
@@ -494,7 +501,7 @@ func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop end
 				if end.salvage {
 					// Best effort: a restore that fails exports the
 					// workspace as it is, which verification decides.
-					_ = restoreWorkspace(ctx, WorkspaceDirectory, finished)
+					_ = restoreWorkspace(ctx, parent, finished)
 				}
 				return end
 			}

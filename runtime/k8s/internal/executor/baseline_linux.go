@@ -25,7 +25,14 @@ func InitializeBaseline(ctx context.Context, parent, emptyTemplate string) error
 		"LC_ALL=C",
 	}
 	repo := filepath.Join(parent, "repository")
-	prefix := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"}
+	// No attributes apply (the empty tree as the attribute source, no
+	// attributes file): the baseline commit holds the imported files' exact
+	// bytes. A repository attribute such as "*.txt text" would otherwise
+	// store a normalized blob, and every trusted git call, which reads no
+	// attributes (generatortools.GitHardening), would then see an untouched
+	// CRLF file as changed (issue #1296 review).
+	prefix := []string{"--attr-source=" + generatortools.EmptyTree, "-c", "core.attributesFile=/dev/null",
+		"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"}
 	for _, args := range [][]string{
 		{"init", "--quiet", "--initial-branch=ai-sdlc-baseline", "--template=" + emptyTemplate, "--separate-git-dir=" + filepath.Join(parent, "git"), "."},
 		{"add", "--force", "--all", "--", "."},

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +21,10 @@ import (
 // scopeBaseline is the original source of the scope check fixtures.
 var scopeBaseline = map[string]string{
 	".gitignore": "target/\n", "src/A.java": "class A {}\n", "src/B.java": "class B {}\n", "src/C.java": "class C {}\n",
-	"docs/guide.md": "# Guide\n", "run.sh": "#!/bin/sh\n",
+	"docs/guide.md": "# Guide\n", "run.sh": "#!/bin/sh\n", "src/R.java": "class R {}\n", "src/G.java": "class G {}\n",
+	// A text file with CRLF line ends under a normalizing attribute: the
+	// baseline keeps its exact bytes, so leaving it alone is no change.
+	".gitattributes": "*.txt text\n", "src/Keep.txt": "x\r\ny\r\n",
 }
 
 // scopePublication allows the sources and at most three changed files.
@@ -91,6 +95,17 @@ func TestWorkspaceScopeChangesCountAsVerificationDoes(t *testing.T) {
 	if err := os.Chmod(filepath.Join(f.repo, "src/C.java"), 0755); err != nil {
 		t.Fatal(err)
 	}
+	// Only the owner's execute bit makes a file executable, for Git and
+	// the export alike: G.java with group and other execute bits is no
+	// change.
+	if err := os.Chmod(filepath.Join(f.repo, "src/G.java"), 0655); err != nil {
+		t.Fatal(err)
+	}
+	// A rename counts as a deletion and a new file (--no-renames), as in
+	// the delta.
+	if err := os.Rename(filepath.Join(f.repo, "src/R.java"), filepath.Join(f.repo, "src/R2.java")); err != nil {
+		t.Fatal(err)
+	}
 	changes, err := workspaceScopeChanges(f.ctx, f.parent)
 	if err != nil {
 		t.Fatal(err)
@@ -121,8 +136,49 @@ func TestWorkspaceScopeChangesCountAsVerificationDoes(t *testing.T) {
 		}
 	}
 	v := scopePublication.project().Violations(changes)
-	if v.ChangedFiles != 9 || v.Reason() != project.OutOfPublicationScope || len(v.OutOfScope) != 7 {
+	if v.ChangedFiles != 11 || v.Reason() != project.OutOfPublicationScope || len(v.OutOfScope) != 8 {
 		t.Fatalf("%+v", v)
+	}
+	for _, path := range changedPaths(changes) {
+		if path == "src/G.java" || path == "src/Keep.txt" {
+			t.Fatal("counted an unchanged file", path)
+		}
+	}
+}
+
+// A link or another node the export refuses outright counts as one changed
+// path with a mode violation (the export of such a workspace fails as a
+// whole); the check still tells.
+func TestWorkspaceScopeChangesGiveALinkModeZero(t *testing.T) {
+	f := newScopeTree(t)
+	if err := os.Symlink("A.java", filepath.Join(f.repo, "src/Link.java")); err != nil {
+		t.Fatal(err)
+	}
+	changes, err := workspaceScopeChanges(f.ctx, f.parent)
+	if err != nil || len(changes) != 1 || changes[0].Path != "src/Link.java" || changes[0].Mode != 0 || changes[0].Data != nil {
+		t.Fatal(changes, err)
+	}
+	v := scopePublication.project().Violations(changes)
+	if len(v.OutOfScope) != 1 || v.OutOfScope[0].Why != project.ScopeModeChanged {
+		t.Fatalf("%+v", v)
+	}
+}
+
+// The changed content the check reads is bounded in total, not only per
+// file: past the bound it cannot tell, and the generation is left alone.
+func TestWorkspaceScopeChangesBoundTheContentRead(t *testing.T) {
+	f := newScopeTree(t)
+	f.write("src/A.java", strings.Repeat("a", 60))
+	f.write("src/D.java", strings.Repeat("d", 60))
+	saved := maxScopeCheckBytes
+	t.Cleanup(func() { maxScopeCheckBytes = saved })
+	maxScopeCheckBytes = 100
+	if _, err := workspaceScopeChanges(f.ctx, f.parent); err == nil {
+		t.Fatal("read past the total bound")
+	}
+	maxScopeCheckBytes = 120
+	if changes, err := workspaceScopeChanges(f.ctx, f.parent); err != nil || len(changes) != 2 {
+		t.Fatal(changes, err)
 	}
 }
 
@@ -290,11 +346,34 @@ func TestScopeCheckContinuationEnds(t *testing.T) {
 		r := &scopeRun{f: f, end: sccRun{err: failed}, edit: func() { f.write("src/Half.java", "class") }}
 		first := sccRun{label: "first"}
 		end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run)
-		if len(r.calls) != 1 || !reflect.DeepEqual(end, first) || steps != 10 || runs != 1 {
+		if len(r.calls) != 1 || !end.salvage || end.err == nil || steps != 10 || runs != 1 {
 			t.Fatal(len(r.calls), end, steps, runs)
 		}
 		if !reflect.DeepEqual(f.files(), finished) {
 			t.Fatal("the finished candidate was not restored")
+		}
+		if code := launcherExit(Assignment{}, buildCheckProfile(), end, false, time.Second, time.Second); code != UnbuiltFinalEditExitCode {
+			t.Fatal("exit", code)
+		}
+	})
+	// A continuation the run's own time cuts (a kill: no exit code) is
+	// restored and salvaged too, so the controller bounds its export like
+	// any cut generation's (exit 28), never a clean 0 (issue #1296 review).
+	t.Run("time cut", func(t *testing.T) {
+		f := newScopeFixture(t, 10)
+		f.write("docs/guide.md", "# Guide\nmore\n")
+		finished := f.files()
+		runCtx, cancel := context.WithCancel(f.ctx)
+		r := &scopeRun{f: f, end: sccRun{err: ErrProcess}, edit: func() { f.write("src/Half.java", "class"); cancel() }}
+		end, _, runs := scopeCheck(f.ctx, runCtx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run)
+		if len(r.calls) != 1 || !end.salvage || runs != 1 {
+			t.Fatal(end)
+		}
+		if !reflect.DeepEqual(f.files(), finished) {
+			t.Fatal("the finished candidate was not restored")
+		}
+		if code := launcherExit(Assignment{}, buildCheckProfile(), end, true, time.Second, time.Second); code != UnbuiltFinalEditExitCode {
+			t.Fatal("exit", code)
 		}
 	})
 	t.Run("call budget", func(t *testing.T) {
@@ -309,4 +388,35 @@ func TestScopeCheckContinuationEnds(t *testing.T) {
 			t.Fatal("the continuation's steps were not kept")
 		}
 	})
+}
+
+// The build check after a scope continuation counts that continuation's
+// steps and run (priorSteps, priorRuns): its own continuation gets the
+// steps the first run was given, less every earlier run's steps and one
+// final answer per run.
+func TestBuildCheckCountsTheScopeContinuation(t *testing.T) {
+	f := newScopeFixture(t, 10)
+	f.write("src/A.java", "class A { int x; }\n")
+	r := &scopeRun{f: f}
+	a := Assignment{Tools: &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"src"}}}}}
+	end := buildCheck(f.ctx, f.ctx, f.parent, a, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 17, 1, r.run)
+	if len(r.calls) != 1 {
+		t.Fatal("continuations", len(r.calls))
+	}
+	// 32 steps - (17 + 10) used - 2 final answers.
+	if i := slices.Index(r.calls[0], "--max-steps"); i < 0 || r.calls[0][i+1] != "3" {
+		t.Fatal(r.calls[0])
+	}
+	// The continuation left the edit unbuilt and no budget for another.
+	if !end.unbuilt {
+		t.Fatal(end)
+	}
+	// Without the scope continuation, the same build check gets more steps.
+	g := newScopeFixture(t, 10)
+	g.write("src/A.java", "class A { int x; }\n")
+	r = &scopeRun{f: g}
+	buildCheck(g.ctx, g.ctx, g.parent, a, buildCheckProfile(), g.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run)
+	if len(r.calls) == 0 || r.calls[0][slices.Index(r.calls[0], "--max-steps")+1] != "21" {
+		t.Fatal(r.calls)
+	}
 }

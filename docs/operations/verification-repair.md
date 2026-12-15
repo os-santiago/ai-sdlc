@@ -293,13 +293,22 @@ its own and changes no rule:
    through an `os.Root` that never follows a link. It applies
    `project.Publication.Violations`, the same rules `publication.CheckScope`
    applies to the exported delta, so the counts match what verification and
-   publication count for the same tree. The check writes nothing to the
-   repository.
+   publication count for the same tree. A rename counts as a deletion and a
+   new file (`--no-renames`), and only the owner's execute bit makes a file
+   0755, as in the export. A node the export refuses outright (a link, a
+   nested repository, a hard-linked or setuid file) counts as one changed
+   path with a mode violation, although the export of such a workspace fails
+   as a whole. The check writes nothing to the repository. The baseline
+   commit holds the imported files' exact bytes (it is created without
+   attributes, like every trusted git call), so a CRLF file under a
+   normalizing `.gitattributes` rule is not counted as changed when the
+   generation left it alone.
 2. **Continuation.** When the candidate is outside the scope, and a
-   continuation fits the generation's budgets exactly as the build check's
-   first continuation would (`buildNudge`: a tool call left, at least 3 steps
-   after one model call for the earlier run's final answer, and time for one
-   tool window and one model call window), SCC runs once more on the same
+   continuation fits the generation's budgets as the build check's first
+   continuation would (`buildNudge`: at least 3 steps after one model call
+   for the earlier run's final answer, and time for one tool window and one
+   model call window; unlike the build check it needs no `build_test` call
+   left, since reverting or consolidating files needs none), SCC runs once more on the same
    workspace with the original prompt followed by a fixed note. The note
    lists the violations found: each changed path outside the scope with the
    rule it breaks (not allowed or denied, deleted, mode changed, empty or
@@ -316,9 +325,10 @@ its own and changes no rule:
    a continuation that reaches it ends there, exported with what its
    completed steps wrote, like a step-budget end.
 3. **Handoff.** There is at most one scope continuation per generation. A
-   candidate still outside the scope afterwards is handed off unchanged, and
-   verification refuses it exactly as before (and its repair, when enabled,
-   proceeds as above).
+   candidate still outside the scope afterwards is not changed by the scope
+   check again (the build check after it may still start its own
+   continuations, which can edit it), and verification refuses it exactly as
+   before (and its repair, when enabled, proceeds as above).
 
 A candidate inside the scope is left exactly as it was: no file is written,
 SCC's summary stays in place and no continuation starts, so its exit code,
@@ -336,12 +346,14 @@ The build check's continuations are not checked against the scope again, so
 a generation has at most one continuation of the scope kind and at most two
 of the build kind. Like the build check's, the scope continuation keeps the
 finished candidate as a snapshot first: one that fails on its own, or that
-the run's own time cuts, gets it restored and the generation goes on with the
-first run's clean end (a restore that fails exports the workspace as it is,
-labeled `unbuilt-final-edit`). The failed continuation left no readable
-summary, so the build check after it can only label an unbuilt final edit,
-never start another continuation. A continuation's controller stop,
-budget or livelock exit maps as for the build check.
+the run's own time cuts, gets it restored and is salvaged exactly as the
+build check's, exported labeled `unbuilt-final-edit` (exit 28), and no build
+check runs after it. A continuation cut by the run's own time therefore keeps
+the controller's bounded export of a cut generation (the claim-lapse check
+and the export bounded to the capture reserve). A restore that fails exports
+the workspace as it is, with the same label, and verification decides. A
+continuation's controller stop, budget or livelock exit maps as for the build
+check.
 
 **Repairs are not checked.** A verification or review repair's workspace
 starts from the refused candidate, and its baseline commit is that candidate,
@@ -355,7 +367,11 @@ Trust: the summary that sizes the continuation and the Git directory live in
 the generation's state directory, which a generation with a shell could
 rewrite. Doing so can only skip the continuation, start one the model call
 ledger then ends, or change the paths listed: verification still decides on
-the exported candidate. There is no flag; the check needs only the worker
+the exported candidate. The same holds for the Git configuration in that
+directory: the check's git calls carry the trusted hardening options, but a
+setting they do not override (for example `diff.ignoreSubmodules`) can only
+hide changes from the check, which fails safe: no continuation starts, and
+verification counts the export itself. There is no flag; the check needs only the worker
 image of this change. With an older worker image, generations behave as
 before.
 

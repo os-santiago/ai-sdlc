@@ -69,3 +69,12 @@ func TestViolationsReasonClasses(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
+// A NUL byte anywhere, including the first byte, is binary content.
+func TestViolationsRefuseALeadingNUL(t *testing.T) {
+	p := Publication{Allow: []string{"**"}, MaxChangedFiles: 2, MaxChangedBytes: 30, MaxFileBytes: 20}
+	v := p.Violations([]ScopeChange{{Path: "a", Mode: 0644, Data: []byte("\x00abc")}})
+	if len(v.OutOfScope) != 1 || v.OutOfScope[0].Why != ScopeContent {
+		t.Fatalf("%+v", v)
+	}
+}

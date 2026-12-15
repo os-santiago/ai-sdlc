@@ -19,8 +19,9 @@ import (
 const scopeCheckBound = 60 * time.Second
 
 // maxScopeCheckBytes bounds the changed content the scope check reads; a
-// larger candidate is not checked (the generation is left as it is).
-const maxScopeCheckBytes = MaxSnapshotBytes
+// larger candidate is not checked (the generation is left as it is). A
+// variable only for tests.
+var maxScopeCheckBytes = MaxSnapshotBytes
 
 // errScopeCheck reports a scope check that cannot tell.
 var errScopeCheck = errors.New("scope check unavailable")
@@ -175,9 +176,8 @@ func scopeChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop end
 // check starts from, and the steps and runs that went before it: (end, 0, 0)
 // when no continuation ran, with nothing written. A continuation that fails
 // on its own, or that the run's own time cuts, gets the finished candidate
-// restored and returns the earlier end (its summary is gone, so the build
-// check after it can only label); a restore that fails salvages it, as the
-// build check does.
+// restored and is salvaged (exit 28), exactly as the build check's, so no
+// build check runs after it.
 func scopeCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, run func(args []string) sccRun) (sccRun, int, int) {
 	summary := SummaryFile(parent)
 	steps, readable := summarySteps(summary)
@@ -192,8 +192,9 @@ func scopeCheck(ctx, runCtx context.Context, parent string, a Assignment, p Prof
 	if !scopeContinues(violations) {
 		return end, 0, 0
 	}
-	records, _ := generatortools.ReadBuildRecords(generatortools.BuildRecordFile(parent))
-	if _, fits := buildNudge(p, 0, 1, steps, len(records), time.Since(started)); !fits {
+	// Reverting or consolidating files needs no build_test call, so the
+	// tool calls already spent do not decide (0); the steps and time do.
+	if _, fits := buildNudge(p, 0, 1, steps, 0, time.Since(started)); !fits {
 		return end, 0, 0
 	}
 	original, err := os.ReadFile(prompt)
@@ -203,7 +204,7 @@ func scopeCheck(ctx, runCtx context.Context, parent string, a Assignment, p Prof
 	}
 	finished, err := snapshotWorkspace(runCtx, parent)
 	// The snapshot takes time of its own: the budget is measured again.
-	plan, fits := buildNudge(p, 0, 1, steps, len(records), time.Since(started))
+	plan, fits := buildNudge(p, 0, 1, steps, 0, time.Since(started))
 	if err != nil || !fits || os.Rename(summary, parent+"/run/summary-scope.json") != nil {
 		return end, 0, 0
 	}
@@ -225,11 +226,13 @@ func scopeCheck(ctx, runCtx context.Context, parent string, a Assignment, p Prof
 			if !salvage || next.byStop {
 				return next, steps, 1
 			}
-			if restoreWorkspace(ctx, parent, finished) == nil {
-				return end, steps, 1
-			}
-			// Best effort, as the build check: the workspace is exported
-			// as it is, labeled, and verification decides.
+			// As the build check: the finished candidate is restored and
+			// exported labeled unbuilt-final-edit (exit 28), so a
+			// continuation the run's own time cut keeps the controller's
+			// bounded export of a cut generation. The restore is best
+			// effort: if it fails the workspace is exported as it is, and
+			// verification decides.
+			_ = restoreWorkspace(ctx, parent, finished)
 			next.salvage = true
 			return next, steps, 1
 		}

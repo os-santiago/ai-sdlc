@@ -407,14 +407,18 @@ clean exit and before the build check: when the workspace's changes are
 outside the publication scope (counted exactly as verification counts the
 exported delta) and the generation's budgets fit, SCC runs once more with a
 fixed note listing the violations. It adds no exit code and no capture label.
-The continuation's own end maps as the build check's does: a clean end goes
-on to the build check (and possibly exit 28), a call-budget, step-budget,
-livelock or controller stop end keeps its code (25, 26, 23 or 27), and one
-that fails on its own gets the finished candidate restored and goes on with
-the first run's clean end, where the build check can then only label (exit 28
-when the candidate holds an unbuilt final edit or the restore fails). A candidate still
-outside the scope is exported unchanged, and verification refuses it as
-`out-of-publication-scope` or `delta-too-large` as before.
+The continuation's own end maps as a build check continuation's does: a
+clean end goes on to the build check (and possibly exit 28); a call-budget,
+step-budget, livelock or controller stop end keeps its code (25, 26, 23 or
+27); and one that fails on its own, or that the run's own time cuts, gets the
+finished candidate restored and exits 28, so the controller bounds its export
+as for any cut generation. If that restore fails, the workspace is exported
+as it is, which can include the continuation's partial edits: the candidate
+is not restored, and verification decides. The scope check never edits a
+candidate still outside the scope a second time, though the build check
+after it may start its own continuations, which can; verification then
+refuses a candidate outside the scope as `out-of-publication-scope` or
+`delta-too-large` as before.
 
 To tell whether a scope continuation ran, look in the generation's state
 directory for `run/prompt-scope-check.md` and `run/summary-scope.json` (the

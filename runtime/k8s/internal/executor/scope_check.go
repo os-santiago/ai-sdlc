@@ -35,7 +35,11 @@ import (
 // The continuation is the build check's (build_check.go): the same generator
 // under the same allocation, sized by buildNudge as the first continuation
 // of the generation, with the finished candidate kept as a snapshot first.
-// Its calls share the mailbox's call limit (CallLimit, #957). The build
+// Its calls share the mailbox's call limit (CallLimit, #957); unlike the
+// build check's, it needs no build_test call left, since reverting or
+// consolidating files needs none. A continuation that fails on its own, or
+// that the run's own time cuts, is restored and salvaged (exit 28) like the
+// build check's. The build
 // check runs after it, counting its steps and its run, so a reverted or
 // consolidated change is built before handoff; the build check's own
 // continuations are not checked against the scope again.
@@ -66,7 +70,7 @@ func scopeContinues(v project.ScopeViolations) bool {
 var scopeWhy = map[string]string{
 	project.ScopeNotAllowed:  "no allowed pattern matches it, or a denied pattern does",
 	project.ScopeDeleted:     "deleted; restore it",
-	project.ScopeModeChanged: "its file mode changed or it is not a regular file; restore a regular file with mode 0644",
+	project.ScopeModeChanged: "its file mode changed, or it is not a regular file, or it is an executable file: only regular 0644 files can change; restore its original content and mode, or remove it if it is new",
 	project.ScopeContent:     "empty, binary or not UTF-8 text",
 }
 
