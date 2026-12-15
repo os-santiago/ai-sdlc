@@ -207,6 +207,14 @@ candidate's tree for a repair), the attempt stops as `worker-exit
 workerExitCode=25 failureRecorded=true`. If the observation cannot be retained,
 it stops before export.
 
+A high step budget also lengthens the conversation every call resends. Late
+in a long first attempt (for example 52 steps of a 64-step budget) the request
+approaches the mailbox's 128 KiB bound, which the mailbox keeps by compacting
+older tool results, and the gateway keeps its upstream body within the
+upstream's limit the same way (issue #1015, see
+[upstream request limits](model-gateway-adapters.md#upstream-request-limits)).
+The request size is not a budget: it never ends the generation by itself.
+
 A captured step-budget candidate is logged as `candidate reconciliation:
 candidate-captured generationEnded=step-budget`, and the durable records are the
 `execution_failures` row with code 25 next to an `execution_candidates` row for
@@ -351,7 +359,20 @@ deadline, or a backend failure after the gateway's own
    stopped as `uncertain-outcome` and nothing else, and exactly one call not
    handed off: the allocation's last call, abandoned. The failed call counts
    in `modelCalls`. The capture seals the ledger as `candidate-captured`, so
-   verification, review and a repair follow as for any candidate.
+   verification, review and a repair follow as for any candidate. The
+   repair's capacity read accepts that one abandoned call (issue #1015; it
+   stays reserved, so the repair cannot spend it); before #1015 it refused
+   the parent and the repair never ran.
+
+A request that does not fit the upstream's request limit even with its
+earlier tool results compacted (issue #1015, see
+[upstream request limits](model-gateway-adapters.md#upstream-request-limits))
+fails at the gateway with HTTP 413. The broker names that stop
+`model-provider-request-too-large` and follows it exactly like
+`model-provider`. With the compact upstream encoding, a bridge kit sized for
+the gateway's 144 KiB ceiling and compaction to a declared smaller limit, it
+is expected only for an upstream whose declared or actual limit is too small
+for the prompt itself.
 
 Every other outcome stops as the model call did before #1054, with its
 `model-provider` or `model-deadline` stop and its request diagnostics: the

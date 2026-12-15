@@ -123,9 +123,15 @@ line names:
   `admission feedback: uncertain`, so look there rather than at this counter
   (see [admission feedback](admission-feedback.md)).
 
-Model stages embed `modelbroker.SafeFailureStage`. The other loops log no
-diagnostic and use `stage="unclassified"`. They are: verifier
-`publication-handoff` and `repair-handoff`; provenance verifier `provenance`
+Model stages embed `modelbroker.SafeFailureStage`. The verifier's
+`repair-handoff` loop names the step that stopped (`repairflow.FailureStage`,
+issue #1015): `configuration`, `verification-refusal-read`,
+`verification-stop-record`, `repair-allowance-unavailable` (the parent's
+unused capacity could not be observed; retried next cycle), `repair-command`
+or `repair-handoff-record`, and `unclassified` for any other review repair
+error. The log line is `repair handoff stopped safely: <stage>`. The other
+loops log no diagnostic and use `stage="unclassified"`. They are: verifier
+`publication-handoff`; provenance verifier `provenance`
 and `promotion-dispatch`; release manager `publication`,
 `merged-source-dispatch`, `terminal`, `production-dispatch`,
 `promotion` and `planned-release-dispatch`; build controller `build`; and
@@ -170,6 +176,7 @@ never mixes into the review calls' series). The histogram buckets are 1,
 | `status-4xx`, `status-5xx`, `status-other` | The gateway answered a non-200 status |
 | `invalid-response` | A 200 answer the broker refused (media type, size, encoding or shape) |
 | `rejected` | Refused before any request was sent |
+| `request-too-large` | The gateway answered 413: the request does not fit the upstream's request limit even with earlier tool results compacted ([upstream request limits](model-gateway-adapters.md#upstream-request-limits)) |
 
 The durable record of each call stays in `model_calls` and
 `review_model_calls`. The gateway's own `model-call` log events add token

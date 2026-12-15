@@ -247,8 +247,10 @@ func main() {
 				}
 				published, publishErr := publish(ctx)
 				if repairErr != nil {
-					metrics.Stop("verifier", "repair-handoff", metrics.Unclassified)
-					log.Print("repair handoff stopped safely")
+					// The bounded step that stopped (#1015), never error text.
+					stage := repairflow.FailureStage(repairErr)
+					metrics.Stop("verifier", "repair-handoff", stage)
+					log.Printf("repair handoff stopped safely: %s", stage)
 				}
 				return repaired || published, publishErr
 			}

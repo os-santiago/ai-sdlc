@@ -46,6 +46,8 @@ class CaddyfileTests(unittest.TestCase):
         size = re.search(r"max_size (\d+)KiB", self.text)
         self.assertIsNotNone(size)
         self.assertEqual(int(size.group(1)) * 1024, service.MAX_REQUEST_BYTES)
+        # Every body the runtime's gateway can send passes both (#1015).
+        self.assertGreaterEqual(service.MAX_REQUEST_BYTES, service.MAX_UPSTREAM_REQUEST_BYTES)
 
     def test_no_admin_api_and_no_headers_in_the_access_log(self):
         self.assertRegex(self.text, r"\badmin off\b")

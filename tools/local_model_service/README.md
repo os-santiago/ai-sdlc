@@ -60,7 +60,8 @@ ai-sdlc (kind)  --OpenAI API (allowlist/token)-->  host service  -->  claude -p 
   address in any 60-second window (1-6000; opt-in: without the key there is
   no limit, and the `remote-bridge` preset writes 60; 429 with
   `Retry-After`; only valid, authorized requests that got a slot count), and
-  128 KiB per request body. Behind a proxy all callers share the proxy's
+  256 KiB per request body (413 above it; the runtime gateway sends at most
+  144 KiB, issue #1015). Behind a proxy all callers share the proxy's
   address, so the rate limit applies to the whole service.
 - Logging: a refused request logs `request-refused` with the reason
   (`unauthorized`, `rate-limited`) and the client address, at most 10 lines

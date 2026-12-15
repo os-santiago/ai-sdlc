@@ -73,6 +73,17 @@ func (db *DB) ReadRepairAllowance(ctx context.Context, work, candidate, allocati
 // claim expiry: those bound the first attempt's pod (its claim), which ends
 // before verification and review can reject its candidate, so a repair bound
 // by them could not run.
+//
+// Every call of the parent allocation was answered and handed off, except
+// the one a model-failure capture (#1054, exit 27) proved failed unanswered:
+// the allocation's last call, abandoned (stopped or ambiguous) with no stored
+// response and no handoff. The candidate's capture accepted exactly that
+// state and sealed the ledger as candidate-captured, so such a parent is
+// repairable like any other (docs/operations/executor-failure-diagnostics.md);
+// before #1015 this read refused it as unobservable and the verifier's
+// repair handoff retried it every cycle until the request expired. The failed
+// call stays reserved in the budget (never refunded), so the repair's
+// capacity excludes it.
 func readRepairAllowance(ctx context.Context, q Querier, work, candidate, allocation string) (RepairAllowance, error) {
 	var a RepairAllowance
 	var live bool
@@ -89,7 +100,9 @@ func readRepairAllowance(ctx context.Context, q Querier, work, candidate, alloca
  AND l.phase='candidate-captured' AND l.cleanup_state='complete' AND l.pod_uid=c.pod_uid AND c.pod_uid=a.pod_uid
  AND b.state='stopped' AND b.stop_reason='candidate-captured'
  AND b.repository=e.repository AND b.source_sha=c.source_sha
- AND NOT EXISTS(SELECT 1 FROM model_calls calls WHERE calls.allocation_id=a.id AND (calls.state<>'completed' OR calls.response_handed_off_at IS NULL))`, work, candidate, allocation).Scan(
+ AND NOT EXISTS(SELECT 1 FROM model_calls calls WHERE calls.allocation_id=a.id AND (calls.state<>'completed' OR calls.response_handed_off_at IS NULL)
+  AND NOT (calls.state IN ('stopped','ambiguous') AND calls.response_handed_off_at IS NULL AND calls.response_sha256 IS NULL
+   AND calls.sequence=(SELECT max(last.sequence) FROM model_calls last WHERE last.allocation_id=a.id)))`, work, candidate, allocation).Scan(
 		&a.Limits.Calls, &a.Limits.InputBytes, &a.Limits.OutputBytes, &a.OriginalLimits.Calls, &a.OriginalLimits.InputBytes, &a.OriginalLimits.OutputBytes, &a.ResponseLimit, &a.ConfigurationDigest, &a.ExpiresAt, &live) != nil {
 		// Failure to observe is not proof of exhaustion. A transient SQL error
 		// must never consume the unique terminal handoff for this review.

@@ -48,7 +48,17 @@ from socketserver import ThreadingMixIn
 
 RUNTIME_TOOLS = Path(__file__).resolve().parents[2] / "runtime" / "k8s" / "tools"
 sys.path.insert(0, str(RUNTIME_TOOLS))
-from codexcli_openai_wrapper import MAX_REQUEST_BYTES, assistant_message, strict_json, validate_request  # noqa: E402
+from codexcli_openai_wrapper import (MAX_UPSTREAM_REQUEST_BYTES, assistant_message, strict_json,  # noqa: E402
+                                     validate_request)
+
+# The largest request body accepted (issue #1015). The runtime's gateway sends
+# at most MAX_UPSTREAM_REQUEST_BYTES (144 KiB: the 128 KiB mailbox request plus
+# its bounded framing); this bound adds a 112 KiB margin, which also covers a
+# gateway older than #1015, whose ASCII-escaped encoding grew a request by
+# about 6% on the OpenShift beta. The Caddy front end's request_body max_size
+# (deploy/Caddyfile) is pinned to this value by test_deploy_templates.
+MAX_REQUEST_BYTES = 256 * 1024
+assert MAX_REQUEST_BYTES >= MAX_UPSTREAM_REQUEST_BYTES
 
 INSTRUCTIONS = (
     "You are the model behind a coding agent and you only write its next turn. Answer with exactly "
@@ -489,8 +499,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = self.headers.get("Content-Length", "")
-            if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[1-9][0-9]{0,6}", length) or int(length) > MAX_REQUEST_BYTES:
+            if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[1-9][0-9]{0,6}", length):
                 raise ValueError("invalid request size")
+            if int(length) > MAX_REQUEST_BYTES:
+                # Named apart, so the gateway knows the cause (#1015).
+                self.reply(413, {"error": {"message": "request body too large"}})
+                return
             request = strict_json(self.rfile.read(int(length)).decode("utf-8", errors="strict"))
             if not isinstance(request, dict) or set(request) - PARAMETERS:
                 raise ValueError("unsupported parameters")
@@ -503,7 +517,7 @@ class Handler(BaseHTTPRequestHandler):
             if model not in self.server.models:
                 raise ValueError("unknown model")
             body = {k: v for k, v in request.items() if k not in ("chat_template_kwargs", "stream", "stream_options")}
-            messages, tools, names, tokens = validate_request(body, model=model)
+            messages, tools, names, tokens = validate_request(body, model=model, max_bytes=MAX_REQUEST_BYTES)
             validate_history(messages)
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             self.reply(400, {"error": {"message": "invalid completion request"}})

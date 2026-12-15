@@ -52,51 +52,53 @@ func testReport(repository string, p authority.Policy) (project.Manifest, bool, 
 // verification cleanup. It decides once per refusal fact: a signed
 // references-only command, or a terminal outcome with a signed rejection
 // fact. A refusal of a repaired candidate is terminal: one repair only.
+//
+// Every error names its bounded stage (FailureStage).
 func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 	if db == nil || load == nil {
-		return false, repair.ErrRepair
+		return false, staged("configuration", repair.ErrRepair)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	in, e := load(ctx)
 	if e != nil || in.Identity.Role != "verifier" {
-		return false, repair.ErrRepair
+		return false, staged("configuration", repair.ErrRepair)
 	}
 	stopID, reason, child, e := db.NextVerificationRejectedStop(ctx)
 	if e != nil {
-		return false, e
+		return false, staged("verification-refusal-read", e)
 	}
 	if stopID != "" {
 		f, e := db.ReadVerificationRefusal(ctx, stopID)
 		if e != nil {
-			return false, e
+			return false, staged("verification-refusal-read", e)
 		}
 		request, e := db.ReadVerification(ctx, stopID)
 		if e != nil {
-			return false, e
+			return false, staged("verification-refusal-read", e)
 		}
 		parent, e := db.ReadVerificationCandidate(ctx, request.CandidateID)
 		if e != nil {
-			return false, e
+			return false, staged("verification-refusal-read", e)
 		}
 		_, e = verificationStopHandoff(ctx, db, load, in, f, parent.WorkItem, reason, child, false)
-		return false, e
+		return false, staged("verification-stop-record", e)
 	}
 	f, e := db.NextVerificationRefusal(ctx)
 	if e != nil || f.VerificationID == "" {
-		return false, e
+		return false, staged("verification-refusal-read", e)
 	}
 	request, e := db.ReadVerification(ctx, f.VerificationID)
 	if e != nil {
-		return false, e
+		return false, staged("verification-refusal-read", e)
 	}
 	parent, e := db.ReadVerificationCandidate(ctx, request.CandidateID)
 	if e != nil {
-		return false, e
+		return false, staged("verification-refusal-read", e)
 	}
 	terminal := func(reason string) (bool, error) {
 		_, e := verificationStopHandoff(ctx, db, load, in, f, parent.WorkItem, reason, "", true)
-		return false, e
+		return false, staged("verification-stop-record", e)
 	}
 	if !verificationEnabled(in) {
 		return terminal("not-authorized")
@@ -145,7 +147,8 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		if errors.Is(e, store.ErrRepairExpired) {
 			return terminal("expired")
 		}
-		return false, e
+		// Unobservable capacity is never exhaustion: retried next cycle.
+		return false, staged("repair-allowance-unavailable", e)
 	}
 	profile, e := executor.ParseProfile(in.Profile, authority.Digest(in.Profile))
 	if e != nil || !enoughCalls(profile, execution.ToolSpecOf(manifest), allowance) {
@@ -161,10 +164,10 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 	raw, _ := json.Marshal(c)
 	sealed, e := in.Identity.Seal(in.Policy, c.ID(), "repair-candidate", raw)
 	if e != nil {
-		return false, repair.ErrRepair
+		return false, staged("repair-command", repair.ErrRepair)
 	}
 	if _, e = repair.VerifyVerification(in.Policy, sealed, raw, time.Now()); e != nil {
-		return false, e
+		return false, staged("repair-command", e)
 	}
 	e = db.WithTx(ctx, func(tx *sql.Tx) error {
 		if e := store.RecordVerificationRepairHandoff(ctx, tx, f.VerificationID, c.WorkItemID, f.FailureDigest, "forwarded", raw); e != nil {
@@ -182,7 +185,7 @@ func VerificationHandoff(ctx context.Context, db *store.DB, load Loader) (bool, 
 		_, e = repair.VerifyVerification(latest.Policy, sealed, raw, time.Now())
 		return e
 	})
-	return e == nil, e
+	return e == nil, staged("repair-handoff-record", e)
 }
 
 func verificationStopHandoff(ctx context.Context, db *store.DB, load Loader, in Inputs, f store.VerificationRefusal, work, reason, child string, newOutcome bool) (bool, error) {

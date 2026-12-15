@@ -35,6 +35,17 @@ is the same logical call: the broker still sees one request and one response,
 the failed attempt's partial answer is discarded, and each attempt keeps the
 adapter's own response bounds. The call's one event records it
 (``"retried": 1``, ``"retriedReason"``).
+
+Every upstream body is bounded by the upstream's request limit (issue #1015):
+the installation's optional ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``,
+never above ``MAX_UPSTREAM_REQUEST_BYTES``. The adapter compacts earlier tool
+results to fit and retries an upstream size refusal once
+(``model_adapters.Adapter.send``); a request that still does not fit fails as
+``upstream-request-too-large`` and is answered with HTTP 413, which the
+broker names apart from any other provider failure. Each call's event
+records the upstream body's size (``requestBytes``) and, when nonzero, the
+tool results compacted (``toolResultsCompacted``) and the size retry
+(``sizeRetried``).
 """
 import hmac
 import json
@@ -94,7 +105,7 @@ BUSY_WAIT_SECONDS = (2, 5)
 
 def log_call(outcome, started, seconds, reason=None, prompt=None, completion=None, estimated=None, recounted=0,
              degenerate_retries=0, withheld=0, rewrite_retries=0, rewrite_passed=0, copy_retries=0, copy_passed=0,
-             delete_retries=0, delete_passed=0, retried_reason=None):
+             delete_retries=0, delete_passed=0, retried_reason=None, request_bytes=None, compacted=0, size_retries=0):
     """One bounded event per completion: outcome, duration, the call budget,
     token counts, how many edit_file patches had their hunk counts repaired,
     when the degenerate-output guard fired, how many retries it spent
@@ -127,6 +138,12 @@ def log_call(outcome, started, seconds, reason=None, prompt=None, completion=Non
         event["toolsWithheld"] = withheld
     if retried_reason in TRANSIENT_CLASSES:
         event["retried"], event["retriedReason"] = 1, retried_reason
+    if type(request_bytes) is int and 0 < request_bytes <= 64 * 1024 * 1024:
+        event["requestBytes"] = request_bytes
+    if type(compacted) is int and 0 < compacted <= 256:
+        event["toolResultsCompacted"] = compacted
+    if type(size_retries) is int and size_retries == 1:
+        event["sizeRetried"] = 1
     try:
         print(json.dumps(event), flush=True)
     except (OSError, ValueError):
@@ -143,6 +160,7 @@ def _authorized(handler):
 # Failure messages raised by the adapters, mapped to bounded log classes.
 # Anything else is logged as "other"; no message text or content is logged.
 FAILURE_CLASSES = (
+    ("upstream request too large", "upstream-request-too-large"),
     ("truncated completion", "truncated"),
     ("degenerate completion", "degenerate"),
     ("completion deadline exceeded", "deadline"),
@@ -198,6 +216,13 @@ def _retries(first, second, name):
                getattr(second, name, 0) if type(getattr(second, name, 0)) is int else 0)
 
 
+def _sizes(outcome):
+    """The upstream body size fields of an attempt's completion or error."""
+    return {"request_bytes": getattr(outcome, "request_bytes", None),
+            "compacted": getattr(outcome, "tool_results_compacted", 0),
+            "size_retries": getattr(outcome, "size_retries", 0)}
+
+
 class GatewayHandler(Handler):
     def complete_request(self, request):
         profile = self.server.profile
@@ -231,7 +256,8 @@ class GatewayHandler(Handler):
                      degenerate_retries=_retries(first, error, "degenerate_retries"), withheld=withheld,
                      rewrite_retries=_retries(first, error, "rewrite_retries"),
                      copy_retries=_retries(first, error, "copy_retries"),
-                     delete_retries=_retries(first, error, "delete_retries"), retried_reason=retried_reason)
+                     delete_retries=_retries(first, error, "delete_retries"), retried_reason=retried_reason,
+                     **_sizes(error))
             raise
         log_call("ok", started, seconds, prompt=completion.prompt_tokens, completion=completion.completion_tokens, estimated=completion.estimated,
                  recounted=getattr(completion, "edit_patches_recounted", 0),
@@ -241,7 +267,8 @@ class GatewayHandler(Handler):
                  copy_retries=_retries(first, completion, "copy_retries"),
                  copy_passed=getattr(completion, "copy_passed", 0),
                  delete_retries=_retries(first, completion, "delete_retries"),
-                 delete_passed=getattr(completion, "delete_passed", 0), retried_reason=retried_reason)
+                 delete_passed=getattr(completion, "delete_passed", 0), retried_reason=retried_reason,
+                 **_sizes(completion))
         return completion.message
 
     def retry_seconds(self, error, started, seconds):

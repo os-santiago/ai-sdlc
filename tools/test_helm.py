@@ -671,6 +671,25 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertNotIn('AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD', cli.stdout)
 
+    def test_the_upstream_request_limit_renders_only_when_declared(self):
+        # #1015: an optional declaration reaches both gateways; without it no
+        # variable renders, so existing installations render unchanged.
+        upstream = {'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'm', 'cidr': '10.89.0.1/32', 'port': 18090}
+        review = {'enabled': True, 'configJSON': '{}'}
+        def env(docs, deployment):
+            pod = next(d for d in docs if d['kind'] == 'Deployment' and d['metadata']['name'] == deployment)['spec']['template']['spec']
+            return {e['name']: e.get('value') for e in next(c for c in pod['containers'] if c['name'] == 'model-gateway').get('env', [])}
+        rendered, docs = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(upstream, maxRequestBytes=131072)}, 'review': review})
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        for deployment in ('ai-sdlc-worker', 'ai-sdlc-verifier'):
+            self.assertEqual(env(docs, deployment)['AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES'], '131072')
+        absent, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': upstream}, 'review': review})
+        self.assertEqual(absent.returncode, 0, absent.stderr)
+        self.assertNotIn('AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES', absent.stdout)
+        for bad in (1024, 16777217, '131072'):
+            refused, _ = self.sandbox_docs({'modelGateway': {'adapter': 'openai', 'upstream': dict(upstream, maxRequestBytes=bad)}})
+            self.assertNotEqual(refused.returncode, 0, bad)
+
     def test_model_gateways_report_their_exit_reason_as_the_termination_message(self):
         # #1103: kubectl describe and the installer's rollout failure report
         # read the gateway's one-line exit reason (or an older image's last

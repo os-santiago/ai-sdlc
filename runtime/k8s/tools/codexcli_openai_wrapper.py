@@ -17,7 +17,20 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from codex_completion_process import backend_binary, complete_process
 from codex_completion_policy import policy_snapshot
 
+# The largest completion request the gateway accepts from its broker
+# (modelmailbox.MaxRequestBytes), measured as compact UTF-8 JSON
+# (``encoded_size``).
 MAX_REQUEST_BYTES = 128 * 1024
+# The most an adapter's upstream body can add to a validated request, with
+# the compact UTF-8 encoding every adapter sends (``model_adapters``): the
+# openai adapter only adds its fixed fields (model alias, max_tokens, stream
+# options, about 320 bytes); the anthropic translation adds at most about
+# 40 bytes of block framing per message (256 messages). Issue #1015.
+UPSTREAM_OVERHEAD_BYTES = 16 * 1024
+# The largest upstream request body the gateway ever sends, whatever the
+# installation declares: an upstream (or the remote model bridge kit) that
+# accepts this many bytes accepts every legitimate request.
+MAX_UPSTREAM_REQUEST_BYTES = MAX_REQUEST_BYTES + UPSTREAM_OVERHEAD_BYTES
 MAX_RESPONSE_BYTES = 256 * 1024
 READ_SECONDS = 3
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}\Z")
@@ -49,9 +62,28 @@ def strict_json(raw):
     return result
 
 
-def validate_request(request, model="codex-cli"):
-    """Shared, backend-independent completion request contract."""
-    if not isinstance(request, dict) or len(json.dumps(request, ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+class UpstreamRequestTooLarge(RuntimeError):
+    """The upstream request is larger than the upstream accepts: refused by the
+    gateway before sending (the installation's declared limit, or
+    ``MAX_UPSTREAM_REQUEST_BYTES``), or by the upstream itself (HTTP 413, or a
+    400 recognizable as a size refusal). The gateway answers it with HTTP 413,
+    which the broker names apart from any other provider failure."""
+    def __init__(self):
+        super().__init__("upstream request too large")
+
+
+def encoded_size(value):
+    """The bytes of ``value`` as compact UTF-8 JSON, the encoding the gateway
+    measures and sends. A lone surrogate cannot be encoded: a ValueError."""
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def validate_request(request, model="codex-cli", max_bytes=MAX_REQUEST_BYTES):
+    """Shared, backend-independent completion request contract. The request's
+    size is measured as compact UTF-8 JSON (``encoded_size``), so a request
+    within ``max_bytes`` here is sent in at most that many bytes plus the
+    adapter's fixed framing."""
+    if not isinstance(request, dict) or encoded_size(request) > max_bytes:
         raise ValueError("invalid completion request")
     if set(request) - {"model", "messages", "tools", "stream", "max_tokens", "temperature", "tool_choice"}:
         raise ValueError("unknown completion parameter")
@@ -280,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        except UpstreamRequestTooLarge:
+            self.reply(413, {"error": {"message": "upstream request too large"}})
         except (ValueError, KeyError, TypeError, RecursionError):
             self.reply(400, {"error": {"message": "invalid completion request or response"}})
         except Exception:

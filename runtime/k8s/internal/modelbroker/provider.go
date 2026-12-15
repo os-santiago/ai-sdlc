@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net"
@@ -25,6 +26,11 @@ import (
 )
 
 var ErrProvider = errors.New("model provider request failed or exceeded a bound")
+
+// ErrUpstreamRequestTooLarge is the gateway's 413: the request does not fit
+// the upstream's request limit, even with its earlier tool results compacted,
+// and nothing was answered (issue #1015). It is an ErrProvider.
+var ErrUpstreamRequestTooLarge = fmt.Errorf("%w: upstream request too large", ErrProvider)
 
 // CallSecondsHeader carries the caller's remaining wait to the loopback gateway.
 const CallSecondsHeader = "X-AI-SDLC-Call-Seconds"
@@ -186,6 +192,9 @@ func (p *Provider) call(ctx context.Context, request []byte, responseLimit int) 
 		return nil, failedTransfer(ctx, err), ErrProvider
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusRequestEntityTooLarge {
+		return nil, metrics.ModelRequestTooLarge, ErrUpstreamRequestTooLarge
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, statusClass(response.StatusCode), ErrProvider
 	}

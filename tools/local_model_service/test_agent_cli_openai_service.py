@@ -1,6 +1,7 @@
 """Local agent-CLI model service: OpenAI contract, isolation, fail closed."""
 import contextlib
 import io
+import http.client
 import json
 import os
 import stat
@@ -150,6 +151,50 @@ class ServiceTests(unittest.TestCase):
             self.start(mode, tool)
             with self.subTest(mode=mode, tool=tool):
                 self.assertEqual(self.call(self.request())[0], 502)
+
+
+class RequestSizeTests(ServiceTests):
+    """Issue #1015: the service accepts every body the runtime's gateway can
+    send (MAX_UPSTREAM_REQUEST_BYTES) and names an oversized one with 413."""
+
+    def test_the_bound_covers_the_gateway_ceiling(self):
+        self.assertEqual(service.MAX_REQUEST_BYTES, 256 * 1024)
+        self.assertGreaterEqual(service.MAX_REQUEST_BYTES, service.MAX_UPSTREAM_REQUEST_BYTES)
+
+    def test_a_body_at_the_gateway_ceiling_is_accepted(self):
+        self.start()
+        request = self.request()
+        # The user prompt is long but under the system-prompt bound's reach.
+        request["messages"].append({"role": "assistant", "content": "Reading."})
+        request["messages"].append({"role": "user", "content": ""})
+        body = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+        request["messages"][-1]["content"] = "é" * ((service.MAX_UPSTREAM_REQUEST_BYTES - len(body)) // 2)
+        raw = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertGreater(len(raw), 128 * 1024)
+        self.assertLessEqual(len(raw), service.MAX_UPSTREAM_REQUEST_BYTES)
+        status, _ = self.post_raw(raw)
+        self.assertEqual(status, 200)
+
+    def test_a_body_over_the_bound_is_refused_with_413(self):
+        self.start()
+        # Refused on its declared length, before any body byte is read.
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        connection.putrequest("POST", "/v1/chat/completions")
+        connection.putheader("Authorization", "Bearer " + TOKEN)
+        connection.putheader("Content-Length", str(service.MAX_REQUEST_BYTES + 1))
+        connection.endheaders()
+        response = connection.getresponse()
+        self.assertEqual((response.status, json.loads(response.read())), (413, {"error": {"message": "request body too large"}}))
+
+    def post_raw(self, raw):
+        request = urllib.request.Request(self.base + "/v1/chat/completions", data=raw,
+                                         headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read())
 
 
 class StructuredOutputTests(ServiceTests):

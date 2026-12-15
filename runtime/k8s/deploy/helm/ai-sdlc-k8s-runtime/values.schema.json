@@ -1575,6 +1575,12 @@
             },
             "directAnswers": {
               "type": "boolean"
+            },
+            "maxRequestBytes": {
+              "description": "Optional largest request body the upstream accepts. The gateways compact earlier tool results to fit and never send more; they send at most 147456 bytes (144 KiB) in any case. See docs/operations/model-gateway-adapters.md#upstream-request-limits.",
+              "type": "integer",
+              "minimum": 32768,
+              "maximum": 16777216
             }
           }
         },

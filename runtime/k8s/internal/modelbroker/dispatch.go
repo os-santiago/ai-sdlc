@@ -283,6 +283,12 @@ func (d Dispatcher) Deliver(ctx context.Context, allocation string, profileRaw [
 	response, err := d.Provider.observedInvoke(callCtx, "generator", request.Payload, claim.Call.ResponseLimit)
 	stopCall()
 	if err != nil {
+		// Named apart from any other provider failure (issue #1015): the
+		// request does not fit the upstream. The call is abandoned like any
+		// failed call, so the generation's candidate is still salvaged.
+		if errors.Is(err, ErrUpstreamRequestTooLarge) {
+			stage = "provider-request-too-large"
+		}
 		d.abandon(ctx, ref)
 		return result, ErrUncertain
 	}
@@ -382,7 +388,7 @@ const PublicationBound = 21 * time.Second
 // request content or a command. It can safely be emitted by the controller.
 func SafeFailureStage(stage string) string {
 	switch stage {
-	case "configuration", "request-too-large", "scope", "request-binding", "authorization-reservation", "provider-time", "reservation", "claim", "authorization-dispatch", "deadline", "provider", "completion-commit", "response-envelope", "authorization-publication", "publication", "acknowledgement", "publication-envelope", "publication-encoding", "publication-before-observation", "publication-before-observation-unavailable", "publication-helper-transport", "publication-helper-exit", "publication-receipt", "publication-after-observation", "publication-response-mutation", "publication-expired", "publication-unknown":
+	case "configuration", "request-too-large", "scope", "request-binding", "authorization-reservation", "provider-time", "reservation", "claim", "authorization-dispatch", "deadline", "provider", "provider-request-too-large", "completion-commit", "response-envelope", "authorization-publication", "publication", "acknowledgement", "publication-envelope", "publication-encoding", "publication-before-observation", "publication-before-observation-unavailable", "publication-helper-transport", "publication-helper-exit", "publication-receipt", "publication-after-observation", "publication-response-mutation", "publication-expired", "publication-unknown":
 		return stage
 	}
 	if publicationWorkerExit.MatchString(stage) || publicationHelperExit.MatchString(stage) || authorizationRefusalStage.MatchString(stage) || reservationRefusalStage.MatchString(stage) {
@@ -394,15 +400,17 @@ func SafeFailureStage(stage string) string {
 // ModelFailureStage reports a failed model call whose generation may still be
 // salvaged (#1054): the provider call failed or exceeded its deadline
 // ("provider": a gateway deadline, or a backend failure after the gateway's
-// own retry), or the call's deadline left no time to dispatch it
-// ("deadline"). In both the broker abandoned the call before any response
-// existed, so nothing is, or ever will be, published to the worker for it.
+// own retry; "provider-request-too-large" when the gateway answered that the
+// request does not fit the upstream, issue #1015), or the call's deadline
+// left no time to dispatch it ("deadline"). In each the broker abandoned the
+// call before any response existed, so nothing is, or ever will be,
+// published to the worker for it.
 // Every other stop (authorization, reservation, storage, any publication
 // step, where a response may already have reached the worker) is not.
 // Deliver still stops uncertain either way; this names only which stops the
 // controller may follow by ending the worker and exporting its workspace.
 func ModelFailureStage(stage string) bool {
-	return stage == "provider" || stage == "deadline"
+	return stage == "provider" || stage == "provider-request-too-large" || stage == "deadline"
 }
 
 // A bounded container exit code (0-255), without leading zeros.

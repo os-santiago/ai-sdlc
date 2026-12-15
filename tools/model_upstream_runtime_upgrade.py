@@ -48,6 +48,10 @@ REPAIR_VERSION = 'ai-sdlc.review-repair-runtime-upgrade/v1'
 
 UPSTREAM_KEYS = {'adapter', 'url', 'model', 'cidr', 'port', 'seconds', 'directAnswers', 'callSeconds',
                  'reviewCallSeconds', 'credentialSecret'}
+# Optional keys: maxRequestBytes declares the upstream's largest request body
+# (issue #1015); without it the gateways keep their own 144 KiB ceiling.
+OPTIONAL_UPSTREAM_KEYS = {'maxRequestBytes'}
+MAX_REQUEST_BYTES = (32 * 1024, 16 * 1024 * 1024)
 # The chart's per-call ceiling (the broker adds 30 s, bounded at 600).
 UPSTREAM_SECONDS = (30, 570)
 IN_FLIGHT = install.ROOT / 'runtime/k8s/internal/store/configuration_upgrade_in_flight.sql'
@@ -88,7 +92,8 @@ def validate_upstream(value):
     address whose URL, egress CIDR and port agree, or HTTPS to one fully
     qualified DNS name on port 443 (https_upstream). Plain HTTP to a DNS name
     is refused: nothing would authenticate the host DNS answers with."""
-    if not isinstance(value, dict) or set(value) != UPSTREAM_KEYS or value['adapter'] != 'openai':
+    if (not isinstance(value, dict) or not UPSTREAM_KEYS <= set(value) <= UPSTREAM_KEYS | OPTIONAL_UPSTREAM_KEYS
+            or value['adapter'] != 'openai'):
         raise ValueError('Exact reviewed model upstream document required')
     if not isinstance(value['url'], str) or not isinstance(value['cidr'], str) or len(value['url']) > 512:
         raise ValueError('Model upstream URL and CIDR must be bounded strings')
@@ -125,6 +130,9 @@ def validate_upstream(value):
             or not isinstance(value['credentialSecret'], str)
             or (value['credentialSecret'] and not SECRET_NAME.fullmatch(value['credentialSecret']))):
         raise ValueError('Model upstream must be one reviewed host with bounded settings')
+    if 'maxRequestBytes' in value and (type(value['maxRequestBytes']) is not int
+                                       or not MAX_REQUEST_BYTES[0] <= value['maxRequestBytes'] <= MAX_REQUEST_BYTES[1]):
+        raise ValueError('Model upstream maxRequestBytes must be an integer from %d to %d' % MAX_REQUEST_BYTES)
     return copy.deepcopy(value)
 
 
@@ -137,10 +145,13 @@ def gateway_values(upstream, answer_tokens=candidate_install.DEFAULT_ANSWER_TOKE
     if (type(answer_tokens) is not int
             or not candidate_install.MIN_ANSWER_TOKENS <= answer_tokens <= candidate_install.MAX_ANSWER_TOKENS):
         raise ValueError('Generator answer-token bound must be an integer from 4096 to 8192')
+    values = {'url': upstream['url'], 'model': upstream['model'], 'cidr': upstream['cidr'],
+              'port': upstream['port'], 'seconds': upstream['seconds'],
+              'credentialSecret': upstream['credentialSecret'], 'directAnswers': upstream['directAnswers']}
+    if 'maxRequestBytes' in upstream:
+        values['maxRequestBytes'] = upstream['maxRequestBytes']
     return {'adapter': upstream['adapter'],
-            'upstream': {'url': upstream['url'], 'model': upstream['model'], 'cidr': upstream['cidr'],
-                         'port': upstream['port'], 'seconds': upstream['seconds'],
-                         'credentialSecret': upstream['credentialSecret'], 'directAnswers': upstream['directAnswers']},
+            'upstream': values,
             'benchmark': {'promptTokens': 16384, 'completionTokens': answer_tokens},
             'reviewBenchmark': {'promptTokens': 16384, 'completionTokens': 1024}}
 

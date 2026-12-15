@@ -102,7 +102,7 @@ func Handoff(ctx context.Context, db *store.DB, load Loader) (bool, error) {
 		if errors.Is(e, store.ErrRepairExpired) {
 			return terminal("expired")
 		}
-		return false, e
+		return false, staged("repair-allowance-unavailable", e)
 	}
 	// A manifest the policy does not bind (a reload in progress) decides
 	// nothing: like CurrentProof above (BoundManifest), it is unavailable

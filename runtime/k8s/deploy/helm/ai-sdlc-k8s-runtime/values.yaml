@@ -578,6 +578,10 @@ modelGateway:
     credentialSecret: ""
     # Send chat_template_kwargs.enable_thinking=false (llama.cpp/vLLM only).
     directAnswers: false
+    # Optional: the upstream's largest request body in bytes (32768-16777216).
+    # Unset, the gateways send at most 144 KiB (the 128 KiB mailbox request
+    # plus bounded framing); set, they compact earlier tool results to fit.
+    # maxRequestBytes: 131072
   # Planning envelope for the startup benchmark: the largest prompt and answer
   # one SCC step may need.
   benchmark:

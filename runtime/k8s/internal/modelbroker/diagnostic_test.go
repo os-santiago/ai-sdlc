@@ -111,7 +111,7 @@ func TestPublicationGetsItsBoundWithinTheMailboxWindow(t *testing.T) {
 // publication step, where a response may have reached the worker, and every
 // authorization, reservation or storage stop may not.
 func TestModelFailureStageNamesOnlyCallsWithoutAResponse(t *testing.T) {
-	for _, stage := range []string{"provider", "deadline"} {
+	for _, stage := range []string{"provider", "provider-request-too-large", "deadline"} {
 		if !ModelFailureStage(stage) || SafeFailureStage(stage) != stage {
 			t.Fatal("salvageable stage", stage)
 		}

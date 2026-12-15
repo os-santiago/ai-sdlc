@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -213,6 +214,9 @@ func (d ReviewDispatcher) DeliverReview(ctx context.Context, c store.ReviewClaim
 	response, err := d.Provider.observedInvoke(callCtx, "reviewer", sent, 32768)
 	cancelCall()
 	if err != nil {
+		if errors.Is(err, ErrUpstreamRequestTooLarge) {
+			stage = "provider-request-too-large"
+		}
 		return result, ErrUncertain
 	}
 	stage = "response-policy"

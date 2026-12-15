@@ -151,7 +151,7 @@ func TestBrokerConcurrentDeliveryInvokesAndPublishesOnce(t *testing.T) {
 }
 
 func TestBrokerProviderFailuresNeverRetryOrPublish(t *testing.T) {
-	for _, kind := range []string{"status", "redirect", "oversized", "headers", "broken", "invalid-json", "invalid-utf8", "wrong-role"} {
+	for _, kind := range []string{"status", "too-large", "redirect", "oversized", "headers", "broken", "invalid-json", "invalid-utf8", "wrong-role"} {
 		t.Run(kind, func(t *testing.T) {
 			var calls, published, redirected atomic.Int32
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { redirected.Add(1) }))
@@ -163,6 +163,10 @@ func TestBrokerProviderFailuresNeverRetryOrPublish(t *testing.T) {
 				case "status":
 					w.WriteHeader(503)
 					w.Write([]byte(`{"error":"fixture"}`))
+				case "too-large":
+					// The gateway: the request does not fit the upstream (#1015).
+					w.WriteHeader(413)
+					w.Write([]byte(`{"error":{"message":"upstream request too large"}}`))
 				case "redirect":
 					w.Header().Set("Location", target.URL+"/credential-trap")
 					w.WriteHeader(307)
@@ -189,7 +193,11 @@ func TestBrokerProviderFailuresNeverRetryOrPublish(t *testing.T) {
 				}
 			}, publisherFunc(func(context.Context, modelmailbox.Envelope) error { published.Add(1); return nil }))
 			result, err := dispatcher.Deliver(context.Background(), a.ID, profile, request)
-			if !errors.Is(err, ErrUncertain) || !result.DispatchAttempted || result.HandoffConfirmed || result.FailureStage != "provider" {
+			stage := "provider"
+			if kind == "too-large" {
+				stage = "provider-request-too-large"
+			}
+			if !errors.Is(err, ErrUncertain) || !result.DispatchAttempted || result.HandoffConfirmed || result.FailureStage != stage || !ModelFailureStage(result.FailureStage) {
 				t.Fatalf("failure: %+v %v", result, err)
 			}
 			parent, call, handed, count := ledgerState(t, dispatcher.DB, a)

@@ -38,7 +38,7 @@ bearer token travels in the installer-owned Secret
   random bits by default), the cluster egress allowlist in Caddy, the
   service's limits (2 concurrent completions, 60 completions per minute in
   the generated configuration,
-  128 KiB per request), and the CLI's isolation (no native tools, no files,
+  256 KiB per request), and the CLI's isolation (no native tools, no files,
   no session: a caller can obtain completions, never host access).
 - **Never** forward the service's own port (18091) on the router, bind the
   service to `0.0.0.0`, or run it without a token. The service refuses to
@@ -547,7 +547,8 @@ on 443 with a certificate obtained and renewed automatically through ACME for
   peer address, never on `X-Forwarded-For`);
 - forwards only `/v1/chat/completions` and `/v1/models` to
   `127.0.0.1:MODEL_SERVICE_PORT`, and answers 404 to every other path;
-- refuses request bodies over 128 KiB (the service's own bound);
+- refuses request bodies over 256 KiB (the service's own bound; 128 KiB
+  before #1015, see [Request size limit](#request-size-limit));
 - disables the admin API, bounds header and body read times, and allows a
   completion up to about 10 minutes;
 - writes an access log to the journal without request or response headers,
@@ -578,6 +579,37 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ai-sdlc-remote-caddy.service
 journalctl -u ai-sdlc-remote-caddy -f        # "certificate obtained successfully"
 ```
+
+### Request size limit
+
+The runtime's model gateway sends at most 144 KiB per upstream request
+(`MAX_UPSTREAM_REQUEST_BYTES`: the mailbox's 128 KiB request bound plus the
+adapter's bounded framing, see
+[upstream request limits](model-gateway-adapters.md#upstream-request-limits)).
+The kit accepts 256 KiB at both layers: Caddy's `request_body max_size
+256KiB` and the service's `MAX_REQUEST_BYTES`, which a test pins to each
+other. The 112 KiB margin also covers a gateway older than #1015, whose
+ASCII-escaped encoding made bodies larger than their mailbox request
+(about 6% on the OpenShift beta).
+
+**Upgrade note (issue #1015).** Before #1015 both layers allowed 128 KiB, the
+same bound as the mailbox request, so a request near it (a long generation
+whose conversation holds non-ASCII build output) was refused by Caddy with an
+immediate `400`, and the generation stopped on a failed model call. An
+existing bridge keeps the old limit until its operator updates the checkout
+the service runs from (`/opt/ai-sdlc` in the unit), reinstalls the Caddyfile
+from it and restarts both units:
+
+```bash
+sudo install -m 0644 tools/local_model_service/deploy/Caddyfile /etc/ai-sdlc-remote-caddy/Caddyfile
+sudo systemctl restart ai-sdlc-remote-caddy.service   # caddy validate runs first
+sudo systemctl restart ai-sdlc-remote-maas.service    # reads MAX_REQUEST_BYTES from the checkout
+```
+
+If the installed Caddyfile is a local copy with other edits, change only its
+`max_size` to `256KiB`. Until both are updated, an upgraded gateway still
+recovers: it reads a bare `400` for a body over 128 KiB as a size refusal and
+retries the call once with earlier tool results compacted.
 
 ## 9. Test from outside
 

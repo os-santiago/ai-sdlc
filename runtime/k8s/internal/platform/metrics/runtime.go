@@ -47,10 +47,13 @@ const (
 	ModelStatusOther     = "status-other"     // any other non-200 status
 	ModelInvalidResponse = "invalid-response" // 200 with a refused body
 	ModelRejected        = "rejected"         // refused before any request
+	// The gateway answered 413: the request does not fit the upstream's
+	// request limit even with earlier tool results compacted (issue #1015).
+	ModelRequestTooLarge = "request-too-large"
 )
 
 // ModelOutcomes lists every model call outcome class.
-var ModelOutcomes = []string{ModelSuccess, ModelTimeout, ModelCanceled, ModelTransport, ModelStatus4xx, ModelStatus5xx, ModelStatusOther, ModelInvalidResponse, ModelRejected}
+var ModelOutcomes = []string{ModelSuccess, ModelTimeout, ModelCanceled, ModelTransport, ModelStatus4xx, ModelStatus5xx, ModelStatusOther, ModelInvalidResponse, ModelRejected, ModelRequestTooLarge}
 
 // DeliveryOutcomes are the results of one claimed publication or merge
 // attempt of the release manager. Quarantine is a standing state, not an

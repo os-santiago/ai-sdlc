@@ -98,7 +98,11 @@ also need schema 55 (`0055_verification_repair_missing_tests.sql`).
    the repository's bound manifest) fewer than three remaining calls is
    `exhausted`; a repository without CI tools keeps the one-call floor. No
    refund is possible, and the original budget, allocation and request
-   deadlines never change.
+   deadlines never change. A parent captured after a
+   [model-failure exit 27](executor-failure-diagnostics.md#model-failure-exit-27)
+   is repaired like any other: its failed call (the allocation's last,
+   abandoned unanswered) stays reserved, so the repair's capacity excludes
+   it, and every other call must have been answered and handed off.
 4. **Worker.** The worker starts from the refused candidate's tree. It reads
    only its own child's filtered summary and filters it again with the bound
    manifest's secret literals (dropping, never rewriting). The summary goes
@@ -112,6 +116,15 @@ also need schema 55 (`0055_verification_repair_missing_tests.sql`).
    or an independent request for changes (review repair's own
    `terminal-rejection`) cannot derive another repair. A refusal for any other
    reason leaves the work as any refusal does.
+
+Before #1015 the capacity read refused a model-failure parent as
+unobservable, because its failed call was not answered. The reconciler then
+retried every cycle (`repair handoff stopped safely`, stage `unclassified`,
+13 times in 60 s on the OpenShift beta) until the original request expired,
+and the work item's one repair never ran. Now that parent is read as above,
+and a capacity read that still fails is named
+`repair handoff stopped safely: repair-allowance-unavailable` (see
+[metrics](metrics.md)); it is never taken as exhaustion.
 
 Every terminal outcome, and a forwarded repair whose child can no longer reach
 the worker (its own window ended without an execution request, or no child was

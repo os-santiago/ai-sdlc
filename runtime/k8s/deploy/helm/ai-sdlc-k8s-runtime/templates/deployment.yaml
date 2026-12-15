@@ -167,6 +167,10 @@ spec:
             - {name: AI_SDLC_MODEL_UPSTREAM_SECONDS, value: {{ $.Values.modelGateway.upstream.seconds | quote }}}
             - {name: AI_SDLC_MODEL_ADAPTER, value: {{ $.Values.modelGateway.adapter | quote }}}
             - {name: AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS, value: {{ $.Values.modelGateway.upstream.directAnswers | quote }}}
+            {{- with $.Values.modelGateway.upstream.maxRequestBytes }}
+            {{- /* The upstream's declared request limit (issue #1015). */}}
+            - {name: AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES, value: {{ int64 . | quote }}}
+            {{- end }}
             {{- /* Refuse a whole-file write_file over a file the model read,
                    retrying once (docs/operations/model-gateway-adapters.md). */}}
             - {name: AI_SDLC_MODEL_GATEWAY_REWRITE_GUARD, value: "true"}

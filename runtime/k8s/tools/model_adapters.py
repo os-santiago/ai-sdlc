@@ -36,6 +36,17 @@ line and the next hunk's header declares fewer new lines than old ones;
 otherwise it is judged when it ends. The request is then repeated with one
 short correction appended, inside the same call budget; one such retry per
 call in total, and a second refusal is passed through unchanged (fail open).
+
+Every upstream body is compact UTF-8 JSON (``encode_payload``), so it is at
+most the validated request plus the adapter's fixed framing
+(``UPSTREAM_OVERHEAD_BYTES``), and never larger than the upstream's limit: the
+installation's declared ``AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES``, bounded
+by ``MAX_UPSTREAM_REQUEST_BYTES`` (``Adapter.send``). A body over that limit
+has its earlier tool results replaced by a fixed marker, oldest first, as the
+mailbox does (``fit_payload``); one that still does not fit is refused before
+anything is sent (``UpstreamRequestTooLarge``). An upstream refusal on size
+(HTTP 413, or a 400 recognizable as one) is retried once with the body
+compacted to three quarters of its size, inside the same call budget.
 """
 import http.client
 import ipaddress
@@ -51,7 +62,8 @@ from collections import namedtuple
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from codexcli_openai_wrapper import MAX_RESPONSE_BYTES, assistant_message, validate_request
+from codexcli_openai_wrapper import (MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_UPSTREAM_REQUEST_BYTES,
+                                     UpstreamRequestTooLarge, assistant_message, encoded_size, validate_request)
 
 # The worker/verifier broker allows the gateway timeout + 30 s (bounded at 600).
 UPSTREAM_SECONDS_MAX = 570
@@ -64,6 +76,25 @@ MODEL_ALIAS = re.compile(r"[A-Za-z0-9._:/-]{1,128}\Z")
 # Some models emit an inline reasoning block even with thinking disabled.
 THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.S)
 MAX_CREDENTIAL_BYTES = 4096
+# The upstream's largest request body, declared by the installation (optional;
+# issue #1015). Without it the gateway's own ceiling applies
+# (MAX_UPSTREAM_REQUEST_BYTES); a larger declaration is bounded by it. Below
+# the minimum the system prompt and tool definitions alone may not fit.
+UPSTREAM_MAX_REQUEST_ENV = "AI_SDLC_MODEL_UPSTREAM_MAX_REQUEST_BYTES"
+UPSTREAM_MAX_REQUEST_MIN = 32 * 1024
+UPSTREAM_MAX_REQUEST_MAX = 16 * 1024 * 1024
+# One more attempt after an upstream refusal on size, with the body compacted
+# to SIZE_RETRY_FRACTION of the refused size, only when at least this much of
+# the call budget remains (a size refusal comes back at once).
+SIZE_RETRIES = 1
+SIZE_RETRY_FRACTION = 0.75
+SIZE_RETRY_MIN_SECONDS = 30
+# An upstream 400 is a size refusal when its first bytes say so, or when the
+# body was larger than MAX_REQUEST_BYTES: the remote model bridge kit before
+# #1015 (Caddy ``request_body max_size 128KiB``) refuses such a body with a
+# bare 400.
+SIZE_ERROR_BYTES = 512
+SIZE_REFUSAL = re.compile(rb"too large|too big|max_size|maximum size|size limit|body limit|request entity", re.I)
 # Hunk-count repair (``recount_edit_patches``). The tool-argument bound of
 # ``assistant_message`` is 32 KiB, so this never skips a call it admitted.
 EDIT_TOOL = "edit_file"
@@ -703,6 +734,11 @@ class _Call:
         self.deadline = deadline
         self.degenerate_retries = 0
         self.rewrite = None
+        # The last upstream body sent (bytes), how many tool results it had
+        # compacted to fit, and the size retries spent (``Adapter.send``).
+        self.request_bytes = None
+        self.compacted = 0
+        self.size_retries = 0
 
 
 class RewriteGuard:
@@ -1212,12 +1248,89 @@ class _Stop(Exception):
         self.error = error
 
 
+def encode_payload(payload):
+    """The upstream body: compact UTF-8 JSON, never larger than the validated
+    request's own measure (``encoded_size``) for the same values. Python's
+    default (ASCII escapes and spaced separators) grew a 123,943-byte request
+    past a 128 KiB upstream bound (#1015): every non-ASCII character became a
+    6- or 12-byte escape."""
+    try:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    except UnicodeEncodeError:
+        raise ValueError("invalid completion request") from None
+
+
+def compacted_tool_result(size, limit):
+    """The text that replaces an earlier tool result in an upstream body that
+    does not fit: only sizes, never the removed content, as the mailbox's
+    marker (modelmailbox.CompactRequest)."""
+    return ("[ai-sdlc: this earlier tool result (%d bytes) was removed to keep the model request under %d bytes. "
+            "Call the tool again, for a smaller part, if you still need it.]" % (size, limit))
+
+
+def fit_payload(payload, results, limit):
+    """The encoded ``payload`` in at most ``limit`` bytes, and how many tool
+    results it compacted. ``results`` lists the ``(holder, key)`` of each tool
+    result's text, oldest first; the caller owns those holders (they are
+    replaced in place). While the body is over ``limit``, each result is
+    replaced by ``compacted_tool_result`` when that shrinks it; the system and
+    user prompts, assistant turns, tool calls and their ids keep their bytes,
+    so the conversation stays well formed. Deterministic: the same payload and
+    limit always give the same bytes. A body that does not fit even then is
+    refused (``UpstreamRequestTooLarge``) and nothing is sent."""
+    raw = encode_payload(payload)
+    if len(raw) <= limit:
+        return raw, 0
+    size, compacted = len(raw), 0
+    for holder, key in results:
+        if size <= limit:
+            break
+        content = holder.get(key)
+        if not isinstance(content, str):
+            continue
+        marker = compacted_tool_result(len(content.encode()), limit)
+        saved = encoded_size(content) - encoded_size(marker)
+        if saved <= 0:
+            continue
+        holder[key] = marker
+        size -= saved
+        compacted += 1
+    if compacted:
+        raw = encode_payload(payload)
+    if len(raw) > limit:
+        refused = UpstreamRequestTooLarge()
+        refused.size = len(raw)  # the smallest body it could send
+        raise refused
+    return raw, compacted
+
+
+def size_refusal(failure, sent):
+    """Whether an upstream HTTP error refuses the request on its size: a 413,
+    or a 400 whose first bytes name a size bound or whose request was larger
+    than the pre-#1015 bridge kit's 128 KiB bound."""
+    if failure.code == 413:
+        return True
+    if failure.code != 400:
+        return False
+    if sent > MAX_REQUEST_BYTES:
+        return True
+    try:
+        head = failure.read(SIZE_ERROR_BYTES) or b""
+    except Exception:
+        return False
+    return isinstance(head, bytes) and SIZE_REFUSAL.search(head) is not None
+
+
 def _exchange(url, payload, headers, seconds, read):
     """POST once with no proxy and no redirects, then ``read(response,
     deadline)``. One total deadline covers the whole call: a watchdog armed
     before connecting shuts the socket down. ``read`` ends early by raising
-    ``_Stop``; the connection is then shut down before the error is raised."""
-    raw = json.dumps(payload).encode()
+    ``_Stop``; the connection is then shut down before the error is raised.
+    ``payload`` is the encoded body (``fit_payload``) or a value to encode; a
+    body over ``MAX_UPSTREAM_REQUEST_BYTES`` is never sent."""
+    raw = payload if isinstance(payload, bytes) else encode_payload(payload)
+    if len(raw) > MAX_UPSTREAM_REQUEST_BYTES:
+        raise UpstreamRequestTooLarge()
     call = urllib.request.Request(url, data=raw, method="POST", headers=dict(headers, **{"Content-Type": "application/json"}))
     deadline = _Deadline(seconds)
     opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}), _HTTP(deadline), _HTTPS(deadline))
@@ -1237,6 +1350,9 @@ def _exchange(url, payload, headers, seconds, read):
         # status (and Retry-After) lets the gateway retry only a transient one.
         if deadline.expired.is_set():
             raise RuntimeError("completion deadline exceeded") from None
+        if type(failure.code) is int and size_refusal(failure, len(raw)):
+            failure.close()
+            raise UpstreamRequestTooLarge() from None
         error = RuntimeError("completion backend failed")
         error.upstream_status = failure.code if type(failure.code) is int else 0
         error.retry_after = retry_after(failure.headers)
@@ -1513,9 +1629,41 @@ class Adapter:
     shared contract and returns a bounded ``Completion``."""
     name = ""
 
-    def __init__(self, url="", model="", seconds=300, credential="", direct_answers=False, rewrite_guard=True):
+    def __init__(self, url="", model="", seconds=300, credential="", direct_answers=False, rewrite_guard=True,
+                 upstream_limit=MAX_UPSTREAM_REQUEST_BYTES):
         self.url, self.model, self.seconds, self.credential = url, model, seconds, credential
         self.direct_answers, self.rewrite_guard = direct_answers, rewrite_guard
+        self.upstream_limit = min(upstream_limit, MAX_UPSTREAM_REQUEST_BYTES)
+
+    def send(self, post, payload, results, seconds, call):
+        """``post(body, seconds)`` once with ``payload`` fitted to the
+        upstream's limit (``fit_payload``), recording the body's size on
+        ``call``. An upstream refusal on size (``UpstreamRequestTooLarge``) is
+        retried once per call, with the body compacted to
+        ``SIZE_RETRY_FRACTION`` of the refused one, when at least
+        ``SIZE_RETRY_MIN_SECONDS`` remain; the retry ends at the same
+        deadline. A body that cannot fit is refused before anything is sent."""
+        deadline = time.monotonic() + seconds
+        raw, compacted = self._fit(payload, results, self.upstream_limit, call)
+        call.request_bytes, call.compacted = len(raw), compacted
+        try:
+            return post(raw, max(deadline - time.monotonic(), 0.001))
+        except UpstreamRequestTooLarge:
+            if call.size_retries >= SIZE_RETRIES or deadline - time.monotonic() < SIZE_RETRY_MIN_SECONDS:
+                raise
+            call.size_retries += 1
+            raw, more = self._fit(payload, results, int(len(raw) * SIZE_RETRY_FRACTION), call)
+            call.request_bytes, call.compacted = len(raw), compacted + more
+            return post(raw, max(deadline - time.monotonic(), 0.001))
+
+    @staticmethod
+    def _fit(payload, results, limit, call):
+        """``fit_payload``, recording a refused body's size on ``call``."""
+        try:
+            return fit_payload(payload, results, limit)
+        except UpstreamRequestTooLarge as refused:
+            call.request_bytes = getattr(refused, "size", None)
+            raise
 
     def complete(self, request, seconds=None, probe=False):
         """``probe`` is used only by the startup benchmark, whose prefill and
@@ -1576,6 +1724,8 @@ class Adapter:
             error.degenerate_retries = call.degenerate_retries
             error.rewrite_retries, error.copy_retries = int(retried == "rewrite"), int(retried == "copy")
             error.delete_retries = int(retried == "delete")
+            error.request_bytes, error.tool_results_compacted = call.request_bytes, call.compacted
+            error.size_retries = call.size_retries
             raise
         finally:
             self.truncation_ok, self._call = False, None
@@ -1583,6 +1733,8 @@ class Adapter:
         completion.rewrite_retries, completion.rewrite_passed = int(retried == "rewrite"), int(passed == "rewrite")
         completion.copy_retries, completion.copy_passed = int(retried == "copy"), int(passed == "copy")
         completion.delete_retries, completion.delete_passed = int(retried == "delete"), int(passed == "delete")
+        completion.request_bytes, completion.tool_results_compacted = call.request_bytes, call.compacted
+        completion.size_retries = call.size_retries
         # Every adapter's message is normalized here, before the gateway
         # returns it and so before the broker records or digests anything.
         completion.edit_patches_recounted = recount_edit_patches(completion.message)
@@ -1625,6 +1777,10 @@ class OpenAIAdapter(Adapter):
         rewrite guard stops (``RewriteRefused``) is retried by ``complete``,
         which shares that one degenerate retry across its attempts. Any other
         failure is returned at once: retrying it is the broker's decision."""
+        # Tool result messages are copied: fitting the body may compact them,
+        # and the caller's request (and the rewrite guard) keep the originals.
+        messages = [dict(m) if m.get("role") == "tool" else m for m in messages]
+        results = [(m, "content") for m in messages if m.get("role") == "tool"]
         payload = {"model": self.model, "messages": messages, "max_tokens": tokens,
                    "stream": True, "stream_options": {"include_usage": True}}
         if self.direct_answers:
@@ -1642,7 +1798,8 @@ class OpenAIAdapter(Adapter):
         call = self._call or _Call(deadline)
         while True:
             try:
-                answer = post_completion(self.url, payload, headers, max(deadline - time.monotonic(), 0.001), call.rewrite)
+                answer = self.send(lambda body, left: post_completion(self.url, body, headers, left, call.rewrite),
+                                   payload, results, max(deadline - time.monotonic(), 0.001), call)
             except DegenerateCompletion:
                 if call.degenerate_retries < DEGENERATE_RETRIES and deadline - time.monotonic() >= DEGENERATE_RETRY_MIN_SECONDS:
                     call.degenerate_retries += 1
@@ -1742,7 +1899,12 @@ class AnthropicAdapter(Adapter):
 
     def backend(self, request, messages, tools, names, tokens, seconds):
         payload = dict(self.translate(messages, tools, request), model=self.model, max_tokens=tokens)
-        answer = post_json(self.url, payload, {"x-api-key": self.credential, "anthropic-version": self.version}, seconds)
+        # translate builds fresh blocks, so fitting may compact them in place.
+        results = [(block, "content") for turn in payload["messages"] for block in turn["content"]
+                   if block.get("type") == "tool_result"]
+        headers = {"x-api-key": self.credential, "anthropic-version": self.version}
+        answer = self.send(lambda body, left: post_json(self.url, body, headers, left),
+                           payload, results, seconds, self._call or _Call(time.monotonic() + seconds))
         if not isinstance(answer, dict) or answer.get("role") != "assistant" or not isinstance(answer.get("content"), list):
             raise ValueError("invalid completion")
         if answer.get("stop_reason") == "max_tokens" and not self.truncation_ok:
@@ -1794,4 +1956,17 @@ def adapter_from_environ(environ=os.environ):
     direct = environ.get("AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS", "false")
     if direct not in ("true", "false"):
         raise RuntimeError("model upstream unavailable")
-    return cls(url, model, int(seconds), credential, direct == "true", guard == "true")
+    return cls(url, model, int(seconds), credential, direct == "true", guard == "true", upstream_limit(environ))
+
+
+def upstream_limit(environ=os.environ):
+    """The installation's declared upstream request limit (optional), bounded
+    by the gateway's own ceiling; unset or empty keeps that ceiling. A value
+    that is not a plain integer within the bounds refuses to start."""
+    value = environ.get(UPSTREAM_MAX_REQUEST_ENV, "")
+    if value == "":
+        return MAX_UPSTREAM_REQUEST_BYTES
+    if (not value.isascii() or not value.isdigit() or value != str(int(value))
+            or not UPSTREAM_MAX_REQUEST_MIN <= int(value) <= UPSTREAM_MAX_REQUEST_MAX):
+        raise RuntimeError("model upstream request limit invalid")
+    return min(int(value), MAX_UPSTREAM_REQUEST_BYTES)

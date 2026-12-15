@@ -54,9 +54,12 @@
 
 	@api path /v1/chat/completions /v1/models
 	handle @api {
-		# The service's own bound (MAX_REQUEST_BYTES, 128 KiB).
+		# The service's own bound (MAX_REQUEST_BYTES, 256 KiB): the runtime's
+		# gateway sends at most 144 KiB (the 128 KiB mailbox request plus its
+		# bounded framing), with a margin. Before #1015 this was 128KiB, which
+		# refused near-limit requests with a 400: re-render it on upgrade.
 		request_body {
-			max_size 128KiB
+			max_size 256KiB
 		}
 		reverse_proxy 127.0.0.1:{$MODEL_SERVICE_PORT:18091} {
 			# The service ignores forwarding headers; drop them anyway.

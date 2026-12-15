@@ -31,6 +31,20 @@ class UpstreamDocument(unittest.TestCase):
                 upgrade.validate_upstream(dict(GOOD, **change))
 
 
+    def test_the_upstream_request_limit_is_optional_and_bounded(self):
+        """#1015: maxRequestBytes declares the upstream's largest request body.
+        Absent, the gateway values carry no key (existing renders unchanged)."""
+        self.assertNotIn('maxRequestBytes', upgrade.gateway_values(GOOD)['upstream'])
+        for size in (32768, 131072, 16777216):
+            with self.subTest(size=size):
+                document = dict(GOOD, maxRequestBytes=size)
+                self.assertEqual(upgrade.validate_upstream(document), document)
+                self.assertEqual(upgrade.gateway_values(document)['upstream']['maxRequestBytes'], size)
+        for bad in (32767, 16777217, 0, -1, '131072', 131072.0, True, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                upgrade.validate_upstream(dict(GOOD, maxRequestBytes=bad))
+
+
 HTTPS = dict(GOOD, url='https://models.example.com/v1/chat/completions', cidr='', port=443, directAnswers=False)
 
 
