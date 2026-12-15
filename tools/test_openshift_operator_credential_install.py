@@ -13,9 +13,11 @@ import io
 import itertools
 import json
 import os
+import sys
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -64,6 +66,9 @@ class FakeAPI:
         self.max_seconds = None
         self.serial = itertools.count(1)
         self.unreachable = False
+        # kubectl verbs ('whoami', 'token', 'get') that time out, and stderr
+        # text appended to every failure (it must never reach a message).
+        self.timeouts, self.noise = set(), ''
 
     # --- helpers -----------------------------------------------------------
     def key(self, resource, name, namespace=None):
@@ -149,12 +154,16 @@ class FakeAPI:
             index += 1
         if args[:2] == ['config', 'view']:
             cluster = json.loads(Path(kubeconfig).read_text())['clusters'][0]['cluster']
-            return completed(''.join(str(cluster.get(f, '')) + '\n' for f in up.installer_identity.CLUSTER_FIELDS))
+            value = lambda v: json.dumps(v) if isinstance(v, bool) else str(v)  # as jsonpath prints
+            return completed(''.join(value(cluster.get(f, '')) + '\n' for f in up.installer_identity.CLUSTER_FIELDS))
+        verb = 'whoami' if args[:2] == ['auth', 'whoami'] else 'token' if args[:2] == ['create', 'token'] else args[0]
+        if verb in self.timeouts:
+            raise subprocess.TimeoutExpired(command, options.get('timeout'))
         if self.unreachable:
             return completed(returncode=1, stderr='Unable to connect to the server: dial tcp: connection refused')
         user = self.authenticate(self.token_of(kubeconfig))
         if user is None:
-            return completed(returncode=1, stderr=UNAUTHORIZED)
+            return completed(returncode=1, stderr=UNAUTHORIZED + self.noise)
         namespace = args[args.index('-n') + 1] if '-n' in args else None
         if args[:2] == ['auth', 'whoami']:
             return completed(json.dumps({'status': {'userInfo': {'username': user, 'groups': ['system:authenticated']}}}))
@@ -167,7 +176,7 @@ class FakeAPI:
             name = args[2]
             if not self.allowed_token(user, name, namespace):
                 return completed(returncode=1, stderr='error: failed to create token: serviceaccounts "%s" is forbidden: '
-                                 'User "%s" cannot create resource "serviceaccounts/token"' % (name, user))
+                                 'User "%s" cannot create resource "serviceaccounts/token"' % (name, user) + self.noise)
             if self.account_uid() is None:
                 return completed(returncode=1, stderr='error: failed to create token: serviceaccounts "%s" not found' % name)
             seconds = int(args[args.index('--duration') + 1].rstrip('s'))
@@ -205,6 +214,11 @@ class Base(unittest.TestCase):
                                               'XDG_CONFIG_HOME': str(self.dir / 'config-home')})
         environment.start()
         self.addCleanup(environment.stop)
+        # Temporary files of the code under test stay inside the test's directory.
+        (self.dir / 'systmp').mkdir()
+        temporary = patch.object(tempfile, 'tempdir', str(self.dir / 'systmp'))
+        temporary.start()
+        self.addCleanup(temporary.stop)
         self.api = FakeAPI()
         clock = patch.object(oc, '_now', lambda: self.api.now)
         clock.start()
@@ -408,7 +422,7 @@ class RenewalTests(Base):
         self.assertEqual(oc.installer_identity.token_expiry(renewed), NOW + 11 * DAY)
         self.assertEqual(credential.metadata()['renewedBy'], 'self')
         # The TokenRequest ran with the operator kubeconfig.
-        request = [c for c in self.api.calls if 'token' in c and 'create' in c][-1]
+        request = [c for c in self.api.calls if ['create', 'token'] == c[7:9]][-1]
         self.assertEqual(request[request.index('--kubeconfig') + 1], str(credential.kubeconfig))
         self.assertEqual(stat.S_IMODE(credential.token_file.stat().st_mode), 0o600)
 
@@ -797,15 +811,360 @@ class LoginTests(Base):
         stdin = io.StringIO(PASSWORD + '\n')
         stdin.isatty = lambda: False
         out, err = io.StringIO(), io.StringIO()
+        temporary = self.dir / 'tmp'
+        temporary.mkdir()
         with patch.object(oc, 'https_request', request), patch('sys.stdin', stdin), redirect_stdout(out), \
-                redirect_stderr(err):
+                redirect_stderr(err), patch.object(tempfile, 'tempdir', str(temporary)):
             self.assertEqual(up.main(['credentials', 'bootstrap', '--config', str(path), '--admin-user', 'kubeadmin',
                                       '--password-stdin'], binaries={'kubectl': 'kubectl'}, runner=self.api,
                                      sleep=lambda s: None), 0)
         self.assertEqual(json.loads(out.getvalue())['bootstrappedBy'], 'kube:admin')
         self.assert_no_secret(out.getvalue(), err.getvalue(), path.read_text())
         self.assertEqual(seen[-1][0], 'DELETE')  # the one-time OAuth token is revoked
-        self.assertFalse(list(Path(tempfile.gettempdir()).glob('ai-sdlc-operator-bootstrap-*')))
+        self.assertEqual(list(temporary.iterdir()), [])  # the login directory is gone
+
+
+def self_signed_ca(directory):
+    """A throwaway self-signed CA certificate (PEM), made with openssl."""
+    key, cert = Path(directory) / 'ca.key', Path(directory) / 'ca.pem'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(key), '-out', str(cert),
+                    '-days', '1', '-subj', '/CN=fake-test-ca'], check=True, capture_output=True)
+    return cert.read_bytes()
+
+
+class PasswordInputTests(Base):
+    BAD = b'pa\xe9ss-\xff\xfe-word'
+
+    def assert_no_input(self, text):
+        for fragment in ('pa', 'ss-', 'word', '\\xe9', '\\xff', 'position', 'codec', "can't decode"):
+            self.assertNotIn(fragment, text.replace('password', '').replace('Password', ''))
+
+    def test_non_utf8_input_never_reaches_an_error(self):
+        read, write = os.pipe()
+        os.write(write, self.BAD + b'\n')
+        os.close(write)
+        with self.assertRaises(ValueError) as raised:
+            oc.read_password(fd=read)
+        self.assertEqual(str(raised.exception), 'The password on descriptor %d is not valid UTF-8' % read)
+        stdin = SimpleNamespace(isatty=lambda: False, buffer=io.BytesIO(self.BAD + b'\n'))
+        with self.assertRaises(ValueError) as raised:
+            oc.read_password(use_stdin=True, stdin=stdin)
+        self.assertEqual(str(raised.exception), 'The password on stdin is not valid UTF-8')
+
+    def test_non_utf8_stdin_through_the_command_shows_nothing_of_it(self):
+        path = self.write_config({})
+        stdin = io.TextIOWrapper(io.BytesIO(self.BAD + b'\n'), encoding='utf-8')
+        out, err = io.StringIO(), io.StringIO()
+        with patch('sys.stdin', stdin), redirect_stdout(out), redirect_stderr(err):
+            try:
+                up.main(['credentials', 'bootstrap', '--config', str(path), '--admin-user', 'kubeadmin',
+                         '--password-stdin'], binaries={'kubectl': 'kubectl'}, runner=self.api, sleep=lambda s: None)
+            except ValueError as error:
+                print('openshift: ' + install.failure_message(error), file=sys.stderr)  # as the CLI does
+        self.assertIn('not valid UTF-8', err.getvalue())
+        self.assert_no_input(out.getvalue() + err.getvalue())
+        self.assertEqual(self.api.objects, {})
+
+    def test_length_bounds(self):
+        for size, ok in ((4096, True), (4097, False)):
+            for ending in (b'\n', b'\r\n', b''):
+                data = b'x' * size + ending
+                stdin = SimpleNamespace(isatty=lambda: False, buffer=io.BytesIO(data))
+                read, write = os.pipe()
+                os.write(write, data)
+                os.close(write)
+                for call in (lambda: oc.read_password(use_stdin=True, stdin=stdin), lambda: oc.read_password(fd=read)):
+                    if ok:
+                        self.assertEqual(call(), 'x' * size)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'longer than 4096 bytes'):
+                            call()
+
+
+class GuardTests(Base):
+    """Each test fails when the guard it names is removed or weakened."""
+
+    def requests(self, endpoint='https://oauth.apps.beta.example/oauth/authorize',
+                 location='https://oauth.apps.beta.example/oauth/token/implicit#access_token='
+                          'sha256~fake-oauth-token-for-the-bootstrap'):
+        seen = []
+
+        def request(method, url, headers, tls):
+            seen.append((method, url, dict(headers)))
+            if url.endswith('/.well-known/oauth-authorization-server'):
+                return 200, {}, json.dumps({'authorization_endpoint': endpoint}).encode()
+            if '/oauth/authorize' in url:
+                return 302, {'location': location}, b''
+            if method == 'DELETE':
+                return 200, {}, b'{}'
+            raise AssertionError(url)
+        return seen, request
+
+    def test_proxy_and_tls_server_name_are_refused_for_the_password(self):
+        for field, value in (('proxy-url', 'http://proxy.example:3128'), ('tls-server-name', 'api.other.example')):
+            seen, request = self.requests()
+            with self.assertRaisesRegex(ValueError, field):
+                oc.oauth_login({'server': SERVER, field: value}, 'kubeadmin', PASSWORD, request)
+            self.assertEqual(seen, [])  # nothing was sent anywhere
+
+    def test_the_oauth_endpoint_must_be_https(self):
+        seen, request = self.requests(endpoint='http://oauth.apps.beta.example/oauth/authorize')
+        with self.assertRaisesRegex(ValueError, 'no HTTPS OAuth authorization endpoint'):
+            oc.oauth_login({'server': SERVER}, 'kubeadmin', PASSWORD, request)
+        self.assertFalse(any('Authorization' in headers for _, _, headers in seen))
+
+    def test_the_api_ca_is_pinned(self):
+        try:
+            pem = self_signed_ca(self.dir)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest('openssl is not available')
+        stanza = {'server': SERVER, 'certificate-authority-data': base64.b64encode(pem).decode()}
+        # Never the system roots when the kubeconfig names a CA.
+        with patch.object(oc.ssl, 'create_default_context', side_effect=AssertionError('system roots loaded')):
+            context = oc._api_context(stanza)
+        # Only the kubeconfig's CA, no system roots; verification on.
+        self.assertEqual([c['subject'] for c in context.get_ca_certs()], [((('commonName', 'fake-test-ca'),),)])
+        self.assertEqual(context.verify_mode, oc.ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        with self.assertRaisesRegex(ValueError, 'never sent over unverified TLS'):
+            oc._api_context({'server': SERVER, 'insecure-skip-tls-verify': True})
+
+    def test_links_and_non_regular_files_are_refused(self):
+        _, credential, _ = self.bootstrap()
+        elsewhere = self.dir / 'elsewhere'
+        elsewhere.write_text(credential.token())
+        elsewhere.chmod(0o600)
+        credential.token_file.unlink()
+        credential.token_file.symlink_to(elsewhere)
+        with self.assertRaisesRegex(oc.CredentialError, 'not a regular file'):
+            oc.ensure(credential)
+        credential.token_file.unlink()
+        credential.token_file.mkdir()
+        with self.assertRaisesRegex(oc.CredentialError, 'not a regular file'):
+            oc.status(credential)
+        # A linked directory is refused too.
+        linked = self.dir / 'linked'
+        linked.symlink_to(credential.directory)
+        with self.assertRaisesRegex(oc.CredentialError, 'not a plain directory'):
+            oc._check_directory(linked)
+
+    def test_files_and_directories_of_another_user_are_refused(self):
+        _, credential, _ = self.bootstrap()
+        with patch.object(oc, '_uid', lambda: os.getuid() + 1):
+            with self.assertRaisesRegex(oc.CredentialError, 'belongs to another user'):
+                oc.ensure(credential)
+            with self.assertRaisesRegex(oc.CredentialError, 'belongs to another user'):
+                oc._check_private_file(credential.token_file)
+            with self.assertRaisesRegex(oc.CredentialError, 'belongs to another user'):
+                oc.status(credential)
+
+    def test_the_directory_is_forced_to_0700_and_status_refuses_a_loose_one(self):
+        _, credential, _ = self.bootstrap()
+        credential.directory.chmod(0o755)
+        with self.assertRaisesRegex(oc.CredentialError, 'has mode 755'):
+            oc.status(credential)
+        with self.assertRaisesRegex(oc.CredentialError, 'has mode 755'):
+            oc.ensure(credential, read_only=True)
+        oc.ensure(credential)
+        self.assertEqual(stat.S_IMODE(credential.directory.stat().st_mode), 0o700)
+        fresh = self.dir / 'fresh' / 'operator'
+        oc._private_directory(fresh)
+        self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o700)
+
+    def test_the_oauth_token_is_revoked_on_every_failure(self):
+        for failure in ('body', 'mkdtemp', 'logout-error'):
+            seen, request = self.requests()
+            if failure == 'logout-error':
+                inner = request
+
+                def request(method, url, headers, tls, inner=inner):
+                    if method == 'DELETE':
+                        seen.append((method, url, dict(headers)))
+                        raise oc.http.client.BadStatusLine('garbled')  # an HTTPException, not an OSError
+                    return inner(method, url, headers, tls)
+            directories = []
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(RuntimeError, msg=failure):
+                with patch.object(oc.tempfile, 'mkdtemp', side_effect=RuntimeError('no space')) if failure == 'mkdtemp' \
+                        else patch.object(oc, 'MAX_PASSWORD_BYTES', oc.MAX_PASSWORD_BYTES):
+                    with oc.administrator_login(self.api, 'kubectl', self.admin_kubeconfig, 'admin', 'kubeadmin',
+                                                lambda: PASSWORD, request) as kubeconfig:
+                        directories.append(kubeconfig.parent)
+                        raise RuntimeError('the bootstrap failed')
+            self.assertEqual(seen[-1][0], 'DELETE', failure)
+            for directory in directories:
+                self.assertFalse(directory.exists(), failure)
+            if failure == 'logout-error':
+                self.assertIn('could not revoke', err.getvalue())
+
+    def test_an_unexpected_token_is_revoked_not_kept(self):
+        seen, request = self.requests(location='https://oauth.apps.beta.example/implicit#access_token=sha256~short')
+        with self.assertRaisesRegex(ValueError, 'no usable access token'):
+            oc.oauth_login({'server': SERVER}, 'kubeadmin', PASSWORD, request)
+        self.assertEqual(seen[-1][0], 'DELETE')
+        self.assertNotIn('sha256~short', seen[-1][1])
+
+    def test_revoke_refuses_foreign_objects(self):
+        _, credential, _ = self.bootstrap()
+        binding = self.api.get('clusterrolebindings.rbac.authorization.k8s.io', oc.CLUSTER_ROLE_BINDING)
+        del binding['metadata']['annotations'][oc.MARKER_ANNOTATION]
+        with self.assertRaisesRegex(oc.CredentialError, 'was not created by this installation'):
+            oc.revoke(credential, self.admin_kubeconfig)
+        self.assertEqual(len(self.api.objects), 5)
+        self.assertFalse([c for c in self.api.calls if 'delete' in c])
+        self.assertTrue(credential.exists())
+
+    def test_admin_revoke_deletes_the_cluster_binding_before_the_identity(self):
+        self.bootstrap({'longLivedToken': True})
+        credential = self.credential(up.load(self.config_path, 'status'))
+        oc.revoke(credential, self.admin_kubeconfig)
+        deletes = [c[c.index('delete') + 1:c.index('delete') + 3] for c in self.api.calls if 'delete' in c]
+        self.assertEqual(deletes, [['secrets', oc.LONG_LIVED_SECRET], ['rolebindings.rbac.authorization.k8s.io', oc.TOKEN_ROLE],
+                                   ['roles.rbac.authorization.k8s.io', oc.TOKEN_ROLE],
+                                   ['clusterrolebindings.rbac.authorization.k8s.io', oc.CLUSTER_ROLE_BINDING],
+                                   ['serviceaccounts', oc.SERVICE_ACCOUNT], ['namespaces', oc.NAMESPACE]])
+
+    def test_the_password_is_never_written_to_any_file(self):
+        temporary = self.dir / 'tmp'
+        temporary.mkdir()
+        written = []
+        real_write, real_replace = oc.write_private, oc._replace_json
+
+        def record(path, data):
+            written.append((str(path), data))
+            return real_write(path, data)
+
+        def record_json(path, document):
+            written.append((str(path), json.dumps(document)))
+            return real_replace(path, document)
+        seen, request = GuardTests.requests(self, location='https://oauth.apps.beta.example/implicit#access_token='
+                                            + ADMIN_TOKEN)
+        path = self.write_config({})
+        stdin = io.TextIOWrapper(io.BytesIO(PASSWORD.encode() + b'\n'), encoding='utf-8')
+        with patch.object(oc, 'write_private', record), patch.object(oc, '_replace_json', record_json), \
+                patch.object(tempfile, 'tempdir', str(temporary)), patch.object(oc, 'https_request', request), \
+                patch('sys.stdin', stdin), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(up.main(['credentials', 'bootstrap', '--config', str(path), '--admin-user', 'kubeadmin',
+                                      '--password-stdin'], binaries={'kubectl': 'kubectl'}, runner=self.api,
+                                     sleep=lambda s: None), 0)
+        self.assertGreaterEqual(len(written), 6)  # login token and kubeconfig, credential files, configuration
+        encoded = base64.b64encode(('kubeadmin:' + PASSWORD).encode()).decode()
+        for target, data in written:
+            self.assertNotIn(PASSWORD, data, target)
+            self.assertNotIn(encoded, data, target)
+        for file in self.dir.rglob('*'):
+            if file.is_file():
+                content = file.read_bytes()
+                self.assertNotIn(PASSWORD.encode(), content, file)
+                self.assertNotIn(encoded.encode(), content, file)
+
+
+class HardeningTests(Base):
+    def test_refresh_fails_when_the_renewal_fails(self):
+        _, credential, _ = self.bootstrap()
+        self.api.unreachable = True
+        self.api.now += 4 * DAY
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = up.main(['credentials', 'refresh', '--if-due', '--config', str(self.config_path)],
+                           binaries={'kubectl': 'kubectl'}, runner=self.api)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())['renewalFailed'], 'unavailable')
+
+    def test_a_kubeconfig_that_skips_tls_verification_is_refused(self):
+        document = json.loads(self.admin_kubeconfig.read_text())
+        document['clusters'][0]['cluster']['insecure-skip-tls-verify'] = True
+        self.admin_kubeconfig.write_text(json.dumps(document))
+        config = self.load()
+        with self.assertRaisesRegex(oc.CredentialError, 'skips TLS verification'):
+            oc.bootstrap(self.credential(config), config['kubeconfig'], self.config_path, sleep=lambda s: None)
+        self.assertEqual(self.api.objects, {})
+
+    def test_administrator_renewal_checks_cluster_and_ownership(self):
+        _, credential, _ = self.bootstrap()
+        self.api.now += 8 * DAY
+        self.api.uid = 'another-cluster'
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(oc.CredentialError, 'expired'):
+            oc.ensure(credential)
+        self.api.uid = 'kube-system-uid-1'
+        account = self.api.get('serviceaccounts', oc.SERVICE_ACCOUNT, oc.NAMESPACE)
+        del account['metadata']['annotations'][oc.MARKER_ANNOTATION]
+        with self.assertRaisesRegex(oc.CredentialError, 'expired'):
+            oc.ensure(credential)
+        self.assertFalse([c for c in self.api.calls if ['create', 'token'] == c[7:9]][1:])
+
+    def test_long_lived_refuses_another_identity(self):
+        _, credential, _ = self.bootstrap({'longLivedToken': True})
+        document = json.loads(credential.kubeconfig.read_text())
+        document['users'][0]['user'] = {'token': ADMIN_TOKEN}
+        oc.write_private(credential.kubeconfig, json.dumps(document))
+        with self.assertRaisesRegex(oc.CredentialError, 'authenticates as "kube:admin"'):
+            oc.ensure(credential)
+
+    def test_raw_stderr_never_reaches_a_message(self):
+        _, credential, _ = self.bootstrap()
+        self.api.noise = '\nrequest body echo: SENSITIVE-DETAIL-1234'
+        self.api.admin_valid = False
+        account = self.api.remove('serviceaccounts', oc.SERVICE_ACCOUNT, oc.NAMESPACE)
+        self.api.add(account)
+        with self.assertRaises(oc.CredentialError) as raised:
+            oc.ensure(credential, self.config_path)
+        self.assertNotIn('SENSITIVE-DETAIL', str(raised.exception))
+        self.assertIn('Unauthorized', str(raised.exception))
+
+    def test_timeouts_are_handled(self):
+        _, credential, _ = self.bootstrap()
+        self.api.timeouts = {'whoami'}
+        report = oc.ensure(credential)  # not due: the review timed out, the token is kept
+        self.assertTrue(any('timed out' in line for line in self.logs))
+        self.assertNotIn('renewed', report)
+        self.api.timeouts = {'token'}
+        self.api.now += 4 * DAY
+        self.assertEqual(oc.ensure(credential)['renewalFailed'], 'unavailable')
+        self.api.now = NOW + 7 * DAY - 3600
+        with self.assertRaisesRegex(oc.CredentialError, 'timed out'):
+            oc.ensure(credential)
+
+    def test_a_long_up_is_covered_by_the_usable_threshold(self):
+        _, credential, _ = self.bootstrap()
+        self.api.unreachable = True
+        self.api.now = NOW + 7 * DAY - 5 * 3600  # 5 hours left, renewal impossible
+        with self.assertRaisesRegex(oc.CredentialError, 'renewing it failed'):
+            oc.ensure(credential)
+        self.assertGreaterEqual(oc.MIN_USABLE_SECONDS, 4 * 3600)
+
+    def test_status_and_down_plan_are_read_only(self):
+        config, credential, _ = self.bootstrap()
+        self.api.now += 4 * DAY  # renewal due
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in credential.directory.iterdir()}
+        calls = len(self.api.calls)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            for action, plan in (('status', False), ('down', True)):
+                effective = up.activate_operator_credential(config, SimpleNamespace(action=action, plan=plan,
+                                                                                    config=self.config_path),
+                                                            {'kubectl': 'kubectl'}, self.api)
+                self.assertEqual(effective['kubeconfig'], str(credential.kubeconfig))
+            oc.status(credential)
+        self.assertIn('renewalDue', err.getvalue())
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in credential.directory.iterdir()}, before)
+        self.assertFalse([c for c in self.api.calls[calls:] if ['create', 'token'] == c[7:9]])
+        # An expired token still stops them.
+        self.api.now += 4 * DAY
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(oc.CredentialError, 'expired'):
+            up.activate_operator_credential(config, SimpleNamespace(action='status', plan=False, config=self.config_path),
+                                            {'kubectl': 'kubectl'}, self.api)
+
+    def test_revoke_restores_the_state_kubeconfig(self):
+        _, credential, _ = self.bootstrap()
+        state = install.state_dir('ai-sdlc-beta')
+        state.mkdir(parents=True)
+        oc.write_private(state / 'kubeconfig', credential.kubeconfig.read_text())  # as up leaves it
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            up.main(['credentials', 'revoke', '--yes', '--config', str(self.config_path)], binaries={'kubectl': 'kubectl'},
+                    runner=self.api)
+        self.assertIn('restored', json.loads(out.getvalue())['stateKubeconfig'])
+        self.assertEqual((state / 'kubeconfig').read_text(), self.admin_kubeconfig.read_text())
+        self.assertEqual(stat.S_IMODE((state / 'kubeconfig').stat().st_mode), 0o600)
 
 
 if __name__ == '__main__':

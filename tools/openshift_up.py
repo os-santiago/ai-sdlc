@@ -3928,7 +3928,9 @@ def activate_operator_credential(config, args, binaries, runner, sleep=time.slee
             report = operator_credential.bootstrap(credential, config['kubeconfig'], args.config,
                                                    recorded_cluster_uid(config), sleep=sleep, clock=clock)
     else:
-        report = operator_credential.ensure(credential, args.config)
+        # status and down --plan are read-only: no TokenRequest, no write.
+        read_only = args.action == 'status' or (args.action == 'down' and getattr(args, 'plan', False))
+        report = operator_credential.ensure(credential, args.config, read_only=read_only)
     print(json.dumps({'operatorCredential': report}, indent=2), file=sys.stderr, flush=True)
     return dict(config, kubeconfig=str(credential.kubeconfig))
 
@@ -3983,9 +3985,11 @@ def credentials(args, config, binaries, runner, prompt=input, interactive=None, 
         if not credential.exists():
             raise ValueError('The operator credential is not bootstrapped (' + str(credential.kubeconfig) + '); run '
                              + operator_credential.bootstrap_command(args.config))
-        print(json.dumps(operator_credential.ensure(credential, args.config, force=not args.if_due, if_due=args.if_due),
-                         indent=2))
-        return 0
+        report = operator_credential.ensure(credential, args.config, force=not args.if_due, if_due=args.if_due)
+        print(json.dumps(report, indent=2))
+        # A failed renewal fails the command (and the timer's unit), even
+        # while the current token stays usable.
+        return 1 if 'renewalFailed' in report else 0
     if args.operation == 'bootstrap':
         with session_lock(config), bootstrap_administrator(args, config, binaries, runner) as admin:
             report = operator_credential.bootstrap(credential, admin, args.config, recorded_cluster_uid(config),
@@ -4006,8 +4010,32 @@ def credentials(args, config, binaries, runner, prompt=input, interactive=None, 
             with bootstrap_administrator(args, config, binaries, runner) as admin:
                 report = operator_credential.revoke(credential, admin)
         report['configBlockRemoved'] = operator_credential.remove_from_config(args.config)
+        state_copy = restore_state_after_revoke(config, credential)
+        if state_copy:
+            report['stateKubeconfig'] = state_copy
     print(json.dumps(report, indent=2))
     return 0
+
+
+def restore_state_after_revoke(config, credential):
+    """The installer's state copy of the kubeconfig names the operator
+    token file after up ran with the credential: once revoked, it becomes
+    the configured kubeconfig again (as restore_state_kubeconfig does), or
+    is reported when that file is gone."""
+    target = install.state_dir(config['cluster']) / 'kubeconfig'
+    try:
+        document = json.loads(target.read_text()) if target.is_file() and not target.is_symlink() else None
+    except (OSError, ValueError):
+        document = None
+    users = document.get('users') if isinstance(document, dict) else None
+    named = [((u or {}).get('user') or {}).get('tokenFile') for u in users or [] if isinstance(u, dict)]
+    if str(credential.token_file) not in named:
+        return None
+    if Path(config['kubeconfig']).is_file():
+        restore_state_kubeconfig(config)
+        return 'restored to the configured kubeconfig (it named the revoked operator token)'
+    return ('names the revoked operator token and the configured kubeconfig is missing: ./install.sh console and the '
+            'production role fail until the next up')
 
 
 if __name__ == '__main__':

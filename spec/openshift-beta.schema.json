@@ -241,7 +241,7 @@
     "operatorCredential": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The installer-managed operator credential (docs/operations/openshift-operator-credential.md). When present, a cluster administrator bootstraps once (./install.sh openshift credentials bootstrap, or the first up): the ServiceAccount ai-sdlc-operator/ai-sdlc-operator, bound to clusterRole and allowed to create only its own token, and a private kubeconfig (0600) that authenticates as it with a bounded TokenRequest token. Every later up, down, status and bridge-sync uses that kubeconfig and renews the token before it expires, so no interactive login is needed again. Requires installerIdentity.mode serviceaccount.",
+      "description": "The installer-managed operator credential. It creates a standing cluster-admin ServiceAccount by default (docs/operations/openshift-operator-credential.md). When present, a cluster administrator bootstraps once (./install.sh openshift credentials bootstrap, or the first up): the ServiceAccount ai-sdlc-operator/ai-sdlc-operator, bound to clusterRole and allowed to create only its own token, and a private kubeconfig (0600) that authenticates as it with a bounded TokenRequest token. Every later up, down, status and bridge-sync uses that kubeconfig and renews the token before it expires, so no interactive login is needed again. Requires installerIdentity.mode serviceaccount.",
       "properties": {
         "kubeconfig": {
           "type": "string",

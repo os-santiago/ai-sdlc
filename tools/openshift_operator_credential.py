@@ -61,11 +61,14 @@ import re
 import shutil
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import urllib.parse
 
+import install
 import openshift_installer_identity as installer_identity
 
 NAMESPACE = 'ai-sdlc-operator'
@@ -88,8 +91,8 @@ MIN_TOKEN_SECONDS, MAX_TOKEN_SECONDS = 3600, 30 * 86400
 # Renew once less than this fraction of the granted lifetime is left.
 RENEW_FRACTION = 0.5
 # A token with less than this left that cannot be renewed stops the command:
-# the command could outlive it.
-MIN_USABLE_SECONDS = 900
+# the command could outlive it (_usable_threshold).
+MIN_USABLE_SECONDS = 6 * 3600
 REQUEST_TIMEOUT = '30s'
 COMMAND_SECONDS = 60
 RBAC_WAIT_SECONDS = 60
@@ -257,9 +260,28 @@ def _kubectl(binary, kubeconfig, context):
     return [binary, '--kubeconfig', str(kubeconfig), '--context', context, '--request-timeout', REQUEST_TIMEOUT]
 
 
-def _last_line(text):
-    lines = [line for line in (text or '').strip().splitlines() if line.strip()]
-    return lines[-1] if lines else 'no detail'
+TIMED_OUT = 'timed out after %d s' % COMMAND_SECONDS
+_KINDS = {'unauthorized': 'Unauthorized', 'forbidden': 'Forbidden', 'not-found': 'NotFound', 'unavailable': 'unavailable'}
+
+
+def _call(run, command, **options):
+    """run with captured output and the command bound; a timeout becomes a
+    failed result, so callers handle it like any other failure."""
+    try:
+        return run(command, capture_output=True, check=False, timeout=COMMAND_SECONDS, **options)
+    except subprocess.TimeoutExpired:
+        return SimpleNamespace(returncode=124, stdout='', stderr=TIMED_OUT)
+
+
+def _detail(stderr):
+    """What a failure may show: its kind, plus the structural line
+    install.run would show (never other stderr text, which can echo
+    request data)."""
+    if (stderr or '').strip() == TIMED_OUT:
+        return TIMED_OUT
+    kept = install._structural_stderr(stderr)
+    label = _KINDS[classify(stderr)]
+    return label + (' (' + kept.splitlines()[-1] + ')' if kept else '')
 
 
 def classify(stderr):
@@ -283,20 +305,19 @@ class MintError(Exception):
 def mint(run, kubectl, seconds):
     """A TokenRequest for the operator service account; the token is
     returned in memory only (kubectl's stdout is never shown)."""
-    result = run(kubectl + ['create', 'token', SERVICE_ACCOUNT, '-n', NAMESPACE, '--duration', '%ds' % seconds],
-                 capture_output=True, check=False, timeout=COMMAND_SECONDS)
+    result = _call(run, kubectl + ['create', 'token', SERVICE_ACCOUNT, '-n', NAMESPACE, '--duration', '%ds' % seconds])
     token = (result.stdout or '').strip() if result.returncode == 0 else ''
     if not _TOKEN.fullmatch(token):
         raise MintError(classify(result.stderr) if result.returncode else 'unavailable',
-                        _last_line(result.stderr) if result.returncode else 'no token returned')
+                        _detail(result.stderr) if result.returncode else 'no token returned')
     return token
 
 
 def whoami(run, kubectl):
     """('ok', username) or (kind, detail): one SelfSubjectReview."""
-    result = run(kubectl + ['auth', 'whoami', '-o', 'json'], capture_output=True, check=False, timeout=COMMAND_SECONDS)
+    result = _call(run, kubectl + ['auth', 'whoami', '-o', 'json'])
     if result.returncode != 0:
-        return classify(result.stderr), _last_line(result.stderr)
+        return classify(result.stderr), _detail(result.stderr)
     try:
         username = json.loads(result.stdout or '{}').get('status', {}).get('userInfo', {}).get('username')
     except (ValueError, AttributeError):
@@ -305,27 +326,23 @@ def whoami(run, kubectl):
 
 
 def cluster_uid(run, kubectl):
-    result = run(kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'],
-                 capture_output=True, check=False, timeout=COMMAND_SECONDS)
+    result = _call(run, kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'])
     uid = (result.stdout or '').strip() if result.returncode == 0 else ''
     if not uid:
-        kind = classify(result.stderr)
-        raise CredentialError('Cannot read the cluster identity as the bootstrap administrator (%s: %s)'
-                              % (kind, _last_line(result.stderr)))
+        raise CredentialError('Cannot read the cluster identity as the administrator (%s)' % _detail(result.stderr))
     return uid
 
 
 def _get(run, kubectl, resource, name, namespace=None):
     command = kubectl + ['get', resource, name] + (['-n', namespace] if namespace else []) + ['--ignore-not-found', '-o', 'json']
-    result = run(command, capture_output=True, check=False, timeout=COMMAND_SECONDS)
+    result = _call(run, command)
     if result.returncode != 0:
-        raise CredentialError('Cannot read %s %s (%s)' % (resource, name, _last_line(result.stderr)))
+        raise CredentialError('Cannot read %s %s (%s)' % (resource, name, _detail(result.stderr)))
     return json.loads(result.stdout) if (result.stdout or '').strip() else None
 
 
 def _change(run, kubectl, verb, item):
-    result = run(kubectl + [verb, '-f', '-'], input=json.dumps(item, sort_keys=True), capture_output=True, check=False,
-                 timeout=COMMAND_SECONDS)
+    result = _call(run, kubectl + [verb, '-f', '-'], input=json.dumps(item, sort_keys=True))
     if result.returncode != 0:
         # The objects hold no Secret data; the kind and name are enough.
         raise CredentialError('Cannot %s %s %s (%s)' % (verb, item['kind'], item['metadata']['name'],
@@ -335,9 +352,8 @@ def _change(run, kubectl, verb, item):
 def _delete(run, kubectl, resource, name, namespace=None):
     command = kubectl + ['delete', resource, name] + (['-n', namespace] if namespace else []) + ['--ignore-not-found',
                                                                                                  '--wait=false']
-    result = run(command, capture_output=True, check=False, timeout=COMMAND_SECONDS)
-    return result.returncode == 0, ('' if result.returncode == 0 else classify(result.stderr) + ': '
-                                    + _last_line(result.stderr))
+    result = _call(run, command)
+    return result.returncode == 0, ('' if result.returncode == 0 else _detail(result.stderr))
 
 
 def apply_objects(run, kubectl, cluster, uid, cluster_role, long_lived):
@@ -387,8 +403,7 @@ def read_long_lived_token(run, kubectl, sleep=time.sleep, clock=time.monotonic):
     in memory; never printed."""
     deadline = clock() + SECRET_WAIT_SECONDS
     while True:
-        result = run(kubectl + ['get', 'secret', LONG_LIVED_SECRET, '-n', NAMESPACE, '-o', 'jsonpath={.data.token}'],
-                     capture_output=True, check=False, timeout=COMMAND_SECONDS)
+        result = _call(run, kubectl + ['get', 'secret', LONG_LIVED_SECRET, '-n', NAMESPACE, '-o', 'jsonpath={.data.token}'])
         encoded = (result.stdout or '').strip() if result.returncode == 0 else ''
         if encoded:
             try:
@@ -406,26 +421,38 @@ def read_long_lived_token(run, kubectl, sleep=time.sleep, clock=time.monotonic):
 
 # --- local files ----------------------------------------------------------------
 
-def _private_directory(path):
-    """The credential directory: created 0700, refused when it is a link or
-    another user's, tightened to 0700 otherwise."""
+def _uid():
+    return os.getuid()
+
+
+def _check_directory(path, tighten=False):
+    """The credential directory: a plain directory of this user, 0700
+    (tightened to 0700 when tighten, refused otherwise)."""
     path = Path(path)
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
     status = path.lstat()
     if stat.S_ISLNK(status.st_mode) or not stat.S_ISDIR(status.st_mode):
         raise CredentialError('The operator credential directory ' + str(path) + ' is not a plain directory; refusing')
-    if status.st_uid != os.getuid():
+    if status.st_uid != _uid():
         raise CredentialError('The operator credential directory ' + str(path) + ' belongs to another user; refusing')
     if stat.S_IMODE(status.st_mode) != 0o700:
+        if not tighten:
+            raise CredentialError('The operator credential directory ' + str(path) + ' has mode %o, not 700; refusing '
+                                  '(credentials refresh tightens it)' % stat.S_IMODE(status.st_mode))
         path.chmod(0o700)
     return path
+
+
+def _private_directory(path):
+    """Created 0700 when absent, then _check_directory with tightening."""
+    Path(path).mkdir(parents=True, exist_ok=True, mode=0o700)
+    return _check_directory(path, tighten=True)
 
 
 def _check_private_file(path):
     status = Path(path).lstat()
     if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
         raise CredentialError(str(path) + ' is not a regular file; refusing the operator credential')
-    if status.st_uid != os.getuid():
+    if status.st_uid != _uid():
         raise CredentialError(str(path) + ' belongs to another user; refusing the operator credential')
     if stat.S_IMODE(status.st_mode) & 0o077:
         raise CredentialError(str(path) + ' is readable by other users (mode %o); refusing the operator credential. '
@@ -467,7 +494,9 @@ class Credential:
         self.metadata_file = self.directory / 'credential.json'
 
     def exists(self):
-        return self.kubeconfig.is_file() and self.token_file.is_file() and self.metadata_file.is_file()
+        """All three entries exist (whatever they are: the checks that read
+        them refuse a link, a directory or another user's file)."""
+        return all(os.path.lexists(path) for path in (self.kubeconfig, self.token_file, self.metadata_file))
 
     def kubectl(self):
         return _kubectl(self.binary, self.kubeconfig, self.config['context'])
@@ -553,15 +582,28 @@ def _expired_message(credential, config_path, why):
 
 def _renew_as_admin(credential, metadata):
     """Renew with the configured administrator kubeconfig when it still
-    authenticates; None when it does not (or is the same file)."""
+    authenticates as someone other than the operator, on the cluster the
+    credential was bootstrapped on, whose service account this bootstrap
+    created; None otherwise (or when it is the same file)."""
     admin = Path(credential.config['kubeconfig'])
     if not admin.is_file() or admin.resolve() == credential.kubeconfig.resolve():
         return None
+    kubectl = credential.admin_kubectl()
+    state, username = whoami(credential.run, kubectl)
+    if state != 'ok' or username == USERNAME:
+        return None
     try:
+        if cluster_uid(credential.run, kubectl) != metadata.get('clusterUID'):
+            credential.log('WARNING: the configured kubeconfig reaches another cluster than the operator credential\'s; '
+                           'not renewing with it')
+            return None
+        account = _get(credential.run, kubectl, 'serviceaccounts', SERVICE_ACCOUNT, NAMESPACE)
+        if account is None or not _owned(account, credential.config['cluster']):
+            return None
         if credential.settings['mode'] == 'long-lived':
-            token = read_long_lived_token(credential.run, credential.admin_kubectl())
+            token = read_long_lived_token(credential.run, kubectl)
         else:
-            token = mint(credential.run, credential.admin_kubectl(), credential.settings['tokenSeconds'])
+            token = mint(credential.run, kubectl, credential.settings['tokenSeconds'])
     except (MintError, CredentialError):
         return None
     credential.store(token, credential.describe(token, 'administrator', metadata))
@@ -569,86 +611,108 @@ def _renew_as_admin(credential, metadata):
     return token
 
 
-def ensure(credential, config_path='FILE', force=False, if_due=False):
+def _usable_threshold(lifetime):
+    """Below this much left, a token that cannot be renewed stops the
+    command: it could expire during it (a long up waits up to an hour for
+    Kata alone). Short lifetimes (tokenSeconds under 12 hours) cap it at half
+    their lifetime, so they still renew before it."""
+    return min(MIN_USABLE_SECONDS, lifetime * RENEW_FRACTION)
+
+
+def _rejected(credential, config_path, metadata, detail, read_only):
+    """A token the API server rejects: renewed by the administrator, or the
+    bootstrap command."""
+    if read_only or _renew_as_admin(credential, metadata) is None:
+        raise CredentialError(_expired_message(credential, config_path, 'is rejected by the API server (' + detail
+                                               + '; the service account was deleted or recreated)'))
+    return 'administrator'
+
+
+def ensure(credential, config_path='FILE', force=False, if_due=False, read_only=False):
     """Make the operator credential usable before a command acts, renewing
     it when due (or when force). Returns a report (no secret); raises
-    CredentialError with the bootstrap command when renewal is impossible."""
+    CredentialError with the bootstrap command when renewal is impossible.
+    read_only (status, down --plan): no TokenRequest and no file write; a
+    due renewal is only reported, an expired or rejected token still fails."""
+    if read_only:
+        return _ensure(credential, config_path, False, if_due, True)
     with credential.lock():
-        metadata = credential.metadata()
-        token = credential.token()
-        if metadata.get('mode') != credential.settings['mode']:
-            raise CredentialError('operatorCredential.longLivedToken changed since the bootstrap (the credential is '
-                                  + str(metadata.get('mode')) + '); apply it with ' + bootstrap_command(config_path))
-        now = credential.clock()
-        report = {'serviceAccount': USERNAME, 'kubeconfig': str(credential.kubeconfig), 'mode': metadata.get('mode')}
-        if metadata.get('mode') == 'long-lived':
-            state, detail = whoami(credential.run, credential.kubectl())
-            if state == 'unauthorized':
-                if _renew_as_admin(credential, metadata) is None:
-                    raise CredentialError(_expired_message(credential, config_path, 'is rejected by the API server '
-                                                           '(Unauthorized: its Secret or service account was deleted)'))
-                report['renewed'] = 'administrator'
-            elif state != 'ok':
-                credential.log('WARNING: cannot check the operator credential (' + detail + '); continuing')
-            report['expiresAt'] = None
-            return report
-        expiry = installer_identity.token_expiry(token)
-        lifetime = installer_identity.token_lifetime(token) or metadata.get('grantedSeconds') or credential.settings['tokenSeconds']
-        if expiry is None:
-            raise CredentialError('The operator token carries no readable expiry; run ' + bootstrap_command(config_path))
-        remaining = expiry - now
-        if remaining <= 0:
-            if _renew_as_admin(credential, metadata) is None:
-                raise CredentialError(_expired_message(credential, config_path, 'expired at ' + _iso(expiry)))
-            report['renewed'] = 'administrator'
-            return dict(report, expiresAt=credential.metadata().get('expiresAt'))
-        due = remaining < lifetime * RENEW_FRACTION
-        if force or due:
-            try:
-                renewed = mint(credential.run, credential.kubectl(), credential.settings['tokenSeconds'])
-            except MintError as error:
-                if error.kind in ('unauthorized', 'not-found'):
-                    if _renew_as_admin(credential, metadata) is None:
-                        raise CredentialError(_expired_message(credential, config_path, 'is rejected by the API server ('
-                                                               + error.detail + '; the service account was deleted or '
-                                                               'recreated)')) from None
-                    report['renewed'] = 'administrator'
-                    return dict(report, expiresAt=credential.metadata().get('expiresAt'))
-                hint = (' (the Role ' + TOKEN_ROLE + ' or its binding was removed: rerun the bootstrap)'
-                        if error.kind == 'forbidden' else ' (the cluster may be stopped; the next command retries)')
-                if remaining < MIN_USABLE_SECONDS:
-                    raise CredentialError(_expired_message(credential, config_path, 'expires at ' + _iso(expiry)
-                                                           + ' and renewing it failed: ' + error.detail + hint)) from None
-                credential.log('WARNING: renewing the operator token failed (' + error.detail + ')' + hint
-                               + '; the current one stays valid until ' + _iso(expiry))
-                report['renewalFailed'] = error.kind
-                return dict(report, expiresAt=_iso(expiry))
-            credential.store(renewed, credential.describe(renewed, 'self', metadata))
-            report['renewed'] = 'self'
-            return dict(report, expiresAt=credential.metadata().get('expiresAt'))
-        if if_due:
-            return dict(report, expiresAt=_iso(expiry), renewDueAt=_iso(expiry - lifetime * RENEW_FRACTION))
-        # Not due: one review proves the API server still accepts the token
-        # (a deleted or recreated service account invalidates it early).
+        return _ensure(credential, config_path, force, if_due, False)
+
+
+def _ensure(credential, config_path, force, if_due, read_only):
+    _check_directory(credential.directory, tighten=not read_only)
+    metadata = credential.metadata()
+    token = credential.token()
+    if metadata.get('mode') != credential.settings['mode']:
+        raise CredentialError('operatorCredential.longLivedToken changed since the bootstrap (the credential is '
+                              + str(metadata.get('mode')) + '); apply it with ' + bootstrap_command(config_path))
+    report = {'serviceAccount': USERNAME, 'kubeconfig': str(credential.kubeconfig), 'mode': metadata.get('mode')}
+    if metadata.get('mode') == 'long-lived':
         state, detail = whoami(credential.run, credential.kubectl())
         if state == 'unauthorized':
-            if _renew_as_admin(credential, metadata) is None:
-                raise CredentialError(_expired_message(credential, config_path, 'is rejected by the API server ('
-                                                       + detail + '; the service account was deleted or recreated)'))
-            report['renewed'] = 'administrator'
-            return dict(report, expiresAt=credential.metadata().get('expiresAt'))
-        if state == 'ok' and detail != USERNAME:
+            report['renewed'] = _rejected(credential, config_path, metadata, detail, read_only)
+        elif state == 'ok' and detail != USERNAME:
             raise CredentialError('The operator kubeconfig ' + str(credential.kubeconfig) + ' authenticates as '
                                   + json.dumps(detail) + ', not ' + USERNAME + '; run ' + bootstrap_command(config_path))
-        if state != 'ok':
+        elif state != 'ok':
             credential.log('WARNING: cannot check the operator credential (' + detail + '); continuing')
-        return dict(report, expiresAt=_iso(expiry), renewDueAt=_iso(expiry - lifetime * RENEW_FRACTION))
+        report['expiresAt'] = None
+        return report
+    expiry = installer_identity.token_expiry(token)
+    lifetime = installer_identity.token_lifetime(token) or metadata.get('grantedSeconds') or credential.settings['tokenSeconds']
+    if expiry is None:
+        raise CredentialError('The operator token carries no readable expiry; run ' + bootstrap_command(config_path))
+    remaining = expiry - credential.clock()
+    if remaining <= 0:
+        if read_only or _renew_as_admin(credential, metadata) is None:
+            raise CredentialError(_expired_message(credential, config_path, 'expired at ' + _iso(expiry)))
+        report['renewed'] = 'administrator'
+        return dict(report, expiresAt=credential.metadata().get('expiresAt'))
+    due = remaining < lifetime * RENEW_FRACTION
+    if (force or due) and not read_only:
+        try:
+            renewed = mint(credential.run, credential.kubectl(), credential.settings['tokenSeconds'])
+        except MintError as error:
+            if error.kind in ('unauthorized', 'not-found'):
+                report['renewed'] = _rejected(credential, config_path, metadata, error.detail, False)
+                return dict(report, expiresAt=credential.metadata().get('expiresAt'))
+            hint = (' (the Role ' + TOKEN_ROLE + ' or its binding was removed: rerun the bootstrap)'
+                    if error.kind == 'forbidden' else ' (the cluster may be stopped; the next command retries)')
+            if remaining < _usable_threshold(lifetime):
+                raise CredentialError(_expired_message(credential, config_path, 'expires at ' + _iso(expiry)
+                                                       + ' and renewing it failed: ' + error.detail + hint)) from None
+            credential.log('WARNING: renewing the operator token failed (' + error.detail + ')' + hint
+                           + '; the current one stays valid until ' + _iso(expiry))
+            report['renewalFailed'] = error.kind
+            return dict(report, expiresAt=_iso(expiry))
+        credential.store(renewed, credential.describe(renewed, 'self', metadata))
+        report['renewed'] = 'self'
+        return dict(report, expiresAt=credential.metadata().get('expiresAt'))
+    report.update(expiresAt=_iso(expiry), renewDueAt=_iso(expiry - lifetime * RENEW_FRACTION))
+    if due:
+        report['renewalDue'] = 'not renewed: this command is read-only; the next up, down or refresh renews it'
+    if if_due:
+        return report
+    # One review proves the API server still accepts the token (a deleted
+    # or recreated service account invalidates it early).
+    state, detail = whoami(credential.run, credential.kubectl())
+    if state == 'unauthorized':
+        report['renewed'] = _rejected(credential, config_path, metadata, detail, read_only)
+        return dict(report, expiresAt=credential.metadata().get('expiresAt'))
+    if state == 'ok' and detail != USERNAME:
+        raise CredentialError('The operator kubeconfig ' + str(credential.kubeconfig) + ' authenticates as '
+                              + json.dumps(detail) + ', not ' + USERNAME + '; run ' + bootstrap_command(config_path))
+    if state != 'ok':
+        credential.log('WARNING: cannot check the operator credential (' + detail + '); continuing')
+    return report
 
 
 def status(credential):
-    """Offline: what the files say (no secret), plus one review."""
+    """Read-only: what the files say (no secret), plus one review."""
     if not credential.exists():
         return {'configured': True, 'bootstrapped': False, 'kubeconfig': str(credential.kubeconfig)}
+    _check_directory(credential.directory)
     metadata = credential.metadata()
     token = credential.token()
     report = {'configured': True, 'bootstrapped': True, 'kubeconfig': str(credential.kubeconfig),
@@ -667,11 +731,14 @@ def status(credential):
         report.update(expiresAt=None, valid=True,
                       warning='long-lived token: valid until the Secret or the service account is deleted')
     state, detail = whoami(credential.run, credential.kubectl())
-    report['apiServer'] = ('accepts the token' if state == 'ok' and detail == USERNAME else
-                           'rejects the token (Unauthorized)' if state == 'unauthorized' else 'unreachable: ' + detail
-                           if state == 'unavailable' else state + ': ' + str(detail))
-    if state == 'unauthorized':
+    if state == 'ok':
+        report['apiServer'] = 'accepts the token' if detail == USERNAME else 'authenticates it as another identity'
+        report['valid'] = report['valid'] and detail == USERNAME
+    elif state == 'unauthorized':
+        report['apiServer'] = 'rejects the token (Unauthorized)'
         report['valid'] = False
+    else:
+        report['apiServer'] = 'not checked: ' + detail
     return report
 
 
@@ -684,13 +751,13 @@ def _wait_self_token_access(credential, sleep, clock):
     command = credential.kubectl() + ['auth', 'can-i', 'create', 'serviceaccounts/' + SERVICE_ACCOUNT, '--subresource',
                                       'token', '-n', NAMESPACE]
     while True:
-        result = credential.run(command, capture_output=True, check=False, timeout=COMMAND_SECONDS)
+        result = _call(credential.run, command)
         if (result.stdout or '').strip() == 'yes':
             return
         if clock() >= deadline:
             raise CredentialError('The operator service account cannot create its own token after %d s (kubectl auth '
                                   'can-i: %s); the credential was written but cannot renew itself'
-                                  % (RBAC_WAIT_SECONDS, (result.stdout or '').strip() or _last_line(result.stderr)))
+                                  % (RBAC_WAIT_SECONDS, (result.stdout or '').strip() or _detail(result.stderr)))
         sleep(POLL_SECONDS)
 
 
@@ -702,6 +769,14 @@ def bootstrap(credential, admin_kubeconfig, config_path, recorded_uid=None, slee
     config = credential.config
     admin = credential.admin_kubectl(admin_kubeconfig)
     stanza = installer_identity.cluster_stanza(credential.run, admin)
+    if stanza.get('insecure-skip-tls-verify'):
+        # The operator kubeconfig is permanent: never one that skips TLS
+        # verification. proxy-url and tls-server-name keep verification
+        # (kubectl checks the server certificate through the proxy and
+        # against that name), so they are kept.
+        raise CredentialError('The configured kubeconfig skips TLS verification (insecure-skip-tls-verify); the operator '
+                              'kubeconfig would keep that forever. Use a kubeconfig with the cluster CA; nothing was '
+                              'changed')
     state, username = whoami(credential.run, admin)
     if state != 'ok':
         raise CredentialError('The bootstrap kubeconfig does not authenticate (' + state + ': ' + str(username) + '). Log '
@@ -808,31 +883,50 @@ def revoke(credential, admin_kubeconfig=None, local_only=False):
 
 # --- the one-time administrator login ------------------------------------------------
 
+def _password_line(data, where):
+    """The first line of data (bytes), as text. Every refusal is a fixed
+    message: no byte of the input ever reaches an error."""
+    line = data.split(b'\n', 1)[0]
+    if line.endswith(b'\r'):
+        line = line[:-1]
+    if len(line) > MAX_PASSWORD_BYTES:
+        raise ValueError('The password on %s is longer than %d bytes' % (where, MAX_PASSWORD_BYTES))
+    try:
+        return line.decode('utf-8', 'strict')
+    except UnicodeError:
+        raise ValueError('The password on %s is not valid UTF-8' % where) from None
+
+
 def read_password(use_stdin=False, fd=None, stdin=None, prompt=getpass.getpass):
     """The bootstrap password from a file descriptor or stdin (a terminal:
-    without echo). Never from argv; never stored."""
+    without echo). Never from argv; never stored. Read as bytes (a line and
+    its CRLF fit in MAX_PASSWORD_BYTES + 2), decoded here."""
     if fd is not None:
         if fd in (0, 1, 2):
             raise ValueError('--password-fd takes a descriptor other than 0, 1 or 2 (use --password-stdin for stdin)')
         try:
             with os.fdopen(fd, 'rb', closefd=True) as source:
-                data = source.read(MAX_PASSWORD_BYTES + 1)
+                data = source.read(MAX_PASSWORD_BYTES + 2)
         except OSError:
             raise ValueError('Cannot read the password from descriptor %d' % fd) from None
-        if len(data) > MAX_PASSWORD_BYTES:
-            raise ValueError('The password on descriptor %d is longer than %d bytes' % (fd, MAX_PASSWORD_BYTES))
-        text = data.decode('utf-8', 'strict').split('\n', 1)[0]
+        text = _password_line(data, 'descriptor %d' % fd)
     elif use_stdin:
         stdin = stdin or sys.stdin
         if stdin.isatty():
-            text = prompt('Password: ')
+            try:
+                data = prompt('Password: ').encode('utf-8', 'strict')
+            except UnicodeError:
+                raise ValueError('The password on stdin is not valid UTF-8') from None
+        elif getattr(stdin, 'buffer', None) is not None:
+            data = stdin.buffer.readline(MAX_PASSWORD_BYTES + 2)
         else:
-            text = stdin.readline(MAX_PASSWORD_BYTES + 1)
-            if len(text) > MAX_PASSWORD_BYTES:
-                raise ValueError('The password on stdin is longer than %d bytes' % MAX_PASSWORD_BYTES)
+            try:
+                data = stdin.readline(MAX_PASSWORD_BYTES + 2).encode('utf-8', 'strict')
+            except UnicodeError:
+                raise ValueError('The password on stdin is not valid UTF-8') from None
+        text = _password_line(data, 'stdin')
     else:
         raise ValueError('--admin-user needs --password-stdin or --password-fd N (never a password argument)')
-    text = text.rstrip('\r\n')
     if not text:
         raise ValueError('No password was given')
     return text
@@ -922,25 +1016,30 @@ def oauth_login(stanza, username, password, request=None, ca_file=None):
     fragment = urllib.parse.parse_qs(urllib.parse.urlsplit(location).fragment)
     token = (fragment.get('access_token') or [''])[0]
     if not _OAUTH_TOKEN.fullmatch(token) and not _TOKEN.fullmatch(token):
-        raise ValueError('The OAuth server returned no access token (HTTP %d)' % status_)
+        if token:
+            # Something that may be a token after all: revoke it, never keep it.
+            oauth_logout(stanza, token, request)
+        raise ValueError('The OAuth server returned no usable access token (HTTP %d)' % status_)
     return token
 
 
 def oauth_token_name(token):
-    """The OAuthAccessToken object name of a sha256~ token."""
+    """The OAuthAccessToken object name of a sha256~ token (a hash: the
+    token itself never goes into a URL)."""
     secret = token[len('sha256~'):] if token.startswith('sha256~') else token
-    return 'sha256~' + base64.urlsafe_b64encode(hashlib.sha256(secret.encode('ascii')).digest()).decode('ascii').rstrip('=')
+    return 'sha256~' + base64.urlsafe_b64encode(hashlib.sha256(secret.encode('utf-8', 'replace')).digest()).decode(
+        'ascii').rstrip('=')
 
 
 def oauth_logout(stanza, token, request=None):
     """Delete the OAuth access token (what oc logout does); best effort."""
     request = request or https_request
-    url = (stanza['server'].rstrip('/') + '/apis/oauth.openshift.io/v1/useroauthaccesstokens/'
-           + urllib.parse.quote(oauth_token_name(token), safe='~'))
     try:
+        url = (stanza['server'].rstrip('/') + '/apis/oauth.openshift.io/v1/useroauthaccesstokens/'
+               + urllib.parse.quote(oauth_token_name(token), safe='~'))
         status_, _, _ = request('DELETE', url, {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'},
                                 lambda: _api_context(stanza))
-    except (OSError, ValueError, ssl.SSLError):
+    except (OSError, ValueError, ssl.SSLError, http.client.HTTPException):
         return False
     return status_ in (200, 202, 404)
 
@@ -953,9 +1052,11 @@ def administrator_login(run, binary, admin_kubeconfig, context, username, read_s
     read_secret() returns the password, which only oauth_login sees. On exit
     the token is revoked and the directory removed."""
     stanza = installer_identity.cluster_stanza(run, _kubectl(binary, admin_kubeconfig, context))
-    token = oauth_login(stanza, username, read_secret(), request, ca_file)
-    directory = Path(tempfile.mkdtemp(prefix='ai-sdlc-operator-bootstrap-'))
+    check_login_stanza(stanza)
+    token = directory = None
     try:
+        token = oauth_login(stanza, username, read_secret(), request, ca_file)
+        directory = Path(tempfile.mkdtemp(prefix='ai-sdlc-operator-bootstrap-'))
         directory.chmod(0o700)
         token_file = directory / 'token'
         write_private(token_file, token + '\n')
@@ -965,9 +1066,10 @@ def administrator_login(run, binary, admin_kubeconfig, context, username, read_s
         write_private(kubeconfig, json.dumps(document, indent=2) + '\n')
         yield kubeconfig
     finally:
-        revoked = oauth_logout(stanza, token, request)
+        revoked = token is None or oauth_logout(stanza, token, request)
         token = None
-        shutil.rmtree(directory, ignore_errors=True)
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
         if not revoked:
             print('WARNING: could not revoke the one-time administrator OAuth token; it expires on its own (about 24 h) '
                   'or an administrator deletes it with oc delete oauthaccesstoken', file=sys.stderr, flush=True)

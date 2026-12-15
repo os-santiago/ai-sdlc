@@ -26,7 +26,10 @@ its private kubeconfig and renews its bounded token by itself, so an expired
 `oc login` token no longer stops `up`, `status` or `down`. This is part of
 the install requirements: see
 [OpenShift operator credential](openshift-operator-credential.md) for what
-to provide, the process, rotation, revocation and troubleshooting.
+to provide, the process, rotation, revocation and troubleshooting. The
+example opts in, so **up creates a standing cluster-admin ServiceAccount**
+(`ai-sdlc-operator`) whose renewable token lives on the workstation. Remove
+the `operatorCredential` block to keep a personal login instead.
 
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it

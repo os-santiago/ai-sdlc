@@ -44,6 +44,13 @@ the token's lifetime), or to remove it.
 }
 ```
 
+**This creates a standing cluster-admin ServiceAccount** in the cluster, and
+its renewable token on the workstation. `examples/openshift-beta.json` opts
+in with exactly this block, because the beta's maintainers asked for an
+installation that never needs a login again. Remove the block to keep the
+previous posture: a personal administrator login for every command, and no
+standing identity.
+
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `kubeconfig` | `~/.config/ai-sdlc/operator/<cluster>/kubeconfig` | Where the operator kubeconfig is written. Its token file and metadata sit beside it. The bootstrap records the path here. A relative path is resolved against the configuration file's directory. |
@@ -140,7 +147,15 @@ Before acting, every command does one of four things:
 
 When renewal fails for a reason that leaves the current token valid (the
 cluster is unreachable, or the token Role was removed), the command prints
-a warning and goes on, as long as at least 15 minutes of the token are left.
+a warning and goes on, as long as at least 6 hours of the token are left
+(half the lifetime for tokens under 12 hours). Six hours covers a long `up`,
+which can wait an hour for Kata alone; the operator token is not renewed
+during a run. `credentials refresh` exits 1 on such a failure, so the timer's
+unit reports it.
+
+`status` and `down --plan` are read-only here too: they never renew or write
+a file. They report a due renewal (`renewalDue`), and they still stop on an
+expired or rejected token.
 
 ### Files
 
@@ -155,12 +170,16 @@ a warning and goes on, as long as at least 15 minutes of the token are left.
 Every write goes to a temporary 0600 file that is renamed over the target,
 so kubectl, Helm or a concurrent command never read a partial file. A
 command refuses the credential when one of the files is readable by other
-users, is a symbolic link or belongs to another user. The kubeconfig keeps
+users, is a symbolic link or belongs to another user, and when the directory
+is not a plain 0700 directory of the same user (a renewal tightens a looser
+mode; `status` only refuses it). The kubeconfig keeps
 the configured context's name, so the installer's ownership record and the
 production role, which name that context, keep working. kubectl and Helm
 reread a `tokenFile`, so a renewal during a long `up` reaches them at once.
-While a command runs, the installer's state copy of the kubeconfig names this
-token file.
+After `up` runs with the credential, the installer's state copy of the
+kubeconfig names this token file (`./install.sh console` and the production
+role use it). `credentials revoke` restores that copy to the configured
+kubeconfig.
 
 ## Install process
 
@@ -189,8 +208,12 @@ challenging OAuth client, the same one `oc login` uses. The password is sent
 only over TLS that verifies the API server against the kubeconfig's CA and
 the OAuth Route against the system roots, the kubeconfig's CA and
 `--oauth-ca-file FILE`. A kubeconfig with `insecure-skip-tls-verify`,
-`proxy-url` or `tls-server-name` is refused: use `oc login` and the first
-form instead. The OAuth token lives in a private temporary directory
+`proxy-url` or `tls-server-name` is refused for the login: use `oc login`
+and the first form instead. Whatever the login, a configured kubeconfig with
+`insecure-skip-tls-verify` is refused, because the operator kubeconfig would
+keep it forever. `proxy-url` and `tls-server-name` are copied into the
+operator kubeconfig: kubectl still verifies the server certificate through
+the proxy and against that name. The OAuth token lives in a private temporary directory
 (0700/0600), and the bootstrap deletes it (as `oc logout` does) before it
 returns.
 
@@ -220,12 +243,14 @@ credential.
 ./install.sh openshift status  --config ocp.json   # includes operatorCredential: expiry, renewal, API answer
 ./install.sh openshift down    --config ocp.json
 ./install.sh openshift credentials status  --config ocp.json   # exit 1 when expired or rejected
-./install.sh openshift credentials refresh --config ocp.json   # renew now
+./install.sh openshift credentials refresh --config ocp.json   # renew now; exit 1 when the renewal failed
 ```
 
 Each command prints `{"operatorCredential": ...}` on stderr: whether it
 renewed and when the token expires. It never prints the token. `up --plan`
-names the operator identity under `identities.admin`. Until the bootstrap
+names the operator identity under `identities.admin`. A password, or a
+password fragment, never appears in an error: input that is not valid UTF-8
+or too long is refused with a fixed message. Until the bootstrap
 runs, commands other than `up` say so and use the configured kubeconfig.
 
 ### Optional renewal timer
