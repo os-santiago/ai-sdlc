@@ -363,6 +363,9 @@ def _workflow_jobs(root):
 def _significant(lines):
     """(indent, text) of the non-blank, non-comment lines."""
     for line in lines:
+        # Trailing whitespace is dropped here, so the line patterns need no
+        # trailing \s* after a lazy group (quadratic on long blank runs).
+        line = line.rstrip()
         if line.strip() and not line.lstrip().startswith('#'):
             yield len(line) - len(line.lstrip(' ')), line
 
@@ -390,6 +393,13 @@ def _job_blocks(text):
     return blocks
 
 
+def _uncomment(value):
+    """value without a trailing ` # comment`, stripped. One linear search:
+    a `\\s+#` substitution is quadratic on a long run of blanks."""
+    match = re.search(r'(?:^|(?<=\s))#', value)
+    return (value[:match.start()] if match else value).strip()
+
+
 def _escaped(value):
     """Whether a quoted YAML scalar uses an escape this scan does not decode
     (a backslash in double quotes, a doubled quote in single quotes)."""
@@ -403,7 +413,7 @@ def _scalar(value):
     if value[:1] in ('"', "'"):
         end = value.find(value[0], 1)
         return value[1:end] if end > 0 else value[1:]
-    return re.sub(r'\s+#.*$', '', value).strip()
+    return _uncomment(value)
 
 
 def _level(block):
@@ -440,7 +450,7 @@ def _matrix_value(raw):
     """The check text of one matrix value, or None when GitHub may render it
     differently (a number other than a plain integer, a boolean or null, a
     mapping or a sequence, a quoted value with a comma)."""
-    raw = re.sub(r'\s+#.*$', '', raw.strip()).strip()
+    raw = _uncomment(raw)
     if not raw or raw[0] in '{[&*!|>' or '${{' in raw:
         return None
     if raw[0] in ('"', "'"):
@@ -455,12 +465,29 @@ def _matrix_value(raw):
 
 
 def _inline_list(value):
-    """The items of a one-line [a, b] list, or None when a quoted item would
-    make a comma split wrong."""
-    inner = value[1:-1]
-    if re.search(r'"[^"]*,[^"]*"|\'[^\']*,[^\']*\'', inner) or '[' in inner or '{' in inner:
+    """The raw items of a one-line [a, b] list, split at commas outside
+    quotes, or None when the list nests, a quote is unbalanced, or a quoted
+    item contains a comma (GitHub's value and the scan's could differ)."""
+    items, current, quote = [], [], None
+    for c in value[1:-1]:
+        if quote:
+            if c == ',':
+                return None
+            if c == quote:
+                quote = None
+        elif c in ('"', "'") and not ''.join(current).strip():
+            quote = c
+        elif c in '[]{}':
+            return None
+        elif c == ',':
+            items.append(''.join(current))
+            current = []
+            continue
+        current.append(c)
+    if quote:
         return None
-    return [v for v in inner.split(',') if v.strip()]
+    items.append(''.join(current))
+    return [v for v in items if v.strip()]
 
 
 def _matrix(block):
@@ -480,10 +507,10 @@ def _matrix(block):
     axes, current = [], None
     for indent, line in lines:
         if indent == axis_indent:
-            match = re.fullmatch(r'\s*([A-Za-z0-9_-]+):\s*(.*?)\s*', line)
+            match = re.fullmatch(r'\s*([A-Za-z0-9_-]+):\s*(.*)', line)
             if not match or match.group(1) in ('include', 'exclude') or '${{' in line:
                 return None, 'a matrix with include/exclude or a computed value'
-            value = re.sub(r'\s+#.*$', '', match.group(2))
+            value = _uncomment(match.group(2))
             if value.startswith('['):
                 items = _inline_list(value) if value.endswith(']') else None
                 values = [_matrix_value(v) for v in items or []]
@@ -521,7 +548,7 @@ def _job(job_id, block):
     for indent, line in _significant(block):
         if indent != level:
             continue
-        match = re.fullmatch(r'\s*name:\s*(.+?)\s*', line)
+        match = re.fullmatch(r'\s*name:\s*(.+)', line)
         if match and name is None:
             name = _scalar(match.group(1)) or None
             if _escaped(match.group(1)):
@@ -567,7 +594,7 @@ def _job(job_id, block):
     runs, versions = [], {}
     lines = list(_significant(block))
     for index, (indent, line) in enumerate(lines):
-        match = re.fullmatch(r'(\s*(?:-\s+)?)run:\s*(.*?)\s*', line)
+        match = re.fullmatch(r'(\s*(?:-\s+)?)run:\s*(.*)', line)
         if match:
             value = match.group(2)
             key_indent = len(match.group(1))
@@ -578,7 +605,7 @@ def _job(job_id, block):
                     runs.append(item.strip())
             elif value:
                 runs.append(_scalar(value))
-        match = re.fullmatch(r'\s*(java|node|go|python)-version:\s*(.+?)\s*', line)
+        match = re.fullmatch(r'\s*(java|node|go|python)-version:\s*(.+)', line)
         if match and match.group(1) not in versions:
             value = match.group(2)
             axis = re.fullmatch(r'["\']?\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}["\']?', value)
@@ -616,7 +643,7 @@ def _runs_on_pull_requests(text):
 def _branch_list(value, following):
     """Branch patterns of an inline [a, b] or scalar value, or of the block
     list in following."""
-    value = re.sub(r'\s+#.*$', '', value).strip()
+    value = _uncomment(value)
     if value.startswith('['):
         return [_scalar(v) for v in value.strip('[]').split(',') if v.strip()]
     if value:
@@ -673,6 +700,9 @@ def _main_selected(branches, ignored):
         # Patterns apply in order; a later !pattern excludes again.
         admitted = False
         for pattern in branches:
+            if pattern.startswith('!') and '**/' in pattern:
+                # Exclusions fail closed where the translation is least sure.
+                return None
             hit = matches(pattern[1:] if pattern.startswith('!') else pattern)
             if hit is None:
                 return None
@@ -683,7 +713,7 @@ def _main_selected(branches, ignored):
         if not admitted:
             return False
     for pattern in ignored or []:
-        hit = matches(pattern)
+        hit = None if '**/' in pattern else matches(pattern)
         if hit is None:
             return None
         if hit:
@@ -706,7 +736,8 @@ class _Trigger:
 
     def flow(self, body):
         """Read a one-line {key: value, ...} trigger body."""
-        if re.search(r'\{|\}', body):
+        if re.search(r'[{}]|["\'][\w-]+["\']\s*:|:\s*[&*]', body):
+            # Nested mappings, quoted keys, anchors or aliases.
             self.unreadable = True
             return
         if re.search(r'\bpaths(-ignore)?\s*:', body):
@@ -757,7 +788,7 @@ def _pull_request_trigger(text):
     if block:
         # The `on:` line itself: a list or a scalar names events only; a
         # one-line mapping may carry the filters.
-        head = re.sub(r'\s+#.*$', '', block[0].split(':', 1)[1]).strip()
+        head = _uncomment(block[0].split(':', 1)[1])
         if head.startswith('{'):
             pr = re.search(r'\bpull_request(_target)?\s*:\s*(\{[^{}]*\}|[^,{}]*)', head)
             rest = head[pr.end():].lstrip() if pr else ''
@@ -771,23 +802,36 @@ def _pull_request_trigger(text):
     trigger = None
     lines = list(_significant(block[1:]))
     for index, (indent, line) in enumerate(lines):
-        flow = re.fullmatch(r'\s*(pull_request|pull_request_target):\s*\{(.*)\}\s*(#.*)?', line)
-        if flow:
-            trigger_state.flow(flow.group(2))
+        if trigger is not None and indent <= trigger:
+            trigger = None
+        key = re.fullmatch(r'\s*(["\']?)(pull_request|pull_request_target)\1\s*:(.*)', line)
+        if key:
+            value = _uncomment(key.group(3))
+            if key.group(1):
+                trigger_state.unreadable = True
+            elif not value:
+                trigger = indent
+            elif value.startswith('{') and value.endswith('}'):
+                trigger_state.flow(value[1:-1])
+            elif value not in ('null', '~'):
+                # An anchor, an alias or any other value this scan does not read.
+                trigger_state.unreadable = True
             continue
-        if re.fullmatch(r'\s*(pull_request|pull_request_target):\s*(#.*)?', line):
-            trigger = indent
+        if trigger is None:
             continue
-        if trigger is not None:
-            if indent <= trigger:
-                trigger = None
+        if re.match(r'\s*["\']', line):
+            # A quoted key ("branches": ...) may be a filter the scan would miss.
+            trigger_state.unreadable = True
+            continue
+        if re.match(r'\s*paths(-ignore)?:', line):
+            trigger_state.paths = True
+        match = re.fullmatch(r'\s*(branches(?:-ignore)?|types):\s*(.*)', line)
+        if match:
+            if match.group(2).startswith(('&', '*')):
+                trigger_state.unreadable = True
                 continue
-            if re.match(r'\s*paths(-ignore)?:', line):
-                trigger_state.paths = True
-            match = re.fullmatch(r'\s*(branches(?:-ignore)?|types):\s*(.*?)\s*', line)
-            if match:
-                following = [] if match.group(2) else list(_take_deeper(lines[index + 1:], indent))
-                trigger_state.set(match.group(1), _branch_list(match.group(2), following))
+            following = [] if match.group(2) else list(_take_deeper(lines[index + 1:], indent))
+            trigger_state.set(match.group(1), _branch_list(match.group(2), following))
     return runs, trigger_state.why() if runs else None
 
 
@@ -809,23 +853,38 @@ def _compose_images(root):
 # repository's test phase or script (3 surely, 2 likely). A step that skips
 # the tests (-DskipTests, -x test), installs a test tool, or runs a narrower
 # script (test:e2e) scores 0.
-# A Maven or Gradle goal or task word: not part of a longer word such as
-# test-compile, -Dtest=... or test:e2e.
-_GOAL = r'(?<![\w.=-])(%s)(?![\w:.=-])'
-_SKIPS_TESTS = re.compile(r'-D(skipTests|maven\.test\.skip|skipUTs)(=true)?(?![=\w.])|(^|\s)-x\s+[\w:]*test\b'
-                          r'|--exclude-task[ =][\w:]*test\b|\b(pip3?|uv\s+pip|poetry|pipx)\s+(install|add)\b'
+_SKIPS_TESTS = re.compile(r'-D(skipTests|maven\.test\.skip|skipUTs)(=true)?(?![=\w.])|(^|\s)-x\s+\S*test\b'
+                          r'|--exclude-task[ =]\S*test\b|\b(pip3?|uv\s+pip|poetry|pipx)\s+(install|add)\b'
                           r'|\bpython3?\s+-m\s+pip\b|\b(npm|pnpm|yarn)\s+(i|ci|install|add)(?![\w-])')
+# Maven and Gradle steps are read as words: the tool, then its goals or
+# tasks (a Gradle task may carry its project path, :app:test). Whole words
+# only, so test-compile, -Dtest=... and testClasses are not the test phase.
+_BUILD_TOOLS = {
+    'maven': (('mvn', 'mvnw'), [(3, {'verify', 'test'}), (2, {'install', 'package'})]),
+    'gradle': (('gradle', 'gradlew'), [(3, {'test', 'check'}), (2, {'build'})]),
+}
 _TEST_STEP = {
-    'maven': [(3, r'\bmvnw?\b.*' + _GOAL % 'verify|test'), (2, r'\bmvnw?\b.*' + _GOAL % 'install|package')],
-    # A Gradle task may carry its project path (:app:test).
-    'gradle': [(3, r'\bgradlew?\b.*(?<![\w.=-])(?:[\w-]*:)*(test|check)(?![\w:.=-])'),
-               (2, r'\bgradlew?\b.*' + _GOAL % 'build')],
     'go': [(3, r'\bgo\s+test\b')],
     'node': [(3, r'\b(npm|pnpm|yarn)\s+(run\s+)?test(?![\w:-])|\bnpm\s+(t|it|cit|install-test|install-ci-test)(?![\w-])'),
              (2, r'\b(npm|pnpm|yarn)\s+(run\s+)?test:(unit|ci|coverage|run|all|node)(?![\w:-])'
                  r'|^\s*(npx\s+)?(vitest|jest|mocha)\b(?!\s+(bench|--ui|--watch))')],
     'python': [(3, r'\b(pytest|py\.test)\b|\bpython3?\s+-m\s+(pytest|unittest)\b|\b(tox|nox)\b')],
 }
+# Scoring bounds: the commands of one job and the text of each command read.
+MAX_SCORED_COMMANDS = 256
+MAX_SCORED_TEXT = 4096
+
+
+def _build_tool_score(ecosystem, command):
+    tools, goals = _BUILD_TOOLS[ecosystem]
+    words = command.split()
+    for index, word in enumerate(words):
+        if word.rsplit('/', 1)[-1] in tools:
+            later = {w.rsplit(':', 1)[-1] for w in words[index + 1:]}
+            return max((score for score, names in goals if later & names), default=0)
+    return 0
+
+
 # The runtime of the pinned images, to compare with the CI toolchain.
 IMAGE_RUNTIME = {'maven': ('java', 'JDK 25 (Maven 3.9)'), 'gradle': ('java', 'JDK 25'), 'node': ('node', 'Node.js 24')}
 
@@ -834,12 +893,15 @@ def _test_score(job, ecosystem):
     """How surely a job runs the ecosystem's tests: the best score of its
     steps (see _TEST_STEP), 0 when none does."""
     best = 0
-    for run in job.get('commands', job['runs']):
+    for run in job.get('commands', job['runs'])[:MAX_SCORED_COMMANDS]:
         # Each command of a step on its own: `npm ci && npm test` runs the
-        # tests, `mvn -DskipTests package && docker build .` does not.
-        for command in re.split(r'&&|\|\||;', run):
+        # tests, `mvn -DskipTests package && docker build .` does not. Each
+        # step is read up to MAX_SCORED_TEXT characters.
+        for command in re.split(r'&&|\|\||;', run[:MAX_SCORED_TEXT]):
             if _SKIPS_TESTS.search(command):
                 continue
+            if ecosystem in _BUILD_TOOLS:
+                best = max(best, _build_tool_score(ecosystem, command))
             for score, pattern in _TEST_STEP.get(ecosystem, []):
                 if score > best and re.search(pattern, command):
                     best = score
@@ -945,7 +1007,7 @@ def _yaml_paths(document):
     give spring.datasource.url). Lists and flow collections are skipped."""
     stack, pairs = [], []
     for indent, line in _significant(document.splitlines()):
-        match = re.fullmatch(r'([ ]*)([A-Za-z0-9_.\-]+)[ \t]*:(?:[ \t]+(.*?))?[ \t]*', line)
+        match = re.fullmatch(r'([ ]*)([A-Za-z0-9_.\-]+)[ \t]*:(?:[ \t]+(.*))?', line)
         if not match:
             continue
         while stack and stack[-1][0] >= indent:

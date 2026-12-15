@@ -146,8 +146,11 @@ the repository as untrusted code: run its build only in containers.
      ```
 
      `./fill/source` is a copy of the tree (the fill builds in it), owned
-     by uid 65532 like `./cache` and `./home`; `MODULE` is the module
-     directory (`.` for the root) and `IMAGE` is `verification.image`;
+     by uid 65532 like `./cache` and `./home` (under rootless podman that
+     uid is in your user namespace: run
+     `podman unshare chown -R 65532:65532 fill cache home`, not a plain
+     `chown`); `MODULE` is the module directory (`.` for the root) and
+     `IMAGE` is `verification.image`;
    - npm: `npm ci --ignore-scripts --cache /cache` in a copy of the tree.
 2. **Run the command offline** in a pod with `--network none`, the manifest's
    services as containers of the same pod, and the test container as uid

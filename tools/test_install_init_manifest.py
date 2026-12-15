@@ -747,6 +747,57 @@ class CiParityTests(unittest.TestCase):
             manifest, notes = self.propose(files)
             self.assertTrue(any('could not be inspected' in n for n in notes))
 
+    def test_hostile_workflow_lines_are_scanned_in_linear_time(self):
+        """Re-audit: one long run: line (repeated tool names, or a long run of
+        blanks) must not make the scan quadratic."""
+        import time
+        for ecosystem, files in (('maven', {'pom.xml': pom('b'), 'src/test/java/T.java': ''}),
+                                 ('gradle', {'settings.gradle': '', 'gradlew': '', 'src/test/java/T.java': ''})):
+            for line in ('      - run: ' + 'mvn ' * 64000, '      - run: ' + './gradlew a:' * 20000,
+                         '      - run: ./gradlew ' + 'a:' * 120000, '      - run: x' + ' ' * 250000 + 'y',
+                         '    name: a' + ' ' * 250000 + 'b'):
+                with self.subTest(ecosystem=ecosystem, line=line[:24]):
+                    workflow = 'on: [pull_request]\njobs:\n  t:\n' + (line + '\n    steps:\n      - run: true\n'
+                                                                       if 'name:' in line else '    steps:\n' + line + '\n')
+                    started = time.monotonic()
+                    self.propose(dict(files, **{'.github/workflows/ci.yml': workflow}), ecosystem=ecosystem)
+                    self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_inline_matrix_lists_split_outside_quotes(self):
+        head = 'on: [pull_request]\njobs:\n  t:\n    strategy:\n      matrix:\n        v: '
+        for value, contexts in (("['17','21']", ['t (17)', 't (21)']),
+                                ('["3.11", "3.12"]', ['t (3.11)', 't (3.12)']),
+                                ("['17', 21, \"x y\"]", ['t (17)', 't (21)', 't (x y)'])):
+            with self.subTest(value=value):
+                [job] = self.jobs(head + value + '\n')
+                self.assertEqual((job['contexts'], job['matrix']), (contexts, 'expanded'))
+        for value in ("['a,b', 'c']", '["a", "b]', "[a, [b]]"):
+            with self.subTest(value=value):
+                [job] = self.jobs(head + value + '\n')
+                self.assertEqual(job['matrix'], 'unresolved')
+
+    def test_unrecognized_trigger_forms_fail_closed(self):
+        def filtered(on):
+            [job] = self.jobs(on + 'jobs:\n  t:\n    steps:\n      - run: go test\n')
+            return job['filtered']
+        unreadable = 'a pull_request trigger this scan cannot read'
+        for on in ('on:\n  pull_request:\n    "branches": [develop]\n',
+                   "on:\n  pull_request:\n    'paths': [docs/**]\n",
+                   "on:\n  pull_request: {'paths': [docs/**]}\n",
+                   'on:\n  pull_request: &pr\n    branches: [develop]\n',
+                   'on:\n  pull_request: &x {branches: [develop]}\n',
+                   'on:\n  pull_request:\n    branches: *release\n',
+                   'on:\n  "pull_request":\n    branches: [develop]\n'):
+            with self.subTest(on=on):
+                self.assertEqual(filtered(on), unreadable)
+        # A sibling trigger after a pull_request block is still read.
+        self.assertEqual(filtered('on:\n  pull_request:\n    branches: [main]\n  pull_request_target:\n'
+                                  '    paths: [a]\n'), 'a paths filter')
+        cannot = 'a branches filter this scan cannot evaluate'
+        self.assertEqual(filtered("on:\n  pull_request:\n    branches-ignore: ['**/main']\n"), cannot)
+        self.assertEqual(filtered("on:\n  pull_request:\n    branches: ['**', '!**/wip']\n"), cannot)
+        self.assertIsNone(filtered("on:\n  pull_request:\n    branches: ['**']\n"))
+
     def test_spring_postgres_only_in_a_profile_gets_no_service(self):
         manifest, notes = GoldenProposalTests().propose('spring-petclinic')
         v = manifest['verification']
