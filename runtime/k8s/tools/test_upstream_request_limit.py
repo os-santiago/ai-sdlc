@@ -231,6 +231,29 @@ class UpstreamSizeRefusalTests(LimitCase):
         self.assertEqual((result.size_retries, result.request_bytes), (1, LimitedUpstream.sizes[1]))
         self.assertGreater(result.tool_results_compacted, 0)
 
+    def test_a_size_retry_counts_each_compacted_result_once(self):
+        """The second fit sees the first fit's markers; a shorter limit makes
+        each marker a byte shorter, yet a marker is never compacted or
+        counted again: the count is the markers in the body sent."""
+        LimitedUpstream.script = [413]
+        result = self.openai(100000).complete(conversation(18, 6000, text="x"))
+        self.assertEqual(len(LimitedUpstream.sizes), 2)
+        sent = [m["content"] for m in LimitedUpstream.bodies[-1]["messages"] if m["role"] == "tool"]
+        markers = sum(c.startswith("[ai-sdlc: this earlier tool result") for c in sent)
+        self.assertGreater(markers, 0)
+        self.assertEqual((result.tool_results_compacted, result.size_retries), (markers, 1))
+        # The first fit's markers name the first limit: they were kept, not redone.
+        self.assertTrue(any("under 100000 bytes" in c for c in sent))
+
+    def test_a_retry_body_that_cannot_fit_spends_no_size_retry(self):
+        """After a 413, a second body that cannot fit (the newest result stays
+        verbatim) is refused without a second post, and no retry is counted."""
+        LimitedUpstream.script = [413]
+        with self.assertRaises(wrapper.UpstreamRequestTooLarge) as refused:
+            self.openai().complete(conversation(1, 60000, text="x"))
+        self.assertEqual(len(LimitedUpstream.sizes), 1)
+        self.assertEqual(refused.exception.size_retries, 0)
+
     def test_a_second_size_refusal_fails_as_upstream_request_too_large(self):
         LimitedUpstream.limit = 4 * 1024
         with self.assertRaises(wrapper.UpstreamRequestTooLarge) as refused:

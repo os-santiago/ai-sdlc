@@ -740,8 +740,10 @@ class _Call:
         self.request_bytes = None
         self.compacted = 0
         self.size_retries = 0
-        # The payload whose compaction ``compacted`` counts.
+        # The payload whose compaction ``compacted`` counts, and the ids of
+        # its tool result holders compacted so far.
         self.fitted = None
+        self.compacted_holders = set()
 
 
 class RewriteGuard:
@@ -1271,7 +1273,7 @@ def compacted_tool_result(size, limit):
             "Call the tool again, for a smaller part, if you still need it.]" % (size, limit))
 
 
-def fit_payload(payload, results, limit):
+def fit_payload(payload, results, limit, done=None):
     """The encoded ``payload`` in at most ``limit`` bytes, and how many tool
     results it compacted. ``results`` lists the ``(holder, key)`` of each tool
     result's text, oldest first; the caller owns those holders (they are
@@ -1284,7 +1286,11 @@ def fit_payload(payload, results, limit):
     to keep its own bound, the gateway never compacts the newest. Deterministic:
     the same payload and limit always give the same bytes. A body that does
     not fit even then is refused (``UpstreamRequestTooLarge``) and nothing is
-    sent; the broker then salvages the generation."""
+    sent; the broker then salvages the generation. ``done`` (a set of holder
+    ids, updated in place) names results already compacted for this payload:
+    they are never compacted or counted again, so a second fit of the same
+    payload counts only the results it newly compacts."""
+    done = set() if done is None else done
     raw = encode_payload(payload)
     if len(raw) <= limit:
         return raw, 0
@@ -1293,13 +1299,14 @@ def fit_payload(payload, results, limit):
         if size <= limit:
             break
         content = holder.get(key)
-        if not isinstance(content, str):
+        if id(holder) in done or not isinstance(content, str):
             continue
         marker = compacted_tool_result(len(content.encode()), limit)
         saved = encoded_size(content) - encoded_size(marker)
         if saved <= 0:
             continue
         holder[key] = marker
+        done.add(id(holder))
         size -= saved
         compacted += 1
     if compacted:
@@ -1651,30 +1658,33 @@ class Adapter:
         ``SIZE_RETRY_MIN_SECONDS`` remain; the retry ends at the same
         deadline. A body that cannot fit is refused before anything is sent."""
         deadline = time.monotonic() + seconds
-        # A payload sent again (a degenerate retry) already carries its
-        # earlier compaction: keep that count, since it fits without more.
-        base = call.compacted if call.fitted is payload else 0
-        call.fitted = payload
-        raw, compacted = self._fit(payload, results, self.upstream_limit, call)
-        compacted += base
-        call.request_bytes, call.compacted = len(raw), compacted
+        # The results compacted in this payload, each counted once: a payload
+        # sent again (a degenerate retry) or fitted again (a size retry)
+        # keeps them; a new payload starts over.
+        if call.fitted is not payload:
+            call.fitted, call.compacted_holders = payload, set()
+        raw, _ = self._fit(payload, results, self.upstream_limit, call)
+        call.request_bytes, call.compacted = len(raw), len(call.compacted_holders)
         try:
             return post(raw, max(deadline - time.monotonic(), 0.001))
         except UpstreamRequestTooLarge:
             if call.size_retries >= SIZE_RETRIES or deadline - time.monotonic() < SIZE_RETRY_MIN_SECONDS:
                 raise
+            # A second body that cannot fit (the newest result stays
+            # verbatim) is refused without a second post: no retry spent.
+            raw, _ = self._fit(payload, results, int(len(raw) * SIZE_RETRY_FRACTION), call)
+            call.request_bytes, call.compacted = len(raw), len(call.compacted_holders)
             call.size_retries += 1
-            raw, more = self._fit(payload, results, int(len(raw) * SIZE_RETRY_FRACTION), call)
-            call.request_bytes, call.compacted = len(raw), compacted + more
             return post(raw, max(deadline - time.monotonic(), 0.001))
 
     @staticmethod
     def _fit(payload, results, limit, call):
         """``fit_payload``, recording a refused body's size on ``call``."""
         try:
-            return fit_payload(payload, results, limit)
+            return fit_payload(payload, results, limit, call.compacted_holders)
         except UpstreamRequestTooLarge as refused:
             call.request_bytes = getattr(refused, "size", None)
+            call.compacted = len(call.compacted_holders)
             raise
 
     def complete(self, request, seconds=None, probe=False):
