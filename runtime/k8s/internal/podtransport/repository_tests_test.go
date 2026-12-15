@@ -358,6 +358,43 @@ func TestTestsRunRefusesAmbiguousResultsAndFailedPods(t *testing.T) {
 	}
 }
 
+// Issue #1303: a runner that stopped repeating after a killed repetition
+// writes fewer lines; they are accepted only when the last one, and no
+// other, carries the runner's kill mark.
+func TestTestsRunAcceptsFewerLinesOnlyAfterAKill(t *testing.T) {
+	read := func(log string) ([]repositorytests.Run, error) {
+		p, source := testsFixturePod()
+		c := &testsCluster{state: "running", reply: honestReply(p, source), log: log}
+		run := testsServer(t, c)
+		if err := run.Prepare(context.Background(), testsPodUID); err != nil {
+			t.Fatal(err)
+		}
+		c.mu.Lock()
+		c.state = "succeeded"
+		c.mu.Unlock()
+		got, _, err := run.ReadResult(context.Background(), testsPodUID)
+		return got, err
+	}
+	for log, kill := range map[string]string{
+		`{"exitCode":124,"timedOut":true}` + "\n":                           repositorytests.VerificationTimeout,
+		`{"exitCode":137,"outOfMemory":true}` + "\n":                        repositorytests.VerificationOutOfMemory,
+		`{"exitCode":0}` + "\n" + `{"exitCode":124,"timedOut":true}` + "\n": repositorytests.VerificationTimeout,
+	} {
+		if got, err := read(log); err != nil || got[len(got)-1].InfrastructureKill() != kill {
+			t.Fatal("refused", log, err)
+		}
+	}
+	for name, log := range map[string]string{
+		"one line without a kill":   `{"exitCode":124}` + "\n",
+		"kill before the last line": `{"exitCode":124,"timedOut":true}` + "\n" + `{"exitCode":0}` + "\n",
+		"mark on another exit code": `{"exitCode":1,"timedOut":true}` + "\n",
+	} {
+		if _, err := read(log); err == nil {
+			t.Fatal("accepted", name)
+		}
+	}
+}
+
 func TestTestsRunRefusesABadImportAndNeverReadiesIt(t *testing.T) {
 	p, source := testsFixturePod()
 	c := &testsCluster{state: "running", reply: func(command []string) (string, bool) {

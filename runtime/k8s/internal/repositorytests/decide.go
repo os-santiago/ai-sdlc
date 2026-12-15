@@ -46,8 +46,14 @@ const Recipe = "repository-tests/v1"
 // missing-dependency rule (issue #1092): a candidate run killed by a signal
 // (exit code 128 or above, for example 137 after an OOM kill) or whose
 // output capture cut a missing-dependency line no longer qualifies, so it
-// stays "candidate-failed".
-const RulesVersion = "decide/v8"
+// stays "candidate-failed"; v9 adds the infrastructure kill rule (issue
+// #1303, see VerificationTimeout): a baseline, cross or candidate run the
+// runner observed being killed by the verification timeout or the
+// out-of-memory killer stops the verification as an infrastructure outcome
+// instead of deciding on its partial evidence (a repairable
+// "candidate-failed", a "no-failing-test", or a pass checked against a
+// partial baseline report).
+const RulesVersion = "decide/v9"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
@@ -72,11 +78,26 @@ const AlreadySatisfied = project.AlreadySatisfied
 // completes the overlay. See Decide for when it applies.
 const CandidateDependenciesUnavailable = project.CandidateDependenciesUnavailable
 
+// VerificationTimeout and VerificationOutOfMemory are the reasons of a
+// decision that neither passes nor refuses the candidate because a run's
+// evidence is incomplete (issue #1303): the runner observed the baseline,
+// the cross run or a candidate repetition being killed, by the verification
+// timeout (Run.TimedOut) or by the kernel's out-of-memory killer
+// (Run.OutOfMemory). They are infrastructure outcomes, like
+// CandidateDependenciesUnavailable: the verifier stops safely, records no
+// refusal, failure record or repair, and the work can be retried once an
+// operator has raised the manifest's timeoutSeconds or memory, or the
+// cluster's load has eased. See Decide for when they apply.
+const (
+	VerificationTimeout     = project.VerificationTimeout
+	VerificationOutOfMemory = project.VerificationOutOfMemory
+)
+
 // InfrastructureReason reports whether a non-pass decision reason is an
 // infrastructure outcome rather than a refusal of the candidate: the
 // verifier then stops safely without recording a refusal.
 func InfrastructureReason(reason string) bool {
-	return reason == CandidateDependenciesUnavailable
+	return reason == CandidateDependenciesUnavailable || reason == VerificationTimeout || reason == VerificationOutOfMemory
 }
 
 // DependencyMaintenance is the reason of a decision that passed by the
@@ -158,6 +179,38 @@ type Run struct {
 	// repairable candidate failure. Its documentation explains why a forged
 	// line grants no acceptance power.
 	MissingDependencies bool `json:"missingDependencies,omitempty"`
+	// TimedOut is set only on a run the runner itself killed because it
+	// outlived the manifest's timeoutSeconds (its exit code is then 124). A
+	// command that exits 124 on its own (for example through the coreutils
+	// timeout tool) is not timed out. Decide stops such a verification as
+	// VerificationTimeout (issue #1303).
+	TimedOut bool `json:"timedOut,omitempty"`
+	// OutOfMemory is set only on a failed run (non-zero exit code) during
+	// which the kernel's out-of-memory killer killed a process of the tests
+	// container: the oom_kill counter of the container's cgroup
+	// (memory.events, which counts every OOM kill of the cgroup and its
+	// descendants) grew across the run. An exit code alone (137, or 125 for
+	// a command killed by a signal) never sets it, since a repository's test
+	// can exit or be killed that way by itself. A runner that cannot read
+	// the counter before and after the run never sets it, so the run is then
+	// decided as before. Decide stops such a verification as
+	// VerificationOutOfMemory (issue #1303).
+	OutOfMemory bool `json:"outOfMemory,omitempty"`
+}
+
+// InfrastructureKill is the infrastructure decision a run's observed kill
+// leads to: VerificationOutOfMemory when the out-of-memory killer killed a
+// process of a failed run (also when the run then timed out: the kill is the
+// more specific cause), VerificationTimeout when the runner's timeout killed
+// it, otherwise "".
+func (r Run) InfrastructureKill() string {
+	switch {
+	case r.OutOfMemory && r.ExitCode != 0:
+		return VerificationOutOfMemory
+	case r.TimedOut && r.ExitCode == 124:
+		return VerificationTimeout
+	}
+	return ""
 }
 
 // classKey is a 16-hex digest of a slash-separated class path. Names are
@@ -255,6 +308,11 @@ func ParseRun(raw []byte) (Run, error) {
 		return Run{}, ErrResult
 	}
 	if r.MissingDependencies && r.ExitCode == 0 {
+		return Run{}, ErrResult
+	}
+	// Only the runner's timeout kills with 124, and only a failed run had a
+	// process killed for memory that matters.
+	if (r.TimedOut && r.ExitCode != 124) || (r.OutOfMemory && r.ExitCode == 0) {
 		return Run{}, ErrResult
 	}
 	if len(r.Classes) > MaxTests {
@@ -361,12 +419,17 @@ type Summary struct {
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
 // checked in this order:
 //
-//	"incomplete-evidence": the number of candidate runs differs from Repeat;
+//	"incomplete-evidence": the number of candidate runs differs from Repeat,
+//	other than a candidate that stopped repeating after an infrastructure
+//	kill (see below);
 //	"invalid-delta": a changed path is invalid or both added and deleted;
 //	"harness-changed": the candidate changes a test harness file, other than
 //	a dependency version update of a pom.xml (Change.VersionOnly);
 //	"test-deleted": the candidate deletes or renames a test file;
 //	"no-test-change": the candidate changes no test file;
+//	"verification-out-of-memory", then "verification-timeout": the runner
+//	observed a run being killed (the infrastructure kill rule below); an
+//	infrastructure stop, not a refusal;
 //	"uncertain": candidate runs disagree (flaky or nondeterministic);
 //	"candidate-dependencies-unavailable": the candidate runs exit non-zero
 //	only because the offline cache lacks an artifact (the missing-dependency
@@ -508,6 +571,33 @@ type Summary struct {
 // "no-failing-test". The operator's confirmation before the issue is closed
 // stays the final safeguard. The work can be asked for again.
 //
+// The infrastructure kill rule (decide/v9, issue #1303) stops a
+// verification whose baseline, cross run or any candidate repetition the
+// runner observed being killed, whatever else the runs show:
+// "verification-out-of-memory" when any of them has Run.OutOfMemory (the
+// out-of-memory killer killed a process during a failed run), otherwise
+// "verification-timeout" when any of them has Run.TimedOut (the runner's
+// timeout killed it). InfrastructureStop names the first such run. Before
+// decide/v9 a killed candidate run was the repairable "candidate-failed",
+// which spent the work's single repair on feedback about a run that never
+// finished; a killed cross run could be "no-failing-test" or
+// "no-cross-report"; and a killed baseline left a partial report against
+// which regressions were counted, so a candidate could pass. A killed run's
+// evidence is incomplete, so no rule decides on it. The runner stops
+// repeating the candidate after a killed repetition (the verification
+// stops anyway), so such evidence may hold fewer than Repeat candidate
+// runs, the last of them killed.
+//
+// Gaming: the candidate's code runs in the cross and candidate runs and can
+// hang or exhaust memory on purpose. The rule cannot make anything pass:
+// it stops the work, and the candidate is never delivered. A deliberate or
+// genuine hang only trades the candidate's own repair attempt for a safe
+// stop the operator sees, with the run named in the log and its
+// operator-only excerpt. An exit code alone (124 or 137 printed by the
+// repository's own tools) never qualifies: only the runner's observation
+// does. The delta refusals above still apply first, since they do not
+// depend on the runs.
+//
 // Decide applies the default Policy; see DecideWith.
 func Decide(v project.Verification, e Evidence) Decision {
 	return DecideWith(v, e, Policy{})
@@ -547,7 +637,7 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 		TestReport: report, Weak: !report, BaselineFailing: e.Baseline.ExitCode != 0, ChangedTestFiles: []string{},
 		AnalysisCommands: v.AnalysisCommands()}
 	result := func(passed bool, reason string) Decision { return Decision{Passed: passed, Reason: reason, Summary: s} }
-	if len(e.Candidate) == 0 || len(e.Candidate) != v.Repeat || !completeAnalysis(v, e) {
+	if len(e.Candidate) == 0 || (len(e.Candidate) != v.Repeat && !stoppedRepeating(v, e.Candidate)) || !completeAnalysis(v, e) {
 		return result(false, "incomplete-evidence")
 	}
 	// Analysis is counted first so the summary is canonical whatever the
@@ -639,6 +729,11 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	case len(tests) == 0 && !maintenance:
 		return result(false, "no-test-change")
 	}
+	// A killed run decided nothing (the infrastructure kill rule); this is
+	// also the only way past a candidate that stopped repeating.
+	if reason, _, _ := InfrastructureStop(e); reason != "" {
+		return result(false, reason)
+	}
 	first := e.Candidate[0]
 	for _, run := range e.Candidate[1:] {
 		if run.ExitCode != first.ExitCode || !sameTests(run.Tests, first.Tests) || !sameTests(run.Classes, first.Classes) {
@@ -718,6 +813,44 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	}
 	s.FailToPass = 1
 	return pass()
+}
+
+// InfrastructureStop names the infrastructure kill rule's outcome (see
+// Decide) for the evidence: the decision, VerificationOutOfMemory or
+// VerificationTimeout, and the first run (RunBaseline, RunCross or
+// RunCandidate, in that order) with that kill and its 1-based repetition
+// (always 1 outside the candidate). It returns "" when no run was killed.
+// The run and repetition only refine the operator's stop log.
+func InfrastructureStop(e Evidence) (reason, run string, repetition int) {
+	for _, kill := range []string{VerificationOutOfMemory, VerificationTimeout} {
+		if e.Baseline.InfrastructureKill() == kill {
+			return kill, RunBaseline, 1
+		}
+		if e.Cross.InfrastructureKill() == kill {
+			return kill, RunCross, 1
+		}
+		for i, candidate := range e.Candidate {
+			if candidate.InfrastructureKill() == kill {
+				return kill, RunCandidate, i + 1
+			}
+		}
+	}
+	return "", "", 0
+}
+
+// stoppedRepeating reports whether candidate runs fewer than Repeat are a
+// candidate run that stopped repeating after an infrastructure kill: only
+// its last run was killed.
+func stoppedRepeating(v project.Verification, runs []Run) bool {
+	if len(runs) == 0 || len(runs) >= v.Repeat || runs[len(runs)-1].InfrastructureKill() == "" {
+		return false
+	}
+	for _, run := range runs[:len(runs)-1] {
+		if run.InfrastructureKill() != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // alreadySatisfied is the part of the already-satisfied rule the runs decide

@@ -73,6 +73,50 @@ type Runner struct {
 	// run with a report Classes (Run.Classes). Set only for the cross and
 	// candidate runs (Locates).
 	Locate bool
+	// MemoryEvents is the absolute path of the tests container's cgroup v2
+	// memory.events file (MemoryEventsPath in the pod), or "" to observe no
+	// out-of-memory kill. Run reads its oom_kill counter before and after
+	// the command: a failed run during which it grew gets Run.OutOfMemory.
+	// An unreadable counter observes nothing, so the run is decided as
+	// before (issue #1303).
+	MemoryEvents string
+}
+
+// MemoryEventsPath is the cgroup v2 memory.events file of the container's
+// own cgroup, as a container with a private cgroup namespace sees it. Its
+// oom_kill counter counts the processes of the cgroup and its descendants
+// that any out-of-memory killer killed (the cgroup's limit or the whole
+// node's or sandbox VM's memory).
+const MemoryEventsPath = "/sys/fs/cgroup/memory.events"
+
+// maxMemoryEventsBytes bounds the read of memory.events (a handful of short
+// counter lines).
+const maxMemoryEventsBytes = 4096
+
+// oomKills reads the oom_kill counter of a cgroup v2 memory.events file, or
+// reports false when it is unavailable or malformed.
+func oomKills(path string) (uint64, bool) {
+	if path == "" || !filepath.IsAbs(path) {
+		return 0, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxMemoryEventsBytes+1))
+	if err != nil || len(raw) > maxMemoryEventsBytes {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		name, value, ok := strings.Cut(line, " ")
+		if !ok || name != "oom_kill" {
+			continue
+		}
+		n, err := strconv.ParseUint(value, 10, 64)
+		return n, err == nil
+	}
+	return 0, false
 }
 
 var errRunner = errors.New("repository test runner refused its input")
@@ -99,6 +143,8 @@ func RefusalReason(err error) string {
 
 // Run executes the command once. A non-zero exit or a timeout is a result,
 // not an error; only an invalid setup or an unreadable report is an error.
+// A run the timeout killed has Run.TimedOut, and a failed run during which
+// the out-of-memory killer killed a process has Run.OutOfMemory.
 func (r Runner) Run(ctx context.Context) (Run, error) {
 	v := r.Verification
 	var output *outputTail
@@ -110,11 +156,17 @@ func (r Runner) Run(ctx context.Context) (Run, error) {
 	if r.Diagnose || failure != nil {
 		output = &outputTail{failure: failure}
 	}
-	code, found, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second, output)
+	killsBefore, observed := oomKills(r.MemoryEvents)
+	code, found, timedOut, err := r.execute(ctx, v.Command, time.Duration(v.TimeoutSeconds)*time.Second, output)
 	if err != nil {
 		return Run{}, err
 	}
-	result := Run{ExitCode: code}
+	result := Run{ExitCode: code, TimedOut: timedOut}
+	// Read after execute, which (with ReapAll) already killed and waited
+	// for every leftover process, so no kill of this run is still to come.
+	if killsAfter, ok := oomKills(r.MemoryEvents); observed && ok && code != 0 && killsAfter > killsBefore {
+		result.OutOfMemory = true
+	}
 	if code != 0 && r.Diagnose {
 		// Operator-only: see MaxDiagnosticBytes for the trust boundary.
 		result.Diagnostic = output.Diagnostic(SecretLiterals(v.Env))
@@ -163,7 +215,7 @@ func (r Runner) Analyze(ctx context.Context) ([]int, error) {
 	}
 	codes := make([]int, 0, len(a.Commands))
 	for _, command := range a.Commands {
-		code, _, err := r.execute(ctx, command, time.Duration(a.TimeoutSeconds)*time.Second, nil)
+		code, _, _, err := r.execute(ctx, command, time.Duration(a.TimeoutSeconds)*time.Second, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -193,27 +245,29 @@ func (r Runner) searchPath() []string {
 // execute runs one reviewed argv in the workspace with the fixed environment
 // and returns its exit code: 124 for a timeout, 125 when it could not run or
 // was killed by a signal. found is false when a bare program name is not on
-// the reviewed PATH (exit code 125, nothing ran). With output, the command's
-// stdout and stderr go to it (one pipe, read by this process); otherwise to
-// /dev/null.
-func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found bool, err error) {
+// the reviewed PATH (exit code 125, nothing ran). timedOut is set only with
+// 124, when this runner's own timeout killed the command, never for a
+// command that exited 124 by itself. With output, the command's stdout and
+// stderr go to it (one pipe, read by this process); otherwise to /dev/null.
+func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duration, output *outputTail) (code int, found, timedOut bool, err error) {
 	v := r.Verification
 	if len(argv) == 0 || !filepath.IsAbs(r.Workspace) || !filepath.IsAbs(r.Scratch) {
-		return 0, false, refuse(RunnerFailureSetup)
+		return 0, false, false, refuse(RunnerFailureSetup)
 	}
 	dir := r.Workspace
 	if v.WorkingDir != "" {
 		if project.CleanPath(v.WorkingDir) != nil || noSymlinks(r.Workspace, v.WorkingDir) != nil {
-			return 0, false, refuse(RunnerFailureWorkingDir)
+			return 0, false, false, refuse(RunnerFailureWorkingDir)
 		}
 		dir = filepath.Join(r.Workspace, filepath.FromSlash(v.WorkingDir))
 	}
 	program := argv[0]
 	if !strings.Contains(program, "/") {
 		if program = r.lookup(argv[0]); program == "" {
-			return 125, false, nil
+			return 125, false, false, nil
 		}
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, program, argv[1:]...)
@@ -245,10 +299,10 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 	err = cmd.Run()
 	if r.ReapAll && reapAll(5*time.Second) != nil {
 		// Something the repository started survived: its result is untrusted.
-		return 0, true, refuse(RunnerFailureLeftoverProcess)
+		return 0, true, false, refuse(RunnerFailureLeftoverProcess)
 	}
 	if err == nil {
-		return 0, true, nil
+		return 0, true, false, nil
 	}
 	// The process's own status decides, not the output pipe or the clock: a
 	// leftover process that held the pipe past WaitDelay (exec.ErrWaitDelay),
@@ -256,12 +310,14 @@ func (r Runner) execute(ctx context.Context, argv []string, timeout time.Duratio
 	// command that had already exited. A command the timeout killed did not
 	// exit (it was signalled) and is a timeout.
 	if state := cmd.ProcessState; state != nil && state.Exited() && state.ExitCode() >= 0 && state.ExitCode() <= 255 {
-		return state.ExitCode(), true, nil
+		return state.ExitCode(), true, false, nil
 	}
 	if ctx.Err() != nil {
-		return 124, true, nil // timed out
+		// Timed out. Only this runner's own deadline is a timeout of the
+		// command; a cancelled parent (the runner being stopped) is not.
+		return 124, true, errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil, nil
 	}
-	return 125, true, nil // could not run, or killed by a signal
+	return 125, true, false, nil // could not run, or killed by a signal
 }
 
 // noSymlinks reports whether every component of rel under root exists and

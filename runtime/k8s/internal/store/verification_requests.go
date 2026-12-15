@@ -171,13 +171,14 @@ var VerificationDecisions = []string{"incomplete-evidence", "invalid-delta", "ha
 	project.OutOfPublicationScope, project.DeltaTooLarge, project.AlreadySatisfied}
 
 // VerificationInfrastructureDecisions is the closed set of decide reasons an
-// uncertain stop may record (verification_stops.decision, migration 0069,
-// issue #1092): the repository-tests infrastructure outcomes, which stop the
+// uncertain stop may record (verification_stops.decision, migrations 0069
+// and 0074, issues #1092 and #1303): the repository-tests infrastructure
+// outcomes, which stop the
 // verification without refusing the candidate. verificationflow keeps the
 // same set (repositorytests.InfrastructureReason) and a test holds them
 // equal. None of them is ever recorded with a refusal, and no refusal
 // decision is ever recorded with an uncertain stop.
-var VerificationInfrastructureDecisions = []string{project.CandidateDependenciesUnavailable}
+var VerificationInfrastructureDecisions = []string{project.CandidateDependenciesUnavailable, project.VerificationTimeout, project.VerificationOutOfMemory}
 
 // verificationStopDecision reports whether a stop with reason may record
 // decision: none, a refusal's decision on "comparison-failed", or an

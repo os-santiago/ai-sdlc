@@ -417,7 +417,12 @@ func (t *TestsRun) resultWindow() time.Duration {
 // Collect requires a succeeded pod (the runner exits 0 only after it wrote
 // every result) and reads the tests container's bounded log: exactly one
 // result line per repetition, from the same container instance Import
-// observed. It returns the runs and the exact log bytes for the proof.
+// observed. It returns the runs and the exact log bytes for the proof. The
+// one exception is a runner that stopped repeating after a repetition the
+// timeout or the out-of-memory killer killed (issue #1303): fewer lines are
+// accepted only when the last one, and no other, carries that kill
+// (repositorytests.Run.InfrastructureKill), which the decision turns into an
+// infrastructure stop.
 func (t *TestsRun) Collect(ctx context.Context, uid string) ([]repositorytests.Run, []byte, error) {
 	if t == nil || t.tests == "" || !resourceUID.MatchString(uid) {
 		return nil, nil, ErrTransport
@@ -437,16 +442,21 @@ func (t *TestsRun) Collect(ctx context.Context, uid string) ([]repositorytests.R
 	}
 	body, ok := bytes.CutSuffix(raw, []byte("\n"))
 	lines := bytes.Split(body, []byte("\n"))
-	if !ok || len(lines) != t.runs || bytes.ContainsRune(body, '\r') {
+	if !ok || len(lines) > t.runs || bytes.ContainsRune(body, '\r') {
 		return nil, nil, ErrTransport
 	}
 	runs := make([]repositorytests.Run, 0, t.runs)
-	for _, line := range lines {
+	for i, line := range lines {
 		run, err := repositorytests.ParseRun(line)
-		if err != nil {
+		// Only the last line may end the repetitions early, and only by an
+		// infrastructure kill.
+		if err != nil || (run.InfrastructureKill() != "" && i != len(lines)-1) {
 			return nil, nil, ErrTransport
 		}
 		runs = append(runs, run)
+	}
+	if len(runs) != t.runs && runs[len(runs)-1].InfrastructureKill() == "" {
+		return nil, nil, ErrTransport
 	}
 	return runs, append([]byte(nil), raw...), nil
 }

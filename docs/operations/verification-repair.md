@@ -939,7 +939,9 @@ stop without a repair, for example `already-satisfied`.
 To retry:
 
 1. Read the cause in the flow console (`verification-stopped`, cause
-   `candidate-dependencies-unavailable`) and the artifact in the operator-only
+   `candidate-dependencies-unavailable`, or `verification-timeout` and
+   `verification-out-of-memory` for a [killed run](#a-killed-run-is-an-infrastructure-stop))
+   and the artifact in the operator-only
    excerpt that follows the stop line in the verifier log
    (`verification diagnostic (operator only, untrusted repository output)`).
 2. Complete the overlay for that artifact. With the trusted resolution stage
@@ -963,6 +965,91 @@ no new work is planned.
 Do not reset or edit database rows to retry: a stopped verification is never
 claimed again, and a work item's state changes only through these signed
 paths.
+
+The same runbook applies to a [killed run](#a-killed-run-is-an-infrastructure-stop)
+(`verification-timeout`, `verification-out-of-memory`): step 2 is then to
+raise the manifest's `timeoutSeconds` or `verification.memory` (a reviewed
+manifest change, bound by a new authority revision), or to wait for the
+cluster's load to ease, before the new revision of step 3.
+
+### A killed run is an infrastructure stop
+
+Issue #1303. The runner kills a test command that outlives the manifest's
+`timeoutSeconds` (at most 600) and reports exit code 124. Before
+`decide/v9` the rules read that like any failure: a killed candidate run
+was the repairable `candidate-failed`, so the issue's single repair was
+spent on feedback about a run that never finished, and the repair usually
+timed out the same way. A run killed by the out-of-memory killer (137 from a
+shell, or a Surefire fork that "terminated without properly saying goodbye")
+ended the same way. Since verification runs the required integration tests
+(two Maven modules plus Failsafe, inside Kata), a run can approach the
+600-second maximum, so this became likely.
+
+Since `decide/v9` (the [infrastructure kill rule](../architecture/generic-inner-loop.md#infrastructure-kill-rule-decidev9-issue-1303))
+a run the runner observed being killed decides nothing:
+
+- **What the runner observes.** A timeout is the runner's own deadline
+  firing while the command still runs: the result line carries
+  `timedOut: true` (exit 124). A command that exits 124 by itself, for
+  example through the coreutils `timeout` tool, is not marked. An
+  out-of-memory kill is the `oom_kill` counter of the tests container's
+  cgroup (`/sys/fs/cgroup/memory.events`, cgroup v2) growing across a failed
+  run: the result line carries `outOfMemory: true`. The counter counts every
+  process of the container that any out-of-memory killer killed (the
+  container's limit, or the whole sandbox VM's memory). An exit code alone
+  (137, or 125 for a command killed by a signal) never sets it, because a
+  repository's test can exit or kill itself that way. A sandbox that does
+  not expose the counter observes nothing, and such a run is decided as
+  before (`candidate-failed`).
+- **Which runs.** The baseline, the cross run and every candidate
+  repetition. Each produced a misleading verdict before: a killed candidate
+  was `candidate-failed`; a killed cross run, whose partial report shows no
+  failure, was the repairable `no-failing-test` or `no-cross-report`; and a
+  killed baseline left a partial report against which regressions were
+  counted, so a candidate could even pass. A killed run's evidence is
+  incomplete, so it is never a pass.
+- **The stop.** The verification stops as `uncertain` with decision
+  `verification-out-of-memory` (any run had `outOfMemory`) or
+  `verification-timeout` (any run had `timedOut`). No failure record or
+  refusal fact is recorded, so no repair decision is made and the issue
+  keeps its one repair. Since migration 0074 the stop record names the
+  decision (only on this uncertain stop), so the
+  [flow console](flow-console.md) shows the cause instead of the generic
+  `uncertain`. The delta refusals (`harness-changed`, `test-deleted`,
+  `no-test-change`, `invalid-delta`) still come first, since they do not
+  depend on the runs.
+- **The log** names the cause and the first killed run (baseline, cross,
+  then candidate repetitions in order), followed by the operator-only
+  excerpts of the failed baseline and candidate runs, which show where the
+  run was when it was killed:
+
+  ```text
+  verification reconciliation stopped safely: verification-timeout run=candidate repetition=1
+  verification diagnostic (operator only, untrusted repository output): run=candidate repetition=1 exitCode=124 output="..."
+  ```
+
+- **Repetitions.** The candidate pod runs the command `repeat` times in
+  sequence. After a killed repetition the runner stops repeating and writes
+  only the results up to that one: the verification stops anyway, so the
+  remaining repetitions would only spend up to another `timeoutSeconds`
+  each. The verifier accepts fewer result lines only when the last one, and
+  no other, carries a kill mark, and the rules accept fewer candidate runs
+  only in that case (otherwise `incomplete-evidence`). Nothing is retried
+  automatically: a retry is the operator's new issue revision
+  ([runbook](#retry-or-close-after-an-infrastructure-stop)), after raising
+  `timeoutSeconds` or `verification.memory`, so the number of runs stays
+  bounded by `repeat` and the work cannot loop on a candidate that hangs.
+
+A candidate's own code runs in the cross and candidate runs, so it can hang
+or exhaust memory, by accident or on purpose. The rule cannot make it pass:
+the stop never delivers the candidate. A genuine hang (an infinite loop in
+the change) is stopped instead of repaired once; the operator sees the
+cause and the excerpt, and asks again with a new revision. The 600-second
+schema maximum is not raised here: with the stop named, an operator can see
+whether the timeout or the build is at fault, and the options for a slow
+build stay those of the
+[manifest installation guide](project-manifest-installation.md) (faster
+storage, or the two modules built concurrently).
 
 ### Already satisfied by the base
 

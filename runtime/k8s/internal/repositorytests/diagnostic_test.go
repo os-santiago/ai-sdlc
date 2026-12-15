@@ -230,7 +230,7 @@ func TestALeftoverProcessHoldingTheOutputKeepsTheExitCode(t *testing.T) {
 // Analysis commands keep discarding their output.
 func TestAnalysisOutputIsDiscarded(t *testing.T) {
 	r, _ := runner(t, []string{"/bin/sh", "-c", "exit 0"}, "")
-	if code, _, err := r.execute(context.Background(), []string{"/bin/sh", "-c", "echo out; exit 4"}, 5*time.Second, nil); err != nil || code != 4 {
+	if code, _, _, err := r.execute(context.Background(), []string{"/bin/sh", "-c", "echo out; exit 4"}, 5*time.Second, nil); err != nil || code != 4 {
 		t.Fatal(code, err)
 	}
 }

@@ -133,7 +133,8 @@ func writeTerminationCode(path string, err error) {
 // pod. It waits for the transfer sidecar's ready marker for this pod and
 // tree, checks the imported tree, runs the repository's test command <runs>
 // times (each on a fresh copy of the verified tree, made before any run) and
-// writes one bounded result line per run to stdout. It opens no database,
+// writes one bounded result line per run to stdout; a run the timeout or the
+// out-of-memory killer killed is the last one written (issue #1303). It opens no database,
 // network or cluster connection and loads no signing identity; with manifest
 // services it only connects to, and closes, each service's loopback port
 // to wait for it before the first run.
@@ -229,14 +230,24 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 	// command starts, so nothing an analyzer does (even one that runs
 	// repository code) can change the trees the tests ran on or their
 	// results.
+	//
+	// A repetition the timeout or the out-of-memory killer killed ends the
+	// repetitions: the verification stops as an infrastructure outcome
+	// whatever the others show (repositorytests.Decide, issue #1303), so
+	// the pod writes only the results up to that one instead of spending
+	// up to another timeout on each remaining repetition.
 	results := make([]repositorytests.Run, 0, len(workspaces))
 	for _, workspace := range workspaces {
-		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose, Summarize: summarize, Locate: locate}
+		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose, Summarize: summarize, Locate: locate,
+			MemoryEvents: repositorytests.MemoryEventsPath}
 		result, err := runner.Run(ctx)
 		if err != nil {
 			return runnerFailureWrap(repositorytests.RunnerFailureRunError, err)
 		}
 		results = append(results, result)
+		if result.InfrastructureKill() != "" {
+			break
+		}
 	}
 	if analyze {
 		// The analysed tree is written only now, from the verified tree held

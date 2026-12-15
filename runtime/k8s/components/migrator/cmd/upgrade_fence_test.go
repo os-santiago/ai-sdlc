@@ -62,13 +62,24 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	if len(schema) > 0 {
 		count = schema[0]
 	}
-	if count < 34 || count > 73 {
+	if count < 34 || count > 74 {
 		t.Fatal("unsupported fixture schema")
 	}
 	// Owned disposable fixtures may select the historical schema prefix.
 	// Remove the later schema here, never from an operational database.
-	if len(source) != 73 || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
+	if len(source) != 74 || source[73].Filename != "0074_verification_kill_stop_decisions.sql" || source[72].Filename != "0073_delivery_policy_frozen.sql" || source[71].Filename != "0072_intake_repository_lanes.sql" || source[70].Filename != "0071_publication_base_moved.sql" || source[69].Filename != "0070_tool_call_timeout.sql" || source[68].Filename != "0069_infrastructure_stop_decision.sql" || source[67].Filename != "0068_intake_backoff_resets.sql" || source[66].Filename != "0067_already_satisfied_decision.sql" || source[65].Filename != "0066_delivery_drills.sql" || source[64].Filename != "0065_delivery_approvals.sql" || source[63].Filename != "0064_delivery_quarantine_clears.sql" || source[62].Filename != "0063_delivery_production_soak.sql" || source[61].Filename != "0062_delivery_dependency_refresh.sql" || source[60].Filename != "0061_publication_lookup_retry.sql" || source[59].Filename != "0060_model_call_cap_64.sql" || source[58].Filename != "0059_capture_refusal_reasons.sql" || source[57].Filename != "0058_publication_scope_refusals.sql" || source[56].Filename != "0057_review_budget_exhausted.sql" || source[55].Filename != "0056_generation_trace.sql" || source[54].Filename != "0055_verification_repair_missing_tests.sql" || source[53].Filename != "0054_merge_required_check_failed.sql" || source[52].Filename != "0053_model_call_cap_48.sql" || source[51].Filename != "0052_delivery_journal.sql" || source[50].Filename != "0051_verification_stop_writer.sql" || source[49].Filename != "0050_verification_stops.sql" || source[48].Filename != "0049_verification_repair.sql" || source[47].Filename != "0048_verification_failure.sql" || source[46].Filename != "0047_flow_console_work_reader.sql" || source[45].Filename != "0046_external_review_declaration.sql" || source[44].Filename != "0045_admission_feedback.sql" || source[43].Filename != "0044_external_review_repair.sql" || source[42].Filename != "0043_external_review.sql" || source[41].Filename != "0042_generator_tool_calls.sql" || source[40].Filename != "0041_large_workspace_bounds.sql" || source[35].Filename != "0036_review_feedback.sql" || source[36].Filename != "0037_review_repair.sql" || source[37].Filename != "0038_generic_publication_scope.sql" || source[38].Filename != "0039_flow_console_reader.sql" || source[39].Filename != "0040_merge_retry_before_send.sql" {
 		t.Fatal("fixture catalog changed")
+	}
+	if count < 74 {
+		// Reverse 0074: the decision check and writer policy of 0069,
+		// without the infrastructure kill decisions.
+		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.verification_stops DROP CONSTRAINT verification_stops_decision_check;
+ ALTER TABLE public.verification_stops ADD CONSTRAINT verification_stops_decision_check CHECK (decision IN ('', 'incomplete-evidence', 'invalid-delta', 'harness-changed', 'test-deleted', 'no-test-change', 'uncertain', 'candidate-failed', 'no-cross-report', 'regression', 'no-failing-test', 'baseline-failing', 'candidate-secret', 'candidate-analysis', 'out-of-publication-scope', 'delta-too-large', 'already-satisfied', 'candidate-dependencies-unavailable'));
+ ALTER POLICY verification_stop_writer ON public.verification_stops WITH CHECK (current_user = 'aisdlc_verifier' AND EXISTS (SELECT 1 FROM public.verification_requests r WHERE r.id = verification_id AND r.state = 'failed' AND r.reason IN ('comparison-failed', 'uncertain', 'revoked') AND r.claim_token IS NOT NULL AND r.xmin = pg_current_xact_id()::xid AND (verification_stops.decision = '' OR (r.reason = 'comparison-failed' AND verification_stops.decision <> 'candidate-dependencies-unavailable') OR (r.reason = 'uncertain' AND verification_stops.decision = 'candidate-dependencies-unavailable'))));
+ DELETE FROM public.schema_migrations WHERE filename='0074_verification_kill_stop_decisions.sql'`); err != nil {
+			t.Fatal(err)
+		}
+		source = source[:73]
 	}
 	if count < 73 {
 		// Reverse 0073: the delivery run reason check without policy-frozen.
@@ -994,8 +1005,9 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 	}
 }
 
-// The configuration protocol admits the current catalog (73), a source
-// missing only the delivery policy-frozen relaxation (72), a source missing
+// The configuration protocol admits the current catalog (74), a source
+// missing only the verification kill stop decision relaxation (73), a source
+// missing the delivery policy-frozen relaxation too (72), a source missing
 // the intake lane holds too (71), a source missing the
 // publication base-moved relaxation too (70), a source missing
 // the tool call timeout relaxation too (69), a source missing the
@@ -1014,7 +1026,7 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 // console's policy relaxation (46), and a source missing the additive tool
 // journal (0042), and refuses a started tool call.
 func TestConfigurationUpgradeFenceProtocolAdmitsToolJournalSource(t *testing.T) {
-	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73} {
+	for _, count := range []int{41, 42, 46, 47, 52, 53, 54, 55, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74} {
 		db, name, connection, catalog := upgradeProtocolFixture(t, count)
 		seed, err := os.ReadFile("../../../internal/store/testdata/browser_upgrade_history.sql")
 		if err != nil {

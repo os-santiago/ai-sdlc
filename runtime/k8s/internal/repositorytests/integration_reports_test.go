@@ -67,9 +67,25 @@ var integrationChanges = []Change{
 
 // An integration test that inherits a unit test's methods (UIResourceIT
 // extends UIResourceTests) is a separate test: the class is part of the
-// identity, so a failure of one never hides behind the other.
+// identity, so a failure of one never hides behind the other. Both cases sit
+// in one suite here, with the same method name, so only their classes keep
+// them apart (mergedReport gives each case its own suite, which would keep
+// them distinct by suite alone).
 func TestIntegrationTestCasesAreSeparateFromTheirUnitTests(t *testing.T) {
-	tests := parsedReport(t, uiUnitTest, uiIT+"!fail")
+	_, method, _ := strings.Cut(uiUnitTest, "#")
+	unitClass, _, _ := strings.Cut(uiUnitTest, "#")
+	itClass, itMethod, _ := strings.Cut(uiIT, "#")
+	if method != itMethod {
+		t.Fatal("the fixture's cases must share their method name")
+	}
+	report := fmt.Sprintf(`<testsuites><testsuite name="ui" tests="2">`+
+		`<testcase name=%q classname=%q time="0.1"/>`+
+		`<testcase name=%q classname=%q time="0.1"><failure message="Expected 3 rows" type="java.lang.AssertionError"/></testcase>`+
+		`</testsuite></testsuites>`, method, unitClass, method, itClass)
+	tests, err := ParseJUnit(strings.NewReader(report))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(tests) != 2 {
 		t.Fatal("unit and integration cases share an identity", tests)
 	}

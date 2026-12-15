@@ -85,7 +85,7 @@ func TestReadReportNamesItsRefusals(t *testing.T) {
 		}
 	}
 	r := Runner{Workspace: "relative", Scratch: t.TempDir()}
-	if _, _, err := r.execute(context.Background(), []string{"/bin/true"}, 0, nil); RefusalReason(err) != RunnerFailureSetup {
+	if _, _, _, err := r.execute(context.Background(), []string{"/bin/true"}, 0, nil); RefusalReason(err) != RunnerFailureSetup {
 		t.Fatal("setup", err)
 	}
 }

@@ -146,6 +146,22 @@ func RefusalDetail(err error) string {
 	return "rule=" + refused.Secret.Rule + " class=" + refused.Secret.PathClass
 }
 
+// killDetail is the bounded detail of an infrastructure kill stop (issue
+// #1303): the killed run and its repetition, for example
+// "run=candidate repetition=2", or "" for any other error.
+func killDetail(err error) string {
+	var refused DecisionError
+	if !errors.As(err, &refused) || (refused.Reason != repositorytests.VerificationTimeout && refused.Reason != repositorytests.VerificationOutOfMemory) ||
+		refused.Repetition < 1 || refused.Repetition > 3 {
+		return ""
+	}
+	switch refused.Run {
+	case repositorytests.RunBaseline, repositorytests.RunCross, repositorytests.RunCandidate:
+		return "run=" + refused.Run + " repetition=" + strconv.Itoa(refused.Repetition)
+	}
+	return ""
+}
+
 // harnessDetail is the bounded detail of a harness-changed refusal, for
 // example "harness=dependency-key-file", or "" for any other error.
 func harnessDetail(err error) string {
@@ -199,7 +215,8 @@ func testsDetailOf(err error) string {
 
 // StopDetail is the bounded detail the stop log appends to the stage: a
 // secret refusal's rule and path class (RefusalDetail), a harness-changed
-// refusal's kind (harnessDetail), or, for a stage
+// refusal's kind (harnessDetail), an infrastructure kill stop's run
+// (killDetail), or, for a stage
 // ending in observe-container, observe-service or observe-phase (also after a failed
 // cleanup), the container role and condition, for example "tests:oom-killed"
 // in "tests-observe-container tests:oom-killed", or with the runner's own
@@ -214,6 +231,9 @@ func StopDetail(err error) string {
 		return detail
 	}
 	if detail := reviewDetail(err); detail != "" {
+		return detail
+	}
+	if detail := killDetail(err); detail != "" {
 		return detail
 	}
 	stage := DiagnosticStage(err)
@@ -288,6 +308,11 @@ func compareRunsWith(v project.Verification, changes []repositorytests.Change, p
 			// dependency key file whose change is not an accepted version
 			// update reads very differently from a changed harness glob.
 			refused.Harness = repositorytests.HarnessKind(v, changes)
+		}
+		if decision.Reason == repositorytests.VerificationTimeout || decision.Reason == repositorytests.VerificationOutOfMemory {
+			// The log names which run was killed (issue #1303).
+			_, refused.Run, refused.Repetition = repositorytests.InfrastructureStop(repositorytests.Evidence{Baseline: results[repositorytests.RunBaseline][0],
+				Cross: results[repositorytests.RunCross][0], Candidate: results[repositorytests.RunCandidate]})
 		}
 		// Only a candidate failure (every repetition agreed on the exit code
 		// and test statuses, or Decide would have said uncertain) carries a

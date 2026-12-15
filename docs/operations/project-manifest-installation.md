@@ -496,7 +496,8 @@ provider for every Surefire and Failsafe version in the build. The fill runs
 in both the Maven image and the verification image (the `-browser` fill),
 so the lifecycle plugin versions of both Maven versions are cached. No
 change to the fill was needed; the local proof below filled an empty cache
-with that exact step script and then ran the new command offline.
+with that exact step script and then ran the build offline (see below for
+how its command differed from the shipped one).
 
 **Runtime.** Locally (below) the new command took 220 seconds on `main`,
 against 164 seconds for the former unit-only command (+34 %), with the same
@@ -504,8 +505,11 @@ against 164 seconds for the former unit-only command (+34 %), with the same
 maximum (30–600). A Kata VM over network storage is slower than this
 measurement (the Tekton `build_test` of one module takes about 4–5 minutes
 there): measure the first verification of an installation (the run pods'
-start and completion times) before relying on the margin. If the runs time
-out (exit code 124), do not drop the integration tests: more CPU helps little
+start and completion times) before relying on the margin. A run the
+runner's timeout kills stops the verification as `verification-timeout`, an
+infrastructure stop that spends no repair
+([verification repair](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
+If the runs time out, do not drop the integration tests: more CPU helps little
 (4 CPUs measured 198 seconds against 220, because the run is mostly a
 sequence of JVM starts and tests that wait on I/O), and the remaining
 options are a faster storage class for the dependency cache and workspace,
@@ -522,6 +526,14 @@ filled first, online, by the extracted maven step of `maven-dependencies`
 (`no-tests`, flat layout) for each module, in the Maven image and then the
 verification image, as the verifier's fill pipeline runs it (116, 41, 38
 and 37 seconds; 636 MB).
+
+The rows below come from the original proof script, whose Maven command was
+not byte for byte the shipped one: it read a different local repository
+tail (the overlay ahead of the cache) and set the tail's
+`ignoreAvailability`. The shipped command (above, tail `/deps` only) was
+rerun the same way afterwards and agreed: `main` exited 0 in 217 seconds,
+and PR #84's head exited 1 with the same 7 `VillainResourceIT` failures
+that CI reported.
 
 | Tree | Command | Result | Duration | Peak memory (cgroup, page cache included) |
 |---|---|---|---|---|

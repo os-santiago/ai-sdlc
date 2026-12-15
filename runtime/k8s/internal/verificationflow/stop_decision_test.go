@@ -58,10 +58,11 @@ func TestStoreDecisionsMatchRefusalReasons(t *testing.T) {
 	}
 }
 
-// The store's closed infrastructure decision set (schema 69) is exactly the
-// set of reasons repositorytests.InfrastructureReason names.
+// The store's closed infrastructure decision set (schemas 69 and 74) is
+// exactly the set of reasons repositorytests.InfrastructureReason names.
 func TestStoreInfrastructureDecisionsMatchTheRules(t *testing.T) {
-	if !slices.Equal(store.VerificationInfrastructureDecisions, []string{repositorytests.CandidateDependenciesUnavailable}) {
+	if !slices.Equal(store.VerificationInfrastructureDecisions, []string{repositorytests.CandidateDependenciesUnavailable,
+		repositorytests.VerificationTimeout, repositorytests.VerificationOutOfMemory}) {
 		t.Fatal("infrastructure decision set differs", store.VerificationInfrastructureDecisions)
 	}
 	for _, reason := range store.VerificationInfrastructureDecisions {

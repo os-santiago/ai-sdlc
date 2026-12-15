@@ -76,11 +76,12 @@ verifier logs for operators; see
 
 | Reason | Meaning |
 |---|---|
-| `incomplete-evidence` | The number of candidate runs differs from `repeat` |
+| `incomplete-evidence` | The number of candidate runs differs from `repeat`, other than a candidate that stopped repeating after a killed run (below) |
 | `invalid-delta` | A changed path is invalid or contradictory |
 | `harness-changed` | A path matching the manifest's `harnessGlobs` (build, dependency, test configuration, helper or data files) or its dependency `keyGlobs` was changed, other than a [dependency version update](#dependency-version-updates) of a `pom.xml` |
 | `test-deleted` | A test file was deleted or renamed |
 | `no-test-change` | No test file was changed |
+| `verification-out-of-memory`, then `verification-timeout` | Not a refusal: the runner observed the baseline, the cross run or a candidate repetition being killed by the out-of-memory killer or by the verification timeout ([infrastructure kill rule](#infrastructure-kill-rule-decidev9-issue-1303)); the verifier stops safely, as `uncertain` |
 | `uncertain` | Candidate runs disagree |
 | `candidate-dependencies-unavailable` | Not a refusal: the candidate runs failed only because the offline cache lacks an artifact the candidate's dependency version update needs ([missing-dependency rule](#missing-dependency-rule-decidev6-issue-1082)). The verifier stops safely; the candidate is not repaired |
 | `candidate-failed` | The candidate fails |
@@ -758,6 +759,76 @@ without it still records the stop, without its decision, and the flow
 console then shows the generic `uncertain`. The verifier, migrator and flow
 console images must come from the same revision. No chart value or installer
 option changes.
+
+### Infrastructure kill rule (`decide/v9`, issue #1303)
+
+A run the runner kills decided the candidate before `decide/v9`. The runner
+turns a command that outlives `timeoutSeconds` into exit code 124, and an
+out-of-memory kill usually reaches it as 137 (a shell) or as a failed build.
+A killed candidate run was then the repairable `candidate-failed`, a killed
+cross run the repairable `no-failing-test` (its partial report shows no
+failure) or `no-cross-report`, and a killed baseline left a partial report
+against which regressions were counted, so a candidate could pass. Since
+verification runs two Maven modules and their integration tests inside
+Kata, close to the 600-second schema maximum, a timeout became likely, and
+each one spent the issue's single repair on misleading feedback.
+
+Now the runner reports what it observed, and the rules stop on it:
+
+1. `timedOut` (result line, exit code 124 only): the runner's own deadline
+   killed the command. A command that exits 124 by itself is not marked;
+2. `outOfMemory` (result line, failed runs only): the `oom_kill` counter of
+   the tests container's cgroup v2 `memory.events` grew across the run. It
+   counts every process of the cgroup and its descendants that any
+   out-of-memory killer killed. Without a readable counter before and after
+   the run nothing is observed, so that run is decided as before. An exit
+   code alone never sets it;
+3. after the delta refusals (`invalid-delta`, `harness-changed`,
+   `test-deleted`, `no-test-change`), which do not depend on the runs, any
+   run with `outOfMemory` stops the verification as
+   `verification-out-of-memory`, otherwise any run with `timedOut` as
+   `verification-timeout`, whatever else the runs show. No later rule, the
+   [dependency maintenance rule](#dependency-maintenance) included, decides
+   on a killed run;
+4. the candidate pod stops repeating after a killed repetition, so the
+   candidate evidence may hold fewer than `repeat` runs, the last of them
+   killed and no earlier one. Any other shortfall is `incomplete-evidence`,
+   and the verifier's transport accepts fewer result lines only in that
+   case.
+
+The outcome is an infrastructure stop, exactly like
+[`candidate-dependencies-unavailable`](#missing-dependency-rule-decidev6-issue-1082):
+`uncertain`, with no failure record, refusal fact or repair; the stop record
+names the decision (migration 0074), so the flow console shows the cause;
+the operator log names the cause and the first killed run (`run=candidate
+repetition=1`), followed by the failed runs' operator-only excerpts. Nothing
+is retried automatically. The operator raises `timeoutSeconds` or
+`verification.memory`, or waits for the cluster's load to ease, and gives
+the issue a new revision
+([runbook](../operations/verification-repair.md#retry-or-close-after-an-infrastructure-stop)).
+
+*Gaming.* The candidate's code runs in the cross and candidate runs, so it
+can hang or exhaust memory. The rule cannot make anything pass: the stop
+never delivers the candidate, and a retry of the same candidate stops the
+same way. A hang, deliberate or a genuine bug, only trades the candidate's
+own repair attempt for a safe stop the operator sees, with the excerpt that
+shows where the run hung. A printed 124 or 137 does nothing: only the
+runner's observation counts, and the result line is the runner's, written
+after the command and every process it started have ended.
+
+**Upgrade.** Commands signed under `decide/v8` no longer verify, so drain the
+inner loop (no verification queued or claimed) before upgrading. The runner
+in the mailbox image writes the new result fields, and the verifier refuses
+a result line with fields it does not know, so the verifier and mailbox
+images must come from the same revision, as they already must (an older
+verifier stops such a run as `uncertain` at `results`). Migration 0074 lets
+the verification stop record carry the two decisions on an uncertain stop.
+It only relaxes a check and the stop record's writer policy, as 0069 did, so
+a configuration upgrade may apply it (`store.RelaxationMigrations`). A
+verifier running against a schema without it still records the stop,
+without its decision, and the flow console then shows the generic
+`uncertain`. The verifier, migrator and flow console images must come from
+the same revision. No chart value or installer option changes.
 
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the

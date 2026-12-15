@@ -196,7 +196,15 @@ func TestVerificationUncertainStopRecordsItsTime(t *testing.T) {
 // candidate-dependencies-unavailable) records its decision so the flow
 // console can name it. It is recorded only under a live claim, never with a
 // refusal, and the policy admits no other decision on an uncertain stop.
+// Issue #1303 (0074) adds verification-timeout and
+// verification-out-of-memory, under the same rules.
 func TestVerificationInfrastructureStopRecordsItsDecision(t *testing.T) {
+	for _, infrastructure := range store.VerificationInfrastructureDecisions {
+		t.Run(infrastructure, func(t *testing.T) { verificationInfrastructureStopRecords(t, infrastructure) })
+	}
+}
+
+func verificationInfrastructureStopRecords(t *testing.T, infrastructure string) {
 	f, db, r := verificationClaimFixture(t)
 	ctx := context.Background()
 	if _, err := f.Admin.Pool.Exec(store.VerificationStopGrant); err != nil {
@@ -206,7 +214,6 @@ func TestVerificationInfrastructureStopRecordsItsDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const infrastructure = "candidate-dependencies-unavailable"
 	// Never on a refusal, a revocation or an expiry.
 	for _, reason := range []string{"comparison-failed", "revoked", "expired"} {
 		if db.StopVerificationWithDecision(ctx, c, reason, infrastructure) == nil {

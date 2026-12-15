@@ -27,7 +27,7 @@
         "-Dsurefire.failIfNoSpecifiedTests=false",
         "-Dfailsafe.failIfNoSpecifiedTests=false"
       ],
-      "note": "Browser UI tests (UIResourceTests, UIResourceIT) included: build-test and the cache fill run in the -browser pipelines (pinned Playwright Java image, Chromium). The fork serves jQuery locally, so the UI tests need no network. Reactive PostgreSQL client on the same sidecar (port 5432, database ci). Passed 2026-11-30 on a gVisor kind worker without UI tests: maven-build-test 85 tests, 0 failures, after maven-dependencies (85); the browser variant awaits its first cluster run. Integration tests run too, as in the fork's required check (mvn verify): -Dtest selects Surefire's tests only, and Failsafe, which reads it.test, still runs the *IT classes (measured offline on 2026-12-15 with these arguments: rest-villains 140 Surefire and 25 Failsafe tests)."
+      "note": "Browser UI tests (UIResourceTests, UIResourceIT) included: build-test and the cache fill run in the -browser pipelines (pinned Playwright Java image, Chromium). The fork serves jQuery locally, so the UI tests need no network. Reactive PostgreSQL client on the same sidecar (port 5432, database ci). Passed 2026-11-30 on a gVisor kind worker without UI tests: maven-build-test 85 tests, 0 failures, after maven-dependencies (85); the browser variant awaits its first cluster run. Integration tests run too, as in the fork's required check (mvn verify): -Dtest selects Surefire's tests only, and Failsafe, which reads it.test, still runs the *IT classes (measured offline on 2026-12-15 with these arguments: rest-heroes 129 Surefire and 25 Failsafe tests)."
     },
     "rest-narration": {
       "status": "unverified",

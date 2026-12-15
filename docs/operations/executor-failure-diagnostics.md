@@ -1210,6 +1210,23 @@ diagnostic lines that follow name it. The stop is not a refusal and is not
 repaired; complete the overlay, then retry
 ([runbook](verification-repair.md#retry-or-close-after-an-infrastructure-stop)). See the
 [missing-dependency rule](../architecture/generic-inner-loop.md#missing-dependency-rule-decidev6-issue-1082).
+`verification-timeout` and `verification-out-of-memory` (issue #1303) mean
+the runner observed a run being killed: by its own `timeoutSeconds`
+deadline (the result line's `timedOut`), or by the out-of-memory killer
+(the result line's `outOfMemory`: the tests container's cgroup `oom_kill`
+counter grew across the failed run). The line names the first killed run,
+for example `verification-timeout run=cross repetition=1` or
+`verification-out-of-memory run=candidate repetition=2`, and the diagnostic
+lines of the failed baseline and candidate runs follow (the cross run has
+none), showing where the run was when it was killed. The exit code alone
+is not the observation: a repository command that exits 124 or 137 by
+itself stays `refused-candidate-failed`, and a sandbox without a readable
+`memory.events` observes no out-of-memory kill. The stop is not a refusal
+and is not repaired; raise `timeoutSeconds` or `verification.memory`, or
+retry once the cluster's load eases
+([killed runs](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
+A container the runtime itself OOM-killed (the runner too) is the
+different `tests-observe-container tests:oom-killed` stop above.
 `already-satisfied` (issue #1100) means the candidate changed only test
 files and its new tests already pass on the base code: the requested
 behaviour appears to exist already. No diagnostic lines follow (every run

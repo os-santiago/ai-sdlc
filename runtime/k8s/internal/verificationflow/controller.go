@@ -60,6 +60,12 @@ type DecisionError struct {
 	// kind of the refused change (repositorytests.HarnessKind), for the
 	// stop log.
 	Harness string
+	// Run and Repetition are set only for an infrastructure kill stop
+	// (repositorytests.VerificationTimeout or VerificationOutOfMemory): the
+	// first killed run (repositorytests.InfrastructureStop) and its 1-based
+	// repetition, for the stop log.
+	Run        string
+	Repetition int
 	// Diagnostics are the failed runs' operator-only output excerpts, already
 	// sanitized again here. They are only logged (OperatorDiagnostics): never
 	// stored, bound into a proof or passed to a model or reviewer.

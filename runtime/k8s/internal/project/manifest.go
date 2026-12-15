@@ -771,6 +771,19 @@ const AlreadySatisfied = "already-satisfied"
 // (issue #1092), so the store and the flow console know it too.
 const CandidateDependenciesUnavailable = "candidate-dependencies-unavailable"
 
+// VerificationTimeout and VerificationOutOfMemory are the repository-tests
+// infrastructure decisions of a verification whose baseline, cross or
+// candidate run the runner observed being killed: by the verification
+// timeout (timeoutSeconds), or by the kernel's out-of-memory killer
+// (repositorytests.Decide, decide/v9, issue #1303). Like
+// CandidateDependenciesUnavailable, the verifier stops them as uncertain,
+// never as a refusal; since schema 74 their stop record names them, so the
+// store and the flow console know them too.
+const (
+	VerificationTimeout     = "verification-timeout"
+	VerificationOutOfMemory = "verification-out-of-memory"
+)
+
 // Allows reports whether a publication may change the repository path.
 // Paths must be clean, relative and slash-separated; deny patterns (including
 // the always-denied repository automation) win over allow patterns.
