@@ -125,6 +125,35 @@ func newRepairFixtureForTest(t *testing.T, enabled bool, ttl []time.Duration, se
 	}
 	return exportRepairFixture(t, f, verifier, r)
 }
+
+// CriterionConflictMessage is the reviewer's final answer of
+// NewCriterionConflictRepairFixtureForTest: a request for changes that marks
+// a criterion conflict (issue #1022).
+const CriterionConflictMessage = "Criterion 4 asks for a unit test of the tie on level, but the SQL ORDER BY decides the tie, which a mocked unit test cannot observe.\nCRITERION-CONFLICT\nVERDICT: request_changes"
+
+// NewCriterionConflictRepairFixtureForTest is NewRepairFixtureForTest with
+// repair enabled whose review was rejected on a criterion conflict: the
+// verifier recorded it with RejectReviewCriterionConflict.
+func NewCriterionConflictRepairFixtureForTest(t *testing.T) RepairFixtureForTest {
+	t.Helper()
+	f, verifier, r := reviewJournalFixtureConfigured(t, nil, []func(*fixture){func(f *fixture) { f.maxRepairs = 1 }})
+	passwords := map[string]string{}
+	for role := range f.Material.Identities {
+		passwords[role] = strings.ReplaceAll(role, "-", "_") + strings.Repeat("q", 40)
+	}
+	if e := f.Admin.ProvisionRolesForOptions(context.Background(), passwords, "verification", true); e != nil {
+		t.Fatal(e)
+	}
+	c, summary := reviewFeedbackEffectsFinal(t, f.Admin, verifier, r, CriterionConflictMessage)
+	if !summary.CriterionConflict() {
+		t.Fatal("fixture summary marks no conflict")
+	}
+	if err := verifier.RejectReviewCriterionConflict(context.Background(), c, summary); err != nil {
+		t.Fatal(err)
+	}
+	return exportRepairFixture(t, f, verifier, r)
+}
+
 func exportRepairFixture(t *testing.T, f *lifecycleFixture, verifier *store.DB, r store.ReviewRun) RepairFixtureForTest {
 	t.Helper()
 	u, e := url.Parse(os.Getenv("AI_SDLC_TEST_DATABASE_URL"))

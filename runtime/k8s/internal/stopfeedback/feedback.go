@@ -1,5 +1,6 @@
 // Package stopfeedback turns a lane that stopped terminally at generation or
-// verification into one bounded issue comment that tells the issue author,
+// verification, or at review on a criterion conflict, into one bounded issue
+// comment that tells the issue author,
 // in plain words, where the work stopped and what to do next (issue #1327).
 //
 // The comment is built only from fixed templates selected by a closed stop
@@ -25,6 +26,10 @@ const (
 	GenerationStopped   = "generation-stopped"
 	VerificationRefused = "verification-refused"
 	VerificationStopped = "verification-stopped"
+	// CriterionConflict is the review stop of issue #1022: the independent
+	// review judged the acceptance criteria contradictory or unsatisfiable
+	// under the project's verification (store.ReviewCriterionConflict).
+	CriterionConflict = store.ReviewCriterionConflict
 )
 
 // ErrFeedback is the single error of rendering.
@@ -55,6 +60,9 @@ var templates = map[string]template{
 	VerificationStopped: {store.StopStageVerification,
 		"Verification could not finish, for an infrastructure reason (for example a time-out, memory, a dependency that was not available, or an authority that changed before it started).",
 		"No change to the issue is needed. Retry later; if it stops again, ask the installation's operator to look at the flow console."},
+	CriterionConflict: {store.StopStageReview,
+		"The independent review found that the acceptance criteria cannot all be met as written: two of them contradict each other, or one asks for something the project's verification cannot show, such as a test level it never runs or one that cannot observe the behavior. No repair was attempted, because no change could satisfy them.",
+		"Reconcile the acceptance criteria: remove or reword the conflicting ones so that each can be shown by a test the project's verification runs. Ask for a behavior and its observable result rather than a specific test level, unless that level matters."},
 }
 
 // Stage returns the stage a stop belongs to, or "" for an unknown stop.
@@ -70,7 +78,9 @@ func Stage(stop string) string { return templates[stop].stage }
 // verification-refused; any other failed verification is
 // verification-stopped: uncertain, expired, and rejected, which only a
 // queued verification whose authority proof no longer holds records
-// (verificationflow's RejectQueuedVerification), never failing tests.
+// (verificationflow's RejectQueuedVerification), never failing tests. A
+// review stopped on a criterion conflict is criterion-conflict; no other
+// review stop is named.
 func Classify(c store.StopCandidate) string {
 	switch c.Stage {
 	case store.StopStageGeneration:
@@ -93,6 +103,10 @@ func Classify(c store.StopCandidate) string {
 			return VerificationRefused
 		case "uncertain", "expired", "rejected":
 			return VerificationStopped
+		}
+	case store.StopStageReview:
+		if c.ReviewReason == store.ReviewCriterionConflict {
+			return CriterionConflict
 		}
 	}
 	return ""

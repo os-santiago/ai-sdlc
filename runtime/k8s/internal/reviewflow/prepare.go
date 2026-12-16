@@ -242,6 +242,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	}
 	note := dependencyVersionsNote(reviewBody, behavior)
 	note += excludedFilesNote(reviewBody+note, excluded)
+	note += executedTestsNote(reviewBody+note, behavior, excluded)
 	changes := reviewview.New(source, delta)
 	note += changesNote(reviewBody+note, changes)
 	items, e := reviewItems(record)
@@ -339,6 +340,49 @@ func excludedFilesNote(body string, excluded []string) string {
 	}
 	raw, _ := json.Marshal(excluded)
 	note := "\n\nChanged files that verification's test selection excludes, so verification never executed their tests: " + string(raw) + "."
+	if len(body)+len(note) > executor.MaxBodyBytes {
+		return ""
+	}
+	return note
+}
+
+// executedTestsNote is the review data's list of the changed test files
+// that verification executed and passed (issue #1022): the level
+// substitution rule (executor.ReviewLevelSubstitutionRule) counts a test as
+// executed only if its file is listed here. It is derived from the bound
+// behavior proof's decision and the manifest's test exclusions only, never
+// from the candidate's content: the changed test files of a passed v2
+// decision with a per-test report whose candidate runs all exited 0, minus
+// the files verification's test selection excludes. A weak decision (no
+// per-test report) lists nothing, so no level is substituted on it. The
+// proof binds no per-test identities, so a file the repository's own runner
+// configuration skips (which, like the exclusions, is not read) is not told
+// apart; the reviewer still judges whether the test is disabled or skipped.
+// It is "" when there is nothing to list or it does not fit the body bound
+// after body, like excludedFilesNote.
+func executedTestsNote(body string, b verificationflow.BehaviorProof, excluded []string) string {
+	if b.Version != verificationflow.BehaviorProofV2 {
+		return ""
+	}
+	var d repositorytests.Decision
+	if authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed || !d.Summary.TestReport || d.Summary.Weak || d.Summary.CandidateExitCode != 0 || d.Summary.CandidateRuns < 1 {
+		return ""
+	}
+	skip := map[string]bool{}
+	for _, path := range excluded {
+		skip[path] = true
+	}
+	executed := []string{}
+	for _, path := range d.Summary.ChangedTestFiles {
+		if !skip[path] {
+			executed = append(executed, path)
+		}
+	}
+	if len(executed) == 0 {
+		return ""
+	}
+	raw, _ := json.Marshal(executed)
+	note := "\n\nChanged test files that verification executed and passed (every candidate run passed with a per-test report, and its test selection does not exclude them): " + string(raw) + "."
 	if len(body)+len(note) > executor.MaxBodyBytes {
 		return ""
 	}

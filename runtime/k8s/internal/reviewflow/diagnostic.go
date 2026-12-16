@@ -31,9 +31,9 @@ func DiagnosticStage(err error) string {
 			return "model-" + modelbroker.SafeFailureStage(detail)
 		}
 		switch stopped.Stage {
-		case "authority", "binding", "claim", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm", "commit", "config", "configuration", "expiry", "export",
+		case "approval-criterion-conflict", "authority", "binding", "claim", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm", "commit", "config", "configuration", "expiry", "export",
 			"gateway-profile-unfit", "gateway-unavailable", "import", "item-verdicts", "model", "observation", "pod",
-			"preparation", "preparation-source-rate-limited", "preparation-source-credential-rejected", "preparation-source-credential-invalid", "queue", "readiness", "rejection", "rejection-commit", "request-changes", "sandbox-runtime-class", "start", "template":
+			"preparation", "preparation-source-rate-limited", "preparation-source-credential-rejected", "preparation-source-credential-invalid", "queue", "readiness", "rejection", "rejection-commit", "request-changes", "criterion-conflict", "sandbox-runtime-class", "start", "template":
 			return stopped.Stage
 		}
 		if detail, ok := strings.CutPrefix(stopped.Stage, "import-"); ok && podtransport.KnownImportStep(detail) {

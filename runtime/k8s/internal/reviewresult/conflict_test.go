@@ -1,0 +1,55 @@
+package reviewresult
+
+import (
+	"testing"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+)
+
+const conflictMessage = "Criterion 4 asks for a unit test of the tie on level, but the tie is decided by the SQL ORDER BY, which a unit test with a mocked entity cannot observe.\nCRITERION-CONFLICT\nVERDICT: request_changes"
+
+// The criterion-conflict verdict is derived only from a bound request for
+// changes whose marker is the last non-empty line before the verdict line
+// and appears nowhere else (issue #1022).
+func TestCriterionConflictMarker(t *testing.T) {
+	for name, c := range map[string]struct {
+		result Result
+		want   bool
+	}{
+		"marker":                {Result{Verdict: "request_changes", FinalMessage: conflictMessage}, true},
+		"marker blank line":     {Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT\n\nVERDICT: request_changes"}, true},
+		"marker padded":         {Result{Verdict: "request_changes", FinalMessage: "Why.\n  CRITERION-CONFLICT \nVERDICT: request_changes"}, true},
+		"scc digest bound":      {Result{Verdict: "request_changes", FinalMessage: conflictMessage, FinalSHA256: authority.Digest([]byte(conflictMessage))}, true},
+		"approval":              {Result{Verdict: "approve", FinalMessage: "Why.\nCRITERION-CONFLICT\nVERDICT: approve"}, false},
+		"no marker":             {Result{Verdict: "request_changes", FinalMessage: "Add a test.\nVERDICT: request_changes"}, false},
+		"marker earlier":        {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nAdd a test.\nVERDICT: request_changes"}, false},
+		"marker twice":          {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nWhy.\nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
+		"marker quoted twice":   {Result{Verdict: "request_changes", FinalMessage: "> **CRITERION-CONFLICT**\nWhy.\nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
+		"marker emphasized":     {Result{Verdict: "request_changes", FinalMessage: "Why.\n**CRITERION-CONFLICT**\nVERDICT: request_changes"}, false},
+		"marker with text":      {Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT: criterion 4\nVERDICT: request_changes"}, false},
+		"marker lower case":     {Result{Verdict: "request_changes", FinalMessage: "Why.\ncriterion-conflict\nVERDICT: request_changes"}, false},
+		"marker only":           {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nVERDICT: request_changes"}, true},
+		"withheld":              {Result{Verdict: "request_changes", FinalMessage: WithheldFeedback, FinalSHA256: authority.Digest([]byte(conflictMessage))}, false},
+		"redacted text unbound": {Result{Verdict: "request_changes", FinalMessage: conflictMessage, FinalSHA256: authority.Digest([]byte("other"))}, false},
+	} {
+		if got := c.result.CriterionConflict(); got != c.want {
+			t.Fatal(name, got)
+		}
+	}
+}
+
+// Any marker line, in any casing or markdown dress, marks a message, so an
+// approval that carries one is refused.
+func TestMarksCriterionConflict(t *testing.T) {
+	for message, want := range map[string]bool{
+		"Fine.\nVERDICT: approve":                         false,
+		"Fine.\nCRITERION-CONFLICT\nVERDICT: approve":     true,
+		"Fine.\n**criterion-conflict**\nVERDICT: approve": true,
+		"Fine.\n> CRITERION-CONFLICT\nVERDICT: approve":   true,
+		"No CRITERION-CONFLICT here.\nVERDICT: approve":   false,
+	} {
+		if MarksCriterionConflict(message) != want {
+			t.Fatal(message)
+		}
+	}
+}

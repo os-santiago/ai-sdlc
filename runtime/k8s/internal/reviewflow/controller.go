@@ -283,10 +283,13 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return proof, ControllerError{Stage: stage}
 	}
 	if result.Verdict != "approve" {
-		if db.RejectReviewWithFeedback(ctx, claim, result) != nil {
-			return proof, ControllerError{Stage: "rejection-commit"}
-		}
-		return proof, ControllerError{Stage: "request-changes"}
+		return proof, reject(ctx, db, claim, result)
+	}
+	// An approval that also marks a criterion conflict contradicts itself:
+	// it stops uncertain, without a proof.
+	stage = "approval-criterion-conflict"
+	if reviewresult.MarksCriterionConflict(result.FinalMessage) {
+		return proof, ControllerError{Stage: stage}
 	}
 	stage = "item-verdicts"
 	items, e := itemReview(p.items, result)
@@ -302,6 +305,33 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	}
 	return proof, nil
 }
+
+// rejecter records a bound request for changes (*store.DB).
+type rejecter interface {
+	RejectReviewWithFeedback(context.Context, store.ReviewClaim, reviewresult.Result) error
+	RejectReviewCriterionConflict(context.Context, store.ReviewClaim, reviewresult.Result) error
+}
+
+// reject records a request for changes and returns the stop it ends the run
+// with. A request for changes that marks a criterion conflict (issue #1022)
+// is the controller's criterion-conflict verdict: its feedback is retained
+// as for any rejection, but the run stops with its own reason, which no
+// review repair reads, so the work stops without spending a repair. Any
+// other request for changes stops as request-changes and keeps the repair
+// path. A failed commit stops as rejection-commit either way.
+func reject(ctx context.Context, db rejecter, claim store.ReviewClaim, result reviewresult.Result) error {
+	if result.CriterionConflict() {
+		if db.RejectReviewCriterionConflict(ctx, claim, result) != nil {
+			return ControllerError{Stage: "rejection-commit"}
+		}
+		return ControllerError{Stage: reviewresult.CriterionConflict}
+	}
+	if db.RejectReviewWithFeedback(ctx, claim, result) != nil {
+		return ControllerError{Stage: "rejection-commit"}
+	}
+	return ControllerError{Stage: "request-changes"}
+}
+
 func sameRun(a, b store.ReviewRun) bool {
 	if !a.ExpiresAt.Equal(b.ExpiresAt) {
 		return false

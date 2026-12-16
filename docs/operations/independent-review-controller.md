@@ -92,6 +92,117 @@ block it, while the reviewer, told the change is unverified, judges whether it
 can break the project's CI. A review prompt without exclusions changes only by
 the rule above; its assignment bytes are unchanged.
 
+## Level substitution
+
+A criterion can name a test level ("a unit test for the service method")
+for a behaviour that another layer owns: in quarkus-super-heroes#27 the tie
+on level lives in a SQL `ORDER BY`, which a unit test with a mocked entity
+cannot observe, while an executed `@QuarkusTest` against the real query did
+cover it. The review rejected the candidate on the literal level alone, and
+runs 1-3, 6 and 10 stopped on it (issue #1022). Every review prompt now
+carries a fixed coverage rule (`executor.ReviewLevelSubstitutionRule`):
+
+```text
+A criterion that names a test level is covered by an executed test of the
+same behaviour at that level or a stronger one. The levels, weakest first:
+unit (the code under test with its collaborators mocked or stubbed),
+integration (real collaborators in the same test run, such as a real
+database and query, framework container, message broker or HTTP layer), and
+end-to-end (the packaged application driven from outside). A test counts as
+executed only if the task data lists its file among the changed test files
+that verification executed and passed, and it is not disabled or skipped.
+When an executed stronger-level test covers a criterion, accept it, say so in
+one line that names the criterion and the test ("level substitution: ..."),
+and do not request changes for the level alone. A weaker level than the one
+named (mocked where the criterion names real collaborators), a test that
+verification did not execute, or a test that does not exercise the stated
+behaviour does not cover the criterion.
+```
+
+The executed files are not the reviewer's or the generator's claim:
+preparation lists them deterministically in the review data
+(`reviewflow.executedTestsNote`), from the bound behavior proof's decision
+and the manifest's test exclusions only:
+
+```text
+Changed test files that verification executed and passed (every candidate run passed with a per-test report, and its test selection does not exclude them): ["rest-villains/src/test/java/.../VillainResourceTest.java"].
+```
+
+The list holds the decision's changed test files minus the files the test
+selection excludes, and only for a passed v2 decision with a per-test report
+(`junitPath`) whose candidate runs all exited 0. A weak decision (no report)
+lists nothing, so no level is substituted on it, and a file in an excluded
+class never counts. The proof binds no per-test identities, so a test the
+repository's own runner configuration skips is not told apart (that
+configuration is not read, as for the exclusions); the reviewer still judges
+whether a listed test is disabled or skipped. The list is left out when it
+does not fit the body bound, like the other notes.
+
+## Criterion conflicts
+
+When the acceptance criteria themselves cannot be met, a repair cannot help:
+two criteria contradict each other, or one names a test level that
+verification never runs, or one that cannot observe the behaviour, and no
+executed test may substitute. Every review prompt carries a fixed escalation
+rule (`executor.ReviewCriterionConflictRule`):
+
+```text
+If two acceptance criteria contradict each other, or one cannot be satisfied
+as worded under this project's verification (for example it requires a test
+level that verification never runs, or a level that cannot observe the
+behaviour, such as a unit test with mocked collaborators for an ordering a
+database query decides), so that no candidate could satisfy it even with the
+level substitution above, explain which criteria conflict and why, and write
+the line
+CRITERION-CONFLICT
+on its own, as the line right before the verdict line, with the request
+changes verdict. Use it only for criteria no candidate could satisfy, never
+for a defect this candidate could fix, and never with an approval.
+```
+
+SCC knows only the verdicts `approve` and `request_changes`, so the marker
+travels inside a request for changes and the controller derives the
+`criterion-conflict` verdict from it (`reviewresult.Result.CriterionConflict`).
+It holds only for a request for changes whose final message is the exact,
+provider-bound text (not the withheld fixed text, not rewritten by SCC's
+redaction), whose last non-empty line before the verdict line is exactly
+`CRITERION-CONFLICT`, and that has no other marker line (in any casing or
+markdown dress). Anything else is an ordinary request for changes and keeps
+the repair path: a malformed marker spends a repair, it never skips one. An
+approval that carries a marker line contradicts itself and stops uncertain
+(`approval-criterion-conflict`), without a proof.
+
+A criterion conflict is recorded like any rejection
+(`store.RejectReviewCriterionConflict`: the same bindings, claim checks and
+private, append-only `review_feedback` record), but the run fails with reason
+`criterion-conflict` (migration 0076) instead of `request-changes`. The
+review repair hand-off reads only `request-changes` runs (`NextRepairFeedback`,
+`RecordRepairHandoff`, `ReadReviewFeedback`), so no repair command, child or
+budget is created and the work stops without spending its repair; the verifier
+logs `independent review stopped safely: criterion-conflict` and counts the
+stop in `ai_sdlc_stops_total` with that stage, as it does for
+`request-changes`. Each record
+method refuses the other kind's summary, so a marked request can never be
+recorded as a repairable rejection, nor an unmarked one as a conflict. The
+flow console shows the review verdict as failed with reason
+`criterion-conflict`, and `/api/factory` reads the flow as `review-refused`
+with that cause. With admission feedback enabled, the issue gets the fixed
+`criterion-conflict` [stop comment](admission-feedback.md#stop-feedback),
+which tells the author to reconcile the criteria and carries no reviewer
+text.
+
+**Rollout.** The rules are rendered by the worker (the review pod), the
+executed-files note and the verdict by the controller, and the stop comment
+by the release manager. Apply migration 0076 (a relaxation, admitted by a
+configuration upgrade) before or with the new controller: against a schema
+without it, the conflict commit is refused and the review stops at
+`rejection-commit`, which also spends no repair. A new worker with an old
+controller makes a marked request an ordinary request for changes (one
+repair, as before); a new controller with an old worker never sees a marker.
+The signed reviewer profile and the review proof are unchanged; the review
+prompt digest changes, so a review prepared under the old worker image does
+not continue under the new one, as on any reviewer image change.
+
 ## Changed regions first
 
 The reviewer reads the candidate with SCC's `read_file`, and the pinned SCC
