@@ -57,6 +57,7 @@ credentials or error text.
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
 | `ai_sdlc_intake_held` | gauge | `reason` | Eligible issues the intake holds after its latest complete scan (see below) |
 | `ai_sdlc_intake_readiness_fail_open_total` | counter | `warning` | Eligible revisions the intake recorded without a ready repository: the readiness gate failed open (see below) |
+| `ai_sdlc_intake_readiness_inherited_total` | counter | none | Eligible revisions the intake recorded on an earlier base revision's recent ready result while their own base revision was checked for the first time (`readiness-inherited`, see [repository readiness](repository-readiness.md#the-gate)) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | counter | none | Eligible revisions the intake recorded without the repository lane check because it could not run (see below) |
 | `ai_sdlc_intake_hold_release_failures_total` | counter | none | Complete intake scans that could not release the holds they no longer renewed (see below) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
@@ -381,6 +382,12 @@ across base revisions; the bound follows the manifest's plan, see
 increase(ai_sdlc_intake_readiness_fail_open_total[1h]) > 0
 ```
 
+`ai_sdlc_intake_readiness_inherited_total` counts eligible revisions
+recorded on an earlier base revision's recent ready result while their own
+base revision was checked for the first time. It measures how often
+inheritance spares a delivery the wait for a whole attempt, and how many
+issues could have started on a base revision before its own result.
+
 `ai_sdlc_intake_hold_release_failures_total` counts complete scans that
 could not release the holds they no longer renewed (for example the intake
 lost its update grant on `intake_lane_holds`). `ai_sdlc_intake_held` keeps
@@ -444,6 +451,7 @@ Expected series per component:
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
 | `ai_sdlc_intake_held` | 2 | 2 (intake only) |
 | `ai_sdlc_intake_readiness_fail_open_total` | 4 | 4 (intake only) |
+| `ai_sdlc_intake_readiness_inherited_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_hold_release_failures_total` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |

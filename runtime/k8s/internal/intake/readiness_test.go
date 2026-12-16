@@ -206,8 +206,8 @@ func TestReadinessGateDoesNotApplyWithoutTheCatalogTool(t *testing.T) {
 }
 
 // The operator's re-check returns a definitive record to pending (no
-// attempts) and records who asked and why; the issue is then held as
-// checking again until the next attempt's result.
+// attempts) and records who asked and why; the issue stays held under the
+// prior cause until the next attempt's result.
 func TestReadinessRecheckReturnsTheRecordToPending(t *testing.T) {
 	f := readinessSetup(t, 75)
 	base := f.lanes.main
@@ -226,7 +226,7 @@ func TestReadinessRecheckReturnsTheRecordToPending(t *testing.T) {
 		state != store.ReadinessPending || attempts != 0 || actor != "operator" || note != "cache refilled" {
 		t.Fatal(state, attempts, actor, note, err)
 	}
-	if again := f.scan(t); len(again.Holds) != 1 || again.Holds[0].Cause != store.HoldCauseChecking {
+	if again := f.scan(t); len(again.Holds) != 1 || again.Holds[0].Cause != store.CauseCacheIncomplete {
 		t.Fatalf("%+v", again)
 	}
 }
@@ -290,8 +290,8 @@ func TestReadinessGateBoundsAnIssueCheckingAcrossBaseRevisions(t *testing.T) {
 
 // A cache-incomplete result is re-checked by time (the CI cache fill may
 // still have been running): once store.CacheRecheckAfter old, the next scan
-// requests it again and the issue is held as checking, not on the stale
-// cause until the next merge.
+// requests it again; the issue stays held under cache-incomplete until the
+// re-check's result, and is recorded once it is ready.
 func TestReadinessGateRechecksACacheIncompleteResultByTime(t *testing.T) {
 	f := readinessSetup(t, 78)
 	base := f.lanes.main
@@ -302,7 +302,7 @@ func TestReadinessGateRechecksACacheIncompleteResultByTime(t *testing.T) {
 	}
 	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second'`, int64((store.CacheRecheckAfter+time.Minute)/time.Second))
 	again := f.scan(t)
-	if len(again.Holds) != 1 || again.Holds[0].Cause != store.HoldCauseChecking || f.readinessState(t, base) != store.ReadinessPending {
+	if len(again.Holds) != 1 || again.Holds[0].Cause != store.CauseCacheIncomplete || f.readinessState(t, base) != store.ReadinessPending {
 		t.Fatalf("not re-checked %+v", again)
 	}
 	f.finish(t, base, store.ReadinessReady, "")
@@ -363,6 +363,8 @@ func (f laneFixture) anyIssue() int {
 func TestReadinessGateInheritsARecentReadyResultWhileTheHeadIsChecked(t *testing.T) {
 	f := readinessSetup(t, 80)
 	f.poller.ConcurrentLanes = true
+	m, _ := project.Bound(f.poller.Config.Repository, f.policy.ProjectSHA256)
+	inherit := readiness.BoundsFor(m).Inherit
 	ready := f.lanes.main
 	f.scan(t)
 	f.finish(t, ready, store.ReadinessReady, "")
@@ -397,12 +399,59 @@ func TestReadinessGateInheritsARecentReadyResultWhileTheHeadIsChecked(t *testing
 	// A ready result older than the inherit window is not inherited.
 	f.exec(t, `UPDATE repository_readiness SET state='ready',cause='' WHERE base_revision=$1`, strings.Repeat("b", 40))
 	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE base_revision=$2`,
-		int64((readiness.InheritWindow+time.Hour)/time.Second), strings.Repeat("b", 40))
+		int64((inherit+time.Minute)/time.Second), strings.Repeat("b", 40))
 	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
 		t.Fatalf("inherited a stale result %+v", held)
 	}
 	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp() WHERE base_revision=$1`, strings.Repeat("b", 40))
 	if open := f.scan(t); open.Recorded != 1 || len(open.ReadinessInherited) != 1 {
 		t.Fatalf("a recent ready result was not inherited %+v", open)
+	}
+}
+
+// A re-checked base revision is never released onto an earlier revision's
+// ready result: while it is checked again, the held issue stays held under
+// its prior cause (third audit, B1). Both re-check paths: the automatic
+// cache-incomplete re-check and the operator's re-check of a red base.
+func TestReadinessGateNeverInheritsForARecheckedBaseRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cause   string
+		recheck func(f laneFixture, base string)
+	}{
+		{"automatic cache-incomplete re-check", store.CauseCacheIncomplete, func(f laneFixture, base string) {
+			f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE base_revision=$2`, int64((store.CacheRecheckAfter+time.Minute)/time.Second), base)
+		}},
+		{"operator re-check of a red base", store.CauseBaselineRed, func(f laneFixture, base string) {
+			if _, err := f.poller.RecheckReadiness(context.Background(), base, "operator", "flaky fix merged"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := readinessSetup(t, 85)
+			f.poller.ConcurrentLanes = true
+			ready := f.lanes.main
+			f.scan(t)
+			f.finish(t, ready, store.ReadinessReady, "")
+			f.scan(t)
+			moved := strings.Repeat("b", 40)
+			f.lanes.main = moved
+			if _, err := f.poller.RequestHeadReadiness(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			f.finish(t, moved, store.ReadinessNotReady, tc.cause)
+			f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp() WHERE base_revision=$1`, ready)
+			f.addIssue(86)
+			if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Issue != 86 || held.Holds[0].Cause != tc.cause {
+				t.Fatalf("%+v", held)
+			}
+			tc.recheck(f, moved)
+			f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp() WHERE base_revision=$1`, ready)
+			again := f.scan(t)
+			if again.Recorded != 0 || len(again.ReadinessInherited) != 0 || len(again.Holds) != 1 || again.Holds[0].Cause != tc.cause || f.readinessState(t, moved) != store.ReadinessPending {
+				t.Fatalf("released onto a base whose last result was not ready %+v", again)
+			}
+		})
 	}
 }

@@ -124,7 +124,17 @@ var (
 	intakeReadinessFailOpen = Default.NewCounter("ai_sdlc_intake_readiness_fail_open_total",
 		"Eligible issue revisions the intake recorded without a ready repository, by warning: readiness-error (every readiness attempt ended in an infrastructure error), readiness-unclaimed, readiness-overdue, gate-unavailable (the gate could not run).",
 		OneOf("warning", IntakeReadinessWarnings...))
+	intakeReadinessInherited = Default.NewCounter("ai_sdlc_intake_readiness_inherited_total",
+		"Eligible issue revisions the intake recorded on an earlier base revision's recent ready result while their own base revision was checked for the first time (readiness-inherited, docs/operations/repository-readiness.md).")
 )
+
+// IntakeReadinessInherited counts n revisions recorded with
+// readiness-inherited; n below 1 records nothing.
+func IntakeReadinessInherited(n int) {
+	if n > 0 {
+		intakeReadinessInherited.Add(float64(n))
+	}
+}
 
 // IntakeReadinessWarnings is the closed label set of readiness fail-open
 // warnings (readiness.WarnError, WarnUnclaimed, WarnOverdue, and the gate

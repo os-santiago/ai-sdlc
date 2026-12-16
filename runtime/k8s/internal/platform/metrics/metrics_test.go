@@ -387,6 +387,16 @@ func TestIntakeLaneCheckUnavailableCountsFailOpenRecords(t *testing.T) {
 	}
 }
 
+func TestIntakeReadinessInheritedIsCounted(t *testing.T) {
+	before, _ := Default.Sample("ai_sdlc_intake_readiness_inherited_total")
+	IntakeReadinessInherited(3)
+	IntakeReadinessInherited(0)
+	IntakeReadinessInherited(-1)
+	if v, ok := Default.Sample("ai_sdlc_intake_readiness_inherited_total"); !ok || v != before+3 {
+		t.Fatal("inherited readiness not counted", v, ok)
+	}
+}
+
 func TestIntakeHoldReleaseFailuresAreCounted(t *testing.T) {
 	before, _ := Default.Sample("ai_sdlc_intake_hold_release_failures_total")
 	IntakeHoldReleaseFailed()

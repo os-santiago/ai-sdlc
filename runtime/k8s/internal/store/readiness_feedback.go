@@ -94,7 +94,7 @@ func (db *DB) ReadinessFeedbackCandidates(ctx context.Context, repository string
 		rows, err := tx.QueryContext(ctx, `SELECT h.repository,h.issue_number,h.held_since,h.cause FROM intake_lane_holds h
  WHERE h.repository=$1 AND h.released_at IS NULL AND h.reason='`+LaneHoldNotReady+`'
   AND h.cause IN ('`+CauseBaselineRed+`','`+CauseCacheIncomplete+`','`+CauseVerificationUnrunnable+`')
-  AND COALESCE(h.cause_since,h.held_since)<=clock_timestamp()-(CASE WHEN h.cause='`+CauseCacheIncomplete+`' THEN $2::bigint+$5::bigint ELSE $2::bigint END)*interval '1 second'
+  AND h.cause_since<=clock_timestamp()-(CASE WHEN h.cause='`+CauseCacheIncomplete+`' THEN $2::bigint+$5::bigint ELSE $2::bigint END)*interval '1 second'
   AND h.observed_at>clock_timestamp()-$3::bigint*interval '1 second'
   AND NOT EXISTS(SELECT 1 FROM readiness_feedback e WHERE e.repository=h.repository AND e.issue_number=h.issue_number AND e.held_since=h.held_since AND e.state<>'superseded')
   AND (SELECT count(*) FROM readiness_feedback c WHERE c.repository=h.repository AND c.issue_number=h.issue_number AND c.state<>'superseded')<$4

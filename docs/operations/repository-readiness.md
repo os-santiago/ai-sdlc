@@ -58,12 +58,18 @@ record returns to `pending` after a backoff of 2, then 4 minutes. The third
 failed attempt records `error`. A worker that crashes leaves its lease to
 lapse, and the next claim counts as an attempt.
 
-Attempts of one repository run one at a time: nothing is claimed while
-another record of the repository runs under a live lease. Before each run,
-an attempt yields when a newer base revision of the repository was
-requested: its record returns to `pending` as never claimed (the attempt is
-not counted), the intake's next request supersedes it, and the newer
-revision is checked at once.
+Only the current base revision runs. Attempts of one repository run one at
+a time: nothing is claimed while another record of the repository runs under
+a live lease. Every request of the current base revision supersedes every
+pending record of any other revision, whatever its request time (never
+claimed, waiting for a retry, yielded, or an operator re-check of an old
+revision). A pending current revision that is not the newest request (the
+base branch moved back to it) is requested again, so it becomes the newest.
+Before each run, an attempt yields when a newer request of another revision
+exists: its record returns to `pending` as never claimed (the attempt is
+not counted), the intake's next request supersedes it, and the current
+revision is checked at once. The claim takes the newest due record and never
+an older one once a newer record exists.
 
 A test whose result differs between the two runs of a module is reported as
 known-flaky (at most 10 names, `class.name` charset only, in `flaky_tests`).
@@ -110,7 +116,8 @@ longer current. The gate then decides:
 | --- | --- |
 | `ready` | Record the issue (dispatch). An existing readiness hold is released. |
 | `not-ready` | Hold the issue: reason `repository-not-ready`, cause = the record's cause. |
-| `pending`, `running`, after a recent ready result | Record the issue with the note `readiness-inherited` when the repository's newest finished record of another base revision is `ready` and finished within the last 24 hours. The current record is still checked. Once it finishes, its own result gates later issues. A `not-ready` or `error` record, or one older than 24 hours, is never inherited. |
+| `pending`, `running`, re-checked after a not-ready result | Hold the issue under the prior cause (`prior_result`) until the re-check finishes, for both the automatic `cache-incomplete` re-check and the operator re-check. A re-checked revision never inherits. |
+| `pending`, `running`, checked for the first time, after a recent ready result | Record the issue with the note `readiness-inherited` when the repository's newest finished record of a base revision first requested earlier is `ready` and finished within one attempt bound. The current record is still checked. Once it finishes, its own result gates later issues. A `not-ready` or `error` record, or one older than the bound, is never inherited. |
 | `pending`, `running` | Hold the issue with cause `checking`, unless the record was never claimed 10 minutes after its request while no other attempt of the repository runs (warning `readiness-unclaimed`), or it is still unfinished one hold bound after its request, or the issue has been held as `checking` for longer than one hold bound across base revisions (warning `readiness-overdue`). |
 | `error` | Record the issue with warning `readiness-error`. |
 
@@ -128,12 +135,20 @@ Inheritance exists because, with one lane per repository, every delivery
 moves the base branch. Without it, every next issue of a healthy repository
 would wait a whole attempt on the exact new revision. A base branch rarely
 goes from ready to red in one merge, and when it does, the new record's own
-result gates every issue after it. The 24-hour window
-(`readiness.InheritWindow`) covers a working day's sequence of merges and
-keeps the inherited evidence recent: a repository idle for longer is
-checked on its exact base revision before its next issue. Each inherited
-issue is logged (`intake recorded issue #N: readiness-inherited from base
-revision <sha> (base revision <sha> is still checked)`).
+result gates every issue after it. The window (`readiness.Bounds.Inherit`)
+is one attempt bound for the plan: 1 h 25 min for 2 modules at the
+600-second timeout, at most 2 h 45 min. Worst case: a base revision that
+turns out not ready receives issues for at most one attempt bound after the
+previous revision's ready result, and only before its own first result; a
+repository idle for longer is checked on its exact base revision before its
+next issue. Only revisions first requested before the current one count as
+previous, so a revert never inherits from the revision it reverted.
+
+Inheritance is measured: each inherited issue is logged (`intake recorded
+issue #N: readiness-inherited from base revision <sha> (base revision <sha>
+is still checked)`), counted in `ai_sdlc_intake_readiness_inherited_total`,
+and the doctor's `repository-readiness` check reports the count in the
+newest intake log lines (`inheritedIssues`).
 
 A held issue is recorded and observed nowhere, exactly like a
 [lane hold](repository-lanes.md). The hold row in `intake_lane_holds`
@@ -190,11 +205,15 @@ re-check.
   intake 30 minutes after it was recorded, at most 4 times (about two hours,
   longer than the installer's one-hour CI cache fill wait). The first
   attempt after an install can run before the background fill completes;
-  the issue is then held as `checking` again instead of staying on a stale
-  cause until the next merge. An operator re-check resets the count.
+  the re-check then clears a stale cause without waiting for the next
+  merge. While it runs, the issue stays held under `cache-incomplete`. An
+  operator re-check resets the count.
 - **Operator.** After fixing the cause (refilling the cache, fixing the
   sandbox), ask for a re-check. It returns the record to `pending` with no
-  attempts and records who asked and why. It never calls the forge:
+  attempts and records who asked and why. Held issues stay held under the
+  prior cause until the re-check's result. Only the current base revision
+  runs: a re-check of an older revision is superseded by the intake's next
+  request. It never calls the forge:
 
   ```bash
   kubectl -n ai-sdlc-runtime exec deploy/ai-sdlc-intake -- \
@@ -210,9 +229,12 @@ re-check.
 
 When admission feedback is enabled, the release manager posts one comment
 per hold episode with a definitive cause, once that cause has lasted 2
-minutes since its first observation (`cache-incomplete`: 32 minutes, so
-only after it outlasted the automatic re-check) and only while a scan
-renewed the hold in the last 10 minutes. Each issue
+minutes since its first observation and only while a scan renewed the hold
+in the last 10 minutes. For `cache-incomplete` the wait is 32 minutes: the
+hold keeps that cause through the automatic re-check, so the comment goes
+out 32 minutes after the cause was first seen if the hold still names it.
+That can be while the re-check runs; the comment says the issue starts by
+itself once the repository is ready, which stays true. Each issue
 gets at most 3 such comments over its lifetime. The comment uses a fixed
 template per cause, with the marker `<!-- ai-sdlc:readiness-feedback v1 -->`.
 It tells the author that nothing is wrong with the issue and that it starts
@@ -322,8 +344,11 @@ column) reports the journal as partial until the migration runs.
 - A base branch that moves faster than one attempt makes issues fail open
   after the hold bound (`readiness-overdue`) rather than wait.
 - An inherited issue (`readiness-inherited`) can start on a base revision
-  that its own attempt later finds not ready. Verification still decides
-  that issue, and the new result holds every later one.
+  that its own attempt later finds not ready, within one attempt bound of
+  the previous ready result. Verification still decides that issue, and the
+  new result holds every later one.
+- Records carry no base branch name: an installation serves one base branch
+  per repository, so every record of a repository is on that branch.
 - At most 4 modules are checked. A repository with more modules has the
   rest checked only by verification.
 - The doctor reads the current worker pod's log. After a pod restart the

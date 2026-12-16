@@ -167,6 +167,7 @@ func main() {
 				metrics.IntakeReadinessFailOpen(w.Warning, 1)
 			}
 			metrics.IntakeReadinessFailOpen("gate-unavailable", result.ReadinessUnavailable)
+			metrics.IntakeReadinessInherited(len(result.ReadinessInherited))
 			if err != nil {
 				failing = true
 				log.Print(scanIncompleteLine(err))

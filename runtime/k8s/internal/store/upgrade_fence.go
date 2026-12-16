@@ -478,14 +478,16 @@ var NoChangeDiagnosticMigrations = []string{"0076_no_change_diagnostic.sql"}
 // RepositoryReadinessMigrations is NOT a relaxation either: 0078 adds the
 // repository_readiness record and the readiness_feedback journal (issues
 // #1339 and #1332), their owner policies, a SELECT-only policy that admits
-// the release manager to intake_lane_holds rows, and two columns (cause,
-// base_revision) plus a wider reason to intake_lane_holds. The configuration
+// the release manager to intake_lane_holds rows, and four nullable or
+// defaulted columns (cause, base_revision, checking_since, cause_since) with
+// their shape checks plus a wider reason to intake_lane_holds. The configuration
 // fence admits a source missing it by the same reviewed arguments as the
 // intake lane holds (0072) and the stop feedback journal (0075):
 //   - both tables are created empty and no migration fills them; every
 //     existing hold keeps its meaning (reason repository-busy, its blocking
-//     issue, an empty cause and no base revision, which the new shape check
-//     admits), and no existing policy is replaced;
+//     issue, an empty cause, no base revision and no checking or cause
+//     start, which the new shape checks admit), and no existing policy is
+//     replaced;
 //   - a readiness record is not work: no stage acts on it, a held issue has
 //     no intake revision, and the next scan after the upgrade decides again
 //     whether to hold or record it; a readiness attempt that was running is

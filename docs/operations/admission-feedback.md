@@ -496,8 +496,9 @@ names or build output.
   hold's `cause_since`). A `cache-incomplete` cause waits 30 minutes longer
   (`store.CacheRecheckAfter`): the intake re-checks it automatically after
   that time, because the CI cache fill may still be running after an
-  install, so it is commented on only once the automatic re-checks are
-  exhausted. A hold is commented on only while a scan renewed it in the last
+  install. The hold keeps the cause through the re-check, so the comment
+  goes out 32 minutes after the cause was first seen if the hold still names
+  it, possibly while the re-check runs. A hold is commented on only while a scan renewed it in the last
   10 minutes, and never while its cause is `checking`.
 - One live row per hold episode (`readiness_feedback`, unique on repository,
   issue and the hold's start among rows that are not superseded): a hold

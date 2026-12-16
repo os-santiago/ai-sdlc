@@ -77,7 +77,7 @@ func (p Poller) readinessGate(ctx context.Context, tx *sql.Tx, snapshot Snapshot
 	if err != nil {
 		return unavailable()
 	}
-	decision := readiness.Gate(record, time.Now(), readiness.HoldMaxFor(m), checkingSince)
+	decision := readiness.Gate(record, time.Now(), readiness.BoundsFor(m), checkingSince)
 	var out readinessOutcome
 	switch decision.Action {
 	case readiness.Hold:

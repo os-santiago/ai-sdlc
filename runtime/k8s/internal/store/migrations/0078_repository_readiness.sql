@@ -43,6 +43,12 @@ CREATE TABLE repository_readiness (
     cause text NOT NULL DEFAULT '' CHECK (cause IN ('', 'baseline-red', 'cache-incomplete', 'verification-unrunnable', 'infrastructure')),
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
     auto_rechecks integer NOT NULL DEFAULT 0 CHECK (auto_rechecks BETWEEN 0 AND 4),
+    -- The result this base revision had before a re-check returned it to
+    -- pending (automatic cache-incomplete re-check or operator re-check):
+    -- ready, a not-ready cause or infrastructure; '' when it never finished.
+    -- While it is checked again, the gate holds under a prior not-ready
+    -- cause and never inherits an earlier revision's result for it.
+    prior_result text NOT NULL DEFAULT '' CHECK (prior_result IN ('', 'ready', 'baseline-red', 'cache-incomplete', 'verification-unrunnable', 'infrastructure')),
     next_attempt_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     lease_token text CHECK (lease_token IS NULL OR lease_token ~ '^[0-9a-f-]{36}$'),
     lease_until timestamptz,
@@ -55,6 +61,9 @@ CREATE TABLE repository_readiness (
     -- (1 or 2), PipelineRun name and state, at most 32 entries.
     pipeline_runs jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(pipeline_runs) = 'array' AND jsonb_array_length(pipeline_runs) <= 32),
     requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    -- The first request of this base revision, never updated: the order of
+    -- base revisions for inheritance (requested_at moves with re-requests).
+    first_requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     started_at timestamptz,
     finished_at timestamptz,
     recheck_actor text CHECK (recheck_actor IS NULL OR recheck_actor ~ '^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$'),
@@ -105,6 +114,8 @@ ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_checking_since
 -- The first observation of the hold's current cause: readiness feedback
 -- settles from it, not from the start of the whole hold.
 ALTER TABLE intake_lane_holds ADD COLUMN cause_since timestamptz;
+ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_cause_since
+    CHECK ((reason = 'repository-not-ready') = (cause_since IS NOT NULL));
 ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_shape CHECK (
     (reason = 'repository-busy' AND blocking_issue IS NOT NULL AND cause = '' AND base_revision IS NULL)
     OR (reason = 'repository-not-ready' AND blocking_issue IS NULL AND cause <> '' AND base_revision IS NOT NULL));

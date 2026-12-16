@@ -19,9 +19,9 @@ var intakePrivileges = append([]string{
 // cannot write a result, a lease, the run list or the flaky tests: only the
 // worker's update policy and grants admit those (readinessWorkerPrivileges).
 var intakeReadinessPrivileges = []string{
-	`GRANT SELECT(repository,base_revision,state,cause,attempts,auto_rechecks,lease_until,flaky_tests,failing_tests,requested_at,started_at,finished_at,next_attempt_at) ON repository_readiness TO aisdlc_intake`,
+	`GRANT SELECT(repository,base_revision,state,cause,attempts,auto_rechecks,prior_result,first_requested_at,lease_until,flaky_tests,failing_tests,requested_at,started_at,finished_at,next_attempt_at) ON repository_readiness TO aisdlc_intake`,
 	`GRANT INSERT(repository,base_revision) ON repository_readiness TO aisdlc_intake`,
-	`GRANT UPDATE(state,cause,attempts,auto_rechecks,next_attempt_at,requested_at,started_at,finished_at,recheck_actor,recheck_note,rechecked_at) ON repository_readiness TO aisdlc_intake`,
+	`GRANT UPDATE(state,cause,attempts,auto_rechecks,prior_result,next_attempt_at,requested_at,started_at,finished_at,recheck_actor,recheck_note,rechecked_at) ON repository_readiness TO aisdlc_intake`,
 }
 
 // intakeLanePrivileges serve one lane per repository (migration 0072,

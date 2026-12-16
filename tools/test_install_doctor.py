@@ -488,6 +488,15 @@ class DoctorTests(unittest.TestCase):
         self.assertIn('fix or quarantine the named flaky tests', result['remedy'])
         self.assertNotIn('recheck-readiness', result['remedy'])
 
+    def test_repository_readiness_counts_inherited_issues_from_the_intake_log(self):
+        prefix = '2026-12-16T01:%02d:00.000000000Z 2026/12/16 01:%02d:00 '
+        line = 'intake recorded issue #%d: readiness-inherited from base revision ' + 'a' * 40 + ' (base revision ' + 'b' * 40 + ' is still checked)\n'
+        self.cluster['intakeLog'] = prefix % (1, 1) + line % 7 + prefix % (2, 2) + line % 8 + prefix % (3, 3) + 'intake scan complete\n'
+        result = self.readiness(self.readiness_line(9, 'ready attempt=1/3'))
+        self.assertEqual((result['status'], result['reason']), ('ok', 'repository-ready'))
+        self.assertEqual(result['detail']['inheritedIssues'], 2)
+        self.assertEqual(result['detail']['inheritedWindow'], 'last %d intake log lines' % install_doctor.INTAKE_LOG_TAIL)
+
     def test_repository_readiness_retrying_and_error_warn(self):
         result = self.readiness(self.readiness_line(5, 'retrying attempt=2/3 cause=infrastructure'))
         self.assertEqual((result['status'], result['reason']), ('warn', 'repository-readiness-retrying'))

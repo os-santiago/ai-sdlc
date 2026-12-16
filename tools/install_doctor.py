@@ -694,6 +694,21 @@ READINESS_REMEDIES = {
 }
 
 
+READINESS_INHERITED_LINE = re.compile(r'intake recorded issue #[0-9]{1,9}: readiness-inherited from base revision [0-9a-f]{40} '
+                                      r'\(base revision [0-9a-f]{40} is still checked\)$')
+
+
+def readiness_inherited_count(run, kubectl):
+    """How many issues the newest intake log lines recorded on inherited
+    readiness (readiness-inherited), or None when the log cannot be read.
+    The metric ai_sdlc_intake_readiness_inherited_total counts them over the
+    intake's lifetime; this is the doctor's recent window."""
+    result = run(kubectl + list(INTAKE_LOG_READ), capture_output=True, check=False)
+    if result.returncode != 0:
+        return None
+    return sum(1 for line in result.stdout.splitlines() if READINESS_INHERITED_LINE.search(line.partition(' ')[2]))
+
+
 def recheck_command(kubeconfig, context):
     """The readiness re-check, bound to this installation's kubeconfig and
     context (the operator's default context may select another cluster)."""
@@ -730,6 +745,11 @@ def repository_readiness_check(run, kubectl, deployments, kubeconfig, context):
     repository, revision, result, attempt, attempts, cause, failing, flaky_count, flaky = match.groups()
     detail = {'repository': repository, 'baseRevision': revision, 'attempt': int(attempt), 'attempts': int(attempts),
               'checkedAt': stamp}
+    inherited = readiness_inherited_count(run, kubectl) if INTAKE_DEPLOYMENT in deployments else None
+    if inherited:
+        # Issues recorded on an earlier base revision's ready result while
+        # their own base revision was checked (last INTAKE_LOG_TAIL lines).
+        detail.update(inheritedIssues=inherited, inheritedWindow='last %d intake log lines' % INTAKE_LOG_TAIL)
     recheck = ', then re-check with: ' + recheck_command(kubeconfig, context) + READINESS_DOCS
     if result == 'ready':
         if flaky_count:

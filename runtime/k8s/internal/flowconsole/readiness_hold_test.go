@@ -16,10 +16,10 @@ import (
 func TestReadinessHoldIsWaitingAndHeldInTheFunnel(t *testing.T) {
 	f := newJournalFixture(t)
 	f.seed(t,
-		fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at) VALUES('%s',70,NULL,'repository-not-ready','baseline-red','%040d',%s,%s)`,
-			f.repository, 0, f.at(-20), f.at(-1)),
-		fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at,released_at,checking_since) VALUES('%s',71,NULL,'repository-not-ready','checking','%040d',%s,%s,%s,%s)`,
-			f.repository, 0, f.at(-30), f.at(-10), f.at(-9), f.at(-30)))
+		fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at,cause_since) VALUES('%s',70,NULL,'repository-not-ready','baseline-red','%040d',%s,%s,%s)`,
+			f.repository, 0, f.at(-20), f.at(-1), f.at(-20)),
+		fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at,released_at,checking_since,cause_since) VALUES('%s',71,NULL,'repository-not-ready','checking','%040d',%s,%s,%s,%s,%s)`,
+			f.repository, 0, f.at(-30), f.at(-10), f.at(-9), f.at(-30), f.at(-30)))
 	events := f.derive(t)["intake"]
 	held := must(t, events, flowevent.KindWaiting, "held", "repository-not-ready")
 	if held.Issue != 70 || held.Attributes["reason"] != "baseline-red" || held.Attributes["waitedMs"] != "1140000" {
