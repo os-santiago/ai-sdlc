@@ -57,7 +57,9 @@ edits:
 | `<job> (<workflow>) runs: ...` | The commands of the required job. Make `verification.command` run the same tests (next section). |
 | `CI sets up java 17; the proposed image provides JDK 25` | Replace `verification.image` with an image pinned by digest that has the CI version, when the difference matters to the tests. |
 | `WARNING: the checkout is on branch "master"` | Rename the default branch to `main`. |
-| `... uses Testcontainers ...`, `... uses MongoDB ...` | The verifier has no container engine; see [Docker-dependent tests](#docker-dependent-tests). |
+| `WARNING: <module> excludes the integration tests ...`, `WARNING: <module> runs with -DskipITs ...`, `WARNING: <module> needs Docker ...` | Tests that start containers were found; the proposal changed the command for that module, or made it fail until you edit it. See [Docker-dependent tests](#docker-dependent-tests). |
+| `... skip themselves without Docker ...`, `... depends on org.testcontainers...`, `... uses MongoDB ...` | The verifier has no container engine; see [Docker-dependent tests](#docker-dependent-tests). |
+| `... at least N test cases ...` | The case count is near or over the report bound; see [step 3](#3-make-verification-match-ci), item 5. |
 | `PostgreSQL sidecar ...` | Check the database name and that the schema is created at startup. Spring Boot gets a sidecar only when its default profile sets a PostgreSQL URL. |
 | `No JUnit report is configured` | Configure a reporter that writes one file and set `verification.result.junitPath`. Without a report, decisions are weak and the reviewer judges them. |
 | `Check publication.allow` | Narrow or widen the source directories a candidate may change; see [scope limits](#scope-limits). |
@@ -106,21 +108,69 @@ Open the workflow of the required check and compare it with
 
 4. **Same toolchain version**, through `verification.image`.
 5. **One JUnit report within the parser's bounds**: at most 512 test cases
-   (`MaxTests`), 64 MiB, names up to 1 KiB. A larger suite needs a narrower
-   command, for example per module in separate installations.
+   (`MaxTests`), 64 MiB, names up to 1 KiB. The runner refuses a larger
+   report, so no verification can decide; a larger suite needs a narrower
+   command, for example per module in separate installations. The proposal
+   counts the verified modules' test annotations (`@Test`,
+   `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`,
+   plus the tests a class inherits from a test class of its module, without
+   the integration tests its Docker handling skips or excludes) and
+   notes a count above 384; above 512 the note is a `WARNING`. The count is
+   a lower bound, because a parameterized or dynamic test reports one case
+   per invocation: for quarkus-super-heroes it gives 303 for rest-villains
+   and rest-heroes, which report 319 cases, and 518 for all eight of the
+   repository's test-bearing modules, so the full proposal is flagged. Count
+   the cases of the first local run (step 4).
 
 ### Docker-dependent tests
 
-Hosted CI runners have Docker; the verifier does not. Tests that start
-containers (Testcontainers, Spring Boot Docker Compose, Quarkus Dev Services)
-either fail offline or, when they are written to be disabled without Docker
-(`@Testcontainers(disabledWithoutDocker = true)`, `assumeTrue` on Docker),
-are skipped. Then verification runs fewer tests than CI, and a candidate that
-breaks only those tests passes verification and fails CI. Look for skipped
-tests in the first JUnit report. Where a test only needs a database on
-`localhost`, declare it as a reviewed
+Hosted CI runners have Docker; the verifier does not (Kata or gVisor, network
+`none`). A test that starts a container fails offline, and with it every
+verification run. For each Maven module, `init-manifest` reads the module's
+POM (and the root POM it inherits from) and its test sources (up to 2,000
+files per module, 16 MiB in all, 256 KiB per file and 16 directory levels; a
+bigger tree gets a `WARNING` that the scan was incomplete), and handles what it finds:
+
+| Found | Proposal | Note |
+|---|---|---|
+| An integration test (Failsafe's names: `IT*`, `*IT`, `*ITCase`, and not also a Surefire name) that starts its own container (`org.testcontainers`, `@Testcontainers`, `GenericContainer`, `DockerComposeContainer`, `DockerClientFactory`), that no other test names, and whose name is unique in the module (at most 8 such tests, and only while the command stays within its 1,024-byte argument), when the POM configures no Failsafe `includes`, `excludes` or `test` (in the main build or any profile) | The module runs `verify -Dit.test=IT*,*IT,*ITCase,!<Name>... -Dfailsafe.failIfNoSpecifiedTests=false`: every other integration test still runs | `WARNING: <module> excludes the integration tests ...` |
+| More such tests, container test code that only integration tests use (an abstract base class, a Quarkus test resource), an exclusion list too long for the command, an integration test in a module whose POM configures Failsafe's selection in its build or any profile (`-Dit.test` would replace it), or a Failsafe configuration that names Docker or Testcontainers | The module runs `verify -DskipITs`: none of its integration tests runs | `WARNING: <module> runs with -DskipITs ...` |
+| A concrete class Surefire runs (default names `Test*`, `*Test`, `*Tests`, `*TestCase`, even when an integration test extends it or the name also matches Failsafe's, as `ITEMRepositoryTest`; any concrete class when the POM configures Surefire's `includes` or `test`; `excludes` keep its default names), test code such a class or a class outside both defaults uses, that starts a container, a Docker build plugin (`docker-maven-plugin`, `dockerfile-maven-plugin`, `docker-compose-maven-plugin`) with an execution that has a goal and no phase after `verify`, or a Quarkus container-image extension with `quarkus.container-image.build=true` (the image is built in the package phase, before Failsafe, and needs an engine; `-Dquarkus.container-image.build=false` builds the jar instead, which `@QuarkusIntegrationTest` then tests) | A placeholder: the command does not build the module; it prints `AI-SDLC-REVIEW-DOCKER: <module> needs Docker; edit verification.command` and fails, so every run fails until you edit it | `WARNING: <module> needs Docker ...`, naming what was found |
+| A container test that skips itself without Docker: `@Testcontainers(disabledWithoutDocker = true)`, `@EnabledIfDockerAvailable` or `@DisabledIfDockerUnavailable` on any class (subclasses inherit it, so a gated abstract base gates its tests), or an `isDockerAvailable()` call in a test class (in a helper, the call does not gate the tests that use it) | No change: verification skips it, CI runs it | `... skip themselves without Docker ...` |
+| A Testcontainers dependency and no test that starts a container | No change | `WARNING: <module> depends on ...`: check with a local run |
+
+Every change is named in the notes: none is silent. Two details matter if
+you edit these switches by hand:
+
+- An `-Dit.test` with exclusions only (`-Dit.test=!SlowIT`) makes Failsafe
+  run **every** test class, the unit tests included, in the
+  integration-test phase. Measured on quarkus-super-heroes rest-villains:
+  `-Dit.test=!UIResourceIT` ran the unit test classes in Failsafe too, while
+  `-Dit.test=IT*,*IT,*ITCase,!UIResourceIT` ran the 22 remaining
+  integration test cases (25 without the exclusion). State the includes.
+- The proposal sets per-module switches through a shell variable, so the
+  generator and the reviewer are not told about these exclusions the way
+  they are told about a literal `-Dtest=!...` argument
+  ([only executed tests count as coverage](operations/verification-repair.md#only-executed-tests-count-as-coverage)).
+  The JUnit report still shows what ran.
+
+Then pick the narrowest fix the review allows: where a test only needs a
+database on `localhost`, declare it as a reviewed
 [service](operations/project-manifest-installation.md#optional-backing-services-for-the-tests)
-and configure the test to use it; accept the rest as a known gap.
+and configure the test to use it; otherwise exclude only the tests that need
+Docker, and accept them as a known gap. A candidate that breaks only an
+excluded test passes verification and then fails CI. The scan reads files
+only; it does not resolve a test library that starts containers itself, so
+run the command locally (step 4) before installing.
+
+The scan matches text and names, so it errs towards changing the command
+(fail-closed), never towards a silent pass: a marker in a comment or a
+string counts as a container, a class name in a comment counts as a use, and
+a class is named after its file (a Kotlin file whose class has another name,
+or with several classes, is read as one class with the file's name). The
+review notes name what was found; undo a change the notes show is wrong.
+Each file is tokenized once, so the scan stays linear: about 1.3 s for 2,000
+files and 16 MiB.
 
 ## 4. Check it locally before installing
 
@@ -160,7 +210,7 @@ the repository as untrusted code: run its build only in containers.
    `env -i PATH=/usr/local/go/bin:/usr/local/cargo/bin:/opt/java/openjdk/bin:/usr/local/bin:/usr/bin:/bin HOME=/tmp TMPDIR=/tmp LC_ALL=C.UTF-8 TZ=UTC CI=1`
    plus `verification.env`.
 3. **Check the result**: exit code 0 on the default branch, the JUnit file at
-   `junitPath`, and the skipped tests.
+   `junitPath`, the skipped tests, and the [memory](#memory) the run used.
 4. **Break something CI would catch** (a test assertion, a type error, a
    formatting violation) and check that the command, or an analysis command,
    now fails.
@@ -168,6 +218,44 @@ the repository as untrusted code: run its build only in containers.
 Remove the pod and its containers afterwards. On SELinux hosts, mount a
 directory that several pods share (the cache) with `:z`; a private `:Z`
 relabel by a second pod breaks the first one.
+
+### Memory
+
+`verification.memory` (proposal: `3Gi` for Maven and Gradle, `1Gi` for npm,
+`512Mi` for Go and Python) is the tests container's limit, set per project
+in the manifest. A run that the out-of-memory killer stops is decided as
+`verification-out-of-memory`, an infrastructure stop that spends no repair
+([verification-repair](operations/verification-repair.md)). Size it from a
+local run, and read the right counter: the cgroup's `memory.peak` counts the
+page cache, which the kernel fills up to the limit and reclaims under
+pressure, so a long build reports a peak near the limit even with room to
+spare. The memory that cannot be reclaimed is the `anon` line of the
+container's `/sys/fs/cgroup/memory.stat`; sample it during the run, for
+example every second from a background loop in the test container.
+
+Measured on quarkus-super-heroes (UI-tests example, `mvn verify` on two
+modules with browser UI tests and `@QuarkusIntegrationTest`, 2 CPUs and a
+3 GiB limit, podman with runc): `memory.peak` reached the full 3 GiB, the
+`memory.events` `max` counter was 1 and `oom_kill` 0, while the anonymous
+memory peaked at 2.09 GB (65% of the limit) and the page cache at 1.08 GB.
+The plain rest-villains module (`verify` with integration tests, Maven image)
+peaked at 1.31 GB anonymous. The default therefore stays at 3 GiB. Raise
+`verification.memory` when the sampled anonymous peak exceeds about 80% of
+the limit, or after a `verification-out-of-memory` stop. Each GiB costs three
+GiB of the verification namespace's quota, because three runs (baseline,
+cross and candidate) may run at once, and the installer sizes that quota
+from the manifest.
+
+The JVMs size themselves from the limit: each takes at most 25% of it as heap
+by default (`MaxRAMPercentage`), and a Maven `verify` with integration tests
+runs up to three at once (Maven, the forked test JVM and the packaged
+application of `@QuarkusIntegrationTest`), plus a browser for UI tests. No
+JVM option is needed at 3 GiB. If you set one, prefer
+`JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=...` in `verification.env`, which
+every JVM reads; `MAVEN_OPTS` sizes only Maven's own JVM, and setting it
+also stops the generator from being told about the command's test
+exclusions (the derivation drops them when a runner's option variable is
+set).
 
 ## 5. The dependency cache
 
@@ -265,7 +353,9 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
 - Only `main` as the base branch, and only GitHub with GitHub Actions checks
   detected (other CI systems: pass `--check`).
 - No container engine during verification: Docker-dependent tests are
-  skipped or fail (see above).
+  excluded, skipped or fail, and `init-manifest` names each case (see
+  [Docker-dependent tests](#docker-dependent-tests)); its scan reads Maven
+  POMs and test sources only (Gradle gets a generic note).
 - The dependency cache is automated for Maven only; npm is filled by hand;
   Gradle, Go and Python dependencies must be in the image. pnpm and Yarn need
   a custom image.

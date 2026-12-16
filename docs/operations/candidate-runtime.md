@@ -540,33 +540,56 @@ Tools are off by default. Enable them at installation:
   program. This changes the SCC configuration of every generation, with or
   without tools.
 
-Manifest example for quarkus-super-heroes, added to its project manifest:
+Manifest example for quarkus-super-heroes, added to its project manifest
+(the plain Maven image variant, as in
+[`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json)):
 
 ```json
 "tekton": {
   "modules": {
     "rest-villains": {"services": ["postgres"],
-                      "mavenArgs": ["-Dtest=!UIResourceTests,!*IT", "-Dsurefire.failIfNoSpecifiedTests=false", "-DskipITs=true"]},
-    "rest-heroes":   {"services": ["postgres"],
                       "mavenArgs": ["-Dtest=!UIResourceTests,!*IT", "-Dsurefire.failIfNoSpecifiedTests=false", "-DskipITs=true"]}
   },
   "tools": [{"name": "build_test", "pipeline": "maven-build-test"}]
 }
 ```
 
-The generator then sees `mcp__ai-sdlc__build_test` with the target enum
-`rest-heroes` and `rest-villains`. These modules exclude `UIResourceTests`
-because they run in the plain Maven image; with `"browser": true` and
-`-Dtest=!*IT` instead they run the UI tests in the `-browser` pipeline
-([enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)), and each
-result adds `"browser": true`. `-DskipITs=true` keeps a tool call to the
-unit tests, so it fits the per-call window; the independent verification still
-runs the manifest's full `verification` command, which in the UI-tests example
-also runs the integration tests (`mvn verify`, as the fork's required check
-does), so an integration failure reaches the generator as verification
-feedback. Each tool run is one module in
+The generator then sees `mcp__ai-sdlc__build_test` with the target enum of
+the declared modules. **A module's `mavenArgs` select the tests that
+verification runs** (#1303), so a tool call fails on what verification
+would refuse before the generation ends, instead of after it, when the
+refusal spends the work item's single repair:
+
+- The plain example's verification runs `mvn test` with
+  `-Dtest=!UIResourceTests,!*IT` (its Maven image has no browser), so its
+  module selects the same unit tests and skips Failsafe (`-DskipITs=true`):
+  the catalog task runs `verify`, which would otherwise run the integration
+  tests that verification does not.
+- The UI-tests example
+  ([`examples/quarkus-super-heroes-ui-tests.project.json`](../../examples/quarkus-super-heroes-ui-tests.project.json))
+  verifies with `mvn verify`, integration tests included, as the fork's
+  required check does. Its modules set `"browser": true` and pass the
+  catalog's reviewed switches, `-Dtest=!*IT
+  -Dsurefire.failIfNoSpecifiedTests=false
+  -Dfailsafe.failIfNoSpecifiedTests=false`, with no `-DskipITs`: `-Dtest`
+  selects Surefire's tests only, and Failsafe, which reads `it.test`, still
+  runs every `*IT` class (rest-villains 140 Surefire and 25 Failsafe tests,
+  rest-heroes 129 and 25), so the UI tests run in the `-browser` pipeline
+  ([enable browser UI tests](tekton-ci.md#enable-browser-ui-tests)) and each
+  result adds `"browser": true`.
+
+The trade-off is time. Running the integration tests made the two-module
+verification 34% longer on a local runc host (220 s against 164 s, about 28 s
+more per module), and a tool call runs one module. A unit-only module took
+4 to 5 minutes on Kata over network storage, so with integration tests a
+call can approach the 600-second tool window that `./install.sh openshift
+up` defaults to on Kata (`generationToolSeconds`, at most 900). A call that
+outlives its window returns a timeout to the generator (`tool_deadline`) and
+spends no repair; if that happens, raise `generationToolSeconds`, rather than
+skip the integration tests again. Verification remains authoritative either
+way: it runs the manifest's full `verification` command. Each tool run is one module in
 its own pod, so the catalog's single `postgres` sidecar on port 5432 serves
-both modules: the task sets `QUARKUS_DATASOURCE_JDBC_URL` and
+every module: the task sets `QUARKUS_DATASOURCE_JDBC_URL` and
 `QUARKUS_DATASOURCE_REACTIVE_URL` to it (database and user `ci`, no password).
 The two-database layout of the `verification` section (rest-heroes on 5433)
 is needed only because verification runs both modules in one pod. The catalog
