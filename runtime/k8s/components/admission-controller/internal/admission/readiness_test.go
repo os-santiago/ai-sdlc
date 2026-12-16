@@ -225,6 +225,13 @@ func TestNestedCriteriaKeepTheirCondition(t *testing.T) {
 		got[2].text != "For heroes: Heroes are sorted by name." {
 		t.Fatalf("%#v", got)
 	}
+	// Hard-wrapped lines join the label or bullet they continue, in text only.
+	body = "## Acceptance criteria\n\nFor a villain, on the public\nheroes endpoint:\n- It works\n  correctly\n"
+	issue = Issue{Title: "fix(x): y", Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	if got := criteriaInContext(issue); len(got) != 1 || got[0].own != "It works" ||
+		got[0].text != "For a villain, on the public heroes endpoint: It works correctly" {
+		t.Fatalf("%#v", got)
+	}
 }
 
 // Audit B1: an author controls the criteria count (a 128 KiB body holds

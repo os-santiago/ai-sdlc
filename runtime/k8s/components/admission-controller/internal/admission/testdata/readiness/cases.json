@@ -32,7 +32,13 @@
   "The client is robust against a dropped connection and retries once",
   "Audit logging is enhanced with the actor and timestamp",
   "Contrast improves to meet WCAG AA on the hero card",
-  "Hero images are cached so repeat visits are faster"
+  "Hero images are cached so repeat visits are faster",
+  "The login redirect loop is fixed",
+  "Title is fixed",
+  "Navigation bar is fixed",
+  "The hero import is stable",
+  "La importación de héroes es estable",
+  "Dark mode looks good"
  ],
  "vague": [
   "The thing is fixed.",
@@ -51,7 +57,10 @@
   "The bug is fixed",
   "The page loads faster.",
   "Error handling is improved.",
-  "The form is more intuitive."
+  "The form is more intuitive.",
+  "El problema está resuelto.",
+  "This is good.",
+  "Everything works fine."
  ],
  "contradictory": [
   [
@@ -197,6 +206,18 @@
   {
    "contradictory": true,
    "body": "## Acceptance criteria\n\nFor villains:\n- `GET /api/item/{id}` returns `404`\n- `GET /api/item/{id}` returns `410`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- Before this change, with the default configuration and\n  an empty database:\n  - `GET /api/heroes/random` returns `500`\n- After this change, with the default configuration and\n  an empty database:\n  - `GET /api/heroes/random` returns `404`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\nFor a request from a villain account, on the public\nheroes endpoint:\n- `GET /api/heroes` returns `403`\n\nFor a request from a hero account, on the public\nheroes endpoint:\n- `GET /api/heroes` returns `200`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- `GET /api/heroes` returns `403` for a request\n  from a villain account\n- `GET /api/heroes` returns `200` for a request\n  from a hero account\n"
   }
  ]
 }

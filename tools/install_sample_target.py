@@ -197,7 +197,7 @@ def check_body(body):
         section = re.split(r'^#{1,6}[ \t]', body[match.end():], maxsplit=1, flags=re.MULTILINE)[0]
         # Nested bullets and label lines are read as context (#1345).
         items = admission_readiness.section_items(section)
-        if not any(kind != 'label' for _, _, kind in items):
+        if not any(item[2] != 'label' for item in items):
             problems.append('the acceptance criteria heading has no list under it')
         # The refusing readiness rules (#1340), with the patterns admission
         # compiles: an issue admission would refuse is not filed.

@@ -56,14 +56,18 @@ const (
 
 // vagueCriterion is the vague class, as a whole-criterion shape: the vague
 // phrase IS the predicate. Either the criterion is only a vague phrase
-// ("Faster", "Funciona correctamente", "It works correctly") or it is a short
-// subject of at most four words, an optional copula or verb, and vague
-// phrases joined by "and"/"or" ("The page loads faster.", "Error handling is
-// improved.", "La pantalla es más rápida y mejor"). A vague word anywhere
-// else ("Hero images are cached so repeat visits are faster", "The cleaner
-// job removes expired sessions") never makes a criterion vague: a sentence
-// that says more than that states something to check.
-var vagueCriterion = regexp.MustCompile(`(?i)^\s*(\S+\s+){0,4}((is|are|was|were|gets?|got|becomes?|feels?|looks?|seems?|loads?|runs?|should be|se|es|est[aá]|son|est[aá]n|queda|fica|é|s[aã]o|ser|be)\s+)?((much |a lot |way |far )?(more |m[aá]s |mais )?(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|intuitive|robust|seamless|user[- ]friendly|polished|optimi[sz]ed|enhanced|improved|reliable|stable|r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?|estables?|robust[oa]s?|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|amigable|amig[aá]vel)|(works?|working|functions?|funciona(r)?) (correctly|properly|fine|well|as (expected|intended|designed)|correctamente|bien|como se espera|corretamente|bem|como esperado)|should (just )?work|(now )?(fixed|resolved|solved|arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])|good|fine|nice|great)((\s*,\s*|\s+(and|or|y|e|o)\s+)((much |a lot |way |far )?(more |m[aá]s |mais )?(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|intuitive|robust|seamless|user[- ]friendly|polished|optimi[sz]ed|enhanced|improved|reliable|stable|r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?|estables?|robust[oa]s?|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|amigable|amig[aá]vel)|(works?|working|functions?|funciona(r)?) (correctly|properly|fine|well|as (expected|intended|designed)|correctamente|bien|como se espera|corretamente|bem|como esperado)|should (just )?work|(now )?(fixed|resolved|solved|arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])|good|fine|nice|great))*(\s+(with it|for (the )?users?|to use|overall|than before|than today|now|as appropriate|in general|en general))?[\s.!]*$`)
+// ("Faster", "Funciona correctamente", "It works correctly"), optionally
+// after a generic subject ("The thing is fixed.", "El problema está
+// resuelto"), or it is a short subject of at most four words, an optional
+// copula or verb, and relative vague phrases joined by "and"/"or": a
+// comparison with no baseline or "works correctly" ("Search is faster.",
+// "The form is more intuitive.", "The code works correctly.", "La pantalla
+// es más rápida y mejor"). An absolute word after a specific subject is a
+// claim a reviewer can check ("The login redirect loop is fixed", "Title is
+// fixed", "The hero import is stable", "Dark mode looks good"), and a vague
+// word anywhere else ("Hero images are cached so repeat visits are faster")
+// never makes a criterion vague.
+var vagueCriterion = regexp.MustCompile(`(?i)^\s*((\S+\s+){0,4}((is|are|was|were|gets?|got|becomes?|feels?|looks?|seems?|loads?|runs?|should be|se|es|est[aá]|son|est[aá]n|queda|fica|é|s[aã]o|ser|be)\s+)?((much |a lot |way |far )?(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|optimi[sz]ed|enhanced|improved|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?)|(much |a lot |way |far )?(more|m[aá]s|mais) (faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|optimi[sz]ed|enhanced|improved|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|intuitive|robust|seamless|user[- ]friendly|polished|reliable|stable|r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?|estables?|robust[oa]s?|amigable|amig[aá]vel|(now )?(fixed|resolved|solved|arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])|good|fine|nice|great)|(works?|working|functions?|funciona(r)?) (correctly|properly|fine|well|as (expected|intended|designed)|correctamente|bien|como se espera|corretamente|bem|como esperado)|should (just )?work)((\s*,\s*|\s+(and|or|y|e|o)\s+)((much |a lot |way |far )?(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|optimi[sz]ed|enhanced|improved|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?)|(much |a lot |way |far )?(more|m[aá]s|mais) (faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|optimi[sz]ed|enhanced|improved|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|intuitive|robust|seamless|user[- ]friendly|polished|reliable|stable|r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?|estables?|robust[oa]s?|amigable|amig[aá]vel|(now )?(fixed|resolved|solved|arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])|good|fine|nice|great)|(works?|working|functions?|funciona(r)?) (correctly|properly|fine|well|as (expected|intended|designed)|correctamente|bien|como se espera|corretamente|bem|como esperado)|should (just )?work))*|((it|this|that|the thing|the bug|the issue|the problem|everything|the app|the system|esto|eso|el problema|el error|o problema|isso|tudo)\s+)?((is|are|was|were|gets?|got|becomes?|feels?|looks?|seems?|loads?|runs?|should be|se|es|est[aá]|son|est[aá]n|queda|fica|é|s[aã]o|ser|be)\s+)?((much |a lot |way |far )?((more|m[aá]s|mais) )?(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|optimi[sz]ed|enhanced|improved|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|intuitive|robust|seamless|user[- ]friendly|polished|reliable|stable|r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?|estables?|robust[oa]s?|amigable|amig[aá]vel|(now )?(fixed|resolved|solved|arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])|good|fine|nice|great)|(works?|working|functions?|funciona(r)?) (correctly|properly|fine|well|as (expected|intended|designed)|correctamente|bien|como se espera|corretamente|bem|como esperado)|should (just )?work)((\s*,\s*|\s+(and|or|y|e|o)\s+)((much |a lot |way |far )?((more|m[aá]s|mais) )?(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|optimi[sz]ed|enhanced|improved|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|intuitive|robust|seamless|user[- ]friendly|polished|reliable|stable|r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?|estables?|robust[oa]s?|amigable|amig[aá]vel|(now )?(fixed|resolved|solved|arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])|good|fine|nice|great)|(works?|working|functions?|funciona(r)?) (correctly|properly|fine|well|as (expected|intended|designed)|correctamente|bien|como se espera|corretamente|bem|como esperado)|should (just )?work))*)(\s+(with it|for (the )?users?|to use|overall|than before|than today|now|as appropriate|in general|en general))?[\s.!]*$`)
 
 // concreteEvidence names something concrete: a code span, a quoted literal,
 // a digit, an HTTP method, an endpoint, directory or file path. A criterion
@@ -199,7 +203,8 @@ func formModuleAnswered(body string) bool {
 // ancestors' text (compared by the contradiction rule). A criterion that
 // only introduces others is not judged: a parent bullet ending with ":"
 // that has children, or an emphasis-only line ("**As an admin**", which the
-// bullet grammar reads as a "*" bullet).
+// bullet grammar reads as a "*" bullet). Hard-wrapped lines join the label
+// or bullet they continue, in text only.
 type contextualCriterion struct {
 	own, text string
 	judged    bool
@@ -235,27 +240,38 @@ func criteriaInContext(issue Issue) []contextualCriterion {
 	}
 	var entries []entry
 	matched := 0
+	last := -1 // the entry the previous line belongs to; -1 after a blank line
 	for _, raw := range strings.Split(issue.Body, "\n")[selected.Line+1:] {
-		if matched == len(criteria) {
-			break
-		}
 		line := strings.TrimRight(raw, "\r")
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || heading.MatchString(line) {
-			continue
-		}
 		criterion, _, ok := criterionLine(line)
+		// A hard-wrapped line continues the entry above it: one more line of a
+		// label, or an indented line right after a bullet. It adds context
+		// (text), never a criterion (own).
+		continues := trimmed != "" && !ok && !heading.MatchString(line) && last >= 0 &&
+			(entries[last].label || indentation(line) > entries[last].indent)
+		if matched == len(criteria) && !continues {
+			break
+		}
 		switch {
+		case trimmed == "" || heading.MatchString(line):
+			last = -1
+		case continues:
+			entries[last].text += " " + trimmed
 		case ok && criterion == criteria[matched] && emphasisLine.MatchString(line):
 			entries = append(entries, entry{indent: -1, criterion: matched, text: strings.Trim(trimmed, "*_ \t"), label: true})
 			matched++
+			last = len(entries) - 1
 		case ok && criterion == criteria[matched]:
 			entries = append(entries, entry{indent: indentation(line), criterion: matched, text: criterion})
 			matched++
+			last = len(entries) - 1
 		case ok:
 			// A bullet the extraction skipped (for example in a fence).
+			last = -1
 		default:
 			entries = append(entries, entry{indent: -1, criterion: -1, text: trimmed, label: true})
+			last = len(entries) - 1
 		}
 	}
 	if matched != len(criteria) {

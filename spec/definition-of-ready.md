@@ -135,17 +135,20 @@ RD1  1-8 criteria. Zero: R2/R3 (acceptance-criteria-missing). Above
 RD2  No criterion is in the vague class: the vague phrase is the whole
      predicate and nothing concrete is named. Vague means the criterion is
      only a vague phrase ("Faster", "Funciona correctamente", "It works
-     correctly"), or a subject of at most four words, a linking verb ("is",
-     "are", "loads", "feels", "es", "está", "se") and a vague phrase with
-     nothing after it ("The page loads faster.", "Error handling is
-     improved.", "La pantalla es más rápida"). Vague phrases are such as
-     "works correctly", "is fixed", "faster", "better", "smoother",
-     "improved", "intuitive", "robust", "user-friendly", and their Spanish
-     and Portuguese equivalents. Concrete is a digit, code span, quoted
-     literal, HTTP method, endpoint or file path. Anything said after the
-     vague phrase ("is robust against a dropped connection and retries
-     once", "is enhanced with the actor and timestamp") or a predicate that
-     is not vague ("removes expired sessions") takes the criterion out of
+     correctly"), optionally after a generic subject (it, this, the thing,
+     the bug, the problem, the app, esto, el problema, isso, tudo...: "The
+     thing is fixed."), or a subject of at most four words, a linking verb
+     ("is", "loads", "feels", "es", "está") and a relative vague phrase with
+     nothing after it: a comparison with no baseline ("Search is faster.",
+     "Error handling is improved.", "The form is more intuitive.", "La
+     pantalla es más rápida") or "works correctly" ("The code works
+     correctly."). An absolute word ("fixed", "stable", "robust", "good")
+     after a specific subject is a claim a reviewer can check ("The login
+     redirect loop is fixed", "Title is fixed", "Dark mode looks good").
+     Concrete is a digit, code span, quoted literal, HTTP method, endpoint
+     or file path. Anything said after the vague phrase ("is robust against
+     a dropped connection and retries once") or a predicate that is not
+     vague ("removes expired sessions") takes the criterion out of
      the class. Every judged criterion vague:
      criteria-not-observable (refused, needs-clarification). Some vague:
      criterion-not-observable (advisory). Anything else is admitted: the
@@ -171,7 +174,9 @@ RD4  No criteria in tension: two criteria that are identical once numbers
      it were a parent at the outermost level. Such a label line, a bold-only
      bullet, and a parent ending with ":" that only introduces its children
      are never judged on their own (RD2 included); RD2 reads each judged
-     criterion without its context. Otherwise:
+     criterion without its context. A hard-wrapped line joins what it
+     continues: consecutive lines that are not bullets form one label, and
+     an indented line right after a bullet extends that bullet's context. Otherwise:
      criteria-contradictory (refused, needs-clarification). The pairwise
      check is skipped above 32 criteria and stops after 5 pairs, so its cost
      is bounded whatever the body holds.

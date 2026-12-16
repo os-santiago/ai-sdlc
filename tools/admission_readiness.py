@@ -14,7 +14,7 @@ pattern runs, so both agree.
     section_items(text under the acceptance criteria heading) -> criteria for refusals
 
 criteria are strings, or (indent, text) pairs for nested bullets, or the
-(indent, text, kind) triples section_items returns (readiness.go
+(indent, text, kind, own) entries section_items returns (readiness.go
 criteriaInContext): a child is read with its ancestors' text; a line that is
 not a bullet ("For heroes:") and a bold-only bullet ("**As an admin**") are
 labels at indent -1 that give context and are never judged; a parent that
@@ -118,30 +118,41 @@ def indentation(line):
 
 
 def section_items(section):
-    """(indent, text, kind) for each non-blank line under the acceptance
-    criteria heading; kind is 'criterion', 'emphasis' (a bold-only bullet:
-    a criterion to admission, but a label here) or 'label' (not a bullet)."""
-    items = []
+    """(indent, text, kind, own) for each entry under the acceptance criteria
+    heading; kind is 'criterion', 'emphasis' (a bold-only bullet: a criterion
+    to admission, but a label here) or 'label' (not a bullet). A hard-wrapped
+    line joins the entry above it in text, never in own: one more line of a
+    label, or an indented line right after a bullet."""
+    items, last = [], None
     for line in section.split('\n'):
         line = line.rstrip('\r')
-        if not line.strip():
-            continue
         match = BULLET.match(line)
-        if match and EMPHASIS.match(line):
-            items.append((-1, line.strip().strip('*_ \t'), 'emphasis'))
+        if not line.strip():
+            last = None
+        elif not match and last is not None and (items[last][2] != 'criterion' or indentation(line) > items[last][0]):
+            indent, text, kind, own = items[last]
+            items[last] = (indent, text + ' ' + line.strip(), kind, own)
+        elif match and EMPHASIS.match(line):
+            text = line.strip().strip('*_ \t')
+            items.append((-1, text, 'emphasis', text))
+            last = len(items) - 1
         elif match:
-            items.append((indentation(line), match.group(2), 'criterion'))
+            items.append((indentation(line), match.group(2), 'criterion', match.group(2)))
+            last = len(items) - 1
         else:
-            items.append((-1, line.strip(), 'label'))
+            items.append((-1, line.strip(), 'label', line.strip()))
+            last = len(items) - 1
     return items
 
 
 def _entries(criteria):
     for c in criteria:
         if isinstance(c, str):
-            yield 0, c, 'criterion'
+            yield 0, c, 'criterion', c
         elif len(c) == 2:
-            yield c[0], c[1], 'criterion'
+            yield c[0], c[1], 'criterion', c[1]
+        elif len(c) == 3:
+            yield c + (c[1],)
         else:
             yield c
 
@@ -150,16 +161,16 @@ def in_context(criteria):
     """[(own text, text in context, judged)] for each criterion."""
     entries = list(_entries(criteria))
     if sum(1 for e in entries if e[2] != 'label') > MAX_PAIRWISE:
-        return [(text, text, True) for _, text, kind in entries if kind != 'label']
+        return [(own, own, True) for _, _, kind, own in entries if kind != 'label']
     out, stack = [], []
-    for i, (indent, text, kind) in enumerate(entries):
+    for i, (indent, text, kind, own) in enumerate(entries):
         while stack and stack[-1][0] >= indent:
             stack.pop()
         if kind != 'label':
             following = next((e for e in entries[i + 1:] if e[2] != 'label'), None)
             children = following is not None and following[0] > indent
             judged = kind == 'criterion' and not (children and text.strip().endswith(':'))
-            out.append((text, ' '.join([t for _, t in stack] + [text]), judged))
+            out.append((own, ' '.join([t for _, t in stack] + [text]), judged))
         stack.append((indent, text))
     return out
 

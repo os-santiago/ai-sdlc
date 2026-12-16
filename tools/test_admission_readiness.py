@@ -40,6 +40,11 @@ class ReadinessMirrorTests(unittest.TestCase):
         self.assertEqual(readiness.in_context(items), [
             ('As an admin', 'As an admin', False), ('Faster', 'As an admin Faster', True),
             ('Heroes are sorted by name.', 'For heroes: Heroes are sorted by name.', True)])
+        # Hard-wrapped lines join the label or bullet they continue, in
+        # context only (#1345 fourth audit).
+        items = readiness.section_items('For a villain, on the public\nheroes endpoint:\n- It works\n  correctly\n')
+        self.assertEqual(readiness.in_context(items), [
+            ('It works', 'For a villain, on the public heroes endpoint: It works correctly', True)])
 
     def test_bounds_match_go(self):
         many = ['`GET /x` returns `%d`.' % (200 + i) for i in range(readiness.MAX_PAIRWISE)]

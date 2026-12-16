@@ -116,11 +116,13 @@ Admission reads the issue before any work starts. It needs:
 - **Criteria a test can check** ([readiness](../spec/definition-of-ready.md#readiness-rd1-rd4)):
   an issue whose criteria are all vague is refused as
   `criteria-not-observable`. A criterion is vague when it is only a vague
-  phrase ("Faster", "It works correctly", "Funciona correctamente") or a
-  short subject with one ("The page loads faster.", "Error handling is
-  improved.") and names nothing concrete (no number, code span, path, HTTP
-  method or quoted value); saying anything more ("is cached so repeat
-  visits are faster") makes it testable enough to admit. Plain  `criteria-not-observable`. Plain
+  phrase ("Faster", "It works correctly", "Funciona correctamente"), the
+  same after a generic subject ("The bug is fixed."), or a short subject
+  with a comparison that has no baseline ("The page loads faster.", "Error
+  handling is improved.") and names nothing concrete (no number, code
+  span, path, HTTP method or quoted value). A specific subject ("The login
+  redirect loop is fixed") or saying anything more ("is cached so repeat
+  visits are faster") makes it testable enough to admit. Plain
   testable phrasing such as "Heroes are sorted by name" or "La búsqueda no
   distingue mayúsculas" is fine. Two criteria that are the same statement
   with a different status code or limit (`POST /api/heroes` with an empty
