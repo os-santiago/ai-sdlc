@@ -13,11 +13,10 @@ import (
 // Estimate is the change surface an issue names, as the scope knows it.
 // Every name is a module directory or an allow-glob prefix of the manifest.
 type Estimate struct {
-	// Split: strong evidence that the issue is more than one change, never
-	// when it declares exactly one module. The declared modules and those
-	// of in-scope files named in the title and criteria are more than
-	// MaxModulesPerChange, or they (or such surfaces) need more files than
-	// maxChangedFiles holds (one each and one test).
+	// Split: one explicit declaration itself lists more than
+	// MaxModulesPerChange known modules, or more than one that need more
+	// files than maxChangedFiles holds (one each and one test). Nothing else
+	// refuses as a split.
 	Split bool
 	// SplitNames are the modules or surfaces behind Split, sorted, at most
 	// MaxNames.
@@ -73,8 +72,14 @@ var (
 	excludedSection = regexp.MustCompile(`(?i)^[*_\s]*(out[ -]of[ -]scope|not in scope|non[- ]goals?|exclusions?|references?|related( issues| work)?|see also|prior art|background|fuera (de|del) alcance|no incluye|fora do escopo|refer[eê]ncias?|referencias)\b`)
 	// negated: a line that excludes a path from the change.
 	negated = regexp.MustCompile(`(?i)\b(do not|don't|does not|must not|should not|shall not|need not|no need to|without (changing|modifying|touching|editing)|no changes? (to|in)|not (be )?(changed|modified|touched|edited)|unchanged|untouched|leave .{0,40} as is|out of scope|no (se )?(debe|deben) (cambiar|modificar|tocar)|sin (cambiar|modificar|tocar)|n[aã]o (alterar|modificar|mudar))\b`)
-	// moduleLine is a labeled module line ("Module: `rest-heroes`").
-	moduleLine = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:\*\*|__)?(?:modules?|components?|services?|m[oó]dulos?|componentes?|servicios?)(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.+)$`)
+	// moduleLine is an explicit module declaration line ("Module:
+	// `rest-heroes`", "Modules: a, b"); labelLine is a looser label
+	// ("Services:", "Components:") whose modules are only mentions.
+	moduleLine = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:\*\*|__)?(?:modules?|m[oó]dulos?)(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.+)$`)
+	labelLine  = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:\*\*|__)?(?:components?|services?|componentes?|servicios?)(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.+)$`)
+	// listToken is one token of a declaration list: a comma, or a run of
+	// anything else up to white space or a comma.
+	listToken = regexp.MustCompile(`,|[^\s,]+`)
 	// moduleHeading is the issue form's module field heading.
 	moduleHeading = regexp.MustCompile(`(?i)^(module|component|module or component|module/component|affected (module|component|area))$`)
 	// titleScope is a conventional commit scope: "fix(rest-heroes): ...".
@@ -97,7 +102,20 @@ func (s Scope) Estimate(issue Issue) Estimate {
 			body = body[:len(body)-1]
 		}
 	}
-	declared, mentioned := s.declared(issue.Title, body)
+	declarations, mentioned := s.declarations(issue.Title, body)
+	// declared: every module some explicit declaration lists (where the
+	// issue says the change lives); largest: the longest single
+	// declaration, the only evidence needs-split counts.
+	var declared, largest []string
+	for _, d := range declarations {
+		for _, m := range d {
+			addName(&declared, m)
+		}
+		if len(d) > len(largest) {
+			largest = d
+		}
+	}
+	mentioned = slices.DeleteFunc(mentioned, func(m string) bool { return slices.Contains(declared, m) })
 	var paths []named
 	add := func(text string, strong bool) {
 		// A negated clause ("`pom.xml` must not change") is no evidence
@@ -134,7 +152,7 @@ func (s Scope) Estimate(issue Issue) Estimate {
 			add(line, false)
 		}
 	}
-	return s.judge(declared, mentioned, paths, truncated)
+	return s.judge(declared, largest, mentioned, paths, truncated)
 }
 
 // tokens are the relative paths a text names.
@@ -153,62 +171,105 @@ func tokens(text string) []string {
 	return out
 }
 
-// declared are the known modules the issue declares as where the change
-// lives: the title's conventional scope, a labeled module line, or the
-// issue form's module field. mentioned are the known modules it only
-// mentions there: a module name holding "-", "_" or "/" among the title's
-// words, or one in a parenthesized aside of a module line or field. A
+// declarations are the issue's explicit module declarations, each the
+// known modules its leading list names: the title's conventional scope
+// ("fix(a,b): ..."), each "Module:"/"Modules:" line, and the first
+// non-empty line of the issue form's module field. A leading list stops at
+// the first token that is neither a known module nor a separator (",",
+// "and", "y", "e", "/", "&"); a token ending in ".", ";" or ":" ends it
+// too. Declarations in excluded sections or negated lines never count.
+// mentioned are the known modules named anywhere else in those places: the
+// title's other words (distinctive names only), the rest of a declaration
+// line, "Services:"/"Components:" lines and the field's other lines. A
 // mention is weak evidence: it never refuses.
-func (s Scope) declared(title, body string) (declared, mentioned []string) {
-	add := func(out *[]string, value string, distinctive bool) {
-		if m := s.moduleNamed(value, distinctive); m != "" && !slices.Contains(*out, m) {
-			*out = append(*out, m)
-		}
-	}
-	values := func(text string) {
-		for _, aside := range parenthesized.FindAllString(text, -1) {
-			for _, v := range valueSplit.Split(aside, -1) {
-				add(&mentioned, strings.Trim(v, ".:/"), false)
+func (s Scope) declarations(title, body string) (declarations [][]string, mentioned []string) {
+	mention := func(text string, distinctive bool) {
+		for _, v := range valueSplit.Split(text, -1) {
+			if m := s.moduleNamed(strings.Trim(v, ".:;/"), distinctive); m != "" {
+				addName(&mentioned, m)
 			}
 		}
-		for _, v := range valueSplit.Split(parenthesized.ReplaceAllString(text, " "), -1) {
-			add(&declared, strings.Trim(v, ".:/"), false)
-		}
 	}
-	scope := titleScope.FindStringSubmatch(title)
-	if scope != nil {
-		values(scope[1])
+	declare := func(text string) {
+		list, rest := s.leadingList(text)
+		if len(list) > 0 {
+			declarations = append(declarations, list)
+		}
+		mention(rest, false)
 	}
 	rest := title
-	if scope != nil {
+	if scope := titleScope.FindStringSubmatch(title); scope != nil {
+		declare(scope[1])
 		rest = title[len(scope[0]):]
 	}
 	for _, m := range titleWord.FindAllStringSubmatch(rest, -1) {
 		if m[1] != "" {
-			add(&mentioned, strings.Trim(m[1], ".:/"), false)
+			mention(m[1], false)
 		} else {
-			add(&mentioned, strings.Trim(m[0], ".:/"), true)
+			mention(m[0], true)
 		}
 	}
 	lines := strings.Split(body, "\n")
 	fenced := normalizedevent.FencedLines(body)
-	inField := false
+	inField, fieldAnswered, excluded := false, false, false
 	for i, line := range lines {
 		if fenced[i] {
 			continue
 		}
 		if m := heading.FindStringSubmatch(line); m != nil {
-			inField = moduleHeading.MatchString(strings.ToLower(strings.Trim(m[1], "*_: ")))
+			title := strings.ToLower(strings.Trim(m[1], "*_: "))
+			inField, fieldAnswered = moduleHeading.MatchString(title), false
+			excluded = excludedSection.MatchString(m[1])
 			continue
 		}
-		if m := moduleLine.FindStringSubmatch(line); m != nil {
-			values(m[1])
-		} else if inField {
-			values(line)
+		if excluded || negated.MatchString(line) {
+			continue
+		}
+		switch m := moduleLine.FindStringSubmatch(line); {
+		case m != nil:
+			declare(m[1])
+		case labelLine.MatchString(line):
+			mention(labelLine.FindStringSubmatch(line)[1], false)
+		case inField && strings.TrimSpace(line) != "" && !noAnswer.MatchString(line):
+			if fieldAnswered {
+				mention(line, false)
+			} else {
+				fieldAnswered = true
+				declare(line)
+			}
 		}
 	}
-	mentioned = slices.DeleteFunc(mentioned, func(m string) bool { return slices.Contains(declared, m) })
-	return declared, mentioned
+	return declarations, mentioned
+}
+
+// noAnswer is an unanswered issue-form field.
+var noAnswer = regexp.MustCompile(`(?i)^\s*(_no response_|n/?a|none|-)\s*$`)
+
+// leadingList splits a declaration into the known modules its leading list
+// names and the rest of the text.
+func (s Scope) leadingList(text string) (list []string, rest string) {
+	locs := listToken.FindAllStringIndex(text, -1)
+	for i, loc := range locs {
+		raw := text[loc[0]:loc[1]]
+		switch strings.ToLower(raw) {
+		case ",", "and", "y", "e", "/", "&", "+":
+			continue
+		}
+		token := strings.Trim(raw, "`*_'\"")
+		end := strings.TrimRight(token, ".;:")
+		m := s.moduleNamed(end, false)
+		if m == "" {
+			return list, text[locs[i][0]:]
+		}
+		addName(&list, m)
+		if end != token || strings.TrimRight(raw, ".;:") != raw {
+			if i+1 < len(locs) {
+				return list, text[locs[i+1][0]:]
+			}
+			return list, ""
+		}
+	}
+	return list, ""
 }
 
 // moduleNamed is the known module a value names exactly, or by its last
@@ -255,7 +316,7 @@ func (s Scope) resolve(p string, single string) (string, bool) {
 	return "", false
 }
 
-func (s Scope) judge(declared, mentioned []string, paths []named, truncated bool) Estimate {
+func (s Scope) judge(declared, largest, mentioned []string, paths []named, truncated bool) Estimate {
 	single := ""
 	if len(declared) == 1 {
 		single = declared[0]
@@ -273,7 +334,7 @@ func (s Scope) judge(declared, mentioned []string, paths []named, truncated bool
 	var e Estimate
 	// strongPathModules: modules of in-scope files named in the title or a
 	// criterion; pathModules: of in-scope files named anywhere.
-	var strongPathModules, pathModules, strongSurfaces, allSurfaces []string
+	var strongPathModules, pathModules, allSurfaces []string
 	inside, hardOutside := false, false
 	for _, n := range paths {
 		p, ok := s.resolve(n.path, single)
@@ -314,28 +375,14 @@ func (s Scope) judge(declared, mentioned []string, paths []named, truncated bool
 		}
 		if surface := s.surface(p); surface != "" {
 			addName(&allSurfaces, surface)
-			if n.strong && (len(declared) != 1 || module == declared[0]) {
-				addName(&strongSurfaces, surface)
-			}
 		}
 	}
-	// Refusing modules: exactly one declared module means the issue says
-	// where it lives, so other modules never refuse; otherwise the declared
-	// modules and those of in-scope files named in the title or criteria.
-	var refusing []string
-	if len(declared) != 1 {
-		refusing = slices.Clone(declared)
-		for _, m := range strongPathModules {
-			addName(&refusing, m)
-		}
-	}
+	// needs-split counts only one explicit declaration that itself lists
+	// the modules: modules from different sources, file paths and mentions
+	// are never added together into a refusal (at most split-suggested).
 	limit := s.publication.MaxChangedFiles
-	switch {
-	case len(refusing) > MaxModulesPerChange,
-		len(refusing) > 1 && limit > 0 && len(refusing)+1 > limit:
-		e.Split, e.SplitNames = true, bounded(refusing)
-	case len(strongSurfaces) > 1 && limit > 0 && len(strongSurfaces)+1 > limit:
-		e.Split, e.SplitNames = true, bounded(strongSurfaces)
+	if len(largest) > MaxModulesPerChange || (len(largest) > 1 && limit > 0 && len(largest)+1 > limit) {
+		e.Split, e.SplitNames = true, bounded(largest)
 	}
 	if !e.Split {
 		modules := slices.Clone(declared)

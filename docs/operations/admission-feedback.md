@@ -68,7 +68,7 @@ The reason codes:
 | `issue-identity-missing` | Repository, number or revision missing (operator side) |
 | `criteria-not-observable` | Every criterion is vague and names nothing concrete ([readiness](../../spec/definition-of-ready.md#readiness-rd1-rd4) RD2) |
 | `criteria-contradictory` | Two criteria are the same statement with a different status code or limit (RD4) |
-| `needs-split` | `requires-decomposition`, only when the issue does not declare exactly one module: 3 or more modules among the declared ones and those of in-scope files named in its title and criteria, or modules or surfaces named there that need more files than `publication.maxChangedFiles` holds ([scope fit](../../spec/definition-of-ready.md#scope-fit-rd5) RD5). The comment lists those modules or surfaces |
+| `needs-split` | `requires-decomposition`: one explicit declaration (a title scope such as `fix(a,b,c)`, one `Module:`/`Modules:` line, or the first line of the issue form's module field) itself lists 3 or more known modules, or 2 or more that need more files than `publication.maxChangedFiles` holds ([scope fit](../../spec/definition-of-ready.md#scope-fit-rd5) RD5). The comment lists those modules |
 | `scope-out-of-bounds` | `needs-clarification`: no file the issue names is inside the scope, and either every declared module is out of scope, or no declared module is in scope and the title or criteria name a file publication can never take (always denied such as `.github/`, a deny glob, or no allowed module) (RD5) |
 
 A comment lists every code the evaluation found, so a `rejected` comment can
@@ -114,11 +114,14 @@ them in the decision's reason, and the release manager lists only names that
 are modules or allow-glob prefixes of the manifest it holds itself, at most 6,
 each a plain relative path. Past the comment's size bound the line is dropped.
 
-Refusals rest only on unambiguous evidence: declarations, files named in the
-title or criteria, and paths publication can never take. Mentions (module
-names among a title's words, parenthesized asides, prose), references to
-sibling modules and files outside the allow list in an in-scope module are
-advisories at most.
+Refusals rest only on unambiguous evidence: a single explicit declaration
+listing the modules (needs-split), and paths publication can never take
+(scope-out-of-bounds). Mentions (a title's other words, prose after a
+declaration's list, `Services:`/`Components:` lines, form-field continuation
+lines), declarations in excluded sections or negated lines, modules added up
+across declarations, file paths in several modules, references to sibling
+modules and files outside the allow list in an in-scope module are advisories
+at most.
 
 Calibration (read-only, every quarkus-super-heroes issue and every ai-sdlc
 issue with criteria; every refusal checked by hand):
@@ -157,10 +160,9 @@ rule can refuse one without the other, and both get the advisory.
   field. The change is identified by the new fixed codes, as earlier
   admission rules were. The comment marker stays `v1`: the format only gains
   the advisory list.
-- **Scope fit (#1338).** The same applies to RD5: an open issue that
-  declares 3 or more modules (or, declaring none, names in-scope files of 3
-  or more in its title and criteria), or names in its title and criteria only
-  files publication can never take, is refused the next time it is
+- **Scope fit (#1338).** The same applies to RD5: an open issue whose
+  single declaration lists 3 or more modules, or whose title and criteria
+  name only files publication can never take, is refused the next time it is
   evaluated. Running lanes
   keep their generation. Corpus v1's `fail-denied-path` is now refused at
   admission (`scope-out-of-bounds`); its definition accepts that stop.

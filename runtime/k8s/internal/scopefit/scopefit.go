@@ -12,8 +12,8 @@
 // It is biased against false refusals. A surface counts only when the issue
 // names it explicitly and it maps to a module or path the manifest knows;
 // any other name never counts. Refusing needs unambiguous evidence
-// (declared modules, files named in the title or the acceptance criteria,
-// paths publication can never take); mentions, references and other paths
+// (one declaration listing the modules, paths publication can never take);
+// mentions, references, modules added across declarations and file paths
 // give an advisory at most.
 //
 // Names reported by an Estimate are the manifest's module directories and
@@ -29,8 +29,8 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 )
 
-// MaxModulesPerChange is the most distinct modules one issue may declare or
-// name in its title and criteria before it is refused as needing a split.
+// MaxModulesPerChange is the most known modules one explicit declaration
+// may list before the issue is refused as needing a split.
 // Two modules (an API and its client, a module and its sibling) are a
 // legitimate single change often enough that only three or more refuse.
 const MaxModulesPerChange = 2

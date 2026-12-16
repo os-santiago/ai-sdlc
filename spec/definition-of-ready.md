@@ -210,13 +210,19 @@ RD5  Modules are the manifest's module directories: an allow glob's prefix
      glob and module one inside the other, segment by segment, wildcards
      matched ("**/src/main/java/**", "rest-*/...", an npm directory under
      "src"). The issue names modules and surfaces only by:
-       - declaration (strong): a conventional title scope, a "Module: x"
-         line or the issue form's module field, matched exactly (or by a
-         unique last segment), outside any parenthesized aside;
-       - mention (weak): a module name holding "-", "_" or "/" among the
-         title's other words, a module in a parenthesized aside of a module
-         line ("Module: rest-fights (calls rest-heroes)"), or a module
-         directory path;
+       - declaration: one explicit list of known modules, read from its
+         start ("leading list"): a conventional title scope
+         ("fix(a,b,c): ..."), one "Module:"/"Modules:" line, or the first
+         non-empty line of the issue form's module field. The list stops
+         at the first token that is neither a known module nor a separator
+         (",", "and", "y", "e", "/", "&"), or after a token ending in ".",
+         ";" or ":". Matched exactly, or by a unique last segment.
+         Declarations in excluded sections or negated lines never count;
+       - mention (weak): any other known module named in those places:
+         the title's other words (names holding "-", "_" or "/"), the
+         rest of a declaration line after its list, "Services:" and
+         "Components:" lines, the form field's other lines, and module
+         directory paths;
        - a repository file path anchored at a known top-level directory or
          module, or module-relative ("src/...") under the one named module:
          strong in the title or a criterion, weak elsewhere.
@@ -226,13 +232,13 @@ RD5  Modules are the manifest's module directories: an allow glob's prefix
      Background or Prior art are no evidence either way, and an unknown
      name never counts. Tests (by directory or by the manifest's test globs)
      and documentation never add a module or surface.
-     - needs-split (refused, requires-decomposition), only without exactly
-       one declared module: 3 or more modules among the declared ones and
-       those of in-scope files named in the title or criteria, or 2 or more
-       of them, or 2 or more such surfaces, that need more files than
-       maxChangedFiles holds (one each plus one test). With one declared
-       module, other modules never refuse. The reason and the comment list
-       the modules or surfaces by their manifest names.
+     - needs-split (refused, requires-decomposition): one single
+       declaration itself lists 3 or more known modules, or 2 or more that
+       need more files than maxChangedFiles holds (one each plus one test).
+       Modules from different declarations, mentions and file paths are
+       never added together: they give split-suggested at most. The reason
+       and the comment list the declaration's modules by their manifest
+       names.
      - scope-out-of-bounds (refused, needs-clarification): no named file is
        inside the scope, and either every declared module is out of scope,
        or no declared module is in scope and the title or a criterion names

@@ -84,25 +84,31 @@ func TestOneModuleNeverRefuses(t *testing.T) {
 	}
 }
 
-func TestSplitNeedsStrongEvidenceOfMoreThanTwoModules(t *testing.T) {
+func TestSplitNeedsOneDeclarationOfThreeModules(t *testing.T) {
 	s := quarkus("rest-fights/src/main/java/**")
+	ac := "\n\n## Acceptance criteria\n\n- Each service returns `400` for a bad `picture`.\n"
+	for name, c := range map[string]struct{ title, body string }{
+		"modules line": {"fix: validate pictures", "Validate pictures.\n\n- Modules: `rest-heroes`, `rest-villains`, rest-fights" + ac},
+		"and list":     {"fix: validate pictures", "Validate pictures.\n\n- Module: rest-heroes, rest-villains and rest-fights." + ac},
+		"title scope":  {"fix(rest-fights,rest-heroes,rest-villains): validate pictures", "Validate pictures." + ac},
+		"form field":   {"fix: validate pictures", "Validate pictures.\n\n### Module or component\n\nrest-heroes / rest-villains / rest-fights\n" + ac},
+	} {
+		if e := estimate(s, c.title, c.body); !e.Split || !slices.Equal(e.SplitNames, []string{"rest-fights", "rest-heroes", "rest-villains"}) {
+			t.Errorf("%s: %+v", name, e)
+		}
+	}
+	// File paths in three modules with no declaration (F8): advisory.
 	criteria := "\n\n## Acceptance criteria\n\n- `rest-heroes/src/main/java/a/Hero.java` validates `picture`.\n- `rest-villains/src/main/java/a/Villain.java` validates `picture`.\n- `rest-fights/src/main/java/a/Fight.java` validates `picture`.\n"
-	e := estimate(s, "fix: validate pictures everywhere", "Validate pictures in every service."+criteria)
-	if !e.Split || !slices.Equal(e.SplitNames, []string{"rest-fights", "rest-heroes", "rest-villains"}) {
+	if e := estimate(s, "fix: validate pictures everywhere", "Validate pictures in every service."+criteria); e.Split || !e.SuggestSplit || len(e.SuggestNames) != 3 {
 		t.Fatalf("%+v", e)
 	}
-	// Declared modules count as strongly as paths in criteria.
-	declared := "Validate pictures.\n\n- Modules: `rest-heroes`, `rest-villains`, rest-fights\n\n## Acceptance criteria\n\n- Each service returns `400` for a bad `picture`.\n"
-	if e := estimate(s, "fix: validate pictures", declared); !e.Split || len(e.SplitNames) != 3 {
-		t.Fatalf("%+v", e)
-	}
-	// The same paths only in the description are weak: an advisory.
-	weak := "Validate pictures.\n\n## Context\n\n- `rest-heroes/src/main/java/a/Hero.java`\n- `rest-villains/src/main/java/a/Villain.java`\n- `rest-fights/src/main/java/a/Fight.java`\n\n## Acceptance criteria\n\n- A bad `picture` returns `400`.\n"
-	if e := estimate(s, "fix: validate pictures", weak); e.Split || !e.SuggestSplit || len(e.SuggestNames) != 3 {
+	// Declarations from different sources are never added together.
+	split := "Validate pictures.\n\n- Module: rest-villains\n- Modules: rest-heroes, rest-fights" + ac
+	if e := estimate(s, "fix(rest-villains): validate pictures", split); e.Split || !e.SuggestSplit {
 		t.Fatalf("%+v", e)
 	}
 	// Two modules are one change often enough: advisory only.
-	two := "Validate pictures.\n\n## Acceptance criteria\n\n- `rest-heroes/src/main/java/a/Hero.java` validates `picture`.\n- `rest-villains/src/main/java/a/Villain.java` validates `picture`.\n"
+	two := "Validate pictures.\n\n- Modules: rest-heroes, rest-villains" + ac
 	if e := estimate(s, "fix: validate pictures", two); e.Split || !e.SuggestSplit {
 		t.Fatalf("%+v", e)
 	}
@@ -127,11 +133,12 @@ func TestReferencesToSiblingsDoNotCount(t *testing.T) {
 func TestSplitWhenTheDeltaLimitCannotFit(t *testing.T) {
 	m := project.Manifest{Publication: project.Publication{Allow: []string{"web/static/**", "tools/**", "tests/**"}, MaxChangedFiles: 2}}
 	s, _ := FromManifest(m)
+	// Paths alone never refuse, even past the limit.
 	body := "Do it.\n\n## Acceptance criteria\n\n- `web/static/ttl.js` shows the TTL.\n- `tools/verify_browser.py` checks it.\n"
-	if e := estimate(s, "feat: ttl", body); !e.Split || !slices.Equal(e.SplitNames, []string{"tools", "web/static"}) {
+	if e := estimate(s, "feat: ttl", body); e.Split || !e.SuggestSplit {
 		t.Fatalf("%+v", e)
 	}
-	// Two declared modules and no path: the module count alone.
+	// Two modules in one declaration past the limit refuse.
 	declared := "Do it.\n\n- Modules: `web/static`, `tools`\n\n## Acceptance criteria\n\n- The TTL is shown and checked.\n"
 	if e := estimate(s, "feat: ttl", declared); !e.Split || !slices.Equal(e.SplitNames, []string{"tools", "web/static"}) {
 		t.Fatalf("%+v", e)
@@ -141,10 +148,11 @@ func TestSplitWhenTheDeltaLimitCannotFit(t *testing.T) {
 	if e := estimate(s, "feat: ttl", declared); e.Split {
 		t.Fatalf("%+v", e)
 	}
-	// Two surfaces of one module named in the criteria, against a limit of 2.
+	// Two surfaces of one module named in the criteria, against a limit of
+	// 2: no declaration lists them, so only a suggestion.
 	one, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{"app/src/main/java/**", "app/src/main/resources/templates/**"}, MaxChangedFiles: 2}})
 	surfaces := "Do it.\n\n## Acceptance criteria\n\n- `app/src/main/java/a/A.java` validates `x`.\n- `app/src/main/resources/templates/a.html` hides `x`.\n"
-	if e := estimate(one, "fix: x", surfaces); !e.Split || !slices.Equal(e.SplitNames, []string{"app/src/main/java", "app/src/main/resources/templates"}) {
+	if e := estimate(one, "fix: x", surfaces); e.Split || !e.SuggestSplit {
 		t.Fatalf("%+v", e)
 	}
 	if e := estimate(s, "feat: ttl", body); e.Split || !e.SuggestSplit {
@@ -353,5 +361,34 @@ func TestSplitSuggestionNeedsDistinctKinds(t *testing.T) {
 	ui := strings.Replace(body, "and `rest-heroes", "and `rest-heroes/src/main/resources/templates/UIResource/index.html` and `rest-heroes", 1)
 	if e := estimate(s, "fix(rest-heroes): bound name_filter", ui); !e.SuggestSplit {
 		t.Fatalf("%+v", e)
+	}
+}
+
+// Context modules beside one declared module never refuse (#1349 F6/F7):
+// excluded sections, negated lines, looser labels, prose after the leading
+// list and form-field continuation lines are mentions at most.
+func TestContextModulesBesideOneDeclarationNeverRefuse(t *testing.T) {
+	init, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{
+		"rest-villains/src/main/java/**", "rest-villains/src/test/java/**", "rest-heroes/src/main/java/**", "rest-heroes/src/test/java/**",
+		"rest-fights/src/main/java/**", "rest-fights/src/test/java/**"}, MaxChangedFiles: 8}})
+	ac := "\n\n## Acceptance criteria\n\n- A timeout returns `200` with a fallback fighter.\n"
+	for name, c := range map[string]struct{ title, body string }{
+		"out of scope modules":     {"fix: timeouts", "Fall back.\n\n- Module: rest-fights" + ac + "\n## Out of scope\n\n- Modules: rest-heroes, rest-villains\n"},
+		"negated components":       {"fix: timeouts", "Fall back.\n\n- Module: rest-fights\n- Components: rest-heroes and rest-villains must not change" + ac},
+		"services label":           {"fix: timeouts", "Fall back.\n\n- Module: rest-fights\n- Services: rest-heroes, rest-villains" + ac},
+		"services label, scoped":   {"fix(rest-fights): timeouts", "Fall back.\n\n- Module: rest-fights\n- Services: rest-heroes, rest-villains" + ac},
+		"prose after the list":     {"fix: timeouts", "Fall back.\n\n- Module: rest-fights, which calls rest-heroes and rest-villains" + ac},
+		"dash aside":               {"fix: timeouts", "Fall back.\n\n- Module: `rest-fights` — calls `rest-heroes` and `rest-villains`" + ac},
+		"form continuation lines":  {"fix: timeouts", "Fall back.\n\n### Module or component\n\nrest-fights\nIt calls rest-heroes and rest-villains.\n" + ac},
+		"out of scope three":       {"fix: timeouts", "Fall back.\n\n- Module: rest-fights" + ac + "\n## Out of scope\n\n- Modules: rest-fights, rest-heroes, rest-villains\n"},
+		"form continuation list":   {"fix: timeouts", "Fall back.\n\n### Module or component\n\nrest-fights\nrest-fights, rest-heroes, rest-villains\n" + ac},
+		"services label of three":  {"fix: timeouts", "Fall back.\n\n- Services: rest-fights, rest-heroes, rest-villains" + ac},
+		"negated modules line":     {"fix: timeouts", "Fall back.\n\n- Module: rest-fights\n- Modules: rest-heroes, rest-villains, rest-fights do not change their APIs" + ac},
+		"list ended by semicolon":  {"fix: timeouts", "Fall back.\n\n- Module: rest-fights; rest-heroes and rest-villains are its callers" + ac},
+		"F8 paths, no declaration": {"fix: timeouts", "Fall back.\n\n## Acceptance criteria\n\n- `rest-fights/src/main/java/a/F.java`, `rest-heroes/src/main/java/a/H.java` and `rest-villains/src/main/java/a/V.java` time out after `2s`.\n"},
+	} {
+		if e := estimate(init, c.title, c.body); e.Split || e.OutOfBounds {
+			t.Errorf("%s: %+v", name, e)
+		}
 	}
 }
