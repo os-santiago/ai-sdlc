@@ -325,8 +325,9 @@ tooltips and the *Definitions* panel).
   that is not a stage's terminal step is `unclassified`. The cause is taken
   only from the deciding event: for a verification refusal or stop its decide
   reason (attribute `decision`, for example `candidate-failed`,
-  `no-test-change`, `already-satisfied`, `candidate-dependencies-unavailable` or `verification-timeout`), else `reason-not-recorded` when the event carries only
-  `reason=comparison-failed`; otherwise its diagnostic, `reason` or `status`
+  `no-test-change`, `already-satisfied`, `candidate-dependencies-unavailable`,
+  `verification-timeout` or `verification-out-of-memory`), else
+  `reason-not-recorded` when the event carries only `reason=comparison-failed`; otherwise its diagnostic, `reason` or `status`
   attribute, else `unknown`. A failed repair names the refusal it was
   repairing (its trigger), for example *Repair refused ·
   terminal-rejection*, repairing *Verification refused · candidate-failed*.

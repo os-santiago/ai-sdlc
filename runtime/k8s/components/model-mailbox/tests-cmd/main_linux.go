@@ -64,6 +64,10 @@ func main() {
 // (repositorytests.TerminationMessagePath); a variable only for tests.
 var terminationMessagePath = repositorytests.TerminationMessagePath
 
+// memoryEventsPath is the tests container's cgroup v2 memory.events file
+// (repositorytests.MemoryEventsPath); a variable only for tests.
+var memoryEventsPath = repositorytests.MemoryEventsPath
+
 // runnerError is one of the runner's own failures (install or run): an
 // enumerated code (repositorytests.RunnerFailure*) for the termination
 // message, and the reason (or the wrapped error's text) for stderr. The reason, which can carry a wrapped
@@ -239,7 +243,7 @@ func runRepositoryTests(ctx context.Context, args []string, out io.Writer, paren
 	results := make([]repositorytests.Run, 0, len(workspaces))
 	for _, workspace := range workspaces {
 		runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: args[1], ReapAll: os.Getpid() == 1, Diagnose: diagnose, Summarize: summarize, Locate: locate,
-			MemoryEvents: repositorytests.MemoryEventsPath}
+			MemoryEvents: memoryEventsPath}
 		result, err := runner.Run(ctx)
 		if err != nil {
 			return runnerFailureWrap(repositorytests.RunnerFailureRunError, err)

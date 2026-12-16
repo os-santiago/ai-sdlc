@@ -8,6 +8,13 @@ required step: `./install.sh openshift up` refuses a candidate or verification
 configuration without `install.modelUpstream`, before it changes anything in
 the cluster.
 
+An existing installation is affected too. Re-running `up` with neither
+`install.modelUpstream` nor `install.codexAuthFile` is refused, even when an
+earlier `up` left an installer-owned model Secret in the cluster: that Secret
+alone is no longer enough. Add `install.modelUpstream` (and
+`install.modelCredentialFile`). An existing development installation that uses
+a personal Codex CLI login can keep `install.codexAuthFile`.
+
 > **The maintainer's remote model bridge is not the enterprise path.** The
 > [remote model bridge kit](remote-model-bridge.md) (DuckDNS, Caddy on the
 > maintainer's workstation, an agent CLI behind an OpenAI-compatible service)
@@ -131,9 +138,11 @@ from a public CA:
 - With token authentication on the InferenceService, put the accepted token in
   the credential file. A token with an expiry must be
   [rotated](#rotate-the-token) before it expires.
-- If the installer host cannot resolve or reach the Route, add
-  `"skipModelProbe": true`. The gateways' startup benchmark still checks the
-  endpoint from inside the cluster.
+- If the installer host cannot resolve or reach the Route, skip the probe:
+  set `"skipModelProbe": true` in the `install` block of the OpenShift
+  configuration (not in the endpoint document, which refuses unknown fields),
+  or pass `--skip-model-probe` to `./install.sh local`. The gateways' startup
+  benchmark still checks the endpoint from inside the cluster.
 
 ## Credentials
 
@@ -145,8 +154,10 @@ from a public CA:
   Opaque Secret `ai-sdlc-model-upstream-credential` (key `credential`) in
   `ai-sdlc-runtime`. It sends the value to the API server on standard input,
   and the Secret is mounted only into the gateway containers. The token is
-  never printed or logged. Error messages redact token-like words, including
-  a provider's echo of a rejected key.
+  never printed or logged. Error messages redact token-like words and a
+  provider's echo of the rejected key: the whole key, or any word that holds
+  its first or last 4 or more characters (a masked `sk-ab12...` or
+  `...wxyz`).
 - `./install.sh plan` takes no credential and refuses
   `--model-credential-file`.
 - A later run with a **different** file is refused until you ask for a
@@ -180,7 +191,8 @@ from a public CA:
 - **At your endpoint.** If it admits callers by source address, allow the
   cluster's egress addresses: the nodes' public egress, or your EgressIP or
   NAT gateway. While `./install.sh local` or `openshift up` runs, also allow
-  the installer host, which sends the probe, or set `skipModelProbe`. The
+  the installer host, which sends the probe, or skip the probe
+  (`install.skipModelProbe` on OpenShift, `--skip-model-probe` with `local`). The
   `modelBridge` block automates such an allowlist only for the maintainer's
   local Caddy kit. It does not apply to your endpoint.
 
@@ -203,7 +215,7 @@ network.
 | `seconds` | 30 to 570 (default 300) | The ceiling of one upstream call. The benchmark derives the timeout actually used. |
 | `callSeconds` | max(60, `seconds` + 20) to 600 (default 330) | The generator's window per call. |
 | `reviewCallSeconds` | 60 to 180 (default 170) | The reviewer's window per call. |
-| Transient failures | One retry inside the same call | Applies to 429 (after a `Retry-After` of up to 30 s), 502, 503, 504, 529 and dropped connections. 400, 401, 403 and 404 are never retried. |
+| Transient failures | One retry inside the same call | Applies to 429 (after a `Retry-After` of up to 30 s), 502, 503, 504, 529 and dropped connections. 401, 403 and 404 are never retried, and neither is a 400, except the size-bound 400 in the row above. |
 
 ## Verify
 
@@ -226,13 +238,15 @@ network.
    ```
 
    A failure stops the installation with the class, the status, the
-   provider's own message (redacted) and the likely cause, for example:
+   provider's own message (redacted) and the likely cause. The cause names
+   the `./install.sh local` flag and, for OpenShift, the configuration key
+   that `openshift up` turns into it, for example:
 
    ```text
    Installation failed: Model upstream unavailable (model-upstream-unavailable): http-status: HTTP 401:
    Incorrect API key provided: [redacted]; likely cause: the upstream refused the credential: pass
-   --model-credential-file with one bearer token the endpoint accepts as "Authorization: Bearer <token>"
-   (docs/operations/bring-your-own-model.md#troubleshooting); ...
+   --model-credential-file (OpenShift: install.modelCredentialFile) with one bearer token the endpoint
+   accepts as "Authorization: Bearer <token>" (docs/operations/bring-your-own-model.md#troubleshooting); ...
    ```
 
 3. **Gateways ready.** Each gateway benchmarks the model before it reports
@@ -266,7 +280,7 @@ in a **call** (the gateway's `model-call` event, `reason` and
 | `model-benchmark-failed: model too slow ...` | The derived timeout exceeds `seconds` | Use a faster model, or raise `seconds` (up to 570). |
 | `model-benchmark-failed: model did not propose a valid tool call` | Tool calling is off or unsupported | Enable tool calling on the server or choose another model. |
 | `tls` | Certificate not valid for the name, or from a private CA | Use a certificate from a public CA. |
-| `name-resolution` | The installer host cannot resolve the name | Fix DNS, or set `skipModelProbe` when only the cluster can resolve it. |
+| `name-resolution` | The installer host cannot resolve the name | Fix DNS, or skip the probe when only the cluster can resolve it (`install.skipModelProbe` on OpenShift, `--skip-model-probe` with `local`). |
 | `Exact reviewed model upstream document required: ...` or `... bounded settings: ...` | The document is invalid | The message names the missing, unknown or out-of-range field and its bound. |
 
 See also [model gateway adapters](model-gateway-adapters.md) for the gateway

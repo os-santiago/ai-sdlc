@@ -494,6 +494,13 @@ How the decision rules read integration tests (no rule changed; pinned by
 - **Baseline and regressions.** The baseline runs the whole suite, so an
   integration test that passed on the base code and no longer passes is a
   `regression`, and a base that already fails one is visible as such.
+- **Flaky integration tests** (since `decide/v10`, the
+  [baseline noise rule](../architecture/generic-inner-loop.md#baseline-noise-rule-decidev10-issue-1317)).
+  A test that fails in the baseline, or an existing test the candidate did
+  not change that fails only in the cross run, is never fail-to-pass
+  evidence, so a flake cannot pass a candidate. A flake in the baseline
+  alone changes no decision; one in the candidate run is still
+  `candidate-failed`.
 - **Already satisfied.** It needs the baseline, cross and candidate runs to
   exit zero; integration tests are just more tests there.
 - **Repetition** (`repeat` > 1) runs each repetition on a fresh copy of the
@@ -525,6 +532,21 @@ start and completion times) before relying on the margin. A run the
 runner's timeout kills stops the verification as `verification-timeout`, an
 infrastructure stop that spends no repair
 ([verification repair](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
+Under Kata the packaged application of an `@QuarkusIntegrationTest` can
+take longer to report its start than Quarkus waits by default
+(`quarkus.test.wait-time`, 60 seconds). The test then errors with
+`IllegalStateException: Unable to determine the status of the running
+process` (quarkus-super-heroes#87, rest-villains `UIResourceIT`, on the
+baseline). Add `-Dquarkus.test.wait-time=180` to both Maven invocations
+(Surefire and Failsafe pass Maven user properties to the forked test JVM, and
+a plain number is read as seconds), or set `QUARKUS_TEST_WAIT_TIME` in
+`verification.env`. A normal start takes seconds, so the wait costs time only
+when the application really is slow; a run that then outlives
+`timeoutSeconds` stops as `verification-timeout`. Changing the command
+changes the manifest digest, so reinstall the manifest with an authority
+rotation. Separate per-module exit codes are not needed: the command already
+exits non-zero when either module fails, and the rules read each module's
+results from the merged report.
 If the runs time out, do not drop the integration tests: more CPU helps little
 (4 CPUs measured 198 seconds against 220, because the run is mostly a
 sequence of JVM starts and tests that wait on I/O), and the remaining

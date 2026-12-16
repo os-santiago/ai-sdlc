@@ -40,6 +40,9 @@ PROBE_SECONDS = 30
 BODY_LIMIT = 8192
 MESSAGE_LIMIT = 160
 SKIP_FLAG = '--skip-model-probe'
+# The same switches as OpenShift configuration keys (openshift up passes the flags).
+SKIP_OPTION = SKIP_FLAG + ' (OpenShift: install.skipModelProbe)'
+CREDENTIAL_OPTION = '--model-credential-file (OpenShift: install.modelCredentialFile)'
 DOCS = 'docs/operations/model-gateway-adapters.md#model-upstream-availability'
 
 
@@ -73,18 +76,78 @@ _SECRET_LIKE = (
     re.compile(r'()\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*'),
     re.compile(r'()\b(?:sk|gsk|rk|pk|key|token)[-_](?:[a-z]+_)?[A-Za-z0-9_-]{8,}'),
     re.compile(r'()\bAIza[0-9A-Za-z_-]{20,}'),
-    # A provider echoing (part of) the presented key: "Incorrect API key provided: sk-pr****abcd".
-    re.compile(r'(?i)(\bapi[ _-]?key provided:?\s*)[^\s,;"\']+'),
+    # A provider echoing (part of) the presented key: "Incorrect API key provided: sk-pr****abcd." The
+    # value follows a colon or a space and keeps its sentence's final period ("... provided." is no echo).
+    re.compile(r'(?i)(\bapi[ _-]?key provided(?::\s*|\s+))[^\s,;"\']*[^\s,;"\'.]'),
 )
+# A fragment of the presented credential this long, at its start or its end,
+# is a partial echo ("dummy1234...", "...abcd"): the word that holds it is
+# redacted.
+FRAGMENT = 4
+_WORD_STOP = ' \t\r\n,;"\'`()[]{}<>'
+
+
+def _fragment_spans(text, credential):
+    """(start, end) of every run of text that repeats the credential's first
+    or last FRAGMENT or more characters."""
+    spans = []
+    if len(credential) < FRAGMENT:
+        return spans
+    head, tail = credential[:FRAGMENT], credential[-FRAGMENT:]
+    at = text.find(head)
+    while at != -1:
+        length = FRAGMENT
+        while length < len(credential) and at + length < len(text) and text[at + length] == credential[length]:
+            length += 1
+        spans.append((at, at + length))
+        at = text.find(head, at + 1)
+    at = text.find(tail)
+    while at != -1:
+        start, length = at, FRAGMENT
+        while length < len(credential) and start > 0 and text[start - 1] == credential[-length - 1]:
+            start, length = start - 1, length + 1
+        spans.append((start, at + FRAGMENT))
+        at = text.find(tail, at + 1)
+    return spans
+
+
+def redact_fragments(text, credential):
+    """text with every word that holds a FRAGMENT-character or longer prefix
+    or suffix of the credential replaced by [redacted]. A word ends at a
+    space, a quote, a bracket, a comma or a semicolon; a sentence's final
+    period stays outside it (an ellipsis stays inside)."""
+    spans = _fragment_spans(text, credential)
+    if not spans:
+        return text
+    words = []
+    for start, end in spans:
+        found = end
+        while start > 0 and text[start - 1] not in _WORD_STOP:
+            start -= 1
+        while end < len(text) and text[end] not in _WORD_STOP:
+            end += 1
+        if (end > found and text[end - 1] == '.' and text[end - 2] != '.'
+                and (end == len(text) or text[end] in _WORD_STOP)):
+            end -= 1
+        words.append((start, end))
+    out, last = [], 0
+    for start, end in sorted(words):
+        if start < last:
+            last = max(last, end)
+            continue
+        out.append(text[last:start] + '[redacted]')
+        last = end
+    return ''.join(out) + text[last:]
 
 
 def sanitize(text, credential=None, limit=MESSAGE_LIMIT):
-    """One line of printable ASCII, the credential and token-like words
-    redacted, at most limit characters."""
+    """One line of printable ASCII, the credential (whole, or a prefix or
+    suffix of FRAGMENT or more characters) and token-like words redacted, at
+    most limit characters."""
     if not isinstance(text, str):
         return ''
     if credential:
-        text = text.replace(credential, '[redacted]')
+        text = redact_fragments(text, credential).replace(credential, '[redacted]')
     for pattern in _SECRET_LIKE:
         text = pattern.sub(lambda m: m.group(1) + ('[redacted]@' if m.group(0).endswith('@') else '[redacted]'),
                            text)
@@ -228,7 +291,7 @@ def safe_target(url):
 # team bringing its own endpoint (docs/operations/bring-your-own-model.md).
 GUIDE = 'docs/operations/bring-your-own-model.md#troubleshooting'
 HINTS = {
-    401: 'the upstream refused the credential: pass --model-credential-file with one bearer token the endpoint '
+    401: 'the upstream refused the credential: pass ' + CREDENTIAL_OPTION + ' with one bearer token the endpoint '
          'accepts as "Authorization: Bearer <token>"',
     403: 'the credential is valid but not allowed this model or endpoint: check the key\'s project, model access '
          'and any source-address allowlist',
@@ -241,7 +304,7 @@ HINTS = {
     429: 'the upstream is rate limiting or out of quota: raise the quota or retry later',
 }
 CLASS_HINTS = {
-    'name-resolution': 'this host cannot resolve the name: when only the cluster can, pass ' + SKIP_FLAG,
+    'name-resolution': 'this host cannot resolve the name: when only the cluster can, pass ' + SKIP_OPTION,
     'tls': 'the certificate must be valid for the name and chain to a public CA in the system trust store '
            '(a private CA is not supported)',
     'timeout': 'no answer within the probe window: check the address, firewalls and that the model is loaded',
@@ -298,7 +361,7 @@ def preflight(gateway_values, credential_file, skip, read_credential, probe_fn=N
         raise ValueError('Model upstream unavailable (' + REASON + '): ' + describe(result)
                          + ('; likely cause: ' + remedy + ' (' + GUIDE + ')' if remedy else '')
                          + '; the model gateways would fail their startup benchmark and the rollout would time out. '
-                         'Fix the upstream or select another model (' + DOCS + '), or pass ' + SKIP_FLAG
+                         'Fix the upstream or select another model (' + DOCS + '), or pass ' + SKIP_OPTION
                          + ' when this host cannot reach an upstream the cluster can')
     return dict(base, result='reachable', **{k: result[k] for k in ('httpStatus', 'seconds') if k in result})
 
@@ -320,7 +383,7 @@ def plan_report(gateway_values, skip):
 def credential_warning(report):
     if report.get('reason') == CREDENTIAL_UNAVAILABLE:
         return ('Warning: model upstream not probed (' + CREDENTIAL_UNAVAILABLE + '): its credential is only in the '
-                'cluster Secret, which the installer does not read; pass --model-credential-file to probe it')
+                'cluster Secret, which the installer does not read; pass ' + CREDENTIAL_OPTION + ' to probe it')
     return None
 
 

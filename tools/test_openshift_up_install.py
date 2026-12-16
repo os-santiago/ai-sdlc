@@ -522,6 +522,12 @@ class ConfigTests(Base):
                 with self.assertRaisesRegex(ValueError, r'install\.profile %s generates code with a model: set '
                                             r'install\.modelUpstream.*bring-your-own-model\.md' % profile):
                     up.load(path)
+                # An existing installation learns what it may keep, and that
+                # a model Secret left in the cluster alone is not enough.
+                with self.assertRaisesRegex(ValueError, r'existing development installation that uses a Codex CLI '
+                                            r'login can keep install\.codexAuthFile; a model Secret already in the '
+                                            r'cluster is not enough on its own$'):
+                    up.load(path)
                 # down and status need no model.
                 for action in ('down', 'status'):
                     self.assertNotIn('modelUpstream', up.load(path, action)['install'])

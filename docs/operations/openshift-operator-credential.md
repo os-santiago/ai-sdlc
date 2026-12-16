@@ -194,9 +194,11 @@ oc login --server https://api.CLUSTER:6443 --kubeconfig ~/.kube/ocp.kubeconfig  
 ```
 
 or bootstrap it explicitly first, which also works without a valid
-administrator kubeconfig:
+administrator kubeconfig. On a fresh workstation, fetch the pinned kubectl
+and helm first (`./install.sh tools`); only `up` downloads them itself:
 
 ```bash
+./install.sh tools
 ./install.sh openshift credentials bootstrap --config ocp.json --admin-user kubeadmin --password-stdin
 ./install.sh openshift up --config ocp.json
 ```

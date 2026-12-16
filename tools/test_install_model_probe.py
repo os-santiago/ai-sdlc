@@ -204,13 +204,57 @@ class ProbeTests(unittest.TestCase):
             'authorization=Basic dXNlcjpwYXNz': 'authorization=[redacted] [redacted]',
             'model claude-sonnet retired': 'model claude-sonnet retired',
             # A provider echoing a masked prefix of the presented key.
-            'Incorrect API key provided: team-fak***abcd. See the docs.': 'Incorrect API key provided: [redacted] See the docs.',
+            'Incorrect API key provided: team-fak***abcd. See the docs.': 'Incorrect API key provided: [redacted]. See the docs.',
+            'Incorrect API key provided sk-pr****abcd': 'Incorrect API key provided [redacted]',
+            # No echo: the sentence ends after "provided".
+            'Invalid API key provided.': 'Invalid API key provided.',
+            'Invalid API key provided. Check the key.': 'Invalid API key provided. Check the key.',
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(probe.sanitize(text), expected)
         self.assertEqual(len(probe.sanitize('x' * 500)), probe.MESSAGE_LIMIT)
         self.assertEqual(probe.sanitize(None), '')
+
+    def test_a_partial_echo_of_the_presented_credential_is_redacted(self):
+        # Dummy credentials only. A provider that masks the middle of the key
+        # still echoes its start or its end: any word holding 4 or more of its
+        # first or last characters is redacted, wherever it appears.
+        key = 'dummy1234' + 'WXYZ' + '5678abcd'
+        cases = {
+            'The API key dummy1234abcd is invalid': 'The API key [redacted] is invalid',
+            "API key 'dummy12...cd' is not valid": "API key '[redacted]' is not valid",
+            'token dummy1234... expired': 'token [redacted] expired',
+            'key ending in ...5678abcd.': 'key ending in [redacted].',
+            'last four: abcd': 'last four: [redacted]',
+            'first four (dumm) only': 'first four ([redacted]) only',
+            '{"error": "bad key dummy1***", "hint": "x-key=...abcd"}': '{"error": "bad key [redacted]", "hint": "[redacted]"}',
+            'prefixdummy1234WXYZ5678abcdsuffix rejected': '[redacted] rejected',
+            # Three characters or a middle fragment: no echo by this rule.
+            'dum and bcd and WXYZ stay': 'dum and bcd and WXYZ stay',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(probe.sanitize(text, key), expected)
+        # The issue's shapes, each with its own dummy credential.
+        self.assertEqual(probe.sanitize("API key 'tm-ab12...yz' is not valid", 'tm-ab12' + 'dummydummy' + 'yz'),
+                         "API key '[redacted]' is not valid")
+        self.assertEqual(probe.sanitize('token tm_dummy_ABCD... expired', 'tm_dummy_ABCD' + 'EFGH0000'),
+                         'token [redacted] expired')
+        # A final period that belongs to the credential is redacted with it.
+        self.assertEqual(probe.sanitize('bad key dummy.key.', 'dummy.key.'), 'bad key [redacted]')
+        # A credential shorter than the fragment is still redacted whole.
+        self.assertEqual(probe.sanitize('bad key abc!', 'abc!'), 'bad key [redacted]')
+        self.assertEqual(probe.sanitize('no credential here', ''), 'no credential here')
+
+    def test_a_partial_echo_never_reaches_the_probe_result(self):
+        key = 'dummy-echo-0000-' + 'ffffzzzz'
+        body = json.dumps({'error': {'message': 'Incorrect API key provided: dumm****zzzz. The key dummy-echo... '
+                                                'ending ffffzzzz is invalid.'}})
+        message = probe.upstream_message(body.encode(), key)
+        self.assertEqual(message, 'Incorrect API key provided: [redacted]. The key [redacted] ending [redacted] is invalid.')
+        for fragment in ('dumm', 'zzzz', 'ffff'):
+            self.assertNotIn(fragment, message)
 
 
 def gateway_values(credential_secret=''):
@@ -223,11 +267,12 @@ class PreflightTests(unittest.TestCase):
     def test_an_unavailable_upstream_is_refused_with_the_named_reason(self):
         result = {'status': 'unavailable', 'errorClass': 'http-status', 'httpStatus': 502, 'message': 'model retired'}
         with self.assertRaisesRegex(ValueError, r'model-upstream-unavailable\): http-status: HTTP 502: model retired.*'
-                                    r'--skip-model-probe'):
+                                    r'--skip-model-probe \(OpenShift: install\.skipModelProbe\) when'):
             probe.preflight(gateway_values(), None, False, None, probe_fn=lambda upstream, credential: result)
 
     def test_a_refusal_names_the_likely_cause_for_a_team_endpoint(self):
-        cases = (({'errorClass': 'http-status', 'httpStatus': 401}, '--model-credential-file with one bearer token'),
+        cases = (({'errorClass': 'http-status', 'httpStatus': 401},
+                  '--model-credential-file (OpenShift: install.modelCredentialFile) with one bearer token'),
                  ({'errorClass': 'http-status', 'httpStatus': 403}, 'not allowed this model'),
                  ({'errorClass': 'http-status', 'httpStatus': 404}, 'model name or the endpoint path'),
                  ({'errorClass': 'http-status', 'httpStatus': 400}, 'refused the request shape'),
@@ -235,7 +280,7 @@ class PreflightTests(unittest.TestCase):
                  ({'errorClass': 'http-status', 'httpStatus': 429}, 'rate limiting or out of quota'),
                  ({'errorClass': 'http-status', 'httpStatus': 503}, 'failed or is unavailable'),
                  ({'errorClass': 'tls'}, 'public CA'),
-                 ({'errorClass': 'name-resolution'}, '--skip-model-probe'),
+                 ({'errorClass': 'name-resolution'}, '--skip-model-probe (OpenShift: install.skipModelProbe)'),
                  ({'errorClass': 'timeout'}, 'probe window'),
                  ({'errorClass': 'connection-refused'}, 'nothing listens'),
                  ({'errorClass': 'invalid-response'}, 'choices list'))
@@ -265,7 +310,7 @@ class PreflightTests(unittest.TestCase):
                          'probe-skipped-by-operator')
         report = probe.preflight(gateway_values('ai-sdlc-model-upstream-credential'), None, False, never, probe_fn=never)
         self.assertEqual((report['result'], report['reason']), ('skipped', probe.CREDENTIAL_UNAVAILABLE))
-        self.assertIn('--model-credential-file', probe.credential_warning(report))
+        self.assertIn('--model-credential-file (OpenShift: install.modelCredentialFile)', probe.credential_warning(report))
 
     def test_the_operator_credential_file_is_read_and_sent(self):
         sent = []

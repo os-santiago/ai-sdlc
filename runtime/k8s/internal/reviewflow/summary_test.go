@@ -2,6 +2,7 @@ package reviewflow
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -33,6 +34,30 @@ func TestReviewerSeesCompileFailureEvidence(t *testing.T) {
 	}
 	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
 	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "compile") {
+		t.Fatal(text)
+	}
+}
+
+// Tests the baseline noise rule did not count (decide/v10, issue #1317) are
+// named for the reviewer, and a summary without them reads as before.
+func TestReviewerSeesBaselineNoise(t *testing.T) {
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CrossExitCode: 1, CandidateRuns: 1, TestReport: true, FailToPass: 1,
+		BaselineNoise: 2, CrossNoise: 1, ChangedTestFiles: []string{"rest-heroes/src/test/java/HeroPictureTests.java"}}})
+	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, "Not counted as failing-to-passing: 2 tests already failing in the baseline, and 1 tests failing on the base code in test files the candidate did not change.") {
+		t.Fatal(text)
+	}
+	// Either count alone is named.
+	for _, s := range []repositorytests.Summary{{BaselineNoise: 1}, {CrossNoise: 1}} {
+		s.TestReport, s.FailToPass, s.ChangedTestFiles = true, 1, []string{}
+		one, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: s})
+		want := fmt.Sprintf("Not counted as failing-to-passing: %d tests already failing in the baseline, and %d tests failing", s.BaselineNoise, s.CrossNoise)
+		if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: one}); !strings.Contains(text, want) {
+			t.Fatal(text)
+		}
+	}
+	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
+	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "Not counted") {
 		t.Fatal(text)
 	}
 }

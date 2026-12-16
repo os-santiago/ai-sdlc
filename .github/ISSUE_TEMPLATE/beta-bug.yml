@@ -1,0 +1,165 @@
+name: Beta bug (v0.2.0-beta.1)
+description: Something in the beta install or flow behaves incorrectly.
+title: "[beta bug] "
+labels: ["bug", "beta"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for defects found while testing the beta. For results and
+        general feedback, use the beta feedback form instead. See the
+        [beta testing guide](https://github.com/os-santiago/ai-sdlc/blob/main/docs/beta-testing.md)
+        and check its known limitations first.
+
+        This form is for people. It is not an agent-consumable issue, so do
+        not add the `ai-sdlc:shadow` or `ready-to-implement` label.
+
+        **Warning: never paste tokens, kubeconfigs or Secret data.** That
+        includes passwords, bearer tokens, model credential files, the operator
+        credential directory, `oc` or `kubectl` output of Secrets, private
+        keys, private endpoint URLs, cluster API server URLs, Route hosts,
+        apps domains, cluster UIDs and code from a private repository. Read
+        every log line before you paste it. A suspected vulnerability goes
+        through private reporting as described in
+        [SECURITY.md](https://github.com/os-santiago/ai-sdlc/blob/main/SECURITY.md),
+        never here.
+
+  - type: input
+    id: version
+    attributes:
+      label: ai-sdlc version or commit
+      description: The release tag and the full commit SHA you installed from (`git rev-parse HEAD` in the ai-sdlc checkout).
+      placeholder: "v0.2.0-beta.1, 0123456789abcdef0123456789abcdef01234567"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - OpenShift 4 (openshift up)
+        - OpenShift 4 (install.sh local --platform openshift)
+        - kind (quickstart or install.sh local)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: openshift_version
+    attributes:
+      label: OpenShift version
+      description: From `oc version` (server). Leave empty on kind.
+      placeholder: "4.21.3"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: kata
+    attributes:
+      label: Sandbox runtime (Kata)
+      options:
+        - "Yes: Kata (OpenShift sandboxed containers)"
+        - "No: crun fallback (no kernel sandbox)"
+        - "No: gVisor on kind"
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: model_endpoint
+    attributes:
+      label: Model endpoint type
+      description: The kind of endpoint only. Do not include its URL, host name or token.
+      options:
+        - Hosted vendor API (OpenAI-compatible)
+        - Anthropic preset
+        - OpenAI-compatible proxy (LiteLLM or similar)
+        - vLLM or OpenShift AI / KServe behind a Route
+        - Local server (Ollama, llama.cpp, LM Studio)
+        - Remote model bridge (agent CLI)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: repository
+    attributes:
+      label: Repository language and build tool
+      description: The language, build tool and test framework. Omit the name of a private repository.
+      placeholder: "TypeScript, npm, Vitest"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Install (openshift up, quickstart, operators)
+        - Operator credential
+        - Project manifest (init-manifest)
+        - Model endpoint
+        - Admission
+        - Generation
+        - Verification
+        - Review or repair
+        - Publication or merge
+        - Production delivery
+        - Flow console or factory API
+        - Uninstall (openshift down, credentials revoke)
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands you ran (with secrets and private names removed) and the issue you labelled, in order.
+      placeholder: |
+        1. ./install.sh openshift up --config ocp.json
+        2. Labelled a bug-fix issue with three acceptance criteria
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened, including the console's stage and diagnostic, or the reason code the installer printed.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: |
+        Short excerpts only, after you read them: the installer's error and reason code,
+        `./install.sh openshift status` or `./install.sh doctor` JSON, `/api/factory?lane=...` JSON.
+        Remove tokens, kubeconfigs, Secret data, private host names and private repository content,
+        and remove `productionUrl`, `consoleRoutes`, `production.routes` and `clusterUID` from the JSON.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: Sanitization
+      options:
+        - label: >-
+            I removed every token, password, kubeconfig, credential file, Secret value, private key,
+            private endpoint URL, cluster API server URL, Route host, apps domain, cluster UID and
+            private code from this report.
+          required: true

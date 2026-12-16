@@ -2,6 +2,12 @@
 
 Start here:
 
+- **[Beta testing guide](beta-testing.md)**: the entry point for community
+  testers of the `v0.2.0-beta.1` pre-release on OpenShift with Kata:
+  prerequisites, the first delivery path, a good first issue, what to
+  expect (with the [OpenShift beta run evidence](evidence/2026-12-15-openshift-beta-kata-delivery.md)), the
+  flow console and factory API, how to report results, known limitations and
+  uninstall.
 - **[Quickstart in one command](quickstart.md)**: the primary way to try
   AI-SDLC. A pinned, verified one-line bootstrap (`get.sh`), then
   `./install.sh quickstart` checks the host, writes a reviewed configuration,
