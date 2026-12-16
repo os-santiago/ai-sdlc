@@ -1,16 +1,14 @@
-# OpenShift beta run with Kata, 2026-12-15
+# OpenShift beta run with Kata, 2026-12-15 and 2026-12-16
 
 **Status:** maintainer-reported. One cluster, one target repository, one
 model endpoint. These are observations of individual issues, not a
-delivery rate. A success-rate battery on `main` at `314762a5` is in
-progress; this record will be updated with its result.
+delivery rate. A three-issue battery on `main` at `314762a5` ran on
+2026-12-16 and is recorded below.
 
-This record is newer than the "State" notes in
-[OpenShift](../operations/openshift.md#status) and
-[OpenShift operator credential](../operations/openshift-operator-credential.md),
-which still describe the one-command path and the operator credential as
-unit-tested only. Where they differ, this record is the newer observation,
-limited to the setup below.
+The "State" notes in [OpenShift](../operations/openshift.md#status) and
+[OpenShift operator credential](../operations/openshift-operator-credential.md)
+list which parts ran live. Where they differ from this record, this record is
+the newer observation, limited to the setup below.
 
 ## Setup
 
@@ -19,15 +17,15 @@ limited to the setup below.
 | Cluster | OpenShift 4.21.45, disposable |
 | Sandbox | OpenShift sandboxed containers operator 1.14.0 (Kata), RuntimeClass `kata` |
 | CI | OpenShift Pipelines 1.24.4 |
-| Installation | `./install.sh openshift up`: a fresh `down` and `up` at ai-sdlc commit `b7b8a8d2` on 2026-12-15, then upgraded with `up` to `72685c8f` |
+| Installation | `./install.sh openshift up`: a fresh `down` and `up` at ai-sdlc commit `b7b8a8d2` on 2026-12-15, then upgraded with `up` to `72685c8f` and, for the battery, to `314762a5` |
 | Installer identity | The [operator credential](../operations/openshift-operator-credential.md), bootstrapped from a valid administrator kubeconfig (no password handled) |
 | Model endpoint | The project's development [remote model bridge](../operations/remote-model-bridge.md), not a team endpoint as in [bring your own model endpoint](../operations/bring-your-own-model.md) |
 | Target repository | [os-santiago/quarkus-super-heroes](https://github.com/os-santiago/quarkus-super-heroes), a Quarkus multi-module Maven project |
 | Verification | `mvn verify` for `rest-villains` and `rest-heroes`, integration tests included, offline in Kata |
 
-## Issues
+## Issues, 2026-12-15
 
-All times are 2026-12-15, UTC.
+All times in this section are 2026-12-15, UTC.
 
 ### #75: CWE-79, refused for scope and split
 
@@ -49,11 +47,16 @@ Pull request #85 merged at 14:10Z.
 | 21:46:32 to 21:53:56 (7m24s) | Verification attempt 2: `behavior-verified` |
 | | Independent review approved |
 | 21:55:18 | Pull request #86 published |
-| 22:02:05 | Pull request #86 merged, with the required CI green |
+| 22:02:04 | Pull request #86 merged, with the required CI green |
 | about 22:05 | Built, released, deployed and production-verified |
 
 After the delivery, production answered 400 for `javascript:` and `data:`
 picture values.
+
+The merged commit title ends in `[skip release]`. That is the fixed title
+ai-sdlc gives every merge (see [merge transport](../operations/merge-transport.md)).
+It does not mean the change skipped release: the build, release and
+deployment in the table happened after the merge.
 
 ### #87: not delivered
 
@@ -61,7 +64,7 @@ Picture validation in `rest-heroes`, on `72685c8f`:
 
 1. **Run 1.** Blocked at admission: the issue used `## Expected` instead of
    `## Acceptance criteria`. Admission feedback was off, so no comment was
-   posted. After the edit, generation ended with no changes (SCC exit 10).
+   posted. After the edit, the generator finished without proposing a change.
 2. **Run 2, attempt 1.** `refused-no-test-change` (7m20s).
 3. **Run 2, attempt 2.** `refused-no-failing-test` (7m13s), terminal after
    the single repair.
@@ -71,10 +74,30 @@ Picture validation in `rest-heroes`, on `72685c8f`:
 and found a separate fail-open in the fail-to-pass counting, which
 decide/v10 fixed.
 
+## Battery, 2026-12-16
+
+All three issues were labelled `ai-sdlc:shadow` at 03:49:28Z on `314762a5`
+(decide/v10). The factory runs one lane per repository at a time, so the
+issues ran one after another. Times are UTC.
+
+| Issue | Change | Lane | Outcome |
+|---|---|---|---|
+| #87 | `rest-heroes` picture URL validation (third run) | 03:50:02 to 03:55:02 | Not delivered: the generator finished without proposing a change. The lane stopped with no comment on the issue; [#1327](https://github.com/os-santiago/ai-sdlc/issues/1327) tracks naming that stop and telling the author. |
+| #88 | `rest-heroes` `otherName` at most 255 characters | 03:55:13 to 04:21:20 (26 min) | Delivered on the first verification attempt. Pull request #90 merged at 04:18:46. |
+| #89 | `rest-villains` `otherName` at most 255 characters | 04:24:17 to 04:51:13 (27 min) | Delivered on the first verification attempt. Pull request #91 merged at 04:48:37. |
+
+After each delivery, a create request with a 256-character `otherName` got
+`400` ("size must be between 0 and 255") from production. The request is
+rejected, so it created no data. `GET /api/heroes/random` and
+`GET /api/villains/random` answered `200`.
+
 ## Observations
 
 - Each verification attempt took about 7.2 to 7.4 minutes in Kata, for
   this repository's suite only (two modules with their integration tests).
-- No delivery rate is stated: four issues on one repository are not a rate.
+- Across both days, six issues ran: four were delivered (#82, #83, #88,
+  #89), #75 was refused for scope and split into #82 and #83, and #87 was not
+  delivered in three runs.
+- No delivery rate is stated: six issues on one repository are not a rate.
   See the [release plan](../releases/release-plan.md#alpha--beta) for what a
   gate measurement needs.
