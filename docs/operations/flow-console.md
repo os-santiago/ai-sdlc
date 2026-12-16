@@ -312,7 +312,11 @@ tooltips and the *Definitions* panel).
   explicit confirmation (issue #1102), which needs verification repair to
   be enabled; any other answer, or no reviewer, records the
   `no-failing-test` refusal instead: the flow reads `verification-refused`
-  with cause `no-failing-test`, unresolved. An infrastructure stop (uncertain, decision
+  with cause `no-failing-test`, unresolved. Stops recorded before the
+  verifier's `decide/v12` rules carried no confirmation: an
+  `already-satisfied` stop from that time, confirmed or not, still reads
+  as resolved in any window that contains it, because the record does not
+  say which ones were confirmed. An infrastructure stop (uncertain, decision
   `candidate-dependencies-unavailable`, migration 0069, issue #1092) reads
   `verification-stopped` with that cause instead of `uncertain`; like every
   uncertain stop it raises the andon, since an operator must complete the

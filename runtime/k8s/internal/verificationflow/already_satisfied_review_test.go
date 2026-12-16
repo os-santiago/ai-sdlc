@@ -172,3 +172,39 @@ func TestAlreadySatisfiedQuestionData(t *testing.T) {
 		t.Fatalf("modified %+v", q.Tests)
 	}
 }
+
+// Issue #1337: the step runWithMailbox takes after the comparison
+// (controller_wiring_test pins the call). Without verification repair or a
+// reviewer, an already-satisfied refusal is never asked about and never
+// resolved: it is the not-asked unconfirmed stop for its evidence kind.
+// Other errors pass unchanged and are never asked about.
+func TestSettleAlreadySatisfiedAsksOnlyWithRepairAndAReviewer(t *testing.T) {
+	confirm := func(context.Context, AlreadySatisfiedQuestion) string { return ReviewConfirmed }
+	for _, refused := range []DecisionError{alreadySatisfiedForTest(), modifiedFilesForTest()} {
+		for name, gate := range map[string]struct {
+			repairable bool
+			confirm    AlreadySatisfiedConfirmer
+		}{"no repair": {false, confirm}, "no reviewer": {true, nil}, "neither": {false, nil}} {
+			asked := false
+			e := settleAlreadySatisfied(refused, gate.repairable, gate.confirm, func(DecisionError) error { asked = true; return refused })
+			var stop DecisionError
+			if asked || !errors.As(e, &stop) || stop.AlreadySatisfied() || stop.Reason != "no-failing-test" || stop.Review != ReviewNotAsked ||
+				recordsRepair(stop) != (refused.Evidence == repositorytests.EvidenceModifiedFiles) ||
+				StopDetail(e) != "review=not-asked evidence="+refused.Evidence {
+				t.Fatalf("%s %s: asked %v %#v", refused.Evidence, name, asked, e)
+			}
+		}
+		var got DecisionError
+		e := settleAlreadySatisfied(refused, true, confirm, func(r DecisionError) error { got = r; return errors.New("asked") })
+		if e == nil || e.Error() != "asked" || got.Evidence != refused.Evidence {
+			t.Fatal("with repair and a reviewer the question decides", e)
+		}
+	}
+	other := DecisionError{Reason: "regression"}
+	if e := settleAlreadySatisfied(other, false, nil, nil); !errors.As(e, &other) || other.Reason != "regression" || other.Review != "" {
+		t.Fatal("other errors pass unchanged", e)
+	}
+	if e := settleAlreadySatisfied(nil, true, confirm, func(DecisionError) error { t.Fatal("asked without a refusal"); return nil }); e != nil {
+		t.Fatal(e)
+	}
+}

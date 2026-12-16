@@ -681,10 +681,19 @@ modified test file):
 > criteria hold?
 
 The reviewer reads the signed issue's title, acceptance criteria and body and
-the candidate's changed test files (all of the delta): an added file as the
-candidate leaves it, a modified file both at the base (`BASE`) and on the
-candidate (`CANDIDATE`), read from the verified base tree, and the fixed text
-tells it to judge only what the candidate added and to answer NO for an
+the candidate's changed test files (all of the delta): an added file as
+every line prefixed `+` (`ADDED`), and a modified file as unified diff hunks
+(`MODIFIED`, three lines of context) against its content in the verified base
+tree. Every content line starts with `+`, `-` or a space, so file content
+cannot forge a file or hunk header. The reviewer sees every changed line or
+is not asked: if a file's rendering is over its bound (24 KiB), all of them
+are over the total (64 KiB), a file is not UTF-8 text or a diff is too large
+to compute, nothing is cut or left out. The question is incomplete, the
+verifier logs `already-satisfied review not asked: question incomplete` and
+the answer is `uncertain`. The fixed text states what was established, a
+sentence chosen by evidence kind (a new test passed on the base code, or
+lines added to existing test files, whose mapped tests passed), tells the
+reviewer to judge only what the candidate added and to answer NO for an
 addition that would not run as a test or asserts nothing. One bounded call
 goes to the installed reviewer model, through the same loopback gateway and
 credential the review controller uses, with the reviewer profile's model and
@@ -835,7 +844,7 @@ commented-out assertion, an assertion inside a catch-all, after an early
 return or in a helper nothing calls, and an added comment all qualify
 exactly like a real assertion. That is why `modified-files` evidence is
 recorded as `already-satisfied` only on the reviewer's explicit
-confirmation, with the file shown at the base and on the candidate, and
+confirmation, with every changed line of the file shown as diff hunks, and
 otherwise keeps `decide/v11`'s repairable `no-failing-test` (see
 [only a confirmation resolves](#already-satisfied-rule-decidev7-issue-1100)).
 Without verification repair no reviewer is asked, so the #94 shape stays a

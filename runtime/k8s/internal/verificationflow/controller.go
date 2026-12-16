@@ -583,22 +583,18 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			}
 			return testRuns[kind].Collect(ctx, pods[kind])
 		}, fence, func(next string) { stage = next })
-		if refused, ok := alreadySatisfiedRefusal(e); ok && repairable && confirm != nil {
+		e = settleAlreadySatisfied(e, repairable, confirm, func(refused DecisionError) error {
 			// The runs are done: remove their pods before the question, so
 			// the sandbox is not held while the reviewer answers.
 			stage = "cleanup"
 			if cleanup() != nil {
-				return proof, ControllerError{stage}
+				return ControllerError{stage}
 			}
 			stage = "comparison"
 			q := alreadySatisfiedQuestion(c.Repository, c.IssueNumber, snapshot.Issue.Title, snapshot.Issue.Body, inputs.Delta(), trees.Baseline)
-			e = reviewAlreadySatisfied(ctx, confirm, q, refused, time.UnixMilli(c.ExpiresAt).Add(-alreadySatisfiedStopMargin), renew, fence)
-		} else if ok {
-			// Without verification repair or a reviewer nothing can confirm
-			// the decision, so it is never recorded as resolved (issue
-			// #1337).
-			e = unconfirmedAlreadySatisfied(refused, ReviewNotAsked)
-		}
+			q.Evidence = refused.Evidence
+			return reviewAlreadySatisfied(ctx, confirm, q, refused, time.UnixMilli(c.ExpiresAt).Add(-alreadySatisfiedStopMargin), renew, fence)
+		})
 		if e != nil {
 			return proof, e
 		}

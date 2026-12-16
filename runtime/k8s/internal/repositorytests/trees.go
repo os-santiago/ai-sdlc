@@ -36,6 +36,9 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 		files[f.Path] = f
 	}
 	changes := make([]Change, 0, len(d.Changes))
+	// keyFiles counts, per class key, the candidate files that have it; it
+	// is built once, and only when a modified test file needs it.
+	var keyFiles map[string]int
 	for _, c := range d.Changes {
 		change := Change{Path: c.Path, Deleted: c.After == nil, Added: c.Before == nil}
 		if base, ok := files[c.Path]; ok && c.Before != nil && c.After != nil && v.VersionUpdatable(c.Path) {
@@ -54,7 +57,10 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 			if base, ok := files[c.Path]; ok {
 				change.RemovesLines = removesLines(base.Data, c.After.Data)
 				change.AddsLines = removesLines(c.After.Data, base.Data)
-				change.SharedClassKeys = sharedClassKeys(c.Path, result)
+				if keyFiles == nil {
+					keyFiles = classKeyFiles(result)
+				}
+				change.SharedClassKeys = sharedClassKeys(c.Path, keyFiles)
 			}
 		}
 		changes = append(changes, change)
@@ -77,36 +83,34 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 	return Trees{Baseline: source, Cross: cross, Candidate: result, Changes: changes}, nil
 }
 
+// classKeyFiles counts, per class key (changedTestClassKeys), the files of
+// tree that have it.
+func classKeyFiles(tree workspacebundle.Bundle) map[string]int {
+	counts := map[string]int{}
+	for _, f := range tree.Files {
+		keys := map[string]bool{}
+		changedTestClassKeys(f.Path, keys)
+		for key := range keys {
+			counts[key]++
+		}
+	}
+	return counts
+}
+
 // sharedClassKeys returns, sorted, the class keys of file
-// (changedTestClassKeys) that another file of tree also has: a report case
-// with such a class may come from either file.
-func sharedClassKeys(file string, tree workspacebundle.Bundle) []string {
+// (changedTestClassKeys) that another file of the tree also has, given the
+// tree's classKeyFiles (file itself is one of them): a report case with such
+// a class may come from either file.
+func sharedClassKeys(file string, keyFiles map[string]int) []string {
 	keys := map[string]bool{}
 	changedTestClassKeys(file, keys)
-	if len(keys) == 0 {
-		return nil
-	}
-	shared := map[string]bool{}
-	for _, f := range tree.Files {
-		if f.Path == file {
-			continue
+	var out []string
+	for key := range keys {
+		if keyFiles[key] > 1 {
+			out = append(out, key)
 		}
-		other := map[string]bool{}
-		changedTestClassKeys(f.Path, other)
-		for key := range other {
-			if keys[key] {
-				shared[key] = true
-			}
-		}
-	}
-	out := make([]string, 0, len(shared))
-	for key := range shared {
-		out = append(out, key)
 	}
 	sort.Strings(out)
-	if len(out) == 0 {
-		return nil
-	}
 	return out
 }
 

@@ -1,6 +1,7 @@
 package repositorytests
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -388,5 +389,47 @@ func TestModifiedFileProbesAreOnlyModifiedFileEvidence(t *testing.T) {
 		if d.Passed || d.Reason != AlreadySatisfied || d.Summary.AlreadySatisfiedEvidence != EvidenceModifiedFiles {
 			t.Fatal(name, d.Reason, d.Summary.AlreadySatisfiedEvidence)
 		}
+	}
+}
+
+// Issue #1337: BuildTrees counts class keys once for the whole candidate
+// tree; with several modified test files each still gets exactly the keys
+// another file shares, and a key shared only by two modified files is
+// shared for both.
+func TestSharedClassKeysWithSeveralModifiedFiles(t *testing.T) {
+	v := issue94Verification()
+	other := "rest-villains/src/test/java/io/quarkus/sample/VillainTests.java"
+	twin := "rest-villains/src/test/java/io/quarkus/sample/HeroOtherNameValidationTests.java"
+	lone := "rest-fights/src/test/java/io/quarkus/fights/FightTests.java"
+	tree := func(extra string) workspacebundle.Bundle {
+		b := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{
+			{Path: issue94TestFile, Mode: 0o644, Data: []byte(issue94Before + extra)},
+			{Path: twin, Mode: 0o644, Data: []byte("class Twin {}\n" + extra)},
+			{Path: lone, Mode: 0o644, Data: []byte("class FightTests {}\n" + extra)},
+			{Path: other, Mode: 0o644, Data: []byte("class VillainTests {}\n")},
+		}}
+		sort.Slice(b.Files, func(i, j int) bool { return b.Files[i].Path < b.Files[j].Path })
+		return b
+	}
+	d, err := delta.Build(tree(""), tree("// added\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trees, err := BuildTrees(tree(""), d, v)
+	if err != nil || len(trees.Changes) != 3 {
+		t.Fatal(err, trees.Changes)
+	}
+	for _, c := range trees.Changes {
+		shared := len(c.SharedClassKeys) > 0
+		if want := c.Path != lone; shared != want || !c.AddsLines {
+			t.Fatalf("%s shared=%v %+v", c.Path, shared, c.SharedClassKeys)
+		}
+	}
+	counts := classKeyFiles(trees.Candidate)
+	if got := sharedClassKeys(lone, counts); got != nil {
+		t.Fatal("lone", got)
+	}
+	if got := sharedClassKeys(issue94TestFile, counts); len(got) == 0 || !slices.Equal(got, sharedClassKeys(twin, counts)) {
+		t.Fatal("twins", got)
 	}
 }

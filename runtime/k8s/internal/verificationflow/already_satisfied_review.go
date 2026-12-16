@@ -48,6 +48,10 @@ type AlreadySatisfiedQuestion struct {
 	Title, Body        string
 	AcceptanceCriteria []string
 	Tests              []TestFile
+	// Evidence is the decision's evidence kind
+	// (repositorytests.EvidenceNewTests or EvidenceModifiedFiles), which
+	// selects the fixed sentence saying what verification established.
+	Evidence string
 }
 
 // TestFile is one changed test file of the candidate, by repository path,
@@ -192,6 +196,23 @@ func unconfirmedAlreadySatisfied(refused DecisionError, review string) DecisionE
 		stop.Failure = &empty
 	}
 	return stop
+}
+
+// settleAlreadySatisfied is the step runWithMailbox takes right after the
+// comparison. Any error other than an already-satisfied refusal is returned
+// unchanged. An already-satisfied refusal goes to ask (the reviewer's
+// confirmation, issue #1102) only with verification repair and a reviewer.
+// Otherwise nothing can confirm it, so it is unconfirmed with review
+// not-asked and never recorded as resolved (issue #1337).
+func settleAlreadySatisfied(e error, repairable bool, confirm AlreadySatisfiedConfirmer, ask func(DecisionError) error) error {
+	refused, ok := alreadySatisfiedRefusal(e)
+	if !ok {
+		return e
+	}
+	if !repairable || confirm == nil {
+		return unconfirmedAlreadySatisfied(refused, ReviewNotAsked)
+	}
+	return ask(refused)
 }
 
 // alreadySatisfiedRefusal reports whether err is an already-satisfied

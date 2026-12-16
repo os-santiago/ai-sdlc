@@ -1108,8 +1108,10 @@ enabled is a reviewer wired: the verifier asks it one fixed question before
 it records the stop: *does the candidate's change to the test files add
 tests or assertions that, run against the existing code, prove the issue's
 acceptance criteria hold?* The reviewer reads the issue and the changed test
-files, a modified file both at the base and on the candidate, in one bounded
-call to the reviewer model ([details](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100)).
+files, a modified file as diff hunks against the base, in one bounded call
+to the reviewer model. If the changes do not fit the bounds the reviewer is
+not asked and the answer is `uncertain`, so nothing is confirmed on lines it
+did not see ([details](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100)).
 
 Since issue #1337 only `ANSWER: YES` (`confirmed`) records the
 `already-satisfied` stop, the one the flow console and the delivery funnel
