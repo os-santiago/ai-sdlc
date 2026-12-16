@@ -158,6 +158,32 @@ possible above the default when the last call or tool outlasts the margin, for
 example a slow model whose call window is longer than an eighth of the budget;
 the stop line above still names it.
 
+#### No-change exit 10
+
+SCC exits 10 (`engine.SCCNoChanges`) when a run ends cleanly without changing
+the workspace. Nothing is exported and the attempt stops. Since #1327 the
+stop is named by the generation it ended:
+
+| Generation | Worker log stage and metric | Flow console diagnostic |
+| --- | --- | --- |
+| Initial generation (attempt 1, no repair or external review reference in the signed assignment) | `generation-no-change` | `generation-no-change` |
+| Verification repair | `repair-no-change` | `repair-no-change` ([a repair without a change](verification-repair.md#a-repair-without-a-change)) |
+| Review or external review repair | `worker-exit` | `worker-exit-10` |
+
+`generation-no-change` means "the generator finished without proposing a
+change": it read the issue and the repository and decided, or failed to find,
+nothing to edit. It is not a crash, a time-out or a refusal by verification.
+The usual causes are acceptance criteria that do not name an observable
+change, or a change the generator believes is already present. The stop line
+reads, for example,
+`candidate reconciliation stopped safely: generation-no-change cleanupPending=false workerExitCode=10 failureRecorded=true`,
+and `/api/factory` shows the flow as `outcome=failed`,
+`category=generation-stopped`, `cause=generation-no-change`. The durable row
+is unchanged: the request stops as `uncertain` with exit code 10 in
+`execution_failures`, so no migration is involved and older journals show the
+new name too. With admission feedback enabled, the issue author is told about
+the stop ([stop feedback](admission-feedback.md#stop-feedback)).
+
 #### Step-budget exit 25
 
 SCC ends a generation with exit 22 (`BUDGET_EXCEEDED`) when it runs out of its

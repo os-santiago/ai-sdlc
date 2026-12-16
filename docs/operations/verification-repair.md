@@ -1129,8 +1129,9 @@ candidate (SCC exit 10, `engine.SCCNoChanges`), there is nothing to verify and
 the work ends. The worker logs the stop as `repair-no-change` (with
 `workerExitCode=10 failureRecorded=true`), and the flow console shows the
 child's `execution` stop with diagnostic `repair-no-change` instead of
-`worker-exit-10`. A review repair or an original generation that exits 10
-keeps `worker-exit-10`.
+`worker-exit-10`. An original generation that exits 10 stops as
+`generation-no-change` ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10));
+a review repair that exits 10 keeps `worker-exit-10`.
 
 A repair can also edit files and still end where it started: its net tree
 equals the refused candidate's. SCC then exits 0 and the capture refuses the

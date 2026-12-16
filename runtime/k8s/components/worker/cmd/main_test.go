@@ -23,6 +23,7 @@ func TestCandidateStopCountsTheLoggedStage(t *testing.T) {
 		{execution.ControllerError{Stage: "capture-delta-build"}, "capture-delta-build"},
 		{execution.ControllerError{Stage: "capture-claim-lapsed"}, "capture-claim-lapsed"},
 		{execution.ControllerError{Stage: "repair-no-change"}, "repair-no-change"},
+		{execution.ControllerError{Stage: "generation-no-change"}, "generation-no-change"},
 		{execution.ControllerError{Stage: "capture-private path"}, "unknown"},
 		{execution.ControllerError{Stage: "free text from os-santiago/private"}, "unknown"},
 		{errors.New("pq: password authentication failed for user x"), "authority-or-storage"},

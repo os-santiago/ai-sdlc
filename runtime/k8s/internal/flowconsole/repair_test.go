@@ -71,8 +71,10 @@ func TestVerificationRepairIsShownOnTheLane(t *testing.T) {
 }
 
 // A verification repair that ended without changing the refused candidate
-// (SCC exit 10) stops as repair-no-change, not as a bare worker exit; exit 10
-// of an original generation or a review repair keeps worker-exit-10 (#980).
+// (SCC exit 10) stops as repair-no-change, not as a bare worker exit (#980);
+// an original generation that did stops as generation-no-change (#1327).
+// Exit 10 of a review repair keeps worker-exit-10, and every other exit
+// code keeps its bare worker-exit-<code>.
 func TestVerificationRepairWithoutAChangeStopsAsRepairNoChange(t *testing.T) {
 	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	ten, other := 10, 22
@@ -89,12 +91,14 @@ func TestVerificationRepairWithoutAChangeStopsAsRepairNoChange(t *testing.T) {
 			stopped("execution-verification-22", link("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2c", 2), &other),
 			stopped("execution-review", link("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2d", 2), &ten),
 			stopped("execution-original", link("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2e", 1), &ten),
+			stopped("execution-original-22", link("8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2f", 1), &other),
 		},
 		Repairs: []store.FlowRepair{{Child: "execution-verification", Kind: "verification"}, {Child: "execution-verification-22", Kind: "verification"},
 			{Child: "execution-review", Kind: "review"}},
 	}
 	want := map[string]string{"8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b": "repair-no-change", "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2c": "worker-exit-22",
-		"8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2d": "worker-exit-10", "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2e": "worker-exit-10"}
+		"8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2d": "worker-exit-10", "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2e": "generation-no-change",
+		"8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2f": "worker-exit-22"}
 	seen := 0
 	for _, e := range Derive(j, DeriveOptions{}) {
 		if e.Stage != "execution" || e.Step != "stop" {
@@ -107,6 +111,32 @@ func TestVerificationRepairWithoutAChangeStopsAsRepairNoChange(t *testing.T) {
 	}
 	if seen != len(want) {
 		t.Fatal("stops", seen)
+	}
+}
+
+// /api/factory shows a no-change initial generation as a failed flow stopped
+// at generation with the named cause, not worker-exit-10 (#1327).
+func TestFactoryNamesANoChangeInitialGeneration(t *testing.T) {
+	base := time.Date(2026, 12, 16, 3, 50, 0, 0, time.UTC)
+	ten := candidate.NoChangeExitCode
+	item := "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a30"
+	j := store.FlowJournal{
+		ObservedAt: base.Add(time.Hour),
+		Executions: []store.FlowExecution{{ID: "execution-original", FlowLink: store.FlowLink{WorkItem: item, Attempt: 1, Repository: "example/app"},
+			State: "stopped", StopReason: "uncertain", ExitCode: &ten, CreatedAt: base, UpdatedAt: base.Add(5 * time.Minute)}},
+	}
+	doc := Factory(Derive(j, DeriveOptions{}), Status{}, base.Add(time.Hour))
+	found := false
+	for _, f := range doc.Flows {
+		if f.Outcome == OutcomeFailed {
+			found = true
+			if f.Station != "generation" || f.Category != "generation-stopped" || f.Cause != candidate.GenerationNoChangeStage {
+				t.Fatalf("flow %+v", f)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no failed flow: %+v", doc.Flows)
 	}
 }
 

@@ -84,6 +84,15 @@ const ModelFailureExitCode = 27
 // nonzero worker exit, so the attempt stops before export.
 const NoChangeExitCode = 10
 
+// GenerationNoChangeStage is the enumerated stop of an initial generation
+// (attempt 1, neither a verification, review nor external review repair)
+// whose generator finished cleanly without proposing a change (SCC exit
+// NoChangeExitCode, issue #1327). Nothing is exported and the lane ends; the
+// worker log, its metric and the flow console name it instead of the bare
+// worker exit code. A verification repair that ends the same way is
+// repair-no-change (repair.NoChangeStage).
+const GenerationNoChangeStage = "generation-no-change"
+
 // GenerationEndedStepBudget is the bounded marker a captured candidate carries
 // when its generation ended on the step budget. It is evaluation data only:
 // verification, review, publication and merge never read it, and it grants

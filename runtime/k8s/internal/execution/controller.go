@@ -48,6 +48,10 @@ type workerFailure struct {
 // repair that exited without changing the refused candidate.
 const RepairNoChangeStage = repair.NoChangeStage
 
+// GenerationNoChangeStage is candidate.GenerationNoChangeStage, the stop of an
+// initial generation that exited without proposing a change.
+const GenerationNoChangeStage = candidate.GenerationNoChangeStage
+
 func (e workerFailure) Error() string {
 	if e.stage != "" {
 		return "execution controller stopped: " + e.stage
@@ -63,19 +67,29 @@ func (e workerFailure) Unwrap() error {
 
 // workerExitStage names a nonzero worker exit of the given assignment: a
 // verification repair that exited with SCC's no-change code is
-// RepairNoChangeStage, any other exit the generic worker-exit stage ("").
-// Only the signed assignment's repair reference is read.
+// RepairNoChangeStage, an initial generation (attempt 1, no repair or
+// external review reference) that did is GenerationNoChangeStage, and any
+// other exit the generic worker-exit stage (""). Only the signed
+// assignment's attempt and repair references are read.
 func workerExitStage(assignment []byte, code int32) string {
 	if code != candidate.NoChangeExitCode {
 		return ""
 	}
 	var a struct {
-		Repair *repair.Assignment `json:"repair"`
+		Attempt        int                `json:"attempt"`
+		Repair         *repair.Assignment `json:"repair"`
+		ExternalReview json.RawMessage    `json:"externalReview"`
 	}
-	if json.Unmarshal(assignment, &a) != nil || a.Repair == nil || !a.Repair.Reference.Verification() {
+	if json.Unmarshal(assignment, &a) != nil {
 		return ""
 	}
-	return RepairNoChangeStage
+	switch {
+	case a.Repair != nil && a.Repair.Reference.Verification():
+		return RepairNoChangeStage
+	case a.Attempt == 1 && a.Repair == nil && (len(a.ExternalReview) == 0 || string(a.ExternalReview) == "null"):
+		return GenerationNoChangeStage
+	}
+	return ""
 }
 
 // WorkerFailureDiagnostic exposes only a finite exit code and persistence flag.
@@ -208,7 +222,7 @@ func DiagnosticStage(err error) string {
 		}
 	}
 	switch stopped.Stage {
-	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
+	case "source-preflight-authority", "source-preflight-snapshot-stale", "sandbox-runtime-class", "source-rate-limited", "source-unavailable", "configuration", "ownership", "resources", "config", "pod", "readiness", "source", "model", "start", "tools", "execution", "execution-authority", "execution-authority-snapshot-stale", "execution-observe", "execution-read", "execution-sequence", "execution-exit-race", "execution-tool-read", "execution-tool-sequence", "execution-tool-publish", "worker-exit", RepairNoChangeStage, GenerationNoChangeStage, "export", "capture", "cleanup", "cleanup-pod", "cleanup-config", "cleanup-confirm":
 		return stopped.Stage
 	}
 	if strings.HasPrefix(stopped.Stage, "model-") {

@@ -33,8 +33,9 @@ func verificationRepairFixture(refusal string) *repair.Assignment {
 }
 
 // A verification repair that SCC ended without a change (exit 10) is named
-// repair-no-change; every other exit, and exit 10 of any other generation,
-// keeps the generic worker-exit stage (#980).
+// repair-no-change (#980), an initial generation that did is named
+// generation-no-change (#1327); every other exit, and exit 10 of a review or
+// external review repair, keeps the generic worker-exit stage.
 func TestVerificationRepairWithoutAChangeIsNamed(t *testing.T) {
 	failed := repairAssignmentBytes(t, verificationRepairFixture(""))
 	missing := repairAssignmentBytes(t, verificationRepairFixture("no-test-change"))
@@ -49,7 +50,13 @@ func TestVerificationRepairWithoutAChangeIsNamed(t *testing.T) {
 		"candidate-failed repair, exit 22":   {failed, 22, ""},
 		"step budget":                        {failed, candidate.StepBudgetExitCode, ""},
 		"review repair, no change":           {review, candidate.NoChangeExitCode, ""},
-		"original generation, no change":     {[]byte(`{"attempt":1}`), candidate.NoChangeExitCode, ""},
+		"original generation, no change":     {[]byte(`{"attempt":1}`), candidate.NoChangeExitCode, candidate.GenerationNoChangeStage},
+		"original generation, null refs":     {[]byte(`{"attempt":1,"repair":null,"externalReview":null}`), candidate.NoChangeExitCode, candidate.GenerationNoChangeStage},
+		"original generation, exit 22":       {[]byte(`{"attempt":1}`), 22, ""},
+		"original generation, step budget":   {[]byte(`{"attempt":1}`), candidate.StepBudgetExitCode, ""},
+		"later attempt, no repair reference": {[]byte(`{"attempt":2}`), candidate.NoChangeExitCode, ""},
+		"external review repair, no change":  {[]byte(`{"attempt":2,"externalReview":{"round":1}}`), candidate.NoChangeExitCode, ""},
+		"external review on attempt 1":       {[]byte(`{"attempt":1,"externalReview":{"round":1}}`), candidate.NoChangeExitCode, ""},
 		"undecodable assignment":             {[]byte(`{`), candidate.NoChangeExitCode, ""},
 	} {
 		if got := workerExitStage(c.assignment, c.code); got != c.want {
@@ -66,17 +73,30 @@ func TestVerificationRepairWithoutAChangeIsNamed(t *testing.T) {
 	if (workerFailure{code: 10, stage: repair.NoChangeStage}).Error() != "execution controller stopped: repair-no-change" {
 		t.Fatal("error text")
 	}
+	for _, err := range []error{workerFailure{code: 10, recorded: true, stage: GenerationNoChangeStage},
+		cleanupFailure{cause: workerFailure{code: 10, recorded: true, stage: GenerationNoChangeStage}}} {
+		code, recorded := WorkerFailureDiagnostic(err)
+		if DiagnosticStage(err) != "generation-no-change" || code != 10 || !recorded {
+			t.Fatal("generation-no-change diagnostic", DiagnosticStage(err), code, recorded)
+		}
+	}
 }
 
 // finishGeneration names the stop from the signed assignment, after the exit
-// observation is retained, and still exports nothing.
+// observation is retained, and still exports nothing: repair-no-change for a
+// verification repair, generation-no-change for an initial generation and
+// the generic worker-exit stage for a review repair.
 func TestFinishGenerationStopsAVerificationRepairWithoutAChange(t *testing.T) {
 	for _, c := range []struct {
 		assignment func(*testing.T) []byte
 		want       string
 	}{
 		{func(t *testing.T) []byte { return repairAssignmentBytes(t, verificationRepairFixture("")) }, "repair-no-change"},
-		{nil, "worker-exit"},
+		{func(t *testing.T) []byte {
+			return repairAssignmentBytes(t, &repair.Assignment{Reference: repair.Reference{ParentReviewID: "review-" + strings.Repeat("2", 64)}, Feedback: "x"})
+		}, "worker-exit"},
+		// The fixture's own assignment is an initial generation (#1327).
+		{nil, "generation-no-change"},
 	} {
 		f, l, _, raw, pod := exitedWorkerFixture(t)
 		candidatePrivileges(t, f.preparationFixture.fixture)

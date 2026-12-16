@@ -561,9 +561,17 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 			} else if r.ExitCode != nil {
 				diagnostic = "worker-exit-" + exitCode
 				// A verification repair that ended without changing the
-				// refused candidate (SCC exit 10) has nothing to verify.
-				if *r.ExitCode == candidate.NoChangeExitCode && repairs[r.ID] == "verification" {
-					diagnostic = repair.NoChangeStage
+				// refused candidate (SCC exit 10) has nothing to verify; an
+				// initial generation that ended so proposed no change
+				// (#1327). Exit 10 of a review or external review repair
+				// keeps the bare exit code.
+				if *r.ExitCode == candidate.NoChangeExitCode {
+					switch {
+					case repairs[r.ID] == "verification":
+						diagnostic = repair.NoChangeStage
+					case repairs[r.ID] == "" && r.Attempt == 1:
+						diagnostic = candidate.GenerationNoChangeStage
+					}
 				}
 			}
 			d.emit(l, "execution", "stop", kind, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
