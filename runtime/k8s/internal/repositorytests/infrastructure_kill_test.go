@@ -121,6 +121,67 @@ func TestOOMKillsParsesOnlyTheCounter(t *testing.T) {
 	}
 }
 
+// The read of memory.events is bounded at maxMemoryEventsBytes, and only an
+// absolute path is read: each case holds a valid counter, so only the bound
+// refuses it.
+func TestOOMKillsBoundsTheReadAndTheOtherwiseValidFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "memory.events")
+	counter := "oom_kill 7\n"
+	for size, want := range map[int]bool{maxMemoryEventsBytes - 1: true, maxMemoryEventsBytes: true, maxMemoryEventsBytes + 1: false, 2 * maxMemoryEventsBytes: false} {
+		body := counter + strings.Repeat("x", size-len(counter)-1) + "\n"
+		if len(body) != size {
+			t.Fatal("fixture size", len(body), size)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if n, ok := oomKills(path); ok != want || (ok && n != 7) {
+			t.Fatalf("%d bytes: %d %v", size, n, ok)
+		}
+	}
+	// A relative path that names a valid counter file (from the working
+	// directory) is still refused.
+	if err := os.WriteFile(path, []byte(counter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := oomKills(path); !ok || n != 7 {
+		t.Fatal("absolute path", n, ok)
+	}
+	t.Chdir(dir)
+	for _, relative := range []string{"memory.events", "./memory.events", "../" + filepath.Base(dir) + "/memory.events"} {
+		if _, ok := oomKills(relative); ok {
+			t.Fatal("a relative path was read", relative)
+		}
+	}
+}
+
+// InfrastructureKill reads both marks with their exit codes itself, whatever
+// ParseRun admits: an out-of-memory mark counts only on a failed run, and a
+// timeout mark only with the runner's own 124.
+func TestInfrastructureKillChecksTheExitCodes(t *testing.T) {
+	for _, c := range []struct {
+		run  Run
+		want string
+	}{
+		{Run{ExitCode: 137, OutOfMemory: true}, VerificationOutOfMemory},
+		{Run{ExitCode: 1, OutOfMemory: true}, VerificationOutOfMemory},
+		{Run{ExitCode: 0, OutOfMemory: true}, ""},
+		{Run{ExitCode: 124, TimedOut: true}, VerificationTimeout},
+		{Run{ExitCode: 1, TimedOut: true}, ""},
+		{Run{ExitCode: 0, TimedOut: true}, ""},
+		{Run{ExitCode: 137, TimedOut: true}, ""},
+		{Run{ExitCode: 124, TimedOut: true, OutOfMemory: true}, VerificationOutOfMemory},
+		{Run{ExitCode: 0, TimedOut: true, OutOfMemory: true}, ""},
+		{Run{ExitCode: 124}, ""},
+		{Run{ExitCode: 137}, ""},
+	} {
+		if got := c.run.InfrastructureKill(); got != c.want {
+			t.Fatalf("%+v: %q, want %q", c.run, got, c.want)
+		}
+	}
+}
+
 // The kill marks are runner observations with a fixed shape: a timeout is
 // exactly exit 124, and an out-of-memory kill only matters on a failed run.
 func TestParseRunBoundsTheKillMarks(t *testing.T) {
@@ -192,9 +253,39 @@ func TestAKilledRunStopsTheVerificationAsInfrastructure(t *testing.T) {
 	if d := Decide(verification(false, 1), Evidence{Baseline: Run{ExitCode: 0}, Cross: Run{ExitCode: 124, TimedOut: true}, Candidate: runs(1, Run{}), Changes: changes}); d.Reason != VerificationTimeout {
 		t.Fatal("weak decision", d.Reason)
 	}
-	// The dependency maintenance policy grants nothing past a kill.
-	if d := DecideWith(v, Evidence{Baseline: timedOut, Cross: cross, Candidate: runs(2, candidate), Changes: changes}, Policy{DependencyMaintenance: true}); d.Reason != VerificationTimeout {
-		t.Fatal("maintenance", d.Reason)
+}
+
+// The dependency maintenance policy grants nothing past a kill. The delta
+// qualifies for the maintenance rule (a version update only, with a sealed
+// overlay and no test change), so the kill rule, not "no-test-change", is
+// what stops each case; without the kill the same evidence passes by that
+// rule.
+func TestDependencyMaintenanceGrantsNothingPastAKill(t *testing.T) {
+	v := dependencyDecision()
+	if d := DecideWith(v, unchanged(), maintenance); !d.Passed || d.Reason != DependencyMaintenance {
+		t.Fatal("the control must pass by the maintenance rule", d)
+	}
+	passing := unchanged().Baseline
+	killedPassing := Run{ExitCode: 124, TimedOut: true, Tests: passing.Tests}
+	for name, c := range map[string]struct {
+		change func(*Evidence)
+		want   string
+	}{
+		"baseline timeout":    {func(e *Evidence) { e.Baseline = killedPassing }, VerificationTimeout},
+		"cross out of memory": {func(e *Evidence) { e.Cross = Run{ExitCode: 137, OutOfMemory: true, Tests: passing.Tests} }, VerificationOutOfMemory},
+		"candidate timeout":   {func(e *Evidence) { e.Candidate = runs(2, killedPassing) }, VerificationTimeout},
+		"second repetition":   {func(e *Evidence) { e.Candidate = []Run{passing, killedPassing} }, VerificationTimeout},
+		"stopped repeating":   {func(e *Evidence) { e.Candidate = []Run{killedPassing} }, VerificationTimeout},
+		"candidate out of memory": {func(e *Evidence) {
+			e.Candidate = []Run{passing, {ExitCode: 1, OutOfMemory: true, Tests: passing.Tests}}
+		}, VerificationOutOfMemory},
+	} {
+		e := unchanged()
+		c.change(&e)
+		d := DecideWith(v, e, maintenance)
+		if d.Passed || d.Reason != c.want || d.Summary.DependencyMaintenance || len(d.Summary.DependencyVersionChanges) != 1 {
+			t.Fatalf("%s: %+v", name, d)
+		}
 	}
 }
 

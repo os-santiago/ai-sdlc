@@ -1223,7 +1223,9 @@ is not the observation: a repository command that exits 124 or 137 by
 itself stays `refused-candidate-failed`, and a sandbox without a readable
 `memory.events` observes no out-of-memory kill. The stop is not a refusal
 and is not repaired; raise `timeoutSeconds` or `verification.memory`, or
-retry once the cluster's load eases
+retry once the cluster's load eases. An out-of-memory kill can also be the
+candidate's own memory leak: when the baseline run passed within the same
+limit, check the change before raising it
 ([killed runs](verification-repair.md#a-killed-run-is-an-infrastructure-stop)).
 A container the runtime itself OOM-killed (the runner too) is the
 different `tests-observe-container tests:oom-killed` stop above.

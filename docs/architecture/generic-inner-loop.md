@@ -806,12 +806,16 @@ is retried automatically. The operator raises `timeoutSeconds` or
 `verification.memory`, or waits for the cluster's load to ease, and gives
 the issue a new revision
 ([runbook](../operations/verification-repair.md#retry-or-close-after-an-infrastructure-stop)).
+An out-of-memory kill may also come from the candidate itself (a memory
+leak, or a test that allocates without bound): check the excerpt and the
+change before raising the limit, since a larger one only delays such a kill.
 
 *Gaming.* The candidate's code runs in the cross and candidate runs, so it
 can hang or exhaust memory. The rule cannot make anything pass: the stop
-never delivers the candidate, and a retry of the same candidate stops the
-same way. A hang, deliberate or a genuine bug, only trades the candidate's
-own repair attempt for a safe stop the operator sees, with the excerpt that
+never delivers the candidate. A retry produces a new candidate, verified
+from the start: a hang or a leak that it still contains is killed again. A
+hang, deliberate or a genuine bug, only trades the candidate's own repair
+attempt for a safe stop the operator sees, with the excerpt that
 shows where the run hung. A printed 124 or 137 does nothing: only the
 runner's observation counts, and the result line is the runner's, written
 after the command and every process it started have ended.
