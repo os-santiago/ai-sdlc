@@ -67,8 +67,10 @@ deployment in the table happened after the merge.
 `maxLength: 2048` and `pattern: '^https?://[!-~]+$'` to the `picture`
 property in `rest-heroes/src/main/resources/openapi/openapi.yml`, from which
 `rest-heroes` generates its request DTOs with Bean Validation, plus
-`HeroPictureValidationTests` expecting 400. The refusals and no-change stops
-below were therefore the right outcomes, not generator failures. The issue
+`HeroPictureValidationTests` expecting 400. The no-change stops were
+therefore correct, and the run-2 refusals were the correct gate decisions:
+the generator's candidates added nothing because the behaviour already
+existed. The issue
 was closed as a duplicate of #76.
 
 Picture validation in `rest-heroes`, on `72685c8f`:
@@ -93,7 +95,7 @@ issues ran one after another. Times are UTC.
 
 | Issue | Change | Lane | Outcome |
 |---|---|---|---|
-| #87 | `rest-heroes` picture URL validation (third run) | 03:50:02 to 03:55:02 | No change proposed, which was correct: the requirement was already delivered by #76 (see the correction above). The lane stopped with no comment on the issue; [#1327](https://github.com/os-santiago/ai-sdlc/issues/1327) tracked naming that stop and telling the author. |
+| #87 | `rest-heroes` picture URL validation (third run) | 03:50:02 to 03:55:02 | No change proposed, which was correct: the requirement was already delivered by #76 (see the correction above). The lane stopped with no comment on the issue; [#1328](https://github.com/os-santiago/ai-sdlc/pull/1328) then named that stop and added the author comment ([#1327](https://github.com/os-santiago/ai-sdlc/issues/1327)). |
 | #88 | `rest-heroes` `otherName` at most 255 characters | 03:55:13 to 04:21:20 (26 min) | Delivered on the first verification attempt. Pull request #90 merged at 04:18:46. |
 | #89 | `rest-villains` `otherName` at most 255 characters | 04:24:17 to 04:51:13 (27 min) | Delivered on the first verification attempt. Pull request #91 merged at 04:48:37. |
 
@@ -115,5 +117,5 @@ rejected, so it created no data. `GET /api/heroes/random` and
   gate measurement needs.
 - A later run of #87 on `248a4d28` (after
   [#1328](https://github.com/os-santiago/ai-sdlc/pull/1328)) stopped as
-  `generation-no-change` and posted the stop comment on the issue, whose text
-  already suggests closing an issue whose change exists.
+  `generation-no-change` and posted the stop comment, which already suggests
+  closing the issue if the change exists.
