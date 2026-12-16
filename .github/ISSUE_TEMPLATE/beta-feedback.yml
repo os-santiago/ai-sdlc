@@ -1,0 +1,162 @@
+name: Beta feedback (v0.2.0-beta.1)
+description: Report how one issue went through the beta flow, delivered or not, and what was confusing.
+title: "[beta feedback] "
+labels: ["beta"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing the beta. One report per labelled issue is ideal;
+        a delivery is as useful as a stop. See the
+        [beta testing guide](https://github.com/os-santiago/ai-sdlc/blob/main/docs/beta-testing.md).
+
+        This form is for people. It is not an agent-consumable issue, so do
+        not add the `ai-sdlc:shadow` or `ready-to-implement` label.
+
+        **Never paste** tokens, passwords, kubeconfigs, model credential files,
+        operator credential files, Secret data, private keys, private endpoint
+        URLs, cluster API server URLs, Route hosts, apps domains, cluster UIDs
+        or code from a private repository. Remove `productionUrl`,
+        `consoleRoutes`, `production.routes` and `clusterUID` from any JSON you
+        attach. Report vulnerabilities
+        privately as described in
+        [SECURITY.md](https://github.com/os-santiago/ai-sdlc/blob/main/SECURITY.md).
+
+  - type: input
+    id: version
+    attributes:
+      label: ai-sdlc version or commit
+      description: The release tag and the full commit SHA you installed from (`git rev-parse HEAD` in the ai-sdlc checkout).
+      placeholder: "v0.2.0-beta.1, 0123456789abcdef0123456789abcdef01234567"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - OpenShift 4 (openshift up)
+        - OpenShift 4 (install.sh local --platform openshift)
+        - kind (quickstart or install.sh local)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: openshift_version
+    attributes:
+      label: OpenShift version
+      description: From `oc version` (server). Leave empty on kind.
+      placeholder: "4.21.3"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: kata
+    attributes:
+      label: Sandbox runtime (Kata)
+      description: The RuntimeClass verification and generation ran in.
+      options:
+        - "Yes: Kata (OpenShift sandboxed containers)"
+        - "No: crun fallback (no kernel sandbox)"
+        - "No: gVisor on kind"
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: model_endpoint
+    attributes:
+      label: Model endpoint type
+      description: The kind of endpoint only. Do not include its URL, host name or token.
+      options:
+        - Hosted vendor API (OpenAI-compatible)
+        - Anthropic preset
+        - OpenAI-compatible proxy (LiteLLM or similar)
+        - vLLM or OpenShift AI / KServe behind a Route
+        - Local server (Ollama, llama.cpp, LM Studio)
+        - Remote model bridge (agent CLI)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: model_name
+    attributes:
+      label: Model (optional)
+      description: The model family or name, if you can share it.
+      placeholder: "e.g. a 30B coding model"
+    validations:
+      required: false
+
+  - type: input
+    id: repository
+    attributes:
+      label: Repository language and build tool
+      description: The language, build tool and test framework. A public repository link helps; omit the name of a private one.
+      placeholder: "Java 21, Maven, JUnit 5 (Quarkus)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Issue outcome
+      options:
+        - Delivered (pull request merged)
+        - Refused with a reason
+        - Stopped (uncertain or infrastructure)
+        - Blocked (needs clarification, held or quarantined)
+        - Did not start (nothing happened after the label)
+    validations:
+      required: true
+
+  - type: textarea
+    id: decision
+    attributes:
+      label: Decision and reason codes shown in the console
+      description: |
+        The stage and diagnostic of the row (for example `verify · refused-candidate-failed`), the
+        Factory view's category and cause, the admission decision and its reason codes, and how many
+        attempts and repairs ran. The `/api/factory?lane=...` JSON is welcome after you remove
+        `productionUrl`; it holds no issue text, but it names the repository.
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: time_to_outcome
+    attributes:
+      label: Time to outcome
+      description: From adding the label to the final state, as the console shows it.
+      placeholder: "about 25 minutes, one repair"
+    validations:
+      required: true
+
+  - type: textarea
+    id: issue_shape
+    attributes:
+      label: The issue you labelled
+      description: Its size and kind (bug fix, small feature, dependency upgrade), how many acceptance criteria, and a link if it is public.
+    validations:
+      required: false
+
+  - type: textarea
+    id: confusing
+    attributes:
+      label: What was confusing
+      description: Any step, message, reason code or document that was unclear, missing or wrong, and what you expected instead.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: Sanitization
+      options:
+        - label: >-
+            This report contains no tokens, passwords, kubeconfigs, credential files, Secret data,
+            private keys, private endpoint URLs, cluster API server URLs, Route hosts, apps domains,
+            cluster UIDs or private code.
+          required: true

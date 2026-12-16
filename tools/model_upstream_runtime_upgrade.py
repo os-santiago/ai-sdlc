@@ -26,6 +26,7 @@ from diagnostic_runtime_upgrade import advance
 import initial_activation
 import install
 import install_images
+import install_model_probe
 import install_upgrade
 import konflux_runtime_install as platform
 import prepared_resources
@@ -67,6 +68,8 @@ HTTPS_ERROR = ('HTTPS model upstream must name one lowercase fully qualified DNS
                '(no IP literal, no other port), with cidr "" or one private address (see ' + GUIDE + ')')
 # Field names quoted in a refusal: a name of another shape is not echoed.
 _FIELD_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,63}\Z')
+# Nor is a name longer than this with a digit in it (no field name has one).
+_ECHO_DIGIT_LENGTH = 16
 _CREDENTIAL_LIKE = re.compile(r'(?i)key|token|secret|password|auth|bearer')
 
 
@@ -90,8 +93,17 @@ def https_upstream(parts, value):
         raise ValueError(HTTPS_ERROR)
 
 
+def _echoable(name):
+    """A field name a refusal may quote: of the field-name shape, not shaped
+    like a token (the probe's redaction patterns), and not a long name with
+    a digit (a pasted key such as ghp_... has both)."""
+    return (isinstance(name, str) and _FIELD_NAME.fullmatch(name) is not None
+            and install_model_probe.sanitize(name) == name
+            and not (len(name) > _ECHO_DIGIT_LENGTH and any(c.isdigit() for c in name)))
+
+
 def _field_names(keys):
-    return ', '.join(sorted({k if isinstance(k, str) and _FIELD_NAME.fullmatch(k) else '<invalid name>' for k in keys}))
+    return ', '.join(sorted({k if _echoable(k) else '<invalid name>' for k in keys}))
 
 
 def _document_error(value):
@@ -147,11 +159,11 @@ def validate_upstream(value):
     if problem:
         raise ValueError('Exact reviewed model upstream document required: ' + problem + ' (see ' + GUIDE + ')')
     if not isinstance(value['url'], str) or not isinstance(value['cidr'], str) or len(value['url']) > 512:
-        raise ValueError('Model upstream URL and CIDR must be bounded strings')
+        raise ValueError('Model upstream URL and CIDR must be bounded strings (see ' + GUIDE + ')')
     # urlsplit silently removes tab, CR and LF; the chart and the gateway
     # would receive the raw string, so no control character or space passes.
     if any(ord(c) < 0x21 for c in value['url']):
-        raise ValueError('Model upstream URL must not contain spaces or control characters')
+        raise ValueError('Model upstream URL must not contain spaces or control characters (see ' + GUIDE + ')')
     parts = urlsplit(value['url'])
     if parts.scheme == 'https':
         # The literal lowercase prefix: the chart selects the egress by it.
@@ -177,10 +189,12 @@ def validate_upstream(value):
                              'use https; see ' + GUIDE + ')') from None
     problem = _settings_error(value, host, network)
     if problem:
-        raise ValueError('Model upstream must be one reviewed host with bounded settings: ' + problem)
+        raise ValueError('Model upstream must be one reviewed host with bounded settings: ' + problem
+                         + ' (see ' + GUIDE + ')')
     if 'maxRequestBytes' in value and (type(value['maxRequestBytes']) is not int
                                        or not MAX_REQUEST_BYTES[0] <= value['maxRequestBytes'] <= MAX_REQUEST_BYTES[1]):
-        raise ValueError('Model upstream maxRequestBytes must be an integer from %d to %d' % MAX_REQUEST_BYTES)
+        raise ValueError('Model upstream maxRequestBytes must be an integer from %d to %d (see %s)'
+                         % (MAX_REQUEST_BYTES + (GUIDE,)))
     return copy.deepcopy(value)
 
 

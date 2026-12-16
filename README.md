@@ -11,14 +11,28 @@ It is built for platform and security teams who want AI-assisted delivery they
 can **audit and bound**: an issue is the only external input, there are no
 hidden human steps, and an independent check gates each consequential action.
 
-> **Status: alpha (`v0.1.0-alpha.1`).** The inner loop (issue → verified,
-> independently reviewed and merged pull request) now works for **your own
-> repository** from a reviewed project manifest, with verification by the
-> repository's own test suite in offline sandboxed pods
-> ([evidence](docs/evidence/2026-11-21-generic-inner-loop-e2e.md)). It is meant
-> for technical evaluation, not production: see the
+> **Status: community beta, `v0.2.0-beta.1` (pre-release).** Outside teams
+> can now test the end-to-end autonomous flow on OpenShift, from a labelled
+> issue to a merged pull request and, with a delivery manifest, production,
+> with generated code verified in Kata sandboxes. Use a disposable cluster:
+> it is not production-supported, and the beta name does not mean the
+> [release plan's Beta criteria](docs/releases/release-plan.md#alpha--beta)
+> are met. The maintainers delivered issues this way on one cluster and one
+> repository ([evidence](docs/evidence/2026-12-15-openshift-beta-kata-delivery.md));
+> no delivery rate has been measured yet, and parts of the OpenShift path
+> are still marked unit-tested only in their guides. Start with the
+> **[beta testing guide](docs/beta-testing.md)**: prerequisites, the first
+> delivery path, what to expect, known limitations and how to report
+> results.
+>
+> Before the beta, the alpha pre-releases (`v0.1.0-alpha.1` to
+> `v0.1.0-alpha.4`) made the inner loop (issue → verified, independently
+> reviewed and merged pull request) work for **your own repository** from a
+> reviewed project manifest, with verification by the repository's own test
+> suite in offline sandboxed pods
+> ([evidence](docs/evidence/2026-11-21-generic-inner-loop-e2e.md)). See the
 > [alpha release notes](docs/releases/v0.1.0-alpha.1.md) for known limits, the
-> [adoption guide](docs/adoption.md) to try it, the
+> [adoption guide](docs/adoption.md), the
 > [capability matrix](docs/capabilities.md) and the [roadmap](docs/roadmap.md).
 
 ## How it works

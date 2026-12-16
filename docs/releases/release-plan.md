@@ -6,6 +6,11 @@ impact on a **functional and stable** AI-SDLC. It also sets measurable exit
 criteria for each release stage. A stage is reached when its criteria are met
 with recorded evidence, not by calendar.
 
+The `v0.2.0-beta.1` pre-release is named for the start of community testing
+on OpenShift, not for meeting the Alpha → Beta criteria below: they are not
+all met with recorded evidence yet, and testers' results help measure them
+([beta testing guide](../beta-testing.md)).
+
 ## Where we are: late Alpha
 
 | Area | State | Evidence |
