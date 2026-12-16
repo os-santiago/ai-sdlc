@@ -12,7 +12,9 @@ import (
 // ErrQuestionIncomplete is returned when the already-satisfied question
 // cannot show the reviewer every line the candidate changed: a file's diff
 // is larger than its bound, the files together exceed the total bound, a
-// file is not valid UTF-8 text, or a diff is too large to compute. The
+// file is not valid UTF-8 text, a file line or path holds a character a
+// reader may take as a line break or a terminal control (lineSafe), or a
+// diff is too large to compute. The
 // reviewer is then not asked and the answer is uncertain (issue #1337): a
 // confirmation of changes it could not read would resolve the stop on
 // evidence nobody judged.
@@ -31,22 +33,27 @@ const maxDiffCells = 1 << 21
 // header line: an added file as every line prefixed "+", a modified file as
 // unified diff hunks (diffContext lines of context, "@@ -a,b +c,d @@"
 // headers) against its base content. Every content line starts with "+",
-// "-" or " ", so no file content can begin a line with "===" or "@@" and
-// forge a header or a hunk. Each rendered file is bounded by
+// "-" or " ", and a line holding another line break or control character
+// is refused (lineSafe), so no file content can begin a line with "===" or
+// "@@" and forge a header or a hunk. Each rendered file is bounded by
 // maxQuestionFile and all of them by maxQuestionFiles; a file over its
 // bound, or past the total, is never cut or left out silently: the whole
 // question is ErrQuestionIncomplete.
 func renderTestFiles(files []verificationflow.TestFile) (string, error) {
 	var b strings.Builder
 	for _, f := range files {
-		if !utf8.Valid(f.Content) || (f.Before != nil && !utf8.Valid(f.Before)) {
+		if !utf8.Valid(f.Content) || (f.Before != nil && !utf8.Valid(f.Before)) || !lineSafe(f.Path) {
+			return "", ErrQuestionIncomplete
+		}
+		after, before := splitLines(string(f.Content)), splitLines(string(f.Before))
+		if !linesSafe(after) || !linesSafe(before) {
 			return "", ErrQuestionIncomplete
 		}
 		var section string
 		if f.Before == nil {
-			section = renderAdded(f.Path, string(f.Content))
+			section = renderAdded(f.Path, after)
 		} else {
-			hunks, ok := unifiedHunks(splitLines(string(f.Before)), splitLines(string(f.Content)))
+			hunks, ok := unifiedHunks(before, after)
 			if !ok {
 				return "", ErrQuestionIncomplete
 			}
@@ -62,10 +69,10 @@ func renderTestFiles(files []verificationflow.TestFile) (string, error) {
 
 // renderAdded renders an added file: its header and every line prefixed
 // "+".
-func renderAdded(path, content string) string {
+func renderAdded(path string, lines []string) string {
 	var b strings.Builder
 	b.WriteString("=== " + neutralize(path) + " (ADDED) ===\n")
-	for _, line := range splitLines(content) {
+	for _, line := range lines {
 		b.WriteString("+" + neutralize(line) + "\n")
 	}
 	return b.String()
@@ -82,6 +89,30 @@ func splitLines(text string) []string {
 		lines[i] = strings.TrimSuffix(line, "\r")
 	}
 	return lines
+}
+
+// lineSafe reports whether line holds no character a reader (the model, or
+// a language such as Java, which ends a line at a lone CR) may take as a line
+// break, or a terminal may act on: a CR left after splitLines, any other C0
+// or C1 control character but a tab, DEL, and U+2028/U+2029. Only then does
+// the "+", "-" or " " prefix of every rendered line keep file content from
+// starting a line that reads as a section or hunk header (issue #1337).
+func lineSafe(line string) bool {
+	for _, r := range line {
+		if (r < 0x20 && r != '\t') || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
+
+func linesSafe(lines []string) bool {
+	for _, line := range lines {
+		if !lineSafe(line) {
+			return false
+		}
+	}
+	return true
 }
 
 // edit is one line of a line diff: ' ' (in both), '-' (base only) or '+'

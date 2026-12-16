@@ -211,6 +211,14 @@ func TestRemovesLines(t *testing.T) {
 			t.Fatal(name, got)
 		}
 	}
+	// A change only to line endings, trailing whitespace or the final
+	// newline neither adds nor removes a line, either way round, so it is
+	// never modified-files evidence (Change.AddsLines false).
+	for _, pair := range [][2]string{{"a\nb\n", "a\r\nb\r\n"}, {"a\nb\n", "a\nb"}, {"a\nb", "a\nb\n\n"}, {"a\n", "a \t\n"}} {
+		if removesLines([]byte(pair[0]), []byte(pair[1])) || removesLines([]byte(pair[1]), []byte(pair[0])) {
+			t.Fatalf("%q -> %q counted as a line change", pair[0], pair[1])
+		}
+	}
 }
 
 // javaTestOnlyTrees builds the trees of a candidate that changes only the

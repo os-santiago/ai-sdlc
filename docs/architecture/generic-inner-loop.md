@@ -684,11 +684,14 @@ The reviewer reads the signed issue's title, acceptance criteria and body and
 the candidate's changed test files (all of the delta): an added file as
 every line prefixed `+` (`ADDED`), and a modified file as unified diff hunks
 (`MODIFIED`, three lines of context) against its content in the verified base
-tree. Every content line starts with `+`, `-` or a space, so file content
-cannot forge a file or hunk header. The reviewer sees every changed line or
+tree. Every content line starts with `+`, `-` or a space. A file line or
+path that holds any other line break (a lone CR, which Java also ends a line
+at, U+0085, U+2028 or U+2029) or a control character other than a tab makes
+the question incomplete. So file content cannot forge a file or hunk header,
+even for a reader that breaks lines at CR. The reviewer sees every changed line or
 is not asked: if a file's rendering is over its bound (24 KiB), all of them
-are over the total (64 KiB), a file is not UTF-8 text or a diff is too large
-to compute, nothing is cut or left out. The question is incomplete, the
+are over the total (64 KiB), a file is not UTF-8 text, holds such a
+character, or a diff is too large to compute, nothing is cut or left out. The question is incomplete, the
 verifier logs `already-satisfied review not asked: question incomplete` and
 the answer is `uncertain`. The fixed text states what was established, a
 sentence chosen by evidence kind (a new test passed on the base code, or
@@ -827,7 +830,9 @@ test, as `modified-files` evidence (`modifiedEvidence`), when every
 modified test file:
 
 - only gained lines (`Change.RemovesLines` is false, see above) and gained
-  at least one non-blank line (`Change.AddsLines`);
+  at least one non-blank line (`Change.AddsLines`). A change only to line
+  endings, trailing whitespace or the final newline is ignored: it gains no
+  line, so it is never `modified-files` evidence;
 - has at least one test in the candidate run whose class maps to the file
   (the same class-to-file mapping as `Summary.ExecutedTestFiles`) and to no
   other changed test file, nor to another file of the candidate tree, such
