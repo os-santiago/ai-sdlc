@@ -13,15 +13,22 @@ falls back to Docker Hub when the mirror does not have the content. Every
 reference keeps its ``@sha256:`` digest, and a digest names content, so the
 mirror cannot change what is pulled: it can only serve the same bytes or fail.
 
+The mirror is a shared public service with its own per-minute quota, so
+neither source alone is reliable. ``--pull`` (and ``--pull-buildkit`` for the
+BuildKit image of buildx builders) then pre-pulls references through the
+configured daemon, mirror first and Docker Hub as fallback, with a bounded
+retry and backoff when both fail.
+
 Deterministic CI configuration: no credentials, no model, bounded waits.
 Run it on a GitHub-hosted runner after checkout and before any Docker step:
 
-    python3 tools/ci_docker_hub_mirror.py
+    python3 tools/ci_docker_hub_mirror.py [--pull-buildkit] [--pull REFERENCE ...]
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,6 +37,14 @@ import time
 MIRROR = 'https://mirror.gcr.io'
 DAEMON_CONFIG = Path('/etc/docker/daemon.json')
 RELOAD_TIMEOUT_SECONDS = 60
+# moby/buildkit v0.35.2 (= buildx-stable-1 on 2026-12-16): the same digest on
+# docker.io and mirror.gcr.io. Builders name it as a Docker Hub reference so the
+# daemon pulls it through the mirror with Docker Hub as fallback.
+BUILDKIT_IMAGE = 'moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c'
+DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
+# Seconds to wait after each failed pull; one more attempt than delays.
+PULL_DELAYS = (10, 30, 60)
+PULL_TIMEOUT_SECONDS = 300
 
 
 def merged_config(existing, mirror=MIRROR):
@@ -88,11 +103,32 @@ def daemon_mirrors():
     return json.loads(result.stdout.strip() or 'null') or []
 
 
+def pull(reference, delays=PULL_DELAYS, sleep=time.sleep):
+    """Pull a digest-pinned reference, retrying with backoff; the attempt count."""
+    if not DIGEST.search(reference):
+        raise SystemExit('refusing to pull %s: pre-pulled references must be pinned by @sha256 digest' % reference)
+    for attempt, delay in enumerate(tuple(delays) + (None,), 1):
+        try:
+            result = subprocess.run(['docker', 'pull', '--quiet', reference], timeout=PULL_TIMEOUT_SECONDS)
+            if result.returncode == 0:
+                print('pulled %s on attempt %d' % (reference, attempt))
+                return attempt
+        except subprocess.TimeoutExpired:
+            pass
+        if delay is None:
+            raise SystemExit('could not pull %s after %d attempts' % (reference, attempt))
+        print('pull of %s failed (attempt %d); retrying in %ds' % (reference, attempt, delay))
+        sleep(delay)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     parser.add_argument('--config', type=Path, default=DAEMON_CONFIG, help='Docker daemon configuration file')
     parser.add_argument('--mirror', default=MIRROR, help='pull-through mirror for docker.io')
     parser.add_argument('--no-sudo', action='store_true', help='write and reload without sudo')
+    parser.add_argument('--pull', action='append', default=[], metavar='REFERENCE',
+                        help='digest-pinned image to pre-pull with bounded retries (repeatable)')
+    parser.add_argument('--pull-buildkit', action='store_true', help='pre-pull ' + BUILDKIT_IMAGE)
     args = parser.parse_args(argv)
     if not args.mirror.startswith('https://'):
         raise SystemExit('the mirror must be an https:// URL')
@@ -111,6 +147,8 @@ def main(argv=None):
         time.sleep(2)
     print('docker.io pulls use registry mirror %s; Docker Hub remains the fallback (daemon reports %s)'
           % (args.mirror, json.dumps(mirrors)))
+    for reference in ([BUILDKIT_IMAGE] if args.pull_buildkit else []) + args.pull:
+        pull(reference)
     return 0
 
 

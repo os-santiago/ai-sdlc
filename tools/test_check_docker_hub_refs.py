@@ -13,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_docker_hub_refs as lint  # noqa: E402
 import ci_docker_hub_mirror as mirror  # noqa: E402
+import ci_postgres_service as postgres  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BK = lint.BUILDKIT_IMAGE
@@ -91,12 +92,18 @@ class ReferenceRules(unittest.TestCase):
         jobs = MIRRORED.replace('  runs-on: ubuntu-latest\n', '  runs-on: ubuntu-latest\n  container: node:22\n')
         self.assertTrue(any('node:22 pulls from Docker Hub' in m for m in findings(jobs)))
 
-    def test_explicit_docker_hub_reference_in_a_step_fails(self):
-        for command in ('docker pull docker.io/library/golang:1.25', 'kind create cluster --image kindest/node:v1.35.8'):
-            jobs = MIRRORED + '    - run: %s\n' % command
-            self.assertTrue(any('explicit Docker Hub reference' in m for m in findings(jobs)), command)
-        jobs = MIRRORED + '    - run: docker pull mirror.gcr.io/kindest/node:v1@sha256:%s\n' % ('d' * 64)
-        self.assertEqual(findings(jobs), [])
+    def test_explicit_docker_hub_reference_before_the_mirror_step_fails(self):
+        for text in ('docker.io/library/golang:1.25', 'kindest/node:v1.35.8'):
+            early = MIRRORED.replace('    - uses: actions/checkout@v0\n',
+                                     '    - uses: actions/checkout@v0\n      with:\n        ref: %s\n' % text)
+            self.assertTrue(any('explicit Docker Hub reference outside' in m for m in findings(early)), text)
+            env = MIRRORED.replace('  runs-on: ubuntu-latest\n', '  runs-on: ubuntu-latest\n  env:\n    IMAGE: %s\n' % text)
+            self.assertTrue(any('explicit Docker Hub reference outside' in m for m in findings(env)), text)
+
+    def test_explicit_docker_hub_reference_after_the_mirror_step_passes(self):
+        for command in ('docker pull docker.io/library/golang:1.25', 'kind create cluster --image kindest/node:v1.35.8',
+                        'docker pull mirror.gcr.io/kindest/node:v1@sha256:' + 'd' * 64):
+            self.assertEqual(findings(MIRRORED + '    - run: %s\n' % command), [], command)
 
     def test_comments_are_ignored(self):
         jobs = MIRRORED + '    # docker.io/library/golang was here\n    - run: true  # image: postgres:17\n'
@@ -143,26 +150,36 @@ class DaemonMirrorRule(unittest.TestCase):
                          ['job composite uses Docker before running tools/ci_docker_hub_mirror.py'])
 
 
+BUILDING = MIRRORED.replace('ci_docker_hub_mirror.py\n', 'ci_docker_hub_mirror.py --pull-buildkit\n')
+
+
 class BuildKitRules(unittest.TestCase):
+    def test_builder_job_must_pre_pull_buildkit(self):
+        builder = ('    - uses: docker/setup-buildx-action@0\n      with:\n'
+                   '        driver-opts: image=%s\n        buildkitd-config: .github/buildkitd.toml\n' % BK)
+        self.assertEqual(findings(MIRRORED + builder),
+                         ['job build builds with BuildKit: its mirror step must pass --pull-buildkit'])
+        self.assertEqual(findings(BUILDING + builder), [])
+
     def test_setup_buildx_needs_the_pinned_image_and_config(self):
-        bare = MIRRORED + '    - uses: docker/setup-buildx-action@0\n'
+        bare = BUILDING + '    - uses: docker/setup-buildx-action@0\n'
         self.assertEqual(len(findings(bare)), 2)
-        configured = MIRRORED + ('    - uses: docker/setup-buildx-action@0\n      with:\n'
+        configured = BUILDING + ('    - uses: docker/setup-buildx-action@0\n      with:\n'
                                  '        driver-opts: image=%s\n        buildkitd-config: .github/buildkitd.toml\n' % BK)
         self.assertEqual(findings(configured), [])
 
     def test_setup_buildx_with_another_buildkit_image_fails(self):
-        other = MIRRORED + ('    - uses: docker/setup-buildx-action@0\n      with:\n'
+        other = BUILDING + ('    - uses: docker/setup-buildx-action@0\n      with:\n'
                             '        driver-opts: image=moby/buildkit:buildx-stable-1\n'
                             '        buildkitd-config: .github/buildkitd.toml\n')
         messages = findings(other)
-        self.assertTrue(any('BuildKit image moby/buildkit:buildx-stable-1 pulls from Docker Hub' in m for m in messages))
+        self.assertTrue(any('BuildKit image moby/buildkit:buildx-stable-1 must be' in m for m in messages))
         self.assertTrue(any('must set driver-opts' in m for m in messages))
 
     def test_buildx_create_needs_the_pinned_image_and_config(self):
-        bare = MIRRORED + '    - run: |\n        docker buildx create --name b --driver docker-container\n'
+        bare = BUILDING + '    - run: |\n        docker buildx create --name b --driver docker-container\n'
         self.assertEqual(len(findings(bare)), 2)
-        configured = MIRRORED + ('    - run: |\n        docker buildx create --name b --driver docker-container \\\n'
+        configured = BUILDING + ('    - run: |\n        docker buildx create --name b --driver docker-container \\\n'
                                  '          --driver-opt image=%s \\\n'
                                  '          --buildkitd-config .github/buildkitd.toml\n' % BK)
         self.assertEqual(findings(configured), [])
@@ -178,18 +195,19 @@ class BuildKitRules(unittest.TestCase):
 
 
 class Pins(unittest.TestCase):
-    def test_service_postgres_is_the_helm_chart_digest(self):
+    def test_ci_postgres_is_the_helm_chart_digest_and_no_service_container_remains(self):
         values = (ROOT / 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/values.yaml').read_text()
-        shipped = re.search(r'image: docker\.io/library/postgres:17-alpine(@sha256:[0-9a-f]{64})', values).group(1)
-        services = []
+        shipped = re.search(r'image: docker\.io/library/postgres:(17-alpine@sha256:[0-9a-f]{64})', values).group(1)
+        self.assertEqual(postgres.IMAGE, 'postgres:' + shipped)
+        users = 0
         for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
-            services += re.findall(r'image: (\S*postgres\S*)', path.read_text())
-        self.assertGreaterEqual(len(services), 3)
-        for image in services:
-            self.assertEqual(image, 'mirror.gcr.io/library/postgres:17-alpine' + shipped)
+            text = path.read_text()
+            self.assertNotIn('\n    services:\n', text, path.name)
+            users += text.count('python3 tools/ci_postgres_service.py')
+        self.assertGreaterEqual(users, 3)
 
-    def test_buildkit_image_is_tag_and_digest_pinned_on_the_mirror(self):
-        self.assertRegex(BK, r'^mirror\.gcr\.io/moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}$')
+    def test_buildkit_image_is_tag_and_digest_pinned(self):
+        self.assertRegex(BK, r'^moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}$')
 
 
 class DaemonConfiguration(unittest.TestCase):
@@ -252,9 +270,75 @@ class DaemonConfiguration(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'did not report registry mirror'):
                 mirror.main(['--config', str(Path(directory) / 'daemon.json'), '--no-sudo'])
 
+    def test_pull_retries_with_backoff_then_succeeds(self):
+        results = iter([1, 1, 0])
+        delays = []
+        with mock.patch.object(mirror.subprocess, 'run', side_effect=lambda *a, **k: mock.Mock(returncode=next(results))), \
+                mock.patch('sys.stdout'):
+            self.assertEqual(mirror.pull(BK, delays=(1, 2, 3), sleep=delays.append), 3)
+        self.assertEqual(delays, [1, 2])
+
+    def test_pull_gives_up_after_the_bounded_attempts(self):
+        delays = []
+        with mock.patch.object(mirror.subprocess, 'run', return_value=mock.Mock(returncode=1)) as run, \
+                mock.patch('sys.stdout'):
+            with self.assertRaisesRegex(SystemExit, 'after 3 attempts'):
+                mirror.pull(BK, delays=(1, 2), sleep=delays.append)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(delays, [1, 2])
+
+    def test_pull_timeout_counts_as_a_failed_attempt(self):
+        outcomes = [mirror.subprocess.TimeoutExpired('docker', 1), mock.Mock(returncode=0)]
+        with mock.patch.object(mirror.subprocess, 'run', side_effect=outcomes), mock.patch('sys.stdout'):
+            self.assertEqual(mirror.pull(BK, delays=(0,), sleep=lambda _: None), 2)
+
+    def test_pull_refuses_an_unpinned_reference(self):
+        with mock.patch.object(mirror.subprocess, 'run') as run:
+            with self.assertRaisesRegex(SystemExit, 'pinned by @sha256'):
+                mirror.pull('postgres:17-alpine')
+        run.assert_not_called()
+
     def test_mirror_must_be_https(self):
         with self.assertRaises(SystemExit):
             mirror.main(['--mirror', 'http://mirror.gcr.io', '--no-sudo'])
+
+
+class PostgresService(unittest.TestCase):
+    def test_run_command_publishes_only_on_loopback_with_the_former_service_settings(self):
+        command = postgres.run_command()
+        self.assertEqual(command[-1], postgres.IMAGE)
+        self.assertIn('127.0.0.1:5432:5432', command)
+        for setting in ('POSTGRES_USER=postgres', 'POSTGRES_PASSWORD=local-ci-only', 'POSTGRES_DB=ai_sdlc_test'):
+            self.assertIn(setting, command)
+        self.assertIn('pg_isready -U postgres', command)
+
+    def _main(self, statuses):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            if command[:2] == ['docker', 'inspect']:
+                return mock.Mock(returncode=0, stdout=next(statuses) + '\n')
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(postgres.subprocess, 'run', side_effect=run), \
+                mock.patch.object(postgres.ci_docker_hub_mirror, 'pull') as pull, mock.patch('sys.stdout'):
+            try:
+                return postgres.main([], sleep=lambda _: None), calls, pull
+            except SystemExit as error:
+                return error, calls, pull
+
+    def test_main_pulls_with_retry_starts_and_waits_until_healthy(self):
+        result, calls, pull = self._main(iter(['starting', 'starting', 'healthy']))
+        self.assertEqual(result, 0)
+        pull.assert_called_once_with(postgres.IMAGE)
+        self.assertEqual(calls[0], postgres.run_command())
+
+    def test_main_fails_and_prints_logs_when_unhealthy(self):
+        result, calls, _ = self._main(iter(['starting', 'unhealthy']))
+        self.assertIsInstance(result, SystemExit)
+        self.assertIn('did not become healthy', str(result))
+        self.assertEqual(calls[-1][:2], ['docker', 'logs'])
 
 
 if __name__ == '__main__':

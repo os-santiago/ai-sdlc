@@ -4,23 +4,28 @@
 Docker Hub's anonymous rate limit (HTTP 429) and auth outages used to fail
 whole CI runs. CI now routes Docker Hub pulls through ``mirror.gcr.io``:
 
-* the Docker daemon gets ``registry-mirrors`` from tools/ci_docker_hub_mirror.py,
-  run before the first Docker step of every job that uses Docker;
-* ``services:``/``container:`` images, which the runner pulls before any step,
-  name the mirror explicitly and are pinned by ``@sha256:`` digest;
-* every BuildKit builder runs the digest-pinned mirrored BuildKit image and
-  uses .github/buildkitd.toml, which mirrors docker.io base images.
+* tools/ci_docker_hub_mirror.py, run before the first Docker step of every job
+  that uses Docker, gives the daemon ``registry-mirrors``: mirror first, Docker
+  Hub as fallback. Its ``--pull``/``--pull-buildkit`` pre-pulls add a bounded
+  retry, because the shared mirror has its own per-minute quota;
+* the runner pulls ``services:``/``container:`` images before any step, with
+  neither the mirror fallback nor a retry, so CI starts such containers from a
+  step instead (tools/ci_postgres_service.py);
+* every BuildKit builder runs the digest-pinned BuildKit image, pre-pulled by
+  the mirror step, and uses .github/buildkitd.toml, which mirrors docker.io
+  base images.
 
 This check enforces those rules on .github/workflows and .github/actions:
 
-1. ``image:`` values and BuildKit ``image=`` driver options are not Docker Hub
-   references; a mirror.gcr.io reference carries an ``@sha256:`` digest.
-2. No explicit Docker Hub reference (``docker.io/...``, ``kindest/node``)
-   appears in workflow text; scripts behind the daemon mirror may use them.
+1. ``image:``/``container:`` values are not Docker Hub references; a
+   mirror.gcr.io reference carries an ``@sha256:`` digest.
+2. An explicit Docker Hub reference (``docker.io/...``, ``kindest/node``)
+   appears only in a job's steps from its mirror step on.
 3. A job that uses Docker runs tools/ci_docker_hub_mirror.py before its first
    Docker step.
 4. ``docker/setup-buildx-action`` and ``docker buildx create`` use the pinned
-   BuildKit image and .github/buildkitd.toml.
+   BuildKit image and .github/buildkitd.toml, and the job's mirror step passes
+   ``--pull-buildkit``.
 
 Exceptions live in .github/docker-hub-allowlist.txt, one per line, with a
 reason after ``#``: ``<file>:<job>`` exempts a job from rule 3, and
@@ -34,15 +39,14 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ci_docker_hub_mirror import BUILDKIT_IMAGE  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST = Path('.github/docker-hub-allowlist.txt')
 MIRROR_HOST = 'mirror.gcr.io'
 MIRROR_STEP = 'tools/ci_docker_hub_mirror.py'
 BUILDKITD_CONFIG = '.github/buildkitd.toml'
-# moby/buildkit v0.35.2 (= buildx-stable-1 on 2026-12-16), the same digest on
-# docker.io and mirror.gcr.io.
-BUILDKIT_IMAGE = ('mirror.gcr.io/moby/buildkit:v0.35.2'
-                  '@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c')
 DOCKER_HUB_HOSTS = {'docker.io', 'index.docker.io', 'registry-1.docker.io', 'registry.hub.docker.com'}
 DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
 EXPLICIT_HUB = re.compile(r'(?<![\w.-])(?:(?:index\.|registry-1\.)?docker\.io/[\w./-]+(?:[:@][\w.:-]+)?'
@@ -137,6 +141,16 @@ def check_file(path, root, allowed):
     def report(index, message):
         findings.append((relative, index + 1, message))
 
+    # Lines from each job's mirror step to the job's end: the daemon mirror
+    # covers explicit Docker Hub references there.
+    mirrored = set()
+    job_list = jobs(lines) or composite_steps(lines)
+    for name, first, last in job_list:
+        job_steps = steps(lines, first, last)
+        mirror = next((i for i, (_, body) in enumerate(job_steps) if MIRROR_STEP in body), None)
+        if mirror is not None:
+            mirrored.update(range(job_steps[mirror][0], last + 1))
+
     for index, line in enumerate(lines):
         code = '' if line.lstrip().startswith('#') else re.split(r'\s#', line, maxsplit=1)[0]
         match = IMAGE_KEY.match(code)
@@ -146,34 +160,39 @@ def check_file(path, root, allowed):
             if problem and not exempt(reference):
                 report(index, '%s %s' % (reference, problem))
         for reference in IMAGE_OPT.findall(code):
-            problem = reference_problem(reference)
-            if problem is None and not reference.startswith('${{') and reference != BUILDKIT_IMAGE:
-                problem = 'BuildKit image must be %s' % BUILDKIT_IMAGE
-            if problem and not exempt(reference):
-                report(index, 'BuildKit image %s %s' % (reference, problem))
+            if not reference.startswith('${{') and reference != BUILDKIT_IMAGE and not exempt(reference):
+                report(index, 'BuildKit image %s must be %s' % (reference, BUILDKIT_IMAGE))
+        if index in mirrored or IMAGE_KEY.match(code):
+            continue
         for reference in EXPLICIT_HUB.findall(code):
             if not exempt(reference):
-                report(index, '%s is an explicit Docker Hub reference; pull it through %s'
-                       % (reference, MIRROR_HOST))
+                report(index, '%s is an explicit Docker Hub reference outside the steps after %s'
+                       % (reference, MIRROR_STEP))
 
-    for name, first, last in jobs(lines) or composite_steps(lines):
+    for name, first, last in job_list:
         job_steps = steps(lines, first, last)
         mirror = next((i for i, (_, body) in enumerate(job_steps) if MIRROR_STEP in body), None)
         docker = next((i for i, (_, body) in enumerate(job_steps)
                        if MIRROR_STEP not in body and USES_DOCKER.search(body)), None)
         if docker is not None and (mirror is None or mirror > docker) and not exempt(name):
             report(job_steps[docker][0], 'job %s uses Docker before running %s' % (name, MIRROR_STEP))
+        builders = False
         for start, body in job_steps:
             if 'docker/setup-buildx-action@' in body:
+                builders = True
                 if 'image=' + BUILDKIT_IMAGE not in body:
                     report(start, 'docker/setup-buildx-action must set driver-opts: image=' + BUILDKIT_IMAGE)
                 if not re.search(r'buildkitd-config:\s*' + re.escape(BUILDKITD_CONFIG) + r'\s*$', body, re.M):
                     report(start, 'docker/setup-buildx-action must set buildkitd-config: ' + BUILDKITD_CONFIG)
             for command in re.findall(r'docker buildx create(?:[^\n]*\\\n)*[^\n]*', body):
+                builders = True
                 if '--driver-opt image=' + BUILDKIT_IMAGE not in command:
                     report(start, 'docker buildx create must pass --driver-opt image=' + BUILDKIT_IMAGE)
                 if '--buildkitd-config ' + BUILDKITD_CONFIG not in command:
                     report(start, 'docker buildx create must pass --buildkitd-config ' + BUILDKITD_CONFIG)
+        if builders and mirror is not None and '--pull-buildkit' not in job_steps[mirror][1]:
+            report(job_steps[mirror][0], 'job %s builds with BuildKit: its mirror step must pass --pull-buildkit'
+                   % name)
     return findings
 
 
