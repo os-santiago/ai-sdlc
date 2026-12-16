@@ -378,7 +378,7 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 			s.CompileFailToPass, compiled)
 	}
 	if s.BaselineNoise > 0 || s.CrossNoise > 0 {
-		text += fmt.Sprintf(" Not counted as failing-to-passing: %d tests that also fail in the baseline (baseline noise) and %d existing tests the candidate did not change whose result differed between two runs of the base code (unstable). They pass on the candidate but prove nothing about it; the count above excludes them.",
+		text += fmt.Sprintf(" Not counted as failing-to-passing: %d tests already failing in the baseline, and %d tests failing on the base code in test files the candidate did not change. They pass on the candidate, but their failure on the base code does not show that they check the change; the count above excludes them.",
 			s.BaselineNoise, s.CrossNoise)
 	}
 	if d.Reason == repositorytests.DependencyMaintenance && s.DependencyMaintenance {

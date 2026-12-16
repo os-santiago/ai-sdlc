@@ -128,16 +128,17 @@ func TestAModifiedExistingTestStillCounts(t *testing.T) {
 	}
 }
 
-// Baseline noise that touches the delta (the candidate modified a test the
-// base code already fails) is named explicitly instead of the repairable
-// "no-failing-test".
-func TestBaselineNoiseInAChangedTestFileIsBaselineFailing(t *testing.T) {
+// Baseline noise in a test file the candidate changed (it modified a test
+// the base code already fails, or one that flaked in both base code runs) is
+// discarded like any other, and the candidate stays repairable: the refusal
+// is "no-failing-test", which a new failing test can answer.
+func TestBaselineNoiseInAChangedTestFileStaysRepairable(t *testing.T) {
 	changes := []Change{noiseChanges[0], {Path: heroTestRoot + "HeroResourceTests.java"}}
 	base := noiseRun(t, 1, villainUnitTest, heroUnitTest, heroCreateTest+"!fail")
 	crossRun := noiseRun(t, 1, villainUnitTest, heroUnitTest, heroCreateTest+"!fail")
 	candidate := noiseRun(t, 0, villainUnitTest, heroUnitTest, heroCreateTest)
 	d := Decide(noiseVerification(), Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
-	if d.Passed || d.Reason != "baseline-failing" || d.Summary.BaselineNoise != 1 || d.Summary.FailToPass != 0 {
+	if d.Passed || d.Reason != "no-failing-test" || d.Summary.BaselineNoise != 1 || d.Summary.FailToPass != 0 {
 		t.Fatal("noise in the delta", d)
 	}
 	// Other evidence still passes it: the noise is only discarded.
@@ -160,5 +161,74 @@ func TestSummariesWithoutNoiseOmitTheNoiseFields(t *testing.T) {
 	raw := string(encoded)
 	if !d.Passed || strings.Contains(raw, "baselineNoise") || strings.Contains(raw, "crossNoise") {
 		t.Fatal(raw)
+	}
+}
+
+// A test resource named after a flaky test's class does not tie that class
+// to the delta: only test source files map to classes. Otherwise a
+// candidate that adds a resource could bring an untouched, flaky
+// UIResourceIT back as evidence.
+func TestAChangedTestResourceDoesNotMapToAClass(t *testing.T) {
+	changes := append([]Change{{Path: "rest-villains/src/test/resources/io/quarkus/sample/superheroes/villain/rest/UIResourceIT.txt", Added: true}}, noiseChanges...)
+	base := noiseRun(t, 0, villainUnitTest, villainUIIT, heroUnitTest)
+	crossRun := noiseRun(t, 1, villainUnitTest, villainUIIT+"!fail", heroUnitTest, newHeroTest)
+	candidate := noiseRun(t, 0, villainUnitTest, villainUIIT, heroUnitTest, newHeroTest)
+	d := Decide(noiseVerification(), Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+	if d.Passed || d.Reason != "no-failing-test" || d.Summary.CrossNoise != 1 || d.Summary.FailToPass != 0 {
+		t.Fatal("a resource brought an untouched test back", d)
+	}
+	// The class's own source still maps.
+	changes = append(changes, Change{Path: "rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/UIResourceIT.java"})
+	d = Decide(noiseVerification(), Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+	if !d.Passed || d.Summary.FailToPass != 1 || d.Summary.CrossNoise != 0 {
+		t.Fatal("a modified test source did not map", d)
+	}
+}
+
+// A reporter that writes the test file's path as the classname (Vitest,
+// Jest) maps a modified existing test to its file, also when the reporter is
+// rooted in a subdirectory of the repository.
+func TestAFilePathClassnameMapsToTheChangedFile(t *testing.T) {
+	v := project.Verification{Repeat: 1, TestGlobs: []string{"**/*.test.ts"}, Result: project.Result{ExitCode: true, JUnitPath: "report.xml"}}
+	for _, changed := range []string{"src/price.test.ts", "web/src/price.test.ts"} {
+		changes := []Change{{Path: strings.TrimSuffix(changed, "price.test.ts") + "price.ts"}, {Path: changed}}
+		base := noiseRun(t, 0, "src/price.test.ts#formats a price", "src/cart.test.ts#adds an item")
+		crossRun := noiseRun(t, 1, "src/price.test.ts#formats a price!fail", "src/cart.test.ts#adds an item")
+		candidate := noiseRun(t, 0, "src/price.test.ts#formats a price", "src/cart.test.ts#adds an item")
+		d := Decide(v, Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+		if !d.Passed || d.Summary.FailToPass != 1 || d.Summary.CrossNoise != 0 {
+			t.Fatal("file path classname", changed, d)
+		}
+	}
+	// An untouched file's test failing only in the cross run is still noise.
+	changes := []Change{{Path: "src/price.ts"}, {Path: "src/price.test.ts"}}
+	base := noiseRun(t, 0, "src/price.test.ts#formats a price", "src/cart.test.ts#adds an item")
+	crossRun := noiseRun(t, 1, "src/price.test.ts#formats a price", "src/cart.test.ts#adds an item!fail")
+	candidate := noiseRun(t, 0, "src/price.test.ts#formats a price", "src/cart.test.ts#adds an item")
+	if d := Decide(v, Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes}); d.Passed || d.Summary.CrossNoise != 1 {
+		t.Fatal("untouched file path classname counted", d)
+	}
+}
+
+// A new test counts as before even when its class maps to no changed file
+// (a Go classname is the package path): only tests in the baseline report
+// need the mapping.
+func TestANewTestCountsWithoutAClassMapping(t *testing.T) {
+	v := project.Verification{Repeat: 1, TestGlobs: []string{"**/*_test.go"}, Result: project.Result{ExitCode: true, JUnitPath: "report.xml"}}
+	changes := []Change{{Path: "pkg/price/price.go"}, {Path: "pkg/price/price_test.go"}}
+	base := noiseRun(t, 0, "example.com/shop/pkg/price#TestFormat")
+	crossRun := noiseRun(t, 1, "example.com/shop/pkg/price#TestFormat", "example.com/shop/pkg/price#TestRejectNegative!fail")
+	candidate := noiseRun(t, 0, "example.com/shop/pkg/price#TestFormat", "example.com/shop/pkg/price#TestRejectNegative")
+	d := Decide(v, Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+	if !d.Passed || d.Summary.FailToPass != 1 || d.Summary.CrossNoise != 0 || d.Summary.BaselineNoise != 0 {
+		t.Fatal("new unmapped test", d)
+	}
+	// The same package's existing test, modified, does not map: the yield
+	// cost the rule documents.
+	crossRun = noiseRun(t, 1, "example.com/shop/pkg/price#TestFormat!fail")
+	candidate = noiseRun(t, 0, "example.com/shop/pkg/price#TestFormat")
+	d = Decide(v, Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+	if d.Passed || d.Reason != "no-failing-test" || d.Summary.CrossNoise != 1 {
+		t.Fatal("modified unmapped Go test", d)
 	}
 }
