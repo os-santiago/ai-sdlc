@@ -430,7 +430,12 @@ def _check_directory(path, tighten=False):
     (tightened to 0700 when tighten, refused otherwise)."""
     path = Path(path)
     status = path.lstat()
-    if stat.S_ISLNK(status.st_mode) or not stat.S_ISDIR(status.st_mode):
+    # lstat never follows a link: name it in its own refusal (the S_ISDIR
+    # check below would refuse it too, without saying why).
+    if stat.S_ISLNK(status.st_mode):
+        raise CredentialError('The operator credential directory ' + str(path) + ' is a symbolic link, not a plain '
+                              'directory; refusing')
+    if not stat.S_ISDIR(status.st_mode):
         raise CredentialError('The operator credential directory ' + str(path) + ' is not a plain directory; refusing')
     if status.st_uid != _uid():
         raise CredentialError('The operator credential directory ' + str(path) + ' belongs to another user; refusing')

@@ -109,6 +109,65 @@ func TestRepeatedRunsEachGetAFreshTree(t *testing.T) {
 	}
 }
 
+// Issue #1303/#1314: a repetition the out-of-memory killer killed ends the
+// repetitions. The pod writes that run's line alone, so Collect accepts the
+// shorter set and the decision names the kill; the remaining repetitions
+// never run. The command stands in for the kernel: it raises the cgroup's
+// oom_kill counter (a file the test points the runner at) and exits 137.
+func TestAKilledRepetitionEndsTheRepetitions(t *testing.T) {
+	dir := t.TempDir()
+	events, count := filepath.Join(dir, "memory.events"), filepath.Join(dir, "runs")
+	if err := os.WriteFile(events, []byte("oom 0\noom_kill 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := memoryEventsPath
+	memoryEventsPath = events
+	t.Cleanup(func() { memoryEventsPath = saved })
+	v := settings()
+	v.Repeat = 3
+	v.Command = []string{"/bin/sh", "-c", "echo run >> " + count + " && n=$(sed -n 's/^oom_kill //p' " + events + ") && " +
+		"printf 'oom 0\\noom_kill %d\\n' $((n + 1)) > " + events + " && exit 137"}
+	p := newTestsPod(t, v)
+	p.ready(t)
+	args := p.args()
+	args[4] = "3"
+	var out bytes.Buffer
+	if err := runRepositoryTests(context.Background(), args, &out, p.parent, p.uidPath); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatal("the repetitions went on after the killed one", out.String())
+	}
+	run, err := repositorytests.ParseRun([]byte(lines[0]))
+	if err != nil || run.ExitCode != 137 || !run.OutOfMemory || run.InfrastructureKill() != repositorytests.VerificationOutOfMemory {
+		t.Fatal("the killed run lost its mark", lines[0], err)
+	}
+	if raw, err := os.ReadFile(count); err != nil || string(raw) != "run\n" {
+		t.Fatalf("repetitions run: %q %v", raw, err)
+	}
+	// The same failure without a kill (the counter does not grow) repeats
+	// every time, one line per repetition.
+	v.Command = []string{"/bin/sh", "-c", "echo run >> " + count + " && exit 137"}
+	p = newTestsPod(t, v)
+	p.ready(t)
+	args = p.args()
+	args[4] = "3"
+	out.Reset()
+	if err := os.Remove(count); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRepositoryTests(context.Background(), args, &out, p.parent, p.uidPath); err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n"); len(lines) != 3 {
+		t.Fatal("one line per repetition without a kill", out.String())
+	}
+	if raw, err := os.ReadFile(count); err != nil || string(raw) != "run\nrun\nrun\n" {
+		t.Fatalf("repetitions run without a kill: %q %v", raw, err)
+	}
+}
+
 func TestRepositoryTestsEntrypointRefusesUnreviewedSettings(t *testing.T) {
 	v := settings()
 	v.Network = "default"

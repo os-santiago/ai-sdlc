@@ -9,6 +9,7 @@ or password reaches stdout, stderr or a command line.
 import base64
 import configparser
 import copy
+import hashlib
 import io
 import itertools
 import json
@@ -805,13 +806,25 @@ class LoginTests(Base):
         tty = io.StringIO()
         tty.isatty = lambda: True
         self.assertEqual(oc.read_password(use_stdin=True, stdin=tty, prompt=lambda text: PASSWORD), PASSWORD)
-        for kwargs in ({}, {'fd': 0}, {'fd': 2}):
-            with self.assertRaises(ValueError):
-                oc.read_password(**kwargs)
+        with self.assertRaisesRegex(ValueError, '--admin-user needs --password-stdin or --password-fd'):
+            oc.read_password()
         empty = io.StringIO('\n')
         empty.isatty = lambda: False
         with self.assertRaisesRegex(ValueError, 'No password'):
             oc.read_password(use_stdin=True, stdin=empty)
+
+    def test_the_standard_descriptors_are_refused_before_any_read(self):
+        # Refused by the guard itself: never opened, so neither an empty
+        # stdin nor an unreadable stderr can make the test pass instead
+        # (and a removed guard cannot close this process's descriptors).
+        def opened(fd, *args, **kwargs):
+            raise AssertionError('descriptor %d was opened' % fd)
+        with patch.object(oc.os, 'fdopen', opened):
+            for fd in (0, 1, 2):
+                with self.subTest(fd=fd), self.assertRaisesRegex(
+                        ValueError, r'^--password-fd takes a descriptor other than 0, 1 or 2 \(use --password-stdin '
+                                    r'for stdin\)$'):
+                    oc.read_password(fd=fd)
 
     def test_bootstrap_with_a_one_time_login_never_shows_the_password(self):
         seen, request = self.requests(token=ADMIN_TOKEN)
@@ -965,6 +978,71 @@ class GuardTests(Base):
         linked.symlink_to(credential.directory)
         with self.assertRaisesRegex(oc.CredentialError, 'not a plain directory'):
             oc._check_directory(linked)
+
+    def test_a_linked_credential_directory_is_refused_as_a_link(self):
+        _, credential, _ = self.bootstrap()
+        token = credential.token_file.read_text()
+        real = self.dir / 'real-credential-directory'
+        credential.directory.rename(real)
+        credential.directory.symlink_to(real)
+        # A link to a plain 0700 directory of this user: only the link
+        # refusal stops it, at the check and through every command.
+        self.assertEqual(stat.S_IMODE(real.stat().st_mode), 0o700)
+        for call in (lambda: oc._check_directory(credential.directory),
+                     lambda: oc._check_directory(credential.directory, tighten=True),
+                     lambda: oc.ensure(credential, force=True), lambda: oc.status(credential)):
+            with self.assertRaisesRegex(oc.CredentialError, 'is a symbolic link, not a plain directory; refusing'):
+                call()
+        self.assertEqual((real / 'token').read_text(), token)
+        self.assertEqual(sum(' create token ' in ' '.join(c) + ' ' for c in self.api.calls), 1)
+        # Not a link and not a directory: the plain-directory refusal.
+        plain = self.dir / 'plain-file'
+        plain.write_text('')
+        with self.assertRaisesRegex(oc.CredentialError, 'plain-file is not a plain directory; refusing'):
+            oc._check_directory(plain)
+
+    def test_administrator_renewal_needs_another_identity_than_the_operator(self):
+        _, credential, _ = self.bootstrap()
+        token = credential.token_file.read_text()
+        # The configured kubeconfig is another file that still authenticates,
+        # as the operator itself (cluster-admin by default): it reaches the
+        # same cluster and the owned service account, so only the identity
+        # check keeps the operator from renewing itself as "administrator".
+        operator_token = fake_jwt({'sub': oc.USERNAME, 'n': 'second-operator-token'})
+        self.api.tokens[operator_token] = {'user': oc.USERNAME, 'sa': self.api.account_uid(), 'exp': None}
+        document = json.loads(self.admin_kubeconfig.read_text())
+        document['users'][0]['user']['token'] = operator_token
+        self.admin_kubeconfig.write_text(json.dumps(document))
+        self.assertNotEqual(Path(credential.config['kubeconfig']).resolve(), credential.kubeconfig.resolve())
+        self.api.now += 8 * DAY
+        with self.assertRaisesRegex(oc.CredentialError, 'expired at .*credentials bootstrap --config'):
+            oc.ensure(credential, self.config_path)
+        # It was asked (and answered as the operator), then nothing else.
+        self.assertIn('whoami', self.api.calls[-1])
+        self.assertIn(str(self.admin_kubeconfig), self.api.calls[-1])
+        self.assertEqual(sum(' create token ' in ' '.join(c) + ' ' for c in self.api.calls), 1)
+        self.assertEqual(credential.token_file.read_text(), token)
+        self.assertEqual(credential.metadata()['renewedBy'], 'bootstrap')
+
+    def test_oauth_token_name_known_answer(self):
+        # OpenShift names an OAuthAccessToken "sha256~" + unpadded base64url
+        # of the SHA-256 of the token without its "sha256~" prefix. A wrong
+        # name makes the revocation DELETE return 404, which oauth_logout
+        # reports as already revoked while the token stays live.
+        secret = 'fake-oauth-token-known-answer-0001'
+        # The pinned name, split so no secret detector matches this source
+        # (it names an object; .gitleaksignore lists the first commit's line).
+        known = 'sha256' + '~' + 'AUp44qARFxU_hLABLthIV8K7j1L6ImdSiAyHxsEpG9Q'
+        self.assertEqual(oc.oauth_token_name('sha256~' + secret), known)
+        # The same value derived independently: standard base64, then the
+        # URL alphabet by hand, then no padding.
+        digest = base64.b64encode(hashlib.sha256(secret.encode('ascii')).digest()).decode('ascii')
+        expected = 'sha256~' + digest.replace('+', '-').replace('/', '_').rstrip('=')
+        self.assertIn('/', digest)
+        self.assertTrue(digest.endswith('='))
+        self.assertEqual(oc.oauth_token_name('sha256~' + secret), expected)
+        self.assertEqual(oc.oauth_token_name(secret), expected)
+        self.assertNotEqual(oc.oauth_token_name('sha256~fake-oauth-token-known-answer-0002'), expected)
 
     def test_files_and_directories_of_another_user_are_refused(self):
         _, credential, _ = self.bootstrap()

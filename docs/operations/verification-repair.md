@@ -970,7 +970,13 @@ The same runbook applies to a [killed run](#a-killed-run-is-an-infrastructure-st
 (`verification-timeout`, `verification-out-of-memory`): step 2 is then to
 raise the manifest's `timeoutSeconds` or `verification.memory` (a reviewed
 manifest change, bound by a new authority revision), or to wait for the
-cluster's load to ease, before the new revision of step 3.
+cluster's load to ease, before the new revision of step 3. For
+`verification-out-of-memory`, first check whether the candidate itself
+exhausts memory (a leak, or a test that allocates without bound): the
+failed runs' excerpts show where the run was, and when the baseline run
+passed within the same limit, the change is the likely cause. A larger
+limit then only delays the kill: revise the issue so the next candidate
+avoids it, or close the issue.
 
 ### A killed run is an infrastructure stop
 
