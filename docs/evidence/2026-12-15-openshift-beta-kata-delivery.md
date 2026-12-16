@@ -60,7 +60,18 @@ repository's own release workflow does not also release the change. It does
 not stop the factory's own production stage: the build, release and
 deployment in the table happened after the merge.
 
-### #87: not delivered
+### #87: already satisfied, correctly not changed
+
+**Correction, 2026-12-16.** #87 duplicated a change that was already in
+`main`: issue #76 (pull request #79, merged 2026-12-14) had added
+`maxLength: 2048` and `pattern: '^https?://[!-~]+$'` to the `picture`
+property in `rest-heroes/src/main/resources/openapi/openapi.yml`, from which
+`rest-heroes` generates its request DTOs with Bean Validation, plus
+`HeroPictureValidationTests` expecting 400. The no-change stops were
+therefore correct, and the run-2 refusals were the correct gate decisions:
+the generator's candidates added nothing because the behaviour already
+existed. The issue
+was closed as a duplicate of #76.
 
 Picture validation in `rest-heroes`, on `72685c8f`:
 
@@ -84,7 +95,7 @@ issues ran one after another. Times are UTC.
 
 | Issue | Change | Lane | Outcome |
 |---|---|---|---|
-| #87 | `rest-heroes` picture URL validation (third run) | 03:50:02 to 03:55:02 | Not delivered: the generator finished without proposing a change. The lane stopped with no comment on the issue; [#1327](https://github.com/os-santiago/ai-sdlc/issues/1327) tracks naming that stop and telling the author. |
+| #87 | `rest-heroes` picture URL validation (third run) | 03:50:02 to 03:55:02 | No change proposed, which was correct: the requirement was already delivered by #76 (see the correction above). The lane stopped with no comment on the issue; [#1328](https://github.com/os-santiago/ai-sdlc/pull/1328) then named that stop and added the author comment ([#1327](https://github.com/os-santiago/ai-sdlc/issues/1327)). |
 | #88 | `rest-heroes` `otherName` at most 255 characters | 03:55:13 to 04:21:20 (26 min) | Delivered on the first verification attempt. Pull request #90 merged at 04:18:46. |
 | #89 | `rest-villains` `otherName` at most 255 characters | 04:24:17 to 04:51:13 (27 min) | Delivered on the first verification attempt. Pull request #91 merged at 04:48:37. |
 
@@ -98,8 +109,13 @@ rejected, so it created no data. `GET /api/heroes/random` and
 - On 2026-12-15, each verification attempt took about 7.2 to 7.4 minutes in Kata, for
   this repository's suite only (two modules with their integration tests).
 - Across both days, six issues ran: four were delivered (#82, #83, #88,
-  #89), #75 was refused for scope and split into #82 and #83, and #87 was not
-  delivered in three runs.
+  #89), #75 was refused for scope and split into #82 and #83, and #87 turned
+  out to duplicate the already-delivered #76, so its no-change outcomes were
+  correct.
 - No delivery rate is stated: six issues on one repository are not a rate.
   See the [release plan](../releases/release-plan.md#alpha--beta) for what a
   gate measurement needs.
+- A later run of #87 on `248a4d28` (after
+  [#1328](https://github.com/os-santiago/ai-sdlc/pull/1328)) stopped as
+  `generation-no-change` and posted the stop comment, which already suggests
+  closing the issue if the change exists.
