@@ -1165,12 +1165,16 @@ def require_model(config):
     the team's model endpoint (install.modelUpstream) before any cluster
     change. Without it the installer would refuse only after the operators
     and the sandbox are in place. install.codexAuthFile (a personal Codex CLI
-    login) is still accepted for development."""
+    login) is still accepted for development. A configuration that names
+    neither, relying only on a model Secret an earlier up left in the
+    cluster, is refused too."""
     spec = config['install']
     if spec['profile'] in ('candidate', 'verification') and not spec.get('modelUpstream') and not spec.get('codexAuthFile'):
         raise ValueError('install.profile ' + spec['profile'] + ' generates code with a model: set install.modelUpstream '
                          'to your team\'s model endpoint document (and install.modelCredentialFile to its token file); '
-                         'see ' + BYO_MODEL_GUIDE)
+                         'see ' + BYO_MODEL_GUIDE + '. An existing development installation that uses a Codex CLI '
+                         'login can keep install.codexAuthFile; a model Secret already in the cluster is not enough '
+                         'on its own')
 
 
 def load(path, action='up'):
