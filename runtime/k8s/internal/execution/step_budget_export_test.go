@@ -146,7 +146,9 @@ func TestStepBudgetExitWithoutAChangeStops(t *testing.T) {
 // launcher's kill (124), an unclassified budget (22, which the launcher
 // no longer passes through for a generation), provider and authentication
 // errors and crashes (1). SCC's livelock exit (23) is exported like a
-// step-budget run since #1023 (livelock_export_test.go).
+// step-budget run since #1023 (livelock_export_test.go). SCC's no-change
+// exit (10) of this initial generation stops before export too, named
+// generation-no-change since #1327.
 func TestOtherNonzeroExitsStopBeforeExport(t *testing.T) {
 	for _, code := range []int32{124, 22, 20, 21, 1, 10} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
@@ -156,7 +158,11 @@ func TestOtherNonzeroExitsStopBeforeExport(t *testing.T) {
 			stage := "execution"
 			record, err := finishGeneration(context.Background(), f.db, l, end, nonzeroWorkerExit{code}, &stage)
 			observed, recorded := WorkerFailureDiagnostic(err)
-			if err == nil || record.RequestID != "" || observed != code || !recorded || DiagnosticStage(err) != "worker-exit" {
+			want := "worker-exit"
+			if code == candidate.NoChangeExitCode {
+				want = GenerationNoChangeStage
+			}
+			if err == nil || record.RequestID != "" || observed != code || !recorded || DiagnosticStage(err) != want {
 				t.Fatal("nonzero exit continued", err)
 			}
 			if end.exports != 0 || f.Count(t, `SELECT count(*) FROM execution_effects WHERE kind='export'`) != 0 || f.Count(t, `SELECT count(*) FROM execution_candidates`) != 0 {
