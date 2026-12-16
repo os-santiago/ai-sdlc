@@ -114,16 +114,18 @@ Admission reads the issue before any work starts. It needs:
   expiry, budget or deadline notes. See
   [Definition of Ready](../spec/definition-of-ready.md).
 - **Criteria a test can check** ([readiness](../spec/definition-of-ready.md#readiness-rd1-rd4)):
-  at least one criterion must name something observable, such as a status
-  code, field, file, message, command and its output, endpoint, UI element
-  or test name (`criteria-not-observable` otherwise: "Search is faster" alone
-  is refused). Two criteria that are the same statement with a different
-  status code or limit (`POST /api/heroes` with an empty `name` returns `400`
-  / returns `422`), or that give the same field two limits of the same kind,
-  are refused as `criteria-contradictory`.
+  an issue whose criteria are all vague ("works correctly", "is fixed", "is
+  faster", "better", "more intuitive", and the Spanish and Portuguese
+  equivalents) and name nothing concrete (no number, code span, path, HTTP
+  method or quoted value) is refused as `criteria-not-observable`. Plain
+  testable phrasing such as "Heroes are sorted by name" or "La búsqueda no
+  distingue mayúsculas" is fine. Two criteria that are the same statement
+  with a different status code or limit (`POST /api/heroes` with an empty
+  `name` returns `400` / returns `422`; `name` accepts at most 50 / at most
+  100 characters) are refused as `criteria-contradictory`.
 
 Admission also reports **advisories** that never stop work: some (not all)
-criteria name nothing observable (`criterion-not-observable`), no module,
+criteria are vague (`criterion-not-observable`), no module,
 component, file or endpoint is named (`module-not-named`), or more than 8
 criteria where the installation sets no ceiling (`criteria-count-high`).
 When the issue is refused for another reason, the feedback comment lists them

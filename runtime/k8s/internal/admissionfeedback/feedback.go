@@ -51,8 +51,8 @@ var fixes = []struct {
 }{
 	{AcceptanceCriteriaMissing, "Add a section headed `## Acceptance criteria` with a bullet list (`- ...`), one observable outcome per bullet. `## AC`, `## Acceptance criterion` and `## Criterios de aceptación` are accepted too; `## Acceptance` alone is not, and a section without bullets does not count.", false},
 	{IssueTooShort, "Describe the change in more detail: the title must not be trivially short and the description must reach the installation's minimum length (120 characters by default).", false},
-	{CriteriaNotObservable, "Make each acceptance criterion name something a test or reviewer can check: a status code, field, file, message, command and its output, endpoint, UI element or test name, for example \"`POST /api/items` with an empty `name` returns `400`\". \"Works correctly\" or \"is faster\" alone cannot be verified.", false},
-	{CriteriaContradictory, "Two acceptance criteria give the same field or the same input different status codes or limits. Keep the one you mean, or state the condition that tells them apart.", false},
+	{CriteriaNotObservable, "Every acceptance criterion is vague (such as \"works correctly\", \"is fixed\" or \"is faster\"). State what a test or reviewer can check, for example \"`POST /api/items` with an empty `name` returns `400`\" or \"Heroes are sorted by name\".", false},
+	{CriteriaContradictory, "Two acceptance criteria are the same statement with a different status code or limit. Keep the one you mean, or state the condition that tells them apart.", false},
 	{CriterionDeliveryObligation, "Remove criteria about independent verification or review, required checks, signed builds, provenance, promotion or deployment: ai-sdlc enforces these for every issue, and a reviewer cannot verify them in the change.", false},
 	{CriterionBaselineComparison, "Rephrase criteria such as \"byte-for-byte\" or \"every other file unchanged\": state only the files and changes that are allowed.", false},
 	{OperationalSection, "Remove sections, other than the acceptance criteria, that carry approvals, expiry, renewal, budget, authority or deadline notes: reviewers would read them as requirements.", false},
@@ -64,7 +64,7 @@ var fixes = []struct {
 	{AuthorizationMissing, "A maintainer the installation authorizes must apply the trigger label to the issue.", false},
 	{IssueIdentity, "The issue could not be identified; ask the installation's operator to check the intake configuration.", false},
 	{Ineligible, "The issue is closed, or its trigger label or authorization was withdrawn.", false},
-	{CriterionNotObservable, "Some acceptance criteria name nothing a test or reviewer can check. Name the status code, field, file, message, command output, endpoint, UI element or test each one is about.", true},
+	{CriterionNotObservable, "Some acceptance criteria are vague (such as \"works correctly\" or \"is faster\"). Say what a test can check for each: a status code, field, message, output, endpoint, UI element or behavior.", true},
 	{ModuleNotNamed, "Name the module, component, file or endpoint the change belongs in (for example a `Module: ...` line, or the issue form's module field), so the change starts in the right place.", true},
 	{CriteriaCountHigh, "The issue has more than 8 acceptance criteria, which usually means more than one change. Consider splitting it into issues that can each be delivered on their own.", true},
 }

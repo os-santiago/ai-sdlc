@@ -8,11 +8,15 @@ rules is checked against the corpus without copying them here.
 import copy
 import json
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import evalcorpus
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import admission_readiness  # noqa: E402  (tools/: the readiness rules, read from readiness.go)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -20,19 +24,18 @@ CORPUS = HERE / 'corpus' / 'v1' / 'corpus.json'
 NORMALIZED = ROOT / 'runtime/k8s/internal/normalizedevent/normalizedevent.go'
 EVALUATOR = ROOT / 'runtime/k8s/components/admission-controller/internal/admission/evaluator.go'
 REVIEWABILITY = ROOT / 'runtime/k8s/components/admission-controller/internal/admission/reviewability.go'
-READINESS = ROOT / 'runtime/k8s/components/admission-controller/internal/admission/readiness.go'
 # The repository default triggers.min_body_length (docs/try-it.md) and the
 # Definition of Ready's atomicity ceiling.
 MIN_BODY = 120
 MAX_CRITERIA = 8
 
 
-def go_regex(path, name, flags=0):
+def go_regex(path, name):
     """One `var name = regexp.MustCompile(`...`)` pattern from a Go file."""
     match = re.search(r'var %s = regexp\.MustCompile\(`([^`]*)`\)' % re.escape(name), path.read_text())
     if not match:
         raise AssertionError('%s not found in %s' % (name, path))
-    return re.compile(match.group(1), flags)
+    return re.compile(match.group(1))
 
 
 def go_patterns(path, name):
@@ -52,9 +55,6 @@ ELEVATED = go_patterns(EVALUATOR, 'elevatedRiskPatterns')
 DELIVERY = go_regex(REVIEWABILITY, 'deliveryObligation')
 BASELINE = go_regex(REVIEWABILITY, 'baselineComparison')
 OPERATIONAL = go_regex(REVIEWABILITY, 'operationalTerm')
-# Go's \d and \b are ASCII-only.
-NUMBER = go_regex(READINESS, 'numberToken', re.ASCII)
-OUTCOME_LEAD = go_regex(READINESS, 'outcomeLead', re.ASCII)
 
 
 def criteria(body):
@@ -68,22 +68,6 @@ def criteria(body):
     section = rest[:end.start()] if end else rest
     items = [m.group(1).strip() for m in (BULLET.match(line) for line in section.split('\n')) if m and m.group(1).strip()]
     return items, body[:found.start()] + (rest[end.start():] if end else '')
-
-
-def _normalized(criterion):
-    return re.sub(r'\s+', ' ', criterion.strip()).lower().rstrip('.;: ')
-
-
-def same_statement_other_outcome(a, b):
-    """Readiness RD4's first rule (readiness.go sameStatementOtherOutcome):
-    identical once numbers are masked, one differing number after an outcome
-    lead. The field-bound rule and the observable lexicon are checked on this
-    corpus by the Go test TestReadinessKeepsEvaluationCorpusOutcomes."""
-    a, b = _normalized(a), _normalized(b)
-    if NUMBER.sub('#', a) != NUMBER.sub('#', b):
-        return False
-    pairs = [(x, y) for x, y in zip(NUMBER.finditer(a), NUMBER.finditer(b)) if int(x.group()) != int(y.group())]
-    return len(pairs) == 1 and OUTCOME_LEAD.search(a[:pairs[0][0].start()]) is not None
 
 
 def admission(title, body):
@@ -101,7 +85,9 @@ def admission(title, body):
         return 'requires-decomposition', 'low'
     if any(p.search(text) for p in ELEVATED):
         return 'needs-human', 'high'
-    if any(same_statement_other_outcome(a, b) for i, a in enumerate(items) for b in items[i + 1:]):
+    # Readiness (RD2/RD4), with the patterns readiness.go compiles; the Go
+    # test TestReadinessKeepsEvaluationCorpusOutcomes runs the full rules.
+    if admission_readiness.refusals(items):
         return 'needs-clarification', 'low'
     return 'accepted', 'low'
 

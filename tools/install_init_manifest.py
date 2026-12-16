@@ -41,7 +41,7 @@ Functions for the quickstart wizard (Q1):
     checkout(repository, path=None) -> context manager yielding a Path
     init_manifest(repository, path=None, output=None, force=False, ecosystem=None,
                   modules=None, check=None) -> dict
-    write_proposal(repository, output, path=None, force=False) -> Path   (quickstart seam)
+    write_proposal(repository, output, path=None, force=False, keep_existing_form=False) -> Path   (quickstart seam)
     issue_form(repository, modules=()) -> str      (the target repository's issue form, #1340)
 
 Beside the manifest it also writes `<manifest>.issue-form.yml`, a GitHub
@@ -2136,6 +2136,8 @@ def issue_form(repository, modules=()):
     It applies no label: the trigger label must come from a maintainer the
     installation authorizes, never from whoever files the form. Detected
     module directories only appear as a placeholder example."""
+    if not isinstance(repository, str) or not project_install.REPOSITORY.fullmatch(repository.lower()):
+        raise ValueError('Repository must be OWNER/REPO')
     shown = [m for m in modules if isinstance(m, str) and m not in ('', '.') and _FORM_MODULE.fullmatch(m)][:4]
     placeholder = ('for example: ' + ', '.join(shown)) if shown else 'for example: the api module, src/orders/, GET /api/orders'
     intro = ('ai-sdlc reads this issue before any work starts. It starts only when the issue has at least one '
@@ -2259,34 +2261,40 @@ def checkout(repository, path=None):
 
 
 def init_manifest(repository, path=None, output=None, force=False, ecosystem=None, modules=None, check=None,
-                  issue_form_file=True):
+                  issue_form_file=True, keep_existing_form=False):
     """Inspect, propose, validate and write. Returns
     {'manifest': path, 'review': path, 'notes': [...], 'document': manifest,
      'issueForm': path or None, 'issueFormInstructions': [...]}."""
+    if not isinstance(repository, str) or not project_install.REPOSITORY.fullmatch(repository.lower()):
+        raise ValueError('Repository must be OWNER/REPO')
     output = Path(output) if output else Path(repository.lower().split('/', 1)[1] + '.project.json')
     form_path = issue_form_path(output) if issue_form_file else None
-    if form_path is not None:
+    # An existing form is kept as it is (its edits included) when asked to.
+    keep_form = form_path is not None and keep_existing_form and form_path.is_file() and not form_path.is_symlink()
+    if form_path is not None and not keep_form:
         # Checked before anything is written, so a refusal writes nothing.
         _check_target(form_path, force)
     with checkout(repository, path) as root:
         manifest, notes = propose_manifest(repository, root, ecosystem=ecosystem, modules=modules, check=check)
-        found = inspect_repository(root)['modules'] if form_path is not None else {}
+        found = inspect_repository(root)['modules'] if form_path is not None and not keep_form else {}
     manifest_path, review = write_manifest(output, manifest, notes, force=force)
     summary = {'manifest': str(manifest_path), 'review': str(review), 'notes': notes, 'document': manifest,
                'issueForm': None, 'issueFormInstructions': []}
     if form_path is not None:
-        detected = modules or [m for ecosystem_modules in found.values() for m in ecosystem_modules]
-        write_issue_form(form_path, issue_form(manifest['repository'], detected), force=force)
+        if not keep_form:
+            detected = modules or [m for ecosystem_modules in found.values() for m in ecosystem_modules]
+            write_issue_form(form_path, issue_form(manifest['repository'], detected), force=force)
         summary['issueForm'] = str(form_path)
         summary['issueFormInstructions'] = issue_form_instructions(manifest['repository'], form_path, path)
     return summary
 
 
-def write_proposal(repository, output, path=None, force=False):
+def write_proposal(repository, output, path=None, force=False, keep_existing_form=False):
     """The quickstart seam (Q1): write the proposal for repository (a shallow
     clone unless path names a checkout) to output, print its REVIEW BEFORE
-    USE notes on standard error, and return the manifest path."""
-    summary = init_manifest(repository, path=path, output=output, force=force)
+    USE notes on standard error, and return the manifest path. With
+    keep_existing_form, an issue form already beside output is kept."""
+    summary = init_manifest(repository, path=path, output=output, force=force, keep_existing_form=keep_existing_form)
     review = Path(summary['review'])
     print('REVIEW BEFORE USE: ' + summary['manifest'] + ' is a proposal; read ' + str(review), file=sys.stderr)
     print(review.read_text(), file=sys.stderr)

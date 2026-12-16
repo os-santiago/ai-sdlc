@@ -132,26 +132,37 @@ RD1  1-8 criteria. Zero: R2/R3 (acceptance-criteria-missing). Above
      triggers.acceptance_criteria.max when set: too-many-criteria (refused).
      Above 8 with no max set: criteria-count-high (advisory), so the opt-in
      ceiling is never imposed by a release.
-RD2  Each criterion names something observable: a code span, a quoted
-     literal, a number, an HTTP method, an endpoint or file path, a code
-     identifier, or a word of the observable lexicon (status, field, file,
-     message, command, endpoint, UI element, test, and outcome verbs such as
-     returns, shows, rejects). None does: criteria-not-observable (refused,
-     needs-clarification). Some do not: criterion-not-observable (advisory).
+RD2  No criterion is in the vague class: vague phrasing ("works correctly",
+     "is fixed", "faster", "better", "smoother", "improved", "intuitive",
+     "user-friendly", "happier", "cleaner", and Spanish and Portuguese
+     equivalents such as "funciona correctamente", "más rápido", "mejor",
+     "melhorado") AND nothing concrete (no digit, code span, quoted literal,
+     HTTP method, endpoint or file path). Every criterion vague:
+     criteria-not-observable (refused, needs-clarification). Some vague:
+     criterion-not-observable (advisory). Anything else is admitted: the
+     rule is inverted on purpose, because a false refusal costs more than a
+     false accept at the front of the funnel.
 RD3  A module, component, file or endpoint is named somewhere: a labeled line
      ("Module: rest-heroes"), a conventional title scope, an answered issue
      form "Module or component" field, a path, identifier or code span, or a
      noun such as module, service, endpoint or page outside headings.
      Otherwise: module-not-named (advisory).
-RD4  No criteria in tension: two criteria identical except one number that
-     follows an outcome lead ("returns", "responds with", "status", "at most",
-     "longer than", ...), or two unconditional criteria (no if/when/for/...)
-     that give the same code-span field set one bound of the same kind and
-     unit with different numbers. Otherwise: criteria-contradictory (refused,
-     needs-clarification).
+RD4  No criteria in tension: two criteria that are identical once numbers
+     are masked (whitespace collapsed, trailing punctuation dropped, compared
+     lowercased except code spans and paths) and differ in exactly one
+     number, which follows an outcome lead: a status ("returns", "responds
+     with", "status") or a bound stated as a property ("at most", "at least",
+     "up to", "limited to", "never/does not exceed", "<=", ">="). Input-side
+     thresholds ("longer than", "over", "<") are not outcomes: two criteria
+     rejecting inputs over different thresholds are redundant. Otherwise:
+     criteria-contradictory (refused, needs-clarification). The pairwise
+     check is skipped above 32 criteria and stops after 5 pairs, so its cost
+     is bounded whatever the body holds.
 ```
 
-The lexicon and patterns are conservative on purpose. They are calibrated on
+`tools/admission_readiness.py` applies RD2 and RD4 before an issue is filed
+(`./install.sh first-issue`), with the patterns read from the Go source. The
+patterns are conservative on purpose. They are calibrated on
 the delivered beta issues and the evaluation corpus (fixtures under
 `internal/admission/testdata/readiness`), which keep their decisions, and the
 reasons name criteria only by position, never by their text.

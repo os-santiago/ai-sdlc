@@ -222,6 +222,15 @@ class FirstIssueTests(unittest.TestCase):
         self.assertIn('TrimValues', runner.bodies[0])
         self.assertIn('not labelled', out)
 
+    def test_readiness_refusals_are_checked_before_filing(self):
+        # #1340: the same refusing readiness rules as admission.
+        long = 'Change the `mathutil` package so callers stop reimplementing the check; tests sit beside it. ' * 2
+        with self.assertRaisesRegex(ValueError, 'criteria-not-observable'):
+            sample.check_body(long + '\n## Acceptance criteria\n\n- It works correctly.\n- Search is faster.\n')
+        with self.assertRaisesRegex(ValueError, 'criteria-contradictory'):
+            sample.check_body(long + '\n## Acceptance criteria\n\n- `Midpoint(2, 8)` returns 5.\n- `Midpoint(2, 8)` returns 6.\n')
+        sample.check_body(long + '\n## Acceptance criteria\n\n- [ ] Heroes are sorted by name.\n- It works correctly.\n')
+
     def test_own_body_is_checked_before_anything_is_filed(self):
         with tempfile.TemporaryDirectory() as tmp:
             weak = Path(tmp) / 'weak.md'

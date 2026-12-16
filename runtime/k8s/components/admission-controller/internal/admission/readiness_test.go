@@ -2,11 +2,14 @@ package admission
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contract"
@@ -103,7 +106,7 @@ func TestReadinessFixtures(t *testing.T) {
 		}
 	}
 	got := Evaluate(fixture(t, "contradictory-status"), signedPolicy())
-	if !slices.Equal(got.Reasons, []string{"Acceptance criteria 1 and 2 give the same field or input different status codes or limits."}) {
+	if !slices.Equal(got.Reasons, []string{"Acceptance criteria 1 and 2 are the same statement with a different status code or limit."}) {
 		t.Fatalf("reasons %#v", got.Reasons)
 	}
 }
@@ -123,69 +126,107 @@ func TestReadinessOnlyRefinesAcceptedDecisions(t *testing.T) {
 	}
 }
 
-func TestObservableCriteria(t *testing.T) {
-	for _, c := range []string{
-		"`TrimValues(m)` returns a new map.",
-		"A `picture` longer than 2048 characters returns `400`.",
-		"POST /api/heroes with an empty name is refused.",
-		"The page shows a \"No heroes yet\" message.",
-		"Search returns the same results",
-		"Latency is covered by a regression test",
-		"Hero.picture is null after deletion",
-		"The input map is not modified.",
-		"Running make lint exits with status 0.",
-		"Docs explain the new flag.",
-	} {
-		if !observable(c) {
-			t.Errorf("not observable: %q", c)
+// The vague class (#1340 audit): only recognizably vague criteria that name
+// nothing concrete count, in English, Spanish and Portuguese; ordinary
+// testable phrasing without the old lexicon's words is never vague.
+// readinessCases are shared with tools/test_admission_readiness.py, which
+// checks the Python mirror on the same cases.
+func readinessCases(t *testing.T) (cases struct {
+	NotVague, Vague           []string
+	Contradictory, Consistent [][2]string
+}) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "readiness", "cases.json"))
+	if err != nil || json.Unmarshal(raw, &cases) != nil || len(cases.Vague) == 0 || len(cases.Consistent) == 0 {
+		t.Fatal("cases.json", err)
+	}
+	return cases
+}
+
+// The vague class (#1340 audit): only recognizably vague criteria that name
+// nothing concrete count, in English, Spanish and Portuguese; ordinary
+// testable phrasing is never vague.
+func TestVagueClass(t *testing.T) {
+	cases := readinessCases(t)
+	for _, c := range cases.NotVague {
+		if vague(c) {
+			t.Errorf("vague: %q", c)
 		}
 	}
-	for _, c := range []string{
-		"Search is faster.",
-		"The experience feels smoother and more intuitive.",
-		"Users are happier with it.",
-		"The code works correctly.",
-		"Should work as appropriate.",
-	} {
-		if observable(c) {
-			t.Errorf("observable: %q", c)
+	for _, c := range cases.Vague {
+		if !vague(c) {
+			t.Errorf("not vague: %q", c)
 		}
 	}
 }
 
-func TestContradictionRules(t *testing.T) {
-	contradict := [][2]string{
-		{"`POST /api/heroes` with an empty `name` returns `400`.", "`POST /api/heroes` with an empty `name` returns `422`."},
-		{"`Midpoint(2, 8)` returns 5.", "`Midpoint(2, 8)` returns 6."},
-		{"The `name` field accepts at most 50 characters.", "The `name` field is validated to at most 100 characters."},
-		{"A `title` longer than 80 characters returns `400`.", "Any `title` longer than 120 characters is rejected."},
-		{"GET /api/fights responds with 200.", "GET /api/fights responds with 204."},
+func TestReadinessAdmitsPlainTestableCriteria(t *testing.T) {
+	for _, name := range []string{"plain-criteria-en", "plain-criteria-es"} {
+		got := Evaluate(fixture(t, name), signedPolicy())
+		if got.Decision != Accepted || len(got.Codes) != 0 || slices.Contains(got.WarningCodes, "criterion-not-observable") {
+			t.Fatalf("%s: %#v", name, got)
+		}
 	}
-	for _, c := range contradict {
+	issue := fixture(t, "plain-criteria-en")
+	issue.AcceptanceCriteria = []string{"The thing is fixed."}
+	if got := Evaluate(issue, signedPolicy()); got.Decision != NeedsClarification || !slices.Equal(got.Codes, []string{"criteria-not-observable"}) {
+		t.Fatalf("%#v", got)
+	}
+}
+
+// Contradictions: the same statement with another outcome number. Qualified
+// bounds (another view, setting or environment), redundant input-side
+// thresholds, "http" and case differences in code spans are not.
+func TestContradictionRules(t *testing.T) {
+	cases := readinessCases(t)
+	for _, c := range cases.Contradictory {
 		if pairs := contradictions([]string{c[0], c[1]}); len(pairs) != 1 {
 			t.Errorf("not contradictory: %q / %q", c[0], c[1])
 		}
 	}
-	consistent := [][2]string{
-		// Different inputs.
-		{"`GET /items?page=1` returns 10 items.", "`GET /items?page=2` returns 10 items."},
-		{"`Midpoint(2, 8)` returns 5.", "`Midpoint(4, 8)` returns 6."},
-		{"`GET /api/heroes/1` returns `200`.", "`GET /api/heroes/999` returns `404`."},
-		// Same bound, other wording; boundary tests.
-		{"A `picture` longer than 2048 characters returns `400`.", "Tests cover a 2049-character `picture`."},
-		{"An `otherName` longer than 255 characters returns `400`.", "An `otherName` of exactly 255 characters is accepted."},
-		// A condition can tell the inputs apart.
-		{"The `name` field accepts at most 50 characters.", "For villains, the `name` field accepts at most 100 characters."},
-		// Different units, fields or bound kinds.
-		{"The `name` field accepts at most 50 characters.", "The `name` field accepts at most 200 bytes."},
-		{"The `name` field accepts at most 50 characters.", "The `alias` field accepts at most 100 characters."},
-		{"The `name` field accepts at most 50 characters.", "The `name` field needs at least 3 characters."},
-		{"Leading zeros: `code` returns 0400.", "Leading zeros: `code` returns 400."},
-	}
-	for _, c := range consistent {
+	for _, c := range cases.Consistent {
 		if pairs := contradictions([]string{c[0], c[1]}); len(pairs) != 0 {
 			t.Errorf("contradictory: %q / %q", c[0], c[1])
 		}
+	}
+}
+
+func TestReadinessIsBoundedForHugeCriteriaLists(t *testing.T) {
+	criteria := make([]string, 10000)
+	for i := range criteria {
+		criteria[i] = "`GET /x` returns `200`."
+	}
+	body := "Module: `x`.\n\n## Acceptance criteria\n\n- " + strings.Join(criteria, "\n- ") + "\n"
+	issue := Issue{Repository: "o/r", Number: 1, Revision: "r", Title: "fix(x): bound it", Body: body,
+		AcceptanceCriteria: criteria, AuthorizedBy: "maintainer"}
+	start := time.Now()
+	allocated := testing.AllocsPerRun(1, func() { ReadinessFindings(issue, signedPolicy()) })
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	findings := ReadinessFindings(issue, signedPolicy())
+	runtime.ReadMemStats(&after)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("took %s", elapsed)
+	}
+	if bytes := after.TotalAlloc - before.TotalAlloc; bytes > 64<<20 || allocated > 200000 {
+		t.Fatalf("allocated %d bytes in %.0f allocations", bytes, allocated)
+	}
+	for _, f := range findings {
+		if f.Code == admissionfeedback.CriteriaContradictory {
+			t.Fatal("pairwise rule ran above its bound")
+		}
+	}
+	// At the bound it runs, and stops after maxContradictionPairs pairs.
+	var bounded []string
+	for i := 0; i < maxPairwiseCriteria; i++ {
+		bounded = append(bounded, fmt.Sprintf("`GET /x` returns `%d`.", 200+i))
+	}
+	if pairs := contradictions(bounded); len(pairs) != maxContradictionPairs {
+		t.Fatalf("pairs = %v", pairs)
+	}
+	if got := Evaluate(Issue{Repository: "o/r", Number: 1, Revision: "r", Title: "fix(x): bound it", Body: body, AcceptanceCriteria: bounded, AuthorizedBy: "m"}, signedPolicy()); !slices.Contains(got.Reasons, "Acceptance criteria 1 and 2; 1 and 3; 1 and 4; 1 and 5; others are the same statement with a different status code or limit.") {
+		t.Fatalf("%#v", got.Reasons)
 	}
 }
 

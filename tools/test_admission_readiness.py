@@ -1,0 +1,41 @@
+"""The Python readiness mirror (admission_readiness.py) agrees with the Go
+rules on the cases the Go tests use (testdata/readiness/cases.json)."""
+import json
+import unittest
+
+import admission_readiness as readiness
+
+CASES = readiness.READINESS.parent / 'testdata' / 'readiness' / 'cases.json'
+
+
+class ReadinessMirrorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = json.loads(CASES.read_text())
+
+    def test_vague_class(self):
+        for criterion in self.cases['notVague']:
+            self.assertFalse(readiness.vague(criterion), criterion)
+        for criterion in self.cases['vague']:
+            self.assertTrue(readiness.vague(criterion), criterion)
+
+    def test_contradictions(self):
+        for a, b in self.cases['contradictory']:
+            self.assertEqual(readiness.contradictions([a, b]), [(1, 2)], (a, b))
+        for a, b in self.cases['consistent']:
+            self.assertEqual(readiness.contradictions([a, b]), [], (a, b))
+
+    def test_bounds_match_go(self):
+        many = ['`GET /x` returns `%d`.' % (200 + i) for i in range(readiness.MAX_PAIRWISE)]
+        self.assertEqual(len(readiness.contradictions(many)), readiness.MAX_PAIRS)
+        self.assertEqual(readiness.contradictions(many + ['`GET /x` returns `999`.']), [])
+
+    def test_refusals(self):
+        self.assertEqual(readiness.refusals([]), [])
+        self.assertEqual(readiness.refusals(['The thing is fixed.']), ['criteria-not-observable'])
+        self.assertEqual(readiness.refusals(['The thing is fixed.', 'Heroes are sorted by name.']), [])
+        self.assertEqual(readiness.refusals(['`f(2)` returns 5.', '`f(2)` returns 6.']), ['criteria-contradictory'])
+
+
+if __name__ == '__main__':
+    unittest.main()

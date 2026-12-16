@@ -66,8 +66,8 @@ The reason codes:
 | `security-review-required` | Security or data boundary change |
 | `authorization-missing` | No authorized actor applied the label |
 | `issue-identity-missing` | Repository, number or revision missing (operator side) |
-| `criteria-not-observable` | No criterion names anything observable ([readiness](../../spec/definition-of-ready.md#readiness-rd1-rd4) RD2) |
-| `criteria-contradictory` | Two criteria give the same input different status codes, or the same field different limits (RD4) |
+| `criteria-not-observable` | Every criterion is vague and names nothing concrete ([readiness](../../spec/definition-of-ready.md#readiness-rd1-rd4) RD2) |
+| `criteria-contradictory` | Two criteria are the same statement with a different status code or limit (RD4) |
 
 A comment lists every code the evaluation found, so a `rejected` comment can
 also list clarification codes.
@@ -84,7 +84,7 @@ everything in one edit. An accepted issue with advisories gets no comment.
 
 | Code | Rule |
 |---|---|
-| `criterion-not-observable` | Some, not all, criteria name nothing observable (RD2) |
+| `criterion-not-observable` | Some, not all, criteria are vague (RD2) |
 | `module-not-named` | No module, component, file or endpoint is named (RD3) |
 | `criteria-count-high` | More than 8 criteria and no `triggers.acceptance_criteria.max` (RD1) |
 
@@ -95,8 +95,8 @@ never cost the author the comment).
 
 ### Readiness upgrade impact (#1340)
 
-- **Decisions.** An issue whose criteria all name nothing observable, or
-  whose criteria contradict each other by the RD4 rules, is now
+- **Decisions.** An issue whose criteria are all vague, or whose criteria
+  contradict each other by the RD4 rule, is now
   `needs-clarification` instead of `accepted`. Every other issue keeps its
   decision; the delivered OpenShift beta issues (quarkus-super-heroes #76,
   #82, #83, #88, #89) and the evaluation corpus deliveries are fixtures that
@@ -115,10 +115,12 @@ never cost the author the comment).
   field. The change is identified by the new fixed codes, as earlier
   admission rules were. The comment marker stays `v1`: the format only gains
   the advisory list.
-- **Mixed versions during a rollout.** The chart upgrades every component
-  together. A release manager older than the admission controller cannot
-  render a row with a new code: that row is `superseded` and never posted
-  (no wrong comment is sent). No migration and no new grant are needed.
+- **Upgrade admission-controller and release-manager together.** They ship
+  in one chart and `helm upgrade` replaces both; do not pin one image back.
+  During the rollout, a release manager older than the admission controller
+  cannot render a row with a new code: that row is `superseded` and never
+  posted (no wrong comment is sent, but that author gets no comment for that
+  revision). No migration and no new grant are needed.
 
 ## Once per revision, at most once
 

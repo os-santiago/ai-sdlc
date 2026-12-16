@@ -776,7 +776,8 @@ def materialize(answers, workdir, notes=None):
                              + ' are gone; it may hold your edits, so it is not regenerated. Restore the notes to use it, '
                              'or remove the manifest to generate a new proposal')
         if not proposed.is_file():
-            proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True))
+            # A form already there may hold the operator's edits: keep it.
+            proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True, keep_existing_form=True))
             # A generated manifest is a proposal: stop so it is reviewed before
             # anything is installed; the rerun reuses the (edited) proposal.
             # The generator also proposes the target repository's issue form

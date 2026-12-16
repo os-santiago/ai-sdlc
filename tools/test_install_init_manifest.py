@@ -551,6 +551,21 @@ class IssueFormTests(unittest.TestCase):
                 init.init_manifest('example/qsh', path=root, output=output)
             self.assertFalse(output.exists())
             init.init_manifest('example/qsh', path=root, output=output, force=True)
+            # Quickstart regenerating a lost manifest keeps an edited form (N5).
+            form.write_text('# edited\n')
+            output.unlink()
+            Path(str(output) + '.review.md').unlink()
+            summary = init.init_manifest('example/qsh', path=root, output=output, keep_existing_form=True)
+            self.assertEqual(form.read_text(), '# edited\n')
+            self.assertTrue(output.is_file())
+            self.assertEqual(summary['issueForm'], str(form))
+
+    def test_repository_is_validated_before_any_path_is_built(self):
+        for repository in ('norepo', 'a/b\nname: x', '../x/y'):
+            with self.assertRaisesRegex(ValueError, 'OWNER/REPO'):
+                init.init_manifest(repository, path='.', output=None)
+            with self.assertRaisesRegex(ValueError, 'OWNER/REPO'):
+                init.issue_form(repository)
 
     def test_cli_prints_instructions_and_can_skip_the_form(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1590,11 +1605,14 @@ class OutputTests(unittest.TestCase):
             workdir = Path(directory)
             calls = []
 
-            def proposal(repository, output, force=False):
+            def proposal(repository, output, force=False, keep_existing_form=False):
                 calls.append(force)
+                self.assertTrue(keep_existing_form)
                 output.write_text('{}')
                 output.with_name(output.name + '.review.md').write_text('# REVIEW BEFORE USE')
-                output.with_name(output.name + '.issue-form.yml').write_text('name: ai-sdlc change\n')
+                form = output.with_name(output.name + '.issue-form.yml')
+                if not form.exists():
+                    form.write_text('name: ai-sdlc change\n')
                 return output
 
             answers = {'profile': 'maintenance', 'repository': 'example/x', 'generateManifest': True,
