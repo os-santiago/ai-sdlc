@@ -199,15 +199,16 @@ func formModuleAnswered(body string) bool {
 }
 
 // contextualCriterion is a criterion read with the lines it is nested
-// under. own is the criterion alone (judged by the vague rule); text adds its
-// ancestors' text (compared by the contradiction rule). A criterion that
-// only introduces others is not judged: a parent bullet ending with ":"
-// that has children, or an emphasis-only line ("**As an admin**", which the
-// bullet grammar reads as a "*" bullet). Hard-wrapped lines join the label
-// or bullet they continue, in text only.
+// under. own is the criterion with its own hard-wrapped lines (judged by the
+// vague rule); context is its ancestors' text, and text is both. Two
+// criteria contradict only under the same context: a number that differs in
+// the context is a different condition, not a different outcome. A
+// criterion that only introduces others is not judged: a parent bullet
+// ending with ":" that has children, or an emphasis-only line ("**As an
+// admin**", which the bullet grammar reads as a "*" bullet).
 type contextualCriterion struct {
-	own, text string
-	judged    bool
+	own, context, text string
+	judged             bool
 }
 
 // emphasisLine is a line that is only bold or italic text, optionally
@@ -235,14 +236,22 @@ func criteriaInContext(issue Issue) []contextualCriterion {
 	}
 	type entry struct {
 		indent, criterion int // criterion -1: a label line
-		text              string
+		lines             []string
 		label             bool
 	}
 	var entries []entry
 	matched := 0
 	last := -1 // the entry the previous line belongs to; -1 after a blank line
-	for _, raw := range strings.Split(issue.Body, "\n")[selected.Line+1:] {
-		line := strings.TrimRight(raw, "\r")
+	lines := strings.Split(issue.Body, "\n")
+	fenced := normalizedevent.FencedLines(issue.Body)
+	for k := selected.Line + 1; k < len(lines); k++ {
+		line := strings.TrimRight(lines[k], "\r")
+		if fenced[k] {
+			// A fenced block is an example, neither a label nor a criterion;
+			// the labels around it keep their place.
+			last = -1
+			continue
+		}
 		trimmed := strings.TrimSpace(line)
 		criterion, _, ok := criterionLine(line)
 		// A hard-wrapped line continues the entry above it: one more line of a
@@ -257,36 +266,41 @@ func criteriaInContext(issue Issue) []contextualCriterion {
 		case trimmed == "" || heading.MatchString(line):
 			last = -1
 		case continues:
-			entries[last].text += " " + trimmed
+			entries[last].lines = append(entries[last].lines, trimmed)
 		case ok && criterion == criteria[matched] && emphasisLine.MatchString(line):
-			entries = append(entries, entry{indent: -1, criterion: matched, text: strings.Trim(trimmed, "*_ \t"), label: true})
+			entries = append(entries, entry{indent: -1, criterion: matched, lines: []string{strings.Trim(trimmed, "*_ \t")}, label: true})
 			matched++
 			last = len(entries) - 1
 		case ok && criterion == criteria[matched]:
-			entries = append(entries, entry{indent: indentation(line), criterion: matched, text: criterion})
+			entries = append(entries, entry{indent: indentation(line), criterion: matched, lines: []string{criterion}})
 			matched++
 			last = len(entries) - 1
 		case ok:
 			// A bullet the extraction skipped (for example in a fence).
 			last = -1
 		default:
-			entries = append(entries, entry{indent: -1, criterion: -1, text: trimmed, label: true})
+			entries = append(entries, entry{indent: -1, criterion: -1, lines: []string{trimmed}, label: true})
 			last = len(entries) - 1
 		}
 	}
 	if matched != len(criteria) {
 		return flat
 	}
-	out := make([]contextualCriterion, len(criteria))
-	var stack []entry
+	// Each entry's lines are joined once, so wrapped text costs linear time.
+	texts := make([]string, len(entries))
 	for i, e := range entries {
-		for len(stack) > 0 && stack[len(stack)-1].indent >= e.indent {
+		texts[i] = strings.Join(e.lines, " ")
+	}
+	out := make([]contextualCriterion, len(criteria))
+	var stack []int
+	for i, e := range entries {
+		for len(stack) > 0 && entries[stack[len(stack)-1]].indent >= e.indent {
 			stack = stack[:len(stack)-1]
 		}
 		if e.criterion >= 0 {
-			parts := make([]string, 0, len(stack)+1)
+			parts := make([]string, 0, len(stack))
 			for _, a := range stack {
-				parts = append(parts, a.text)
+				parts = append(parts, texts[a])
 			}
 			hasChildren := false
 			for _, next := range entries[i+1:] {
@@ -295,10 +309,11 @@ func criteriaInContext(issue Issue) []contextualCriterion {
 					break
 				}
 			}
-			out[e.criterion] = contextualCriterion{own: criteria[e.criterion], text: strings.Join(append(parts, e.text), " "),
-				judged: !e.label && !(hasChildren && strings.HasSuffix(strings.TrimSpace(e.text), ":"))}
+			context := strings.Join(parts, " ")
+			out[e.criterion] = contextualCriterion{own: texts[i], context: context, text: strings.TrimSpace(context + " " + texts[i]),
+				judged: !e.label && !(hasChildren && strings.HasSuffix(strings.TrimSpace(texts[i]), ":"))}
 		}
-		stack = append(stack, e)
+		stack = append(stack, i)
 	}
 	return out
 }
@@ -318,42 +333,53 @@ func indentation(line string) int {
 	return width
 }
 
-// contradictionsInContext applies contradictions to the judged criteria in
-// context and reports their original positions.
+// contradictionsInContext applies the contradiction rule to the judged
+// criteria, each under its context, and reports their original positions.
 func contradictionsInContext(contextual []contextualCriterion) [][2]int {
 	if len(contextual) > maxPairwiseCriteria {
 		return nil
 	}
-	var texts []string
+	var contexts, owns []string
 	var positions []int
 	for i, c := range contextual {
 		if c.judged {
-			texts = append(texts, c.text)
+			contexts = append(contexts, c.context)
+			owns = append(owns, c.own)
 			positions = append(positions, i+1)
 		}
 	}
-	pairs := contradictions(texts)
+	pairs := contradictionsUnder(contexts, owns)
 	for k, p := range pairs {
 		pairs[k] = [2]int{positions[p[0]-1], positions[p[1]-1]}
 	}
 	return pairs
 }
 
-// contradictions returns up to maxContradictionPairs pairs of criteria that
-// are the same statement with a different outcome number, or none when the
-// issue has more than maxPairwiseCriteria criteria.
+// contradictions applies the contradiction rule to criteria that share one
+// context.
 func contradictions(criteria []string) [][2]int {
+	return contradictionsUnder(make([]string, len(criteria)), criteria)
+}
+
+// contradictionsUnder reports the pairs (1-based) that are the same
+// statement with another outcome under the same context (identical once
+// normalized). Each criterion is normalized and masked once, so the pairwise
+// pass only compares strings; it is skipped above maxPairwiseCriteria and
+// stops after maxContradictionPairs.
+func contradictionsUnder(contexts, criteria []string) [][2]int {
 	if len(criteria) > maxPairwiseCriteria {
 		return nil
 	}
-	normalized := make([]string, len(criteria))
+	type prepared struct{ context, text, masked string }
+	p := make([]prepared, len(criteria))
 	for i, c := range criteria {
-		normalized[i] = normalizeCriterion(c)
+		text := normalizeCriterion(c)
+		p[i] = prepared{context: normalizeCriterion(contexts[i]), text: text, masked: numberToken.ReplaceAllString(text, "\x00")}
 	}
 	var pairs [][2]int
-	for i := range criteria {
-		for j := i + 1; j < len(criteria); j++ {
-			if sameStatementOtherOutcome(normalized[i], normalized[j]) {
+	for i := range p {
+		for j := i + 1; j < len(p); j++ {
+			if p[i].context == p[j].context && p[i].masked == p[j].masked && sameStatementOtherOutcome(p[i].text, p[j].text) {
 				pairs = append(pairs, [2]int{i + 1, j + 1})
 				if len(pairs) == maxContradictionPairs {
 					return pairs
@@ -392,10 +418,13 @@ func canonicalNumber(n string) string {
 // once numbers are masked and differ in exactly one number that follows an
 // outcome lead.
 func sameStatementOtherOutcome(a, b string) bool {
-	if numberToken.ReplaceAllString(a, "#") != numberToken.ReplaceAllString(b, "#") {
+	if numberToken.ReplaceAllString(a, "\x00") != numberToken.ReplaceAllString(b, "\x00") {
 		return false
 	}
 	ia, ib := numberToken.FindAllStringIndex(a, -1), numberToken.FindAllStringIndex(b, -1)
+	if len(ia) != len(ib) {
+		return false
+	}
 	differing := -1
 	for k := range ia {
 		if canonicalNumber(a[ia[k][0]:ia[k][1]]) != canonicalNumber(b[ib[k][0]:ib[k][1]]) {

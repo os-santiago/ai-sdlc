@@ -176,7 +176,10 @@ RD4  No criteria in tension: two criteria that are identical once numbers
      are never judged on their own (RD2 included); RD2 reads each judged
      criterion without its context. A hard-wrapped line joins what it
      continues: consecutive lines that are not bullets form one label, and
-     an indented line right after a bullet extends that bullet's context. Otherwise:
+     an indented line right after a bullet extends that bullet (RD2 reads
+     it too). Fenced code blocks are skipped. Two criteria contradict only
+     under the same context: a number that differs in the context ("If the
+     upstream returns 404:" / "returns 500:") is another condition. Otherwise:
      criteria-contradictory (refused, needs-clarification). The pairwise
      check is skipped above 32 criteria and stops after 5 pairs, so its cost
      is bounded whatever the body holds.

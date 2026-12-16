@@ -544,6 +544,8 @@ class IssueFormTests(unittest.TestCase):
             instructions = '\n'.join(summary['issueFormInstructions'])
             self.assertIn('.github/ISSUE_TEMPLATE/ai-sdlc.yml', instructions)
             self.assertIn(str(root / '.github/ISSUE_TEMPLATE/ai-sdlc.yml'), instructions)
+            # Git runs in the target checkout, wherever the operator is.
+            self.assertIn('git -C %s add .github/ISSUE_TEMPLATE/ai-sdlc.yml && git -C %s commit' % (root, root), instructions)
             # An existing form is never replaced without --force, and the
             # refusal comes before the manifest is written again.
             output.unlink()
@@ -559,6 +561,34 @@ class IssueFormTests(unittest.TestCase):
             self.assertEqual(form.read_text(), '# edited\n')
             self.assertTrue(output.is_file())
             self.assertEqual(summary['issueForm'], str(form))
+
+    def test_no_manifest_is_published_without_its_form(self):
+        # A manifest on disk is reused by quickstart without a new review
+        # stop, so it is published only after the form is written, and a form
+        # this run created is removed when the manifest cannot be written.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(FIXTURES['maven-single'], Path(directory, 'repo'))
+            output = Path(directory, 'calc.project.json')
+            form = Path(str(output) + '.issue-form.yml')
+            with mock.patch.object(init, 'write_issue_form', side_effect=OSError('No space left on device')):
+                with self.assertRaises(OSError):
+                    init.init_manifest('example/calc', path=root, output=output)
+            self.assertFalse(output.exists())
+            self.assertFalse(Path(str(output) + '.review.md').exists())
+            with mock.patch.object(init, 'write_manifest', side_effect=OSError('No space left on device')):
+                with self.assertRaises(OSError):
+                    init.init_manifest('example/calc', path=root, output=output)
+            self.assertFalse(form.exists())
+            self.assertFalse(output.exists())
+            # An existing manifest is refused before the form is written.
+            output.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'Refusing to overwrite .*calc.project.json;'):
+                init.init_manifest('example/calc', path=root, output=output)
+            self.assertFalse(form.exists())
+            output.unlink()
+            init.init_manifest('example/calc', path=root, output=output)
+            self.assertTrue(form.is_file() and output.is_file())
 
     def test_repository_is_validated_before_any_path_is_built(self):
         for repository in ('norepo', 'a/b\nname: x', '../x/y'):

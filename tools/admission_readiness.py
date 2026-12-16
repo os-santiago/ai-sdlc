@@ -14,12 +14,14 @@ pattern runs, so both agree.
     section_items(text under the acceptance criteria heading) -> criteria for refusals
 
 criteria are strings, or (indent, text) pairs for nested bullets, or the
-(indent, text, kind, own) entries section_items returns (readiness.go
-criteriaInContext): a child is read with its ancestors' text; a line that is
-not a bullet ("For heroes:") and a bold-only bullet ("**As an admin**") are
-labels at indent -1 that give context and are never judged; a parent that
-ends with ":" and has children only introduces them. The vague rule reads
-each criterion alone; the contradiction rule reads it in context.
+(indent, text, kind) entries section_items returns (readiness.go
+criteriaInContext): a child is read with its ancestors' text as context; a
+line that is not a bullet ("For heroes:") and a bold-only bullet ("**As an
+admin**") are labels at indent -1 that give context and are never judged;
+a parent that ends with ":" and has children only introduces them;
+hard-wrapped lines join what they continue; fenced blocks are skipped. The
+vague rule reads each criterion with its own wrapped lines; two criteria
+contradict only under the same context.
 """
 from pathlib import Path
 import re
@@ -47,6 +49,11 @@ def go_constant(name, path=READINESS):
 VAGUE = go_regex('vagueCriterion')
 EMPHASIS = go_regex('emphasisLine')
 BULLET = go_regex('criterionBullet', REVIEWABILITY)
+NORMALIZED = READINESS.parents[4] / 'internal/normalizedevent/normalizedevent.go'
+_fence = re.search(r'var fenceOpen = regexp\.MustCompile\("([^"\\]*)"\)', NORMALIZED.read_text())
+if not _fence:
+    raise RuntimeError('fenceOpen not found in %s' % NORMALIZED)
+FENCE_OPEN = re.compile(_fence.group(1), re.ASCII)
 STATUS_LEAD = go_regex('statusLead')
 OUTCOME_AFTER = go_regex('outcomeAfter')
 CONCRETE = go_regex('concreteEvidence')
@@ -79,10 +86,12 @@ def _canonical(number):
 
 def same_statement_other_outcome(a, b):
     """readiness.go sameStatementOtherOutcome, on normalized criteria."""
-    if NUMBER.sub('#', a) != NUMBER.sub('#', b):
+    if NUMBER.sub('\0', a) != NUMBER.sub('\0', b):
         return False
-    differing = [(x, y) for x, y in zip(NUMBER.finditer(a), NUMBER.finditer(b))
-                 if _canonical(x.group()) != _canonical(y.group())]
+    numbers_a, numbers_b = list(NUMBER.finditer(a)), list(NUMBER.finditer(b))
+    if len(numbers_a) != len(numbers_b):
+        return False
+    differing = [(x, y) for x, y in zip(numbers_a, numbers_b) if _canonical(x.group()) != _canonical(y.group())]
     if len(differing) != 1:
         return False
     before, after = a[:differing[0][0].start()].lower(), a[differing[0][0].end():].lower()
@@ -91,14 +100,21 @@ def same_statement_other_outcome(a, b):
     return STATUS_LEAD.search(before) is not None or OUTCOME_AFTER.search(after) is None
 
 
-def contradictions(criteria):
+def contradictions(criteria, contexts=None):
+    """readiness.go contradictionsUnder: pairs (1-based) that are the same
+    statement with another outcome under the same context."""
     if len(criteria) > MAX_PAIRWISE:
         return []
-    normalized = [normalize(c) for c in criteria]
+    contexts = contexts or [''] * len(criteria)
+    prepared = []
+    for context, criterion in zip(contexts, criteria):
+        text = normalize(criterion)
+        prepared.append((normalize(context), text, NUMBER.sub('\0', text)))
     pairs = []
-    for i, a in enumerate(normalized):
-        for j in range(i + 1, len(normalized)):
-            if same_statement_other_outcome(a, normalized[j]):
+    for i, (context, text, masked) in enumerate(prepared):
+        for j in range(i + 1, len(prepared)):
+            other = prepared[j]
+            if context == other[0] and masked == other[2] and same_statement_other_outcome(text, other[1]):
                 pairs.append((i + 1, j + 1))
                 if len(pairs) == MAX_PAIRS:
                     return pairs
@@ -117,30 +133,49 @@ def indentation(line):
     return width
 
 
+def fenced_lines(text):
+    """normalizedevent.FencedLines: per line, a fence delimiter or inside one."""
+    fenced, opening = [], ''
+    for line in text.split('\n'):
+        line = line.rstrip('\r')
+        match = FENCE_OPEN.match(line)
+        if not opening and match and not (match.group(1)[0] == '`' and '`' in match.group(2)):
+            opening = match.group(1)
+            fenced.append(True)
+        elif opening:
+            fenced.append(True)
+            if match and match.group(1)[0] == opening[0] and len(match.group(1)) >= len(opening) \
+                    and not match.group(2).strip():
+                opening = ''
+        else:
+            fenced.append(False)
+    return fenced
+
+
 def section_items(section):
-    """(indent, text, kind, own) for each entry under the acceptance criteria
+    """(indent, text, kind) for each entry under the acceptance criteria
     heading; kind is 'criterion', 'emphasis' (a bold-only bullet: a criterion
     to admission, but a label here) or 'label' (not a bullet). A hard-wrapped
-    line joins the entry above it in text, never in own: one more line of a
-    label, or an indented line right after a bullet."""
+    line joins the entry above it: one more line of a label, or an indented
+    line right after a bullet. A fenced block is skipped."""
     items, last = [], None
-    for line in section.split('\n'):
+    lines = section.split('\n')
+    for line, fenced in zip(lines, fenced_lines(section)):
         line = line.rstrip('\r')
         match = BULLET.match(line)
-        if not line.strip():
+        if fenced or not line.strip():
             last = None
         elif not match and last is not None and (items[last][2] != 'criterion' or indentation(line) > items[last][0]):
-            indent, text, kind, own = items[last]
-            items[last] = (indent, text + ' ' + line.strip(), kind, own)
+            indent, text, kind = items[last]
+            items[last] = (indent, text + ' ' + line.strip(), kind)
         elif match and EMPHASIS.match(line):
-            text = line.strip().strip('*_ \t')
-            items.append((-1, text, 'emphasis', text))
+            items.append((-1, line.strip().strip('*_ \t'), 'emphasis'))
             last = len(items) - 1
         elif match:
-            items.append((indentation(line), match.group(2), 'criterion', match.group(2)))
+            items.append((indentation(line), match.group(2), 'criterion'))
             last = len(items) - 1
         else:
-            items.append((-1, line.strip(), 'label', line.strip()))
+            items.append((-1, line.strip(), 'label'))
             last = len(items) - 1
     return items
 
@@ -148,43 +183,46 @@ def section_items(section):
 def _entries(criteria):
     for c in criteria:
         if isinstance(c, str):
-            yield 0, c, 'criterion', c
+            yield 0, c, 'criterion'
         elif len(c) == 2:
-            yield c[0], c[1], 'criterion', c[1]
-        elif len(c) == 3:
-            yield c + (c[1],)
+            yield c[0], c[1], 'criterion'
         else:
             yield c
 
 
-def in_context(criteria):
-    """[(own text, text in context, judged)] for each criterion."""
+def _contextual(criteria):
+    """[(own, context, judged)] for each criterion (readiness.go criteriaInContext)."""
     entries = list(_entries(criteria))
     if sum(1 for e in entries if e[2] != 'label') > MAX_PAIRWISE:
-        return [(own, own, True) for _, _, kind, own in entries if kind != 'label']
+        return [(text, '', True) for _, text, kind in entries if kind != 'label']
     out, stack = [], []
-    for i, (indent, text, kind, own) in enumerate(entries):
+    for i, (indent, text, kind) in enumerate(entries):
         while stack and stack[-1][0] >= indent:
             stack.pop()
         if kind != 'label':
             following = next((e for e in entries[i + 1:] if e[2] != 'label'), None)
             children = following is not None and following[0] > indent
             judged = kind == 'criterion' and not (children and text.strip().endswith(':'))
-            out.append((own, ' '.join([t for _, t in stack] + [text]), judged))
+            out.append((text, ' '.join(t for _, t in stack), judged))
         stack.append((indent, text))
     return out
+
+
+def in_context(criteria):
+    """[(own text, text in context, judged)] for each criterion."""
+    return [(own, (context + ' ' + own).strip(), judged) for own, context, judged in _contextual(criteria)]
 
 
 def refusals(criteria):
     """The readiness codes that refuse these criteria (none for no criteria:
     acceptance-criteria-missing covers that)."""
-    contextual = in_context(criteria)
+    contextual = _contextual(criteria)
     if not contextual:
         return []
-    judged = [(own, text) for own, text, keep in contextual if keep]
+    judged = [(own, context) for own, context, keep in contextual if keep]
     codes = []
     if judged and all(vague(own) for own, _ in judged):
         codes.append('criteria-not-observable')
-    if len(contextual) <= MAX_PAIRWISE and contradictions([text for _, text in judged]):
+    if len(contextual) <= MAX_PAIRWISE and contradictions([own for own, _ in judged], [c for _, c in judged]):
         codes.append('criteria-contradictory')
     return codes

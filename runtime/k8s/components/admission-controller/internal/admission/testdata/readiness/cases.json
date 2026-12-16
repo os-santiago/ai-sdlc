@@ -218,6 +218,18 @@
   {
    "contradictory": false,
    "body": "## Acceptance criteria\n\n- `GET /api/heroes` returns `403` for a request\n  from a villain account\n- `GET /api/heroes` returns `200` for a request\n  from a hero account\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- If the upstream returns 404:\n  - `GET /x` returns 200\n- If the upstream returns 500:\n  - `GET /x` returns 200\n"
+  },
+  {
+   "contradictory": true,
+   "body": "## Acceptance criteria\n\n- If the upstream returns 404:\n  - `GET /x` returns 200\n  - `GET /x` returns 502\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\nFor heroes:\n\n```text\nexample\n```\n\n- `GET /x` returns `200`\n\nFor villains:\n\n```text\nexample\n```\n\n- `GET /x` returns `404`\n"
   }
  ]
 }

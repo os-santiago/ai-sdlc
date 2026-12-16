@@ -226,16 +226,42 @@ func TestNestedCriteriaKeepTheirCondition(t *testing.T) {
 		t.Fatalf("%#v", got)
 	}
 	// Hard-wrapped lines join the label or bullet they continue, in text only.
-	body = "## Acceptance criteria\n\nFor a villain, on the public\nheroes endpoint:\n- It works\n  correctly\n"
+	body = "## Acceptance criteria\n\nFor a villain, on the public\nheroes endpoint:\n- It works correctly\n  and returns `400` for an empty `name`.\n"
 	issue = Issue{Title: "fix(x): y", Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
-	if got := criteriaInContext(issue); len(got) != 1 || got[0].own != "It works" ||
-		got[0].text != "For a villain, on the public heroes endpoint: It works correctly" {
+	if got := criteriaInContext(issue); len(got) != 1 || got[0].own != "It works correctly and returns `400` for an empty `name`." ||
+		got[0].context != "For a villain, on the public heroes endpoint:" || got[0].text != got[0].context+" "+got[0].own ||
+		slices.ContainsFunc(ReadinessFindings(issue, Policy{}), func(f ReadinessFinding) bool { return f.Blocking }) {
 		t.Fatalf("%#v", got)
 	}
 }
 
 // Audit B1: an author controls the criteria count (a 128 KiB body holds
 // thousands of bullets); readiness stays linear and small for 10,000.
+// Review (#1345): numbers counted differently once masked never panic, and
+// a literal "#" is not a masked number.
+func TestContradictionNeedsTheSameNumbers(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"The endpoint returns 1#2", "The endpoint returns 3##"},
+		{"The endpoint returns 3##", "The endpoint returns 1#2"},
+		{"The endpoint returns #1", "The endpoint returns 2#"},
+	} {
+		if got := contradictions(pair[:]); len(got) != 0 {
+			t.Errorf("%q: %v", pair, got)
+		}
+	}
+}
+
+// Review (#1345): a wrapped label of many lines is joined once.
+func TestReadinessIsLinearInWrappedLines(t *testing.T) {
+	body := "## Acceptance criteria\n\nFor heroes:\n" + strings.Repeat("x\n", 200000) + "- `GET /x` returns `200`\n"
+	issue := Issue{Title: "fix(x): y", Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	start := time.Now()
+	got := criteriaInContext(issue)
+	if len(got) != 1 || len(got[0].context) != len("For heroes:")+2*200000 || time.Since(start) > 2*time.Second {
+		t.Fatalf("%d criteria, context %d bytes, %v", len(got), len(got[0].context), time.Since(start))
+	}
+}
+
 func TestReadinessIsBoundedForHugeCriteriaLists(t *testing.T) {
 	criteria := make([]string, 10000)
 	for i := range criteria {

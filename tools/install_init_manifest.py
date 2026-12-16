@@ -2211,9 +2211,11 @@ def issue_form_instructions(repository, form, checkout_path=None):
     lines = ['Issue form: ' + str(form) + ' is a GitHub issue form for ' + repository + '. Review it, then commit it to '
              'that repository as ' + ISSUE_FORM_TARGET + ' (nothing was written to the repository):']
     destination = (str(Path(checkout_path) / ISSUE_FORM_TARGET) if checkout_path else ISSUE_FORM_TARGET)
+    # Git runs in the target checkout, wherever the command is run from.
+    git = 'git -C ' + shlex.quote(str(checkout_path)) if checkout_path else 'git'
     lines += ['  mkdir -p ' + shlex.quote(str(Path(destination).parent)),
               '  cp ' + shlex.quote(str(form)) + ' ' + shlex.quote(destination),
-              '  git add ' + shlex.quote(ISSUE_FORM_TARGET) + ' && git commit -m "Add the ai-sdlc issue form"',
+              '  ' + git + ' add ' + shlex.quote(ISSUE_FORM_TARGET) + ' && ' + git + ' commit -m "Add the ai-sdlc issue form"',
               'Its fields render as the headings admission reads, including "### ' + ISSUE_FORM_CRITERIA + '"; '
               'see docs/bring-your-own-repository.md#issue-form.']
     return lines
@@ -2277,13 +2279,27 @@ def init_manifest(repository, path=None, output=None, force=False, ecosystem=Non
     with checkout(repository, path) as root:
         manifest, notes = propose_manifest(repository, root, ecosystem=ecosystem, modules=modules, check=check)
         found = inspect_repository(root)['modules'] if form_path is not None and not keep_form else {}
-    manifest_path, review = write_manifest(output, manifest, notes, force=force)
+    # The form is written before the manifest is published: a manifest on
+    # disk (which quickstart reuses without a new review stop) always has its
+    # form beside it. A form this run created is removed if the manifest
+    # cannot be written, so a retry starts clean.
+    created_form = False
+    if form_path is not None and not keep_form:
+        for target in (output, output.with_name(output.name + '.review.md')):
+            _check_target(target, force)
+        detected = modules or [m for ecosystem_modules in found.values() for m in ecosystem_modules]
+        existed = form_path.exists()
+        write_issue_form(form_path, issue_form(manifest['repository'], detected), force=force)
+        created_form = not existed
+    try:
+        manifest_path, review = write_manifest(output, manifest, notes, force=force)
+    except BaseException:
+        if created_form:
+            form_path.unlink(missing_ok=True)
+        raise
     summary = {'manifest': str(manifest_path), 'review': str(review), 'notes': notes, 'document': manifest,
                'issueForm': None, 'issueFormInstructions': []}
     if form_path is not None:
-        if not keep_form:
-            detected = modules or [m for ecosystem_modules in found.values() for m in ecosystem_modules]
-            write_issue_form(form_path, issue_form(manifest['repository'], detected), force=force)
         summary['issueForm'] = str(form_path)
         summary['issueFormInstructions'] = issue_form_instructions(manifest['repository'], form_path, path)
     return summary

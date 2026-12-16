@@ -42,9 +42,21 @@ class ReadinessMirrorTests(unittest.TestCase):
             ('Heroes are sorted by name.', 'For heroes: Heroes are sorted by name.', True)])
         # Hard-wrapped lines join the label or bullet they continue, in
         # context only (#1345 fourth audit).
-        items = readiness.section_items('For a villain, on the public\nheroes endpoint:\n- It works\n  correctly\n')
+        items = readiness.section_items('For a villain, on the public\nheroes endpoint:\n- It works correctly\n'
+                                        '  and returns `400` for an empty `name`.\n')
         self.assertEqual(readiness.in_context(items), [
-            ('It works', 'For a villain, on the public heroes endpoint: It works correctly', True)])
+            ('It works correctly and returns `400` for an empty `name`.',
+             'For a villain, on the public heroes endpoint: It works correctly and returns `400` for an empty `name`.',
+             True)])
+        self.assertEqual(readiness.refusals(items), [])
+        self.assertEqual(readiness.refusals(readiness.section_items('- It works correctly\n')), ['criteria-not-observable'])
+
+    def test_contradiction_needs_the_same_numbers(self):
+        # readiness_test.go TestContradictionNeedsTheSameNumbers.
+        for pair in (['The endpoint returns 1#2', 'The endpoint returns 3##'],
+                     ['The endpoint returns 3##', 'The endpoint returns 1#2'],
+                     ['The endpoint returns #1', 'The endpoint returns 2#']):
+            self.assertEqual(readiness.contradictions(pair), [], pair)
 
     def test_bounds_match_go(self):
         many = ['`GET /x` returns `%d`.' % (200 + i) for i in range(readiness.MAX_PAIRWISE)]
