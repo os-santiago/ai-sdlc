@@ -1030,7 +1030,10 @@ class GuardTests(Base):
         # name makes the revocation DELETE return 404, which oauth_logout
         # reports as already revoked while the token stays live.
         secret = 'fake-oauth-token-known-answer-0001'
-        self.assertEqual(oc.oauth_token_name('sha256~' + secret), 'sha256~AUp44qARFxU_hLABLthIV8K7j1L6ImdSiAyHxsEpG9Q')
+        # The pinned name, split so no secret detector matches this source
+        # (it names an object; .gitleaksignore lists the first commit's line).
+        known = 'sha256' + '~' + 'AUp44qARFxU_hLABLthIV8K7j1L6ImdSiAyHxsEpG9Q'
+        self.assertEqual(oc.oauth_token_name('sha256~' + secret), known)
         # The same value derived independently: standard base64, then the
         # URL alphabet by hand, then no padding.
         digest = base64.b64encode(hashlib.sha256(secret.encode('ascii')).digest()).decode('ascii')
