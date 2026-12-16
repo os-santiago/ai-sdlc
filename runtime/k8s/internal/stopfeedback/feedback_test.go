@@ -93,6 +93,9 @@ type fakeJournal struct {
 	finished   map[string]int64
 	sweepError error
 	recordErr  error
+	liveErr    error
+	releaseErr error
+	released   []store.StopFeedback
 }
 
 func (j *fakeJournal) StopFeedbackCandidates(context.Context, string) ([]store.StopCandidate, error) {
@@ -118,7 +121,18 @@ func (j *fakeJournal) BeginStopFeedback(context.Context, string) (store.StopFeed
 	return f, true, nil
 }
 func (j *fakeJournal) StopFeedbackLive(context.Context, store.StopFeedback) (bool, error) {
+	if j.liveErr != nil {
+		return false, j.liveErr
+	}
 	return j.live, nil
+}
+func (j *fakeJournal) ReleaseStopFeedback(_ context.Context, f store.StopFeedback) error {
+	if j.releaseErr != nil {
+		return j.releaseErr
+	}
+	j.released = append(j.released, f)
+	j.pending = append(j.pending, f)
+	return nil
 }
 func (j *fakeJournal) FinishStopFeedback(_ context.Context, _ store.StopFeedback, state string, id int64) error {
 	if j.finished == nil {
@@ -217,5 +231,32 @@ func TestSenderFenceRechecksTheOption(t *testing.T) {
 	outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: enabled}.Step(context.Background())
 	if err != nil || outcome != "superseded" || writer.calls != 0 || calls != 2 {
 		t.Fatal(outcome, err, writer.calls, calls)
+	}
+}
+
+// A write fence whose currency read fails blocks the send without
+// superseding the row: it returns to pending and the step fails, so the
+// loop counts it; the next step sends it once (#1328 review).
+func TestSenderFenceReadFailureRetriesInsteadOfSuperseding(t *testing.T) {
+	on := func() bool { return true }
+	journal := &fakeJournal{candidates: []store.StopCandidate{noChange()}, live: true, liveErr: errors.New("connection reset")}
+	writer := &fakeCommenter{id: 7}
+	outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}.Step(context.Background())
+	if err == nil || outcome != "" || writer.calls != 0 || len(journal.finished) != 0 || len(journal.released) != 1 {
+		t.Fatal(outcome, err, writer.calls, journal.finished, journal.released)
+	}
+	journal.liveErr, journal.candidates = nil, nil
+	outcome, err = Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}.Step(context.Background())
+	if err != nil || outcome != "sent" || writer.calls != 1 || journal.finished["sent"] != 7 {
+		t.Fatal("retry", outcome, err, writer.calls, journal.finished)
+	}
+	if outcome, err = (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
+		t.Fatal("sent twice", outcome, err, writer.calls)
+	}
+	// A failed release still fails the step, never supersedes, never sends.
+	journal = &fakeJournal{candidates: []store.StopCandidate{noChange()}, liveErr: errors.New("x"), releaseErr: errors.New("y")}
+	writer = &fakeCommenter{id: 8}
+	if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err == nil || outcome != "" || writer.calls != 0 || len(journal.finished) != 0 {
+		t.Fatal("failed release", outcome, err, writer.calls, journal.finished)
 	}
 }

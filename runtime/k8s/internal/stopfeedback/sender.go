@@ -16,6 +16,7 @@ type Journal interface {
 	SweepStopFeedback(context.Context, string) (int64, error)
 	BeginStopFeedback(context.Context, string) (store.StopFeedback, bool, error)
 	StopFeedbackLive(context.Context, store.StopFeedback) (bool, error)
+	ReleaseStopFeedback(context.Context, store.StopFeedback) error
 	FinishStopFeedback(context.Context, store.StopFeedback, string, int64) error
 }
 
@@ -36,7 +37,9 @@ var errStale = errors.New("stop feedback no longer current")
 
 // Step sweeps the journal, records the terminal stops found since the last
 // step, then sends the oldest current pending comment, if any. It returns a
-// bounded outcome: disabled, idle, sent, uncertain or superseded. The row
+// bounded outcome: disabled, idle, sent, uncertain or superseded, or an
+// error (a journal failure, including a write fence whose currency read
+// failed: that row returns to pending, unsent). The row
 // reaches intent before the forge call, and an intent is never sent again,
 // so a comment is posted at most once per issue and work item.
 func (s Sender) Step(ctx context.Context) (string, error) {
@@ -74,12 +77,19 @@ func (s Sender) Step(ctx context.Context) (string, error) {
 		// Never sent: the journal's stop no longer renders.
 		return "superseded", s.Journal.FinishStopFeedback(ctx, row, "superseded", 0)
 	}
+	// The fence blocks the send both when the stop is no longer current and
+	// when its currency could not be read; only the first is superseded.
+	var fenceErr error
 	fence := func(ctx context.Context) error {
 		if !s.Enabled() {
 			return errStale
 		}
 		live, err := s.Journal.StopFeedbackLive(ctx, row)
-		if err != nil || !live {
+		if err != nil {
+			fenceErr = err
+			return err
+		}
+		if !live {
 			return errStale
 		}
 		return nil
@@ -88,6 +98,11 @@ func (s Sender) Step(ctx context.Context) (string, error) {
 	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFinish()
 	switch {
+	case fenceErr != nil && errors.Is(err, admissionfeedback.ErrNotSent):
+		// Not sent and not shown stale: retry next step. A failed release
+		// leaves the intent to age to uncertain. Either way the step fails,
+		// so the loop counts it.
+		return "", errors.Join(fenceErr, s.Journal.ReleaseStopFeedback(finish, row))
 	case errors.Is(err, admissionfeedback.ErrNotSent):
 		return "superseded", s.Journal.FinishStopFeedback(finish, row, "superseded", 0)
 	case err != nil:

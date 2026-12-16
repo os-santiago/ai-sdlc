@@ -111,13 +111,16 @@ func (f StopFeedback) valid() bool {
 // has no newer attempt and no publication (a published lane, and with it
 // every external review repair child, ends at review, publication or merge,
 // never here: its pull request may still be open); and no other work item of the issue was planned or
-// started a generation after the stop (a relabeled issue's new lane). An
+// started a generation after the stop (a relabeled issue's new lane); and
+// the stop itself is younger than StopFeedbackHistory, so a row recorded
+// just inside the window is never begun, fenced or kept pending past it. An
 // earlier lane of the issue does not count: most stops leave their work item
 // running, so its status says nothing. A revision payload that
 // is not a JSON object (never written by the intake) counts as not eligible
 // instead of failing the statement. Its placeholders are
 // substituted by stopFeedbackCurrent and stopFeedbackCandidateQuery.
-const stopFeedbackLaneCurrent = `EXISTS(SELECT 1 FROM intake_heads h JOIN intake_revisions v ON v.repository=h.repository AND v.issue_number=h.issue_number AND v.generation=h.generation
+var stopFeedbackLaneCurrent = `$s>clock_timestamp()-interval '` + strconv.FormatInt(stopSeconds(StopFeedbackHistory), 10) + ` seconds'
+ AND EXISTS(SELECT 1 FROM intake_heads h JOIN intake_revisions v ON v.repository=h.repository AND v.issue_number=h.issue_number AND v.generation=h.generation
   JOIN planning_heads ph ON ph.repository=h.repository AND ph.issue_number=h.issue_number
   WHERE h.repository=$r AND h.issue_number=$i AND h.generation=$g AND ph.generation>=h.generation
    AND CASE WHEN convert_from(v.payload,'UTF8') ~ '^\s*\{' THEN convert_from(v.payload,'UTF8')::jsonb->>'eligible'='true' ELSE false END)
@@ -359,6 +362,30 @@ func (db *DB) StopFeedbackLive(ctx context.Context, f StopFeedback) (bool, error
 		return false, ErrStopFeedback
 	}
 	return live, nil
+}
+
+// ReleaseStopFeedback returns an intent to pending when its write fence could
+// not be evaluated (a journal read failed), so no forge call happened: the
+// next step retries it under the same fence, and an intent that is never
+// released still ages to uncertain, never to a second send.
+func (db *DB) ReleaseStopFeedback(ctx context.Context, f StopFeedback) error {
+	if !f.valid() {
+		return ErrStopFeedback
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrStopFeedback
+	}
+	result, err := db.Pool.ExecContext(ctx, `UPDATE stop_feedback SET state='pending',started_at=NULL
+ WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3 AND state='intent'`, f.Repository, f.IssueNumber, f.WorkItem)
+	if err != nil {
+		return ErrStopFeedback
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrStopFeedback
+	}
+	return nil
 }
 
 // FinishStopFeedback records a send's outcome exactly once from intent:

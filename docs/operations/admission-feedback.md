@@ -339,10 +339,12 @@ stops again gets its own comment, up to 5 stop comments per issue
 the bound is left out of the scan, so it never takes the place of another
 issue's stop in a step's batch of 16. A pending row is
 superseded, and never sent, when the stop is no longer current (above: for
-example the issue was edited or relabeled, or a newer attempt started) or it
-waited longer than 24 hours; the write fence re-checks currency and the
-option immediately before the forge call. An intent older than 10 minutes
-becomes `uncertain`.
+example the issue was edited or relabeled, or a newer attempt started), the
+stop itself is older than 24 hours, or the row waited longer than 24 hours.
+The write fence re-checks currency and the option immediately before the
+forge call; if it cannot read currency, the send is blocked and the row goes
+back to `pending` instead of being superseded. An intent older than 10
+minutes becomes `uncertain`.
 
 **Grants.** With the option enabled, role provisioning also grants the
 release manager `SELECT`, `INSERT` of the row's key, attempt, intake
@@ -374,12 +376,24 @@ SELECT issue_number, decision, codes, state, comment_id, created_at
 FROM admission_feedback ORDER BY created_at DESC LIMIT 20;
 ```
 
-Stop feedback logs `stop feedback: sent`, `uncertain` or `superseded`, and
-`stop feedback stopped safely` (metric
-`ai_sdlc_stops_total{loop="stop-feedback"}`) when the journal or the send
-failed:
+Stop feedback logs `stop feedback: sent`, `uncertain` or `superseded` for
+each step that did something. It logs `stop feedback stopped safely` and
+increments `ai_sdlc_stops_total{loop="stop-feedback",stage="unclassified"}`
+only when the **journal** failed: the sweep, candidate read, record, begin,
+release or finish, or the write fence's currency read (that send is blocked
+and its row returns to `pending`, to be retried on the next step).
+
+A **forge** failure is different: the comment may or may not have been
+posted, so the row is recorded `uncertain` and never retried. The step logs
+`stop feedback: uncertain`, writes no "stopped safely" line and does **not**
+increment the counter. To find these sends, search the release manager log
+for `stop feedback: uncertain`, or query the journal (an intent that never
+finished also becomes `uncertain` after 10 minutes):
 
 ```sql
 SELECT issue_number, work_item_uuid, attempt, stop, state, comment_id, created_at
 FROM stop_feedback ORDER BY created_at DESC LIMIT 20;
+
+SELECT issue_number, work_item_uuid, stop, started_at, finished_at
+FROM stop_feedback WHERE state = 'uncertain' ORDER BY finished_at DESC;
 ```

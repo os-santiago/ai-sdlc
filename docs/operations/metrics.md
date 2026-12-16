@@ -133,7 +133,8 @@ line names:
   (see [admission feedback](admission-feedback.md)).
 - release manager `stop-feedback`, only when admission feedback is enabled:
   `unclassified` (the stop feedback journal's sweep, candidate read, record,
-  begin or finish failed). As for admission feedback, an unknown forge
+  begin, release or finish failed, or the write fence could not read the
+  stop's currency: that send is blocked and its row returns to pending). As for admission feedback, an unknown forge
   outcome is journaled `uncertain` and logged `stop feedback: uncertain`,
   not counted here (see
   [stop feedback](admission-feedback.md#stop-feedback)).

@@ -334,6 +334,58 @@ func TestStopFeedbackJournalSendsOnceAndSupersedes(t *testing.T) {
 		t.Fatal("superseded stop reported again")
 	}
 
+	// A stop that outlived StopFeedbackHistory while pending is never begun
+	// and is swept; an intent whose stop outlived it is no longer live.
+	f.issue(25, 1, true)
+	aged := f.workItem(25, "running")
+	f.execution(aged, 1, "uncertain", 1, 10)
+	ac, ok := candidateFor(f.candidates(), aged)
+	if !ok {
+		t.Fatal("candidate missing")
+	}
+	if recorded, err := f.sender.RecordStopFeedback(ctx, asFeedback(ac, "generation-stopped")); err != nil || !recorded {
+		t.Fatal(recorded, err)
+	}
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET stopped_at=%s WHERE work_item_uuid='%s'`, minutesAgo(24*60+1), aged))
+	if _, begun, err := f.sender.BeginStopFeedback(ctx, f.repository); err != nil || begun {
+		t.Fatal("a pending stop older than the history was begun", begun, err)
+	}
+	if n, err := f.sender.SweepStopFeedback(ctx, f.repository); err != nil || n != 1 || f.stopState(25, aged) != "superseded" {
+		t.Fatal("aged sweep", n, err, f.stopState(25, aged))
+	}
+	f.issue(26, 1, true)
+	agedIntent := f.workItem(26, "running")
+	f.execution(agedIntent, 1, "uncertain", 1, 10)
+	aic, ok := candidateFor(f.candidates(), agedIntent)
+	if !ok {
+		t.Fatal("candidate missing")
+	}
+	if recorded, err := f.sender.RecordStopFeedback(ctx, asFeedback(aic, "generation-stopped")); err != nil || !recorded {
+		t.Fatal(recorded, err)
+	}
+	agedRow, ok, err := f.sender.BeginStopFeedback(ctx, f.repository)
+	if err != nil || !ok || agedRow.WorkItem != agedIntent {
+		t.Fatal("begin", agedRow, ok, err)
+	}
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET stopped_at=%s WHERE work_item_uuid='%s'`, minutesAgo(24*60+1), agedIntent))
+	if live, err := f.sender.StopFeedbackLive(ctx, agedRow); err != nil || live {
+		t.Fatal("an intent whose stop outlived the history stayed live", live, err)
+	}
+	// A released intent is pending again and can be begun once more.
+	f.seed(fmt.Sprintf(`UPDATE stop_feedback SET stopped_at=%s WHERE work_item_uuid='%s'`, minutesAgo(10), agedIntent))
+	if err := f.sender.ReleaseStopFeedback(ctx, agedRow); err != nil || f.stopState(26, agedIntent) != "pending" {
+		t.Fatal("release", err, f.stopState(26, agedIntent))
+	}
+	if err := f.sender.ReleaseStopFeedback(ctx, agedRow); err == nil {
+		t.Fatal("released a row that is not an intent")
+	}
+	if again, ok, err := f.sender.BeginStopFeedback(ctx, f.repository); err != nil || !ok || again.WorkItem != agedIntent {
+		t.Fatal("begin after release", again, ok, err)
+	}
+	if err := f.sender.FinishStopFeedback(ctx, agedRow, "superseded", 0); err != nil {
+		t.Fatal(err)
+	}
+
 	// The fence of an intent closes once the issue moves on.
 	f.issue(24, 1, true)
 	fenced := f.workItem(24, "running")
