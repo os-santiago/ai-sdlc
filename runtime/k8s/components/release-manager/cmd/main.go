@@ -29,6 +29,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publication"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/publicationrecovery"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/readinessfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/releaseflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/releasing"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
@@ -363,6 +364,16 @@ func main() {
 				log.Print("stop feedback stopped safely")
 			} else if outcome != "idle" {
 				log.Print("stop feedback: " + outcome)
+			}
+			// Readiness feedback (#1339), under the same option and writer:
+			// one fixed-template comment per readiness hold with a
+			// definitive cause.
+			outcome, e = readinessfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled}.Step(ctx)
+			if e != nil {
+				metrics.Stop("release-manager", "readiness-feedback", metrics.Unclassified)
+				log.Print("readiness feedback stopped safely")
+			} else if outcome != "idle" {
+				log.Print("readiness feedback: " + outcome)
 			}
 		})
 		defer stopFeedback()

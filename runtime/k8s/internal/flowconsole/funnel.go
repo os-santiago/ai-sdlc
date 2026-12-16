@@ -79,7 +79,13 @@ const (
 	StopPublicationRefused  = "publication-refused"
 	StopMergeRefused        = "merge-refused"
 	StopQuarantined         = "quarantined"
-	StopOther               = "other"
+	// StopRepositoryNotReady is an issue the intake holds because the
+	// repository is not ready at its base revision (issue #1339): early,
+	// before admission. A flow still held is counted as held, not stopped
+	// (FactoryFunnel.Held); the class also names an intake stop whose cause
+	// is repository-not-ready (a battery row that ended held).
+	StopRepositoryNotReady = "repository-not-ready"
+	StopOther              = "other"
 )
 
 // FunnelClass is one stop class: its phase (early, late or either) and
@@ -106,6 +112,7 @@ var FunnelClasses = []FunnelClass{
 	{StopPublicationRefused, PhaseLate, false},
 	{StopMergeRefused, PhaseLate, false},
 	{StopQuarantined, PhaseEither, false},
+	{StopRepositoryNotReady, PhaseEarly, false},
 	{StopOther, PhaseEither, false},
 }
 
@@ -167,6 +174,10 @@ func funnelClassOf(category, station, cause, noChange string, generationStarted 
 	case contains(FunnelSatisfiedCauses, cause) && contains(FunnelSatisfiedStations, station):
 		return StopAlreadySatisfied, phase
 	}
+	switch {
+	case station == "intake" && cause == StopRepositoryNotReady:
+		return StopRepositoryNotReady, phase
+	}
 	switch station {
 	case "intake", "admission":
 		return StopAdmissionRefused, phase
@@ -221,13 +232,17 @@ func contains(list []string, value string) bool {
 // from dispatch to the event that decided it.
 type FactoryFlowFunnel struct {
 	Dispatched time.Time `json:"dispatched"`
-	Reached    string    `json:"reached,omitempty"`
-	Probed     bool      `json:"probed,omitempty"`
-	Class      string    `json:"class,omitempty"`
-	Phase      string    `json:"phase,omitempty"`
-	Resolved   bool      `json:"resolved,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	CostMs     *int64    `json:"costMs,omitempty"`
+	// Held is set on a flow in progress that the intake holds because the
+	// repository is not ready (Class repository-not-ready, Phase early,
+	// Detail the hold's cause): a hold, not a stop.
+	Held     bool   `json:"held,omitempty"`
+	Reached  string `json:"reached,omitempty"`
+	Probed   bool   `json:"probed,omitempty"`
+	Class    string `json:"class,omitempty"`
+	Phase    string `json:"phase,omitempty"`
+	Resolved bool   `json:"resolved,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	CostMs   *int64 `json:"costMs,omitempty"`
 }
 
 // funnelCycle is the flow's current dispatch up to the event that decided
@@ -381,6 +396,9 @@ func flowFunnel(f FactoryFlow, lane []flowevent.Event) FactoryFlowFunnel {
 		}
 	}
 	if f.Outcome == OutcomeInProgress {
+		if cause, ok := readinessHeld(cycle); ok {
+			out.Held, out.Class, out.Phase, out.Detail = true, StopRepositoryNotReady, PhaseEarly, cause
+		}
 		return out
 	}
 	cost := ms(f.Decided.Time.Sub(out.Dispatched))
@@ -404,6 +422,20 @@ func flowFunnel(f FactoryFlow, lane []flowevent.Event) FactoryFlowFunnel {
 	return out
 }
 
+// readinessHeld reports a cycle whose newest event is an active readiness
+// hold at intake (step held, waiting, diagnostic repository-not-ready) and
+// the hold's cause (its reason attribute, "" when unknown).
+func readinessHeld(cycle []flowevent.Event) (string, bool) {
+	if len(cycle) == 0 {
+		return "", false
+	}
+	e := cycle[len(cycle)-1]
+	if !intakeHold(e) || e.Kind != flowevent.KindWaiting || e.Diagnostic != StopRepositoryNotReady {
+		return "", false
+	}
+	return e.Attributes["reason"], true
+}
+
 // FactoryFunnel is the funnel over a set of flows: the flows dispatched in
 // the window and how they ended. Rate = (Delivered + AlreadySatisfied) /
 // Dispatched and DecidedRate the same over Decided (Dispatched minus
@@ -412,22 +444,27 @@ func flowFunnel(f FactoryFlow, lane []flowevent.Event) FactoryFlowFunnel {
 // zero. Stages count the flows that reached each stage; Stops lists every
 // class of FunnelClasses, in order, also when its count is zero.
 type FactoryFunnel struct {
-	Repository       string              `json:"repository,omitempty"`
-	Dispatched       int                 `json:"dispatched"`
-	Delivered        int                 `json:"delivered"`
-	AlreadySatisfied int                 `json:"alreadySatisfied"`
-	Stopped          int                 `json:"stopped"`
-	InProgress       int                 `json:"inProgress"`
-	Decided          int                 `json:"decided"`
-	Rate             *float64            `json:"rate"`
-	DecidedRate      *float64            `json:"decidedRate"`
-	EarlyStops       int                 `json:"earlyStops"`
-	LateStops        int                 `json:"lateStops"`
-	EarlyShare       *float64            `json:"earlyShare"`
-	EarlyCostMs      int64               `json:"earlyCostMs"`
-	LateCostMs       int64               `json:"lateCostMs"`
-	Stages           []FunnelStageCount  `json:"stages"`
-	Stops            []FunnelStopSummary `json:"stops"`
+	Repository       string `json:"repository,omitempty"`
+	Dispatched       int    `json:"dispatched"`
+	Delivered        int    `json:"delivered"`
+	AlreadySatisfied int    `json:"alreadySatisfied"`
+	Stopped          int    `json:"stopped"`
+	InProgress       int    `json:"inProgress"`
+	// Held counts the flows in progress that the intake holds because the
+	// repository is not ready (issue #1339); they are part of InProgress
+	// and of the repository-not-ready class's count (early), never of the
+	// stops.
+	Held        int                 `json:"held"`
+	Decided     int                 `json:"decided"`
+	Rate        *float64            `json:"rate"`
+	DecidedRate *float64            `json:"decidedRate"`
+	EarlyStops  int                 `json:"earlyStops"`
+	LateStops   int                 `json:"lateStops"`
+	EarlyShare  *float64            `json:"earlyShare"`
+	EarlyCostMs int64               `json:"earlyCostMs"`
+	LateCostMs  int64               `json:"lateCostMs"`
+	Stages      []FunnelStageCount  `json:"stages"`
+	Stops       []FunnelStopSummary `json:"stops"`
 }
 
 // FunnelStageCount is how many flows reached one stage.
@@ -528,6 +565,15 @@ func funnelOf(repository string, flows []FactoryFlow) FactoryFunnel {
 		switch f.Outcome {
 		case OutcomeInProgress:
 			out.InProgress++
+			if i, ok := classIndex[v.Class]; ok && v.Held {
+				out.Held++
+				out.Stops[i].Count++
+				out.Stops[i].Early++
+				if causes[i] == nil {
+					causes[i] = map[FunnelCause]int{}
+				}
+				causes[i][FunnelCause{Cause: StopRepositoryNotReady, Detail: v.Detail}]++
+			}
 			continue
 		case OutcomeDelivered:
 			out.Delivered++

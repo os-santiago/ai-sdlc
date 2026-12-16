@@ -462,6 +462,13 @@ it, through the repository manager when one is installed
 The seed copies the Tekton cache as it is, so it runs only after that fill
 completed; sealing is final.
 
+An incomplete Tekton CI cache after an install, a restore or a merge that
+added a dependency shows as the [repository readiness](repository-readiness.md)
+cause `cache-incomplete`: the intake holds eligible issues instead of
+spending generations on builds that cannot resolve their dependencies. After
+the fill, re-check with `/component recheck-readiness` (or wait for the next
+base revision).
+
 ### The verifier cache: one operator command
 
 ```bash

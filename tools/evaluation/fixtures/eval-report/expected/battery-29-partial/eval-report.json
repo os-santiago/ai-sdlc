@@ -38,6 +38,7 @@
     "alreadySatisfied": 0,
     "stopped": 5,
     "inProgress": 1,
+    "held": 0,
     "incomplete": 0,
     "decided": 10,
     "rate": 0.4545,
@@ -168,6 +169,15 @@
       {
         "class": "quarantined",
         "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "repository-not-ready",
+        "phase": "early",
         "resolved": false,
         "count": 0,
         "early": 0,
@@ -1278,7 +1288,7 @@
     {
       "kind": "factory",
       "name": "battery-29-partial-factory.json",
-      "sha256": "sha256:79407af41e71eb13e198c73886ba25a6e6a765fd5e1f7b85928febec0e33cc8f",
+      "sha256": "sha256:a33a3c590ee3001ef0b69c09f3fa9572a2858dec9561b91fcde2b5335106dbdc",
       "now": "2026-11-25T16:10:00Z",
       "events": 592,
       "truncated": false,

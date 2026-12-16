@@ -32,12 +32,21 @@ type Poller struct {
 	// holds a second eligible issue of the repository while another issue's
 	// lane is not terminal (docs/operations/repository-lanes.md).
 	ConcurrentLanes bool
+	// Readiness turns on the repository readiness gate (readiness.go,
+	// docs/operations/repository-readiness.md): an eligible issue is held
+	// while the base revision is not ready.
+	Readiness bool
 }
 
-// Hold is one issue the scan held because another issue's lane of the
-// repository is not terminal. Fresh is true when the hold began in this scan.
+// Hold is one issue the scan held: because another issue's lane of the
+// repository is not terminal (Reason store.LaneHoldReason, Blocker set), or
+// because the repository is not ready at the base revision Base (Reason
+// store.LaneHoldNotReady, Cause set, no Blocker). Fresh is true when the
+// hold began in this scan.
 type Hold struct {
 	Issue, Blocker int
+	Reason, Cause  string
+	Base           string
 	Fresh          bool
 }
 
@@ -59,6 +68,11 @@ type ScanResult struct {
 	Holds                []Hold
 	LaneCheckUnavailable int
 	HoldReleaseFailed    bool
+	// ReadinessWarnings lists the issues recorded with a readiness warning
+	// (fail open), and ReadinessUnavailable counts eligible revisions
+	// recorded without the readiness gate because it could not run.
+	ReadinessWarnings    []ReadinessWarning
+	ReadinessUnavailable int
 }
 type lease struct {
 	token    string
@@ -189,10 +203,8 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 	// The database clock dates this scan's hold renewals, so holds it does
 	// not renew are found without comparing two clocks.
 	var started time.Time
-	if !p.ConcurrentLanes {
-		if err := p.DB.Pool.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&started); err != nil {
-			return result, scanFailure("lane-clock", errors.New("intake database clock unavailable"))
-		}
+	if err := p.DB.Pool.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&started); err != nil {
+		return result, scanFailure("lane-clock", errors.New("intake database clock unavailable"))
 	}
 	for page := 1; page <= p.Config.MaxPages; page++ {
 		issues, err := p.Source.Issues(ctx, time.Time{}, page)
@@ -242,6 +254,12 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			if outcome.laneUnavailable {
 				result.LaneCheckUnavailable++
 			}
+			if outcome.readiness.warning != "" {
+				result.ReadinessWarnings = append(result.ReadinessWarnings, ReadinessWarning{Issue: snapshot.Issue.Number, Base: snapshot.BaseSHA, Warning: outcome.readiness.warning})
+			}
+			if outcome.readiness.unavailable {
+				result.ReadinessUnavailable++
+			}
 		}
 		if len(issues) < 100 {
 			// Only a complete scan proves that a hold it did not renew is
@@ -258,10 +276,20 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 					result.HoldReleaseFailed = true
 				}
 			} else if err := store.ReleaseRepositoryHolds(ctx, p.DB, p.Config.Repository); err != nil {
-				// With concurrent lanes nothing is held: holds left from
-				// before the option was set are released. A release that
-				// cannot be written is reported, not counted as 0.
+				// With concurrent lanes no issue waits for another's lane:
+				// lane holds left from before the option was set are
+				// released. A release that cannot be written is reported,
+				// not counted as 0.
 				result.HoldReleaseFailed = true
+			} else {
+				// Readiness holds still apply with concurrent lanes: those
+				// this complete scan did not renew are released (all of
+				// them when the readiness gate is off too).
+				if held, err := store.ReleaseStaleHolds(ctx, p.DB, p.Config.Repository, started); err == nil {
+					result.Held = held
+				} else {
+					result.HoldReleaseFailed = true
+				}
 			}
 			return result, nil
 		}
@@ -360,6 +388,7 @@ type recordOutcome struct {
 	created         bool
 	held            *Hold
 	laneUnavailable bool
+	readiness       readinessOutcome
 }
 
 func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string, observedAt time.Time) (recordOutcome, error) {
@@ -428,7 +457,20 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 				if err != nil {
 					return err
 				}
-				outcome.held = &Hold{Issue: snapshot.Issue.Number, Blocker: blocker, Fresh: fresh}
+				outcome.held = &Hold{Issue: snapshot.Issue.Number, Blocker: blocker, Reason: store.LaneHoldReason, Fresh: fresh}
+				return nil
+			}
+		}
+		if snapshot.Eligible && p.Readiness {
+			// The lane is free: the base revision must be ready too. A held
+			// issue is recorded or observed nowhere, exactly as a lane hold.
+			gate, err := p.readinessGate(ctx, tx, snapshot, policy)
+			if err != nil {
+				return err
+			}
+			outcome.readiness = gate
+			if gate.hold != nil {
+				outcome.held = gate.hold
 				return nil
 			}
 		}
@@ -452,7 +494,7 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 		// A hold of this issue ends when its eligible revision is recorded.
 		// Any other hold that a complete scan did not renew is released at
 		// the end of the scan.
-		if snapshot.Eligible && !p.ConcurrentLanes && !outcome.laneUnavailable {
+		if snapshot.Eligible && ((!p.ConcurrentLanes && !outcome.laneUnavailable) || (p.Readiness && !outcome.readiness.unavailable)) {
 			if err := store.ReleaseIssueHold(ctx, tx, snapshot.Repository, snapshot.Issue.Number); err != nil {
 				return err
 			}

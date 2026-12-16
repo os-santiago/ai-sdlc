@@ -73,6 +73,21 @@ func main() {
 			}
 		})
 		defer stop()
+		// Repository readiness (docs/operations/repository-readiness.md):
+		// one attempt at a time, each bounded by readiness.AttemptBound, on
+		// its own loop so a long attempt never delays generation work. It
+		// runs catalog pipelines only and calls no model.
+		stopReadiness := bootstrap.Periodic(30*time.Second, func(ctx context.Context) {
+			report, ran, e := runtime.PollReadiness(ctx)
+			switch {
+			case e != nil:
+				metrics.Stop("worker", "repository-readiness", metrics.Unclassified)
+				log.Print("repository readiness stopped safely; the record's lease lapses and a later attempt retries")
+			case ran:
+				log.Print(report.Line())
+			}
+		})
+		defer stopReadiness()
 	}
 	defer component.StartQueueSampler(queues...)()
 	err = service.RunWithReadiness(service.Metadata{

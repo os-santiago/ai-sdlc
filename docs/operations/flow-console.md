@@ -601,6 +601,7 @@ column.
   | `publication-refused` | station publication | late |
   | `merge-refused` | station external review or merge | late |
   | `quarantined` | category quarantined | either |
+  | `repository-not-ready` | an issue the intake holds because the repository is not ready at its base revision (#1339): station intake with cause `repository-not-ready`; never a stop while held | early |
   | `other` | category unclassified, or a station the table does not name; never dropped | either |
 
 - **Early and late.** A stop is early when its station comes before
@@ -621,6 +622,15 @@ column.
   new admission decision, stays in the same cycle as the earlier attempt
   (its dispatch, stages and cost include it: the funnel errs toward late
   and costlier).
+- **Held (issue #1339).** A flow in progress whose newest event is an active
+  [readiness hold](repository-readiness.md) at intake (step `held`,
+  diagnostic `repository-not-ready`, attribute `reason` = the readiness
+  cause, `checking` while the base revision is being checked) is counted in
+  `held` and in the early class `repository-not-ready` (its cause in
+  `causes`), and stays in `inProgress`: it is not a stop, not decided and
+  not in `earlyStops`. Its `flows[].funnel` has `held: true`, `class`,
+  `phase` early and the cause as `detail`. It leaves `held` when the
+  repository is ready and the issue is recorded.
 - **Future work.** An explicit operator confirmation could later promote a
   `baseline-passes-unconfirmed` stop to resolved; no such signal exists
   today, so none does.
@@ -1004,7 +1014,7 @@ The console accepts only `GET` and `HEAD`:
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
 | `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). `funnel` is the [delivery funnel](#delivery-funnel) of every retained flow (`total` and per repository `repositories`), counted before the flow list is bounded; each flow also carries its own `funnel` (`dispatched`, `reached`, and once decided `costMs`, `resolved`, and for a failed flow `class`, `phase` and the no-change `detail`). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one; `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
-| `/api/funnel` | JSON (`ai-sdlc.flow-funnel/v1`): the [delivery funnel](#delivery-funnel) of the retained flows: `{version, window, filter, funnel}`. Optional parameters, each at most once: `repository` (`owner/name`, lowercase, as in a lane), `from` and `to` (RFC 3339; flows dispatched at or after `from` and before `to`; `from` must be before `to`). An invalid or unknown parameter is 400. `funnel` has the counts (`dispatched`, `delivered`, `alreadySatisfied`, `stopped`, `inProgress`, `decided`), the rates (`rate`, `decidedRate`, `earlyShare`), `earlyStops`, `lateStops`, `earlyCostMs`, `lateCostMs`, `stages` (each with `reached`) and `stops` (every class, in order, with `count`, `early`, `late`, `costTotalMs`, `costP50Ms`, `costP90Ms` and `causes`). It shares the snapshot concurrency bound. |
+| `/api/funnel` | JSON (`ai-sdlc.flow-funnel/v1`): the [delivery funnel](#delivery-funnel) of the retained flows: `{version, window, filter, funnel}`. Optional parameters, each at most once: `repository` (`owner/name`, lowercase, as in a lane), `from` and `to` (RFC 3339; flows dispatched at or after `from` and before `to`; `from` must be before `to`). An invalid or unknown parameter is 400. `funnel` has the counts (`dispatched`, `delivered`, `alreadySatisfied`, `stopped`, `inProgress`, `held`, `decided`), the rates (`rate`, `decidedRate`, `earlyShare`), `earlyStops`, `lateStops`, `earlyCostMs`, `lateCostMs`, `stages` (each with `reached`) and `stops` (every class, in order, with `count`, `early`, `late`, `costTotalMs`, `costP50Ms`, `costP90Ms` and `causes`). It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;

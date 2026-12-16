@@ -2163,6 +2163,9 @@ def _main(argv, stack):
         (lambda: dependency_cache_warm.after_install(
             run, kubectl, project_manifest, public_values['dependencyCacheAuto'], dependency_cache_warm_options,
             platform=args.platform, storage_class=args.storage_class)) if dependency_cache_warm_options else None)
+    # After the warm fill, with Tekton CI: the repository readiness result the
+    # doctor reports (#1332), read-only and never a failure of the install.
+    repository_readiness = repository_readiness_report(kubectl, kubeconfig, kube_context) if tekton_ci else None
     report = {'cluster': args.cluster, 'platform': args.platform, 'namespace': NAMESPACE, 'provider': provider,
               'repository': args.repository, 'environment': args.environment,
               'configurationDigest': config_digest,
@@ -2199,6 +2202,7 @@ def _main(argv, stack):
               **({'dependencyCacheAuto': public_values['dependencyCacheAuto']} if dependency_cache_auto else {}),
               **({'dependencyCacheWarm': dependency_cache_warm_report} if dependency_cache_warm_report else {}),
               **({'verifierMCS': verifier_mcs} if verifier_mcs else {}),
+              **({'repositoryReadiness': repository_readiness} if repository_readiness else {}),
               **({'nodeResources': {'nodes': node_report['nodes'], 'pidBudget': node_budget,
                                     'controlPlane': nodes['controlPlane'], 'workers': nodes['workers'],
                                     **({'sharedStorage': True} if nodes.get('shared') else {}),
@@ -2212,10 +2216,33 @@ def _main(argv, stack):
         # admits no peer by default, so port-forward is the access path.
         print('Flow console: kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + str(kube_context)
               + ' -n ' + NAMESPACE + ' port-forward svc/' + CONSOLE_SERVICE + ' 8080:8091  (then open http://127.0.0.1:8080/)', file=sys.stderr)
+    if repository_readiness:
+        print(repository_readiness_line(repository_readiness), file=sys.stderr)
     if dependency_cache_warm_report:
         # Recorded above: the installation itself is complete.
         dependency_cache_warm.require(dependency_cache_warm_options, dependency_cache_warm_report)
     return 0
+
+
+READINESS_LATER = ('readiness runs with the first eligible issue or within 30 minutes; run ./install.sh doctor '
+                   'later')
+
+
+def repository_readiness_report(kubectl, kubeconfig, kube_context, runner=None):
+    """The doctor's repository-readiness check after an install (#1332):
+    the same read-only check through the doctor's guard, as {status, reason,
+    detail, remedy}. It never raises for a read failure (a warning instead)."""
+    import install_doctor
+    result = install_doctor.installed_repository_readiness(runner or run, kubectl, kubeconfig, kube_context)
+    if result['reason'] == 'repository-readiness-unknown':
+        result = dict(result, remedy=READINESS_LATER)
+    return {k: result[k] for k in ('status', 'reason', 'detail', 'remedy')}
+
+
+def repository_readiness_line(result):
+    """One line for the operator: status, reason and the remedy if any."""
+    return ('Repository readiness: ' + result['status'] + ' (' + result['reason'] + ')'
+            + (': ' + result['remedy'] if result.get('remedy') else ''))
 
 
 def verifier_mcs_then_warm(openshift, profile, align, warm):

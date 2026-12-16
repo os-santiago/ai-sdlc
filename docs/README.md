@@ -58,6 +58,10 @@ Start here:
   a second eligible issue of a repository until the earlier lane is terminal,
   how a hold shows in logs, the flow console and metrics, and how to release
   or turn it off.
+- [Repository readiness](operations/repository-readiness.md): why intake holds
+  an eligible issue while the repository's base revision is red, flaky,
+  missing cached dependencies or unrunnable in the sandbox, the fail-open
+  rule, the re-check and the upgrade order.
 - [Runtime metrics](operations/metrics.md): queue depth, safe stops, model
   calls and deliveries, and how to scrape them.
 - [Try it](try-it.md) ([detailed](try-it-detailed.md)): label one issue and

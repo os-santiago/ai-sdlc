@@ -310,10 +310,16 @@ def funnel_row(observed, verdict, battery, flow):
     decision, the claim), else the battery's stop (funnel.battery_class),
     else the console flow's station and cause through funnel.class_of, else
     other (late, cost unknown): a stopped row is always a stop, never
-    undecided. Undecided rows are `incomplete` (timed out or interrupted)
-    or `in-progress`; an untriggered row has no view (None)."""
+    undecided. Undecided rows are `incomplete` (timed out or interrupted),
+    `held` (in progress, held by the intake because the repository is not
+    ready) or `in-progress`; an untriggered row has no view (None)."""
     if observed == 'delivered':
         return {'state': 'delivered', 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
+    view = (flow or {}).get('funnel')
+    if observed == 'in-progress' and isinstance(view, dict) and view.get('held') is True:
+        # The intake holds the issue: the repository is not ready at its base
+        # revision (issue #1339). In progress, never a stop.
+        return {'state': 'held', 'class': funnel.REPOSITORY_NOT_READY, 'phase': funnel.EARLY, 'costMs': None, 'source': verdict}
     if observed in ('in-progress', 'incomplete'):
         return {'state': observed, 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
     if observed != 'stopped':

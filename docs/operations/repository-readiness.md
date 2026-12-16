@@ -1,0 +1,260 @@
+# Repository readiness
+
+Before the intake dispatches an eligible issue, it checks that the
+repository's base revision is fit to receive work: its own build and tests
+pass, they pass consistently, the offline dependency cache resolves
+everything the base revision needs, and the build can run in the sandbox. A
+generation started on a base that fails for one of these reasons cannot
+succeed whatever the model writes. It would spend a generation, a
+verification and up to three repairs before stopping with a misleading
+cause (issues #1339 and #1332).
+
+Readiness is pure CI/CD. A readiness attempt runs the reviewed Tekton
+catalog's `maven-build-test` pipeline (the generator's `build_test` tool) on
+the base revision. Deterministic rules then name the result from the
+catalog's bounded summary. No model is called, no new service is deployed,
+and the result lives in one journal table next to the existing intake lane
+holds.
+
+## The record
+
+There is one record per repository and base revision
+(`repository_readiness`, migration 0078):
+
+| State | Meaning |
+| --- | --- |
+| `pending` | Requested, or waiting for its next attempt after an infrastructure error. |
+| `running` | An attempt holds the record under a lease. |
+| `ready` | The base revision is fit for work. |
+| `not-ready` | A definitive cause was found (below). |
+| `error` | Every attempt (at most 3) ended in an infrastructure error (cause `infrastructure`). |
+| `superseded` | A newer base revision was requested before any attempt claimed this one. |
+
+Definitive causes of `not-ready`. When several apply, the first one in this
+list is reported:
+
+| Cause | Rule | What to do |
+| --- | --- | --- |
+| `cache-incomplete` | A run stopped at dependency resolution (`missingDependencies`). The CI cache is filled from the base revision, so the base revision cannot resolve its own dependencies offline. | Refill the dependency cache ([dependency cache](dependency-cache.md)), then re-check. |
+| `verification-unrunnable` | Both runs of a module failed with no failing test, no compiler error, no test report and no missing dependency: the build cannot run in the offline sandbox at all (a plugin, toolchain or service). | Fix the module's build or the manifest's Tekton module (services, Maven arguments), then re-check. |
+| `baseline-red` | Both runs failed on the base code: compiler errors, or failing tests in both runs. | Fix the base branch. Merging the fix moves the base revision, and the new revision is checked automatically. |
+| `baseline-flaky` | The two runs disagree: one passed and the other did not, or their failing tests differ. | Fix or quarantine the flaky tests named in `flaky_tests`, then re-check or merge the fix. |
+
+Each attempt runs every declared Tekton module twice (sorted, at most 4
+modules), offline, without a candidate, under the installation's sandbox
+RuntimeClass, against the base revision. Each run is bounded by the
+verification timeout plus 10 minutes (10 to 30 minutes), and an attempt by
+75 minutes. A run that cannot be created, observed or parsed, that checks
+out another revision, or that does not finish within its bound is an
+infrastructure failure. It decides nothing: the attempt stops, and the
+record returns to `pending` after a backoff of 2, then 4 minutes. The third
+failed attempt records `error`. A worker that crashes leaves its lease to
+lapse, and the next claim counts as an attempt.
+
+A test whose result differs between the two runs is reported as known-flaky
+(at most 10 names, `class.name` charset only, in `flaky_tests`).
+
+### What readiness runs, and what it does not
+
+Readiness runs the catalog's `maven-build-test`. By #1303 it runs the same
+Maven goal and arguments as verification, in the same sandbox and against
+the same cache. It does not run the manifest's verification command itself:
+that command runs only in the verifier, with its own isolation. The
+`verification-unrunnable` rule covers what `build_test` can show (the build
+does not start in the sandbox). A verifier-side baseline run that would also
+catch a verification-only harness failure is a possible follow-up. It is not
+part of this change.
+
+### Known-flaky tests and fail-to-pass
+
+Verification needs no second rule for flaky tests. The verification decision
+(decide/v10, kept by v11) already discards a test the candidate did not
+change when it fails in the baseline run (baseline noise) or differs between
+the baseline and the cross run (cross noise). A known-flaky test therefore
+never counts as fail-to-pass and never refuses a candidate by itself,
+whichever base-code run it fails in. `TestAKnownFlakyTestIsExcludedByTheBaselineNoiseRuleWhereverItFails`
+in `runtime/k8s/internal/repositorytests` pins that. Readiness only names
+these tests early, so a repository that is flaky on its own is held as
+`baseline-flaky` instead of spending a lane on it.
+
+## The gate
+
+The intake runs the gate for every eligible issue whose lane is free. It
+runs inside the recording transaction, under a savepoint, and applies only
+when the bound manifest has a repository-tests verification, at least one
+Tekton module and a `maven-build-test` tool. The gate first requests the
+record of the snapshot's base revision. When the record does not exist, it
+inserts a `pending` one and supersedes every older unclaimed `pending`
+record of the repository, so no run is spent on a base revision that is no
+longer current. The gate then decides:
+
+| Record | Gate |
+| --- | --- |
+| `ready` | Record the issue (dispatch). An existing readiness hold is released. |
+| `not-ready` | Hold the issue: reason `repository-not-ready`, cause = the record's cause. |
+| `pending`, `running` | Hold the issue with cause `checking`, unless the record was never claimed 10 minutes after its request while no other attempt of the repository runs (warning `readiness-unclaimed`), or it is still unfinished 4 h 30 min after its request (warning `readiness-overdue`). |
+| `error` | Record the issue with warning `readiness-error`. |
+
+A held issue is recorded and observed nowhere, exactly like a
+[lane hold](repository-lanes.md). The hold row in `intake_lane_holds`
+carries the reason, the cause and the base revision, and is renewed by every
+scan. A hold that continues keeps its start when its cause changes, so it is
+one hold episode. The issue is recorded automatically by the first scan
+after the record becomes `ready`. Nobody needs to touch the issue.
+
+### Fail open or closed
+
+The gate holds (fails closed) only on definitive evidence: a `not-ready`
+record names a cause that every generation would hit. Spending a lane on it
+would cost a generation, a verification and repairs, and end with a
+misleading stop.
+
+The gate proceeds with a visible warning (fails open) when the readiness
+machinery itself could not decide:
+
+- The attempts ended in an infrastructure error after bounded retries
+  (`readiness-error`).
+- No worker claimed the request (`readiness-unclaimed`): for example, the
+  worker does not run candidate work or is older than the intake.
+- The record is overdue (`readiness-overdue`).
+- The gate could not run at all (`gate-unavailable`): a schema or role
+  provisioning older than 0078.
+
+In these cases the evidence says nothing about the repository, so holding
+would block work forever on an outage that verification would report
+anyway. Each warning is logged per issue (`warning: intake recorded issue
+#N without a ready repository: <warning> (base revision <sha>)`) and counted
+in `ai_sdlc_intake_readiness_fail_open_total{warning}`.
+
+No hold is silent or permanent. A hold always has a named reason in the
+log, the flow console and metrics. It always has a re-check trigger: a new
+base revision, or an operator re-check. Holds as `checking` are bounded by
+the claim horizon and the overdue bound.
+
+### Re-check
+
+- **Base change.** A new base revision is a new record. The issue is held as
+  `checking` for it and is never released on the older revision's result.
+  When the base branch moves back to a superseded revision, that revision is
+  requested again.
+- **Head refresh.** At start and every 30 minutes, the intake requests the
+  base-branch head's record without an issue (one forge call). After an
+  install or restore, a result is then ready for the doctor before the first
+  issue arrives.
+- **Operator.** After fixing the cause (refilling the cache, fixing the
+  sandbox), ask for a re-check. It returns the record to `pending` with no
+  attempts and records who asked and why. It never calls the forge:
+
+  ```bash
+  kubectl -n ai-sdlc-runtime exec deploy/ai-sdlc-intake -- \
+    /component recheck-readiness --actor <you> --note "<why the cause is fixed>" [--revision <40-hex base revision>]
+  ```
+
+  Without `--revision`, it re-checks the newest record. The answer is JSON
+  (`ai-sdlc.repository-readiness-recheck/v1`) naming the base revision and
+  the state the record had. A running attempt is left to finish
+  (`"requested": false`).
+
+## The author's comment
+
+When admission feedback is enabled, the release manager posts one comment
+per hold episode with a definitive cause, after the hold has lasted 2
+minutes and only while a scan renewed it in the last 10 minutes. Each issue
+gets at most 3 such comments over its lifetime. The comment uses a fixed
+template per cause, with the marker `<!-- ai-sdlc:readiness-feedback v1 -->`.
+It tells the author that nothing is wrong with the issue and that it starts
+by itself. It contains no test names, no build output and no issue text. The
+journal (`readiness_feedback`) moves each row from `pending` to `intent`
+before the forge call, under the same write fence as stop feedback, so a
+hold gets at most one comment. `checking` holds are never commented on. See
+[admission feedback](admission-feedback.md#readiness-feedback).
+
+## Observing it
+
+- **Worker log:** one line per attempt, which the doctor reads:
+  `repository readiness <owner/repo> <sha>: <ready|repository-not-ready|retrying|error> attempt=n/3 [cause=…] [failingTests=n] [flakyTests=n [flaky=a,b]]`.
+- **Intake log:** `intake held issue #N: repository-not-ready cause=<cause> (base revision <sha>)`
+  when a hold begins, plus the head refresh line
+  `intake repository readiness of base revision <sha>: <state> [cause=…]`.
+- **Metrics:** `ai_sdlc_intake_held{reason="repository-not-ready"}` and
+  `ai_sdlc_intake_readiness_fail_open_total{warning}`
+  ([metrics](metrics.md#intake-holds)).
+- **Flow console:** the held issue waits at intake with reason
+  `repository-not-ready` and its cause. In the factory funnel, the flow is
+  in progress and counted in `held` and in the early class
+  `repository-not-ready`, never as a stop
+  ([flow console](flow-console.md)).
+- **Doctor:** the `repository-readiness` check reads the newest worker line
+  and gives a remedy per cause, with the re-check command
+  ([doctor](doctor.md#repository-readiness)). The local installer prints the
+  same result after install (`repositoryReadiness`).
+
+## Generator hints (#1332)
+
+A missing-dependencies failure is an infrastructure condition, not a code
+defect:
+
+- A verification repair prompt whose failure summary reports
+  `missing-dependencies` carries a fixed hint before the untrusted failure
+  block (`executor.MissingDependenciesHint`).
+- A `build_test` tool result that stopped at dependency resolution, with no
+  compiler error, for a candidate that changes no build `pom.xml`, is
+  preceded by `tektontasks.CacheIncompleteNote`.
+
+Both tell the model not to rewrite code, tests or build files around a
+missing artifact.
+
+## Turning it off
+
+Set `AI_SDLC_INTAKE_REPOSITORY_READINESS=off` on the intake. The gate then
+never holds, and readiness holds left from before are released by the next
+complete scan. The worker still runs pending records. None are requested
+while the gate is off.
+
+## Upgrade
+
+Migration 0078 does three things:
+
+- Creates `repository_readiness` and `readiness_feedback`, both empty.
+- Widens `intake_lane_holds`: `blocking_issue` becomes nullable, the reason
+  admits `repository-not-ready`, and new `cause` and `base_revision` columns
+  are added under a shape constraint.
+- Adds a SELECT policy that lets the release manager read readiness holds.
+
+Role provisioning grants least privilege:
+
+- The intake can insert a pending request and update only its request and
+  re-check columns (row policy: `pending` or `superseded` only).
+- The worker can claim and finish records, but never insert or supersede
+  them.
+- The release manager gets the feedback journal (only with admission
+  feedback on) and the hold columns it reads.
+- The flow console reads the new `cause` column.
+
+The configuration upgrade fence admits a source without 0078
+(`store.RepositoryReadinessMigrations`). Its tables are fenced only from
+sources that have them.
+
+Upgrade the components together, migrator first:
+
+1. Migrator (0078 and role provisioning).
+2. Intake, worker, release manager and flow console.
+
+An intake newer than its schema or grants records issues without the gate,
+logs the warning and counts `gate-unavailable`. An intake newer than its
+worker holds as `checking` for at most the 10-minute claim horizon, then
+fails open with `readiness-unclaimed`. A flow console older than the schema
+still reads lane holds. A flow console newer than the schema (no `cause`
+column) reports the journal as partial until the migration runs.
+
+## Residual risks
+
+- Readiness checks the base revision only through `build_test`. A failure
+  that only the manifest's verification command shows is still caught by
+  verification, after a generation.
+- Two runs can miss a flaky test that fails rarely. Verification's noise
+  rule still applies.
+- At most 4 modules are checked. A repository with more modules has the
+  rest checked only by verification.
+- The doctor reads the current worker pod's log. After a pod restart the
+  check reads `unknown` until the next attempt.

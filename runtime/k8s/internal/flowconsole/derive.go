@@ -221,8 +221,9 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 // as one event per held issue, keyed by the issue as its row is: a hold that
 // ends and begins again before the console reads it revises the same event,
 // so no earlier wait is left open. An active hold is the issue
-// waiting at intake: step held, the hold's bounded reason (repository-busy)
-// as diagnostic. It is dated at the hold's latest renewal, not at its start,
+// waiting at intake: step held, the hold's bounded reason (repository-busy,
+// or repository-not-ready with its cause as attribute reason) as
+// diagnostic. It is dated at the hold's latest renewal, not at its start,
 // so a hold longer than the console window (a quarantine can last days) is
 // not pruned while it is still active; waitedMs is how long it has waited
 // so far (the start is its time minus waitedMs). A released hold is the same
@@ -243,7 +244,9 @@ func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
 			}
 			kind, at = flowevent.KindCompleted, *h.ReleasedAt
 		}
-		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10))
+		// A readiness hold (repository-not-ready, migration 0078) carries its
+		// cause (checking, or a definitive readiness cause) as reason.
+		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10), "reason", name(h.Cause))
 		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, h.Reason, at, 0, 0, attributes,
 			h.Repository, strconv.Itoa(h.Issue), "held")
 	}

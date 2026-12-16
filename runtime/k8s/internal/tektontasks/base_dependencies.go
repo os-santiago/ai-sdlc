@@ -148,3 +148,15 @@ func baseDependencyCheck(ctx context.Context, cluster Cluster, journal ToolJourn
 	}
 	return &BaseDependencyCheck{PipelineRun: run.outcome.Name, Tree: run.outcome.Tree, Passed: run.passed, Summary: json.RawMessage(run.outcome.Summary)}
 }
+
+// changesBuildPOM reports whether diff has a build POM section, by the rule
+// of WithoutPOMChanges (a pom.xml outside every src directory).
+func changesBuildPOM(diff string) bool {
+	for _, line := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(line, "diff --git ") &&
+			(strings.HasSuffix(line, "/pom.xml") || strings.HasSuffix(line, `/pom.xml"`)) && !strings.Contains(line, "/src/") {
+			return true
+		}
+	}
+	return false
+}

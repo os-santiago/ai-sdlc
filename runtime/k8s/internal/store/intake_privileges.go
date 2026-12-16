@@ -10,7 +10,19 @@ package store
 var intakePrivileges = append([]string{
 	`GRANT SELECT ON intake_backoff_resets TO aisdlc_intake`,
 	`GRANT INSERT(id,repository,config_digest,actor,note,failures_before,next_poll_before) ON intake_backoff_resets TO aisdlc_intake`,
-}, intakeLanePrivileges...)
+}, append(intakeLanePrivileges, intakeReadinessPrivileges...)...)
+
+// intakeReadinessPrivileges serve the repository readiness gate (migration
+// 0078, docs/operations/repository-readiness.md): the intake reads readiness
+// records, requests one (pending, no attempt) and returns one to pending for
+// an operator re-check or marks an older unclaimed request superseded. It
+// cannot write a result, a lease, the run list or the flaky tests: only the
+// worker's update policy and grants admit those (readinessWorkerPrivileges).
+var intakeReadinessPrivileges = []string{
+	`GRANT SELECT(repository,base_revision,state,cause,attempts,lease_until,flaky_tests,failing_tests,requested_at,started_at,finished_at,next_attempt_at) ON repository_readiness TO aisdlc_intake`,
+	`GRANT INSERT(repository,base_revision) ON repository_readiness TO aisdlc_intake`,
+	`GRANT UPDATE(state,cause,attempts,next_attempt_at,requested_at,started_at,finished_at,recheck_actor,recheck_note,rechecked_at) ON repository_readiness TO aisdlc_intake`,
+}
 
 // intakeLanePrivileges serve one lane per repository (migration 0072,
 // docs/operations/repository-lanes.md): the intake records and releases its
@@ -26,9 +38,9 @@ var intakePrivileges = append([]string{
 // helper that returns that one bit (migration 0072); the intake reads no
 // other producer's outbox row.
 var intakeLanePrivileges = []string{
-	`GRANT SELECT(repository,issue_number,blocking_issue,reason,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
-	`GRANT INSERT(repository,issue_number,blocking_issue) ON intake_lane_holds TO aisdlc_intake`,
-	`GRANT UPDATE(blocking_issue,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT SELECT(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT INSERT(repository,issue_number,blocking_issue,reason,cause,base_revision) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT UPDATE(blocking_issue,reason,cause,base_revision,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
 	`GRANT SELECT(id,repository) ON plans TO aisdlc_intake`,
 	`GRANT SELECT(plan_id,uuid,issue_numbers,status,updated_at) ON work_items TO aisdlc_intake`,
 	`GRANT SELECT(repository,issue_number,generation) ON planning_heads TO aisdlc_intake`,

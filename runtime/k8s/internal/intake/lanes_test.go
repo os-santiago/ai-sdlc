@@ -281,7 +281,7 @@ func TestSecondIssueHeldUntilFirstLaneIsTerminalThenRecordedFromCurrentMain(t *t
 	f := laneSetup(t, 64, 65)
 	repo := f.poller.Config.Repository
 	first := f.scan(t)
-	if first.Recorded != 1 || len(first.Holds) != 1 || first.Holds[0] != (Hold{Issue: 65, Blocker: 64, Fresh: true}) || first.Held != 1 {
+	if first.Recorded != 1 || len(first.Holds) != 1 || first.Holds[0] != (Hold{Issue: 65, Blocker: 64, Reason: store.LaneHoldReason, Fresh: true}) || first.Held != 1 {
 		t.Fatalf("first scan %+v", first)
 	}
 	if f.recorded(t, 64) != strings.Repeat("a", 40) || f.recorded(t, 65) != "" || f.hold(t, 65) != 64 {

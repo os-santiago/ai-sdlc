@@ -41,6 +41,7 @@
     "alreadySatisfied": 0,
     "stopped": 3,
     "inProgress": 0,
+    "held": 0,
     "incomplete": 0,
     "decided": 4,
     "rate": 0.25,
@@ -171,6 +172,15 @@
       {
         "class": "quarantined",
         "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "repository-not-ready",
+        "phase": "early",
         "resolved": false,
         "count": 0,
         "early": 0,
@@ -691,7 +701,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:aa2a755e8cceb8b2d9c6f5f24df8c3ef2ac341c2bf4f44e229c631d81bbb6086",
+      "sha256": "sha256:373922c16e932e2784c5e2b4c28139be9d4590781d7ab6d1932311933a7a28bc",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

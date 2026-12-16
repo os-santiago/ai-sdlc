@@ -313,8 +313,10 @@ func HoldIssue(ctx context.Context, tx *sql.Tx, repository string, issue, blocke
 	}
 	// One statement time (now()) for both columns of a renewed hold keeps
 	// observed_at >= held_since.
+	// A readiness hold (migration 0078) that turns into a lane hold drops
+	// its cause and base revision; the hold itself continues.
 	if _, err = tx.ExecContext(ctx, `INSERT INTO intake_lane_holds AS h(repository,issue_number,blocking_issue) VALUES($1,$2,$3)
- ON CONFLICT(repository,issue_number) DO UPDATE SET blocking_issue=EXCLUDED.blocking_issue,
+ ON CONFLICT(repository,issue_number) DO UPDATE SET blocking_issue=EXCLUDED.blocking_issue,reason='`+LaneHoldReason+`',cause='',base_revision=NULL,
   held_since=CASE WHEN h.released_at IS NULL THEN h.held_since ELSE now() END,
   observed_at=GREATEST(now(),h.held_since), released_at=NULL`, repository, issue, blocker); err != nil {
 		return false, ErrLaneCheck
@@ -357,9 +359,10 @@ func ReleaseStaleHolds(ctx context.Context, db *DB, repository string, since tim
 	return held, nil
 }
 
-// ReleaseRepositoryHolds ends every active hold of the repository. The
-// intake calls it after a complete scan with concurrent lanes on, so holds
-// recorded before the option was set do not stay active.
+// ReleaseRepositoryHolds ends every active lane hold (repository-busy) of
+// the repository. The intake calls it after a complete scan with concurrent
+// lanes on, so holds recorded before the option was set do not stay active.
+// Readiness holds (migration 0078) are not lane holds and stay.
 func ReleaseRepositoryHolds(ctx context.Context, db *DB, repository string) error {
 	if db == nil || !laneRepository.MatchString(repository) {
 		return ErrLaneCheck
@@ -368,7 +371,7 @@ func ReleaseRepositoryHolds(ctx context.Context, db *DB, repository string) erro
 		if err := AssertComponent(ctx, tx, "intake"); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL`, repository)
+		_, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND released_at IS NULL AND reason='`+LaneHoldReason+`'`, repository)
 		return err
 	})
 	if err != nil {

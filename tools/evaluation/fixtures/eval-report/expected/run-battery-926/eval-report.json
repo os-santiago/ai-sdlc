@@ -41,6 +41,7 @@
     "alreadySatisfied": 0,
     "stopped": 1,
     "inProgress": 0,
+    "held": 0,
     "incomplete": 0,
     "decided": 2,
     "rate": 0.5,
@@ -171,6 +172,15 @@
       {
         "class": "quarantined",
         "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "repository-not-ready",
+        "phase": "early",
         "resolved": false,
         "count": 0,
         "early": 0,

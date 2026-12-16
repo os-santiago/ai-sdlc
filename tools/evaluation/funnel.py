@@ -38,6 +38,9 @@ ALREADY_SATISFIED = 'already-satisfied'
 OTHER = 'other'
 EARLY, LATE = 'early', 'late'
 GENERATION_NO_CHANGE = 'generation-no-change'
+# An issue the intake holds because the repository is not ready at its base
+# revision (issue #1339): early, before admission.
+REPOSITORY_NOT_READY = 'repository-not-ready'
 # Stations that act on a generated candidate: generation started there.
 AFTER_GENERATION = frozenset(('verification', 'repair', 'review', 'publication', 'external-review', 'merge'))
 # A battery stage as the console's station.
@@ -60,6 +63,8 @@ def class_of(category, station, cause, no_change='', generation_started=True):
     # resolves a stop: it has its own unresolved class below.
     if cause in SATISFIED_CAUSES and station in SATISFIED_STATIONS:
         return ALREADY_SATISFIED, phase
+    if station == 'intake' and cause == REPOSITORY_NOT_READY:
+        return REPOSITORY_NOT_READY, phase
     if station in ('intake', 'admission'):
         return 'admission-refused', phase
     if station == 'probe':
@@ -101,10 +106,13 @@ def summarize(rows):
     over decided flows, early against late stops (resolved stops excepted)
     and every class with its count, early, late and total cost, in table
     order. `incomplete` (timed out or interrupted, battery only) is counted
-    apart from `inProgress`; neither is decided."""
+    apart from `inProgress`; neither is decided. `held` (the intake holds
+    the issue because the repository is not ready, issue #1339) is in
+    progress and counted in `held` and in its class (early), never as a
+    stop, as the console's FactoryFunnel.Held."""
     stops = {name: {'class': c['class'], 'phase': c['phase'], 'resolved': c['resolved'], 'count': 0, 'early': 0,
                     'late': 0, 'costTotalMs': 0} for name, c in zip(CLASS_NAMES, CLASSES)}
-    out = {'dispatched': 0, 'delivered': 0, 'alreadySatisfied': 0, 'stopped': 0, 'inProgress': 0, 'incomplete': 0, 'decided': 0,
+    out = {'dispatched': 0, 'delivered': 0, 'alreadySatisfied': 0, 'stopped': 0, 'inProgress': 0, 'held': 0, 'incomplete': 0, 'decided': 0,
            'rate': None, 'decidedRate': None, 'earlyStops': 0, 'lateStops': 0, 'earlyShare': None,
            'earlyCostMs': 0, 'lateCostMs': 0}
     for row in rows:
@@ -115,6 +123,12 @@ def summarize(rows):
             continue
         if state == 'incomplete':
             out['incomplete'] += 1
+            continue
+        if state == 'held':
+            out['inProgress'] += 1
+            out['held'] += 1
+            stops[REPOSITORY_NOT_READY]['count'] += 1
+            stops[REPOSITORY_NOT_READY]['early'] += 1
             continue
         if state != 'stopped':
             out['inProgress'] += 1

@@ -14,13 +14,13 @@ var QueueStages = []string{"execution", "verification", "review", "publication",
 // Loops are the reconcilers that log a "stopped safely" line.
 var Loops = []string{
 	// worker
-	"candidate",
+	"candidate", "repository-readiness",
 	// verifier
 	"review", "verification", "publication-handoff", "repair-handoff",
 	// provenance verifier
 	"provenance", "promotion-dispatch",
 	// release manager
-	"publication", "merged-source-dispatch", "merge", "external-review", "ci-failure-repair", "admission-feedback", "stop-feedback", "terminal", "production-dispatch", "promotion", "planned-release-dispatch",
+	"publication", "merged-source-dispatch", "merge", "external-review", "ci-failure-repair", "admission-feedback", "stop-feedback", "readiness-feedback", "terminal", "production-dispatch", "promotion", "planned-release-dispatch",
 	// build controller
 	"build",
 	// deployer
@@ -112,7 +112,7 @@ var (
 		"1 while an unresolved uncertain effect quarantines a journal of the release manager, 0 when none does.",
 		OneOf("journal", QuarantineJournals...))
 	intakeHeld = Default.NewGauge("ai_sdlc_intake_held",
-		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal).",
+		"Eligible issues the intake holds, by reason, after its latest complete scan (repository-busy: another issue's lane of the repository is not terminal; repository-not-ready: the base revision is not ready or its readiness is being checked).",
 		OneOf("reason", IntakeHoldReasons...))
 	intakeHoldReleaseFailures = Default.NewCounter("ai_sdlc_intake_hold_release_failures_total",
 		"Complete intake scans that could not release the repository lane holds they no longer renewed; ai_sdlc_intake_held keeps its previous value.")
@@ -121,7 +121,25 @@ var (
 		OneOf("state", CIFailureRepairStates...))
 	intakeLaneCheckUnavailable = Default.NewCounter("ai_sdlc_intake_lane_check_unavailable_total",
 		"Eligible issue revisions the intake recorded without the repository lane check because it could not run (one lane per repository was not enforced for them).")
+	intakeReadinessFailOpen = Default.NewCounter("ai_sdlc_intake_readiness_fail_open_total",
+		"Eligible issue revisions the intake recorded without a ready repository, by warning: readiness-error (every readiness attempt ended in an infrastructure error), readiness-unclaimed, readiness-overdue, gate-unavailable (the gate could not run).",
+		OneOf("warning", IntakeReadinessWarnings...))
 )
+
+// IntakeReadinessWarnings is the closed label set of readiness fail-open
+// warnings (readiness.WarnError, WarnUnclaimed, WarnOverdue, and the gate
+// itself unavailable).
+var IntakeReadinessWarnings = []string{"readiness-error", "readiness-unclaimed", "readiness-overdue", "gate-unavailable"}
+
+// IntakeReadinessFailOpen counts n revisions recorded with warning; warnings
+// outside the closed set and n below 1 record nothing.
+func IntakeReadinessFailOpen(warning string, n int) {
+	for _, w := range IntakeReadinessWarnings {
+		if w == warning && n > 0 {
+			intakeReadinessFailOpen.Add(float64(n), w)
+		}
+	}
+}
 
 // CIFailureRepairStates is the closed label set of CI-failure repair
 // decisions (cifailureflow.States).
@@ -132,8 +150,8 @@ var CIFailureRepairStates = []string{"disabled", "round-open", "budget-exhausted
 func CIFailureRepair(state string) { ciFailureRepairSteps.Inc(state) }
 
 // IntakeHoldReasons is the closed label set of intake holds
-// (store.LaneHoldReason).
-var IntakeHoldReasons = []string{"repository-busy"}
+// (store.LaneHoldReason, store.LaneHoldNotReady).
+var IntakeHoldReasons = []string{"repository-busy", "repository-not-ready"}
 
 // IntakeHeld records how many eligible issues the intake holds for reason
 // after a complete scan; reasons outside the closed set are dropped and

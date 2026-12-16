@@ -289,7 +289,7 @@ func TestFunnelClassifiesEveryStopFromEvents(t *testing.T) {
 	for _, s := range total.Stops {
 		n := 1
 		switch s.Class {
-		case StopProbeRefused:
+		case StopProbeRefused, StopRepositoryNotReady:
 			n = 0
 		}
 		if s.Count != n || s.Early+s.Late != n {

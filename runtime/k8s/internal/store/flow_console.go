@@ -88,7 +88,7 @@ var flowConsoleColumns = map[string][]string{
 	// Intake lane holds (0072): which issue the intake holds, why (the
 	// bounded reason), since when, when it last renewed the hold and when
 	// it released it. The blocking issue is never granted.
-	"intake_lane_holds": {"repository", "issue_number", "reason", "held_since", "observed_at", "released_at"},
+	"intake_lane_holds": {"repository", "issue_number", "reason", "cause", "held_since", "observed_at", "released_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
@@ -148,6 +148,9 @@ type FlowIntakeHold struct {
 	Repository string
 	Issue      int
 	Reason     string
+	// Cause is a readiness hold's cause (migration 0078): checking, or a
+	// definitive readiness cause; empty for a lane hold.
+	Cause      string
 	HeldSince  time.Time
 	ObservedAt time.Time
 	// ReleasedAt is set once the hold ended (the issue was recorded, or a
@@ -531,11 +534,11 @@ func (r *flowReader) intake(j *FlowJournal) {
 // held issue has no other row, so a hold that began long ago but still waits
 // stays visible. A released hold is read so the console closes its wait.
 func (r *flowReader) intakeHolds(j *FlowJournal) {
-	r.query(`SELECT repository,issue_number,reason,held_since,observed_at,released_at FROM intake_lane_holds
+	r.query(`SELECT repository,issue_number,reason,cause,held_since,observed_at,released_at FROM intake_lane_holds
  WHERE (released_at IS NULL AND observed_at>=$1) OR released_at>=$1 ORDER BY held_since DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowIntakeHold
 		var released sql.NullTime
-		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.HeldSince, &v.ObservedAt, &released); err != nil {
+		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.Cause, &v.HeldSince, &v.ObservedAt, &released); err != nil {
 			return err
 		}
 		if released.Valid {

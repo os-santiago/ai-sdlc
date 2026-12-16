@@ -356,10 +356,34 @@ the acceptance criteria. Never weaken, skip or delete a test to make it pass.
 source, refuses an unchanged candidate, and requires full verification and a
 fresh independent review. This is the only repair: another refusal ends the
 work.
-<` + VerificationFailureTag + `>
+` + missingDependenciesHint(s) + `<` + VerificationFailureTag + `>
 ` + strings.Join(lines, "\n") + `
 </` + VerificationFailureTag + `>
 `, nil
+}
+
+// MissingDependenciesHint is the fixed infrastructure hint of a
+// verification repair prompt whose failure summary reports
+// missing-dependencies (issue #1332): the offline dependency cache lacked an
+// artifact, which is a condition of the installation (an incomplete cache
+// after install or restore), not a defect the repair can fix in code. It is
+// added only when the summary reports it, so every other prompt keeps its
+// bytes.
+const MissingDependenciesHint = `The block reports missing-dependencies true: the offline dependency cache
+lacked an artifact the build needed. That is an infrastructure condition of
+this installation (an incomplete dependency cache), not a defect of the code,
+unless your change itself adds a dependency or moves one to another version.
+Do not rewrite code, tests or build files to work around a missing artifact,
+and do not remove or downgrade dependencies the repository already uses. If
+your change added or moved a dependency, keep the repository's existing
+versions instead; otherwise fix only the failures the block names, if any.
+`
+
+func missingDependenciesHint(s failuresummary.Summary) string {
+	if !s.MissingDependencies {
+		return ""
+	}
+	return MissingDependenciesHint
 }
 
 // VerificationAuthorityNote is the fixed text of a "candidate-failed"

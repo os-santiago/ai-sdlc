@@ -248,6 +248,7 @@ func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords
 			}
 			if component == "worker" && (mode == "candidate" || mode == "verification") {
 				statements = append(statements, executionPrivileges...)
+				statements = append(statements, readinessWorkerPrivileges...)
 			}
 			if mode == "verification" {
 				if component == "orchestrator" && review {
@@ -300,6 +301,7 @@ func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords
 			if admissionFeedback && component == "release-manager" {
 				statements = append(statements, admissionFeedbackSenderPrivileges...)
 				statements = append(statements, stopFeedbackSenderPrivileges...)
+				statements = append(statements, readinessFeedbackSenderPrivileges...)
 			}
 			if build && component == "release-manager" {
 				statements = append(statements, `GRANT SELECT ON build_handoffs TO aisdlc_release_manager`, `GRANT INSERT(merge_id,command_id,payload_digest) ON build_handoffs TO aisdlc_release_manager`)

@@ -1470,6 +1470,7 @@
       "alreadySatisfied": 0,
       "stopped": 5,
       "inProgress": 1,
+      "held": 0,
       "decided": 10,
       "rate": 0.45454545454545453,
       "decidedRate": 0.5,
@@ -1687,6 +1688,18 @@
           "causes": []
         },
         {
+          "class": "repository-not-ready",
+          "phase": "early",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
           "class": "other",
           "phase": "either",
           "resolved": false,
@@ -1708,6 +1721,7 @@
         "alreadySatisfied": 0,
         "stopped": 5,
         "inProgress": 1,
+        "held": 0,
         "decided": 10,
         "rate": 0.45454545454545453,
         "decidedRate": 0.5,
@@ -1915,6 +1929,18 @@
           {
             "class": "quarantined",
             "phase": "either",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "repository-not-ready",
+            "phase": "early",
             "resolved": false,
             "count": 0,
             "early": 0,

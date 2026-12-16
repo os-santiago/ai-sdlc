@@ -125,6 +125,11 @@ not hold the repository: the merge already moved `main`, and the delivery
 controller itself claims no further run of that module until the quarantine
 is cleared ([delivery controller](delivery-controller.md)).
 
+A second kind of intake hold, reason `repository-not-ready`, holds an
+issue while the repository's base revision is not ready; it uses the same
+`intake_lane_holds` row with a cause and base revision instead of a blocking
+issue. See [repository readiness](repository-readiness.md).
+
 ## Observing a hold
 
 - **Log.** The intake logs one line when a hold begins (a renewed hold is not

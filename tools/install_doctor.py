@@ -4,7 +4,7 @@ The doctor inspects what `./install.sh local` recorded and what the cluster
 reports, and prints one JSON document of checks, each with a stable reason
 code and, when it is not ok, a remedy. It never changes the host or the
 cluster: every command passes a guard that admits only `kubectl get`, one
-argument-pinned `kubectl logs` of the intake, `kind get`, the container
+argument-pinned `kubectl logs` each of the intake and the worker, `kind get`, the container
 runtime's `info` and `stats`, one argument-pinned `inspect` of each of the
 cluster's own node containers' network addresses, and two argument-pinned
 egress probes (getent and curl) in those containers, and refuses any Secret, so no
@@ -62,6 +62,14 @@ INTAKE_DEPLOYMENT = 'ai-sdlc-intake'
 INTAKE_LOG_TAIL = 300
 INTAKE_LOG_READ = ('logs', '-n', install.NAMESPACE, '--tail=%d' % INTAKE_LOG_TAIL, '--timestamps',
                    'deployment/' + INTAKE_DEPLOYMENT)
+# The worker's own log, read for the repository-readiness check: the newest
+# lines of one fixed Deployment in the runtime namespace (the worker logs one
+# bounded line per readiness attempt: repository, base revision, result,
+# cause and test names, never a URL, credential or issue content).
+WORKER_DEPLOYMENT = 'ai-sdlc-worker'
+WORKER_LOG_TAIL = 1000
+WORKER_LOG_READ = ('logs', '-n', install.NAMESPACE, '--tail=%d' % WORKER_LOG_TAIL, '--timestamps',
+                   'deployment/' + WORKER_DEPLOYMENT)
 # A restarted model gateway's current log, read only to find the event it
 # writes once its startup benchmark passed (#1126): the beginning of the
 # model-gateway container of one runtime pod, never its content in a report.
@@ -97,7 +105,8 @@ def node_networks_read(provider, node):
 
 def readonly(run, kubectl_prefix, kind, provider, cluster=None):
     """run, restricted to read-only commands: kubectl get (never a Secret, a
-    raw API path or another cluster or identity), the pinned intake log read,
+    raw API path or another cluster or identity), the pinned intake and worker
+    log reads,
     the pinned beginning of one runtime pod's model-gateway log,
     kind get clusters and kind get nodes, the container runtime's info and
     stats, and, with cluster, the pinned network-address inspect of and the
@@ -106,7 +115,7 @@ def readonly(run, kubectl_prefix, kind, provider, cluster=None):
         args = [str(a) for a in args]
         if kubectl_prefix and args[:len(kubectl_prefix)] == [str(a) for a in kubectl_prefix]:
             rest = args[len(kubectl_prefix):]
-            if tuple(rest) == INTAKE_LOG_READ or (
+            if tuple(rest) in (INTAKE_LOG_READ, WORKER_LOG_READ) or (
                     len(rest) == 7 and rest[3].startswith('pod/') and GATEWAY_POD.fullmatch(rest[3][4:])
                     and tuple(rest) == gateway_log_read(rest[3][4:])):
                 kwargs.setdefault('timeout', COMMAND_TIMEOUT)
@@ -670,6 +679,97 @@ def intake_cursor_check(run, kubectl, deployments, kubeconfig, cluster):
                  + ' (docs/operations/intake-backoff.md)')
 
 
+READINESS_NAME = r'[A-Za-z0-9_.$#-]{1,100}'
+READINESS_LINE = re.compile(r'repository readiness ([A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}) ([0-9a-f]{40}): '
+                            r'(ready|repository-not-ready|retrying|error) attempt=([0-9]{1,2})/([0-9]{1,2})'
+                            r'(?: cause=([a-z-]{1,40}))?(?: failingTests=([0-9]{1,6}))?'
+                            r'(?: flakyTests=([0-9]{1,6})(?: flaky=(' + READINESS_NAME + r'(?:,' + READINESS_NAME
+                            + r'){0,99}))?)?$')
+READINESS_DOCS = ' (docs/operations/repository-readiness.md)'
+READINESS_REMEDIES = {
+    'baseline-red': 'fix the failing build or tests on the base branch',
+    'baseline-flaky': 'fix or quarantine the named flaky tests on the base branch',
+    'cache-incomplete': 'refill the CI dependency cache (docs/operations/dependency-cache.md; rerun the install or '
+                        'the fill)',
+    'verification-unrunnable': 'make the build run offline in the sandbox',
+}
+
+
+def recheck_command(kubeconfig, context):
+    """The readiness re-check, bound to this installation's kubeconfig and
+    context (the operator's default context may select another cluster)."""
+    return ('kubectl --kubeconfig ' + str(kubeconfig) + ' --context ' + context + ' -n ' + install.NAMESPACE
+            + ' exec deploy/' + INTAKE_DEPLOYMENT
+            + ' -- /component recheck-readiness --actor <you> --note "<why the cause is fixed>"')
+
+
+def repository_readiness_check(run, kubectl, deployments, kubeconfig, context):
+    """The newest repository readiness result, read from the worker's own
+    newest log lines (the doctor never execs into a pod or reads the
+    database). Shared with the installer's post-install report."""
+    item = deployments.get(WORKER_DEPLOYMENT)
+    if item is None:
+        return check('repository-readiness', 'warn', 'worker-not-installed', 'the worker Deployment is absent',
+                     LOCAL_REMEDY)
+    if not item.get('spec', {}).get('replicas', 1):
+        return check('repository-readiness', 'ok', 'worker-inactive', 'the worker is scaled to zero')
+    result = run(kubectl + list(WORKER_LOG_READ), capture_output=True, check=False)
+    if result.returncode != 0:
+        return check('repository-readiness', 'warn', 'worker-log-unavailable', 'the worker log could not be read',
+                     'check the worker pod with kubectl -n ' + install.NAMESPACE + ' get pods')
+    latest = None
+    for line in result.stdout.splitlines():
+        stamp, _, message = line.partition(' ')
+        match = READINESS_LINE.search(message)
+        if match:
+            latest = (stamp, match)
+    if latest is None:
+        return check('repository-readiness', 'ok', 'repository-readiness-unknown',
+                     'no repository readiness attempt in the last %d worker log lines (readiness does not apply to a '
+                     'manifest without a maven-build-test tool, or no attempt ran yet)' % WORKER_LOG_TAIL)
+    stamp, match = latest
+    repository, revision, result, attempt, attempts, cause, failing, flaky_count, flaky = match.groups()
+    detail = {'repository': repository, 'baseRevision': revision, 'attempt': int(attempt), 'attempts': int(attempts),
+              'checkedAt': stamp}
+    recheck = ', then re-check with: ' + recheck_command(kubeconfig, context) + READINESS_DOCS
+    if result == 'ready':
+        return check('repository-readiness', 'ok', 'repository-ready', detail)
+    if result == 'repository-not-ready':
+        detail.update(cause=cause, failingTests=int(failing or 0))
+        if flaky:
+            detail['flakyTests'] = flaky.split(',')
+        elif flaky_count:
+            detail['flakyTests'] = []
+        if flaky_count:
+            detail['flakyTestCount'] = int(flaky_count)
+        remedy = READINESS_REMEDIES.get(cause, 'fix the cause on the base branch')
+        if cause == 'verification-unrunnable':
+            remedy += READINESS_DOCS
+        return check('repository-readiness', 'fail', 'repository-not-ready', detail, remedy + recheck)
+    detail['cause'] = cause
+    if result == 'retrying':
+        return check('repository-readiness', 'warn', 'repository-readiness-retrying', detail,
+                     'an infrastructure error; the worker retries with backoff. If it persists, check Tekton CI '
+                     '(the tekton-ci check)' + recheck)
+    return check('repository-readiness', 'warn', 'repository-readiness-error', detail,
+                 'every attempt failed for an infrastructure reason, so issues proceed with a warning; check Tekton '
+                 'CI (the tekton-ci check)' + recheck)
+
+
+def installed_repository_readiness(run, kubectl, kubeconfig, context):
+    """The repository-readiness check for the installer's post-install
+    report: the same read-only check through the same guard; any read error is
+    a warning, never a failure of the install."""
+    guarded = readonly(run, kubectl, None, None)
+    try:
+        items = get_json(guarded, kubectl, 'deployments,statefulsets', '-n', install.NAMESPACE).get('items', [])
+        deployments = {i['metadata']['name']: i for i in items if i.get('kind', 'Deployment') == 'Deployment'}
+        return repository_readiness_check(guarded, kubectl, deployments, kubeconfig, context)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return check('repository-readiness', 'warn', 'check-error', failure_detail(error),
+                     'run ./install.sh doctor later')
+
+
 def egress_remedy(provider, nodes):
     if provider == 'podman':
         return ('restore the kind network\'s forwarding rules with: sudo podman network reload ' + ' '.join(nodes)
@@ -765,7 +865,8 @@ def not_checked(ids, why):
 
 
 CLUSTER_CHECKS = ('nodes', 'node-addresses', 'cluster-egress', 'runtime-workloads', 'runtime-images', 'model-upstream', 'flow-console', 'tekton-ci',
-                  'repository-manager', 'dependency-caches', 'delivery', 'production-url', 'intake-cursor')
+                  'repository-manager', 'dependency-caches', 'delivery', 'production-url', 'intake-cursor',
+                  'repository-readiness')
 
 
 def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host_resources.observe,
@@ -858,6 +959,8 @@ def diagnose(cluster, state, cache, run=install.run, manifest=None, observe=host
     checks.append(attempt('production-url', production_url_check, guarded, kubectl, record, deployments, manifest,
                           cluster))
     checks.append(attempt('intake-cursor', intake_cursor_check, guarded, kubectl, deployments, kubeconfig, cluster))
+    checks.append(attempt('repository-readiness', repository_readiness_check, guarded, kubectl, deployments,
+                          kubeconfig, 'kind-' + cluster))
     return report(cluster, checks)
 
 

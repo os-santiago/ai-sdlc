@@ -60,3 +60,16 @@ var stopFeedbackSenderPrivileges = []string{
 	// A lane planned after the stop (a relabel) makes the stop stale.
 	`GRANT SELECT(created_at) ON work_items TO aisdlc_release_manager`,
 }
+
+// Readiness feedback (issue #1339; only an installation that enables
+// admission feedback): the release manager reads the readiness holds (the
+// hold's identity, reason, cause and times, through migration 0078's
+// SELECT-only policy), records one pending comment per hold and moves it
+// through intent to its outcome. It cannot change a row's issue, hold or
+// cause once recorded, nor write a hold.
+var readinessFeedbackSenderPrivileges = []string{
+	`GRANT SELECT ON readiness_feedback TO aisdlc_release_manager`,
+	`GRANT INSERT(repository,issue_number,held_since,cause) ON readiness_feedback TO aisdlc_release_manager`,
+	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON readiness_feedback TO aisdlc_release_manager`,
+	`GRANT SELECT(repository,issue_number,reason,cause,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_release_manager`,
+}

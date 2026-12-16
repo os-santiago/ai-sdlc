@@ -56,6 +56,7 @@ credentials or error text.
 | `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, `merged-outside` the controller, or `refusal-denied` (a required-check-failed stop the journal refused to record) |
 | `ai_sdlc_quarantined` | gauge | `journal` | Whether an uncertain effect quarantines the release manager's publication or merge journal, sampled each poll |
 | `ai_sdlc_intake_held` | gauge | `reason` | Eligible issues the intake holds after its latest complete scan (see below) |
+| `ai_sdlc_intake_readiness_fail_open_total` | counter | `warning` | Eligible revisions the intake recorded without a ready repository: the readiness gate failed open (see below) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | counter | none | Eligible revisions the intake recorded without the repository lane check because it could not run (see below) |
 | `ai_sdlc_intake_hold_release_failures_total` | counter | none | Complete intake scans that could not release the holds they no longer renewed (see below) |
 | `ai_sdlc_receiver_rejections_total` | counter | `component`, `operation`, `reason` | Each signed delivery a component's runtime boundary or inbox refused |
@@ -97,6 +98,10 @@ reconciler logs a "stopped safely" line. `stage` is the same bounded value the
 line names:
 
 - worker `candidate`: `execution.DiagnosticStage`;
+- worker `repository-readiness`: `unclassified` (a readiness attempt stopped
+  without a result: authority lost, its lease lost or the journal
+  unavailable; the lease lapses and the next claim retries, see
+  [repository readiness](repository-readiness.md));
 - verifier `review`: `reviewflow.DiagnosticStage`;
 - verifier `verification`: `verificationflow.DiagnosticStage`, including
   `refused-<reason>` for a correct refusal of the candidate;
@@ -138,6 +143,11 @@ line names:
   outcome is journaled `uncertain` and logged `stop feedback: uncertain`,
   not counted here (see
   [stop feedback](admission-feedback.md#stop-feedback)).
+- release manager `readiness-feedback`, only when admission feedback is
+  enabled: `unclassified` (the readiness feedback journal's sweep, candidate
+  read, record, begin, release or finish failed, or the write fence could
+  not be read: that send returns to pending; see
+  [readiness feedback](admission-feedback.md#readiness-feedback)).
 
 Model stages embed `modelbroker.SafeFailureStage`. The verifier's
 `repair-handoff` loop names the step that stopped (`repairflow.FailureStage`,
@@ -325,8 +335,8 @@ max_over_time(ai_sdlc_quarantined{journal="merge"}[15m]) == 1
 `ai_sdlc_intake_held{reason="repository-busy"}` is the number of eligible
 issues the intake holds after its latest complete scan, because another
 issue's lane of the same repository is not terminal
-([one lane per repository](repository-lanes.md)). `reason` has the one value
-`repository-busy`. It is set after each complete scan, so an incomplete scan
+([one lane per repository](repository-lanes.md)). `reason` is
+`repository-busy` for these holds (`repository-not-ready` is described below). It is set after each complete scan, so an incomplete scan
 keeps the previous value. A hold is expected while the earlier lane runs.
 The lane check's limits are idle bounds, not a total hold time: each one
 restarts while the lane works (a claimed generation holds until its command
@@ -349,6 +359,24 @@ the intake also logs a warning. Any increase needs attention:
 
 ```promql
 increase(ai_sdlc_intake_lane_check_unavailable_total[1h]) > 0
+```
+
+`ai_sdlc_intake_held{reason="repository-not-ready"}` counts the issues held
+because the repository is not ready at its base revision, or while its
+readiness is being checked ([repository readiness](repository-readiness.md)).
+A hold that lasts is expected while the base branch is red; it ends by
+itself once a fix moves the base revision or an operator re-checks.
+
+`ai_sdlc_intake_readiness_fail_open_total{warning}` counts eligible
+revisions recorded without a ready repository because the readiness
+machinery could not decide: `readiness-error` (every attempt ended in an
+infrastructure error), `readiness-unclaimed` (no worker claimed the request
+within 10 minutes), `readiness-overdue` (unfinished 4 h 30 min after the
+request) or `gate-unavailable` (schema or grants older than migration
+0078). The intake logs a warning per issue. Any increase needs attention:
+
+```promql
+increase(ai_sdlc_intake_readiness_fail_open_total[1h]) > 0
 ```
 
 `ai_sdlc_intake_hold_release_failures_total` counts complete scans that
@@ -412,7 +440,8 @@ Expected series per component:
 | `ai_sdlc_merge_parked` | 3 | 3 (release manager only) |
 | `ai_sdlc_already_satisfied_reviews_total` | 3 | Fewer than 3 (verifier only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
-| `ai_sdlc_intake_held` | 1 | 1 (intake only) |
+| `ai_sdlc_intake_held` | 2 | 2 (intake only) |
+| `ai_sdlc_intake_readiness_fail_open_total` | 4 | 4 (intake only) |
 | `ai_sdlc_intake_lane_check_unavailable_total` | 1 | 1 (intake only) |
 | `ai_sdlc_intake_hold_release_failures_total` | 1 | 1 (intake only) |
 | `ai_sdlc_receiver_rejections_total` | 256 | 0 under a healthy installation |

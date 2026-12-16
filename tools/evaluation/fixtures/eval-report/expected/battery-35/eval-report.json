@@ -38,6 +38,7 @@
     "alreadySatisfied": 0,
     "stopped": 0,
     "inProgress": 0,
+    "held": 0,
     "incomplete": 0,
     "decided": 6,
     "rate": 1.0,
@@ -168,6 +169,15 @@
       {
         "class": "quarantined",
         "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "repository-not-ready",
+        "phase": "early",
         "resolved": false,
         "count": 0,
         "early": 0,
@@ -719,7 +729,7 @@
     {
       "kind": "factory",
       "name": "battery-35-factory.json",
-      "sha256": "sha256:feb308d991ca60a0c4c6419e860195a5447722748aab5fa8b9596e32946b0216",
+      "sha256": "sha256:77629e45d67983a14297e2e57141f0209753b1303214deae63f5c759f3c64eee",
       "now": "2026-11-26T08:30:00Z",
       "events": 103,
       "truncated": false,

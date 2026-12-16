@@ -103,7 +103,8 @@ class FakeRun:
         if 'logs' in args and '-c' in args:
             return completed(args, self.cluster.get('gatewayLog', ''))
         if 'logs' in args:
-            log = self.cluster.get('intakeLog', '')
+            key = 'workerLog' if args[-1] == 'deployment/' + install_doctor.WORKER_DEPLOYMENT else 'intakeLog'
+            log = self.cluster.get(key, '')
             return completed(args, '', 1) if log is None else completed(args, log)
         verb = args[args.index('get'):]
         if verb[1:3] == ['namespace', 'kube-system']:
@@ -190,7 +191,7 @@ class DoctorTests(unittest.TestCase):
             if tool.startswith('kubectl'):
                 rest = args[args.index('--request-timeout') + 2:]
                 if rest[0] == 'logs':
-                    self.assertIn(tuple(rest), (install_doctor.INTAKE_LOG_READ,
+                    self.assertIn(tuple(rest), (install_doctor.INTAKE_LOG_READ, install_doctor.WORKER_LOG_READ,
                                                 install_doctor.gateway_log_read(rest[3][4:])))
                 else:
                     self.assertEqual(rest[0], 'get', args)
@@ -215,7 +216,8 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(list(checks), ['installation-record', 'host-tools', 'container-runtime', 'host-resources',
                                         'kind-cluster', 'nodes', 'node-addresses', 'cluster-egress', 'runtime-workloads', 'runtime-images',
                                         'model-upstream', 'flow-console', 'tekton-ci', 'repository-manager', 'dependency-caches',
-                                        'delivery', 'production-url', 'intake-cursor'])
+                                        'delivery', 'production-url', 'intake-cursor',
+                                        'repository-readiness'])
         for item in report['checks']:
             self.assertEqual(set(item), {'id', 'status', 'reason', 'detail', 'remedy'})
             self.assertEqual(item['status'], 'ok', item)
@@ -423,7 +425,138 @@ class DoctorTests(unittest.TestCase):
         self.cluster[install.NAMESPACE][0]['spec']['replicas'] = 0
         _, checks = self.diagnose()
         self.assertEqual(checks['intake-cursor']['reason'], 'intake-inactive')
-        self.assertFalse(any('logs' in c for c in self.run.calls))
+        self.assertFalse(any('logs' in c and c[-1] == 'deployment/ai-sdlc-intake' for c in self.run.calls))
+
+    def readiness(self, log):
+        self.cluster['workerLog'] = log
+        _, checks = self.diagnose()
+        self.assertReadOnly()
+        return checks['repository-readiness']
+
+    READINESS_PREFIX = '2026-12-16T01:%02d:00.000000000Z 2026/12/16 01:%02d:00 '
+    REVISION = 'c' * 40
+
+    def readiness_line(self, minute, rest):
+        return (self.READINESS_PREFIX % (minute, minute) + 'repository readiness example/app ' + self.REVISION
+                + ': ' + rest + '\n')
+
+    def test_repository_readiness_is_unknown_without_an_attempt_in_the_worker_log(self):
+        result = self.readiness('2026-12-16T01:00:00Z 2026/12/16 01:00:00 work item 7 started\n'
+                                + self.READINESS_PREFIX % (1, 1) + 'intake repository readiness of base revision '
+                                + self.REVISION + ': pending\n')
+        self.assertEqual((result['status'], result['reason']), ('ok', 'repository-readiness-unknown'))
+        self.assertIn('last %d worker log lines' % install_doctor.WORKER_LOG_TAIL, result['detail'])
+        self.assertIn('maven-build-test', result['detail'])
+
+    def test_repository_readiness_reports_the_newest_ready_result(self):
+        result = self.readiness(self.readiness_line(1, 'repository-not-ready attempt=1/3 cause=baseline-red failingTests=2')
+                                + self.readiness_line(9, 'ready attempt=1/3'))
+        self.assertEqual((result['status'], result['reason']), ('ok', 'repository-ready'))
+        self.assertEqual(result['detail'], {'repository': 'example/app', 'baseRevision': self.REVISION,
+                                            'attempt': 1, 'attempts': 3,
+                                            'checkedAt': '2026-12-16T01:09:00.000000000Z'})
+        self.assertIsNone(result['remedy'])
+
+    def test_repository_not_ready_fails_with_a_remedy_per_cause(self):
+        expected = {'baseline-red': 'fix the failing build or tests on the base branch',
+                    'baseline-flaky': 'fix or quarantine the named flaky tests on the base branch',
+                    'cache-incomplete': 'refill the CI dependency cache (docs/operations/dependency-cache.md',
+                    'verification-unrunnable': 'make the build run offline in the sandbox'}
+        for cause, remedy in expected.items():
+            with self.subTest(cause=cause):
+                result = self.readiness(self.readiness_line(3, 'repository-not-ready attempt=1/3 cause=' + cause))
+                self.assertEqual((result['status'], result['reason']), ('fail', 'repository-not-ready'))
+                self.assertEqual(result['detail']['cause'], cause)
+                self.assertEqual(result['detail']['failingTests'], 0)
+                self.assertTrue(result['remedy'].startswith(remedy), result['remedy'])
+                self.assertIn('kubectl --kubeconfig ' + str(self.state / 'kubeconfig') + ' --context kind-' + CLUSTER
+                              + ' -n ' + install.NAMESPACE + ' exec deploy/ai-sdlc-intake -- /component '
+                              'recheck-readiness --actor <you> --note', result['remedy'])
+                self.assertTrue(result['remedy'].endswith('(docs/operations/repository-readiness.md)'))
+        result = self.readiness(self.readiness_line(
+            4, 'repository-not-ready attempt=2/3 cause=baseline-flaky failingTests=1 flakyTests=3 '
+               'flaky=com.example.FooTest#bar,Baz$Inner.qux'))
+        self.assertEqual(result['detail']['flakyTests'], ['com.example.FooTest#bar', 'Baz$Inner.qux'])
+        self.assertEqual((result['detail']['flakyTestCount'], result['detail']['failingTests']), (3, 1))
+        self.assertEqual(result['detail']['attempt'], 2)
+
+    def test_repository_readiness_retrying_and_error_warn(self):
+        result = self.readiness(self.readiness_line(5, 'retrying attempt=2/3 cause=infrastructure'))
+        self.assertEqual((result['status'], result['reason']), ('warn', 'repository-readiness-retrying'))
+        self.assertEqual(result['detail']['cause'], 'infrastructure')
+        self.assertIn('recheck-readiness', result['remedy'])
+        result = self.readiness(self.readiness_line(5, 'retrying attempt=2/3 cause=infrastructure')
+                                + self.readiness_line(7, 'error attempt=3/3 cause=infrastructure'))
+        self.assertEqual((result['status'], result['reason']), ('warn', 'repository-readiness-error'))
+        self.assertIn('issues proceed with a warning', result['remedy'])
+        self.assertIn('Tekton CI', result['remedy'])
+
+    def test_repository_readiness_ignores_a_malformed_line(self):
+        result = self.readiness(self.readiness_line(5, 'ready attempt=1/3 note=https://example.com/token')
+                                + self.READINESS_PREFIX % (6, 6) + 'repository readiness example/app abc: ready '
+                                'attempt=1/3\n')
+        self.assertEqual(result['reason'], 'repository-readiness-unknown')
+
+    def test_repository_readiness_worker_absent_inactive_or_unreadable(self):
+        self.assertEqual(self.readiness(None)['reason'], 'worker-log-unavailable')
+        self.assertEqual(self.readiness(None)['status'], 'warn')
+        worker = next(d for d in self.cluster[install.NAMESPACE] if d['metadata']['name'] == 'ai-sdlc-worker')
+        worker['spec']['replicas'] = 0
+        result = self.readiness(self.readiness_line(1, 'ready attempt=1/3'))
+        self.assertEqual((result['status'], result['reason']), ('ok', 'worker-inactive'))
+        self.assertFalse(any('logs' in c and c[-1] == 'deployment/ai-sdlc-worker' for c in self.run.calls))
+        self.cluster[install.NAMESPACE].remove(worker)
+        result = self.readiness('')
+        self.assertEqual((result['status'], result['reason']), ('warn', 'worker-not-installed'))
+
+    def test_guard_admits_the_pinned_worker_log_read_only(self):
+        ran = []
+        kubectl = ['kubectl', '--kubeconfig', 'k', '--context', 'kind-x']
+        guarded = install_doctor.readonly(lambda args, **kw: ran.append(args), kubectl, 'kind', 'podman', CLUSTER)
+        guarded(kubectl + list(install_doctor.WORKER_LOG_READ))
+        self.assertEqual(len(ran), 1)
+        log = list(install_doctor.WORKER_LOG_READ)
+        for args in (kubectl + log + ['-f'], kubectl + log[:-1] + ['deployment/ai-sdlc-orchestrator'],
+                     kubectl + ['logs', '-n', 'kube-system'] + log[3:],
+                     kubectl + log[:3] + ['--tail=100000'] + log[4:], kubectl + log[:-1] + ['secret/ai-sdlc-worker']):
+            with self.subTest(args=args), self.assertRaises(install_doctor.NotReadOnly):
+                guarded(args)
+        self.assertEqual(len(ran), 1)
+
+    def test_installer_reports_readiness_through_the_guard_without_failing(self):
+        kubectl = ['/usr/bin/kubectl', '--kubeconfig', self.state / 'kubeconfig', '--context', 'kind-' + CLUSTER]
+        self.cluster['workerLog'] = self.readiness_line(2, 'repository-not-ready attempt=1/3 cause=cache-incomplete')
+        fake = FakeRun(self.cluster)
+        result = install.repository_readiness_report(kubectl, self.state / 'kubeconfig', 'kind-' + CLUSTER, runner=fake)
+        self.assertEqual((result['status'], result['reason']), ('fail', 'repository-not-ready'))
+        self.assertEqual(set(result), {'status', 'reason', 'detail', 'remedy'})
+        self.assertIn('Repository readiness: fail (repository-not-ready): refill the CI dependency cache',
+                      install.repository_readiness_line(result))
+        self.assertTrue(all(c[5] in ('get', 'logs') for c in fake.calls), fake.calls)
+        # No attempt yet: the operator is told when it runs and to rerun the doctor.
+        self.cluster['workerLog'] = ''
+        result = install.repository_readiness_report(kubectl, self.state / 'kubeconfig', 'kind-' + CLUSTER,
+                                                     runner=FakeRun(self.cluster))
+        self.assertEqual((result['status'], result['reason']), ('ok', 'repository-readiness-unknown'))
+        self.assertIn('first eligible issue or within 30 minutes; run ./install.sh doctor later',
+                      install.repository_readiness_line(result))
+        # An unreadable API is a warning, never an exception that fails the install.
+        result = install.repository_readiness_report(kubectl, self.state / 'kubeconfig', 'kind-' + CLUSTER,
+                                                     runner=lambda args, **kw: completed(args, '', 1))
+        self.assertEqual((result['status'], result['reason']), ('warn', 'check-error'))
+        result = install.repository_readiness_report(
+            kubectl, self.state / 'kubeconfig', 'kind-' + CLUSTER,
+            runner=lambda args, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(args, 60)))
+        self.assertEqual((result['status'], result['detail']), ('warn', 'a read-only command timed out'))
+
+    def test_local_reports_readiness_only_with_tekton_ci_after_the_warm_fill(self):
+        import inspect
+        source = inspect.getsource(install._main)
+        self.assertEqual(source.count('repository_readiness_report('), 1)
+        self.assertIn('repository_readiness_report(kubectl, kubeconfig, kube_context) if tekton_ci else None', source)
+        self.assertLess(source.index('verifier_mcs_then_warm('), source.index('repository_readiness_report('))
+        self.assertLess(source.index('repository_readiness_report('), source.index("'repositoryReadiness'"))
+        self.assertLess(source.index("'repositoryReadiness'"), source.index('installation.json'))
 
     def test_unrecognized_recorded_container_runtime_fails_without_running_it(self):
         self.record['provider'] = 'sh'

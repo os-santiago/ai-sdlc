@@ -39,6 +39,15 @@ var executionPrivileges = []string{
 	`GRANT SELECT(repository,issue_number,issue_revision,decision,risk,policy_version,correlation_id,reasons,required_gates) ON admissions TO aisdlc_worker`,
 }
 
+// readinessWorkerPrivileges let the worker run repository readiness
+// (migration 0078): it reads the records, claims one under a lease, renews
+// the lease and records the attempt's result. It cannot insert or delete a
+// record, nor write the request or the operator's re-check columns.
+var readinessWorkerPrivileges = []string{
+	`GRANT SELECT(repository,base_revision,state,cause,attempts,lease_token,lease_until,next_attempt_at,requested_at,started_at,finished_at) ON repository_readiness TO aisdlc_worker`,
+	`GRANT UPDATE(state,cause,attempts,lease_token,lease_until,next_attempt_at,flaky_tests,failing_tests,pipeline_runs,started_at,finished_at) ON repository_readiness TO aisdlc_worker`,
+}
+
 // externalRepairWorkerPrivileges are granted only to an installation that
 // enables external review repair: the worker reads the round its live child
 // names (sanitized items; row-level security limits it to that round).

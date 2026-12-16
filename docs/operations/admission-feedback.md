@@ -479,6 +479,35 @@ The comment is posted by the same writer, with the same publication
 credential and the same single effect (create one comment), as admission
 feedback.
 
+## Readiness feedback
+
+When the intake holds an eligible issue because the repository is not ready
+at its base revision ([repository readiness](repository-readiness.md),
+issue #1339) with a definitive cause (`baseline-red`, `baseline-flaky`,
+`cache-incomplete`, `verification-unrunnable`), the release manager posts
+**one comment** per hold episode, under this option. The comment is a fixed
+template per cause, opens with `<!-- ai-sdlc:readiness-feedback v1 -->`,
+says the issue needs no change and starts by itself once the repository is
+ready, and links the readiness document. It never contains issue text, test
+names or build output.
+
+- A hold is commented on once it has lasted 2 minutes
+  (`store.ReadinessFeedbackSettle`), only while a scan renewed it in the last
+  10 minutes, and never while its cause is `checking`.
+- One row per hold episode (`readiness_feedback`, key repository, issue and
+  the hold's start): a hold whose cause changes is the same episode. At most
+  3 comments per issue over its lifetime.
+- The row moves `pending` → `intent` before the forge call, and the write
+  fence re-checks that the hold continues and the option is still on; a
+  released hold's pending row is superseded, and an intent older than the
+  stop feedback bound is uncertain, never sent again.
+
+The release manager logs `readiness feedback: sent`, `uncertain` or
+`superseded` and `readiness feedback stopped safely` (metric
+`ai_sdlc_stops_total{loop="readiness-feedback"}`). Migration 0078 creates
+the journal; role provisioning grants it to the release manager only with
+admission feedback on.
+
 ## Observe it
 
 The release manager logs `admission feedback: sent`, `uncertain` or
