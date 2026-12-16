@@ -198,6 +198,11 @@ BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', 
                  ('deliveryApproval', '--delivery-approval'), ('flowConsole', '--flow-console'),
                  ('dependencyOverlay', '--dependency-overlay'), ('dependencyCacheAuto', '--dependency-cache-auto'),
                  ('verificationDependencyMaintenance', '--verification-dependency-maintenance'))
+# Boolean fields whose default is not off. install.admissionFeedback is on
+# whenever install.publication is (docs/operations/admission-feedback.md#openshift-beta-and-quickstart-defaults):
+# a newcomer's issue that admission blocks gets a comment naming the fix
+# instead of waiting silently. false opts out.
+BOOLEAN_DEFAULTS = {'admissionFeedback': lambda spec: spec.get('publication') is True}
 INTEGER_FLAGS = (('generationSeconds', '--generation-seconds'), ('generationSteps', '--generation-steps'),
                  ('generationAnswerTokens', '--generation-answer-tokens'),
                  ('generationToolCalls', '--generation-tool-calls'), ('generationToolSeconds', '--generation-tool-seconds'))
@@ -229,6 +234,15 @@ PRODUCTION_EXPOSURES = ('nodeport', 'route')
 _DNS_SUBDOMAIN = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
 # The production role's module name grammar (roles/production/tasks/main.yml).
 _MODULE = re.compile(r'[a-z0-9]+([._-][a-z0-9]+)*')
+
+
+def flag_enabled(spec, key):
+    """Whether a BOOLEAN_FLAGS field is on: its value, or its default
+    (BOOLEAN_DEFAULTS, else off) when the field is absent."""
+    if key in spec:
+        return spec[key] is True
+    default = BOOLEAN_DEFAULTS.get(key)
+    return bool(default and default(spec))
 
 
 def _unique(pairs):
@@ -426,6 +440,9 @@ def validate(config):
         raise ValueError('install.publication requires install.independentReview')
     if spec.get('merge') and not spec.get('publication'):
         raise ValueError('install.merge requires install.publication')
+    if spec.get('admissionFeedback') and not spec.get('publication'):
+        raise ValueError('install.admissionFeedback requires install.publication (it comments with the publication '
+                         'credential); remove it or set it to false')
     if spec.get('merge') and spec.get('githubAuth', 'none') != 'gh-cli':
         raise ValueError('install.merge requires install.githubAuth gh-cli')
     if spec.get('delivery') and not (spec.get('projectManifest') and spec.get('merge') and tekton):
@@ -1353,7 +1370,7 @@ def installer_args(config, command='local'):
     if 'runtimeClass' in spec:
         argv += ['--runtime-class', spec['runtimeClass']]
     for key, flag in BOOLEAN_FLAGS:
-        if spec.get(key):
+        if flag_enabled(spec, key):
             argv.append(flag)
     if spec.get('githubAuth', 'none') != 'none':
         argv += ['--github-auth', spec['githubAuth']]

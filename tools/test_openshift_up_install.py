@@ -655,6 +655,48 @@ class ConfigTests(Base):
         self.assertEqual(up.installer_args(config, 'status')[0], 'status')
         self.assertNotIn('--profile', up.installer_args(config, 'status'))
 
+    def test_admission_feedback_is_on_with_publication_unless_opted_out(self):
+        # The example enables it explicitly; an absent field defaults to
+        # install.publication; false opts out (docs/operations/admission-feedback.md).
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        self.assertIs(json.loads(EXAMPLE.read_text())['install']['admissionFeedback'], True)
+        for command in ('local', 'plan'):
+            self.assertIn('--admission-feedback', up.installer_args(up.load(self.write()), command))
+        path = self.write()
+        document = json.loads(path.read_text())
+        document['install'].pop('admissionFeedback')
+        path.write_text(json.dumps(document))
+        defaulted = up.load(path)
+        self.assertTrue(up.flag_enabled(defaulted['install'], 'admissionFeedback'))
+        for command in ('local', 'plan'):
+            self.assertIn('--admission-feedback', up.installer_args(defaulted, command))
+        opted_out = up.load(self.write(install={'admissionFeedback': False}))
+        jsonschema.validate(json.loads((self.dir / 'ocp.json').read_text()), schema)
+        for command in ('local', 'plan'):
+            self.assertNotIn('--admission-feedback', up.installer_args(opted_out, command))
+        # Without publication there is no credential to comment with: off by
+        # default, and an explicit true is refused before any change.
+        unpublished = {'publication': False, 'merge': False, 'delivery': False, 'deliveryRegistry': None}
+        config = json.loads(EXAMPLE.read_text())
+        for key, value in unpublished.items():
+            if value is None:
+                config['install'].pop(key)
+            else:
+                config['install'][key] = value
+        config['install'].pop('admissionFeedback')
+        self.assertNotIn('--admission-feedback', up.installer_args(up.validate(copy.deepcopy(config))))
+        config['install']['admissionFeedback'] = True
+        with self.assertRaisesRegex(ValueError, 'install.admissionFeedback requires install.publication'):
+            up.validate(config)
+        # A field that is not a boolean is refused by both.
+        config = json.loads(EXAMPLE.read_text())
+        config['install']['admissionFeedback'] = 'yes'
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(config, schema)
+        with self.assertRaises(ValueError):
+            up.validate(config)
+
     def test_a_token_rotation_is_an_up_flag_never_a_configuration_field(self):
         config = up.load(self.write())
         self.assertNotIn('--refresh-model-credential', up.installer_args(config, 'local'))
@@ -1934,7 +1976,8 @@ class DemoOptionsTests(Base):
         # Without independent review: no publication chain and no review-dependent option.
         NO_REVIEW = {'independentReview': False, 'publication': False, 'merge': False, 'delivery': False,
                      'deliveryRegistry': None, 'externalReviewRepair': None, 'reviewRepair': False,
-                     'reviewVerdictReask': False, 'verificationRepair': False, 'verificationDependencyMaintenance': False}
+                     'reviewVerdictReask': False, 'verificationRepair': False, 'verificationDependencyMaintenance': False,
+                     'admissionFeedback': False}
         cases = [
             ({'repositoryManager': dict(nexus, egressCIDRs=['10.0.0.0/8'])}, 'public IPv4 networks'),
             ({'repositoryManager': None}, 'dependencyOverlay requires'),

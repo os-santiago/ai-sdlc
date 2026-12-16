@@ -73,7 +73,8 @@ REQUIRED = ('apiVersion', 'kind', 'cluster', 'repository', 'profile')
 OPTIONAL = {'provider': str, 'githubAuth': str, 'images': str, 'release': str, 'modelUpstream': str,
             'modelCredentialFile': str, 'modelPreset': str, 'projectManifest': str, 'generateManifest': bool,
             'flowConsole': bool, 'workers': int, 'timeout': str, 'skipModelProbe': bool, 'recorded': dict,
-            'allowReleaseMismatch': bool, 'resolvedRevision': str, 'bridgeConfig': str, 'modelUrl': str}
+            'allowReleaseMismatch': bool, 'resolvedRevision': str, 'bridgeConfig': str, 'modelUrl': str,
+            'admissionFeedback': bool}
 PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest', 'bridgeConfig')
 
 # Seams to the generators of the other epic items (#1113). Each is optional:
@@ -238,7 +239,7 @@ def validate(answers, allow_missing=False):
         if answers.get('repository') and not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', answers['repository']):
             raise ValueError('repository must be OWNER/REPO')
         for key in ('modelUpstream', 'modelPreset', 'modelCredentialFile', 'projectManifest', 'generateManifest',
-                    'bridgeConfig', 'modelUrl'):
+                    'bridgeConfig', 'modelUrl', 'admissionFeedback'):
             if answers.get(key):
                 raise ValueError(key + ' requires the delivery profile')
     return answers
@@ -295,6 +296,11 @@ def collect(args, interactive, prompt=input):
             raise ValueError('Flag --%s conflicts with %s in the quickstart configuration; edit the file or drop the flag'
                              % (flag.replace('_', '-'), key))
         answers[key] = value
+    if getattr(args, 'no_admission_feedback', False):
+        if answers.get('admissionFeedback') is True:
+            raise ValueError('Flag --no-admission-feedback conflicts with admissionFeedback in the quickstart '
+                             'configuration; edit the file or drop the flag')
+        answers['admissionFeedback'] = False
     if interactive:
         if 'cluster' not in answers:
             answers['cluster'] = ask('Cluster name (a new kind cluster on this host)', DEFAULT_CLUSTER, prompt=prompt)
@@ -334,6 +340,10 @@ def collect(args, interactive, prompt=input):
     if profile == 'delivery':
         answers.setdefault('githubAuth', 'gh-cli')
         answers.setdefault('flowConsole', True)
+        # An issue admission blocks gets a comment naming the fix (for
+        # example a missing ## Acceptance criteria section), instead of
+        # waiting silently (docs/operations/admission-feedback.md).
+        answers.setdefault('admissionFeedback', True)
     # Missing required values are reported with the prerequisites
     # (missing_inputs); main validates strictly before any effect.
     return validate(answers, allow_missing=True)
@@ -891,6 +901,8 @@ def cli_options(answers, files, command):
         options += ['--github-auth', answers['githubAuth']]
     if answers.get('flowConsole'):
         options.append('--flow-console')
+    if answers.get('admissionFeedback'):
+        options.append('--admission-feedback')
     if files.get('modelUpstream'):
         options += ['--model-upstream', str(files['modelUpstream'])]
         if answers.get('skipModelProbe'):
@@ -945,6 +957,9 @@ def plan_summary(plan):
                  ('independentReviewEnabled', 'publicationEnabled', 'mergeEnabled', 'flowConsoleEnabled')),
              'images: ' + str(((plan.get('images') or {}).get('image') or {}).get('tag', 'committed lock')),
              'GitHub access: ' + str(plan.get('githubAuth'))]
+    if plan.get('publicationEnabled'):
+        lines.append('admission feedback: ' + ('on (a blocked issue gets a comment naming the fix)'
+                                               if plan.get('admissionFeedbackEnabled') else 'off'))
     if plan.get('modelUpstream'):
         lines.append('model upstream: ' + json.dumps(plan['modelUpstream'], sort_keys=True))
     budget = (plan.get('resourceBudget') or {}).get('estimate')
@@ -1073,6 +1088,7 @@ def parser():
     result.add_argument('--project-manifest', type=Path, help='Reviewed ai-sdlc.project/v1 manifest; quickstart installs a copy')
     result.add_argument('--generate-manifest', action='store_true', default=None, help='Propose a manifest from the repository (when available)')
     result.add_argument('--flow-console', action='store_true', default=None, help='Install the read-only flow console (default with delivery)')
+    result.add_argument('--no-admission-feedback', action='store_true', help='Delivery: do not comment on an issue that admission did not start (on by default; docs/operations/admission-feedback.md)')
     result.add_argument('--workers', type=int)
     result.add_argument('--timeout', help='Rollout timeout passed to local (default 10m)')
     result.add_argument('--skip-model-probe', action='store_true', default=None)

@@ -39,6 +39,17 @@ endpoint document, and `install.modelCredentialFile` at its token file:
 token, run `up --refresh-model-credential`. The remote model bridge and
 `modelBridge` below are a development convenience, not the path for teams.
 
+**First issue.** Once `up` reports the console, create the `ai-sdlc:shadow`
+label in the repository, file an issue with a **`## Acceptance criteria`
+heading and a bullet list** ([issue format](../try-it.md#issue-format)) and
+add the label as the account the installation authorized. `## Expected` or
+any other heading leaves the issue `needs-clarification`. With
+`install.publication`, up turns on
+[admission feedback](admission-feedback.md#openshift-beta-and-quickstart-defaults)
+(`install.admissionFeedback`, the example sets it), so such an issue gets one
+comment, under the publication credential's account, that names the fix. Set
+`"admissionFeedback": false` to opt out.
+
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it
 would delete and stop, and `--forget-state` for a cluster that is already gone.

@@ -11,7 +11,11 @@ is still refused, because it also heads sign-off notes, but its author now
 gets a comment that names the heading to use.
 
 Admission feedback posts **one comment on the issue** that names each problem
-with a fixed reason code and says how to fix it. It is **off by default**.
+with a fixed reason code and says how to fix it. It is **on by default** for
+the two newcomer paths, `./install.sh openshift up` and the quickstart's
+`delivery` profile, whenever publication is on, and **off by default** for a
+plain `./install.sh local` ([defaults](#openshift-beta-and-quickstart-defaults)).
+Every default has an explicit opt-out ([turn it off](#turn-it-off)).
 
 ## What is posted
 
@@ -134,14 +138,62 @@ The writer (`admissionfeedback.Writer`) has one effect: create one comment on
 one issue of the credential's repository. It never edits or deletes comments,
 and never changes labels or the issue state.
 
-## Why off by default
+## OpenShift beta and quickstart defaults
 
-Every outward forge write in this runtime is gated behind an explicit
-installation option (`--publication`, `--merge`, `--external-review-repair`).
-A comment is public, written under a credential that may be a person's
-account, and repeated across every issue an installation admits. Turning it on
-is the operator's decision. When it is off, nothing is journaled, the journal
-grants are revoked, and the release manager runs no feedback step.
+On the live OpenShift beta, an issue written with `## Expected` instead of
+`## Acceptance criteria` stayed blocked with no visible reason. A team
+installing ai-sdlc for the first time has no reason to look in the
+`admissions` table, so the two paths built for newcomers turn the comment on:
+
+| Path | Default | Opt out |
+|---|---|---|
+| `./install.sh openshift up` | on when `install.publication` is true (`examples/openshift-beta.json` sets `install.admissionFeedback: true` explicitly) | `"admissionFeedback": false` in the `install` block |
+| `./install.sh quickstart`, profile `delivery` | on (`--admission-feedback` is passed to `plan` and `local`, recorded as `admissionFeedback: true` in `quickstart.json`) | `--no-admission-feedback`, recorded as `admissionFeedback: false` |
+| `./install.sh local` | off | (enable with `--admission-feedback`) |
+
+Without publication, `up` leaves it off by default and refuses an explicit
+`install.admissionFeedback: true`, before any change. The quickstart's
+`shadow` and `maintenance` profiles never publish, so they never comment.
+
+The plain installer keeps it off. Every outward forge write of
+`./install.sh local` is gated behind an explicit option (`--publication`,
+`--merge`, `--external-review-repair`): it is the building block that
+evaluation kits and scripted installs pin flag by flag, so a new comment must
+not appear under them silently. `up` and quickstart choose for the operator
+already (they turn on publication, merge and the console), and the feedback
+comment is what makes their admission decisions visible.
+
+Before you rely on the default, know what it writes:
+
+- the comment is public, on the repository's issue, under the publication
+  credential's account. With `githubAuth: gh-cli` that is the account of your
+  `gh` session, often a person's;
+- at most one comment per issue revision and five per issue
+  ([once per revision](#once-per-revision-at-most-once)), only from the fixed
+  templates, never with issue text;
+- the installer checks, when it imports or revalidates the publication
+  credential, that the credential reports the `repo` (or `public_repo`)
+  scope. A fine-grained token reports none and is refused with a message that
+  names the opt-out.
+
+An existing OpenShift installation whose file has no `admissionFeedback`
+field gains the comment on its next `up`. Set the field to `false` first to
+keep it off.
+
+## Turn it off
+
+- OpenShift: set `"admissionFeedback": false` in the `install` block and run
+  `./install.sh openshift up --config FILE` again.
+- Quickstart: pass `--no-admission-feedback` on the first run. For an
+  existing installation, set `"admissionFeedback": false` in its
+  `quickstart.json` and rerun `./install.sh quickstart --config
+  quickstart.json` (a flag that contradicts the file is refused, as for every
+  quickstart answer).
+- `./install.sh local`: run it again without `--admission-feedback`.
+
+When it is off, nothing is journaled, the journal grants are revoked, and the
+release manager runs no feedback step. Admission decisions are then visible
+only in the [flow console](flow-console.md) and the `admissions` table.
 
 ## Enable it
 
@@ -150,6 +202,8 @@ grants are revoked, and the release manager runs no feedback step.
   --admission-feedback
 ```
 
+`./install.sh openshift up` and the quickstart pass this flag for you
+([defaults](#openshift-beta-and-quickstart-defaults)).
 `--admission-feedback` requires `--publication` and is accepted only by `plan`
 and `local` (not with `--configure-prepared`). It sets the chart value
 `admissionFeedback.enabled`, which renders `AI_SDLC_ADMISSION_FEEDBACK=true` for

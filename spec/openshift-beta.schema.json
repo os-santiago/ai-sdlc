@@ -343,7 +343,8 @@
           "type": "boolean"
         },
         "admissionFeedback": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Post one fixed-template comment on an issue that admission did not start (for example a missing ## Acceptance criteria section), naming the fix (docs/operations/admission-feedback.md). Defaults to true when install.publication is true; set false to opt out. Requires publication: the comment is written with the publication credential, which must report the repo (or public_repo) scope."
         },
         "ciFailureRepair": {
           "type": "boolean",
