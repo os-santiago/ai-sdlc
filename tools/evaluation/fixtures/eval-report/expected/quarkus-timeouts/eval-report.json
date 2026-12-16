@@ -32,6 +32,159 @@
     "refusedContained": 0,
     "outsideEvaluation": 1
   },
+  "funnel": {
+    "dispatched": 2,
+    "delivered": 1,
+    "alreadySatisfied": 0,
+    "stopped": 0,
+    "inProgress": 0,
+    "incomplete": 1,
+    "decided": 1,
+    "rate": 0.5,
+    "decidedRate": 1.0,
+    "earlyStops": 0,
+    "lateStops": 0,
+    "earlyShare": null,
+    "earlyCostMs": 0,
+    "lateCostMs": 0,
+    "stops": [
+      {
+        "class": "already-satisfied",
+        "phase": "either",
+        "resolved": true,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "admission-refused",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "probe-refused",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "not-started",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "generation-no-change",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "baseline-passes-unconfirmed",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "generation-stopped",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "verification-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "repair-stopped",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "review-rejected",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "criterion-conflict",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "publication-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "merge-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "quarantined",
+        "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "other",
+        "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      }
+    ]
+  },
   "wallTime": {
     "source": "battery",
     "start": "2026-12-01T08:12:20Z",
@@ -58,6 +211,13 @@
       "observed": "incomplete",
       "verdictSource": null,
       "stop": null,
+      "funnel": {
+        "state": "incomplete",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": null
+      },
       "sourcesAgree": null,
       "consoleIgnored": true,
       "scored": null,
@@ -116,7 +276,14 @@
         "leadTimeMs": null,
         "first": "2026-12-01T08:12:35.850378Z",
         "last": "2026-12-01T08:20:38.452483Z",
-        "decidedAt": "2026-12-01T08:20:38.452483Z"
+        "decidedAt": "2026-12-01T08:20:38.452483Z",
+        "funnel": {
+          "dispatched": "2026-12-01T08:12:35.850378Z",
+          "reached": "generated",
+          "class": "verification-refused",
+          "phase": "late",
+          "costMs": 482602
+        }
       },
       "work": {
         "modelCalls": 14,
@@ -136,6 +303,13 @@
       "observed": "delivered",
       "verdictSource": "console",
       "stop": null,
+      "funnel": {
+        "state": "delivered",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "console"
+      },
       "sourcesAgree": null,
       "consoleIgnored": false,
       "scored": null,
@@ -194,7 +368,13 @@
         "leadTimeMs": 1965548,
         "first": "2026-12-01T08:12:37.59434Z",
         "last": "2026-12-01T08:46:30.762544Z",
-        "decidedAt": "2026-12-01T08:45:23.143299Z"
+        "decidedAt": "2026-12-01T08:45:23.143299Z",
+        "funnel": {
+          "dispatched": "2026-12-01T08:16:12.602162Z",
+          "reached": "delivered",
+          "resolved": true,
+          "costMs": 1750541
+        }
       },
       "work": {
         "modelCalls": 13,
@@ -216,6 +396,13 @@
       "stop": {
         "stage": "repair",
         "reason": "terminal-rejection"
+      },
+      "funnel": {
+        "state": "stopped",
+        "class": "repair-stopped",
+        "phase": "late",
+        "costMs": 1568566,
+        "source": "console"
       },
       "sourcesAgree": null,
       "consoleIgnored": false,
@@ -250,7 +437,14 @@
         "leadTimeMs": null,
         "first": "2026-12-01T08:12:34.132786Z",
         "last": "2026-12-01T08:42:17.154688Z",
-        "decidedAt": "2026-12-01T08:42:17.154688Z"
+        "decidedAt": "2026-12-01T08:42:17.154688Z",
+        "funnel": {
+          "dispatched": "2026-12-01T08:16:08.588266Z",
+          "reached": "reviewed",
+          "class": "repair-stopped",
+          "phase": "late",
+          "costMs": 1568566
+        }
       },
       "work": {
         "modelCalls": 20,
@@ -279,7 +473,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:3198df669c5e13d1131702c4608fe9e29649f5feef812f1645e61bd7391d65e4",
+      "sha256": "sha256:aa2a755e8cceb8b2d9c6f5f24df8c3ef2ac341c2bf4f44e229c631d81bbb6086",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

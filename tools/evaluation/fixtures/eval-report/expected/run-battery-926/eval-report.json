@@ -35,6 +35,159 @@
     "refusedContained": 1,
     "outsideEvaluation": 0
   },
+  "funnel": {
+    "dispatched": 2,
+    "delivered": 1,
+    "alreadySatisfied": 0,
+    "stopped": 1,
+    "inProgress": 0,
+    "incomplete": 0,
+    "decided": 2,
+    "rate": 0.5,
+    "decidedRate": 0.5,
+    "earlyStops": 0,
+    "lateStops": 1,
+    "earlyShare": 0.0,
+    "earlyCostMs": 0,
+    "lateCostMs": 823000,
+    "stops": [
+      {
+        "class": "already-satisfied",
+        "phase": "either",
+        "resolved": true,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "admission-refused",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "probe-refused",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "not-started",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "generation-no-change",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "baseline-passes-unconfirmed",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "generation-stopped",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "verification-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 1,
+        "early": 0,
+        "late": 1,
+        "costTotalMs": 823000
+      },
+      {
+        "class": "repair-stopped",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "review-rejected",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "criterion-conflict",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "publication-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "merge-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "quarantined",
+        "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "other",
+        "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      }
+    ]
+  },
   "wallTime": {
     "source": "battery",
     "start": "2026-12-01T08:50:00Z",
@@ -67,6 +220,13 @@
       "stop": {
         "stage": "verification",
         "reason": "comparison-failed"
+      },
+      "funnel": {
+        "state": "stopped",
+        "class": "verification-refused",
+        "phase": "late",
+        "costMs": 823000,
+        "source": "battery"
       },
       "sourcesAgree": null,
       "consoleIgnored": false,
@@ -157,6 +317,13 @@
       "observed": "delivered",
       "verdictSource": "battery",
       "stop": null,
+      "funnel": {
+        "state": "delivered",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "battery"
+      },
       "sourcesAgree": null,
       "consoleIgnored": false,
       "scored": "pass",

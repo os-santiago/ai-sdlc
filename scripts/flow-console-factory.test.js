@@ -164,3 +164,31 @@ test('the deployment-frequency singular follows the deployment count, not the da
   assert.strictEqual(factory.doraTiles(same, translator('en'))[0].note, '3 production-verified in 1 day');
   assert.strictEqual(factory.doraTiles(same, translator('es'))[0].note, '3 verificados en producción en 1 día');
 });
+
+test('the delivery funnel names every class and stage in both languages', () => {
+  for (const lang of ['en', 'es']) {
+    const t = translator(lang);
+    for (const c of factory.FUNNEL_CLASSES) assert.ok(factory.funnelClassLabel(c, t));
+    for (const s of factory.FUNNEL_STAGES) assert.ok(t('fx.dfn.s.' + s));
+    for (const p of ['early', 'late', 'either']) assert.ok(t('fx.dfn.p.' + p));
+    // A class the page does not know reads as other, never blank.
+    assert.strictEqual(factory.funnelClassLabel('future-class', t), t('fx.dfn.c.other'));
+  }
+});
+
+test('the delivery funnel headline, rows and repository choice', () => {
+  const t = translator('en');
+  const total = { repository: undefined, dispatched: 4, delivered: 1, alreadySatisfied: 1, decided: 3, rate: 0.5, decidedRate: 2 / 3,
+    earlyStops: 1, lateStops: 0, earlyShare: 1, lateCostMs: 0,
+    stops: [{ class: 'already-satisfied', count: 1 }, { class: 'admission-refused', count: 1 }, { class: 'other', count: 0 }] };
+  const repo = Object.assign({}, total, { repository: 'example/app', dispatched: 1 });
+  assert.strictEqual(factory.funnelHeadline(total, t),
+    'Delivered (merged) or already satisfied: 50% (2 of 4 dispatched; 67% of the 3 decided). Stops before generation: 100% (1 of 1); late stops cost 0 ms.');
+  assert.strictEqual(factory.funnelHeadline({ dispatched: 0 }, t), t('fx.dfn.none'));
+  assert.strictEqual(factory.funnelHeadline(undefined, t), t('fx.dfn.none'));
+  assert.deepStrictEqual(factory.funnelStops(total).map((s) => s.class), ['already-satisfied', 'admission-refused']);
+  const funnels = { total, repositories: [repo] };
+  assert.strictEqual(factory.funnelFor(funnels, 'example/app'), repo);
+  assert.strictEqual(factory.funnelFor(funnels, 'example/none'), total);
+  assert.strictEqual(factory.funnelFor(undefined, ''), null);
+});

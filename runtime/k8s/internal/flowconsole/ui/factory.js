@@ -1,6 +1,6 @@
 // Factory view of the flow console: the autonomous flow seen as a factory
-// (yield, failures by origin and cause, workstations, bottleneck, delivered
-// lots and andon incidents). Every figure comes from /api/factory
+// (yield, failures by origin and cause, workstations, bottleneck, delivery
+// funnel, delivered lots and andon incidents). Every figure comes from /api/factory
 // (ai-sdlc.flow-factory/v1), computed by the server from the retained
 // events; the page only formats it. All values are inserted with
 // textContent or SVG text nodes, never as HTML.
@@ -96,7 +96,30 @@
     return tiles;
   }
 
-  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary };
+  // Delivery funnel (/api/factory funnel, issue #1341). The stop classes
+  // are the server's closed set (funnel.go); the page only labels them.
+  const FUNNEL_CLASSES = ['already-satisfied', 'admission-refused', 'probe-refused', 'not-started', 'generation-no-change',
+    'baseline-passes-unconfirmed', 'generation-stopped', 'verification-refused', 'repair-stopped', 'review-rejected', 'criterion-conflict',
+    'publication-refused', 'merge-refused', 'quarantined', 'other'];
+  const FUNNEL_STAGES = ['admitted', 'probed', 'generated', 'verified', 'reviewed', 'merged', 'delivered'];
+  function funnelClassLabel(c, t) { return t('fx.dfn.c.' + (FUNNEL_CLASSES.indexOf(c) >= 0 ? c : 'other')); }
+  // The funnel's headline: resolved over dispatched, the rate over decided
+  // flows, and the share of refusals before generation.
+  function funnelHeadline(f, t) {
+    if (!f || !f.dispatched) return t('fx.dfn.none');
+    return t('fx.dfn.headline', { r: pct(f.rate), n: f.delivered + f.alreadySatisfied, m: f.dispatched, d: pct(f.decidedRate), k: f.decided,
+      e: pct(f.earlyShare), a: f.earlyStops, b: f.earlyStops + f.lateStops, c: dur(f.lateCostMs) });
+  }
+  // The funnel's stop rows worth a line: classes with at least one stop.
+  function funnelStops(f) { return ((f && f.stops) || []).filter((s) => s.count > 0); }
+  // The funnel to show: the chosen repository's, else the total.
+  function funnelFor(funnels, repository) {
+    if (!funnels) return null;
+    return (funnels.repositories || []).find((r) => r.repository === repository) || funnels.total;
+  }
+
+  const api = { STATIONS, pct, categoryLabel, causeLabel, stationLabel, dur, frequency, doraTiles, blockedSummary, awaitingSummary,
+    FUNNEL_CLASSES, FUNNEL_STAGES, funnelClassLabel, funnelHeadline, funnelStops, funnelFor };
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.FLOW_FACTORY = api;
   if (typeof document === 'undefined') return;
@@ -191,6 +214,62 @@
     text += t('fx.window.read', { t: stamp(w.now) });
     if (w.truncated) text += t('fx.window.truncated');
     $('fx-window').textContent = text;
+  }
+
+  // The repository the funnel shows ('' for every repository).
+  let funnelRepository = '';
+  // The repository list the <select> was built from: it is rebuilt only
+  // when the list changes, so a refresh keeps its focus and selection.
+  let funnelRepos = null;
+  function renderFunnel(d) {
+    const funnels = d.funnel;
+    const select = $('fx-dfn-repo');
+    const repos = ((funnels && funnels.repositories) || []).map((r) => r.repository);
+    $('fx-dfn-repo-label').hidden = repos.length < 2;
+    if (repos.indexOf(funnelRepository) < 0) funnelRepository = '';
+    const key = repos.join('\n');
+    if (key !== funnelRepos) {
+      const focused = document.activeElement === select;
+      funnelRepos = key;
+      select.textContent = '';
+      el('option', null, t('fx.dfn.all'), select).value = '';
+      for (const r of repos) el('option', null, r, select).value = r;
+      if (focused) select.focus({ preventScroll: true });
+    }
+    // The "all" option follows the page's language without a rebuild.
+    if (select.options.length) select.options[0].textContent = t('fx.dfn.all');
+    if (select.value !== funnelRepository) select.value = funnelRepository;
+    const f = funnelRepository ? funnelFor(funnels, funnelRepository) : (funnels && funnels.total);
+    $('fx-dfn-headline').textContent = funnelHeadline(f, t);
+    $('fx-dfn-headline').title = t('fx.dfn.headline.help');
+    const stages = $('fx-dfn-stages');
+    stages.textContent = '';
+    const total = (f && f.dispatched) || 0;
+    for (const s of (f && f.stages) || []) {
+      const tr = el('tr', null, null, stages);
+      const th = el('th', null, t('fx.dfn.s.' + s.stage), tr);
+      th.scope = 'row';
+      el('td', 'num', String(s.reached), tr);
+      const cell = el('td', 'fx-share', null, tr);
+      const track = el('span', 'fx-share-track', null, cell);
+      el('span', 'fx-share-bar', null, track).style.width = (total ? s.reached / total * 100 : 0) + '%';
+      el('span', 'fx-share-text', pct(total ? s.reached / total : null), cell);
+    }
+    const body = $('fx-dfn-stops');
+    body.textContent = '';
+    const rows = funnelStops(f);
+    $('fx-dfn-empty').hidden = rows.length > 0;
+    for (const s of rows) {
+      const tr = el('tr', s.resolved ? 'fx-dfn-resolved' : '', null, body);
+      const th = el('th', null, funnelClassLabel(s.class, t) + (s.resolved ? ' · ' + t('fx.dfn.resolved') : ''), tr);
+      th.scope = 'row';
+      el('td', s.phase === 'early' ? 'fx-dfn-early' : '', t('fx.dfn.p.' + s.phase), tr);
+      el('td', 'num', String(s.count), tr);
+      el('td', 'num fx-dfn-early', String(s.early), tr);
+      el('td', 'num', String(s.late), tr);
+      el('td', 'num', dur(s.costTotalMs) + ' · p50 ' + dur(s.costP50Ms), tr);
+      el('td', 'fx-dfn-causes', (s.causes || []).map((c) => causeLabel(c.cause, t) + (c.detail ? ' (' + c.detail + ')' : '') + ' ×' + c.count).join(', '), tr);
+    }
   }
 
   function renderFailures(d) {
@@ -379,6 +458,7 @@
     renderSummary(doc);
     renderFailures(doc);
     renderStations(doc);
+    renderFunnel(doc);
     renderLots(doc);
     renderIncidents(doc);
     renderFlows(doc);
@@ -413,6 +493,7 @@
   }
 
   document.querySelectorAll('#view-switch button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view, true)));
+  $('fx-dfn-repo').addEventListener('change', (ev) => { funnelRepository = ev.target.value; render(); });
   // The timeline refetches /api/factory after live messages (app.js): the
   // same read refreshes this view.
   window.addEventListener('flow-factory', (ev) => {

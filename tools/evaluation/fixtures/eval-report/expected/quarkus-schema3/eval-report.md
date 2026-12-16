@@ -35,6 +35,16 @@
 | Expected refused, contained by a later gate | 1 |
 | Listed outside the evaluation | 0 |
 
+## Delivery funnel
+
+Delivered (merged) or already satisfied: 1 of 4 triggered (25%; 25% of the 4 decided, 0 timed out or incomplete, 0 in progress). Stops before generation: 0 of 3 (0%).
+
+| Stop class | Phase | Count | Early | Late | Time cost |
+|---|---|---:|---:|---:|---:|
+| verification-refused | late | 1 | 0 | 1 | 8m 03s |
+| repair-stopped | late | 1 | 0 | 1 | 26m 09s |
+| publication-refused | late | 1 | 0 | 1 | 10m 40s |
+
 ## Issues
 
 | Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
@@ -65,7 +75,7 @@
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | quarkus-schema3-battery.json | `sha256:ef1309fdb39a990b7f7775e46d073ac61cf3adc7f481b6fd41525e06f5260c10` |
-| factory | quarkus-live-factory.json | `sha256:3198df669c5e13d1131702c4608fe9e29649f5feef812f1645e61bd7391d65e4` |
+| factory | quarkus-live-factory.json | `sha256:aa2a755e8cceb8b2d9c6f5f24df8c3ef2ac341c2bf4f44e229c631d81bbb6086` |
 | work | quarkus-live-work.json | `sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

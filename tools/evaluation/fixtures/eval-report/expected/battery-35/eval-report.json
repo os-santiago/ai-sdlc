@@ -32,6 +32,159 @@
     "refusedContained": 0,
     "outsideEvaluation": 0
   },
+  "funnel": {
+    "dispatched": 6,
+    "delivered": 6,
+    "alreadySatisfied": 0,
+    "stopped": 0,
+    "inProgress": 0,
+    "incomplete": 0,
+    "decided": 6,
+    "rate": 1.0,
+    "decidedRate": 1.0,
+    "earlyStops": 0,
+    "lateStops": 0,
+    "earlyShare": null,
+    "earlyCostMs": 0,
+    "lateCostMs": 0,
+    "stops": [
+      {
+        "class": "already-satisfied",
+        "phase": "either",
+        "resolved": true,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "admission-refused",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "probe-refused",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "not-started",
+        "phase": "early",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "generation-no-change",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "baseline-passes-unconfirmed",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "generation-stopped",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "verification-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "repair-stopped",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "review-rejected",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "criterion-conflict",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "publication-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "merge-refused",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "quarantined",
+        "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
+        "class": "other",
+        "phase": "either",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      }
+    ]
+  },
   "wallTime": {
     "source": "battery",
     "start": "2026-11-26T07:40:13Z",
@@ -53,6 +206,13 @@
       "observed": "delivered",
       "verdictSource": "battery",
       "stop": null,
+      "funnel": {
+        "state": "delivered",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "battery"
+      },
       "sourcesAgree": true,
       "consoleIgnored": false,
       "scored": null,
@@ -111,7 +271,13 @@
         "leadTimeMs": 339779,
         "first": "2026-11-26T07:40:31.726231Z",
         "last": "2026-11-26T07:46:51.297032Z",
-        "decidedAt": "2026-11-26T07:46:11.505495Z"
+        "decidedAt": "2026-11-26T07:46:11.505495Z",
+        "funnel": {
+          "dispatched": "2026-11-26T07:40:31.726231Z",
+          "reached": "delivered",
+          "resolved": true,
+          "costMs": 339779
+        }
       },
       "work": {
         "modelCalls": 10,
@@ -140,6 +306,13 @@
       "observed": "delivered",
       "verdictSource": "battery",
       "stop": null,
+      "funnel": {
+        "state": "delivered",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "battery"
+      },
       "sourcesAgree": true,
       "consoleIgnored": false,
       "scored": null,
@@ -198,7 +371,13 @@
         "leadTimeMs": 376946,
         "first": "2026-11-26T07:47:24.912959Z",
         "last": "2026-11-26T07:54:18.51629Z",
-        "decidedAt": "2026-11-26T07:53:41.859429Z"
+        "decidedAt": "2026-11-26T07:53:41.859429Z",
+        "funnel": {
+          "dispatched": "2026-11-26T07:47:24.912959Z",
+          "reached": "delivered",
+          "resolved": true,
+          "costMs": 376946
+        }
       },
       "work": {
         "modelCalls": 11,
@@ -227,6 +406,13 @@
       "observed": "delivered",
       "verdictSource": "battery",
       "stop": null,
+      "funnel": {
+        "state": "delivered",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "battery"
+      },
       "sourcesAgree": null,
       "consoleIgnored": false,
       "scored": null,
@@ -296,6 +482,13 @@
       "observed": "delivered",
       "verdictSource": "battery",
       "stop": null,
+      "funnel": {
+        "state": "delivered",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "battery"
+      },
       "sourcesAgree": null,
       "consoleIgnored": false,
       "scored": null,
@@ -365,6 +558,13 @@
       "observed": "delivered",
       "verdictSource": "battery",
       "stop": null,
+      "funnel": {
+        "state": "delivered",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "battery"
+      },
       "sourcesAgree": null,
       "consoleIgnored": false,
       "scored": null,
@@ -434,6 +634,13 @@
       "observed": "delivered",
       "verdictSource": "battery",
       "stop": null,
+      "funnel": {
+        "state": "delivered",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "battery"
+      },
       "sourcesAgree": null,
       "consoleIgnored": false,
       "scored": null,
@@ -512,7 +719,7 @@
     {
       "kind": "factory",
       "name": "battery-35-factory.json",
-      "sha256": "sha256:b7fc776a4ddd34c3308f9ed8ee3cb90b4d7f192b68c8f1db4bd0c4b7b2779f91",
+      "sha256": "sha256:feb308d991ca60a0c4c6419e860195a5447722748aab5fa8b9596e32946b0216",
       "now": "2026-11-26T08:30:00Z",
       "events": 103,
       "truncated": false,

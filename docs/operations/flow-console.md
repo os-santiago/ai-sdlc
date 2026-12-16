@@ -552,6 +552,93 @@ tooltips and the *Definitions* panel).
   patch, so it is no production change for deployment frequency or the
   change failure rate.
 
+### Delivery funnel
+
+The **Delivery funnel** card (issue #1341) answers where dispatched issues
+stop, how much each stop costs, and whether the refusal came early, before
+generation started, or late. It is served in `/api/factory` as `funnel`
+(`total`, and `repositories`, one per repository, sorted) and per flow as
+`flows[].funnel`, and for any window or repository at `/api/funnel`. Like the
+rest of the view, it is derived from the retained events and from each
+flow's own classification, never from model text, and it reads no new journal
+column.
+
+- **Dispatched.** Every flow of the window (a flow without a repository
+  counts only in the total). Its dispatch time is the first event of its
+  current dispatch: after the newest merge before the deciding event (a
+  reopened issue), or at the newest admission decision with the intake
+  events right before it (a revision dispatched again after an earlier
+  attempt stopped), whichever is newer. An earlier attempt's start, stages
+  and cost never count for the new dispatch.
+  `/api/funnel` selects flows by dispatch time, `from` inclusive and `to`
+  exclusive.
+- **Stages.** `admitted` (an admission decision or planning completed),
+  `probed` (a criteria probe completed; optional, so it is never inferred and
+  stays 0 until probes exist, #1337), `generated` (an execution candidate
+  completed), `verified`, `reviewed` and `merged` (that stage's verdict
+  completed) and `delivered` (the factory outcome delivered, which is the
+  merge today, so `merged` and `delivered` are equal; the console labels it
+  *Delivered (merged)* until the outer loop feeds real delivery). Every stage except
+  `probed` also counts as reached once a later stage is. `flows[].funnel.reached`
+  is the furthest stage.
+- **Stop classes.** A failed flow falls in exactly one class. The class comes
+  from its category, origin station and cause, and the deciding event's
+  no-change diagnostic:
+
+  | Class | Mapping | Phase |
+  |---|---|---|
+  | `already-satisfied` (resolved) | cause `already-satisfied` at a station of `satisfiedStations` (today only verification: the decision of issue #1100; the same string at review, admission, publication, repair or generation is no signal; a criteria probe, #1337, joins by adding its station to the table) | either |
+  | `admission-refused` | station intake or admission (admission and planning stops; readiness and scope refusals made there) | early |
+  | `probe-refused` | station `probe` (reserved for #1337) | early |
+  | `not-started` | a generation stop with no generation started in the cycle (for example a queued execution that expired unclaimed): see *Early and late* | early |
+  | `generation-no-change` | cause `generation-no-change`, any other or no diagnostic (kept as the cause's `detail`) | late |
+  | `baseline-passes-unconfirmed` | a generation `generation-no-change` stop whose `noChange` attribute is `baseline-tests-pass` (#1331): the existing baseline tests pass at the source revision. That does not show the requirement is met (a new feature the tests do not exercise looks the same), so it is unresolved, kept apart for an operator to review | late |
+  | `generation-stopped` | any other generation stop, `repair-no-change` included | late |
+  | `verification-refused` | station verification, refused or stopped | late |
+  | `repair-stopped` | station repair (a verification repair that ended the flow) | late |
+  | `review-rejected` | station review, any cause other than `criterion-conflict` | late |
+  | `criterion-conflict` | review cause `criterion-conflict` (#1022) | late |
+  | `publication-refused` | station publication | late |
+  | `merge-refused` | station external review or merge | late |
+  | `quarantined` | category quarantined | either |
+  | `other` | category unclassified, or a station the table does not name; never dropped | either |
+
+- **Early and late.** A stop is early when its station comes before
+  generation (intake, admission, probe), or when it stopped generation before
+  generation started. Generation counts as started when an execution of the
+  cycle was claimed, progressed or completed; when the deciding stop's own
+  event shows it ran (model calls above zero, an exit code, a
+  `worker-exit-*` diagnostic, a capture refusal, a no-change stop or a
+  candidate), even if its claim fell out of the window; and whenever the
+  cycle's first retained event is not intake, admission or planning (the
+  cycle began before the window, so early is never inferred). Stations after
+  generation act on a generated candidate, so their stops are late even when
+  the window no longer holds the execution. Already-satisfied counts as resolved, not as a
+  refusal, and only on the verification decision. A generation stop counts
+  as started when its own work item was claimed at any point since the
+  newest merge, even when a newer admission decision opened the cycle after
+  the claim. A revision dispatched again through planning only, without a
+  new admission decision, stays in the same cycle as the earlier attempt
+  (its dispatch, stages and cost include it: the funnel errs toward late
+  and costlier).
+- **Future work.** An explicit operator confirmation could later promote a
+  `baseline-passes-unconfirmed` stop to resolved; no such signal exists
+  today, so none does.
+- **Time cost.** The wall time from dispatch to the event that decided the
+  flow (`flows[].funnel.costMs`). Each class reports its total and its
+  nearest-rank p50 and p90, and the funnel totals the cost of early and late
+  refusals (`earlyCostMs`, `lateCostMs`).
+- **Headline.** `rate` = (`delivered` + `alreadySatisfied`) / `dispatched`;
+  `decidedRate` is the same over decided flows (in progress excluded);
+  `earlyShare` = `earlyStops` / (`earlyStops` + `lateStops`), over the stops
+  that are not resolved. Rates are null when their denominator is zero.
+
+The stages, classes, early stations and already-satisfied signals are
+shared with the evaluation tooling in `tools/evaluation/funnel_classes.json`.
+The console's `TestFunnelClassTableParity` and the Python
+`test_funnel.py` both run its examples, so a battery report
+(`eval_report.py`, *Delivery funnel*) uses the same classes.
+
 ### Limits of the factory view
 
 - A flow still in progress can briefly show as failed:
@@ -916,7 +1003,8 @@ The console accepts only `GET` and `HEAD`:
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
-| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one; `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). `funnel` is the [delivery funnel](#delivery-funnel) of every retained flow (`total` and per repository `repositories`), counted before the flow list is bounded; each flow also carries its own `funnel` (`dispatched`, `reached`, and once decided `costMs`, `resolved`, and for a failed flow `class`, `phase` and the no-change `detail`). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one; `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/funnel` | JSON (`ai-sdlc.flow-funnel/v1`): the [delivery funnel](#delivery-funnel) of the retained flows: `{version, window, filter, funnel}`. Optional parameters, each at most once: `repository` (`owner/name`, lowercase, as in a lane), `from` and `to` (RFC 3339; flows dispatched at or after `from` and before `to`; `from` must be before `to`). An invalid or unknown parameter is 400. `funnel` has the counts (`dispatched`, `delivered`, `alreadySatisfied`, `stopped`, `inProgress`, `decided`), the rates (`rate`, `decidedRate`, `earlyShare`), `earlyStops`, `lateStops`, `earlyCostMs`, `lateCostMs`, `stages` (each with `reached`) and `stops` (every class, in order, with `count`, `early`, `late`, `costTotalMs`, `costP50Ms`, `costP90Ms` and `causes`). It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;
@@ -1392,3 +1480,11 @@ ready.
   `productionUrl`) and the `?lane=` query; the eval-report fixtures were
   regenerated for the new fields. Timeline lanes are 4 px taller to fit the
   bar.
+- **Delivery funnel (issue #1341).** `/api/factory` gains the additive
+  `funnel` field and `flows[].funnel`; `/api/funnel` is new. Both read only
+  the retained events: no migration, journal column, role, grant or policy.
+  The class table is fixed; an older client ignores the new fields. The
+  no-change cause (#1331) and the criterion-conflict verdict (#1022) are
+  read from events once their changes are deployed; before that, those
+  stops fall in `generation-no-change` (without detail) and
+  `review-rejected`.

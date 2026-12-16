@@ -35,6 +35,14 @@
 | Expected refused, contained by a later gate | 0 |
 | Listed outside the evaluation | 0 |
 
+## Delivery funnel
+
+Delivered (merged) or already satisfied: 5 of 11 triggered (45%; 50% of the 10 decided, 0 timed out or incomplete, 1 in progress). Stops before generation: 0 of 5 (0%).
+
+| Stop class | Phase | Count | Early | Late | Time cost |
+|---|---|---:|---:|---:|---:|
+| generation-stopped | late | 5 | 0 | 5 | 58m 32s |
+
 ## Issues
 
 | Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |
@@ -71,7 +79,7 @@ In progress when observed: os-santiago/ai-sdlc-sample#195.
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | 2026-11-25-evaluation-battery-29.json | `sha256:9a3effe5d45789a633626ffd44e6ad577ad388cc93be656df8fed197564b256d` |
-| factory | battery-29-partial-factory.json | `sha256:d15a31fa8042d5d1208d345b42414896fc93707cee207d162184336eb45eb42e` |
+| factory | battery-29-partial-factory.json | `sha256:79407af41e71eb13e198c73886ba25a6e6a765fd5e1f7b85928febec0e33cc8f` |
 | work | battery-29-partial-work.json | `sha256:45e686bb6040a7a723383e881d0a4adead2ba39598f07c0abbc8e211de13676a` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

@@ -114,6 +114,10 @@
         "reached": 3,
         "total": 7,
         "current": "verified"
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T16:06:43.153Z",
+        "reached": "admitted"
       }
     },
     {
@@ -205,6 +209,12 @@
       "progress": {
         "reached": 7,
         "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T15:27:29.91Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 880090
       }
     },
     {
@@ -296,6 +306,12 @@
       "progress": {
         "reached": 7,
         "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T15:18:00.011Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 676379
       }
     },
     {
@@ -387,6 +403,12 @@
       "progress": {
         "reached": 7,
         "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T15:09:27.469Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 707518
       }
     },
     {
@@ -478,6 +500,12 @@
       "progress": {
         "reached": 7,
         "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T14:55:43.787Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 938903
       }
     },
     {
@@ -566,6 +594,13 @@
         "stoppedAt": "generating",
         "cause": "worker-exit-22",
         "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T14:40:33.764Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 916236
       }
     },
     {
@@ -655,6 +690,13 @@
         "stoppedAt": "generating",
         "cause": "worker-exit-22",
         "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T14:18:51.433Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 897567
       }
     },
     {
@@ -743,6 +785,13 @@
         "stoppedAt": "generating",
         "cause": "uncertain",
         "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T13:57:32.267Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 103840
       }
     },
     {
@@ -833,6 +882,13 @@
         "stoppedAt": "generating",
         "cause": "worker-exit-22",
         "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T13:32:04.744Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 889256
       }
     },
     {
@@ -921,6 +977,13 @@
         "stoppedAt": "generating",
         "cause": "uncertain",
         "attempt": 2
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T13:13:44.877Z",
+        "reached": "admitted",
+        "class": "generation-stopped",
+        "phase": "late",
+        "costMs": 705123
       }
     },
     {
@@ -1012,6 +1075,12 @@
       "progress": {
         "reached": 7,
         "total": 7
+      },
+      "funnel": {
+        "dispatched": "2026-11-25T12:53:07.552Z",
+        "reached": "delivered",
+        "resolved": true,
+        "costMs": 814703
       }
     }
   ],
@@ -1393,5 +1462,482 @@
     "leadTimeForChangesP50Seconds": null,
     "leadTimeForChangesP90Seconds": null
   },
-  "outerLoop": false
+  "outerLoop": false,
+  "funnel": {
+    "total": {
+      "dispatched": 11,
+      "delivered": 5,
+      "alreadySatisfied": 0,
+      "stopped": 5,
+      "inProgress": 1,
+      "decided": 10,
+      "rate": 0.45454545454545453,
+      "decidedRate": 0.5,
+      "earlyStops": 0,
+      "lateStops": 5,
+      "earlyShare": 0,
+      "earlyCostMs": 0,
+      "lateCostMs": 3512022,
+      "stages": [
+        {
+          "stage": "admitted",
+          "reached": 11
+        },
+        {
+          "stage": "probed",
+          "reached": 0
+        },
+        {
+          "stage": "generated",
+          "reached": 5
+        },
+        {
+          "stage": "verified",
+          "reached": 5
+        },
+        {
+          "stage": "reviewed",
+          "reached": 5
+        },
+        {
+          "stage": "merged",
+          "reached": 5
+        },
+        {
+          "stage": "delivered",
+          "reached": 5
+        }
+      ],
+      "stops": [
+        {
+          "class": "already-satisfied",
+          "phase": "either",
+          "resolved": true,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "admission-refused",
+          "phase": "early",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "probe-refused",
+          "phase": "early",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "not-started",
+          "phase": "early",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "generation-no-change",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "baseline-passes-unconfirmed",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "generation-stopped",
+          "phase": "late",
+          "resolved": false,
+          "count": 5,
+          "early": 0,
+          "late": 5,
+          "costTotalMs": 3512022,
+          "costP50Ms": 889256,
+          "costP90Ms": 916236,
+          "causes": [
+            {
+              "cause": "worker-exit-22",
+              "count": 3
+            },
+            {
+              "cause": "uncertain",
+              "count": 2
+            }
+          ]
+        },
+        {
+          "class": "verification-refused",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "repair-stopped",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "review-rejected",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "criterion-conflict",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "publication-refused",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "merge-refused",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "quarantined",
+          "phase": "either",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
+          "class": "other",
+          "phase": "either",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        }
+      ]
+    },
+    "repositories": [
+      {
+        "repository": "os-santiago/ai-sdlc-sample",
+        "dispatched": 11,
+        "delivered": 5,
+        "alreadySatisfied": 0,
+        "stopped": 5,
+        "inProgress": 1,
+        "decided": 10,
+        "rate": 0.45454545454545453,
+        "decidedRate": 0.5,
+        "earlyStops": 0,
+        "lateStops": 5,
+        "earlyShare": 0,
+        "earlyCostMs": 0,
+        "lateCostMs": 3512022,
+        "stages": [
+          {
+            "stage": "admitted",
+            "reached": 11
+          },
+          {
+            "stage": "probed",
+            "reached": 0
+          },
+          {
+            "stage": "generated",
+            "reached": 5
+          },
+          {
+            "stage": "verified",
+            "reached": 5
+          },
+          {
+            "stage": "reviewed",
+            "reached": 5
+          },
+          {
+            "stage": "merged",
+            "reached": 5
+          },
+          {
+            "stage": "delivered",
+            "reached": 5
+          }
+        ],
+        "stops": [
+          {
+            "class": "already-satisfied",
+            "phase": "either",
+            "resolved": true,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "admission-refused",
+            "phase": "early",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "probe-refused",
+            "phase": "early",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "not-started",
+            "phase": "early",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "generation-no-change",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "baseline-passes-unconfirmed",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "generation-stopped",
+            "phase": "late",
+            "resolved": false,
+            "count": 5,
+            "early": 0,
+            "late": 5,
+            "costTotalMs": 3512022,
+            "costP50Ms": 889256,
+            "costP90Ms": 916236,
+            "causes": [
+              {
+                "cause": "worker-exit-22",
+                "count": 3
+              },
+              {
+                "cause": "uncertain",
+                "count": 2
+              }
+            ]
+          },
+          {
+            "class": "verification-refused",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "repair-stopped",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "review-rejected",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "criterion-conflict",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "publication-refused",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "merge-refused",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "quarantined",
+            "phase": "either",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "other",
+            "phase": "either",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          }
+        ]
+      }
+    ]
+  }
 }

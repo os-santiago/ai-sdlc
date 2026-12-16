@@ -398,6 +398,16 @@ body[data-view="factory"] > .timeline, body[data-view="factory"] > .legend { dis
 .fx-share-bar { display: block; height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
 .fx-share-text { min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
 .fx-failures { list-style: none; margin: 0; padding: 0; }
+/* Delivery funnel: stages reached beside the stop classes. */
+.fx-dfn-headline { margin: 2px 0 8px; font-size: 13px; color: var(--text-secondary); }
+.fx-dfn-repo select { max-width: 280px; }
+.fx-dfn-repo { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--text-muted); margin-bottom: 6px; }
+.fx-dfn-body { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 2.2fr); gap: 16px; align-items: start; }
+@media (max-width: 900px) { .fx-dfn-body { grid-template-columns: 1fr; } }
+.fx-dfn-stages .fx-share { min-width: 100px; }
+.fx-dfn-early { color: var(--accent); }
+.fx-dfn-resolved th, .fx-dfn-resolved td { background: rgba(46,160,67,.08); }
+.fx-table td.fx-dfn-causes { white-space: normal; min-width: 160px; color: var(--text-secondary); font-size: 12px; }
 .fx-failures li { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.3fr) minmax(60px, 1fr) 28px; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; border-bottom: 1px solid var(--grid); }
 .fx-fail-name { color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fx-fail-cause { color: var(--diag-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }

@@ -1,0 +1,340 @@
+{
+  "version": "ai-sdlc.funnel-classes/v1",
+  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved; unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class.",
+  "stages": [
+    "admitted",
+    "probed",
+    "generated",
+    "verified",
+    "reviewed",
+    "merged",
+    "delivered"
+  ],
+  "earlyStations": [
+    "intake",
+    "admission",
+    "probe"
+  ],
+  "satisfiedCauses": [
+    "already-satisfied"
+  ],
+  "satisfiedStations": [
+    "verification"
+  ],
+  "unconfirmedNoChange": [
+    "baseline-tests-pass"
+  ],
+  "classes": [
+    {
+      "class": "already-satisfied",
+      "phase": "either",
+      "resolved": true
+    },
+    {
+      "class": "admission-refused",
+      "phase": "early",
+      "resolved": false
+    },
+    {
+      "class": "probe-refused",
+      "phase": "early",
+      "resolved": false
+    },
+    {
+      "class": "not-started",
+      "phase": "early",
+      "resolved": false
+    },
+    {
+      "class": "generation-no-change",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "baseline-passes-unconfirmed",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "generation-stopped",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "verification-refused",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "repair-stopped",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "review-rejected",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "criterion-conflict",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "publication-refused",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "merge-refused",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "quarantined",
+      "phase": "either",
+      "resolved": false
+    },
+    {
+      "class": "other",
+      "phase": "either",
+      "resolved": false
+    }
+  ],
+  "examples": [
+    {
+      "category": "admission-refused",
+      "station": "admission",
+      "cause": "rejected",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "admission-refused",
+      "phase": "early"
+    },
+    {
+      "category": "admission-refused",
+      "station": "admission",
+      "cause": "rejected",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "admission-refused",
+      "phase": "early"
+    },
+    {
+      "category": "probe-refused",
+      "station": "probe",
+      "cause": "unmet",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "probe-refused",
+      "phase": "early"
+    },
+    {
+      "category": "probe-stopped",
+      "station": "probe",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "probe-refused",
+      "phase": "early"
+    },
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "expired",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "not-started",
+      "phase": "early"
+    },
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "generation-no-change",
+      "noChange": "model-gave-up",
+      "generationStarted": true,
+      "class": "generation-no-change",
+      "phase": "late"
+    },
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "generation-no-change",
+      "noChange": "baseline-tests-pass",
+      "generationStarted": true,
+      "class": "baseline-passes-unconfirmed",
+      "phase": "late"
+    },
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "repair-no-change",
+      "noChange": "baseline-tests-pass",
+      "generationStarted": true,
+      "class": "generation-stopped",
+      "phase": "late"
+    },
+    {
+      "category": "verification-refused",
+      "station": "verification",
+      "cause": "regression",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "verification-refused",
+      "phase": "late"
+    },
+    {
+      "category": "verification-stopped",
+      "station": "verification",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "already-satisfied",
+      "phase": "late"
+    },
+    {
+      "category": "repair-stopped",
+      "station": "repair",
+      "cause": "exhausted",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "repair-stopped",
+      "phase": "late"
+    },
+    {
+      "category": "review-refused",
+      "station": "review",
+      "cause": "request-changes",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "review-rejected",
+      "phase": "late"
+    },
+    {
+      "category": "review-refused",
+      "station": "review",
+      "cause": "criterion-conflict",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "criterion-conflict",
+      "phase": "late"
+    },
+    {
+      "category": "publication-refused",
+      "station": "publication",
+      "cause": "delta-too-large",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "publication-refused",
+      "phase": "late"
+    },
+    {
+      "category": "external-review-stopped",
+      "station": "external-review",
+      "cause": "expired",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "merge-refused",
+      "phase": "late"
+    },
+    {
+      "category": "merge-refused",
+      "station": "merge",
+      "cause": "required-check-failed",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "merge-refused",
+      "phase": "late"
+    },
+    {
+      "category": "quarantined",
+      "station": "publication",
+      "cause": "unresolved-effect",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "quarantined",
+      "phase": "late"
+    },
+    {
+      "category": "quarantined",
+      "station": "admission",
+      "cause": "unresolved-effect",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "quarantined",
+      "phase": "early"
+    },
+    {
+      "category": "unclassified",
+      "station": "verification",
+      "cause": "unknown",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "other",
+      "phase": "late"
+    },
+    {
+      "category": "build-refused",
+      "station": "build",
+      "cause": "unknown",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "other",
+      "phase": "late"
+    },
+    {
+      "category": "review-refused",
+      "station": "review",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "review-rejected",
+      "phase": "late"
+    },
+    {
+      "category": "admission-refused",
+      "station": "admission",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "admission-refused",
+      "phase": "early"
+    },
+    {
+      "category": "publication-refused",
+      "station": "publication",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "publication-refused",
+      "phase": "late"
+    },
+    {
+      "category": "repair-stopped",
+      "station": "repair",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "repair-stopped",
+      "phase": "late"
+    },
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "generation-stopped",
+      "phase": "late"
+    },
+    {
+      "category": "merge-refused",
+      "station": "merge",
+      "cause": "generation-no-change",
+      "noChange": "baseline-tests-pass",
+      "generationStarted": true,
+      "class": "merge-refused",
+      "phase": "late"
+    }
+  ]
+}

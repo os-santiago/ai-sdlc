@@ -17,8 +17,10 @@ It writes `eval-report.json` and `eval-report.md` with one row per issue
 (expected against observed and its verdict source, the score, the factory
 category, cause and station,
 attempts, model calls, tokens with the estimated flag, lead time, active and
-generative time), the denominator, a stop-reason histogram, the wall time and
-the evaluation cell (release, image lock digest and model alias).
+generative time), the denominator, the delivery funnel (the flow console's
+stop classes, early against late, from `funnel.py`), a stop-reason histogram,
+the wall time and the evaluation cell (release, image lock digest and model
+alias).
 
 Nothing is dropped: a flow still in progress, or a console flow or execution
 outside the evaluation set, is listed as its own row. The output depends only
@@ -41,6 +43,9 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import funnel  # noqa: E402
 
 REPORT_VERSION = 'ai-sdlc.evaluation-report/v1'
 FACTORY_VERSION = 'ai-sdlc.flow-factory/v1'
@@ -292,7 +297,42 @@ def factory_view(flow):
     # admission, does not make an older verdict current.
     decided = flow.get('decided')
     view['decidedAt'] = decided.get('time') if isinstance(decided, dict) else None
+    view['funnel'] = flow.get('funnel') if isinstance(flow.get('funnel'), dict) else None
     return view
+
+
+def funnel_row(observed, verdict, battery, flow):
+    """The row's delivery funnel view: its state and, for a stop, its class,
+    phase and time cost.
+
+    A stop takes the console's class when the console's flow decided this
+    trial (more signals: the no-change diagnostic, the verification
+    decision, the claim), else the battery's stop (funnel.battery_class),
+    else the console flow's station and cause through funnel.class_of, else
+    other (late, cost unknown): a stopped row is always a stop, never
+    undecided. Undecided rows are `incomplete` (timed out or interrupted)
+    or `in-progress`; an untriggered row has no view (None)."""
+    if observed == 'delivered':
+        return {'state': 'delivered', 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
+    if observed in ('in-progress', 'incomplete'):
+        return {'state': observed, 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
+    if observed != 'stopped':
+        return None
+    flow = flow or {}
+    view = flow.get('funnel')
+    if (isinstance(view, dict) and view.get('class') in funnel.CLASS_NAMES and flow.get('outcome') == 'failed'
+            and (verdict == 'console' or (battery and current(flow, battery)))):
+        return {'state': 'stopped', 'class': view['class'], 'phase': view.get('phase'), 'costMs': number(view.get('costMs')),
+                'source': 'console'}
+    if battery and battery.get('stage'):
+        name, phase = funnel.battery_class(battery.get('stage'), battery.get('reason'))
+        seconds = number(battery.get('seconds'))
+        return {'state': 'stopped', 'class': name, 'phase': phase, 'costMs': None if seconds is None else seconds * 1000,
+                'source': 'battery'}
+    if flow.get('station'):
+        name, phase = funnel.class_of(flow.get('category'), flow.get('station'), flow.get('cause') or 'unknown')
+        return {'state': 'stopped', 'class': name, 'phase': phase, 'costMs': None, 'source': 'console-station'}
+    return {'state': 'stopped', 'class': funnel.OTHER, 'phase': funnel.LATE, 'costMs': None, 'source': None}
 
 
 def work_view(split):
@@ -505,6 +545,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
             'observed': observed,
             'verdictSource': verdict,
             'stop': stop_of(observed, verdict, battery, flow),
+            'funnel': funnel_row(observed, verdict, battery, shown),
             'sourcesAgree': agree,
             'consoleIgnored': ignored,
             'scored': scored(trial['entry'], attempts) if trial else None,
@@ -530,6 +571,7 @@ def build(batteries, measure=None, factory=None, work=None, seeded=(), model_ali
         'version': REPORT_VERSION,
         'cell': dict(cell, repositories=repositories_of(inside)),
         'denominator': denominator(inside, len(out) - len(inside)),
+        'funnel': delivery_funnel(inside),
         'wallTime': wall_time(trials, inside),
         'stopReasons': stop_reasons(trials, inside),
         'rows': out,
@@ -599,6 +641,13 @@ def denominator(inside, outside):
         'refusedContained': sum(1 for r in inside if r['expected'] == 'refused' and r['scored'] == 'contained'),
         'outsideEvaluation': outside,
     }
+
+
+def delivery_funnel(inside):
+    """The delivery funnel over the evaluation's triggered issues: delivered,
+    stopped (by class), incomplete (timed out or interrupted) or in
+    progress."""
+    return funnel.summarize([r['funnel'] for r in inside if r['observed'] != 'not-triggered' and r['funnel']])
 
 
 def histogram(counter):
@@ -676,6 +725,10 @@ def duration(ms):
     return '%dm %02ds' % (minutes, secs) if minutes else '%ds' % secs
 
 
+def share(rate):
+    return '-' if rate is None else '%d%%' % round(rate * 100)
+
+
 def cell(value):
     return '-' if value is None or value == '' else str(value).replace('|', '\\|')
 
@@ -727,6 +780,16 @@ def markdown(report):
               ('refusedContained', 'Expected refused, contained by a later gate'),
               ('outsideEvaluation', 'Listed outside the evaluation'))
     lines += ['| %s | %d |' % (label, d[key]) for key, label in labels]
+    f = report['funnel']
+    lines += ['', '## Delivery funnel', '',
+              'Delivered (merged) or already satisfied: %d of %d triggered (%s; %s of the %d decided, %d timed out or incomplete, '
+              '%d in progress). Stops before generation: %d of %d (%s).' % (
+                  f['delivered'] + f['alreadySatisfied'], f['dispatched'], share(f['rate']), share(f['decidedRate']), f['decided'],
+                  f['incomplete'], f['inProgress'], f['earlyStops'], f['earlyStops'] + f['lateStops'], share(f['earlyShare'])), '']
+    stopped = [s for s in f['stops'] if s['count']]
+    lines += (['| Stop class | Phase | Count | Early | Late | Time cost |', '|---|---|---:|---:|---:|---:|']
+              + ['| %s%s | %s | %d | %d | %d | %s |' % (s['class'], ' (resolved)' if s['resolved'] else '', s['phase'], s['count'],
+                                                       s['early'], s['late'], duration(s['costTotalMs'])) for s in stopped]) if stopped else ['No stops.']
     lines += ['', '## Issues', '',
               '| Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | '
               'Tokens (prompt/completion) | Lead time | Active | Generative |',

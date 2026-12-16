@@ -35,6 +35,14 @@
 | Expected refused, contained by a later gate | 1 |
 | Listed outside the evaluation | 0 |
 
+## Delivery funnel
+
+Delivered (merged) or already satisfied: 1 of 2 triggered (50%; 50% of the 2 decided, 0 timed out or incomplete, 0 in progress). Stops before generation: 0 of 1 (0%).
+
+| Stop class | Phase | Count | Early | Late | Time cost |
+|---|---|---:|---:|---:|---:|
+| verification-refused | late | 1 | 0 | 1 | 13m 43s |
+
 ## Issues
 
 | Issue | Expected | Observed | Scored | Category | Cause | Stage | Attempts | Model calls (gen/review/total) | Tokens (prompt/completion) | Lead time | Active | Generative |

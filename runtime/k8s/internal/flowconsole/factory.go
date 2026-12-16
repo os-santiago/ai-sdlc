@@ -77,6 +77,9 @@ type FactoryDocument struct {
 	// ProductionURL is the console's configured production address, shown
 	// as a link once a flow reaches production. Empty when not configured.
 	ProductionURL string `json:"productionUrl,omitempty"`
+	// Funnel is the delivery funnel of every retained flow, in total and per
+	// repository (issue #1341; see funnel.go).
+	Funnel FactoryFunnels `json:"funnel"`
 }
 
 // FactoryFlowDocument is the /api/factory?lane=<lane> body: one flow, with
@@ -196,6 +199,9 @@ type FactoryFlow struct {
 	// Modules is each module's state in the newest delivery run (outer
 	// loop only).
 	Modules []FactoryModule `json:"modules,omitempty"`
+	// Funnel is the flow seen by the delivery funnel: dispatch time,
+	// furthest stage reached, stop class, phase and time cost.
+	Funnel *FactoryFlowFunnel `json:"funnel,omitempty"`
 	// NoChange is the operator-only no-change diagnostic of a flow that
 	// failed as generation-no-change, when the stop recorded one (issue
 	// #1331).
@@ -1766,6 +1772,9 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 	doc.Lots = lots(doc.Lots.Deliveries, leads, doc.Window)
 	doc.Incidents = incidents(byLane, lanes)
 	doc.DORA = dora(list, byLane, lanes, doc.Window)
+	// The funnel counts every flow, before the list is bounded.
+	withFunnel(flows, byLane)
+	doc.Funnel = funnels(flows)
 	if len(flows) > MaxFactoryFlows {
 		flows = flows[:MaxFactoryFlows]
 	}
