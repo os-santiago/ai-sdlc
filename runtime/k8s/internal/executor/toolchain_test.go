@@ -304,7 +304,7 @@ func TestLaunchEnvironmentPrependsTheToolchain(t *testing.T) {
 	p := profileFixture()
 	base := launchEnvironment(p, nil, "/workspaces")
 	want := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/workspaces/home", "TMPDIR=/workspaces/tmp", "LC_ALL=C.UTF-8", "NO_COLOR=1", "CI=1",
-		"SC_CONFIG_PATH=" + InputDirectory + "/scc-config.json", "SC_BASE_URL=http://127.0.0.1:8091/v1", "SC_MODEL=fixture-model",
+		"SC_CONFIG_PATH=/workspaces/run/scc-config.json", "SC_BASE_URL=http://127.0.0.1:8091/v1", "SC_MODEL=fixture-model",
 		"NODE_OPTIONS=--max-old-space-size=256", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "PYTHONDONTWRITEBYTECODE=1",
 		"GIT_DIR=/workspaces/git", "GIT_WORK_TREE=/workspaces/repository", "GIT_CONFIG_COUNT=3",
 		"GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=/dev/null", "GIT_CONFIG_KEY_1=core.fsmonitor", "GIT_CONFIG_VALUE_1=false",
