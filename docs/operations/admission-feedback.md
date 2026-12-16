@@ -205,15 +205,18 @@ The stops, all derived from enumerated journal values only:
 | Stop | Stage | When | What the author can do |
 |---|---|---|---|
 | `generation-no-change` | generation | An initial generation (attempt 1) ended with SCC's no-change exit 10 ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)) | Make the acceptance criteria concrete and observable, or close the issue if the change exists |
-| `repair-no-change` | generation | A verification repair exited 10, or any repair's net tree was unchanged ([a repair without a change](verification-repair.md#a-repair-without-a-change)) | Make the criteria demonstrable by a test that fails before and passes after the change |
-| `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry) | Split a large request, or retry; ask the operator if it repeats |
-| `verification-refused` | verification | Verification refused the candidate (`comparison-failed` or `rejected`) and no repair followed | Make each criterion observable by a test |
-| `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`) | Retry later; ask the operator if it repeats |
+| `repair-no-change` | generation | A verification repair exited 10, or a verification or review repair's net tree was unchanged ([a repair without a change](verification-repair.md#a-repair-without-a-change)); the comment says the change was sent back for repair, without naming the stage that sent it | Make the criteria demonstrable by a test that fails before and passes after the change, and unambiguous |
+| `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry, a review repair that exited 10) | Split a large request, or retry; ask the operator if it repeats |
+| `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow | Make each criterion observable by a test |
+| `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
 
 A stop caused by a withdrawn authority (generation `authority-revoked`,
 verification `revoked`: the label or authorization was removed, or the issue
 closed) is never commented. Review, publication and merge stops are not
-covered.
+covered, and neither is any stop of an
+[external review repair](external-review-repair.md) child (attempts 2 to 5)
+or of a work item that reached publication: such a lane still has a pull
+request, so it ends at review, publication or merge.
 
 **When a stop is terminal.** Each release manager feedback step (every 15
 seconds) looks, for the credential's repository, at the newest attempt of
@@ -224,11 +227,14 @@ each work item:
   [repository lane](repository-lanes.md) settle window): no stage continues a
   stopped generation;
 - a verification refusal or stop counts once no repair was derived from it
-  and its last activity is 30 minutes old
+  and none can be any more, and its last activity is 30 minutes old
   (`store.StopFeedbackVerificationSettle`, the lane check's maximum idle
-  time), which covers a forwarded verification repair whose derivation waits
-  for a signed hand-off. A refusal that gets a repair is not commented; the
-  repair's own stop is;
+  time). No repair can be derived when the verified candidate is itself a
+  repair child (a work item has one repair at most) or when the original
+  attempt's request has expired (a verification repair is derived only
+  before then); the settle time alone is not enough, since a forwarded
+  repair's derivation can wait for a signed hand-off. A refusal that gets a
+  repair is not commented; the repair's own stop is;
 - stops older than 24 hours are never commented, so enabling the option
   does not comment on old work.
 
@@ -247,7 +253,9 @@ feedback: `pending`, `intent` before the forge call, then `sent`,
 per issue and work item, so repeated scans never add a second comment for the
 same lane. A relabeled issue gets a new work item, so a new attempt that
 stops again gets its own comment, up to 5 stop comments per issue
-(`store.StopFeedbackPerIssue`; superseded rows do not count). A pending row is
+(`store.StopFeedbackPerIssue`; superseded rows do not count). An issue at
+the bound is left out of the scan, so it never takes the place of another
+issue's stop in a step's batch of 16. A pending row is
 superseded, and never sent, when the stop is no longer current (above: for
 example the issue was edited or relabeled, or a newer attempt started) or it
 waited longer than 24 hours; the write fence re-checks currency and the

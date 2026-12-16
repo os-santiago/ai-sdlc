@@ -138,6 +138,22 @@ func TestFactoryNamesANoChangeInitialGeneration(t *testing.T) {
 	if !found {
 		t.Fatalf("no failed flow: %+v", doc.Flows)
 	}
+	// A later attempt with no repair row (an external review repair child)
+	// keeps the raw worker exit: only an initial generation is named.
+	j.Executions[0].Attempt = 2
+	doc = Factory(Derive(j, DeriveOptions{}), Status{}, base.Add(time.Hour))
+	found = false
+	for _, f := range doc.Flows {
+		if f.Outcome == OutcomeFailed {
+			found = true
+			if f.Cause == candidate.GenerationNoChangeStage || f.Cause != "worker-exit-10" {
+				t.Fatalf("attempt 2 flow %+v", f)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no failed flow: %+v", doc.Flows)
+	}
 }
 
 // A refused candidate capture (#984) stops with its named reason instead of

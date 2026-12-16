@@ -108,7 +108,9 @@ func (f StopFeedback) valid() bool {
 // has processed it (an edited or relabeled issue, or one whose new revision
 // admission did not accept, has a newer revision that planning has not
 // processed); the work item is neither completed nor withdrawn (blocked); it
-// has no newer attempt; and no other work item of the issue was planned or
+// has no newer attempt and no publication (a published lane, and with it
+// every external review repair child, ends at review, publication or merge,
+// never here: its pull request may still be open); and no other work item of the issue was planned or
 // started a generation after the stop (a relabeled issue's new lane). An
 // earlier lane of the issue does not count: most stops leave their work item
 // running, so its status says nothing. A revision payload that
@@ -121,6 +123,7 @@ const stopFeedbackLaneCurrent = `EXISTS(SELECT 1 FROM intake_heads h JOIN intake
    AND CASE WHEN convert_from(v.payload,'UTF8') ~ '^\s*\{' THEN convert_from(v.payload,'UTF8')::jsonb->>'eligible'='true' ELSE false END)
  AND EXISTS(SELECT 1 FROM work_items cw WHERE cw.uuid=$w AND cw.status NOT IN ('completed','blocked'))
  AND NOT EXISTS(SELECT 1 FROM execution_requests ce WHERE ce.work_item_uuid=$w AND ce.attempt>$a)
+ AND NOT EXISTS(SELECT 1 FROM publication_requests cp JOIN execution_requests cpe ON cpe.id=cp.candidate_id WHERE cpe.work_item_uuid=$w)
  AND NOT EXISTS(SELECT 1 FROM work_items ow JOIN plans op ON op.id=ow.plan_id WHERE op.repository=$r AND ow.issue_numbers @> jsonb_build_array($i) AND ow.uuid<>$w
   AND (ow.created_at>$s OR EXISTS(SELECT 1 FROM execution_requests oe WHERE oe.work_item_uuid=ow.uuid AND oe.created_at>$s)))`
 
@@ -141,11 +144,17 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     its last change is older than StopFeedbackGenerationSettle ($2); or
 //   - a verification stop: the candidate was captured and its verification
 //     failed, for any reason except a withdrawn authority (revoked), it has
-//     no repair derived from it, and its last activity (creation or lease)
-//     is older than StopFeedbackVerificationSettle ($3);
+//     no repair derived from it and none can be derived any more (the
+//     candidate is itself a repair child, and a work item has one repair at
+//     most, or the original attempt's request expired: a verification repair
+//     is derived only before then, as repairUnreachable), and its last
+//     activity (creation or lease) is older than
+//     StopFeedbackVerificationSettle ($3);
 //
-// within StopFeedbackHistory ($4), while the stop is current
-// (stopFeedbackLaneCurrent, with the issue's present intake generation).
+// neither being an external review repair child, within StopFeedbackHistory
+// ($4), while the stop is current (stopFeedbackLaneCurrent, with the issue's
+// present intake generation) and the issue has not reached
+// StopFeedbackPerIssue rows (so a capped issue never crowds the batch).
 var stopFeedbackCandidateQuery = `WITH stops AS (
  SELECT r.repository, i.value::int AS issue, r.work_item_uuid AS work, r.id, r.attempt, r.created_at AS requested_at,
   'generation' AS stage, r.stop_reason, f.exit_code,
@@ -156,6 +165,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  LEFT JOIN execution_failures f ON f.request_id=r.id
  LEFT JOIN execution_repairs x ON x.child_request_id=r.id
  WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason NOT IN ('candidate-captured','authority-revoked')
+  AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND r.updated_at<=clock_timestamp()-$2::bigint*interval '1 second' AND r.updated_at>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
  SELECT r.repository, i.value::int, r.work_item_uuid, r.id, r.attempt, r.created_at,
@@ -163,12 +173,16 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  FROM verification_requests v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason='candidate-captured' AND v.state='failed' AND v.reason<>'revoked'
+  AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_verification_id=v.id)
+  AND (EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
+   OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())
   AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$3::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
 )
 SELECT s.repository, s.issue, s.work::text, s.attempt, h.generation, s.stage, s.stop_reason, s.exit_code, s.repair_kind, s.verification_reason, s.stopped_at
 FROM stops s JOIN intake_heads h ON h.repository=s.repository AND h.issue_number=s.issue
 WHERE s.issue>0 AND NOT EXISTS(SELECT 1 FROM stop_feedback e WHERE e.repository=s.repository AND e.issue_number=s.issue AND e.work_item_uuid=s.work)
+ AND (SELECT count(*) FROM stop_feedback c WHERE c.repository=s.repository AND c.issue_number=s.issue AND c.state<>'superseded')<` + strconv.Itoa(StopFeedbackPerIssue) + `
  AND ` + stopFeedbackPredicate("s.repository", "s.issue", "s.work", "s.attempt", "s.stopped_at", "h.generation") + `
 ORDER BY s.stopped_at DESC, s.issue LIMIT ` + strconv.Itoa(stopFeedbackBatch)
 

@@ -44,16 +44,16 @@ var templates = map[string]template{
 		"The generator finished without proposing a change: it read this issue and the repository and found nothing it could change to meet the acceptance criteria.",
 		"Make the acceptance criteria concrete and observable: name the behavior, endpoint, field or file that must change and the result a test can check. If the change already exists, say so or close the issue."},
 	RepairNoChange: {store.StopStageGeneration,
-		"Verification refused the proposed change, and the single repair attempt finished without changing it.",
-		"Check that the acceptance criteria can be demonstrated by a test that fails before the change and passes after it, and that they do not conflict with the existing tests."},
+		"The proposed change was sent back for repair, and the single repair attempt finished without changing it.",
+		"Check that the acceptance criteria can be demonstrated by a test that fails before the change and passes after it, that they do not conflict with the existing tests, and that they do not leave room for the change to be read differently."},
 	GenerationStopped: {store.StopStageGeneration,
 		"The generation attempt stopped before it produced a change that could be verified, for example on its time or step budget or an infrastructure stop.",
 		"If the issue asks for a large change, split it into smaller issues. Otherwise retry; if it stops again, ask the installation's operator to look at the flow console."},
 	VerificationRefused: {store.StopStageVerification,
-		"Independent verification refused the proposed change: its tests did not demonstrate the acceptance criteria, or the change failed the repository's tests.",
+		"Independent verification refused the proposed change: its tests did not demonstrate the acceptance criteria, or the change failed the repository's tests, and no repair is left.",
 		"Make each acceptance criterion observable by a test (an input and the expected result), and keep the request within what one change can demonstrate."},
 	VerificationStopped: {store.StopStageVerification,
-		"Verification could not finish, for an infrastructure reason (for example a time-out, memory or a dependency that was not available).",
+		"Verification could not finish, for an infrastructure reason (for example a time-out, memory, a dependency that was not available, or an authority that changed before it started).",
 		"No change to the issue is needed. Retry later; if it stops again, ask the installation's operator to look at the flow console."},
 }
 
@@ -65,9 +65,12 @@ func Stage(stop string) string { return templates[stop].stage }
 // that exited with SCC's no-change code is generation-no-change for an
 // initial generation (attempt 1, no repair parent) and repair-no-change for a
 // verification repair, as is a repair whose net tree was unchanged; every
-// other generation stop is generation-stopped. A verification refused on its
-// comparison or rejected is verification-refused; any other failed
-// verification (uncertain, expired) is verification-stopped.
+// other generation stop is generation-stopped (including a review repair
+// that exited 10). A verification refused on its comparison is
+// verification-refused; any other failed verification is
+// verification-stopped: uncertain, expired, and rejected, which only a
+// queued verification whose authority proof no longer holds records
+// (verificationflow's RejectQueuedVerification), never failing tests.
 func Classify(c store.StopCandidate) string {
 	switch c.Stage {
 	case store.StopStageGeneration:
@@ -86,9 +89,9 @@ func Classify(c store.StopCandidate) string {
 		return GenerationStopped
 	case store.StopStageVerification:
 		switch c.VerificationReason {
-		case "comparison-failed", "rejected":
+		case "comparison-failed":
 			return VerificationRefused
-		case "uncertain", "expired":
+		case "uncertain", "expired", "rejected":
 			return VerificationStopped
 		}
 	}

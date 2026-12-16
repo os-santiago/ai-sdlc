@@ -39,7 +39,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"captured is no stop":                {g(1, "candidate-captured", nil, ""), ""},
 		"withdrawn authority":                {g(1, "authority-revoked", nil, ""), ""},
 		"verification comparison":            {v("comparison-failed"), VerificationRefused},
-		"verification rejected":              {v("rejected"), VerificationRefused},
+		"verification rejected":              {v("rejected"), VerificationStopped},
 		"verification uncertain":             {v("uncertain"), VerificationStopped},
 		"verification expired":               {v("expired"), VerificationStopped},
 		"verification revoked":               {v("revoked"), ""},

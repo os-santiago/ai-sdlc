@@ -91,6 +91,35 @@ func (f stopFixture) verification(candidate, reason string, minutes float64) str
 	return id
 }
 
+// expire moves request's expiry into the past: the window in which a
+// verification repair could still be derived from its lane has closed.
+func (f stopFixture) expire(request string) {
+	f.seed(fmt.Sprintf(`UPDATE execution_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE id='%s'`, request))
+}
+
+// repairOf records child as the verification repair of verification, whose
+// candidate is parent.
+func (f stopFixture) repairOf(item, verification, parent, child string) {
+	f.seed(fmt.Sprintf(`INSERT INTO execution_repairs(work_item_uuid,parent_verification_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at)
+ VALUES('%s','%s','%s','%s','%s','%s','%s','\x01',clock_timestamp()+interval '1 hour')`, item, verification, parent, NewID(), child, NewID(), stopDigest("h", item)))
+}
+
+// externalChild records child, attempt of item, as an external review
+// repair child started from candidate.
+func (f stopFixture) externalChild(item, candidate, child string, attempt int) {
+	f.seed(fmt.Sprintf(`INSERT INTO external_repair_executions(child_request_id,round_id,work_item_uuid,start_candidate_id,child_allocation_id,attempt,handoff_digest,child_payload,expires_at)
+ VALUES('%s','%s','%s','%s','%s',%d,'%s','\x01',clock_timestamp()+interval '1 hour')`, child, NewID(), item, candidate, NewID(), attempt, stopDigest("x", child)))
+}
+
+// published records a failed publication of candidate (enough for a lane to
+// have reached publication).
+func (f stopFixture) published(candidate string) {
+	id := "publication-" + stopDigest("p", candidate)
+	f.seed(fmt.Sprintf(`INSERT INTO publication_requests(id,review_id,verification_id,candidate_id,repository,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,plan_digest,commit_time,reason,created_at)
+ VALUES('%s','review-%s','verification-%s','%s','%s','%s','\x01','\x01',clock_timestamp()+interval '1 hour','failed','%s',%s,'%s',%s,'uncertain',%s)`,
+		id, stopDigest("r", candidate), stopDigest("v", candidate), candidate, f.repository, stopDigest(id), NewID(), minutesAgo(30), stopDigest(id, "plan"), minutesAgo(31), minutesAgo(31)))
+}
+
 func (f stopFixture) candidates() []StopCandidate {
 	f.t.Helper()
 	out, err := f.sender.StopFeedbackCandidates(context.Background(), f.repository)
@@ -117,6 +146,16 @@ func candidateFor(cs []StopCandidate, item string) (StopCandidate, bool) {
 	return StopCandidate{}, false
 }
 
+func issueCandidates(cs []StopCandidate, issue int) []StopCandidate {
+	var out []StopCandidate
+	for _, c := range cs {
+		if c.IssueNumber == issue {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func asFeedback(c StopCandidate, stop string) StopFeedback {
 	stage := StopStageGeneration
 	if c.Stage == StopStageVerification {
@@ -130,7 +169,7 @@ func asFeedback(c StopCandidate, stop string) StopFeedback {
 // newest attempt (#1327).
 func TestStopFeedbackCandidatesAreTerminalSettledAndCurrent(t *testing.T) {
 	f := newStopFixture(t)
-	for issue := 1; issue <= 9; issue++ {
+	for issue := 1; issue <= 14; issue++ {
 		f.issue(issue, 2, true)
 	}
 	noChange := f.workItem(1, "running")
@@ -145,16 +184,48 @@ func TestStopFeedbackCandidatesAreTerminalSettledAndCurrent(t *testing.T) {
 	f.execution(retried, 1, "uncertain", 10, 20)
 	f.execution(retried, 2, "candidate-captured", 0, 10)
 	refused := f.workItem(6, "running")
-	f.verification(f.execution(refused, 1, "candidate-captured", 0, 50), "comparison-failed", 40)
+	refusedCandidate := f.execution(refused, 1, "candidate-captured", 0, 50)
+	f.verification(refusedCandidate, "comparison-failed", 40)
+	f.expire(refusedCandidate)
 	settling := f.workItem(7, "running")
 	f.verification(f.execution(settling, 1, "candidate-captured", 0, 20), "comparison-failed", 10)
 	repaired := f.workItem(8, "running")
 	parent := f.execution(repaired, 1, "candidate-captured", 0, 50)
 	verification := f.verification(parent, "comparison-failed", 40)
-	f.seed(fmt.Sprintf(`INSERT INTO execution_repairs(work_item_uuid,parent_verification_id,parent_candidate_id,parent_allocation_id,child_request_id,child_allocation_id,handoff_digest,child_payload,expires_at)
- VALUES('%s','%s','%s','%s','%s','%s','%s','\x01',clock_timestamp()+interval '1 hour')`, repaired, verification, parent, NewID(), "execution-"+stopDigest(repaired, 2), NewID(), stopDigest("h", repaired)))
+	f.expire(parent)
+	f.repairOf(repaired, verification, parent, "execution-"+stopDigest(repaired, 2))
 	withdrawn := f.workItem(9, "blocked")
 	f.execution(withdrawn, 1, "uncertain", 1, 10)
+	// A refusal whose lane could still be repaired (the original request has
+	// not expired) is not terminal, however old.
+	repairable := f.workItem(10, "running")
+	f.verification(f.execution(repairable, 1, "candidate-captured", 0, 50), "comparison-failed", 40)
+	// A refused repair child is terminal before the original request
+	// expires: a work item has one verification repair at most.
+	refusedRepair := f.workItem(11, "running")
+	first := f.execution(refusedRepair, 1, "candidate-captured", 0, 90)
+	firstVerification := f.verification(first, "comparison-failed", 80)
+	f.repairOf(refusedRepair, firstVerification, first, f.execution(refusedRepair, 2, "candidate-captured", 0, 50))
+	f.verification("execution-"+stopDigest(refusedRepair, 2), "comparison-failed", 40)
+	// External review repair children (attempts 2-5) end at review,
+	// publication or merge, never here: a no-change child is not reported,
+	// nor is a child's failed verification.
+	reviewNoChange := f.workItem(12, "running")
+	reviewStart := f.execution(reviewNoChange, 1, "candidate-captured", 0, 60)
+	f.externalChild(reviewNoChange, reviewStart, f.execution(reviewNoChange, 2, "uncertain", 10, 10), 2)
+	reviewRefused := f.workItem(13, "running")
+	reviewRefusedStart := f.execution(reviewRefused, 1, "candidate-captured", 0, 90)
+	f.expire(reviewRefusedStart)
+	reviewChild := f.execution(reviewRefused, 2, "candidate-captured", 0, 50)
+	f.externalChild(reviewRefused, reviewRefusedStart, reviewChild, 2)
+	f.verification(reviewChild, "comparison-failed", 40)
+	// Nor is any later stop of a lane that reached publication.
+	publishedLane := f.workItem(14, "running")
+	publishedCandidate := f.execution(publishedLane, 1, "candidate-captured", 0, 90)
+	f.expire(publishedCandidate)
+	f.published(publishedCandidate)
+	later := f.execution(publishedLane, 2, "candidate-captured", 0, 50)
+	f.verification(later, "comparison-failed", 40)
 
 	cs := f.candidates()
 	got, ok := candidateFor(cs, noChange)
@@ -165,14 +236,26 @@ func TestStopFeedbackCandidatesAreTerminalSettledAndCurrent(t *testing.T) {
 	if v, ok := candidateFor(cs, refused); !ok || v.Stage != StopStageVerification || v.VerificationReason != "comparison-failed" {
 		t.Fatalf("refused verification: %+v %v", v, ok)
 	}
+	if v, ok := candidateFor(cs, refusedRepair); !ok || v.Stage != StopStageVerification || v.Attempt != 2 {
+		t.Fatalf("refused repair: %+v %v", v, ok)
+	}
 	for name, item := range map[string]string{"unsettled generation": recent, "older than the history": old, "withdrawn authority": revoked,
-		"older attempt": retried, "unsettled verification": settling, "repaired verification": repaired, "withdrawn work item": withdrawn} {
+		"older attempt": retried, "unsettled verification": settling, "repaired verification": repaired, "withdrawn work item": withdrawn,
+		"repairable refusal": repairable, "review repair no-change": reviewNoChange, "review repair verification": reviewRefused,
+		"published lane": publishedLane} {
 		if _, ok := candidateFor(cs, item); ok {
 			t.Error(name, "reported")
 		}
 	}
-	if len(cs) != 2 {
+	if len(cs) != 3 {
 		t.Fatal("candidates", cs)
+	}
+	// A stale feedback (the issue's intake generation has moved) is not
+	// recorded.
+	stale := asFeedback(got, "generation-no-change")
+	stale.IntakeGeneration++
+	if recorded, err := f.sender.RecordStopFeedback(context.Background(), stale); err != nil || recorded {
+		t.Fatal("stale feedback recorded", recorded, err)
 	}
 	// Recorded once; the candidate is gone after it is journaled.
 	recorded, err := f.sender.RecordStopFeedback(context.Background(), asFeedback(got, "generation-no-change"))
@@ -224,6 +307,9 @@ func TestStopFeedbackJournalSendsOnceAndSupersedes(t *testing.T) {
 	if err := f.sender.FinishStopFeedback(ctx, row, "sent", 77); err == nil {
 		t.Fatal("finished twice")
 	}
+	if live, err := f.sender.StopFeedbackLive(ctx, row); err != nil || live {
+		t.Fatal("a finished row is still live", live, err)
+	}
 
 	// A relabel (a new intake revision) supersedes a pending row and closes
 	// the fence of an intent.
@@ -238,11 +324,37 @@ func TestStopFeedbackJournalSendsOnceAndSupersedes(t *testing.T) {
 		t.Fatal(recorded, err)
 	}
 	f.issue(21, 2, true)
+	if _, begun, err := f.sender.BeginStopFeedback(ctx, f.repository); err != nil || begun {
+		t.Fatal("a stale pending row was begun", begun, err)
+	}
 	if n, err := f.sender.SweepStopFeedback(ctx, f.repository); err != nil || n != 1 || f.stopState(21, moved) != "superseded" {
 		t.Fatal("sweep", n, err, f.stopState(21, moved))
 	}
 	if _, ok := candidateFor(f.candidates(), moved); ok {
 		t.Fatal("superseded stop reported again")
+	}
+
+	// The fence of an intent closes once the issue moves on.
+	f.issue(24, 1, true)
+	fenced := f.workItem(24, "running")
+	f.execution(fenced, 1, "uncertain", 1, 10)
+	fc, ok := candidateFor(f.candidates(), fenced)
+	if !ok {
+		t.Fatal("candidate missing")
+	}
+	if recorded, err := f.sender.RecordStopFeedback(ctx, asFeedback(fc, "generation-stopped")); err != nil || !recorded {
+		t.Fatal(recorded, err)
+	}
+	intent, ok, err := f.sender.BeginStopFeedback(ctx, f.repository)
+	if err != nil || !ok || intent.WorkItem != fenced {
+		t.Fatal("begin", intent, ok, err)
+	}
+	if live, err := f.sender.StopFeedbackLive(ctx, intent); err != nil || !live {
+		t.Fatal("fence", live, err)
+	}
+	f.issue(24, 2, true)
+	if live, err := f.sender.StopFeedbackLive(ctx, intent); err != nil || live {
+		t.Fatal("an intent stayed live after the issue moved on", live, err)
 	}
 
 	// An earlier lane of the issue, left running by its own stop, does not
@@ -262,6 +374,20 @@ func TestStopFeedbackJournalSendsOnceAndSupersedes(t *testing.T) {
 	}
 	if _, ok := candidateFor(cs, earlier); ok {
 		t.Fatal("an earlier lane's stop reported after a later lane started")
+	}
+	// Another lane planned before the stop whose execution started after it
+	// makes the stop not current.
+	restarted := f.workItem(22, "running")
+	f.seed(fmt.Sprintf(`UPDATE work_items SET created_at=%s WHERE uuid='%s'`, minutesAgo(70), restarted))
+	restartedRun := f.execution(restarted, 1, "uncertain", 1, 2)
+	if _, ok := candidateFor(f.candidates(), first); ok {
+		t.Fatal("stop reported after another lane of the issue started executing")
+	}
+	f.seed(fmt.Sprintf(`DELETE FROM execution_failures WHERE request_id='%s'`, restartedRun),
+		fmt.Sprintf(`DELETE FROM execution_requests WHERE id='%s'`, restartedRun),
+		fmt.Sprintf(`DELETE FROM work_items WHERE uuid='%s'`, restarted))
+	if _, ok := candidateFor(f.candidates(), first); !ok {
+		t.Fatal("candidate missing")
 	}
 	second := f.workItem(22, "ready")
 	if _, ok := candidateFor(f.candidates(), first); ok {
@@ -289,6 +415,9 @@ func TestStopFeedbackJournalSendsOnceAndSupersedes(t *testing.T) {
 		f.execution(w, 1, "expired", 0, 10)
 		items = append(items, w)
 	}
+	if n := len(issueCandidates(f.candidates(), 23)); n != len(items) {
+		t.Fatal("capped issue candidates before recording", n)
+	}
 	recordedCount := 0
 	for _, w := range items {
 		fb := StopFeedback{Repository: f.repository, IssueNumber: 23, WorkItem: w, Attempt: 1, IntakeGeneration: 1, Stage: StopStageGeneration, Stop: "generation-stopped", StoppedAt: time.Now().Add(-10 * time.Minute)}
@@ -300,6 +429,10 @@ func TestStopFeedbackJournalSendsOnceAndSupersedes(t *testing.T) {
 	}
 	if recordedCount != StopFeedbackPerIssue {
 		t.Fatal("per-issue bound", recordedCount)
+	}
+	// A capped issue no longer takes a place in the candidate batch.
+	if n := len(issueCandidates(f.candidates(), 23)); n != 0 {
+		t.Fatal("capped issue still a candidate", n)
 	}
 }
 
