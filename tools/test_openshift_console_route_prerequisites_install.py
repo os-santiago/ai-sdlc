@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import re
+import shlex
 from contextlib import redirect_stdout
 import unittest
 
@@ -209,6 +210,50 @@ class PrerequisiteTests(base.Base):
                      r'is absent and console.route.prepare is false\. Nothing was changed\. Create it once .*'
                      r'openssl rand -hex 16', console=console(prepare=False))
         self.assertEqual(fake.secret_checks, [SECRET])
+
+    def remedy_namespace(self, message):
+        """The namespace manifest a remedy pipes to oc create -f -, or None."""
+        if 'printf %s ' not in message:
+            return None
+        # The single-quoted manifest right after printf %s (shlex quoting).
+        return json.loads(shlex.split(message.split('printf %s ', 1)[1].split(' | ', 1)[0])[0])
+
+    def test_a_remedy_on_a_fresh_cluster_creates_the_prepared_namespace_first(self):
+        # prepare false and denied creation alike: ai-sdlc-runtime is absent.
+        for name, fake_changes, changes in (
+                ('prepare false', {}, {'console': console(prepare=False)}),
+                ('denied, kubeconfig mode', {'can_i': ['no']}, {'installerIdentity': {'mode': 'kubeconfig'}}),
+                ('denied, service account mode', {'can_i': ['no']}, {})):
+            with self.subTest(name):
+                fake = base.registry_cluster()
+                for key, value in fake_changes.items():
+                    setattr(fake, key, value)
+                with self.assertRaises(ValueError) as raised:
+                    self.main(['up', '--config', str(self.write(**dict({'console': console()}, **changes)))], fake)
+                message = str(raised.exception)
+                self.assertTrue(message.startswith(MISSING + ': cookie-secret: '), message)
+                self.assertRegex(message, r"printf %s '\{.*\}' \| oc .* create -f - && oc .* -n ai-sdlc-runtime "
+                                          r'create secret generic console-cookie')
+                namespace = self.remedy_namespace(message)
+                config = json.loads(self.write().read_text())
+                self.assertEqual(namespace, up.runtime_namespace_object(config, base.UID))
+                self.assertEqual(fake.mutations, [])
+                # What the remedy creates is up's own prepared namespace: the
+                # next up does not take it for a foreign installation.
+                fake.add(namespace)
+                cluster = up.Cluster({'kubeconfig': 'k', 'context': 'admin'}, {'kubectl': 'kubectl'}, fake,
+                                     fake.sleep, fake.clock)
+                self.assertFalse(up.foreign_installation(cluster, base.UID))
+
+    def test_a_remedy_keeps_the_secret_command_when_the_namespace_exists(self):
+        fake = base.registry_cluster()
+        config = json.loads(self.write().read_text())
+        fake.add(up.runtime_namespace_object(config, base.UID))
+        with self.assertRaises(ValueError) as raised:
+            self.main(['up', '--config', str(self.write(console=console(prepare=False)))], fake)
+        self.assertIsNone(self.remedy_namespace(str(raised.exception)))
+        self.assertRegex(str(raised.exception), r'Create it once \(oc .* -n ai-sdlc-runtime create secret generic '
+                                                r'console-cookie --from-literal=session_secret="\$\(openssl rand -hex 16\)"\)')
 
     def test_creation_disabled_refuses_an_absent_group_with_the_named_reason(self):
         fake = base.registry_cluster()

@@ -3180,9 +3180,8 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     # The console route's cookie Secret and Group (#1351): refused here,
     # within seconds, rather than after the installer's Helm wait.
     console_prerequisites = route_prerequisites.plan(cluster, config, cluster_uid, RELEASE_NAMESPACE,
-                                                     None if service_account_mode(config)
-                                                     else runtime_namespace_object(config, cluster_uid),
-                                                     admin_group(config))
+                                                     runtime_namespace_object(config, cluster_uid), admin_group(config),
+                                                     creates_namespace=not service_account_mode(config))
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:

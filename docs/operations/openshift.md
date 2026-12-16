@@ -2252,14 +2252,23 @@ markers: `down` removes the group up created (it is listed with up's owned
 Groups), never a group up did not create. `down` deletes the
 `ai-sdlc-runtime` namespace, and with it any cookie Secret in it, including
 one an administrator created by hand; the next up creates a new one, which
-signs every user out.
+signs every user out. The exception is an up that created the Secret and
+then failed before the installer wrote its ownership record: without that
+record `down` deletes no namespace, so `ai-sdlc-runtime` and the Secret
+stay. No manual step is needed. The namespace carries up's prepared
+markers, so the next up accepts it, finds the Secret and reuses it
+unchanged (`present`), and the installer then records the installation.
 
 A console group equal to `admins.group` (with `install.tektonCI`) is the
 administrator Group that the admin-group step creates or adopts; this step
 neither creates nor refuses it, even with `console.route.prepare: false`.
 
 When up cannot prepare one, it stops in the preflight with a named reason
-and the one-time command to run:
+and the one-time command to run. On a fresh cluster, where
+`ai-sdlc-runtime` does not exist yet, the command first creates that
+namespace exactly as up's bootstrap tier would, with up's markers (a
+namespace created by hand without them is refused as a foreign
+installation), and then the Secret:
 
 - `console-route-prerequisite-missing: cookie-secret`: the Secret is absent
   and `console.route.prepare` is `false`, the administrator identity may not
