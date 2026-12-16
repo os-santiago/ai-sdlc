@@ -109,10 +109,44 @@ func reviewFeedbackEvidence(ctx context.Context, q Querier, id string, summary r
 	return f, created, expires, nil
 }
 
+// ReviewCriterionConflict is the stop reason of a review whose request for
+// changes marks a criterion conflict (reviewresult.CriterionConflict, issue
+// #1022): the issue's acceptance criteria contradict each other or cannot
+// be satisfied under the project's verification. Its feedback is retained
+// like any rejection's, but no repair reads it (NextRepairFeedback,
+// RecordRepairHandoff and readReviewFeedback accept only request-changes),
+// so the work stops without spending a repair. Migration 0077 admits it; an
+// older schema refuses the commit, and the review stops at
+// rejection-commit without a repair either.
+const ReviewCriterionConflict = reviewresult.CriterionConflict
+
 // RejectReviewWithFeedback atomically records the exact authenticated feedback
 // and closes the original live claim. A failed/unknown commit cannot be retried
 // using that claim; the historical reader may observe a committed fact instead.
+// It refuses a request for changes that marks a criterion conflict, which
+// only RejectReviewCriterionConflict records.
 func (db *DB) RejectReviewWithFeedback(ctx context.Context, c ReviewClaim, summary reviewresult.Result) error {
+	if summary.CriterionConflict() {
+		c.revoke()
+		return ErrExecution
+	}
+	return db.rejectReview(ctx, c, summary, "request-changes")
+}
+
+// RejectReviewCriterionConflict records a request for changes that marks a
+// criterion conflict exactly as RejectReviewWithFeedback records any other,
+// with the same bindings and claim checks, and stops the run with reason
+// ReviewCriterionConflict instead of request-changes. It refuses a summary
+// without the marker.
+func (db *DB) RejectReviewCriterionConflict(ctx context.Context, c ReviewClaim, summary reviewresult.Result) error {
+	if !summary.CriterionConflict() {
+		c.revoke()
+		return ErrExecution
+	}
+	return db.rejectReview(ctx, c, summary, ReviewCriterionConflict)
+}
+
+func (db *DB) rejectReview(ctx context.Context, c ReviewClaim, summary reviewresult.Result, reason string) error {
 	defer c.revoke()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -135,7 +169,7 @@ func (db *DB) RejectReviewWithFeedback(ctx context.Context, c ReviewClaim, summa
 		if tx.QueryRowContext(ctx, `INSERT INTO review_feedback(review_id,decision,digest) VALUES($1,$2,$3) RETURNING recorded_at`, c.ID, raw, authority.Digest(raw)).Scan(&at) != nil || at.Before(earliest) || !at.Before(expires) {
 			return ErrExecution
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE review_runs SET state='failed',reason='request-changes' WHERE id=$1`, c.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE review_runs SET state='failed',reason=$2 WHERE id=$1`, c.ID, reason); err != nil {
 			return ErrExecution
 		}
 		return checkReviewTime(ctx, tx, c)

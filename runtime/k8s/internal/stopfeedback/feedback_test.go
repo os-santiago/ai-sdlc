@@ -43,7 +43,12 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"verification uncertain":             {v("uncertain"), VerificationStopped},
 		"verification expired":               {v("expired"), VerificationStopped},
 		"verification revoked":               {v("revoked"), ""},
-		"unknown stage":                      {store.StopCandidate{Stage: "review"}, ""},
+		"review criterion conflict":          {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: store.ReviewCriterionConflict}, CriterionConflict},
+		"review request changes":             {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "request-changes"}, ""},
+		"review uncertain":                   {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ""},
+		"review without reason":              {store.StopCandidate{Stage: store.StopStageReview}, ""},
+		"conflict reason on verification":    {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: store.ReviewCriterionConflict}, ""},
+		"unknown stage":                      {store.StopCandidate{Stage: "publication", ReviewReason: store.ReviewCriterionConflict}, ""},
 	} {
 		if got := Classify(c.in); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
@@ -57,7 +62,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 // The comment is a fixed template: the marker, the stop in plain words, what
 // the author can do and how to retry, nothing else (#1327).
 func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
-	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped} {
+	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict} {
 		body, err := Body(stop)
 		if err != nil || !strings.HasPrefix(body, Marker+"\n") || len(body) > admissionfeedback.MaxBody {
 			t.Fatal(stop, err)
@@ -78,7 +83,13 @@ func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
 	if b, _ := Body(GenerationNoChange); !strings.Contains(b, "finished without proposing a change") || !strings.Contains(b, "acceptance criteria") {
 		t.Fatal("generation-no-change wording", b)
 	}
-	for _, bad := range []string{"", "worker-exit-10", "generation-no-change ", "<script>"} {
+	// The criterion-conflict wording is fixed: it tells the author to
+	// reconcile the criteria and carries no reviewer text (issue #1022).
+	if b, _ := Body(CriterionConflict); !strings.Contains(b, "at review.**") || !strings.Contains(b, "Stop: `criterion-conflict`.") ||
+		!strings.Contains(b, "Reconcile the acceptance criteria") || !strings.Contains(b, "No repair was attempted") {
+		t.Fatal("criterion-conflict wording", b)
+	}
+	for _, bad := range []string{"", "worker-exit-10", "request-changes", "generation-no-change ", "<script>"} {
 		if _, err := Body(bad); err == nil {
 			t.Fatal("rendered", bad)
 		}

@@ -242,6 +242,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 	}
 	note := dependencyVersionsNote(reviewBody, behavior)
 	note += excludedFilesNote(reviewBody+note, excluded)
+	note += executedTestsNote(reviewBody+note, behavior, excluded)
 	changes := reviewview.New(source, delta)
 	note += changesNote(reviewBody+note, changes)
 	items, e := reviewItems(record)
@@ -344,6 +345,67 @@ func excludedFilesNote(body string, excluded []string) string {
 	}
 	return note
 }
+
+// executedTestsNote is the review data's list of the changed test files
+// that verification executed and passed (issue #1022): the level
+// substitution rule (executor.ReviewLevelSubstitutionRule) lets a
+// stronger-level test stand in for a named level only if its file is listed
+// here; same-level coverage is judged as before
+// (executor.ReviewExecutedCoverageRule). It reads only the bound behavior
+// proof's decision, never the candidate's content: the ExecutedTestFiles of
+// a passed v2 decision (decide/v11) with a per-test report whose candidate
+// runs all exited 0, minus any file verification's test selection excludes.
+// It never falls back to the changed test files matching the test globs,
+// which may be tests the runner skips, helpers or fixtures. When the report
+// has passing classed cases that map to no changed file (a Go import path,
+// a pytest class), the note says only that the mapping failed
+// (UnmatchedExecutionNote). It is "" otherwise: no changed test files, a
+// report without classes, a weak decision, or a decision from an earlier
+// rule version, or when the note does not fit the body bound after body,
+// like excludedFilesNote.
+func executedTestsNote(body string, b verificationflow.BehaviorProof, excluded []string) string {
+	if b.Version != verificationflow.BehaviorProofV2 {
+		return ""
+	}
+	var d repositorytests.Decision
+	if authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed || len(d.Summary.ChangedTestFiles) == 0 {
+		return ""
+	}
+	executed, confirmable := []string{}, false
+	if d.Summary.TestReport && !d.Summary.Weak && d.Summary.CandidateExitCode == 0 && d.Summary.CandidateRuns >= 1 {
+		skip := map[string]bool{}
+		for _, path := range excluded {
+			skip[path] = true
+		}
+		confirmable = true
+		for _, path := range d.Summary.ExecutedTestFiles {
+			if !skip[path] {
+				executed = append(executed, path)
+			}
+		}
+	}
+	note := ""
+	switch {
+	case len(executed) > 0:
+		raw, _ := json.Marshal(executed)
+		note = "\n\nChanged test files that verification executed and passed (its candidate report has a passing test in each, every candidate run passed, and its test selection does not exclude them): " + string(raw) + "."
+	case confirmable && d.Summary.ExecutedTestFilesUnmatched:
+		note = "\n\n" + UnmatchedExecutionNote
+	}
+	if note == "" || len(body)+len(note) > executor.MaxBodyBytes {
+		return ""
+	}
+	return note
+}
+
+// UnmatchedExecutionNote is the review data's fixed statement when the
+// candidate report has passing cases with classes but none of its classes
+// maps to a changed test file (Summary.ExecutedTestFilesUnmatched, for
+// example a Go package import path or a pytest class): no level
+// substitution may rely on a changed test file, and same-level coverage is
+// judged as without the note. It never says that no test passed. A report
+// without per-test classes gets no note at all.
+const UnmatchedExecutionNote = "Verification's candidate report has per-test classes, but they could not be matched to the changed test files, so no level substitution may rely on a changed test file. This says nothing about whether those tests ran; same-level coverage is judged as usual."
 
 // changesNote is the review data's deterministic list of the candidate's
 // changes (reviewview.Changes.Note: changed candidate lines per file and the

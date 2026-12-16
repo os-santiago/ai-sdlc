@@ -359,7 +359,8 @@ its repair is spent, or a stage stops for an infrastructure reason. Before
 issue #1327 the author saw nothing on the issue and could not tell a refusal
 from a hang. With admission feedback enabled, the release manager also posts
 **one comment** on the issue when its lane stops **terminally at generation
-or verification**. There is no separate option: `--admission-feedback`
+or verification**, or at review because the acceptance criteria cannot all
+be met (`criterion-conflict`, issue #1022). There is no separate option: `--admission-feedback`
 (`admissionFeedback.enabled`) enables both, and disabling it stops both. Stop
 comments therefore follow the same defaults: on for `./install.sh openshift
 up` and the quickstart's `delivery` profile when publication is on, off for a
@@ -394,6 +395,7 @@ The stops, all derived from enumerated journal values only:
 | `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry, a review repair that exited 10) | Split a large request, or retry; ask the operator if it repeats |
 | `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow | Make each criterion observable by a test |
 | `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
+| `criterion-conflict` | review | The independent review found that two acceptance criteria contradict each other, or that one cannot be met under the project's verification (for example it names a test level verification never runs, or one that cannot observe the behavior), and stopped without a repair ([criterion conflicts](independent-review-controller.md#criterion-conflicts)) | Reconcile the criteria: remove or reword the conflicting ones so that each can be shown by a test verification runs; ask for a behavior and its result rather than a test level |
 
 The comment never includes the operator-only
 [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
@@ -402,8 +404,9 @@ its columns, and the comment text does not depend on it.
 
 A stop caused by a withdrawn authority (generation `authority-revoked`,
 verification `revoked`: the label or authorization was removed, or the issue
-closed) is never commented. Review, publication and merge stops are not
-covered, and neither is any stop of an
+closed) is never commented. Other review stops (a request for changes, which
+a repair follows, or an uncertain or expired review), and publication and
+merge stops, are not covered, and neither is any stop of an
 [external review repair](external-review-repair.md) child (attempts 2 to 5)
 or of a work item that reached publication: such a lane still has a pull
 request, so it ends at review, publication or merge.
@@ -425,6 +428,10 @@ each work item:
   before then); the settle time alone is not enough, since a forwarded
   repair's derivation can wait for a signed hand-off. A refusal that gets a
   repair is not commented; the repair's own stop is;
+- a review stopped as `criterion-conflict`, with its cleanup complete,
+  counts once its last activity (creation or lease) is 5 minutes old (the
+  same settle window as a generation stop): no repair or later stage
+  follows it;
 - stops older than 24 hours are never commented, so enabling the option
   does not comment on old work.
 
@@ -437,7 +444,8 @@ planned as several work items gets one comment per stopped work item, even
 while its other work items continue.
 
 **At most once.** The release manager records a row in the `stop_feedback`
-journal (migration 0075) and sends it through the same states as admission
+journal (migration 0075; migration 0077 admits the `review` stage and its
+`criterion-conflict` stop, and only together) and sends it through the same states as admission
 feedback: `pending`, `intent` before the forge call, then `sent`,
 `uncertain` (final, never retried) or `superseded`. There is at most one row
 per issue and work item, so repeated scans never add a second comment for the

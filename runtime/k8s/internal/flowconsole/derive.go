@@ -46,14 +46,19 @@ const DefaultStaleWait = 10 * time.Minute
 // #982) is a refusal of the work too; a publication whose pinned source
 // could not be fetched within its bounded attempts (source-unavailable) is a
 // safe stop, and so is one stopped because main moved after the candidate's
-// source was read (base-moved, issue #1265): not a defect of the work.
+// source was read (base-moved, issue #1265): not a defect of the work. A
+// review stopped because the issue's acceptance criteria contradict each
+// other or cannot be satisfied under the project's verification
+// (criterion-conflict, issue #1022) is a verdict too: on the issue as
+// written, which needs its author, so the factory reads it as review-refused
+// with that cause, and no repair follows it.
 //
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.
 const closureWindow = 10 * time.Minute
 
 var verdictReasons = map[string]bool{"rejected": true, "comparison-failed": true, "request-changes": true, "required-check-failed": true,
-	"out-of-publication-scope": true, "delta-too-large": true, "tree-plan-refused": true}
+	"out-of-publication-scope": true, "delta-too-large": true, "tree-plan-refused": true, store.ReviewCriterionConflict: true}
 
 type deriver struct {
 	now    time.Time

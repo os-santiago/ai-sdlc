@@ -108,6 +108,15 @@ Admission reads the issue before any work starts. It needs:
   they describe product behavior, use the heading `## Acceptance criteria`.
 - **A description of the change**: by default at least 120 characters
   (`triggers.min_body_length` in the repository contract).
+- **Criteria that can all be met together.** Ask for a behavior and its
+  observable result rather than a specific test level, unless that level
+  matters. The independent review accepts an executed test at the same or a
+  stronger level (an integration test against the real query for "a unit
+  test of the ordering"), but criteria that contradict each other, or that
+  name a test level the project's verification never runs or that cannot
+  observe the behavior, stop the work at review as `criterion-conflict`
+  without a repair
+  ([criterion conflicts](operations/independent-review-controller.md#criterion-conflicts)).
 - **Only reviewable criteria**: no delivery obligations (independent review,
   required checks, signed build, provenance, deployment), no "byte-for-byte" or
   "every other file unchanged" clauses, and no sections with approvals,

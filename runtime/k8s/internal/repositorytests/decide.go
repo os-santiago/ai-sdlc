@@ -55,8 +55,13 @@ const Recipe = "repository-tests/v1"
 // partial baseline report); v10 adds the baseline noise rule (issue #1317,
 // see Decide): a test that already fails in the baseline report, or an
 // existing test the candidate did not change whose result differs between
-// the baseline and the cross run, is never fail-to-pass evidence.
-const RulesVersion = "decide/v10"
+// the baseline and the cross run, is never fail-to-pass evidence; v11 adds
+// Summary.ExecutedTestFiles (issue #1022): the changed test files the
+// candidate report shows at least one passing case of, which the independent
+// review's level substitution rule lets stand in for a stronger level, and
+// Summary.ExecutedTestFilesUnmatched. It changes no outcome, only the
+// summary the proof binds.
+const RulesVersion = "decide/v11"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
@@ -464,6 +469,25 @@ type Summary struct {
 	// test on the same base code (CrossNoise).
 	BaselineNoise int `json:"baselineNoise,omitempty"`
 	CrossNoise    int `json:"crossNoise,omitempty"`
+	// ExecutedTestFiles (decide/v11, issue #1022) are the changed test
+	// files, sorted, at most MaxSummaryPaths, of which the first candidate
+	// run's report has at least one passing case whose class maps to the
+	// file (Run.Classes, changedTestClassKeys). It is the only evidence that
+	// a changed test file ran: a file matching the test globs may be a test
+	// the runner skips (an *IT class outside Surefire, a disabled class), a
+	// helper or a fixture. Omitted when there is none, including every
+	// decision without a report or without classes, so earlier summaries
+	// are unchanged. The mapping covers class-per-file languages (a class
+	// named as its file), Vitest/Jest-style path classnames and pytest
+	// module functions; other report shapes (a Go package import path,
+	// Jest describe text, a pytest class, a JUnit 5 display name) map to no
+	// file, so a missing file is not evidence that its tests did not run.
+	ExecutedTestFiles []string `json:"executedTestFiles,omitempty"`
+	// ExecutedTestFilesUnmatched (decide/v11) is set when the first
+	// candidate run's report has passing cases with classes but none of
+	// them maps to a changed test file. It says only that the mapping
+	// matched nothing, never that no test passed.
+	ExecutedTestFilesUnmatched bool `json:"executedTestFilesUnmatched,omitempty"`
 }
 
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
@@ -879,6 +903,7 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 		for file := range tests {
 			changedTestClassKeys(file, changedClasses)
 		}
+		s.ExecutedTestFiles, s.ExecutedTestFilesUnmatched = executedTestFiles(tests, first)
 		for id, status := range first.Tests {
 			// An explicit failure on the base code counts, unless it is
 			// baseline noise; a test that is skipped there proves nothing,
@@ -935,6 +960,55 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	}
 	s.FailToPass = 1
 	return pass()
+}
+
+// executedTestFiles returns the changed test files of which run's report
+// has at least one passing case whose recorded class maps to the file
+// (changedTestClassKeys) and to no other changed test file, sorted and
+// bounded by MaxSummaryPaths, or nil. A file without such a case, or a run
+// without classes, contributes nothing: nothing else shows that a file's
+// tests ran. A passing class that maps to more than one changed test file
+// is ambiguous and confirms none of them: the report records the class, not
+// the module or source root, so two modules' com/example/OrderTest (or two
+// default-package OrderTest files) cannot be told apart, and the one
+// verification did not run must never be listed. unmatched is true when
+// the run has passing cases with classes but no file is confirmed.
+func executedTestFiles(tests map[string]bool, run Run) (files []string, unmatched bool) {
+	passing := map[string]bool{}
+	for id, status := range run.Tests {
+		if class := run.Classes[id]; status == Pass && class != "" {
+			passing[class] = true
+		}
+	}
+	if len(passing) == 0 {
+		return nil, false
+	}
+	matched := map[string][]string{}
+	owners := map[string]int{}
+	for file := range tests {
+		keys := map[string]bool{}
+		changedTestClassKeys(file, keys)
+		for key := range keys {
+			if passing[key] {
+				matched[file] = append(matched[file], key)
+				owners[key]++
+			}
+		}
+	}
+	var out []string
+	for file, keys := range matched {
+		for _, key := range keys {
+			if owners[key] == 1 {
+				out = append(out, file)
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	if len(out) > MaxSummaryPaths {
+		out = out[:MaxSummaryPaths]
+	}
+	return out, len(out) == 0 && len(tests) > 0
 }
 
 // InfrastructureStop names the infrastructure kill rule's outcome (see

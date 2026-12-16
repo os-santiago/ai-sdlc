@@ -13,16 +13,19 @@ import (
 // ErrStopFeedback never carries driver errors or row contents.
 var ErrStopFeedback = errors.New("stop feedback journal denied")
 
-// Stop feedback stages and stops (migration 0075). The stops are the closed
-// set internal/stopfeedback renders; the store only checks membership.
+// Stop feedback stages and stops (migration 0075; 0077 adds the review stage
+// and its criterion-conflict stop). The stops are the closed set
+// internal/stopfeedback renders; the store only checks membership.
 const (
 	StopStageGeneration   = "generation"
 	StopStageVerification = "verification"
+	StopStageReview       = "review"
 )
 
 var stopFeedbackStops = map[string]string{
 	"generation-no-change": StopStageGeneration, "repair-no-change": StopStageGeneration, "generation-stopped": StopStageGeneration,
 	"verification-refused": StopStageVerification, "verification-stopped": StopStageVerification,
+	ReviewCriterionConflict: StopStageReview,
 }
 
 // StopCandidate is the terminal stop of a work item's newest attempt that
@@ -44,7 +47,10 @@ type StopCandidate struct {
 	RepairKind string
 	// Verification: the verification request's failure reason.
 	VerificationReason string
-	StoppedAt          time.Time
+	// Review: the review run's failure reason (only ReviewCriterionConflict
+	// is a candidate).
+	ReviewReason string
+	StoppedAt    time.Time
 }
 
 // StopFeedback is one journaled stop comment: the issue, the work item and
@@ -152,9 +158,14 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     most, or the original attempt's request expired: a verification repair
 //     is derived only before then, as repairUnreachable), and its last
 //     activity (creation or lease) is older than
-//     StopFeedbackVerificationSettle ($3);
+//     StopFeedbackVerificationSettle ($3); or
+//   - a review stop: the candidate's review stopped as
+//     ReviewCriterionConflict (issue #1022) with its cleanup complete, and
+//     its last activity (creation or lease) is older than
+//     StopFeedbackGenerationSettle ($2): no repair or later stage follows
+//     that stop;
 //
-// neither being an external review repair child, within StopFeedbackHistory
+// none being an external review repair child, within StopFeedbackHistory
 // ($4), while the stop is current (stopFeedbackLaneCurrent, with the issue's
 // present intake generation) and the issue has not reached
 // StopFeedbackPerIssue rows (so a capped issue never crowds the batch).
@@ -162,7 +173,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  SELECT r.repository, i.value::int AS issue, r.work_item_uuid AS work, r.id, r.attempt, r.created_at AS requested_at,
   'generation' AS stage, r.stop_reason, f.exit_code,
   CASE WHEN x.parent_verification_id IS NOT NULL THEN 'verification' WHEN x.parent_review_id IS NOT NULL THEN 'review' ELSE '' END AS repair_kind,
-  '' AS verification_reason, r.updated_at AS stopped_at
+  '' AS verification_reason, '' AS review_reason, r.updated_at AS stopped_at
  FROM execution_requests r JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  LEFT JOIN execution_failures f ON f.request_id=r.id
@@ -172,7 +183,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
   AND r.updated_at<=clock_timestamp()-$2::bigint*interval '1 second' AND r.updated_at>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
  SELECT r.repository, i.value::int, r.work_item_uuid, r.id, r.attempt, r.created_at,
-  'verification', '', NULL, '', v.reason, GREATEST(v.created_at,v.claim_until)
+  'verification', '', NULL, '', v.reason, '', GREATEST(v.created_at,v.claim_until)
  FROM verification_requests v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason='candidate-captured' AND v.state='failed' AND v.reason<>'revoked'
@@ -181,8 +192,16 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
   AND (EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
    OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())
   AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$3::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
+ UNION ALL
+ SELECT r.repository, i.value::int, r.work_item_uuid, r.id, r.attempt, r.created_at,
+  'review', '', NULL, '', '', v.reason, GREATEST(v.created_at,v.claim_until)
+ FROM review_runs v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
+ CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
+ WHERE r.repository=$1 AND p.repository=$1 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed' AND v.reason='` + ReviewCriterionConflict + `' AND v.cleanup_state='complete'
+  AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
+  AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$2::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
 )
-SELECT s.repository, s.issue, s.work::text, s.attempt, h.generation, s.stage, s.stop_reason, s.exit_code, s.repair_kind, s.verification_reason, s.stopped_at
+SELECT s.repository, s.issue, s.work::text, s.attempt, h.generation, s.stage, s.stop_reason, s.exit_code, s.repair_kind, s.verification_reason, s.review_reason, s.stopped_at
 FROM stops s JOIN intake_heads h ON h.repository=s.repository AND h.issue_number=s.issue
 WHERE s.issue>0 AND NOT EXISTS(SELECT 1 FROM stop_feedback e WHERE e.repository=s.repository AND e.issue_number=s.issue AND e.work_item_uuid=s.work)
  AND (SELECT count(*) FROM stop_feedback c WHERE c.repository=s.repository AND c.issue_number=s.issue AND c.state<>'superseded')<` + strconv.Itoa(StopFeedbackPerIssue) + `
@@ -213,7 +232,7 @@ func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]
 		for rows.Next() {
 			var c StopCandidate
 			var code sql.NullInt64
-			if rows.Scan(&c.Repository, &c.IssueNumber, &c.WorkItem, &c.Attempt, &c.IntakeGeneration, &c.Stage, &c.StopReason, &code, &c.RepairKind, &c.VerificationReason, &c.StoppedAt) != nil {
+			if rows.Scan(&c.Repository, &c.IssueNumber, &c.WorkItem, &c.Attempt, &c.IntakeGeneration, &c.Stage, &c.StopReason, &code, &c.RepairKind, &c.VerificationReason, &c.ReviewReason, &c.StoppedAt) != nil {
 				return ErrStopFeedback
 			}
 			if code.Valid {

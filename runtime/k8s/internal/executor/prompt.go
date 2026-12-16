@@ -10,6 +10,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
 // BuildPrompt keeps reviewed policy separate from issue data. Delimiters are a
@@ -497,7 +498,7 @@ The candidate is mounted read-only. No Git metadata is available. Use read_file,
 list_dir, search_text or code_query only. Do not run tests, commands, changes,
 commits or network actions. Deterministic validation is recorded separately.
 Check correctness, regressions, scope and security. Missing context or uncertainty
-requires request_changes. `+ReviewExecutedCoverageRule+ReviewAbsenceRule+`End with exactly one standalone line:
+requires request_changes. `+ReviewExecutedCoverageRule+ReviewLevelSubstitutionRule+ReviewCriterionConflictRule+ReviewAbsenceRule+`End with exactly one standalone line:
 VERDICT: approve
 or
 VERDICT: request_changes
@@ -546,6 +547,49 @@ verification executes it: a criterion covered only by tests that
 verification's test selection excludes is not covered (request changes),
 unless the issue explicitly assigns that criterion to such a test; then it
 counts as covered, and your answer says that this coverage is unverified.
+`
+
+// ReviewLevelSubstitutionRule is the review prompt's fixed rule that an
+// executed test at the same or a stronger level than the one a criterion
+// names covers it (issue #1022). The levels are ordered, so the rule is the
+// same for every review; the executed test files come from the review data
+// (the controller's list of changed test files that verification executed),
+// never from the candidate's own claims.
+const ReviewLevelSubstitutionRule = `A criterion that names a test level is covered by an executed test of the
+same behaviour at that level or a stronger one. The levels, weakest first:
+unit (the code under test with its collaborators mocked or stubbed),
+integration (real collaborators in the same test run, such as a real
+database and query, framework container, message broker or HTTP layer), and
+end-to-end (the packaged application driven from outside). A test at the
+level the criterion names is judged as any other coverage, by the rule above
+on executed coverage; this rule does not change that. A test at a stronger
+level stands in for the named level only if the task data lists its file
+among the changed test files that verification executed and passed, and it
+is not disabled or skipped. When such a listed stronger-level test covers a
+criterion, accept it, say so in one line that names the criterion and the
+test ("level substitution: ..."), and do not request changes for the level
+alone. A weaker level than the one named (mocked where the criterion names
+real collaborators), an unlisted test standing in for a stronger level, or a
+test that does not exercise the stated behaviour does not cover the
+criterion.
+`
+
+// ReviewCriterionConflictRule is the review prompt's fixed rule for
+// acceptance criteria that no candidate can satisfy (issue #1022): the
+// reviewer marks them with reviewresult.CriterionConflictLine in a request
+// for changes, and the controller stops the work as criterion-conflict
+// instead of spending a repair on it.
+const ReviewCriterionConflictRule = `If two acceptance criteria contradict each other, or one cannot be satisfied
+as worded under this project's verification (for example it requires a test
+level that verification never runs, or a level that cannot observe the
+behaviour, such as a unit test with mocked collaborators for an ordering a
+database query decides), so that no candidate could satisfy it even with the
+level substitution above, explain which criteria conflict and why, and write
+the line
+` + reviewresult.CriterionConflictLine + `
+on its own, as the line right before the verdict line, with the request
+changes verdict. Use it only for criteria no candidate could satisfy, never
+for a defect this candidate could fix, and never with an approval.
 `
 
 // ReviewAbsenceRule is the review prompt's fixed rule that a read output's

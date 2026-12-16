@@ -834,6 +834,19 @@ without its decision, and the flow console then shows the generic
 `uncertain`. The verifier, migrator and flow console images must come from
 the same revision. No chart value or installer option changes.
 
+### Executed test files (`decide/v11`, issue #1022)
+
+`decide/v11` changes no outcome. It adds `Summary.ExecutedTestFiles`: the
+changed test files of which the first candidate run's report has at least
+one passing case whose recorded class maps to the file (the same mapping the
+baseline noise rule uses). A changed file the runner skipped (an `*IT` class
+outside Surefire, a disabled class), a helper or a fixture is not listed.
+`Summary.ExecutedTestFilesUnmatched` is set when the report has passing
+classed cases but none maps to a changed test file (a Go import path, a
+pytest class). The independent review lets only listed files stand in for a
+stronger level; same-level coverage does not depend on the list
+([level substitution](../operations/independent-review-controller.md#level-substitution)).
+
 ### Baseline noise rule (`decide/v10`, issue #1317)
 
 Before `decide/v10` a test that passed on the candidate and failed in the
