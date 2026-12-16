@@ -192,6 +192,59 @@ the delivered beta issues and the evaluation corpus (fixtures under
 `internal/admission/testdata/readiness`), which keep their decisions, and the
 reasons name criteria only by position, never by their text.
 
+## Scope fit (RD5)
+
+`runtime/k8s` admission also estimates, before any generation, whether the
+issue fits one change of the repository's publication scope
+(`internal/scopefit`, issue #1338). It is deterministic and reads only the
+issue and the project manifest the current policy binds: `publication.allow`
+and `deny`, `maxChangedFiles`, the verification test globs and the Tekton
+module and npm directories. It does not run without a bound manifest.
+
+```
+RD5  Modules are the manifest's module directories: an allow glob's prefix
+     before a "src" segment (else the whole prefix), Tekton modules and npm
+     directories; documentation and test directories are not modules.
+     Surfaces are the allow globs' literal prefixes. The issue names them
+     only by:
+       - declaration: a "Module: x" line, the issue form's module field, a
+         conventional title scope, or a module name holding "-", "_" or "/"
+         in the title, matched exactly (or by a unique last segment);
+       - a repository file path anchored at a known top-level directory or
+         module, or module-relative ("src/...") under the one named module.
+     URLs, endpoints, templated paths, fenced blocks, lines that exclude a
+     path ("must not change", "unchanged") and sections headed Out of
+     scope, Non-goals, References, Related, See also, Background or Prior
+     art never count, and an unknown name never counts. Tests (by directory
+     or by the manifest's test globs) and documentation never add a module
+     or surface. Strong evidence is a declaration or a path in the title or
+     a criterion; a path elsewhere in the description is weak.
+     - needs-split (refused, requires-decomposition): more than 2 distinct
+       modules declared or named strongly, or 2 or more modules or surfaces
+       named strongly that need more files than maxChangedFiles holds (one
+       per module or surface plus one test). The reason and the comment list
+       those modules or surfaces by their manifest names.
+     - scope-out-of-bounds (refused, needs-clarification): no named file is
+       inside the scope, and either the title or a criterion names a file
+       outside publication.allow (or always denied, such as .github/), or
+       every declared module has no allow glob. Evidence cut by the read
+       bounds (64 KiB of description, 64 paths) never refuses this way.
+     - split-suggested (advisory): otherwise, two modules or two non-test
+       surfaces named anywhere (with one declared module, paths of other
+       modules named only in the description are references and do not
+       count).
+     - path-outside-scope (advisory): otherwise, any named file outside the
+       scope.
+```
+
+The threshold is deliberate. quarkus-super-heroes #75 (one module, the API
+contract and the UI template) was refused late, at publication, for needing
+about 9 files against a limit of 8, while #76, the same text for another
+module, was delivered in 7: the text cannot tell them apart, so the shape gets
+`split-suggested`, not a refusal. The delivered beta issues #82, #83, #88 and
+#89 get no scope code under the manifest they were delivered with (fixtures
+under `internal/admission/testdata`).
+
 ## Issue-template mapping
 
 `./install.sh init-manifest` proposes a GitHub issue form for the target

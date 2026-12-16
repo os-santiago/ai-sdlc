@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,7 +38,7 @@ func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
 			blocking = append(blocking, c)
 		}
 	}
-	if len(advisory) != 3 || len(blocking) > MaxCodes {
+	if len(advisory) != 5 || len(blocking) > MaxCodes {
 		t.Fatalf("blocking %v advisory %v", blocking, advisory)
 	}
 	for _, codes := range [][]string{blocking, append([]string{blocking[0]}, advisory...)} {
@@ -52,7 +53,15 @@ func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
 func renderAll(t *testing.T, codes []string) {
 	t.Helper()
 	for _, decision := range []string{"needs-clarification", "requires-decomposition", "rejected"} {
-		body, err := Body(decision, codes)
+		// The longest surface list a NeedsSplit comment can carry.
+		var surfaces []string
+		for i := range MaxSurfaces {
+			surfaces = append(surfaces, strings.Repeat(string(rune('a'+i)), 100)+"/"+strings.Repeat("s", 59))
+		}
+		body, err := BodyWithSurfaces(decision, codes, surfaces)
+		if plain, _ := Body(decision, codes); slices.Contains(codes, string(NeedsSplit)) && len(plain)+len(surfaces)*200 < MaxBody && body == plain {
+			t.Fatal("surfaces dropped below the bound")
+		}
 		if err != nil || len(body) > MaxBody || !strings.HasPrefix(body, Marker+"\n") || !strings.Contains(body, "`"+decision+"`") || !strings.Contains(body, DocsURL) {
 			t.Fatal(decision, len(body), err)
 		}

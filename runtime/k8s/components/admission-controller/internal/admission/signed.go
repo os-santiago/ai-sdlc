@@ -18,6 +18,8 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/bootstrap"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/service"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/scopefit"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -49,7 +51,7 @@ func signedEffect(component *bootstrap.Component, config intake.Config, trusted 
 		}
 		p := PolicyFromContract(trusted)
 		p.RequireAuthorizedAdmission = true
-		result := Evaluate(Issue{Repository: snapshot.Repository, Number: snapshot.Issue.Number, Revision: snapshot.Revision, Title: snapshot.Issue.Title, Body: snapshot.Issue.Body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), RequestedBy: snapshot.Issue.User.Login, AuthorizedBy: snapshot.AuthorizedActor.Login}, p)
+		result := EvaluateInScope(Issue{Repository: snapshot.Repository, Number: snapshot.Issue.Number, Revision: snapshot.Revision, Title: snapshot.Issue.Title, Body: snapshot.Issue.Body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(snapshot.Issue.Body), RequestedBy: snapshot.Issue.User.Login, AuthorizedBy: snapshot.AuthorizedActor.Login}, p, boundScope(snapshot.Repository, policy.ProjectSHA256))
 		if !snapshot.Eligible {
 			result.Decision = Rejected
 			result.Reasons = []string{"Issue is closed or its current admission authorization was withdrawn."}
@@ -77,6 +79,22 @@ func signedEffect(component *bootstrap.Component, config intake.Config, trusted 
 		}
 		return json.Marshal(map[string]any{"decision": decision.Decision, "generation": snapshot.Generation})
 	}
+}
+
+// boundScope is the publication scope of the manifest the current policy
+// binds for the repository (the digest-checked manifest Authority just
+// loaded, or a built-in reference), or nil when none is bound: scope fit
+// then does not run.
+func boundScope(repository, projectSHA256 string) *scopefit.Scope {
+	manifest, ok := project.Bound(repository, projectSHA256)
+	if !ok {
+		return nil
+	}
+	scope, ok := scopefit.FromManifest(manifest)
+	if !ok {
+		return nil
+	}
+	return &scope
 }
 
 // feedbackEnabled is the installation option (a variable only so the signed

@@ -117,6 +117,10 @@ type Sender struct {
 	// Enabled re-reads the installation option before the send and again in
 	// the write fence.
 	Enabled func() bool
+	// Known reports whether a surface name is a module or surface of the
+	// project manifest this component holds (internal/scopefit). Only such
+	// names are listed in a needs-split comment; nil lists none.
+	Known func(string) bool
 }
 
 var errStale = errors.New("admission feedback no longer current")
@@ -141,7 +145,15 @@ func (s Sender) Step(ctx context.Context) (string, error) {
 	if err != nil || !ok {
 		return "idle", err
 	}
-	body, err := Body(row.Decision, row.Codes)
+	var surfaces []string
+	if s.Known != nil {
+		for _, name := range SplitSurfaces(row.Reasons) {
+			if s.Known(name) {
+				surfaces = append(surfaces, name)
+			}
+		}
+	}
+	body, err := BodyWithSurfaces(row.Decision, row.Codes, surfaces)
 	if err != nil {
 		// Never sent: the journal's codes no longer render.
 		return "superseded", s.Journal.FinishAdmissionFeedback(ctx, row, "superseded", 0)

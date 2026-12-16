@@ -40,6 +40,12 @@ const (
 	CriterionNotObservable Code = "criterion-not-observable"
 	ModuleNotNamed         Code = "module-not-named"
 	CriteriaCountHigh      Code = "criteria-count-high"
+	// Scope fit (spec/definition-of-ready.md RD5, internal/scopefit). The
+	// first two block; the last two are advisory.
+	NeedsSplit       Code = "needs-split"
+	ScopeOutOfBounds Code = "scope-out-of-bounds"
+	SplitSuggested   Code = "split-suggested"
+	PathOutsideScope Code = "path-outside-scope"
 )
 
 // fixes holds the one-line fix for every code, in display order. An
@@ -57,6 +63,8 @@ var fixes = []struct {
 	{CriterionBaselineComparison, "Rephrase criteria such as \"byte-for-byte\" or \"every other file unchanged\": state only the files and changes that are allowed.", false},
 	{OperationalSection, "Remove sections, other than the acceptance criteria, that carry approvals, expiry, renewal, budget, authority or deadline notes: reviewers would read them as requirements.", false},
 	{CriterionOperationalNote, "Remove approvals, expiry, renewal, budget, authority or deadline notes from the acceptance list: a sign-off note is not a criterion. If the items describe what the software must do, head the list `## Acceptance criteria`.", false},
+	{NeedsSplit, "Split the issue: it names more modules or surfaces of this repository's publication scope than one change can hold. File one issue per module or surface, each with its own acceptance criteria.", false},
+	{ScopeOutOfBounds, "The title or acceptance criteria name only files, or the issue declares only modules, that this installation may not change (the project manifest's `publication.allow`). Name what may change, or ask the operator to widen the scope.", false},
 	{TooManyCriteria, "Split the issue: it has more acceptance criteria than this installation accepts in one issue. File one issue per independently deliverable part.", false},
 	{DestructiveRequest, "ai-sdlc does not implement requests to delete or wipe data, drop schemas, disclose secrets, disable security or bypass protections. Rewrite the request without such work, or have a person do it.", false},
 	{GuardrailWeakening, "The request may remove tests, validation, monitoring or logging, or ignore checks. A person must decide on it; rewrite the request if that is not the intent.", false},
@@ -67,6 +75,8 @@ var fixes = []struct {
 	{CriterionNotObservable, "Some acceptance criteria are vague (such as \"works correctly\" or \"is faster\"). Say what a test can check for each: a status code, field, message, output, endpoint, UI element or behavior.", true},
 	{ModuleNotNamed, "Name the module, component, file or endpoint the change belongs in (for example a `Module: ...` line, or the issue form's module field), so the change starts in the right place.", true},
 	{CriteriaCountHigh, "The issue has more than 8 acceptance criteria, which usually means more than one change. Consider splitting it into issues that can each be delivered on their own.", true},
+	{SplitSuggested, "The issue names two or more modules or surfaces (for example an API contract and a UI template). If they can be delivered separately, one issue per module or surface fits one change more reliably.", true},
+	{PathOutsideScope, "The issue names a file that this installation may not change (outside the project manifest's `publication.allow`). If the change needs it, ask the installation's operator; if it is only context, nothing needs to change.", true},
 }
 
 var codePattern = regexp.MustCompile(`^[a-z][a-z-]{0,39}$`)
@@ -155,6 +165,63 @@ var headlines = map[string]string{
 // The output is a pure function of its inputs, which are both from closed
 // sets, so the same feedback always renders the same bytes.
 func Body(decision string, codes []string) (string, error) {
+	return BodyWithSurfaces(decision, codes, nil)
+}
+
+// splitReasonPrefix opens the blocking reason admission records with
+// NeedsSplit. The names after it are the project manifest's module
+// directories or allow-glob prefixes (internal/scopefit), never issue text.
+const splitReasonPrefix = "The issue names more modules or surfaces than one change can hold; split it into one issue per module or surface. Scope surfaces: "
+
+// MaxSurfaces bounds the surfaces a reason carries and a comment lists.
+const MaxSurfaces = 6
+
+// surfaceName is a module directory or allow-glob prefix: "." or relative
+// path segments that do not start with a dot.
+var surfaceName = regexp.MustCompile(`^(\.|[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}(/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}){0,9})$`)
+
+// ValidSurface reports whether name can be listed in a comment.
+func ValidSurface(name string) bool { return len(name) <= 160 && surfaceName.MatchString(name) }
+
+// SplitReason is the NeedsSplit reason naming the surfaces; invalid names
+// are dropped and at most MaxSurfaces are kept.
+func SplitReason(names []string) string {
+	var kept []string
+	for _, n := range names {
+		if ValidSurface(n) && !slices.Contains(kept, n) && len(kept) < MaxSurfaces {
+			kept = append(kept, n)
+		}
+	}
+	return splitReasonPrefix + strings.Join(kept, ", ") + "."
+}
+
+// SplitSurfaces returns the surfaces of the NeedsSplit reason among a
+// decision's reasons, or nil. A reason counts only when it is exactly what
+// SplitReason renders for the names it lists.
+func SplitSurfaces(reasons []string) []string {
+	for _, r := range reasons {
+		list, ok := strings.CutPrefix(r, splitReasonPrefix)
+		if !ok {
+			continue
+		}
+		list, ok = strings.CutSuffix(list, ".")
+		if !ok || list == "" {
+			return nil
+		}
+		names := strings.Split(list, ", ")
+		if SplitReason(names) != r {
+			return nil
+		}
+		return names
+	}
+	return nil
+}
+
+// BodyWithSurfaces is Body, and when the codes include NeedsSplit it also
+// lists the surfaces (valid names only, at most MaxSurfaces). Surfaces are
+// the project manifest's names, which the caller checks against the
+// manifest it holds; they are never issue text.
+func BodyWithSurfaces(decision string, codes []string, surfaces []string) (string, error) {
 	headline, ok := headlines[decision]
 	if !ok {
 		return "", ErrFeedback
@@ -184,6 +251,17 @@ func Body(decision string, codes []string) (string, error) {
 	b.WriteString("**" + headline + "**\n\n")
 	b.WriteString("Admission decision: `" + decision + "`. To fix it:\n\n")
 	b.WriteString(strings.Join(blocking, ""))
+	if slices.Contains(normalized, string(NeedsSplit)) {
+		var listed []string
+		for _, n := range surfaces {
+			if ValidSurface(n) && !slices.Contains(listed, "`"+n+"`") && len(listed) < MaxSurfaces {
+				listed = append(listed, "`"+n+"`")
+			}
+		}
+		if len(listed) > 0 {
+			b.WriteString("\nModules or surfaces the issue names, as this repository's project manifest calls them: " + strings.Join(listed, ", ") + ".\n")
+		}
+	}
 	if len(advisory) > 0 {
 		b.WriteString("\nAlso worth fixing in the same edit (these alone do not stop work):\n\n")
 		b.WriteString(strings.Join(advisory, ""))
@@ -192,6 +270,11 @@ func Body(decision string, codes []string) (string, error) {
 	b.WriteString("The required issue format is described in " + DocsURL + ".\n\n")
 	b.WriteString("<sub>Posted once for this revision of the issue by ai-sdlc admission feedback.</sub>\n")
 	if b.Len() > MaxBody {
+		if len(surfaces) > 0 {
+			// The surface list is a courtesy: past the bound, the fixed
+			// text alone still explains the refusal.
+			return BodyWithSurfaces(decision, codes, nil)
+		}
 		return "", ErrFeedback
 	}
 	return b.String(), nil

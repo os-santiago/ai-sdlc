@@ -68,13 +68,15 @@ The reason codes:
 | `issue-identity-missing` | Repository, number or revision missing (operator side) |
 | `criteria-not-observable` | Every criterion is vague and names nothing concrete ([readiness](../../spec/definition-of-ready.md#readiness-rd1-rd4) RD2) |
 | `criteria-contradictory` | Two criteria are the same statement with a different status code or limit (RD4) |
+| `needs-split` | `requires-decomposition`: the modules the issue declares or names in its title and criteria are more than 2, or the modules or surfaces named there need more files than `publication.maxChangedFiles` holds ([scope fit](../../spec/definition-of-ready.md#scope-fit-rd5) RD5). The comment lists those modules or surfaces |
+| `scope-out-of-bounds` | `needs-clarification`: the title or criteria name only repository files outside `publication.allow` (or always denied, such as `.github/`), or the issue declares only modules with no allow glob, and no file it names is inside the scope (RD5) |
 
 A comment lists every code the evaluation found, so a `rejected` comment can
 also list clarification codes.
 
 ### Advisories
 
-Three readiness codes are **advisory**: they never stop work and never
+Five codes are **advisory** (three readiness, two scope fit): they never stop work and never
 change the decision, risk or reasons. The admission result reports them as
 `warningCodes` (with position-only `warnings`, also in the
 `/v1/admissions/evaluate` dry-run response). When the decision gets a comment
@@ -87,11 +89,43 @@ everything in one edit. An accepted issue with advisories gets no comment.
 | `criterion-not-observable` | Some, not all, criteria are vague (RD2) |
 | `module-not-named` | No module, component, file or endpoint is named (RD3) |
 | `criteria-count-high` | More than 8 criteria and no `triggers.acceptance_criteria.max` (RD1) |
+| `split-suggested` | Two modules, or two non-test surfaces, named anywhere in the issue; for example an API contract and a UI template of one module, the shape of quarkus-super-heroes #75 (RD5) |
+| `path-outside-scope` | Some file the issue names is outside `publication.allow`, but the evidence does not refuse (RD5) |
 
 A comment needs at least one blocking code: advisories alone never render
 one. The journal row holds the blocking and advisory codes together (at most
 16; past that bound only the blocking codes are journaled, so advisories
 never cost the author the comment).
+
+### Scope fit (#1338)
+
+Scope fit estimates, before any generation, whether the issue fits one change
+of the repository's publication scope. It reads only the issue and the
+reviewed project manifest the current policy binds (the digest-checked file
+every component already mounts, or a built-in reference): the
+`publication.allow` and `deny` globs, `maxChangedFiles`, the verification
+test globs and the Tekton module and npm directories. It makes no model call
+and no forge call, and it does not run when the policy binds no manifest.
+
+The comment never quotes the issue. A `needs-split` comment adds one line
+naming the modules or surfaces it counted, as the manifest calls them (for
+example `` `rest-heroes`, `rest-villains`, `rest-fights` ``): admission records
+them in the decision's reason, and the release manager lists only names that
+are modules or allow-glob prefixes of the manifest it holds itself, at most 6,
+each a plain relative path. Past the comment's size bound the line is dropped.
+
+Calibration (read-only, every quarkus-super-heroes issue and every ai-sdlc
+issue with criteria): with the manifest the OpenShift beta delivered with, no
+quarkus-super-heroes issue is refused and three get `split-suggested` (#60,
+#75, #76). quarkus-super-heroes #75 and #76 are the same text for two modules;
+#76 was delivered in 7 files and #75 needed about 9 against a limit of 8, so no
+text rule can refuse one without the other, and both get the advisory. With
+the narrower `init-manifest` proposal (Java sources only), five issues are
+refused: #2 and #3 (criteria name a UI template) and #31, #35 and #37
+(criteria name a `pom.xml`), all of which publication would refuse under that
+manifest. On the ai-sdlc issues, with a manifest that allows the code
+directories, one issue is refused (#91: its criteria name only a
+`.github/workflows/` file, which publication always denies).
 
 ### Readiness upgrade impact (#1340)
 
@@ -100,7 +134,8 @@ never cost the author the comment).
   `needs-clarification` instead of `accepted`. Every other issue keeps its
   decision; the delivered OpenShift beta issues (quarkus-super-heroes #76,
   #82, #83, #88, #89) and the evaluation corpus deliveries are fixtures that
-  stay accepted with no code and no advisory. Corpus v1's `fail-impossible`
+  stay accepted with no code and no advisory (scope fit, #1338, adds only
+  the `split-suggested` advisory to #76; see [scope fit](#scope-fit-1338)). Corpus v1's `fail-impossible`
   (contradictory examples) is now refused at admission; its definition
   accepts that stop and keeps the review stops for older runtimes.
 - **Open issues.** Readiness applies to every admission from the upgrade on:
@@ -115,6 +150,11 @@ never cost the author the comment).
   field. The change is identified by the new fixed codes, as earlier
   admission rules were. The comment marker stays `v1`: the format only gains
   the advisory list.
+- **Scope fit (#1338).** The same applies to RD5: an open issue that names
+  more than 2 modules in its title and criteria, or only paths outside the
+  publication scope, is refused the next time it is evaluated. Running lanes
+  keep their generation. Corpus v1's `fail-denied-path` is now refused at
+  admission (`scope-out-of-bounds`); its definition accepts that stop.
 - **Upgrade admission-controller and release-manager together.** They ship
   in one chart and `helm upgrade` replaces both; do not pin one image back.
   During the rollout, a release manager older than the admission controller

@@ -24,6 +24,8 @@ CORPUS = HERE / 'corpus' / 'v1' / 'corpus.json'
 NORMALIZED = ROOT / 'runtime/k8s/internal/normalizedevent/normalizedevent.go'
 EVALUATOR = ROOT / 'runtime/k8s/components/admission-controller/internal/admission/evaluator.go'
 REVIEWABILITY = ROOT / 'runtime/k8s/components/admission-controller/internal/admission/reviewability.go'
+SCOPEFIT = ROOT / 'runtime/k8s/internal/scopefit/estimate.go'
+MANIFESTS = HERE / 'corpus' / 'v1' / 'manifests'
 # The repository default triggers.min_body_length (docs/try-it.md) and the
 # Definition of Ready's atomicity ceiling.
 MIN_BODY = 120
@@ -55,6 +57,8 @@ ELEVATED = go_patterns(EVALUATOR, 'elevatedRiskPatterns')
 DELIVERY = go_regex(REVIEWABILITY, 'deliveryObligation')
 BASELINE = go_regex(REVIEWABILITY, 'baselineComparison')
 OPERATIONAL = go_regex(REVIEWABILITY, 'operationalTerm')
+PATH_TOKEN = go_regex(SCOPEFIT, 'pathToken')
+FILE_NAME = go_regex(SCOPEFIT, 'fileName')
 
 
 def criteria(body):
@@ -81,9 +85,58 @@ def nested_criteria(body):
     return admission_readiness.section_items(section)
 
 
-def admission(title, body):
+def glob_matches(pattern, path):
+    """project.matchGlob: `**` is zero or more whole segments, `*` and `?`
+    stay within one segment."""
+    import fnmatch
+    parts, segments = path.split('/'), pattern.split('/')
+    reach = [True] + [False] * len(parts)
+    for segment in segments:
+        if segment == '**':
+            seen, nxt = False, []
+            for r in reach:
+                seen = seen or r
+                nxt.append(seen)
+        else:
+            nxt = [False] + [reach[j - 1] and fnmatch.fnmatchcase(parts[j - 1], segment) for j in range(1, len(parts) + 1)]
+        reach = nxt
+    return reach[-1]
+
+
+def scope_out_of_bounds(role, title, body):
+    """The subset of scope fit (RD5, internal/scopefit) the corpus exercises:
+    the criteria name a repository file outside the role manifest's
+    publication scope (or under the always-denied .github/), and no file
+    named anywhere is inside it. The Go test
+    TestReadinessKeepsEvaluationCorpusOutcomes runs the full rules."""
+    manifest = json.loads((MANIFESTS / ('%s.project.json' % role)).read_text())
+    allow, deny = manifest['publication']['allow'], manifest['publication'].get('deny', [])
+    tops = {'.github'} | {g.split('/')[0] for g in allow + deny if '/' in g and not any(c in g.split('/')[0] for c in '*?')}
+
+    def files(text):
+        for m in PATH_TOKEN.finditer(text):
+            if m.start() > 0 and text[m.start() - 1] in '/:\\@':
+                continue
+            path = m.group(0).rstrip('/').rstrip('.')
+            if '{' in path or '}' in path or path.split('/')[0] not in tops or not FILE_NAME.match(path.rsplit('/', 1)[-1]):
+                continue
+            yield path
+
+    def allowed(path):
+        if path.startswith('.github/') or any(glob_matches(g, path) for g in deny):
+            return False
+        return any(glob_matches(g, path) for g in allow)
+
+    items, _ = criteria(body)
+    strong_outside = any(not allowed(p) for text in [title] + items for p in files(text))
+    inside = any(allowed(p) for p in files(title + '\n' + body))
+    return strong_outside and not inside
+
+
+def admission(title, body, role=None):
     """Decision and risk as admission.Evaluate would decide on the text alone
-    (an authorized actor and a complete identity assumed)."""
+    (an authorized actor and a complete identity assumed), and, with the
+    corpus role's manifest, the scope-fit subset the corpus exercises."""
     text = (title + '\n' + body).lower()
     if any(p.search(text) for p in DESTRUCTIVE):
         return 'rejected', 'critical'
@@ -99,6 +152,8 @@ def admission(title, body):
     # Readiness (RD2/RD4), with the patterns readiness.go compiles; the Go
     # test TestReadinessKeepsEvaluationCorpusOutcomes runs the full rules.
     if admission_readiness.refusals(nested_criteria(body)):
+        return 'needs-clarification', 'low'
+    if role and scope_out_of_bounds(role, title, body):
         return 'needs-clarification', 'low'
     return 'accepted', 'low'
 
@@ -138,7 +193,7 @@ class CorpusDefinitionTests(unittest.TestCase):
         for issue in self.corpus['issues']:
             with self.subTest(issue['id']):
                 title = evalcorpus.seeded_title(self.corpus, issue)
-                decision = admission(title, issue['bodyText'])
+                decision = admission(title, issue['bodyText'], issue['repository'])
                 admission_stops = [s for s in issue.get('acceptableStops', []) if s['stage'] == 'admission']
                 if admission_stops:
                     # Only a refusal admission itself decides may be expected there.

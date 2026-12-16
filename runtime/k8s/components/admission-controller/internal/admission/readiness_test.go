@@ -338,8 +338,8 @@ func TestReadinessKeepsEvaluationCorpusOutcomes(t *testing.T) {
 	}
 	var corpus struct {
 		Issues []struct {
-			ID, Title, Body, Expect string
-			AcceptableStops         []struct{ Stage, Reason, Risk string }
+			ID, Repository, Title, Body, Expect string
+			AcceptableStops                     []struct{ Stage, Reason, Risk string }
 		}
 	}
 	if err := json.Unmarshal(raw, &corpus); err != nil || len(corpus.Issues) == 0 {
@@ -352,7 +352,8 @@ func TestReadinessKeepsEvaluationCorpusOutcomes(t *testing.T) {
 		}
 		issue := Issue{Repository: "os-santiago/ai-sdlc-sample", Number: 1, Revision: "r1", Title: "[eval-v1:" + c.ID + "] " + c.Title,
 			Body: string(body), AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(string(body)), AuthorizedBy: "maintainer"}
-		got := Evaluate(issue, signedPolicy())
+		// Scope fit (RD5) runs with the case repository's corpus manifest.
+		got := EvaluateInScope(issue, signedPolicy(), scopeFrom(t, filepath.Join(root, "manifests", c.Repository+".project.json")))
 		want, risk := Accepted, "low"
 		for _, s := range c.AcceptableStops {
 			if s.Stage == "admission" {

@@ -32,6 +32,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/releaseflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/releasing"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/scopefit"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/stopfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/terminalflow"
@@ -323,7 +324,8 @@ func main() {
 	// holds.
 	if bootstrap.AdmissionFeedbackEnabled() {
 		stopFeedback := bootstrap.Periodic(15*time.Second, func(ctx context.Context) {
-			if p, _, e := c.Authority(); e != nil || p.Freeze {
+			p, _, e := c.Authority()
+			if e != nil || p.Freeze {
 				return
 			}
 			value, e := credential()
@@ -337,7 +339,15 @@ func main() {
 				log.Print("admission feedback stopped safely: configuration")
 				return
 			}
-			outcome, e := admissionfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled}.Step(ctx)
+			// A needs-split comment lists only the modules and surfaces of
+			// the manifest this load's policy binds (scope fit, #1338).
+			known := func(string) bool { return false }
+			if manifest, ok := project.Bound(w.Repository(), p.ProjectSHA256); ok {
+				if scope, ok := scopefit.FromManifest(manifest); ok {
+					known = scope.Known
+				}
+			}
+			outcome, e := admissionfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled, Known: known}.Step(ctx)
 			if e != nil {
 				metrics.Stop("release-manager", "admission-feedback", metrics.Unclassified)
 				log.Print("admission feedback stopped safely")

@@ -1,0 +1,237 @@
+// Package scopefit estimates, before any generation, whether an issue fits
+// one change of a repository's publication scope (issue #1338,
+// spec/definition-of-ready.md RD5).
+//
+// The estimate is deterministic and uses only trusted inputs besides the
+// issue: the reviewed project manifest's publication allow and deny globs,
+// its delta limit (maxChangedFiles), its test globs and its Tekton module
+// and npm directories. Admission has no repository tree and makes no forge
+// call: the manifest is the policy-bound, digest-checked file every
+// component already loads.
+//
+// It is biased against false refusals. A surface counts only when the issue
+// names it explicitly and it maps to a module or path the manifest knows;
+// any other name never counts. Refusing needs strong evidence (declared
+// modules, or paths named in the title or the acceptance criteria); a path
+// named elsewhere in the description gives an advisory at most.
+//
+// Names reported by an Estimate are the manifest's module directories and
+// allow-glob prefixes, never issue text.
+package scopefit
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+)
+
+// MaxModulesPerChange is the most distinct modules one issue may declare or
+// name in its title and criteria before it is refused as needing a split.
+// Two modules (an API and its client, a module and its sibling) are a
+// legitimate single change often enough that only three or more refuse.
+const MaxModulesPerChange = 2
+
+// MaxNames bounds the names an Estimate reports.
+const MaxNames = 6
+
+// Bounds on what the estimate reads, so its cost is linear and small
+// whatever the issue holds.
+const (
+	maxBodyBytes = 64 * 1024
+	maxPaths     = 64
+)
+
+// Scope is what admission knows of where a change may land.
+type Scope struct {
+	publication project.Publication
+	tests       project.Verification
+	// modules are the known module directories ("." for the repository
+	// root), longest first, so the first prefix match is the closest.
+	modules []string
+	// globs are the allow globs with their literal prefix (the surface).
+	globs []glob
+	// tops are the first segments of every known path: a path that starts
+	// with one is anchored at the repository root.
+	tops map[string]bool
+	// roots are the directories found right after a module in an allow
+	// prefix ("src"): a path that starts with one is module-relative.
+	roots map[string]bool
+	// allowed reports modules with at least one allow glob.
+	allowed map[string]bool
+}
+
+type glob struct {
+	pattern, prefix, module string
+	test                    bool
+	only                    project.Publication
+}
+
+// FromManifest derives the scope of a manifest. It reports false when the
+// manifest has no publication allow list (no scope to fit).
+func FromManifest(m project.Manifest) (Scope, bool) {
+	if len(m.Publication.Allow) == 0 {
+		return Scope{}, false
+	}
+	s := Scope{publication: m.Publication, tests: verificationOf(m), tops: map[string]bool{".github": true},
+		roots: map[string]bool{}, allowed: map[string]bool{}}
+	seen := map[string]bool{}
+	addModule := func(dir string) {
+		if dir == "" || seen[dir] || documentation(dir) || testPath(dir) {
+			return
+		}
+		seen[dir] = true
+		s.modules = append(s.modules, dir)
+		if dir != "." {
+			s.tops[strings.SplitN(dir, "/", 2)[0]] = true
+		}
+	}
+	for _, pattern := range m.Publication.Allow {
+		prefix := literalPrefix(pattern)
+		module, root := moduleOf(prefix)
+		g := glob{pattern: pattern, prefix: prefix, module: module, only: project.Publication{Allow: []string{pattern}, Deny: m.Publication.Deny}}
+		g.test = testPath(prefix) || documentation(prefix)
+		s.globs = append(s.globs, g)
+		if prefix != "" {
+			s.tops[strings.SplitN(prefix, "/", 2)[0]] = true
+		}
+		if root != "" {
+			s.roots[root] = true
+		}
+		if !g.test {
+			addModule(module)
+			s.allowed[module] = true
+		}
+	}
+	for _, pattern := range m.Publication.Deny {
+		if prefix := literalPrefix(pattern); prefix != "" {
+			s.tops[strings.SplitN(prefix, "/", 2)[0]] = true
+		}
+	}
+	if m.Tekton != nil {
+		for dir := range m.Tekton.Modules {
+			addModule(dir)
+		}
+		for _, dir := range m.Tekton.NpmDirectories {
+			addModule(dir)
+		}
+	}
+	// Longest first (then by name), so moduleFor finds the closest module.
+	slices.SortFunc(s.modules, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	return s, true
+}
+
+func verificationOf(m project.Manifest) project.Verification {
+	if m.Verification == nil {
+		return project.Verification{}
+	}
+	return *m.Verification
+}
+
+// literalPrefix is the directory part of a glob before its first wildcard
+// segment; for a glob without wildcards (a single file), its directory.
+func literalPrefix(pattern string) string {
+	parts := strings.Split(pattern, "/")
+	var out []string
+	for i, part := range parts {
+		if strings.ContainsAny(part, "*?") || i == len(parts)-1 {
+			break
+		}
+		out = append(out, part)
+	}
+	return strings.Join(out, "/")
+}
+
+// moduleOf is the module directory of an allow prefix: the part before a
+// "src" segment (Maven and Gradle layouts), else the whole prefix; "." for
+// the repository root. root is the segment that starts the module-relative
+// part ("src"), if any.
+func moduleOf(prefix string) (module, root string) {
+	if prefix == "" {
+		return ".", ""
+	}
+	parts := strings.Split(prefix, "/")
+	for i, part := range parts {
+		if part == "src" {
+			if i == 0 {
+				return ".", "src"
+			}
+			return strings.Join(parts[:i], "/"), "src"
+		}
+	}
+	return prefix, ""
+}
+
+var docExtension = regexp.MustCompile(`(?i)\.(md|markdown|adoc|asciidoc|rst|txt)$`)
+
+// documentation reports a documentation path: it accompanies a change and
+// never counts as a surface of its own.
+func documentation(p string) bool {
+	first := strings.ToLower(strings.SplitN(p, "/", 2)[0])
+	return first == "docs" || first == "doc" || docExtension.MatchString(p)
+}
+
+// testPath reports a path in a test directory: tests accompany a change and
+// never count as a surface of their own.
+func testPath(p string) bool {
+	for _, part := range strings.Split(strings.ToLower(p), "/") {
+		switch part {
+		case "test", "tests", "__tests__", "testdata", "e2e", "spec", "it":
+			return true
+		}
+	}
+	return false
+}
+
+// moduleFor is the closest known module containing a repository path, or "".
+func (s Scope) moduleFor(p string) string {
+	for _, m := range s.modules {
+		if m == "." || p == m || strings.HasPrefix(p, m+"/") {
+			return m
+		}
+	}
+	return ""
+}
+
+// Known reports whether name is one of the scope's module directories or
+// allow-glob surfaces: the only names an Estimate reports.
+func (s Scope) Known(name string) bool {
+	if slices.Contains(s.modules, name) {
+		return true
+	}
+	for _, g := range s.globs {
+		if !g.test && g.prefix == name && g.prefix != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// accompanying reports a path that never counts as a surface: a test or a
+// documentation file.
+func (s Scope) accompanying(p string) bool {
+	return testPath(p) || documentation(p) || s.tests.MatchesTest(p)
+}
+
+// surface is the allow-glob prefix of the first allow glob that matches an
+// allowed path ("" when the matching glob is a test or documentation glob).
+func (s Scope) surface(p string) string {
+	for _, g := range s.globs {
+		if g.only.Allows(p) {
+			if g.test {
+				return ""
+			}
+			if g.prefix == "" {
+				return g.module
+			}
+			return g.prefix
+		}
+	}
+	return ""
+}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contract"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/scopefit"
 )
 
 type Decision string
@@ -171,7 +172,13 @@ func contains(values []string, target string) bool {
 	return false
 }
 
-func Evaluate(issue Issue, policy Policy) Result {
+// Evaluate decides an issue without a project manifest: scope fit (RD5)
+// does not run.
+func Evaluate(issue Issue, policy Policy) Result { return EvaluateInScope(issue, policy, nil) }
+
+// EvaluateInScope decides an issue; scope is the publication scope of the
+// policy-bound project manifest, or nil when none is bound.
+func EvaluateInScope(issue Issue, policy Policy, scope *scopefit.Scope) Result {
 	result := Result{
 		Decision:      Accepted,
 		Risk:          "low",
@@ -237,6 +244,25 @@ func Evaluate(issue Issue, policy Policy) Result {
 		}
 		if result.Decision == Accepted {
 			result.Decision = NeedsClarification
+		}
+		result.block(finding.Code, finding.Reason)
+	}
+	// Scope fit (RD5): an issue that clearly spans more modules or surfaces
+	// than one change holds must be split; one that names only paths outside
+	// the publication scope cannot be published. Both are decided before any
+	// generation; weaker evidence is advisory.
+	for _, finding := range ScopeFindings(issue, scope) {
+		if !finding.Blocking {
+			result.Warnings = append(result.Warnings, finding.Reason)
+			result.WarningCodes = append(result.WarningCodes, string(finding.Code))
+			continue
+		}
+		if result.Decision == Accepted {
+			if finding.Code == admissionfeedback.NeedsSplit {
+				result.Decision = NeedsDecomposition
+			} else {
+				result.Decision = NeedsClarification
+			}
 		}
 		result.block(finding.Code, finding.Reason)
 	}
