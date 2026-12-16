@@ -326,7 +326,10 @@ func TestToolCallPrivilegesFollowExecutionMode(t *testing.T) {
 func TestToolCallJournalRecordsThePipeline(t *testing.T) {
 	db, worker, a, _ := toolCallFixture(t)
 	ctx := context.Background()
-	for sequence, pipeline := range map[int]string{1: "maven-build-test", 2: "npm-lock-update", 3: ""} {
+	// A slice, not a map: sequences are assigned in begin order, so the cases
+	// must run in a fixed order.
+	for i, pipeline := range []string{"maven-build-test", "npm-lock-update", ""} {
+		sequence := i + 1
 		if got, err := worker.BeginToolCall(ctx, a.ID, strings.Repeat("d", 64)); err != nil || got != sequence {
 			t.Fatal("begin", got, err)
 		}
