@@ -119,7 +119,8 @@ for the prerequisites, what each prompt means, the bootstrap's trust chain,
 troubleshooting and uninstall, and **[Bring your own repository](docs/bring-your-own-repository.md)**
 to prepare your repository's manifest so verification runs what its CI runs.
 
-Then label an issue in your repository and watch it become a merged pull
+Then label an issue in your repository, written with a `## Acceptance criteria`
+list ([issue format](docs/try-it.md#issue-format)), and watch it become a merged pull
 request in the read-only flow console: **[TL;DR](docs/try-it.md)** (five steps)
 or the **[detailed guide](docs/try-it-detailed.md)** (what each stage does, how
 to read the console, and what to do when it stops).

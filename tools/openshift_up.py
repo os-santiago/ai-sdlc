@@ -10,7 +10,10 @@ examples/openshift-beta.json) describes the whole stack:
   (2) with an internal delivery registry, the integrated registry's
   read-only preflight, and the opt-in disableRedirect patch; with
   production.bootstrap, the runtime base image seeded into the integrated
-  registry and the project manifest variant that names it (#1210); (3) the
+  registry and the project manifest variant that names it (#1210); with
+  console.route, the OAuth host resolved from inside the cluster and a
+  warning when console.route.oauthCIDRs misses an address (#1315,
+  openshift_console_route_dns); (3) the
   existing installer, ./install.sh local --platform openshift, with the flags
   the file derives (storage classes, the console Route and that variant
   included, and, once the production role has exposed it, --production-url
@@ -86,6 +89,7 @@ import functools
 import install
 import install_console
 import openshift_bridge_egress as bridge_egress
+import openshift_console_route_dns as route_dns
 import openshift_install
 import openshift_installer_identity as installer_identity
 import openshift_operator_credential as operator_credential
@@ -198,6 +202,11 @@ BOOLEAN_FLAGS = (('independentReview', '--independent-review'), ('publication', 
                  ('deliveryApproval', '--delivery-approval'), ('flowConsole', '--flow-console'),
                  ('dependencyOverlay', '--dependency-overlay'), ('dependencyCacheAuto', '--dependency-cache-auto'),
                  ('verificationDependencyMaintenance', '--verification-dependency-maintenance'))
+# Boolean fields whose default is not off. install.admissionFeedback is on
+# whenever install.publication is (docs/operations/admission-feedback.md#openshift-beta-and-quickstart-defaults):
+# a newcomer's issue that admission blocks gets a comment naming the fix
+# instead of waiting silently. false opts out.
+BOOLEAN_DEFAULTS = {'admissionFeedback': lambda spec: spec.get('publication') is True}
 INTEGER_FLAGS = (('generationSeconds', '--generation-seconds'), ('generationSteps', '--generation-steps'),
                  ('generationAnswerTokens', '--generation-answer-tokens'),
                  ('generationToolCalls', '--generation-tool-calls'), ('generationToolSeconds', '--generation-tool-seconds'))
@@ -229,6 +238,15 @@ PRODUCTION_EXPOSURES = ('nodeport', 'route')
 _DNS_SUBDOMAIN = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
 # The production role's module name grammar (roles/production/tasks/main.yml).
 _MODULE = re.compile(r'[a-z0-9]+([._-][a-z0-9]+)*')
+
+
+def flag_enabled(spec, key):
+    """Whether a BOOLEAN_FLAGS field is on: its value, or its default
+    (BOOLEAN_DEFAULTS, else off) when the field is absent."""
+    if key in spec:
+        return spec[key] is True
+    default = BOOLEAN_DEFAULTS.get(key)
+    return bool(default and default(spec))
 
 
 def _unique(pairs):
@@ -426,6 +444,9 @@ def validate(config):
         raise ValueError('install.publication requires install.independentReview')
     if spec.get('merge') and not spec.get('publication'):
         raise ValueError('install.merge requires install.publication')
+    if spec.get('admissionFeedback') and not spec.get('publication'):
+        raise ValueError('install.admissionFeedback requires install.publication (it comments with the publication '
+                         'credential); remove it or set it to false')
     if spec.get('merge') and spec.get('githubAuth', 'none') != 'gh-cli':
         raise ValueError('install.merge requires install.githubAuth gh-cli')
     if spec.get('delivery') and not (spec.get('projectManifest') and spec.get('merge') and tekton):
@@ -1357,7 +1378,7 @@ def installer_args(config, command='local'):
     if 'runtimeClass' in spec:
         argv += ['--runtime-class', spec['runtimeClass']]
     for key, flag in BOOLEAN_FLAGS:
-        if spec.get(key):
+        if flag_enabled(spec, key):
             argv.append(flag)
     if spec.get('githubAuth', 'none') != 'none':
         argv += ['--github-auth', spec['githubAuth']]
@@ -1525,6 +1546,8 @@ def plan_up(config):
     if seeds_base(config):
         steps.append(production_seed_plan_step(config))
         install_base = with_project_manifest(config, production_manifest_variant(config))
+    if 'route' in config.get('console', {}):
+        steps.append(console_route_dns_plan_step(config))
     for step in steps:
         step['identity'] = 'admin'
     install_config = dict(install_base, kubeconfig='INSTALLER_KUBECONFIG') if service_account_mode(config) else install_base
@@ -1622,6 +1645,15 @@ def installer_identity_plan_step(config):
             **({'administratorExemption': 'the installer passes --admin-user ' + installer_identity.USERNAME
                 + ': the Tekton CI admission policies exempt that user name (no OpenShift Group applies to a service '
                 'account token)'} if config['install'].get('tektonCI') else {})}
+
+
+def console_route_dns_plan_step(config):
+    namespace = (installer_identity.NETWORK_PROBE_NAMESPACE if service_account_mode(config)
+                 else bridge_egress.NAMESPACE + '-<run id> (temporary)')
+    return {'step': 'console-oauth-reach',
+            'check': 'resolve the OAuth token endpoint host (' + route_dns.DISCOVERY + ') from a pod in ' + namespace
+                     + ' (getent ahostsv4) and warn when an address is outside console.route.oauthCIDRs; never changes '
+                       'the configured networks (' + route_dns.DOCS + ')'}
 
 
 def console_plan(config):
@@ -3149,6 +3181,13 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
             if key in report['productionSeed']:
                 report.setdefault('warnings', []).append(report['productionSeed'][key])
         install_base = with_project_manifest(config, report['productionSeed']['projectManifest'])
+    if 'route' in config.get('console', {}):
+        # As the administrator, after the bootstrap tier prepared the probe
+        # namespace (#1315): a warning, never a refusal or a changed network.
+        reach = report['consoleOAuth'] = route_dns.check(cluster, config, cluster_uid, service_account_mode(config))
+        if reach.get('warning'):
+            report.setdefault('warnings', []).append(route_dns.warning_line(reach))
+            print('WARNING: ' + route_dns.warning_line(reach), file=sys.stderr, flush=True)
     print(json.dumps({'prerequisites': report}, indent=2), file=sys.stderr, flush=True)
     production_url, link = derived_production_url(cluster, config)
 

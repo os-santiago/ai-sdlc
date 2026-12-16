@@ -107,13 +107,16 @@ class AnswerTests(Fixture):
                         self.base(recorded={'mergeRulesetID': 0}),
                         self.base(recorded={'mergeRulesetID': 7, 'recordedAt': 5}),
                         self.base(recorded={'mergeRulesetID': 7, 'receipt': ['x']}),
-                        self.base(bridgeConfig='b.json'),
+                        self.base(bridgeConfig='b.json'), self.base(admissionFeedback=True),
+                        self.base(**dict(delivery, admissionFeedback='yes')),
                         self.base(**dict(delivery, modelUpstream=None, bridgeConfig='b.json'))):
             answers = {k: v for k, v in answers.items() if v is not None}
             with self.subTest(answers=answers), self.assertRaises(ValueError):
                 quickstart.validate(answers)
         quickstart.validate(self.base(**delivery))
         quickstart.validate(self.base(**dict(delivery, bridgeConfig='b.json')))
+        quickstart.validate(self.base(**dict(delivery, admissionFeedback=False)))
+        quickstart.validate(self.base(admissionFeedback=False))
 
     def test_flags_must_agree_with_the_reviewed_configuration(self):
         config = self.root / 'quickstart.json'
@@ -482,6 +485,7 @@ class QuickstartFlowTests(Fixture):
                               'repository': config['repository'], 'environment': config['environment'],
                               'mergeEnabled': True, 'publicationEnabled': True, 'independentReviewEnabled': True,
                               'flowConsoleEnabled': '--flow-console' in argv, 'githubAuth': 'gh-cli',
+                              **({'admissionFeedbackEnabled': True} if '--admission-feedback' in argv else {}),
                               'images': {'image': {'tag': 'f' * 40}}, 'configurationDigest': 'sha256:' + '0' * 64}))
             return 0
         manifest = json.loads((Path(argv[argv.index('--config') + 1]).parent / 'project-manifest.json').read_text())
@@ -555,6 +559,35 @@ class QuickstartFlowTests(Fixture):
         self.assertEqual(local[local.index('--bridge-config') + 1], str(self.upstream))
         self.assertEqual(json.loads((self.workdir() / 'quickstart.json').read_text())['bridgeConfig'],
                          str(self.upstream))
+
+    def test_delivery_enables_admission_feedback_by_default_with_an_opt_out(self):
+        # A blocked issue gets a comment naming the fix (docs/operations/admission-feedback.md).
+        self.ruleset_error = False
+        status, output = self.quickstart(self.delivery_args())
+        self.assertEqual(status, 0, output)
+        for argv in self.calls:
+            self.assertIn('--admission-feedback', argv, argv[0])
+        self.assertTrue(json.loads((self.workdir() / 'quickstart.json').read_text())['admissionFeedback'])
+        self.assertIn('admission feedback: on', output)
+
+        self.calls.clear()
+        workdir = Path(self.tmp.name) / 'opt-out'
+        status, output = self.quickstart(self.delivery_args('--no-admission-feedback', '--workdir', str(workdir)))
+        self.assertEqual(status, 0, output)
+        for argv in self.calls:
+            self.assertNotIn('--admission-feedback', argv, argv[0])
+        recorded = json.loads((workdir / 'quickstart.json').read_text())
+        self.assertIs(recorded['admissionFeedback'], False)
+        self.assertIn('admission feedback: off', output)
+        # The recorded opt-out holds on a rerun, and a contradicting flag is refused.
+        self.calls.clear()
+        status, output = self.quickstart(['--config', str(workdir / 'quickstart.json'), '--yes'])
+        self.assertEqual(status, 0, output)
+        self.assertNotIn('--admission-feedback', self.calls[-1])
+        on = workdir / 'on.json'
+        on.write_text(json.dumps(dict(recorded, admissionFeedback=True)))
+        with self.assertRaisesRegex(ValueError, '--no-admission-feedback conflicts'):
+            quickstart.collect(quickstart.parser().parse_args(['--config', str(on), '--no-admission-feedback']), False)
 
     def test_label_exists_reads_the_labels_with_gh(self):
         calls = []

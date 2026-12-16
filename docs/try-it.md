@@ -65,6 +65,24 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
 
 ## Issue format
 
+> **Required: an acceptance criteria heading with a bullet list under it.**
+> Use `## Acceptance criteria`; the other accepted forms (such as `## AC`)
+> are listed below. Without one, the issue is decided `needs-clarification`
+> and never starts. A heading such as `## Expected`, `## Requirements` or a
+> bare `## Acceptance` is not read as criteria. The smallest issue that
+> starts:
+>
+> ```markdown
+> Add an is_odd helper to the numbers module so callers stop reimplementing
+> the modulo check, with tests next to the existing ones.
+>
+> ## Acceptance criteria
+>
+> - `is_odd(n: int) -> bool` returns True for odd n and False otherwise.
+> ```
+>
+> The description must be at least 120 characters by default (rule below).
+
 Admission reads the issue before any work starts. It needs:
 
 - **A heading for the criteria.** Use `## Acceptance criteria` (or `## AC`),
@@ -97,12 +115,14 @@ Admission reads the issue before any work starts. It needs:
   [Definition of Ready](../spec/definition-of-ready.md).
 
 An issue that does not meet these is decided `needs-clarification` and never
-starts. With [admission feedback](operations/admission-feedback.md) enabled
-(`--admission-feedback`, off by default), ai-sdlc posts one comment on the
-issue that names each problem and how to fix it. Edit the issue to fix it;
-every edit is evaluated again, with no need to re-label. Without admission
-feedback the decision appears only in the console (stage `admission`,
-diagnostic `needs-clarification`).
+starts. With [admission feedback](operations/admission-feedback.md), ai-sdlc
+posts one comment on the issue that names each problem and how to fix it. It
+is on by default with `./install.sh openshift up` and the quickstart's
+`delivery` profile, and off with a plain `./install.sh local` unless you pass
+`--admission-feedback`. Edit the issue to fix it; every edit is evaluated
+again, with no need to re-label. Without admission feedback the decision
+appears only in the console (stage `admission`, diagnostic
+`needs-clarification`).
 
 If it stops, the row's label names the stage and diagnostic (for example
 `verify · refused-candidate-failed`, or `generate · generation-no-change` when

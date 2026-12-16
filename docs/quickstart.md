@@ -298,10 +298,18 @@ them with measured values.
      where it would be).
 
    It prints the exact command it will run, for example
-   `./install.sh local --config …/install.json --github-auth gh-cli --flow-console --model-upstream upstream.json`.
+   `./install.sh local --config …/install.json --github-auth gh-cli --flow-console --admission-feedback --model-upstream upstream.json`.
+   With `delivery`, `--admission-feedback` comments once on an issue that
+   admission did not start, naming the fix
+   ([admission feedback](operations/admission-feedback.md#openshift-beta-and-quickstart-defaults));
+   `--no-admission-feedback` leaves it off. Rerunning an existing
+   `delivery` `quickstart.json` that has no `admissionFeedback` field turns it
+   on ([upgrade impact](operations/admission-feedback.md#openshift-beta-and-quickstart-defaults)).
+   If your `gh` session uses a fine-grained token, set `admissionFeedback` to
+   `false`: the installer refuses such a token at its credential step.
 3. **Shows the plan** (`./install.sh plan`): profile, review, publication,
-   merge and console switches, image revision, model upstream, host planning
-   peak and configuration digest. It asks for confirmation unless `--yes`.
+   merge, console and admission feedback switches, image revision, model
+   upstream, host planning peak and configuration digest. It asks for confirmation unless `--yes`.
 4. **Installs** with `./install.sh local` and the same guardrails.
 5. **Handles the merge rule ID.** Installed alone, the first `local` run
    creates the native merge rule, stops and asks you to set
@@ -445,8 +453,14 @@ the label step, and file it when you are ready:
 Filing alone does nothing; the `ai-sdlc:shadow` label, added by the account
 the installation authorized, starts the delivery. Watch it in the console:
 type the issue number in the Issue filter. For your own repository, write an
-issue in the same shape ([issue format](try-it.md#issue-format)) or pass it
-with `--title` and `--body FILE`. To prepare your own repository's manifest
+issue in the same shape or pass it with `--title` and `--body FILE`: it
+**must have a `## Acceptance criteria` heading with a bullet list**, or
+one of the other accepted forms listed in the
+[issue format](try-it.md#issue-format). A heading such as `## Expected`,
+`## Requirements` or a bare `## Acceptance` leaves it `needs-clarification`.
+The `delivery` profile turns on
+[admission feedback](operations/admission-feedback.md), so such an issue gets
+one comment naming the fix (`--no-admission-feedback` turns it off). To prepare your own repository's manifest
 so that verification runs what its CI runs, follow
 [bring your own repository](bring-your-own-repository.md).
 

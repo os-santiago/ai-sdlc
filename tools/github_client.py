@@ -100,7 +100,9 @@ def verify_pull_request_write(token, repository):
 
 ISSUE_WRITE_REFUSED = ('Admission feedback needs a publication credential verified to comment on issues: a gh OAuth '
                        'or classic token with the repo scope (public_repo for a public repository) and write '
-                       'access to the repository')
+                       'access to the repository. Use such a credential, or turn admission feedback off: '
+                       'install.admissionFeedback false (OpenShift up), --no-admission-feedback (quickstart), or '
+                       'omit --admission-feedback (local); docs/operations/admission-feedback.md#turn-it-off')
 
 
 def verify_issue_write(token, repository):

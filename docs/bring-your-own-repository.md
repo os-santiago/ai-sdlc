@@ -218,6 +218,26 @@ Install with `--project-manifest REPO.project.json`
 ([install](operations/project-manifest-installation.md#2-install), or
 `./install.sh quickstart --project-manifest ...`), set the printed ruleset ID
 and rerun, then file and label an issue ([your first issue](quickstart.md#your-first-issue)).
+
+**The issue must have a `## Acceptance criteria` heading with a bullet list
+under it**, or one of the other accepted forms listed in the
+[issue format](try-it.md#issue-format). A heading such as `## Expected`,
+`## Requirements` or a bare `## Acceptance` leaves the issue
+`needs-clarification`, and it never starts. For example:
+
+```markdown
+Add an is_odd helper to the numbers module so callers stop reimplementing
+the modulo check, with tests next to the existing ones.
+
+## Acceptance criteria
+
+- `is_odd(n: int) -> bool` returns True for odd n and False otherwise.
+```
+
+Label it `ai-sdlc:shadow` as the account the installation authorized. With
+[admission feedback](operations/admission-feedback.md) (on by default with
+`./install.sh openshift up` and quickstart's `delivery` profile), an issue
+that admission blocks gets one comment naming the fix.
 Measure the first verification on the cluster: a Kata VM over network storage
 is slower than a local podman run.
 
