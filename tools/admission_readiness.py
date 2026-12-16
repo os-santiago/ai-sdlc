@@ -6,8 +6,15 @@ The regular expressions are read from the Go source admission runs
 so this mirror cannot drift from the patterns; only the few lines of logic
 around them are repeated here, and tests compare both on the same cases.
 Go's RE2 classes are ASCII-only, so every pattern is compiled with re.ASCII.
+That also makes Python's IGNORECASE ASCII-only, while Go's (?i) folds Unicode
+("MÁS" matches [aá]): text is lowercased before every case-insensitive
+pattern runs, so both agree.
 
     refusals(criteria) -> ['criteria-not-observable', 'criteria-contradictory'] (a subset)
+
+criteria are strings, or (indent, text) pairs for nested bullets: a child is
+read with its ancestors' text, and a parent that ends with ":" and has
+children only introduces them (readiness.go criteriaInContext).
 """
 from pathlib import Path
 import re
@@ -32,6 +39,10 @@ def go_constant(name, path=READINESS):
 
 
 VAGUE = go_regex('vaguePhrase')
+ANCHOR = go_regex('observableAnchor')
+PURPOSE = go_regex('purposeClause')
+STATUS_LEAD = go_regex('statusLead')
+OUTCOME_AFTER = go_regex('outcomeAfter')
 CONCRETE = go_regex('concreteEvidence')
 KEEP_CASE = go_regex('keepCase')
 NUMBER = go_regex('numberToken')
@@ -42,7 +53,9 @@ MAX_PAIRS = go_constant('maxContradictionPairs')
 
 
 def vague(criterion):
-    return VAGUE.search(criterion) is not None and CONCRETE.search(criterion) is None
+    if CONCRETE.search(criterion) or ANCHOR.search(criterion.lower()):
+        return False
+    return VAGUE.search(PURPOSE.sub('', criterion.lower())) is not None
 
 
 def normalize(criterion):
@@ -65,7 +78,12 @@ def same_statement_other_outcome(a, b):
         return False
     differing = [(x, y) for x, y in zip(NUMBER.finditer(a), NUMBER.finditer(b))
                  if _canonical(x.group()) != _canonical(y.group())]
-    return len(differing) == 1 and OUTCOME_LEAD.search(a[:differing[0][0].start()]) is not None
+    if len(differing) != 1:
+        return False
+    before, after = a[:differing[0][0].start()].lower(), a[differing[0][0].end():].lower()
+    if not OUTCOME_LEAD.search(before):
+        return False
+    return STATUS_LEAD.search(before) is not None or OUTCOME_AFTER.search(after) is None
 
 
 def contradictions(criteria):
@@ -82,12 +100,43 @@ def contradictions(criteria):
     return pairs
 
 
+def indentation(line):
+    width = 0
+    for character in line:
+        if character == ' ':
+            width += 1
+        elif character == '\t':
+            width += 4
+        else:
+            break
+    return width
+
+
+def in_context(criteria):
+    """[(text in context, judged)] for strings or (indent, text) pairs."""
+    entries = [(0, c) if isinstance(c, str) else c for c in criteria]
+    if len(entries) > MAX_PAIRWISE:
+        return [(text, True) for _, text in entries]
+    out, stack = [], []
+    for i, (indent, text) in enumerate(entries):
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        children = i + 1 < len(entries) and entries[i + 1][0] > indent
+        out.append((' '.join([t for _, t in stack] + [text]), not (children and text.strip().endswith(':'))))
+        stack.append((indent, text))
+    return out
+
+
 def refusals(criteria):
     """The readiness codes that refuse these criteria (none for no criteria:
     acceptance-criteria-missing covers that)."""
+    if not criteria:
+        return []
+    contextual = in_context(criteria)
+    judged = [text for text, keep in contextual if keep]
     codes = []
-    if criteria and all(vague(c) for c in criteria):
+    if judged and all(vague(c) for c in judged):
         codes.append('criteria-not-observable')
-    if contradictions(criteria):
+    if len(criteria) <= MAX_PAIRWISE and contradictions(judged):
         codes.append('criteria-contradictory')
     return codes

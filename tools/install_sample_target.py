@@ -195,8 +195,9 @@ def check_body(body):
         problems.append('there is no "## Acceptance criteria" heading')
     else:
         section = re.split(r'^#{1,6}[ \t]', body[match.end():], maxsplit=1, flags=re.MULTILINE)[0]
-        items = [m.group(1).strip() for m in re.finditer(r'^[ \t]*(?:[-*]|\d+\.)[ \t]+(?:\[[ xX]\][ \t]*)?(\S.*)$',
-                                                         section, re.MULTILINE)]
+        # (indent, text): nested criteria are read with their parent (#1345).
+        items = [(admission_readiness.indentation(m.group(1)), m.group(2).strip())
+                 for m in re.finditer(r'^([ \t]*)(?:[-*]|\d+\.)[ \t]+(?:\[[ xX]\][ \t]*)?(\S.*)$', section, re.MULTILINE)]
         if not items:
             problems.append('the acceptance criteria heading has no list under it')
         # The refusing readiness rules (#1340), with the patterns admission

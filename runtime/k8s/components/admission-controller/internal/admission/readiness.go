@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 )
 
 // Readiness rules (spec/definition-of-ready.md RD1-RD4, issue #1340) judge
@@ -47,15 +48,27 @@ const (
 )
 
 // The regular expressions below that tools/admission_readiness.py reads
-// (vaguePhrase, concreteEvidence, keepCase, numberToken, outcomeLead,
-// spaceRun) and the two constants above must
+// (vaguePhrase, observableAnchor, purposeClause, concreteEvidence, keepCase,
+// numberToken, statusLead, outcomeAfter, outcomeLead, spaceRun) and the two
+// constants above must
 // stay single raw-string declarations valid in both Go RE2 and Python re
 // with re.ASCII; \x60 is a backtick.
 
 // vaguePhrase is the vague class: phrasing no test can falsify ("works
 // correctly", "is fixed", "faster", "better", "more intuitive"), in English,
 // Spanish and Portuguese.
-var vaguePhrase = regexp.MustCompile(`(?i)\b(works?|working|functions?)\s+(correctly|properly|fine|well|as (expected|intended|designed))\b|\bshould (just )?work\b|\b(is|are|gets?|got|was|were|be) (now )?(fixed|resolved|solved)\b|\b(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier)\b|\bimprov(ed|es|ement)\b|\b(intuitive|seamless|seamlessly|robust|user[- ]friendly|polished|optimi[sz]ed|enhanced)\b|\bas appropriate\b|\blooks? (good|fine|nice|great)\b|\bfunciona(r)? (correctamente|bien|como se espera|corretamente|bem|como esperado)\b|\b(m[aá]s|mais) (r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?)\b|\b(mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|intuitiv[oa]s?|amigable|amig[aá]vel)\b|\b(est[aá]|queda|fica) (arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])\b`)
+var vaguePhrase = regexp.MustCompile(`(?i)\b(works?|working|functions?)\s+(correctly|properly|fine|well|as (expected|intended|designed))\b|\bshould (just )?work\b|\b(is|are|gets?|got|was|were|be) (now )?(fixed|resolved|solved)[\s.!;:]*$|\b(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier)\b|\bimprov(ed|es|ement)\b|\b(intuitive|seamless|seamlessly|robust|user[- ]friendly|polished|optimi[sz]ed|enhanced)\b|\bas appropriate\b|\blooks? (good|fine|nice|great)\b|\bfunciona(r)? (correctamente|bien|como se espera|corretamente|bem|como esperado)\b|\b(m[aá]s|mais) (r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?)\b|\b(mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|intuitiv[oa]s?|amigable|amig[aá]vel)\b|\b(est[aá]|queda|fica) (arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])[\s.!;:]*$`)
+
+// observableAnchor is an observable verb or a UI or data noun. A criterion
+// with one states something a test can check even when it also uses a word
+// such as "improved" or "easier" ("The validation message is improved: it
+// names the field"), so it is never vague.
+var observableAnchor = regexp.MustCompile(`(?i)\b(appears?|appearing|shows?|shown|showing|displays?|displayed|names?|named|returns?|returned|responds?|rejects?|rejected|accepts?|accepted|moves?|focus(es|ed)?|sorts?|sorted|orders?|ordered|filters?|filtered|visible|contains?|includes?|redirects?|redirected|saves?|saved|deletes?|deleted|lists?|listed|buttons?|messages?|fields?|pages?|forms?|query|queries|urls?|errors?|stack traces?|aparecen?|muestran?|devuelven?|rechazan?|aceptan?|ordenan?|filtran?|visibles?|contienen?|incluyen?|guardan?|eliminan?|bot[oó]n|botones|mensajes?|campos?|p[aá]ginas?|listas?|formularios?|consultas?|errores|aparecem?|mostram?|retornam?|rejeitam?|aceitam?|filtram?|inclui|salvam?|exclui|bot[aã]o|mensagem|formul[aá]rio)\b`)
+
+// purposeClause starts a trailing purpose ("for better relevance", "to make
+// searching easier", "para una mejor búsqueda"): it explains why, so its
+// words never make a criterion vague. It is cut before vaguePhrase runs.
+var purposeClause = regexp.MustCompile(`(?i)(\bfor (a |an |the )?(better|easier|faster|smoother|nicer|cleaner|simpler|improved)\b|\bto make\b|\bmaking\b|\bso (that )?(it|they|this) (is|are|becomes?) (easier|faster|better|simpler)\b|\bpara (una? |el |la )?mejor\b|\bpara que (sea|resulte|quede)\b|\bpara (hacer|facilitar)\b|\bpara (uma? |o |a )?melhor\b|\bpara que (seja|fique)\b).*$`)
 
 // concreteEvidence names something concrete: a code span, a quoted literal,
 // a digit, an HTTP method, an endpoint, directory or file path. A criterion
@@ -73,6 +86,14 @@ var numberToken = regexp.MustCompile(`\d+`)
 // side leads ("longer than", "over", "<") are not outcomes: two criteria
 // that reject inputs over different thresholds with the same outcome are
 // redundant, not contradictory.
+// statusLead is the status part of outcomeLead: the number it precedes is
+// the outcome itself. After any other (bound) lead, an outcome stated after
+// the number ("at least 8 characters is accepted") makes the bound an input
+// threshold: two such criteria are redundant, not contradictory.
+var statusLead = regexp.MustCompile(`(?i)\b(returns?|responds?( with)?|status( code)?( of| is)?)[\s\x60]*$`)
+
+var outcomeAfter = regexp.MustCompile(`(?i)\b(is|are|gets?|be)\s+(accepted|rejected|refused|allowed|denied|valid|invalid|saved|stored)\b|\b(returns?|responds?|fails?|succeeds?|passes|times? out|timed out)\b`)
+
 var outcomeLead = regexp.MustCompile(`(?i)(\b(returns?|responds?( with)?|status( code)?( of| is)?)|\b(at most|at least|no more than|no less than|up to|maximum( of)?|minimum( of)?|max|min|limit(ed)? to)|(\bnever|\bnot|\bcannot|n't)\s+exceeds?|<=|>=|≤|≥)[\s\x60]*$`)
 
 // concretePatterns name a concrete thing (file, endpoint, identifier) for
@@ -111,21 +132,27 @@ func ReadinessFindings(issue Issue, policy Policy) []ReadinessFinding {
 	var findings []ReadinessFinding
 	criteria := issue.AcceptanceCriteria
 	if len(criteria) > 0 {
+		contextual := criteriaInContext(issue)
 		var vagueOnes []int
-		for i, criterion := range criteria {
-			if vague(criterion) {
+		judged := 0
+		for i, c := range contextual {
+			if !c.judged {
+				continue
+			}
+			judged++
+			if vague(c.text) {
 				vagueOnes = append(vagueOnes, i+1)
 			}
 		}
-		if len(vagueOnes) == len(criteria) {
+		if judged > 0 && len(vagueOnes) == judged {
 			findings = append(findings, ReadinessFinding{Code: admissionfeedback.CriteriaNotObservable, Blocking: true,
 				Reason: "Every acceptance criterion is vague (such as \"works correctly\" or \"is faster\") and names nothing a test can check."})
 		}
-		if pairs := contradictions(criteria); len(pairs) > 0 {
+		if pairs := contradictionsInContext(contextual); len(pairs) > 0 {
 			findings = append(findings, ReadinessFinding{Code: admissionfeedback.CriteriaContradictory, Blocking: true,
 				Reason: fmt.Sprintf("Acceptance criteria %s are the same statement with a different status code or limit.", joinPairs(pairs))})
 		}
-		if len(vagueOnes) > 0 && len(vagueOnes) < len(criteria) {
+		if len(vagueOnes) > 0 && len(vagueOnes) < judged {
 			findings = append(findings, ReadinessFinding{Code: admissionfeedback.CriterionNotObservable,
 				Reason: fmt.Sprintf("Acceptance criteria %s are vague and name nothing a test can check.", joinInts(vagueOnes))})
 		}
@@ -144,7 +171,10 @@ func ReadinessFindings(issue Issue, policy Policy) []ReadinessFinding {
 // vague reports whether a criterion is in the vague class: vague phrasing
 // and nothing concrete.
 func vague(criterion string) bool {
-	return vaguePhrase.MatchString(criterion) && !concreteEvidence.MatchString(criterion)
+	if concreteEvidence.MatchString(criterion) || observableAnchor.MatchString(criterion) {
+		return false
+	}
+	return vaguePhrase.MatchString(purposeClause.ReplaceAllString(criterion, ""))
 }
 
 // namesModule reports whether the issue names where the change lives.
@@ -170,6 +200,99 @@ func formModuleAnswered(body string) bool {
 		}
 	}
 	return false
+}
+
+// contextualCriterion is a criterion read with the bullets it is nested
+// under. A parent bullet that ends with ":" and has children ("For heroes:")
+// only introduces them: it is not judged on its own.
+type contextualCriterion struct {
+	text   string
+	judged bool
+}
+
+// criteriaInContext gives each criterion its ancestors' text as context
+// ("For villains: `GET /x` returns `404`"). normalizedevent flattens nested
+// bullets and drops the parents' role, so the bullets are matched again, in
+// order, under the selected heading. When they cannot all be matched (the
+// criteria did not come from this body) each criterion stands alone.
+func criteriaInContext(issue Issue) []contextualCriterion {
+	criteria := issue.AcceptanceCriteria
+	flat := make([]contextualCriterion, len(criteria))
+	for i, c := range criteria {
+		flat[i] = contextualCriterion{text: c, judged: true}
+	}
+	selected := normalizedevent.FindAcceptance(issue.Body)
+	if selected.Line < 0 || len(criteria) > maxPairwiseCriteria {
+		return flat
+	}
+	indents := make([]int, 0, len(criteria))
+	for _, line := range strings.Split(issue.Body, "\n")[selected.Line+1:] {
+		if len(indents) == len(criteria) {
+			break
+		}
+		if criterion, _, ok := criterionLine(strings.TrimRight(line, "\r")); ok && criterion == criteria[len(indents)] {
+			indents = append(indents, indentation(line))
+		}
+	}
+	if len(indents) != len(criteria) {
+		return flat
+	}
+	out := make([]contextualCriterion, len(criteria))
+	type ancestor struct {
+		indent int
+		text   string
+	}
+	var stack []ancestor
+	for i, c := range criteria {
+		for len(stack) > 0 && stack[len(stack)-1].indent >= indents[i] {
+			stack = stack[:len(stack)-1]
+		}
+		parts := make([]string, 0, len(stack)+1)
+		for _, a := range stack {
+			parts = append(parts, a.text)
+		}
+		hasChildren := i+1 < len(criteria) && indents[i+1] > indents[i]
+		out[i] = contextualCriterion{text: strings.Join(append(parts, c), " "),
+			judged: !(hasChildren && strings.HasSuffix(strings.TrimSpace(c), ":"))}
+		stack = append(stack, ancestor{indents[i], c})
+	}
+	return out
+}
+
+func indentation(line string) int {
+	width := 0
+	for _, r := range line {
+		switch r {
+		case ' ':
+			width++
+		case '\t':
+			width += 4
+		default:
+			return width
+		}
+	}
+	return width
+}
+
+// contradictionsInContext applies contradictions to the judged criteria in
+// context and reports their original positions.
+func contradictionsInContext(contextual []contextualCriterion) [][2]int {
+	if len(contextual) > maxPairwiseCriteria {
+		return nil
+	}
+	var texts []string
+	var positions []int
+	for i, c := range contextual {
+		if c.judged {
+			texts = append(texts, c.text)
+			positions = append(positions, i+1)
+		}
+	}
+	pairs := contradictions(texts)
+	for k, p := range pairs {
+		pairs[k] = [2]int{positions[p[0]-1], positions[p[1]-1]}
+	}
+	return pairs
 }
 
 // contradictions returns up to maxContradictionPairs pairs of criteria that
@@ -238,7 +361,10 @@ func sameStatementOtherOutcome(a, b string) bool {
 			differing = k
 		}
 	}
-	return differing >= 0 && outcomeLead.MatchString(a[:ia[differing][0]])
+	if differing < 0 || !outcomeLead.MatchString(a[:ia[differing][0]]) {
+		return false
+	}
+	return statusLead.MatchString(a[:ia[differing][0]]) || !outcomeAfter.MatchString(a[ia[differing][1]:])
 }
 
 func joinInts(values []int) string {

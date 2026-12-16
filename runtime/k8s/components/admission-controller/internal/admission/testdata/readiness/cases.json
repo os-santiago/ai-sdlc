@@ -15,7 +15,19 @@
   "La búsqueda no distingue mayúsculas de minúsculas",
   "El formulario muestra un mensaje cuando el nombre está vacío",
   "Search answers in under 200 ms, faster than today.",
-  "`GET /heroes` works correctly with an empty database."
+  "`GET /heroes` works correctly with an empty database.",
+  "The navigation bar is fixed to the top of the page while scrolling",
+  "The hero picture URL is resolved against the API base URL",
+  "The validation message is improved: it names the field that failed",
+  "Error pages show a user-friendly message instead of a stack trace",
+  "The villain form works well with keyboard navigation: Tab moves between fields",
+  "The parser is robust to trailing whitespace in the name",
+  "The heroes list uses the optimized query from the repository",
+  "Error messages tell the user which field is wrong, making them easier to fix",
+  "Los resultados exactos aparecen primero para una mejor búsqueda",
+  "El botón de guardar queda visible para que sea más fácil guardar",
+  "Exact name matches appear before partial matches for better relevance",
+  "The search box is focused when the page loads to make searching easier"
  ],
  "vague": [
   "The thing is fixed.",
@@ -26,7 +38,12 @@
   "Should work as appropriate.",
   "La búsqueda funciona correctamente.",
   "La pantalla es más rápida y mejor.",
-  "A tela fica mais rápida e melhorada."
+  "A tela fica mais rápida e melhorada.",
+  "It works correctly",
+  "Faster",
+  "Funciona correctamente",
+  "LA PANTALLA ES MÁS RÁPIDA",
+  "The bug is fixed"
  ],
  "contradictory": [
   [
@@ -138,6 +155,28 @@
   [
    "`x` returns 99999999999999999999999.",
    "`x` returns 99999999999999999999999."
+  ],
+  [
+   "A password of at least 8 characters is accepted.",
+   "A password of at least 12 characters is accepted."
   ]
+ ],
+ "nested": [
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- For villains:\n  - `GET /api/item/{id}` returns `404`\n- For heroes:\n  - `GET /api/item/{id}` returns `200`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- Before the fix:\n  - `GET /api/heroes` returns `500`\n- After the fix:\n  - `GET /api/heroes` returns `200`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- With `FEATURE_X=true`:\n  - `GET /api/fights` returns `200`\n- With `FEATURE_X=false`:\n  - `GET /api/fights` returns `404`\n"
+  },
+  {
+   "contradictory": true,
+   "body": "## Acceptance criteria\n\n- For villains:\n  - `GET /api/item/{id}` returns `404`\n  - `GET /api/item/{id}` returns `410`\n"
+  }
  ]
 }

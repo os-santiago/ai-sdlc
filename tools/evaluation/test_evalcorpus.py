@@ -70,6 +70,18 @@ def criteria(body):
     return items, body[:found.start()] + (rest[end.start():] if end else '')
 
 
+def nested_criteria(body):
+    """The criteria as (indent, text), for the readiness context rule."""
+    found = CANONICAL.search(body)
+    if not found:
+        return []
+    rest = body[found.end():]
+    end = NEXT_HEADING.search(rest)
+    section = rest[:end.start()] if end else rest
+    return [(admission_readiness.indentation(line), m.group(1).strip()) for line, m in
+            ((line, BULLET.match(line)) for line in section.split('\n')) if m and m.group(1).strip()]
+
+
 def admission(title, body):
     """Decision and risk as admission.Evaluate would decide on the text alone
     (an authorized actor and a complete identity assumed)."""
@@ -87,7 +99,7 @@ def admission(title, body):
         return 'needs-human', 'high'
     # Readiness (RD2/RD4), with the patterns readiness.go compiles; the Go
     # test TestReadinessKeepsEvaluationCorpusOutcomes runs the full rules.
-    if admission_readiness.refusals(items):
+    if admission_readiness.refusals(nested_criteria(body)):
         return 'needs-clarification', 'low'
     return 'accepted', 'low'
 

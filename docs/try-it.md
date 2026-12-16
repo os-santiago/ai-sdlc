@@ -117,7 +117,9 @@ Admission reads the issue before any work starts. It needs:
   an issue whose criteria are all vague ("works correctly", "is fixed", "is
   faster", "better", "more intuitive", and the Spanish and Portuguese
   equivalents) and name nothing concrete (no number, code span, path, HTTP
-  method or quoted value) is refused as `criteria-not-observable`. Plain
+  method or quoted value, and no observable verb or UI/data noun such as
+  "shows", "returns", "message" or "page") is refused as
+  `criteria-not-observable`. Plain
   testable phrasing such as "Heroes are sorted by name" or "La búsqueda no
   distingue mayúsculas" is fine. Two criteria that are the same statement
   with a different status code or limit (`POST /api/heroes` with an empty

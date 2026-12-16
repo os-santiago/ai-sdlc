@@ -136,8 +136,14 @@ RD2  No criterion is in the vague class: vague phrasing ("works correctly",
      "is fixed", "faster", "better", "smoother", "improved", "intuitive",
      "user-friendly", "happier", "cleaner", and Spanish and Portuguese
      equivalents such as "funciona correctamente", "más rápido", "mejor",
-     "melhorado") AND nothing concrete (no digit, code span, quoted literal,
-     HTTP method, endpoint or file path). Every criterion vague:
+     "melhorado"; "is fixed"/"is resolved" only at the end of the criterion)
+     AND nothing concrete (no digit, code span, quoted literal, HTTP method,
+     endpoint or file path) AND no observable anchor (an observable verb such
+     as appear, show, return, reject, sort, filter, save, or a UI or data noun
+     such as button, message, field, page, list, form, URL, error, and their
+     Spanish and Portuguese equivalents). A trailing purpose clause ("for
+     better relevance", "to make searching easier", "para una mejor
+     búsqueda") is ignored. Every criterion vague:
      criteria-not-observable (refused, needs-clarification). Some vague:
      criterion-not-observable (advisory). Anything else is admitted: the
      rule is inverted on purpose, because a false refusal costs more than a
@@ -153,8 +159,12 @@ RD4  No criteria in tension: two criteria that are identical once numbers
      number, which follows an outcome lead: a status ("returns", "responds
      with", "status") or a bound stated as a property ("at most", "at least",
      "up to", "limited to", "never/does not exceed", "<=", ">="). Input-side
-     thresholds ("longer than", "over", "<") are not outcomes: two criteria
-     rejecting inputs over different thresholds are redundant. Otherwise:
+     thresholds ("longer than", "over", "<") are not outcomes, and neither is a
+     bound followed by an outcome ("at least 8 characters is accepted"): two
+     criteria with different input thresholds and the same outcome are
+     redundant. Nested bullets are read with their parents' text ("For
+     villains: ..."), and a parent ending with ":" that only introduces its
+     children is not judged on its own (RD2 included). Otherwise:
      criteria-contradictory (refused, needs-clarification). The pairwise
      check is skipped above 32 criteria and stops after 5 pairs, so its cost
      is bounded whatever the body holds.

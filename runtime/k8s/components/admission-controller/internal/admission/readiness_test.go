@@ -134,6 +134,10 @@ func TestReadinessOnlyRefinesAcceptedDecisions(t *testing.T) {
 func readinessCases(t *testing.T) (cases struct {
 	NotVague, Vague           []string
 	Contradictory, Consistent [][2]string
+	Nested                    []struct {
+		Body          string
+		Contradictory bool
+	}
 }) {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("testdata", "readiness", "cases.json"))
@@ -191,6 +195,30 @@ func TestContradictionRules(t *testing.T) {
 	}
 }
 
+// Nested criteria are read with their parent as context (#1345 re-audit
+// NB1): "For villains:" / "For heroes:" children with different status codes
+// are not contradictory, two children of one parent can be, and a parent
+// that only introduces its children is not judged on its own.
+func TestNestedCriteriaKeepTheirCondition(t *testing.T) {
+	for _, c := range readinessCases(t).Nested {
+		body := "Module: `rest-heroes`. Describe the change in enough words for the minimum length of an issue body, twice over to be safe.\n\n" + c.Body
+		issue := Issue{Repository: "o/r", Number: 1, Revision: "r", Title: "fix(rest-heroes): nested", Body: body,
+			AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body), AuthorizedBy: "m"}
+		got := Evaluate(issue, signedPolicy())
+		if slices.Contains(got.Codes, "criteria-contradictory") != c.Contradictory || slices.Contains(got.Codes, "criteria-not-observable") || len(got.WarningCodes) != 0 {
+			t.Errorf("%q: %#v", c.Body, got)
+		}
+	}
+	// The parents never count as vague criteria, even when every parent is.
+	body := "## Acceptance criteria\n\n- When it works correctly:\n  - Heroes are sorted by name.\n"
+	issue := Issue{Title: "fix(x): y", Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	if got := criteriaInContext(issue); len(got) != 2 || got[0].judged || got[1].text != "When it works correctly: Heroes are sorted by name." {
+		t.Fatalf("%#v", got)
+	}
+}
+
+// Audit B1: an author controls the criteria count (a 128 KiB body holds
+// thousands of bullets); readiness stays linear and small for 10,000.
 func TestReadinessIsBoundedForHugeCriteriaLists(t *testing.T) {
 	criteria := make([]string, 10000)
 	for i := range criteria {
