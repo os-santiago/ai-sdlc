@@ -148,7 +148,7 @@ func TestGateDecidesEachState(t *testing.T) {
 		want   Decision
 	}{
 		{"ready", store.Readiness{State: store.ReadinessReady}, Decision{Action: Dispatch}},
-		{"not ready", store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed}, Decision{Action: Hold, Cause: store.CauseBaselineRed}},
+		{"not ready", store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed, EffectiveResult: store.CauseBaselineRed}, Decision{Action: Hold, Cause: store.CauseBaselineRed}},
 		{"pending fresh", store.Readiness{State: store.ReadinessPending, RequestedAt: now.Add(-time.Minute)}, Decision{Action: Hold, Cause: store.HoldCauseChecking}},
 		{"pending unclaimed", store.Readiness{State: store.ReadinessPending, RequestedAt: now.Add(-ClaimHorizon - time.Second)}, Decision{Action: Warn, Warning: WarnUnclaimed}},
 		{"pending behind another base's attempt", store.Readiness{State: store.ReadinessPending, RequestedAt: now.Add(-ClaimHorizon - time.Second), RepositoryRunning: true},
@@ -156,7 +156,8 @@ func TestGateDecidesEachState(t *testing.T) {
 		{"pending for a retry", store.Readiness{State: store.ReadinessPending, Attempts: 1, StartedAt: &started, RequestedAt: now.Add(-time.Hour)}, Decision{Action: Hold, Cause: store.HoldCauseChecking}},
 		{"running", store.Readiness{State: store.ReadinessRunning, Attempts: 1, StartedAt: &started, RequestedAt: now.Add(-time.Hour)}, Decision{Action: Hold, Cause: store.HoldCauseChecking}},
 		{"running overdue", store.Readiness{State: store.ReadinessRunning, Attempts: 3, StartedAt: &started, RequestedAt: now.Add(-HoldMaxFor(manifest()) - time.Second)}, Decision{Action: Warn, Warning: WarnOverdue}},
-		{"error fails open", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure}, Decision{Action: Warn, Warning: WarnError}},
+		{"error fails open", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure, EffectiveResult: store.CauseInfrastructure}, Decision{Action: Warn, Warning: WarnError}},
+		{"error after a red result holds", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure, EffectiveResult: store.CauseBaselineRed}, Decision{Action: Hold, Cause: store.CauseBaselineRed}},
 	} {
 		if got := Gate(tc.record, now, BoundsFor(manifest()), time.Time{}); got != tc.want {
 			t.Errorf("%s: %+v", tc.name, got)
@@ -184,7 +185,7 @@ func TestGateBoundsAnIssueCheckingAcrossBaseRevisions(t *testing.T) {
 	if got := Gate(superseded, now, b, now.Add(-holdMax-time.Second)); got.Action != Warn {
 		t.Fatal("superseded past the bound", got)
 	}
-	red := store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed}
+	red := store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed, EffectiveResult: store.CauseBaselineRed}
 	if got := Gate(red, now, b, now.Add(-holdMax-time.Hour)); got != (Decision{Action: Hold, Cause: store.CauseBaselineRed}) {
 		t.Fatal("definitive cause", got)
 	}
@@ -512,20 +513,21 @@ func TestRunnerYieldsToANewerBaseRevision(t *testing.T) {
 	}
 }
 
-// While the current base revision is checked for the first time, a recent
-// ready result of the repository's newest earlier finished record is
-// inherited (dispatch with a note); a not-ready or error result, or one
-// older than one attempt bound, never is. A re-checked revision holds under
-// its prior not-ready cause and never inherits; a finished current record
-// always decides by itself.
+// While the current base revision has no effective result, a ready
+// effective result of the most recent earlier record with one is inherited
+// (dispatch with a note) when it was recorded within one attempt bound; a
+// not-ready or infrastructure one, a ready one without an inheritable time
+// (re-checked or superseded), or an older one never is. A revision with an
+// effective result decides by itself: a not-ready one holds in every state.
 func TestGateInheritsOnlyARecentReadyResult(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	b := BoundsFor(manifest())
 	if b.Inherit != AttemptBoundFor(2, RunBoundFor(600)) || b.Inherit >= b.HoldMax {
 		t.Fatal("inherit bound", b)
 	}
-	previous := func(state string, age time.Duration) *store.FinishedReadiness {
-		return &store.FinishedReadiness{BaseRevision: base, State: state, FinishedAt: now.Add(-age)}
+	previous := func(result string, age time.Duration) *store.PreviousReadiness {
+		at := now.Add(-age)
+		return &store.PreviousReadiness{BaseRevision: base, EffectiveResult: result, ReadyAt: &at}
 	}
 	checking := Decision{Action: Hold, Cause: store.HoldCauseChecking}
 	for _, tc := range []struct {
@@ -538,19 +540,23 @@ func TestGateInheritsOnlyARecentReadyResult(t *testing.T) {
 		{"running inherits", store.Readiness{State: store.ReadinessRunning, Attempts: 1, RequestedAt: now, Previous: previous(store.ReadinessReady, b.Inherit)},
 			Decision{Action: Dispatch, Note: NoteInherited, Inherited: base}},
 		{"too old", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessReady, b.Inherit+time.Second)}, checking},
-		{"previous not ready", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessNotReady, time.Minute)}, checking},
-		{"previous error", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessError, time.Minute)}, checking},
+		{"previous ready without an inheritable time", store.Readiness{State: store.ReadinessPending, RequestedAt: now,
+			Previous: &store.PreviousReadiness{BaseRevision: base, EffectiveResult: store.ReadinessReady}}, checking},
+		{"previous not ready", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.CauseBaselineRed, time.Minute)}, checking},
+		{"previous error", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.CauseInfrastructure, time.Minute)}, checking},
 		{"no previous", store.Readiness{State: store.ReadinessPending, RequestedAt: now}, checking},
-		{"re-checked after cache-incomplete holds under it", store.Readiness{State: store.ReadinessPending, RequestedAt: now, PriorResult: store.CauseCacheIncomplete, Previous: previous(store.ReadinessReady, time.Minute)},
+		{"re-checked after cache-incomplete holds under it", store.Readiness{State: store.ReadinessPending, RequestedAt: now, EffectiveResult: store.CauseCacheIncomplete, Previous: previous(store.ReadinessReady, time.Minute)},
 			Decision{Action: Hold, Cause: store.CauseCacheIncomplete}},
-		{"re-checked after red holds under it while running", store.Readiness{State: store.ReadinessRunning, Attempts: 1, RequestedAt: now, PriorResult: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
+		{"re-checked after red holds under it while running", store.Readiness{State: store.ReadinessRunning, Attempts: 1, RequestedAt: now, EffectiveResult: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
 			Decision{Action: Hold, Cause: store.CauseBaselineRed}},
-		{"re-checked after ready never inherits", store.Readiness{State: store.ReadinessPending, RequestedAt: now, PriorResult: store.ReadinessReady, Previous: previous(store.ReadinessReady, time.Minute)}, checking},
-		{"re-checked after error never inherits", store.Readiness{State: store.ReadinessPending, RequestedAt: now, PriorResult: store.CauseInfrastructure, Previous: previous(store.ReadinessReady, time.Minute)}, checking},
-		{"current not ready decides", store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
+		{"re-checked after ready never inherits", store.Readiness{State: store.ReadinessPending, RequestedAt: now, EffectiveResult: store.ReadinessReady, Previous: previous(store.ReadinessReady, time.Minute)}, checking},
+		{"re-checked after error never inherits", store.Readiness{State: store.ReadinessPending, RequestedAt: now, EffectiveResult: store.CauseInfrastructure, Previous: previous(store.ReadinessReady, time.Minute)}, checking},
+		{"current not ready decides", store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed, EffectiveResult: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
 			Decision{Action: Hold, Cause: store.CauseBaselineRed}},
-		{"current error decides", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure, Previous: previous(store.ReadinessReady, time.Minute)},
+		{"current error decides", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure, EffectiveResult: store.CauseInfrastructure, Previous: previous(store.ReadinessReady, time.Minute)},
 			Decision{Action: Warn, Warning: WarnError}},
+		{"error after a re-check of a red base holds", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure, EffectiveResult: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
+			Decision{Action: Hold, Cause: store.CauseBaselineRed}},
 	} {
 		if got := Gate(tc.record, now, b, time.Time{}); got != tc.want {
 			t.Errorf("%s: %+v", tc.name, got)

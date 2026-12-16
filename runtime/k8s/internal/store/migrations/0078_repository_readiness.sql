@@ -43,12 +43,15 @@ CREATE TABLE repository_readiness (
     cause text NOT NULL DEFAULT '' CHECK (cause IN ('', 'baseline-red', 'cache-incomplete', 'verification-unrunnable', 'infrastructure')),
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
     auto_rechecks integer NOT NULL DEFAULT 0 CHECK (auto_rechecks BETWEEN 0 AND 4),
-    -- The result this base revision had before a re-check returned it to
-    -- pending (automatic cache-incomplete re-check or operator re-check):
-    -- ready, a not-ready cause or infrastructure; '' when it never finished.
-    -- While it is checked again, the gate holds under a prior not-ready
-    -- cause and never inherits an earlier revision's result for it.
-    prior_result text NOT NULL DEFAULT '' CHECK (prior_result IN ('', 'ready', 'baseline-red', 'cache-incomplete', 'verification-unrunnable', 'infrastructure')),
+    -- The effective result of this base revision (docs/operations/
+    -- repository-readiness.md, "Effective result"): written only when an
+    -- attempt records a result, never by a request, a re-check or a
+    -- supersede. ready or a not-ready cause is the recorded result; an error
+    -- (every attempt failed on infrastructure) keeps an earlier not-ready
+    -- cause, otherwise infrastructure; '' while the revision never finished.
+    -- So a re-checked or superseded revision keeps its last known result:
+    -- the gate holds under a not-ready one and never inherits across it.
+    effective_result text NOT NULL DEFAULT '' CHECK (effective_result IN ('', 'ready', 'baseline-red', 'cache-incomplete', 'verification-unrunnable', 'infrastructure')),
     next_attempt_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     lease_token text CHECK (lease_token IS NULL OR lease_token ~ '^[0-9a-f-]{36}$'),
     lease_until timestamptz,
@@ -72,6 +75,8 @@ CREATE TABLE repository_readiness (
     PRIMARY KEY (repository, base_revision),
     CHECK ((state = 'not-ready') = (cause IN ('baseline-red', 'cache-incomplete', 'verification-unrunnable'))),
     CHECK ((state = 'error') = (cause = 'infrastructure')),
+    CHECK (CASE state WHEN 'ready' THEN effective_result = 'ready' WHEN 'not-ready' THEN effective_result = cause
+        WHEN 'error' THEN effective_result IN ('infrastructure', 'baseline-red', 'cache-incomplete', 'verification-unrunnable') ELSE true END),
     CHECK ((state = 'running') = (lease_token IS NOT NULL AND lease_until IS NOT NULL)),
     CHECK ((finished_at IS NOT NULL) = (state IN ('ready', 'not-ready', 'error', 'superseded'))),
     CHECK ((recheck_actor IS NULL) = (rechecked_at IS NULL) AND (recheck_actor IS NULL) = (recheck_note IS NULL))

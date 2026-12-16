@@ -346,42 +346,44 @@ type Decision struct {
 	Inherited string
 }
 
-// inherits reports whether the gate may inherit for r: r is checked for the
-// first time (no prior result: a re-checked revision is never released on
-// another revision's result), and its previous finished record is a ready
-// result finished within window (never a not-ready or error one).
+// inherits reports whether the gate may inherit for r: r has no effective
+// result (it never finished), the most recent earlier record with an
+// effective result has the effective result ready, and that result was
+// recorded within window (a re-checked or superseded record has no
+// inheritable time).
 func inherits(r store.Readiness, now time.Time, window time.Duration) bool {
 	p := r.Previous
-	return r.PriorResult == "" && p != nil && p.State == store.ReadinessReady && !p.FinishedAt.IsZero() && now.Sub(p.FinishedAt) <= window
+	return r.EffectiveResult == "" && p != nil && p.EffectiveResult == store.ReadinessReady && p.ReadyAt != nil && now.Sub(*p.ReadyAt) <= window
 }
 
 // Gate decides for one issue from the base revision's record, read at now,
 // with b (BoundsFor the manifest) and checkingSince, the start of
 // the issue's continuous checking hold across base revisions (zero when the
-// issue is not held as checking; store.ReadinessCheckingSince):
+// issue is not held as checking; store.ReadinessCheckingSince). It reads the
+// record's effective result (store.Readiness.EffectiveResult: the last
+// recorded result, kept across re-checks and supersedes, and a not-ready
+// cause kept by an error):
 //
-//   - ready: dispatch (known-flaky tests on the record are a warning in the
-//     worker log and the doctor, never a hold);
-//   - not-ready: hold with its cause, until the record changes (a new base
-//     revision, an operator re-check, or for cache-incomplete the bounded
-//     automatic re-check, store.CacheRecheckAfter);
-//   - pending, running or superseded after a re-check whose prior result
-//     was a not-ready cause: hold under that cause until the re-check
-//     finishes (the base revision's last result was not ready);
-//   - pending, running or superseded, checked for the first time, while the
-//     repository's newest finished record of an earlier base revision is
-//     ready and finished within b.Inherit: dispatch with NoteInherited (the
-//     current record is still checked; once it finishes, its own result
-//     gates later issues). A not-ready or error previous record is never
-//     inherited;
-//   - pending or running otherwise: hold as checking, unless no attempt claimed it
+//   - ready (state): dispatch (known-flaky tests on the record are a warning
+//     in the worker log and the doctor, never a hold);
+//   - effective result a not-ready cause, in any state: hold with that cause,
+//     until a new base revision or a re-check records another result (for
+//     cache-incomplete also the bounded automatic re-check,
+//     store.CacheRecheckAfter). So a re-check in flight, or one that ends in
+//     error, never releases issues onto a base known not to be ready;
+//   - error (state) otherwise: warn (fail open after bounded retries);
+//   - no effective result, while the most recent earlier record with an
+//     effective result is ready and was recorded within b.Inherit: dispatch
+//     with NoteInherited (the current record is still checked; once it
+//     finishes, its own result gates later issues);
+//   - pending or running otherwise (also a re-check after a ready or
+//     infrastructure result): hold as checking, unless no attempt claimed it
 //     within ClaimHorizon of its request (warn: unclaimed), it is still
 //     unfinished b.HoldMax after its request, or the issue has been held as
 //     checking for longer than b.HoldMax across base revisions (warn:
 //     overdue). A record that waits while another base revision's attempt
 //     of the repository runs is not unclaimed: attempts of one repository
 //     run one at a time;
-//   - error: warn (fail open after bounded retries);
 //   - superseded (never returned for the base revision being recorded, which
 //     the intake requests again first): hold as checking, within the same
 //     per-issue bound.
@@ -390,18 +392,14 @@ func inherits(r store.Readiness, now time.Time, window time.Duration) bool {
 // a named cause and a re-check trigger.
 func Gate(r store.Readiness, now time.Time, b Bounds, checkingSince time.Time) Decision {
 	holdMax := b.HoldMax
-	switch r.State {
-	case store.ReadinessReady:
+	switch {
+	case r.State == store.ReadinessReady:
 		return Decision{Action: Dispatch}
-	case store.ReadinessNotReady:
-		return Decision{Action: Hold, Cause: r.Cause}
-	case store.ReadinessError:
+	case slices.Contains(store.ReadinessCauses, r.EffectiveResult):
+		return Decision{Action: Hold, Cause: r.EffectiveResult}
+	case r.State == store.ReadinessError:
 		return Decision{Action: Warn, Warning: WarnError}
-	}
-	if slices.Contains(store.ReadinessCauses, r.PriorResult) {
-		return Decision{Action: Hold, Cause: r.PriorResult}
-	}
-	if inherits(r, now, b.Inherit) {
+	case inherits(r, now, b.Inherit):
 		return Decision{Action: Dispatch, Note: NoteInherited, Inherited: r.Previous.BaseRevision}
 	}
 	switch r.State {

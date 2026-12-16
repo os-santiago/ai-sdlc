@@ -44,8 +44,8 @@ var executionPrivileges = []string{
 // the lease and records the attempt's result. It cannot insert or delete a
 // record, nor write the request or the operator's re-check columns.
 var readinessWorkerPrivileges = []string{
-	`GRANT SELECT(repository,base_revision,state,cause,attempts,lease_token,lease_until,next_attempt_at,requested_at,started_at,finished_at) ON repository_readiness TO aisdlc_worker`,
-	`GRANT UPDATE(state,cause,attempts,lease_token,lease_until,next_attempt_at,flaky_tests,failing_tests,pipeline_runs,started_at,finished_at) ON repository_readiness TO aisdlc_worker`,
+	`GRANT SELECT(repository,base_revision,state,cause,effective_result,attempts,lease_token,lease_until,next_attempt_at,requested_at,first_requested_at,started_at,finished_at) ON repository_readiness TO aisdlc_worker`,
+	`GRANT UPDATE(state,cause,effective_result,attempts,lease_token,lease_until,next_attempt_at,flaky_tests,failing_tests,pipeline_runs,started_at,finished_at) ON repository_readiness TO aisdlc_worker`,
 }
 
 // externalRepairWorkerPrivileges are granted only to an installation that

@@ -524,7 +524,7 @@ func TestReadinessRequestSupersedesARecordWaitingForARetry(t *testing.T) {
 // A lapsed running record of an older base revision is never claimed again
 // once a newer record exists, not even after the newer one finished: it is
 // returned to pending as never claimed, and the next request supersedes it.
-// The newest finished record is reported for the gate to inherit.
+// The most recent earlier record with an effective result is reported for the gate to inherit.
 func TestReadinessLapsedOlderRecordNeverRunsAfterANewerOne(t *testing.T) {
 	f := newReadinessFixture(t)
 	ctx := context.Background()
@@ -554,7 +554,7 @@ func TestReadinessLapsedOlderRecordNeverRunsAfterANewerOne(t *testing.T) {
 		t.Fatal("not superseded, or a previous record for the head itself", state, head.Previous)
 	}
 	next := f.request(readinessBase('c'))
-	if next.Previous == nil || next.Previous.BaseRevision != readinessBase('b') || next.Previous.State != ReadinessReady || next.Previous.FinishedAt.IsZero() {
+	if next.Previous == nil || next.Previous.BaseRevision != readinessBase('b') || next.Previous.EffectiveResult != ReadinessReady || next.Previous.ReadyAt == nil {
 		t.Fatal("previous finished record", next.Previous)
 	}
 }
@@ -630,9 +630,10 @@ func TestReadinessFeedbackSettlesPerCauseAndAllowsALaterCause(t *testing.T) {
 
 // The base branch moves back to a revision whose attempt yielded to a newer
 // request (third audit, B2): the current base revision is requested again,
-// the newer revision's attempt yields to it, the newer record is
-// superseded and the current one is claimed. The newer revision is never
-// its "previous" result to inherit: only revisions first requested before.
+// the later revision's attempt runs to its end (it yields only to a
+// revision first requested after it, fourth audit L1), and the current one
+// is claimed next, never starved. The later revision is never its
+// "previous" result to inherit: only revisions first requested before.
 func TestReadinessCurrentBaseRevisionWinsAfterARevert(t *testing.T) {
 	f := newReadinessFixture(t)
 	ctx := context.Background()
@@ -652,13 +653,13 @@ func TestReadinessCurrentBaseRevisionWinsAfterARevert(t *testing.T) {
 	}
 	// The base branch moves back to A while B runs.
 	f.request(a)
-	if yielded, err := f.worker.YieldReadiness(ctx, claimB); err != nil || !yielded {
-		t.Fatal("the non-current revision B did not yield to the current A", yielded, err)
+	if yielded, err := f.worker.YieldReadiness(ctx, claimB); err != nil || yielded {
+		t.Fatal("B yielded to an earlier revision", yielded, err)
+	}
+	if _, err := f.worker.FinishReadiness(ctx, claimB, ReadinessOutcome{State: ReadinessReady}); err != nil {
+		t.Fatal(err)
 	}
 	f.request(a)
-	if state, _, _ := f.record(b); state != ReadinessSuperseded {
-		t.Fatal("B not superseded", state)
-	}
 	claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
 	if err != nil || !found || claim.BaseRevision != a {
 		t.Fatal("the current revision A was not claimed", claim, found, err)
@@ -718,9 +719,47 @@ func TestReadinessRecheckOfAnOldRevisionDoesNotStarveTheCurrentOne(t *testing.T)
 	}
 }
 
-// Both re-check paths keep the revision's last result as its prior result,
-// which the gate holds under while it is checked again.
-func TestReadinessRechecksKeepThePriorResult(t *testing.T) {
+// A running attempt of the current revision never yields to an operator
+// re-check of an earlier revision (fourth audit, L1): the re-check is
+// superseded by the intake's next request instead.
+func TestReadinessRecheckOfAnOldRevisionNeverPreemptsTheRunningCurrentOne(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	x, b := readinessBase('d'), readinessBase('e')
+	f.request(x)
+	cx, _, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.worker.FinishReadiness(ctx, cx, ReadinessOutcome{State: ReadinessReady}); err != nil {
+		t.Fatal(err)
+	}
+	f.request(b)
+	claimB, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || claimB.BaseRevision != b {
+		t.Fatal(claimB, found, err)
+	}
+	if _, err := RecheckReadiness(ctx, f.intake, f.repository, x, "operator", "old revision"); err != nil {
+		t.Fatal(err)
+	}
+	if yielded, err := f.worker.YieldReadiness(ctx, claimB); err != nil || yielded {
+		t.Fatal("the running current revision yielded to a re-check of an earlier one", yielded, err)
+	}
+	f.request(b)
+	if state, _, _ := f.record(x); state != ReadinessSuperseded {
+		t.Fatal("the old re-check was not superseded", state)
+	}
+	if recorded, err := f.worker.FinishReadiness(ctx, claimB, ReadinessOutcome{State: ReadinessReady}); err != nil || recorded != ReadinessReady {
+		t.Fatal(recorded, err)
+	}
+}
+
+// The effective result is written only by a recorded result: both re-check
+// paths keep it, a supersede keeps it, and an error keeps an earlier
+// not-ready cause (fourth audit, M1) but is infrastructure otherwise. The
+// next revision's previous record is the superseded re-check, with no
+// inheritable time (fourth audit, H1).
+func TestReadinessEffectiveResultSurvivesRechecksSupersedesAndErrors(t *testing.T) {
 	f := newReadinessFixture(t)
 	ctx := context.Background()
 	base := readinessBase('f')
@@ -729,14 +768,14 @@ func TestReadinessRechecksKeepThePriorResult(t *testing.T) {
 	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete}); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.request(base); r.PriorResult != "" {
-		t.Fatal("prior result before a re-check", r.PriorResult)
+	if r := f.request(base); r.EffectiveResult != CauseCacheIncomplete {
+		t.Fatal("effective result before a re-check", r.EffectiveResult)
 	}
 	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET finished_at=clock_timestamp()-interval '31 minutes' WHERE repository=$1`, f.repository); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.request(base); r.State != ReadinessPending || r.PriorResult != CauseCacheIncomplete {
-		t.Fatal("automatic re-check", r.State, r.PriorResult)
+	if r := f.request(base); r.State != ReadinessPending || r.EffectiveResult != CauseCacheIncomplete {
+		t.Fatal("automatic re-check", r.State, r.EffectiveResult)
 	}
 	claim, _, _ = f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
 	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseBaselineRed}); err != nil {
@@ -745,7 +784,55 @@ func TestReadinessRechecksKeepThePriorResult(t *testing.T) {
 	if _, err := RecheckReadiness(ctx, f.intake, f.repository, base, "operator", "fixed"); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.request(base); r.State != ReadinessPending || r.PriorResult != CauseBaselineRed {
-		t.Fatal("operator re-check", r.State, r.PriorResult)
+	if r := f.request(base); r.State != ReadinessPending || r.EffectiveResult != CauseBaselineRed {
+		t.Fatal("operator re-check", r.State, r.EffectiveResult)
+	}
+	// Every attempt of the re-check ends in an infrastructure error.
+	for attempt := 1; attempt <= ReadinessMaxAttempts; attempt++ {
+		if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET next_attempt_at=clock_timestamp() WHERE repository=$1`, f.repository); err != nil {
+			t.Fatal(err)
+		}
+		claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+		if err != nil || !found {
+			t.Fatal(attempt, found, err)
+		}
+		if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := f.request(base); r.State != ReadinessError || r.EffectiveResult != CauseBaselineRed {
+		t.Fatal("an error after a red result", r.State, r.EffectiveResult)
+	}
+	// Re-checked again, then superseded by a new base revision before it
+	// finished: the next revision's previous record is the red one.
+	if _, err := RecheckReadiness(ctx, f.intake, f.repository, base, "operator", "again"); err != nil {
+		t.Fatal(err)
+	}
+	next := f.request(readinessBase('9'))
+	if state, _, _ := f.record(base); state != ReadinessSuperseded || next.Previous == nil || next.Previous.BaseRevision != base ||
+		next.Previous.EffectiveResult != CauseBaselineRed || next.Previous.ReadyAt != nil {
+		t.Fatal("previous across a superseded re-check", state, next.Previous)
+	}
+	// An error with no earlier not-ready result is infrastructure.
+	g := newReadinessFixture(t)
+	g.request(base)
+	for attempt := 1; attempt <= ReadinessMaxAttempts; attempt++ {
+		if _, err := g.admin.Pool.Exec(`UPDATE repository_readiness SET next_attempt_at=clock_timestamp() WHERE repository=$1`, g.repository); err != nil {
+			t.Fatal(err)
+		}
+		claim, _, err := g.worker.ClaimReadiness(ctx, g.repository, 30*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := g.request(base); r.State != ReadinessError || r.EffectiveResult != CauseInfrastructure {
+		t.Fatal("an error with no earlier result", r.State, r.EffectiveResult)
+	}
+	// The schema refuses an effective result that contradicts the state.
+	if _, err := g.admin.Pool.Exec(`UPDATE repository_readiness SET effective_result='ready' WHERE repository=$1`, g.repository); err == nil {
+		t.Fatal("an error record accepted a ready effective result")
 	}
 }

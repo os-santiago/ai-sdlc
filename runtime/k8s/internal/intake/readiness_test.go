@@ -55,10 +55,13 @@ func (f laneFixture) readinessHold(t *testing.T, issue int) (string, string, str
 	return reason, cause, base.String
 }
 
-// finish writes a worker result for base.
+// finish writes a worker result for base, with the effective result
+// store.FinishReadiness records (an error keeps an earlier not-ready cause).
 func (f laneFixture) finish(t *testing.T, base, state, cause string) {
 	t.Helper()
-	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET state=$3,cause=$4,attempts=1,started_at=clock_timestamp(),finished_at=clock_timestamp() WHERE repository=$1 AND base_revision=$2`,
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET state=$3,cause=$4,attempts=1,started_at=clock_timestamp(),finished_at=clock_timestamp(),
+ effective_result=CASE WHEN $3='error' THEN (CASE WHEN effective_result IN ('baseline-red','cache-incomplete','verification-unrunnable') THEN effective_result ELSE 'infrastructure' END)
+  WHEN $3='ready' THEN 'ready' ELSE $4 END WHERE repository=$1 AND base_revision=$2`,
 		f.poller.Config.Repository, base, state, cause); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +169,7 @@ func TestReadinessGateFailsOpenWithAWarning(t *testing.T) {
 		warning string
 	}{
 		{"unclaimed", `UPDATE repository_readiness SET requested_at=clock_timestamp()-interval '11 minutes'`, readiness.WarnUnclaimed},
-		{"error after bounded retries", `UPDATE repository_readiness SET state='error',cause='infrastructure',attempts=3,started_at=clock_timestamp(),finished_at=clock_timestamp()`, readiness.WarnError},
+		{"error after bounded retries", `UPDATE repository_readiness SET state='error',cause='infrastructure',effective_result='infrastructure',attempts=3,started_at=clock_timestamp(),finished_at=clock_timestamp()`, readiness.WarnError},
 		{"overdue", `UPDATE repository_readiness SET state='running',attempts=3,started_at=clock_timestamp(),lease_token=gen_random_uuid()::text,lease_until=clock_timestamp()+interval '5 minutes',requested_at=clock_timestamp()-interval '5 hours'`, readiness.WarnOverdue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -207,7 +210,7 @@ func TestReadinessGateDoesNotApplyWithoutTheCatalogTool(t *testing.T) {
 
 // The operator's re-check returns a definitive record to pending (no
 // attempts) and records who asked and why; the issue stays held under the
-// prior cause until the next attempt's result.
+// effective result (the prior cause) until the next attempt's result.
 func TestReadinessRecheckReturnsTheRecordToPending(t *testing.T) {
 	f := readinessSetup(t, 75)
 	base := f.lanes.main
@@ -386,18 +389,18 @@ func TestReadinessGateInheritsARecentReadyResultWhileTheHeadIsChecked(t *testing
 	if held := f.scan(t); held.Recorded != 0 || len(held.Holds) != 1 || held.Holds[0].Issue != 82 || held.Holds[0].Cause != store.CauseBaselineRed {
 		t.Fatalf("the head's own result did not gate %+v", held)
 	}
-	// The newest finished record is not ready: nothing is inherited.
+	// The most recent earlier result is not ready: nothing is inherited.
 	f.lanes.main = strings.Repeat("c", 40)
 	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
 		t.Fatalf("inherited from a not-ready record %+v", held)
 	}
 	// An error record is never inherited either.
-	f.exec(t, `UPDATE repository_readiness SET state='error',cause='infrastructure',attempts=3 WHERE base_revision=$1`, strings.Repeat("b", 40))
+	f.exec(t, `UPDATE repository_readiness SET state='error',cause='infrastructure',effective_result='infrastructure',attempts=3 WHERE base_revision=$1`, strings.Repeat("b", 40))
 	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
 		t.Fatalf("inherited from an error record %+v", held)
 	}
 	// A ready result older than the inherit window is not inherited.
-	f.exec(t, `UPDATE repository_readiness SET state='ready',cause='' WHERE base_revision=$1`, strings.Repeat("b", 40))
+	f.exec(t, `UPDATE repository_readiness SET state='ready',cause='',effective_result='ready' WHERE base_revision=$1`, strings.Repeat("b", 40))
 	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE base_revision=$2`,
 		int64((inherit+time.Minute)/time.Second), strings.Repeat("b", 40))
 	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
@@ -411,8 +414,12 @@ func TestReadinessGateInheritsARecentReadyResultWhileTheHeadIsChecked(t *testing
 
 // A re-checked base revision is never released onto an earlier revision's
 // ready result: while it is checked again, the held issue stays held under
-// its prior cause (third audit, B1). Both re-check paths: the automatic
-// cache-incomplete re-check and the operator's re-check of a red base.
+// its effective result (third audit, B1). Nor once the base moves on before
+// the re-check finished (fourth audit, H1): the re-checked revision is
+// superseded but keeps its effective result, so the new head has nothing to
+// inherit and the issue is held as checking. Both re-check paths: the
+// automatic cache-incomplete re-check and the operator's re-check of a red
+// base.
 func TestReadinessGateNeverInheritsForARecheckedBaseRevision(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -452,6 +459,40 @@ func TestReadinessGateNeverInheritsForARecheckedBaseRevision(t *testing.T) {
 			if again.Recorded != 0 || len(again.ReadinessInherited) != 0 || len(again.Holds) != 1 || again.Holds[0].Cause != tc.cause || f.readinessState(t, moved) != store.ReadinessPending {
 				t.Fatalf("released onto a base whose last result was not ready %+v", again)
 			}
+			// A fix lands before the re-check finished: the re-checked
+			// revision is superseded, and the new head inherits nothing
+			// across it.
+			fix := strings.Repeat("c", 40)
+			f.lanes.main = fix
+			f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp() WHERE base_revision=$1`, ready)
+			moved2 := f.scan(t)
+			if moved2.Recorded != 0 || len(moved2.ReadinessInherited) != 0 || len(moved2.Holds) != 1 || moved2.Holds[0].Cause != store.HoldCauseChecking ||
+				f.readinessState(t, moved) != store.ReadinessSuperseded {
+				t.Fatalf("released across a superseded re-check of a base that was not ready %+v", moved2)
+			}
 		})
+	}
+}
+
+// A re-check of a red base whose attempts all end in an infrastructure
+// error does not fail open (fourth audit, M1): the error keeps the red
+// effective result, so the issue stays held under it. An error with no
+// earlier not-ready result still fails open (TestReadinessGateFailsOpenWithAWarning).
+func TestReadinessGateHoldsWhenARecheckOfARedBaseEndsInError(t *testing.T) {
+	f := readinessSetup(t, 87)
+	base := f.lanes.main
+	f.scan(t)
+	f.finish(t, base, store.ReadinessNotReady, store.CauseBaselineRed)
+	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.CauseBaselineRed {
+		t.Fatalf("%+v", held)
+	}
+	if _, err := f.poller.RecheckReadiness(context.Background(), base, "operator", "fix merged"); err != nil {
+		t.Fatal(err)
+	}
+	f.finish(t, base, store.ReadinessError, store.CauseInfrastructure)
+	f.exec(t, `UPDATE repository_readiness SET attempts=3 WHERE base_revision=$1`, base)
+	held := f.scan(t)
+	if held.Recorded != 0 || len(held.ReadinessWarnings) != 0 || len(held.Holds) != 1 || held.Holds[0].Cause != store.CauseBaselineRed {
+		t.Fatalf("a re-check of a red base that ended in error failed open %+v", held)
 	}
 }
