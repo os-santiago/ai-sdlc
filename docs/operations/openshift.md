@@ -2209,8 +2209,10 @@ oauthproxy.go:688: error redeeming code (...): Post "https://oauth-openshift.app
 The user saw **504 Gateway Time-out** after logging in (#1315).
 
 Find the in-cluster addresses with a one-shot pod. Run it as a cluster
-administrator in a namespace where you may create pods, such as
-`ai-sdlc-netcheck`, which up prepares for its installer service account:
+administrator, against the cluster up installs (add the configuration's
+`--kubeconfig FILE --context NAME` to each `oc` command, as up's remedy
+does), in a namespace where you may create pods, such as `ai-sdlc-netcheck`,
+which up prepares for its installer service account:
 
 ```bash
 host=$(oc get --raw /.well-known/oauth-authorization-server \
@@ -2250,7 +2252,8 @@ compares the printed addresses with `oauthCIDRs` and reports the result under
   `oauthCIDRs`. The warning names each address to add (`"198.51.100.101/32"`).
 - `console-oauth-cidr-unchecked`: the check could not run, for example
   because the metadata was unreadable, the name has no IPv4 address in the
-  cluster, or the pod did not finish within 120 s. The remedy is the manual
+  cluster, it has more than 16 (every address is compared, never a partial
+  list), or the pod did not finish within 120 s. The remedy is the manual
   command above.
 
 Both are warnings: up continues, and the installer renders exactly the

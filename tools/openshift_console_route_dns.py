@@ -38,6 +38,7 @@ import ipaddress
 import json
 import re
 import secrets
+import shlex
 import subprocess
 from urllib.parse import urlsplit
 
@@ -55,6 +56,8 @@ RUN_LABEL = 'ai-sdlc.io/oauth-resolve'
 # and getent's answer.
 RESOLVE_SECONDS = 120
 POLL_SECONDS = 2
+# More in-cluster addresses than this is not a split-horizon VIP: the check
+# reports it as unchecked instead of comparing a partial list.
 MAX_ADDRESSES = 16
 _HOST = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
 
@@ -96,7 +99,7 @@ def resolver_pod(namespace, name, run_id, host, image, seconds):
 
 def parse_addresses(text):
     """The distinct IPv4 addresses of `getent ahostsv4` output (first column
-    of each line), sorted; anything else is ignored."""
+    of each line), sorted, all of them; anything else is ignored."""
     found = set()
     for line in (text or '').splitlines():
         fields = line.split()
@@ -106,7 +109,7 @@ def parse_addresses(text):
             found.add(ipaddress.IPv4Address(fields[0]))
         except ValueError:
             continue
-    return [str(address) for address in sorted(found)][:MAX_ADDRESSES]
+    return [str(address) for address in sorted(found)]
 
 
 @contextlib.contextmanager
@@ -167,10 +170,16 @@ def covered(address, networks):
     return any(ip in ipaddress.IPv4Network(network, strict=False) for network in networks)
 
 
-def manual_check(host):
-    return ('resolve it from a pod, for example: oc run oauth-resolve -n ai-sdlc-netcheck --rm -i --restart=Never '
+def manual_check(host, kubeconfig=None, context=None):
+    """The manual command, against the same cluster up checked: the path of
+    the kubeconfig and the context name, shell-quoted (never the file's
+    content)."""
+    target = ''.join(' --' + flag + '=' + shlex.quote(str(value))
+                     for flag, value in (('kubeconfig', kubeconfig), ('context', context)) if value)
+    return ('resolve it from a pod, for example: oc' + target + ' run oauth-resolve -n ai-sdlc-netcheck --rm -i '
+            '--restart=Never '
             '--annotations=' + bridge_egress.REQUIRED_SCC_ANNOTATION + '=' + bridge_egress.REQUIRED_SCC
-            + ' --image=' + bridge_egress.PROBE_IMAGE + ' -- getent ahostsv4 ' + (host or 'OAUTH_HOST')
+            + ' --image=' + bridge_egress.PROBE_IMAGE + ' -- getent ahostsv4 ' + shlex.quote(host or 'OAUTH_HOST')
             + ', and add each address to console.route.oauthCIDRs (' + DOCS + ')')
 
 
@@ -190,12 +199,18 @@ def check(cluster, config, cluster_uid, prepared, seconds=RESOLVE_SECONDS):
                 addresses = resolve(cluster, namespace, host, seconds=seconds)
         if not addresses:
             raise ValueError('getent printed no IPv4 address for ' + host)
+        if len(addresses) > MAX_ADDRESSES:
+            # Every address must be compared: a partial list could declare
+            # coverage while a dropped address is outside the networks.
+            raise ValueError('%s resolves to %d IPv4 addresses inside the cluster, more than the %d this check '
+                             'compares' % (host, len(addresses), MAX_ADDRESSES))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return {'checked': False, **({'host': host} if host else {}), 'warning': UNCHECKED,
                 'detail': 'cannot resolve the OAuth host from inside the cluster: '
                           + install_model_probe.sanitize(str(error), limit=400),
                 'remedy': 'console logins time out (504) when console.route.oauthCIDRs misses the address the OAuth '
-                          'host resolves to inside the cluster; ' + manual_check(host)}
+                          'host resolves to inside the cluster; '
+                          + manual_check(host, cluster.config.get('kubeconfig'), cluster.config.get('context'))}
     report = {'checked': True, 'host': host, 'resolvedInCluster': addresses}
     uncovered = [address for address in addresses if not covered(address, networks)]
     if uncovered:

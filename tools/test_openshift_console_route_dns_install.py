@@ -264,6 +264,28 @@ class UncheckedTests(Base):
         self.assert_unchecked(kube, 'did not finish within %d s' % oauth.RESOLVE_SECONDS)
         self.assertLessEqual(kube.now, oauth.RESOLVE_SECONDS + oauth.POLL_SECONDS)
 
+    def test_more_addresses_than_the_cap_are_unchecked_never_a_partial_coverage(self):
+        # The dropped tail would be outside the networks: a truncated list
+        # would have declared coverage.
+        covered_head = ''.join('203.0.113.%d STREAM\n' % n for n in range(1, oauth.MAX_ADDRESSES + 1))
+        report = self.assert_unchecked(FakeKube(output=covered_head + '198.51.100.250 STREAM\n'),
+                                       'resolves to %d IPv4 addresses inside the cluster, more than the %d'
+                                       % (oauth.MAX_ADDRESSES + 1, oauth.MAX_ADDRESSES))
+        self.assertNotIn('resolvedInCluster', report)
+        report, _ = self.run_check(FakeKube(output=covered_head), cidrs=('203.0.113.0/24',))
+        self.assertTrue(report['checked'])
+        self.assertEqual(len(report['resolvedInCluster']), oauth.MAX_ADDRESSES)
+        self.assertNotIn('warning', report)
+
+    def test_the_manual_command_targets_the_checked_cluster_by_path_and_context(self):
+        report = self.assert_unchecked(FakeKube(phase='Failed'), 'found no IPv4 address')
+        self.assertIn('oc --kubeconfig=kubeconfig --context=admin run oauth-resolve', report['remedy'])
+        command = oauth.manual_check(HOST, '/home/op/my configs/k.yaml', "ctx'1")
+        self.assertIn("oc --kubeconfig='/home/op/my configs/k.yaml' --context='ctx'\"'\"'1' run", command)
+        self.assertIn('getent ahostsv4 ' + HOST, command)
+        self.assertIn('getent ahostsv4 OAUTH_HOST', oauth.manual_check(None))
+        self.assertNotIn('--kubeconfig', oauth.manual_check(None))
+
     def test_empty_or_unreadable_output(self):
         self.assert_unchecked(FakeKube(output='getent: nothing\n'), 'printed no IPv4 address')
         self.assert_unchecked(FakeKube(logs_error=True), 'cannot read the resolver pod log')
@@ -284,7 +306,7 @@ class ParseTests(unittest.TestCase):
                                                '10.0.0.2 RAW\n999.1.1.1 STREAM\n'), ['10.0.0.2', '10.0.0.10'])
         self.assertEqual(oauth.parse_addresses(None), [])
         many = ''.join('10.0.1.%d STREAM\n' % n for n in range(40))
-        self.assertEqual(len(oauth.parse_addresses(many)), oauth.MAX_ADDRESSES)
+        self.assertEqual(len(oauth.parse_addresses(many)), 40, 'every address is kept for the comparison')
 
 
 if __name__ == '__main__':
