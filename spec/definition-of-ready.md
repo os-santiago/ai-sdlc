@@ -132,18 +132,21 @@ RD1  1-8 criteria. Zero: R2/R3 (acceptance-criteria-missing). Above
      triggers.acceptance_criteria.max when set: too-many-criteria (refused).
      Above 8 with no max set: criteria-count-high (advisory), so the opt-in
      ceiling is never imposed by a release.
-RD2  No criterion is in the vague class: vague phrasing ("works correctly",
-     "is fixed", "faster", "better", "smoother", "improved", "intuitive",
-     "user-friendly", "happier", "cleaner", and Spanish and Portuguese
-     equivalents such as "funciona correctamente", "más rápido", "mejor",
-     "melhorado"; "is fixed"/"is resolved" only at the end of the criterion)
-     AND nothing concrete (no digit, code span, quoted literal, HTTP method,
-     endpoint or file path) AND no observable anchor (an observable verb such
-     as appear, show, return, reject, sort, filter, save, or a UI or data noun
-     such as button, message, field, page, list, form, URL, error, and their
-     Spanish and Portuguese equivalents). A trailing purpose clause ("for
-     better relevance", "to make searching easier", "para una mejor
-     búsqueda") is ignored. Every criterion vague:
+RD2  No criterion is in the vague class: the vague phrase is the whole
+     predicate and nothing concrete is named. Vague means the criterion is
+     only a vague phrase ("Faster", "Funciona correctamente", "It works
+     correctly"), or a subject of at most four words, a linking verb ("is",
+     "are", "loads", "feels", "es", "está", "se") and a vague phrase with
+     nothing after it ("The page loads faster.", "Error handling is
+     improved.", "La pantalla es más rápida"). Vague phrases are such as
+     "works correctly", "is fixed", "faster", "better", "smoother",
+     "improved", "intuitive", "robust", "user-friendly", and their Spanish
+     and Portuguese equivalents. Concrete is a digit, code span, quoted
+     literal, HTTP method, endpoint or file path. Anything said after the
+     vague phrase ("is robust against a dropped connection and retries
+     once", "is enhanced with the actor and timestamp") or a predicate that
+     is not vague ("removes expired sessions") takes the criterion out of
+     the class. Every judged criterion vague:
      criteria-not-observable (refused, needs-clarification). Some vague:
      criterion-not-observable (advisory). Anything else is admitted: the
      rule is inverted on purpose, because a false refusal costs more than a
@@ -162,9 +165,13 @@ RD4  No criteria in tension: two criteria that are identical once numbers
      thresholds ("longer than", "over", "<") are not outcomes, and neither is a
      bound followed by an outcome ("at least 8 characters is accepted"): two
      criteria with different input thresholds and the same outcome are
-     redundant. Nested bullets are read with their parents' text ("For
-     villains: ..."), and a parent ending with ":" that only introduces its
-     children is not judged on its own (RD2 included). Otherwise:
+     redundant. Criteria are read in context: a nested bullet with its
+     parents' text ("For villains: ..."), and a bullet after a line that is
+     not a bullet ("For heroes:", "**As an admin**") with that line, as if
+     it were a parent at the outermost level. Such a label line, a bold-only
+     bullet, and a parent ending with ":" that only introduces its children
+     are never judged on their own (RD2 included); RD2 reads each judged
+     criterion without its context. Otherwise:
      criteria-contradictory (refused, needs-clarification). The pairwise
      check is skipped above 32 criteria and stops after 5 pairs, so its cost
      is bounded whatever the body holds.

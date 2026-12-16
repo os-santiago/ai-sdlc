@@ -11,16 +11,22 @@ That also makes Python's IGNORECASE ASCII-only, while Go's (?i) folds Unicode
 pattern runs, so both agree.
 
     refusals(criteria) -> ['criteria-not-observable', 'criteria-contradictory'] (a subset)
+    section_items(text under the acceptance criteria heading) -> criteria for refusals
 
-criteria are strings, or (indent, text) pairs for nested bullets: a child is
-read with its ancestors' text, and a parent that ends with ":" and has
-children only introduces them (readiness.go criteriaInContext).
+criteria are strings, or (indent, text) pairs for nested bullets, or the
+(indent, text, kind) triples section_items returns (readiness.go
+criteriaInContext): a child is read with its ancestors' text; a line that is
+not a bullet ("For heroes:") and a bold-only bullet ("**As an admin**") are
+labels at indent -1 that give context and are never judged; a parent that
+ends with ":" and has children only introduces them. The vague rule reads
+each criterion alone; the contradiction rule reads it in context.
 """
 from pathlib import Path
 import re
 
 READINESS = Path(__file__).resolve().parents[1] / \
     'runtime/k8s/components/admission-controller/internal/admission/readiness.go'
+REVIEWABILITY = READINESS.parent / 'reviewability.go'
 
 
 def go_regex(name, path=READINESS):
@@ -38,9 +44,9 @@ def go_constant(name, path=READINESS):
     return int(match.group(1))
 
 
-VAGUE = go_regex('vaguePhrase')
-ANCHOR = go_regex('observableAnchor')
-PURPOSE = go_regex('purposeClause')
+VAGUE = go_regex('vagueCriterion')
+EMPHASIS = go_regex('emphasisLine')
+BULLET = go_regex('criterionBullet', REVIEWABILITY)
 STATUS_LEAD = go_regex('statusLead')
 OUTCOME_AFTER = go_regex('outcomeAfter')
 CONCRETE = go_regex('concreteEvidence')
@@ -53,9 +59,8 @@ MAX_PAIRS = go_constant('maxContradictionPairs')
 
 
 def vague(criterion):
-    if CONCRETE.search(criterion) or ANCHOR.search(criterion.lower()):
-        return False
-    return VAGUE.search(PURPOSE.sub('', criterion.lower())) is not None
+    """The whole criterion is a vague predicate and names nothing concrete."""
+    return not CONCRETE.search(criterion) and VAGUE.search(criterion.lower()) is not None
 
 
 def normalize(criterion):
@@ -112,17 +117,49 @@ def indentation(line):
     return width
 
 
+def section_items(section):
+    """(indent, text, kind) for each non-blank line under the acceptance
+    criteria heading; kind is 'criterion', 'emphasis' (a bold-only bullet:
+    a criterion to admission, but a label here) or 'label' (not a bullet)."""
+    items = []
+    for line in section.split('\n'):
+        line = line.rstrip('\r')
+        if not line.strip():
+            continue
+        match = BULLET.match(line)
+        if match and EMPHASIS.match(line):
+            items.append((-1, line.strip().strip('*_ \t'), 'emphasis'))
+        elif match:
+            items.append((indentation(line), match.group(2), 'criterion'))
+        else:
+            items.append((-1, line.strip(), 'label'))
+    return items
+
+
+def _entries(criteria):
+    for c in criteria:
+        if isinstance(c, str):
+            yield 0, c, 'criterion'
+        elif len(c) == 2:
+            yield c[0], c[1], 'criterion'
+        else:
+            yield c
+
+
 def in_context(criteria):
-    """[(text in context, judged)] for strings or (indent, text) pairs."""
-    entries = [(0, c) if isinstance(c, str) else c for c in criteria]
-    if len(entries) > MAX_PAIRWISE:
-        return [(text, True) for _, text in entries]
+    """[(own text, text in context, judged)] for each criterion."""
+    entries = list(_entries(criteria))
+    if sum(1 for e in entries if e[2] != 'label') > MAX_PAIRWISE:
+        return [(text, text, True) for _, text, kind in entries if kind != 'label']
     out, stack = [], []
-    for i, (indent, text) in enumerate(entries):
+    for i, (indent, text, kind) in enumerate(entries):
         while stack and stack[-1][0] >= indent:
             stack.pop()
-        children = i + 1 < len(entries) and entries[i + 1][0] > indent
-        out.append((' '.join([t for _, t in stack] + [text]), not (children and text.strip().endswith(':'))))
+        if kind != 'label':
+            following = next((e for e in entries[i + 1:] if e[2] != 'label'), None)
+            children = following is not None and following[0] > indent
+            judged = kind == 'criterion' and not (children and text.strip().endswith(':'))
+            out.append((text, ' '.join([t for _, t in stack] + [text]), judged))
         stack.append((indent, text))
     return out
 
@@ -130,13 +167,13 @@ def in_context(criteria):
 def refusals(criteria):
     """The readiness codes that refuse these criteria (none for no criteria:
     acceptance-criteria-missing covers that)."""
-    if not criteria:
-        return []
     contextual = in_context(criteria)
-    judged = [text for text, keep in contextual if keep]
+    if not contextual:
+        return []
+    judged = [(own, text) for own, text, keep in contextual if keep]
     codes = []
-    if judged and all(vague(c) for c in judged):
+    if judged and all(vague(own) for own, _ in judged):
         codes.append('criteria-not-observable')
-    if len(criteria) <= MAX_PAIRWISE and contradictions(judged):
+    if len(contextual) <= MAX_PAIRWISE and contradictions([text for _, text in judged]):
         codes.append('criteria-contradictory')
     return codes

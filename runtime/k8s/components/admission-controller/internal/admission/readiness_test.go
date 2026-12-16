@@ -215,6 +215,16 @@ func TestNestedCriteriaKeepTheirCondition(t *testing.T) {
 	if got := criteriaInContext(issue); len(got) != 2 || got[0].judged || got[1].text != "When it works correctly: Heroes are sorted by name." {
 		t.Fatalf("%#v", got)
 	}
+	// A label line is an ancestor at indent -1; an emphasis-only line (read
+	// as a "*" bullet) is a label, never judged; the vague rule reads each
+	// criterion alone.
+	body = "## Acceptance criteria\n\n**As an admin**\n- Faster\n\nFor heroes:\n- Heroes are sorted by name.\n"
+	issue = Issue{Title: "fix(x): y", Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	got := criteriaInContext(issue)
+	if len(got) != 3 || got[0].judged || got[1].text != "As an admin Faster" || got[1].own != "Faster" || !got[1].judged ||
+		got[2].text != "For heroes: Heroes are sorted by name." {
+		t.Fatalf("%#v", got)
+	}
 }
 
 // Audit B1: an author controls the criteria count (a 128 KiB body holds

@@ -233,6 +233,13 @@ class FirstIssueTests(unittest.TestCase):
         # Nested conditions are kept (#1345 re-audit).
         sample.check_body(long + '\n## Acceptance criteria\n\n- For villains:\n  - `GET /api/item/{id}` returns `404`\n'
                           '- For heroes:\n  - `GET /api/item/{id}` returns `200`\n')
+        # So are label lines, plain or bold (#1345 third audit).
+        sample.check_body(long + '\n## Acceptance criteria\n\n**As an anonymous user**\n- `DELETE /api/heroes/{id}` returns `401`\n'
+                          '\n**As an admin**\n- `DELETE /api/heroes/{id}` returns `204`\n')
+        sample.check_body(long + '\n## Acceptance criteria\n\nFor villains:\n- `GET /api/item/{id}` returns `404`\n'
+                          '\nFor heroes:\n- `GET /api/item/{id}` returns `200`\n')
+        with self.assertRaisesRegex(ValueError, 'no list under it'):
+            sample.check_body(long + '\n## Acceptance criteria\n\nSee the design document for the details.\n')
 
     def test_own_body_is_checked_before_anything_is_filed(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -71,15 +71,14 @@ def criteria(body):
 
 
 def nested_criteria(body):
-    """The criteria as (indent, text), for the readiness context rule."""
+    """The criteria section as admission_readiness.section_items, for the readiness context rule."""
     found = CANONICAL.search(body)
     if not found:
         return []
     rest = body[found.end():]
     end = NEXT_HEADING.search(rest)
     section = rest[:end.start()] if end else rest
-    return [(admission_readiness.indentation(line), m.group(1).strip()) for line, m in
-            ((line, BULLET.match(line)) for line in section.split('\n')) if m and m.group(1).strip()]
+    return admission_readiness.section_items(section)
 
 
 def admission(title, body):

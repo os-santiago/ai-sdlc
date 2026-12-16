@@ -27,7 +27,12 @@
   "Los resultados exactos aparecen primero para una mejor búsqueda",
   "El botón de guardar queda visible para que sea más fácil guardar",
   "Exact name matches appear before partial matches for better relevance",
-  "The search box is focused when the page loads to make searching easier"
+  "The search box is focused when the page loads to make searching easier",
+  "The cleaner job removes expired sessions",
+  "The client is robust against a dropped connection and retries once",
+  "Audit logging is enhanced with the actor and timestamp",
+  "Contrast improves to meet WCAG AA on the hero card",
+  "Hero images are cached so repeat visits are faster"
  ],
  "vague": [
   "The thing is fixed.",
@@ -43,7 +48,10 @@
   "Faster",
   "Funciona correctamente",
   "LA PANTALLA ES MÁS RÁPIDA",
-  "The bug is fixed"
+  "The bug is fixed",
+  "The page loads faster.",
+  "Error handling is improved.",
+  "The form is more intuitive."
  ],
  "contradictory": [
   [
@@ -177,6 +185,18 @@
   {
    "contradictory": true,
    "body": "## Acceptance criteria\n\n- For villains:\n  - `GET /api/item/{id}` returns `404`\n  - `GET /api/item/{id}` returns `410`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n**As an anonymous user**\n- `DELETE /api/heroes/{id}` returns `401`\n\n**As an admin**\n- `DELETE /api/heroes/{id}` returns `204`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\nFor villains:\n- `GET /api/item/{id}` returns `404`\n\nFor heroes:\n- `GET /api/item/{id}` returns `200`\n"
+  },
+  {
+   "contradictory": true,
+   "body": "## Acceptance criteria\n\nFor villains:\n- `GET /api/item/{id}` returns `404`\n- `GET /api/item/{id}` returns `410`\n"
   }
  ]
 }

@@ -48,27 +48,22 @@ const (
 )
 
 // The regular expressions below that tools/admission_readiness.py reads
-// (vaguePhrase, observableAnchor, purposeClause, concreteEvidence, keepCase,
-// numberToken, statusLead, outcomeAfter, outcomeLead, spaceRun) and the two
-// constants above must
+// (vagueCriterion, concreteEvidence, emphasisLine, keepCase, numberToken,
+// statusLead, outcomeAfter, outcomeLead, spaceRun) and the two constants
+// above must
 // stay single raw-string declarations valid in both Go RE2 and Python re
 // with re.ASCII; \x60 is a backtick.
 
-// vaguePhrase is the vague class: phrasing no test can falsify ("works
-// correctly", "is fixed", "faster", "better", "more intuitive"), in English,
-// Spanish and Portuguese.
-var vaguePhrase = regexp.MustCompile(`(?i)\b(works?|working|functions?)\s+(correctly|properly|fine|well|as (expected|intended|designed))\b|\bshould (just )?work\b|\b(is|are|gets?|got|was|were|be) (now )?(fixed|resolved|solved)[\s.!;:]*$|\b(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier)\b|\bimprov(ed|es|ement)\b|\b(intuitive|seamless|seamlessly|robust|user[- ]friendly|polished|optimi[sz]ed|enhanced)\b|\bas appropriate\b|\blooks? (good|fine|nice|great)\b|\bfunciona(r)? (correctamente|bien|como se espera|corretamente|bem|como esperado)\b|\b(m[aá]s|mais) (r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?)\b|\b(mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|intuitiv[oa]s?|amigable|amig[aá]vel)\b|\b(est[aá]|queda|fica) (arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])[\s.!;:]*$`)
-
-// observableAnchor is an observable verb or a UI or data noun. A criterion
-// with one states something a test can check even when it also uses a word
-// such as "improved" or "easier" ("The validation message is improved: it
-// names the field"), so it is never vague.
-var observableAnchor = regexp.MustCompile(`(?i)\b(appears?|appearing|shows?|shown|showing|displays?|displayed|names?|named|returns?|returned|responds?|rejects?|rejected|accepts?|accepted|moves?|focus(es|ed)?|sorts?|sorted|orders?|ordered|filters?|filtered|visible|contains?|includes?|redirects?|redirected|saves?|saved|deletes?|deleted|lists?|listed|buttons?|messages?|fields?|pages?|forms?|query|queries|urls?|errors?|stack traces?|aparecen?|muestran?|devuelven?|rechazan?|aceptan?|ordenan?|filtran?|visibles?|contienen?|incluyen?|guardan?|eliminan?|bot[oó]n|botones|mensajes?|campos?|p[aá]ginas?|listas?|formularios?|consultas?|errores|aparecem?|mostram?|retornam?|rejeitam?|aceitam?|filtram?|inclui|salvam?|exclui|bot[aã]o|mensagem|formul[aá]rio)\b`)
-
-// purposeClause starts a trailing purpose ("for better relevance", "to make
-// searching easier", "para una mejor búsqueda"): it explains why, so its
-// words never make a criterion vague. It is cut before vaguePhrase runs.
-var purposeClause = regexp.MustCompile(`(?i)(\bfor (a |an |the )?(better|easier|faster|smoother|nicer|cleaner|simpler|improved)\b|\bto make\b|\bmaking\b|\bso (that )?(it|they|this) (is|are|becomes?) (easier|faster|better|simpler)\b|\bpara (una? |el |la )?mejor\b|\bpara que (sea|resulte|quede)\b|\bpara (hacer|facilitar)\b|\bpara (uma? |o |a )?melhor\b|\bpara que (seja|fique)\b).*$`)
+// vagueCriterion is the vague class, as a whole-criterion shape: the vague
+// phrase IS the predicate. Either the criterion is only a vague phrase
+// ("Faster", "Funciona correctamente", "It works correctly") or it is a short
+// subject of at most four words, an optional copula or verb, and vague
+// phrases joined by "and"/"or" ("The page loads faster.", "Error handling is
+// improved.", "La pantalla es más rápida y mejor"). A vague word anywhere
+// else ("Hero images are cached so repeat visits are faster", "The cleaner
+// job removes expired sessions") never makes a criterion vague: a sentence
+// that says more than that states something to check.
+var vagueCriterion = regexp.MustCompile(`(?i)^\s*(\S+\s+){0,4}((is|are|was|were|gets?|got|becomes?|feels?|looks?|seems?|loads?|runs?|should be|se|es|est[aá]|son|est[aá]n|queda|fica|é|s[aã]o|ser|be)\s+)?((much |a lot |way |far )?(more |m[aá]s |mais )?(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|intuitive|robust|seamless|user[- ]friendly|polished|optimi[sz]ed|enhanced|improved|reliable|stable|r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?|estables?|robust[oa]s?|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|amigable|amig[aá]vel)|(works?|working|functions?|funciona(r)?) (correctly|properly|fine|well|as (expected|intended|designed)|correctamente|bien|como se espera|corretamente|bem|como esperado)|should (just )?work|(now )?(fixed|resolved|solved|arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])|good|fine|nice|great)((\s*,\s*|\s+(and|or|y|e|o)\s+)((much |a lot |way |far )?(more |m[aá]s |mais )?(faster|quicker|better|smoother|nicer|cleaner|easier|simpler|happier|intuitive|robust|seamless|user[- ]friendly|polished|optimi[sz]ed|enhanced|improved|reliable|stable|r[aá]pid[oa]s?|limpi?[oa]s?|f[aá]cil(es)?|intuitiv[oa]s?|estables?|robust[oa]s?|mejor(es)?|mejorad[oa]s?|melhor(es)?|melhorad[oa]s?|amigable|amig[aá]vel)|(works?|working|functions?|funciona(r)?) (correctly|properly|fine|well|as (expected|intended|designed)|correctamente|bien|como se espera|corretamente|bem|como esperado)|should (just )?work|(now )?(fixed|resolved|solved|arreglad[oa]|corregid[oa]|resuelt[oa]|corrigid[oa]|resolvid[oa])|good|fine|nice|great))*(\s+(with it|for (the )?users?|to use|overall|than before|than today|now|as appropriate|in general|en general))?[\s.!]*$`)
 
 // concreteEvidence names something concrete: a code span, a quoted literal,
 // a digit, an HTTP method, an endpoint, directory or file path. A criterion
@@ -140,7 +135,7 @@ func ReadinessFindings(issue Issue, policy Policy) []ReadinessFinding {
 				continue
 			}
 			judged++
-			if vague(c.text) {
+			if vague(c.own) {
 				vagueOnes = append(vagueOnes, i+1)
 			}
 		}
@@ -171,10 +166,7 @@ func ReadinessFindings(issue Issue, policy Policy) []ReadinessFinding {
 // vague reports whether a criterion is in the vague class: vague phrasing
 // and nothing concrete.
 func vague(criterion string) bool {
-	if concreteEvidence.MatchString(criterion) || observableAnchor.MatchString(criterion) {
-		return false
-	}
-	return vaguePhrase.MatchString(purposeClause.ReplaceAllString(criterion, ""))
+	return !concreteEvidence.MatchString(criterion) && vagueCriterion.MatchString(criterion)
 }
 
 // namesModule reports whether the issue names where the change lives.
@@ -202,59 +194,95 @@ func formModuleAnswered(body string) bool {
 	return false
 }
 
-// contextualCriterion is a criterion read with the bullets it is nested
-// under. A parent bullet that ends with ":" and has children ("For heroes:")
-// only introduces them: it is not judged on its own.
+// contextualCriterion is a criterion read with the lines it is nested
+// under. own is the criterion alone (judged by the vague rule); text adds its
+// ancestors' text (compared by the contradiction rule). A criterion that
+// only introduces others is not judged: a parent bullet ending with ":"
+// that has children, or an emphasis-only line ("**As an admin**", which the
+// bullet grammar reads as a "*" bullet).
 type contextualCriterion struct {
-	text   string
-	judged bool
+	own, text string
+	judged    bool
 }
 
+// emphasisLine is a line that is only bold or italic text, optionally
+// followed by ":" ("**As an admin**"): a label, never a criterion.
+var emphasisLine = regexp.MustCompile(`^[ \t]*(\*{1,2}|_{1,2})[^*_\s][^*_]*(\*{1,2}|_{1,2})[ \t]*:?[ \t]*$`)
+
 // criteriaInContext gives each criterion its ancestors' text as context
-// ("For villains: `GET /x` returns `404`"). normalizedevent flattens nested
-// bullets and drops the parents' role, so the bullets are matched again, in
-// order, under the selected heading. When they cannot all be matched (the
-// criteria did not come from this body) each criterion stands alone.
+// ("For villains: `GET /x` returns `404`"). Ancestors are the bullets it is
+// nested under and the nearest preceding label in the section: a non-blank
+// line that is not a bullet ("For heroes:", "As an admin") or an
+// emphasis-only line, at indent -1, so it starts a new group.
+// normalizedevent flattens bullets and drops these roles, so the bullets
+// are matched again, in order, under the selected heading. When they cannot
+// all be matched (the criteria did not come from this body) each criterion
+// stands alone.
 func criteriaInContext(issue Issue) []contextualCriterion {
 	criteria := issue.AcceptanceCriteria
 	flat := make([]contextualCriterion, len(criteria))
 	for i, c := range criteria {
-		flat[i] = contextualCriterion{text: c, judged: true}
+		flat[i] = contextualCriterion{own: c, text: c, judged: true}
 	}
 	selected := normalizedevent.FindAcceptance(issue.Body)
 	if selected.Line < 0 || len(criteria) > maxPairwiseCriteria {
 		return flat
 	}
-	indents := make([]int, 0, len(criteria))
-	for _, line := range strings.Split(issue.Body, "\n")[selected.Line+1:] {
-		if len(indents) == len(criteria) {
+	type entry struct {
+		indent, criterion int // criterion -1: a label line
+		text              string
+		label             bool
+	}
+	var entries []entry
+	matched := 0
+	for _, raw := range strings.Split(issue.Body, "\n")[selected.Line+1:] {
+		if matched == len(criteria) {
 			break
 		}
-		if criterion, _, ok := criterionLine(strings.TrimRight(line, "\r")); ok && criterion == criteria[len(indents)] {
-			indents = append(indents, indentation(line))
+		line := strings.TrimRight(raw, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || heading.MatchString(line) {
+			continue
+		}
+		criterion, _, ok := criterionLine(line)
+		switch {
+		case ok && criterion == criteria[matched] && emphasisLine.MatchString(line):
+			entries = append(entries, entry{indent: -1, criterion: matched, text: strings.Trim(trimmed, "*_ \t"), label: true})
+			matched++
+		case ok && criterion == criteria[matched]:
+			entries = append(entries, entry{indent: indentation(line), criterion: matched, text: criterion})
+			matched++
+		case ok:
+			// A bullet the extraction skipped (for example in a fence).
+		default:
+			entries = append(entries, entry{indent: -1, criterion: -1, text: trimmed, label: true})
 		}
 	}
-	if len(indents) != len(criteria) {
+	if matched != len(criteria) {
 		return flat
 	}
 	out := make([]contextualCriterion, len(criteria))
-	type ancestor struct {
-		indent int
-		text   string
-	}
-	var stack []ancestor
-	for i, c := range criteria {
-		for len(stack) > 0 && stack[len(stack)-1].indent >= indents[i] {
+	var stack []entry
+	for i, e := range entries {
+		for len(stack) > 0 && stack[len(stack)-1].indent >= e.indent {
 			stack = stack[:len(stack)-1]
 		}
-		parts := make([]string, 0, len(stack)+1)
-		for _, a := range stack {
-			parts = append(parts, a.text)
+		if e.criterion >= 0 {
+			parts := make([]string, 0, len(stack)+1)
+			for _, a := range stack {
+				parts = append(parts, a.text)
+			}
+			hasChildren := false
+			for _, next := range entries[i+1:] {
+				if next.criterion >= 0 {
+					hasChildren = next.indent > e.indent
+					break
+				}
+			}
+			out[e.criterion] = contextualCriterion{own: criteria[e.criterion], text: strings.Join(append(parts, e.text), " "),
+				judged: !e.label && !(hasChildren && strings.HasSuffix(strings.TrimSpace(e.text), ":"))}
 		}
-		hasChildren := i+1 < len(criteria) && indents[i+1] > indents[i]
-		out[i] = contextualCriterion{text: strings.Join(append(parts, c), " "),
-			judged: !(hasChildren && strings.HasSuffix(strings.TrimSpace(c), ":"))}
-		stack = append(stack, ancestor{indents[i], c})
+		stack = append(stack, e)
 	}
 	return out
 }
