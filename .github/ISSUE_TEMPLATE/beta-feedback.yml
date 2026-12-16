@@ -1,6 +1,7 @@
 name: Beta feedback (v0.2.0-beta.1)
 description: Report how one issue went through the beta flow, delivered or not, and what was confusing.
 title: "[beta feedback] "
+labels: ["beta"]
 body:
   - type: markdown
     attributes:
@@ -14,7 +15,10 @@ body:
 
         **Never paste** tokens, passwords, kubeconfigs, model credential files,
         operator credential files, Secret data, private keys, private endpoint
-        URLs or code from a private repository. Report vulnerabilities
+        URLs, cluster API server URLs, Route hosts, apps domains, cluster UIDs
+        or code from a private repository. Remove `productionUrl`,
+        `consoleRoutes`, `production.routes` and `clusterUID` from any JSON you
+        attach. Report vulnerabilities
         privately as described in
         [SECURITY.md](https://github.com/os-santiago/ai-sdlc/blob/main/SECURITY.md).
 
@@ -115,8 +119,8 @@ body:
       description: |
         The stage and diagnostic of the row (for example `verify · refused-candidate-failed`), the
         Factory view's category and cause, the admission decision and its reason codes, and how many
-        attempts and repairs ran. The `/api/factory?lane=...` JSON is welcome; it holds no issue text,
-        but it names the repository.
+        attempts and repairs ran. The `/api/factory?lane=...` JSON is welcome after you remove
+        `productionUrl`; it holds no issue text, but it names the repository.
       render: text
     validations:
       required: true
@@ -151,5 +155,8 @@ body:
     attributes:
       label: Sanitization
       options:
-        - label: This report contains no tokens, passwords, kubeconfigs, credential files, Secret data, private keys, private endpoint URLs or private code.
+        - label: >-
+            This report contains no tokens, passwords, kubeconfigs, credential files, Secret data,
+            private keys, private endpoint URLs, cluster API server URLs, Route hosts, apps domains,
+            cluster UIDs or private code.
           required: true

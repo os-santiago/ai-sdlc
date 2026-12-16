@@ -1,7 +1,7 @@
 name: Beta bug (v0.2.0-beta.1)
 description: Something in the beta install or flow behaves incorrectly.
 title: "[beta bug] "
-labels: ["bug"]
+labels: ["bug", "beta"]
 body:
   - type: markdown
     attributes:
@@ -17,7 +17,8 @@ body:
         **Warning: never paste tokens, kubeconfigs or Secret data.** That
         includes passwords, bearer tokens, model credential files, the operator
         credential directory, `oc` or `kubectl` output of Secrets, private
-        keys, private endpoint URLs and code from a private repository. Read
+        keys, private endpoint URLs, cluster API server URLs, Route hosts,
+        apps domains, cluster UIDs and code from a private repository. Read
         every log line before you paste it. A suspected vulnerability goes
         through private reporting as described in
         [SECURITY.md](https://github.com/os-santiago/ai-sdlc/blob/main/SECURITY.md),
@@ -146,7 +147,8 @@ body:
       description: |
         Short excerpts only, after you read them: the installer's error and reason code,
         `./install.sh openshift status` or `./install.sh doctor` JSON, `/api/factory?lane=...` JSON.
-        Remove tokens, kubeconfigs, Secret data, private host names and private repository content.
+        Remove tokens, kubeconfigs, Secret data, private host names and private repository content,
+        and remove `productionUrl`, `consoleRoutes`, `production.routes` and `clusterUID` from the JSON.
       render: text
     validations:
       required: false
@@ -156,5 +158,8 @@ body:
     attributes:
       label: Sanitization
       options:
-        - label: I removed every token, password, kubeconfig, credential file, Secret value, private key, private endpoint URL and private code from this report.
+        - label: >-
+            I removed every token, password, kubeconfig, credential file, Secret value, private key,
+            private endpoint URL, cluster API server URL, Route host, apps domain, cluster UID and
+            private code from this report.
           required: true

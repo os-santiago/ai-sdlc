@@ -57,9 +57,11 @@ Out of scope:
 - findings that need cluster-admin, or control of the tester's model
   endpoint or GitHub account, beyond what the documented design already
   grants;
-- the documented standing `cluster-admin` operator ServiceAccount
-  ([operator credential](docs/operations/openshift-operator-credential.md)),
-  unless the runtime grants or exposes more than that page describes;
+- the fact that the operator ServiceAccount is `cluster-admin`: the
+  [operator credential](docs/operations/openshift-operator-credential.md)
+  grants that role on purpose. A way for anyone other than its owner to
+  obtain its token, or rights or objects beyond what that page describes,
+  is in scope;
 - vulnerabilities in a tester's own repository or model provider.
 
 ## What never to share
@@ -76,8 +78,11 @@ report:
 - Secret data, including the output of `oc get secret` or `kubectl get
   secret -o yaml`, and Helm release storage;
 - private keys;
-- private endpoint URLs and host names, and code or issue text from a private
-  repository.
+- private endpoint URLs and host names, cluster API server URLs, Route
+  hosts, apps domains and cluster UIDs. Remove `productionUrl`,
+  `consoleRoutes`, `production.routes` and `clusterUID` from factory API or
+  `openshift status` output before attaching it;
+- code or issue text from a private repository.
 
 If you shared one of these by mistake, revoke or rotate it first, then tell
 us through private vulnerability reporting so the public copy can be
