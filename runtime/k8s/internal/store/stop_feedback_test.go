@@ -502,6 +502,13 @@ func TestStopFeedbackJournalBelongsToTheReleaseManager(t *testing.T) {
 	if _, err := f.sender.Pool.Exec(`SELECT pod_uid FROM execution_failures LIMIT 1`); err == nil {
 		t.Fatal("release manager read a column it is not granted")
 	}
+	// The operator-only no-change diagnostic (0076, issue #1331) never
+	// reaches the stop feedback writer.
+	for _, column := range []string{"no_change_cause", "no_change_counts"} {
+		if _, err := f.sender.Pool.Exec(`SELECT ` + column + ` FROM execution_failures LIMIT 1`); err == nil {
+			t.Fatal("release manager read the no-change diagnostic", column)
+		}
+	}
 	if _, err := f.sender.Pool.Exec(`DELETE FROM stop_feedback`); err == nil {
 		t.Fatal("release manager deleted journal rows")
 	}

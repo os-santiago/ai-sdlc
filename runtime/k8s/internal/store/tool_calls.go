@@ -26,9 +26,13 @@ type ToolCallRecord struct {
 	Tree          string // the 40-hex tree after the candidate diff; empty without a diff
 	SummarySHA256 string // sha256 of the bounded summary
 	State         string // passed | failed | error | timeout (the run was cancelled at its deadline; migration 0070)
+	// Pipeline is the run's catalog pipeline (project.Tekton*, for example
+	// maven-build-test), recorded since migration 0076; empty records none.
+	Pipeline string
 }
 
 var toolPipelineRun = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+var toolPipeline = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var toolConfigMap = regexp.MustCompile(`^ai-sdlc-candidate-[0-9a-f]{16}-[0-9a-z]{6}$`)
 
 func optional(value string, pattern *regexp.Regexp) bool {
@@ -37,7 +41,7 @@ func optional(value string, pattern *regexp.Regexp) bool {
 
 // Validate mirrors the table CHECKs so a refusal never depends on a SQL error.
 func (r ToolCallRecord) Validate() error {
-	if !optional(r.PipelineRun, toolPipelineRun) || !optional(r.ConfigMap, toolConfigMap) || !optional(r.Revision, modelSHA) || !optional(r.Tree, modelSHA) || !optional(r.SummarySHA256, modelDigest) {
+	if !optional(r.PipelineRun, toolPipelineRun) || !optional(r.ConfigMap, toolConfigMap) || !optional(r.Revision, modelSHA) || !optional(r.Tree, modelSHA) || !optional(r.SummarySHA256, modelDigest) || !optional(r.Pipeline, toolPipeline) {
 		return ErrToolCall
 	}
 	switch r.State {
@@ -106,10 +110,18 @@ func (db *DB) FinishToolCall(ctx context.Context, allocationID string, sequence 
 	if AssertComponent(ctx, db.Pool, "worker") != nil {
 		return ErrToolCall
 	}
-	// Names recorded while started are kept and must not change.
-	result, err := db.Pool.ExecContext(ctx, `UPDATE tool_calls SET state=$3,pipeline_run=$4,revision=$5,tree=$6,summary_sha256=$7,config_map=$8,finished_at=clock_timestamp()
- WHERE allocation_id=$1 AND sequence=$2 AND state='started' AND pipeline_run IN ('',$4) AND config_map IN ('',$8)`,
-		allocationID, sequence, r.State, r.PipelineRun, r.Revision, r.Tree, r.SummarySHA256, r.ConfigMap)
+	// Names recorded while started are kept and must not change. The
+	// pipeline column (migration 0076) is named only when there is one, so a
+	// record without it needs neither the column nor its grant.
+	query := `UPDATE tool_calls SET state=$3,pipeline_run=$4,revision=$5,tree=$6,summary_sha256=$7,config_map=$8,finished_at=clock_timestamp()
+ WHERE allocation_id=$1 AND sequence=$2 AND state='started' AND pipeline_run IN ('',$4) AND config_map IN ('',$8)`
+	args := []any{allocationID, sequence, r.State, r.PipelineRun, r.Revision, r.Tree, r.SummarySHA256, r.ConfigMap}
+	if r.Pipeline != "" {
+		query = `UPDATE tool_calls SET state=$3,pipeline_run=$4,revision=$5,tree=$6,summary_sha256=$7,config_map=$8,pipeline=$9,finished_at=clock_timestamp()
+ WHERE allocation_id=$1 AND sequence=$2 AND state='started' AND pipeline_run IN ('',$4) AND config_map IN ('',$8)`
+		args = append(args, r.Pipeline)
+	}
+	result, err := db.Pool.ExecContext(ctx, query, args...)
 	if err != nil {
 		return ErrToolCall
 	}

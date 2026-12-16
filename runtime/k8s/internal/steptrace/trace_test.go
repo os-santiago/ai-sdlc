@@ -261,3 +261,81 @@ func TestAttributeAndSummary(t *testing.T) {
 		}
 	}
 }
+
+// Parse counts the traced writes SCC refused by its own policy (issue
+// #1331): a path refusal ("Access denied" prefix) or a read-only phase. An
+// edit that failed on its own, a failed read and a refused read are not
+// refused writes, and no error text reaches the no-change form.
+func TestParseCountsOnlyPolicyRefusedWrites(t *testing.T) {
+	log := `{"type":"tool_result","iteration":1,"name":"edit_file","success":false,"error":"Access denied: \"../etc/passwd\" is outside the workspace."}
+{"type":"tool_result","iteration":1,"name":"write_file","success":false,"error":"Access denied: \".env\" matches a deny pattern."}
+{"type":"tool_result","iteration":2,"name":"write_file","success":false,"phase":"read_only_phase","error":"Tool call denied: write_file is mutating"}
+{"type":"tool_result","iteration":2,"name":"edit_file","success":false,"error":"old_string not found in src/Secret.java"}
+{"type":"tool_result","iteration":3,"name":"read_file","success":false,"error":"Access denied: \"../x\" is outside the workspace."}
+{"type":"tool_result","iteration":3,"name":"edit_file","success":true,"error":"Access denied: ignored on success","result_bytes":3}
+{"type":"tool_result","iteration":4,"name":"edit_file","success":false,"error":" Access denied: not the prefix"}
+`
+	trace, err := Parse(strings.NewReader(log))
+	if err != nil || trace.Total != 7 || trace.Refused != 3 {
+		t.Fatal("refused writes", trace, err)
+	}
+	encoded, err := trace.EncodeNoChange()
+	if err != nil || encoded != "7:ef00ef00ef00ef00rf00ek01ef00;3" {
+		t.Fatal("no-change form", encoded, err)
+	}
+	for _, leaked := range []string{"Access", "passwd", "env", "Secret", "denied"} {
+		if strings.Contains(encoded, leaked) {
+			t.Fatal("no-change form carries content", leaked)
+		}
+	}
+	// The trace wire form leaves the count out; Decode never invents one.
+	plain, err := trace.Encode()
+	if err != nil || plain != "7:ef00ef00ef00ef00rf00ek01ef00" {
+		t.Fatal("trace form", plain, err)
+	}
+	if decoded, err := Decode(plain); err != nil || decoded.Refused != 0 {
+		t.Fatal("decoded refusals", decoded, err)
+	}
+	decoded, err := DecodeNoChange(encoded)
+	if err != nil || decoded.Total != 7 || decoded.Refused != 3 || len(decoded.Steps) != 7 {
+		t.Fatal("round trip", decoded, err)
+	}
+}
+
+// Refusals past the traced steps are not counted, so Refused never exceeds
+// the traced failed writes.
+func TestParseCountsRefusalsOnlyInTracedSteps(t *testing.T) {
+	var b strings.Builder
+	for i := range MaxSteps {
+		fmt.Fprintf(&b, `{"type":"tool_result","iteration":%d,"name":"read_file","success":true}`+"\n", i)
+	}
+	b.WriteString(`{"type":"tool_result","iteration":99,"name":"edit_file","success":false,"error":"Access denied: x"}` + "\n")
+	trace, err := Parse(strings.NewReader(b.String()))
+	if err != nil || trace.Total != MaxSteps+1 || len(trace.Steps) != MaxSteps || trace.Refused != 0 {
+		t.Fatal("untraced refusal counted", trace.Total, len(trace.Steps), trace.Refused, err)
+	}
+	if _, err := trace.EncodeNoChange(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The no-change form is exactly "<trace>;<refused>", with no more refused
+// writes than failed traced writes.
+func TestNoChangeFormIsBounded(t *testing.T) {
+	for _, raw := range []string{"2:rk12ef00;0", "2:rk12ef00;1", "0:;0", "1:ek11;0"} {
+		if _, err := DecodeNoChange(raw); err != nil {
+			t.Fatal("valid no-change form refused", raw, err)
+		}
+	}
+	for _, raw := range []string{"2:rk12ef00", "2:rk12ef00;2", "1:ek11;1", "2:rk12ef00;01", "2:rk12ef00;-1", "2:rk12ef00;1;1", "2:rk12;0", "2:rk12ef00;x", "2:rk12ef00; 1", "2:rk12ef00;100"} {
+		if _, err := DecodeNoChange(raw); err == nil {
+			t.Fatal("invalid no-change form accepted", raw)
+		}
+	}
+	if _, err := (Trace{Total: 1, Steps: []Step{{Class: ClassEdit, OK: true}}, Refused: 1}).EncodeNoChange(); err == nil {
+		t.Fatal("a refusal without a failed write encoded")
+	}
+	if _, err := (Trace{Total: 1, Steps: []Step{{Class: ClassEdit}}, Refused: -1}).EncodeNoChange(); err == nil {
+		t.Fatal("a negative refusal count encoded")
+	}
+}

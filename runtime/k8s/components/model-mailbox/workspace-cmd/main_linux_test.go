@@ -189,3 +189,53 @@ func TestFixedTraceHelperWritesOnlyTheEnumeratedTrace(t *testing.T) {
 		t.Fatal("missing audit log traced")
 	}
 }
+
+// The no-change trace helper (issue #1331) writes the same content-free
+// trace plus only the count of writes SCC refused by its policy, and takes
+// the same identity and argument checks as the trace helper.
+func TestFixedNoChangeTraceHelperWritesOnlyTheTraceAndRefusals(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "workspaces")
+	if e := os.MkdirAll(filepath.Join(parent, "run"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	audit := `{"type":"tool_call","iteration":1,"name":"read_file","args_digest":{"sha256":"abcdefabcdef","bytes":30}}
+{"type":"tool_result","iteration":1,"name":"read_file","success":true,"result_bytes":2048}
+{"type":"tool_result","iteration":2,"name":"edit_file","success":false,"error":"Access denied: \"../src/Private.java\" is outside the workspace."}
+{"type":"tool_result","iteration":2,"name":"edit_file","success":false,"error":"old_string not found in src/Private.java"}
+`
+	if e := os.WriteFile(filepath.Join(parent, "run", "audit.jsonl"), []byte(audit), 0600); e != nil {
+		t.Fatal(e)
+	}
+	uid := "11111111-1111-4111-8111-111111111111"
+	uidPath := filepath.Join(root, "uid")
+	if e := os.WriteFile(uidPath, []byte(uid), 0600); e != nil {
+		t.Fatal(e)
+	}
+	args := []string{"no-change-trace", "--pod-uid", uid, "--source-sha", strings.Repeat("a", 40)}
+	var result bytes.Buffer
+	if e := run(args, nil, &result, uidPath, parent); e != nil || result.String() != "3:rk12ef00ef00;1" {
+		t.Fatal("no-change trace", result.String(), e)
+	}
+	// The trace helper itself is unchanged: no refusal count.
+	result.Reset()
+	if e := run(append([]string{"trace"}, args[1:]...), nil, &result, uidPath, parent); e != nil || result.String() != "3:rk12ef00ef00" {
+		t.Fatal("trace", result.String(), e)
+	}
+	for _, suffix := range [][]string{{"--path", "/etc/passwd"}, {"--digest", strings.Repeat("b", 64)}, {"--tree-sha256", strings.Repeat("b", 64)}} {
+		if run(append(append([]string{}, args...), suffix...), nil, io.Discard, uidPath, parent) == nil {
+			t.Fatal("no-change trace accepts extra authority", suffix)
+		}
+	}
+	foreign := append([]string{}, args...)
+	foreign[2] = "22222222-2222-4222-8222-222222222222"
+	if run(foreign, nil, io.Discard, uidPath, parent) == nil {
+		t.Fatal("foreign pod traced")
+	}
+	if e := os.Remove(filepath.Join(parent, "run", "audit.jsonl")); e != nil {
+		t.Fatal(e)
+	}
+	if run(args, nil, io.Discard, uidPath, parent) == nil {
+		t.Fatal("missing audit log traced")
+	}
+}

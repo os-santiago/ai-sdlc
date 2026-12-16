@@ -115,7 +115,7 @@ func reviewFeedbackEvidence(ctx context.Context, q Querier, id string, summary r
 // be satisfied under the project's verification. Its feedback is retained
 // like any rejection's, but no repair reads it (NextRepairFeedback,
 // RecordRepairHandoff and readReviewFeedback accept only request-changes),
-// so the work stops without spending a repair. Migration 0076 admits it; an
+// so the work stops without spending a repair. Migration 0077 admits it; an
 // older schema refuses the commit, and the review stops at
 // rejection-commit without a repair either.
 const ReviewCriterionConflict = reviewresult.CriterionConflict

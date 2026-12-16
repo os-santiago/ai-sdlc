@@ -69,3 +69,57 @@ func TestTraceExportRefusesReviewSessions(t *testing.T) {
 		t.Fatal("nil session traced")
 	}
 }
+
+// The no-change trace helper (issue #1331) runs only after the original
+// worker exited, with its fixed command, and only the steptrace no-change
+// form is accepted.
+func TestNoChangeTraceExportBindsTerminationAndFixedHelper(t *testing.T) {
+	for _, kind := range []string{"valid", "still-running", "plain-trace", "too-many-refusals", "content", "oversized", "helper-exit"} {
+		t.Run(kind, func(t *testing.T) {
+			b, pod, _ := workspaceBinding(t)
+			session, calls := workspaceSession(t, b, pod, func(p *core.Pod, n int32) {
+				if n >= 2 && kind != "still-running" {
+					p.Status.ContainerStatuses[0].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 10}}
+				}
+			}, func(r *http.Request, conn *websocket.Conn) {
+				expected := []string{"/workspace-transfer", "no-change-trace", "--pod-uid", b.PodUID, "--source-sha", strings.Repeat("a", 40)}
+				if !reflect.DeepEqual(r.URL.Query()["command"], expected) || r.URL.Query().Get("stdin") != "" {
+					t.Error("unbound no-change trace helper")
+				}
+				out := []byte("2:rk12ef00;1")
+				switch kind {
+				case "plain-trace":
+					out = []byte("2:rk12ef00")
+				case "too-many-refusals":
+					out = []byte("2:rk12ef00;2")
+				case "content":
+					out = []byte("2:rk12ef00;Access denied")
+				case "oversized":
+					out = []byte("64:" + strings.Repeat("ef00", 64) + ";1" + strings.Repeat("0", 10))
+				case "helper-exit":
+					conn.WriteMessage(websocket.BinaryMessage, append([]byte{3}, []byte(`{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"1"}]}}`)...))
+					return
+				}
+				workspaceReply(conn, out, true)
+			})
+			trace, err := session.ExportNoChangeTrace(context.Background())
+			if (kind == "valid") != (err == nil) {
+				t.Fatalf("unexpected no-change trace result %v", err)
+			}
+			if kind == "valid" && (trace.Total != 2 || len(trace.Steps) != 2 || trace.Refused != 1) {
+				t.Fatal("no-change trace changed", trace)
+			}
+			expected := int32(1)
+			if kind == "still-running" {
+				expected = 0
+			}
+			if calls.Load() != expected {
+				t.Fatal("live writer traced or transport retried", calls.Load())
+			}
+		})
+	}
+	var session *Session
+	if _, err := session.ExportNoChangeTrace(context.Background()); err == nil {
+		t.Fatal("nil session traced")
+	}
+}

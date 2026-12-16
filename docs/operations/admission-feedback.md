@@ -294,6 +294,11 @@ The stops, all derived from enumerated journal values only:
 | `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
 | `criterion-conflict` | review | The independent review found that two acceptance criteria contradict each other, or that one cannot be met under the project's verification (for example it names a test level verification never runs, or one that cannot observe the behavior), and stopped without a repair ([criterion conflicts](independent-review-controller.md#criterion-conflicts)) | Reconcile the criteria: remove or reword the conflicting ones so that each can be shown by a test verification runs; ask for a behavior and its result rather than a test level |
 
+The comment never includes the operator-only
+[no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
+of a `generation-no-change` stop (#1331): the release manager is not granted
+its columns, and the comment text does not depend on it.
+
 A stop caused by a withdrawn authority (generation `authority-revoked`,
 verification `revoked`: the label or authorization was removed, or the issue
 closed) is never commented. Other review stops (a request for changes, which
@@ -336,7 +341,7 @@ planned as several work items gets one comment per stopped work item, even
 while its other work items continue.
 
 **At most once.** The release manager records a row in the `stop_feedback`
-journal (migration 0075; migration 0076 admits the `review` stage and its
+journal (migration 0075; migration 0077 admits the `review` stage and its
 `criterion-conflict` stop, and only together) and sends it through the same states as admission
 feedback: `pending`, `intent` before the forge call, then `sent`,
 `uncertain` (final, never retried) or `superseded`. There is at most one row

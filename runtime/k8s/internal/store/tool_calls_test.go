@@ -44,6 +44,9 @@ func TestToolCallRecordValidation(t *testing.T) {
 		"uppercase tree":         func(r *ToolCallRecord) { r.Tree = strings.Repeat("A", 40) },
 		"bad summary":            func(r *ToolCallRecord) { r.SummarySHA256 = strings.Repeat("z", 64) },
 		"error with bad run":     func(r *ToolCallRecord) { r.State, r.PipelineRun = "error", "-" },
+		"uppercase pipeline":     func(r *ToolCallRecord) { r.Pipeline = "Maven-build-test" },
+		"pipeline with space":    func(r *ToolCallRecord) { r.Pipeline = "maven build" },
+		"pipeline too long":      func(r *ToolCallRecord) { r.Pipeline = "m" + strings.Repeat("a", 63) },
 	} {
 		r := validToolRecord()
 		mutate(&r)
@@ -314,5 +317,30 @@ func TestToolCallPrivilegesFollowExecutionMode(t *testing.T) {
 	}
 	if err := worker.Pool.QueryRow(`SELECT count(*) FROM tool_calls`).Scan(&count); err != nil {
 		t.Fatal("candidate mode withheld the journal", err)
+	}
+}
+
+// The worker journals a run's catalog pipeline with its outcome (migration
+// 0076, #1346); a record without one leaves the empty default, and the
+// column refuses a malformed name.
+func TestToolCallJournalRecordsThePipeline(t *testing.T) {
+	db, worker, a, _ := toolCallFixture(t)
+	ctx := context.Background()
+	for sequence, pipeline := range map[int]string{1: "maven-build-test", 2: "npm-lock-update", 3: ""} {
+		if got, err := worker.BeginToolCall(ctx, a.ID, strings.Repeat("d", 64)); err != nil || got != sequence {
+			t.Fatal("begin", got, err)
+		}
+		record := validToolRecord()
+		record.Pipeline = pipeline
+		if err := worker.FinishToolCall(ctx, a.ID, sequence, record); err != nil {
+			t.Fatal("finish", pipeline, err)
+		}
+		var stored string
+		if err := db.Pool.QueryRow(`SELECT pipeline FROM tool_calls WHERE allocation_id=$1 AND sequence=$2`, a.ID, sequence).Scan(&stored); err != nil || stored != pipeline {
+			t.Fatal("stored pipeline", stored, err)
+		}
+	}
+	if _, err := db.Pool.Exec(`UPDATE tool_calls SET pipeline='Maven' WHERE allocation_id=$1 AND sequence=2`, a.ID); err == nil {
+		t.Fatal("a malformed pipeline was stored")
 	}
 }

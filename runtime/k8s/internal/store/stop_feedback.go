@@ -13,7 +13,7 @@ import (
 // ErrStopFeedback never carries driver errors or row contents.
 var ErrStopFeedback = errors.New("stop feedback journal denied")
 
-// Stop feedback stages and stops (migration 0075; 0076 adds the review stage
+// Stop feedback stages and stops (migration 0075; 0077 adds the review stage
 // and its criterion-conflict stop). The stops are the closed set
 // internal/stopfeedback renders; the store only checks membership.
 const (

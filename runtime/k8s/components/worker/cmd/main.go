@@ -102,6 +102,11 @@ func candidateStopped(e error) string {
 	if trace := execution.GenerationTraceDiagnostic(e); trace != "" {
 		line += " trace=" + trace
 	}
+	// An initial generation that proposed no change names why, from a fixed
+	// cause set, with bounded counts and no model text (#1331).
+	if cause, counts, ok := execution.NoChangeDiagnostic(e); ok {
+		line += " noChange=" + cause + " noChangeCounts=" + counts
+	}
 	// A worker exit names SCC's original termination, which the launcher's
 	// code can collapse to 1 or 124 (#1030): a bounded label and a flag.
 	if scc, ok := execution.SCCTerminationDiagnostic(e); ok {

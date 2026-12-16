@@ -12,6 +12,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
@@ -42,6 +43,10 @@ type workerFailure struct {
 	// scc is the launcher's untrusted record of SCC's original termination
 	// (zero when absent), for the operator log only.
 	scc executor.SCCTermination
+	// noChange is the operator-only diagnostic of an initial generation
+	// that ended without proposing a change (nil for every other stop),
+	// for the log line; it is also kept with the durable observation.
+	noChange *nochange.Diagnostic
 }
 
 // RepairNoChangeStage is repair.NoChangeStage, the stop of a verification
@@ -131,6 +136,29 @@ func GenerationTraceDiagnostic(err error) string {
 		return refused.trace
 	}
 	return ""
+}
+
+// NoChangeDiagnostic returns the operator-only no-change diagnostic of a
+// generation-no-change stop (issue #1331): its cause (nochange.Causes) and
+// its counts in attribute form (nochange.Counts.Attribute). ok is false for
+// every other stop. Only enumerated values and integers: no model text.
+func NoChangeDiagnostic(err error) (cause, counts string, ok bool) {
+	var failed workerFailure
+	if !errors.As(err, &failed) || failed.noChange == nil {
+		return "", "", false
+	}
+	counts = failed.noChange.Counts.Attribute()
+	if counts == "" || !nochange.KnownCause(failed.noChange.Cause) {
+		return "", "", false
+	}
+	return failed.noChange.Cause, counts, true
+}
+
+// NoChangeStopForTest is a generation-no-change stop carrying diagnostic,
+// for other packages' tests (the worker's log line); it grants and decides
+// nothing.
+func NoChangeStopForTest(diagnostic nochange.Diagnostic) error {
+	return workerFailure{code: candidate.NoChangeExitCode, recorded: true, stage: GenerationNoChangeStage, noChange: &diagnostic}
 }
 
 func (e ControllerError) Error() string { return "execution controller stopped: " + e.Stage }
@@ -447,6 +475,13 @@ func (e sessionEnd) Trace(ctx context.Context) (steptrace.Trace, bool) {
 	return trace, err == nil
 }
 
+// NoChangeTrace reads the no-change form of the generation's step trace
+// (steptrace.DecodeNoChange): false when it could not be read.
+func (e sessionEnd) NoChangeTrace(ctx context.Context) (steptrace.Trace, bool) {
+	trace, err := e.session.ExportNoChangeTrace(ctx)
+	return trace, err == nil
+}
+
 func (e sessionEnd) Export(ctx context.Context) ([]byte, int32, error) {
 	exported, err := e.session.ExportCandidate(ctx)
 	return exported.Bytes(), exported.WorkerExitCode(), err
@@ -553,7 +588,19 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 			return record, ControllerError{*stage}
 		}
 		uid, container, code, scc, observationErr := end.WorkerFailure(ctx)
-		recorded := observationErr == nil && code == failure.code && db.RecordExecutionFailure(ctx, l.durable, uid, container, code) == nil
+		observed := observationErr == nil && code == failure.code
+		exitStage := workerExitStage(l.prepared.assignment, failure.code)
+		// An initial generation that proposed no change gets the
+		// operator-only no-change diagnostic (issue #1331), kept with the
+		// observation. It is read before the observation is recorded, and
+		// it changes neither the stop nor whether the observation is kept.
+		var noChange *nochange.Diagnostic
+		if observed && modelStop == nil && exitStage == GenerationNoChangeStage {
+			if d, ok := noChangeDiagnostic(ctx, db, l, end); ok {
+				noChange = &d
+			}
+		}
+		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange)
 		if modelStop != nil && !recorded {
 			return record, modelStop
 		}
@@ -563,7 +610,7 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 			if observationErr != nil || code != failure.code {
 				scc = executor.SCCTermination{}
 			}
-			return record, workerFailure{code: failure.code, recorded: recorded, stage: workerExitStage(l.prepared.assignment, failure.code), scc: scc}
+			return record, workerFailure{code: failure.code, recorded: recorded, stage: exitStage, scc: scc, noChange: noChange}
 		}
 		ended = failure.code
 	}

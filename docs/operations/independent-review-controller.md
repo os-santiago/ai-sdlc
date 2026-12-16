@@ -206,7 +206,7 @@ followed by `None.`, leaves the approval alone.
 A criterion conflict is recorded like any rejection
 (`store.RejectReviewCriterionConflict`: the same bindings, claim checks and
 private, append-only `review_feedback` record), but the run fails with reason
-`criterion-conflict` (migration 0076) instead of `request-changes`. The
+`criterion-conflict` (migration 0077) instead of `request-changes`. The
 review repair hand-off reads only `request-changes` runs (`NextRepairFeedback`,
 `RecordRepairHandoff`, `ReadReviewFeedback`), so no repair command, child or
 budget is created and the work stops without spending its repair; the verifier
@@ -224,7 +224,7 @@ text.
 
 **Rollout.** The rules are rendered by the worker (the review pod), the
 executed-files note and the verdict by the controller, and the stop comment
-by the release manager. Apply migration 0076 (a relaxation, admitted by a
+by the release manager. Apply migration 0077 (a relaxation, admitted by a
 configuration upgrade) before or with the new controller: against a schema
 without it, the conflict commit is refused and the review stops at
 `rejection-commit`, which also spends no repair. A new worker with an old

@@ -178,11 +178,94 @@ change, or a change the generator believes is already present. The stop line
 reads, for example,
 `candidate reconciliation stopped safely: generation-no-change cleanupPending=false workerExitCode=10 failureRecorded=true`,
 and `/api/factory` shows the flow as `outcome=failed`,
-`category=generation-stopped`, `cause=generation-no-change`. The durable row
-is unchanged: the request stops as `uncertain` with exit code 10 in
-`execution_failures`, so no migration is involved and older journals show the
-new name too. With admission feedback enabled, the issue author is told about
-the stop ([stop feedback](admission-feedback.md#stop-feedback)).
+`category=generation-stopped`, `cause=generation-no-change`. The request
+stops as `uncertain` with exit code 10 in `execution_failures`, so older
+journals show the new name too. With admission feedback enabled, the issue
+author is told about the stop ([stop feedback](admission-feedback.md#stop-feedback)).
+The operator also gets why, from a fixed set
+([no-change diagnostic](#no-change-diagnostic)).
+
+##### No-change diagnostic
+
+Since #1331 a `generation-no-change` stop carries an operator-only
+diagnostic: a cause from a fixed set and bounded counts, never model text.
+The stop line ends with, for example,
+`noChange=model-gave-up noChangeCounts=t7.p0.f0.n12.r8.l2.s2.q0.e0.b0.h0.o0.x0.d0`.
+The same two values are stored with the worker-exit observation
+(`execution_failures.no_change_cause` and `no_change_counts`, migration 0076),
+carried by the flow console's stop event as the attributes `noChange` and
+`noChangeCounts`, and shown in `/api/factory` as the flow's `noChange`
+(`cause`, `counts` and a one-line `summary`) and on its generating milestone
+([flow console](flow-console.md#factory-view)). They never reach an issue
+comment, a model, the reviewer, a metric label or any decision: the stop, its
+stage, the stop feedback comment and every later stage are exactly as without
+them. Only an initial generation's observed exit 10 is diagnosed; a repair's
+exit 10, any other exit and an exit the observation contradicts carry none.
+
+The causes, tested in this order (the first that holds applies):
+
+| Cause | Holds when | What it suggests |
+| --- | --- | --- |
+| `step-or-call-budget-exhausted` | the turns reached the generation's call limit (the smaller of its model allocation's and its signed assignment's), or its tool steps reached the signed profile's step budget | A retry with the same budgets ends the same way: raise the budget or split the issue. |
+| `baseline-tests-pass` | strong evidence only: a `maven-build-test` run (the test pipeline, as journaled) passed with no candidate tree at the generation's source revision; every journaled tool run passed (none failed, errored, timed out, is still started or was abandoned); and a complete step trace (no step beyond the 64 traced) shows no write attempt. With weaker evidence the stop falls through to the causes below, usually `model-gave-up` | Existing baseline tests pass at the source revision; the requirement was not shown to be met. A pass covers only the module it built. This is what an already-delivered requirement looks like (quarkus-super-heroes#87), and also a new feature the tests do not exercise. Check whether an earlier change delivered it (for example a closed duplicate issue) before reopening it. |
+| `writes-refused-by-policy-or-scope` | at least one write was refused by SCC's own policy (a path outside the workspace or matching a deny pattern, or a read-only phase) and no write succeeded | The generator aimed outside what it may write: check the publication scope and the paths the issue names. |
+| `no-repository-reads` | no step inspected the repository (no `read_file`, `list_dir`, `search_text`, `code_query` or `run_shell`) and none tried to write | The generator answered without looking: often an issue it read as a question, or one it judged out of scope at once. |
+| `model-gave-up` | the generator inspected the repository and never tried to write | It decided, or failed to find, nothing to change: sharpen the acceptance criteria, or check that the change is not already present. |
+| `other` | none of the above: for example writes that failed on their own (an edit whose old text did not match), writes that succeeded and were undone, or a step trace that could not be read | Read the counts. |
+
+The counts are `t<turns>.p<baseline passes>.f<tool runs not passed>.n<steps>.r<read_file>.l<list_dir>.s<search_text>.q<code_query>.e<writes>.b<build tools>.h<run_shell>.o<other tools>.x<failed writes>.d<refused writes>`,
+or `t<turns>.p<n>.f<n>.n-` when the step trace could not be read, with `-`
+for unknown turns or tool runs (`p` and `f` are unknown together); the whole
+value is at most 57 characters. Their sources differ in trust:
+
+- **Turns** are the platform's own: the model calls of the generation's
+  allocation whose response the controller handed off to the generator
+  (`model_calls.response_handed_off_at`). The call and step limits come from
+  the model allocation and the signed assignment and profile.
+- **Tool runs** are the platform's own too: the generator tool call journal
+  (`tool_calls`) of the generation's allocation, where the controller records
+  each catalog run, its catalog pipeline (`tool_calls.pipeline`, migration
+  0076) and its outcome. `p` counts the `maven-build-test` runs that `passed`
+  with no candidate tree (no diff applied) on the generation's source revision
+  (`model_budgets.source_sha`), so the base revision unchanged. Other
+  pipelines never count: an `npm-lock-update` run never has a tree. A run
+  journaled without a pipeline (by an earlier release, or a worker role
+  provisioned before the column grant, which records the outcome without
+  it) never counts either. `f` counts the runs of any pipeline that did not
+  pass: `failed`, `error`, `timeout`, still `started` or `abandoned`. An
+  unknown outcome is not a pass. A generator that only claims to have run
+  tests, or whose trace shows build-tool steps, never makes `p` nonzero.
+  The controller's base-dependency check runs only after a failed run, so it
+  can never make the cause hold.
+- **Steps, writes, failed and refused writes** come from SCC's audit log in
+  the sandbox, read through the fixed helper's `no-change-trace` operation
+  after the worker exited: the content-free [step trace](generation-step-trace.md)
+  plus one integer, the traced writes whose result has phase
+  `read_only_phase` or an error that starts with SCC's fixed `Access denied`
+  prefix. Only that prefix is tested; no error text, path or argument leaves
+  the pod. A generator that forges its audit log can only produce wrong
+  counts, and so a wrong cause, within this closed vocabulary.
+
+Class counts cover the first 64 traced steps; `n` counts every step. A trace
+with more than 64 steps cannot show that nothing was written, so it never
+yields `baseline-tests-pass`. A trace whose steps are not exactly its first
+64 (or all of them) is not read at all (`n-`). The diagnostic is best effort:
+the journal reads and the trace read are bounded by the claim, keeping 10
+seconds for recording the observation. With less than a second beyond that
+reserve, no diagnostic is made. The diagnosed insert gets 4 of those 10
+seconds, so the plain fallback still has its 5. When the store refuses the
+diagnostic (for example a worker role provisioned before
+its column grant) the observation is recorded without it, exactly as before,
+and the stop line still carries it. A later bounded generation retry (#1327)
+may choose its feedback by cause, but must stay bounded on its own: the cause
+is advisory. `nochange.RetryAdvised` is the retry policy for it: only
+`no-repository-reads`, `model-gave-up` and `writes-refused-by-policy-or-scope`
+may be retried with feedback. The following must not be retried:
+`baseline-tests-pass`, `step-or-call-budget-exhausted` (the same budgets end
+the same way), `other` and any unknown cause. `baseline-tests-pass` is not
+proof that the requirement is met, but a retry would have nothing new to tell
+the generator (the same tests pass the same way), and an operator should first
+check for an earlier delivery.
 
 #### Step-budget exit 25
 

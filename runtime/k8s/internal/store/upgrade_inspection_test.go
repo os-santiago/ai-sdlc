@@ -139,7 +139,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
 	before := upgradeHistory(t, db)
 	catalog, _ := MigrationCatalog()
 	last := catalog[len(catalog)-1].Filename
-	if last != "0076_review_criterion_conflict.sql" {
+	if last != "0077_review_criterion_conflict.sql" {
 		t.Fatal("Update the explicit final-file rollback assertions for the new migration")
 	}
 	// First pending file commits; fail recording the second file so its DDL and
@@ -235,6 +235,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') LIKE '%verification-out-of-memory%'
  AND to_regclass('public.stop_feedback') IS NOT NULL
  AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader')
+ AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_failures_no_change_check')
+ AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='tool_calls' AND column_name='pipeline')
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='review_runs_reason_check') NOT LIKE '%criterion-conflict%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') NOT LIKE '%criterion-conflict%'
  AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='stop_feedback_review_stop_check')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
