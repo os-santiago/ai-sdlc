@@ -682,7 +682,7 @@ def intake_cursor_check(run, kubectl, deployments, kubeconfig, cluster):
 READINESS_NAME = r'[A-Za-z0-9_.$#-]{1,100}'
 READINESS_LINE = re.compile(r'repository readiness ([A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}) ([0-9a-f]{40}): '
                             r'(ready|repository-not-ready|retrying|error) attempt=([0-9]{1,2})/([0-9]{1,2})'
-                            r'(?: cause=([a-z-]{1,40}))?(?: failingTests=([0-9]{1,6}))?'
+                            r'(?: cause=([a-z-]{1,40}))?(?: effective=([a-z-]{1,40}))?(?: failingTests=([0-9]{1,6}))?'
                             r'(?: flakyTests=([0-9]{1,6})(?: flaky=(' + READINESS_NAME + r'(?:,' + READINESS_NAME
                             + r'){0,99}))?)?$')
 READINESS_DOCS = ' (docs/operations/repository-readiness.md)'
@@ -742,7 +742,7 @@ def repository_readiness_check(run, kubectl, deployments, kubeconfig, context):
                      'no repository readiness attempt in the last %d worker log lines (readiness does not apply to a '
                      'manifest without a maven-build-test tool, or no attempt ran yet)' % WORKER_LOG_TAIL)
     stamp, match = latest
-    repository, revision, result, attempt, attempts, cause, failing, flaky_count, flaky = match.groups()
+    repository, revision, result, attempt, attempts, cause, effective, failing, flaky_count, flaky = match.groups()
     detail = {'repository': repository, 'baseRevision': revision, 'attempt': int(attempt), 'attempts': int(attempts),
               'checkedAt': stamp}
     inherited = readiness_inherited_count(run, kubectl) if INTAKE_DEPLOYMENT in deployments else None
@@ -773,10 +773,21 @@ def repository_readiness_check(run, kubectl, deployments, kubeconfig, context):
             remedy += READINESS_DOCS
         return check('repository-readiness', 'fail', 'repository-not-ready', detail, remedy + recheck)
     detail['cause'] = cause
+    # A retry or an error that kept the base revision's earlier not-ready
+    # cause (its effective result): issues stay held under that cause.
+    held = ''
+    if effective:
+        detail['heldUnder'] = effective
+        held = ('; issues stay held under the previous cause %s until a result is recorded' % effective
+                + (' (it is re-checked automatically by time, within the bound)' if effective == 'cache-incomplete' else ''))
     if result == 'retrying':
         return check('repository-readiness', 'warn', 'repository-readiness-retrying', detail,
-                     'an infrastructure error; the worker retries with backoff. If it persists, check Tekton CI '
-                     '(the tekton-ci check)' + recheck)
+                     'an infrastructure error; the worker retries with backoff' + held + '. If it persists, check '
+                     'Tekton CI (the tekton-ci check)' + recheck)
+    if effective:
+        return check('repository-readiness', 'fail', 'repository-readiness-error-held', detail,
+                     'every attempt failed for an infrastructure reason' + held + '; check Tekton CI (the tekton-ci '
+                     'check)' + recheck)
     return check('repository-readiness', 'warn', 'repository-readiness-error', detail,
                  'every attempt failed for an infrastructure reason, so issues proceed with a warning; check Tekton '
                  'CI (the tekton-ci check)' + recheck)

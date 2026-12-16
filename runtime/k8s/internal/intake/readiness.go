@@ -142,13 +142,14 @@ func (p Poller) RequestHeadReadiness(ctx context.Context) (store.Readiness, erro
 type ReadinessRecheck struct {
 	Repository   string
 	BaseRevision string
-	// Before is the record's state before the re-check ("" when it had
-	// none); a running attempt is left to finish (nothing was changed).
+	// Before is the record's state before the re-check; a running attempt
+	// is left to finish (nothing was changed).
 	Before string
 }
 
-// ErrNoReadiness reports a re-check without a base revision while the
-// repository has no readiness record to re-check.
+// ErrNoReadiness reports a re-check of a base revision without a readiness
+// record (or, without a base revision, a repository without any): only a
+// revision the intake requested can be re-checked.
 var ErrNoReadiness = errors.New("the repository has no readiness record yet")
 
 // RecheckReadiness returns a base revision's readiness record to pending
@@ -169,6 +170,9 @@ func (p Poller) RecheckReadiness(ctx context.Context, base, actor, note string) 
 		base = latest.BaseRevision
 	}
 	before, err := store.RecheckReadiness(ctx, p.DB, p.Config.Repository, base, actor, note)
+	if errors.Is(err, store.ErrNoReadinessRecord) {
+		return ReadinessRecheck{}, ErrNoReadiness
+	}
 	if err != nil {
 		return ReadinessRecheck{}, err
 	}

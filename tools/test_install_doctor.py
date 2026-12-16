@@ -508,6 +508,18 @@ class DoctorTests(unittest.TestCase):
         self.assertIn('issues proceed with a warning', result['remedy'])
         self.assertIn('Tekton CI', result['remedy'])
 
+    def test_repository_readiness_error_that_kept_a_not_ready_cause_says_issues_stay_held(self):
+        result = self.readiness(self.readiness_line(5, 'retrying attempt=2/3 cause=infrastructure effective=baseline-red'))
+        self.assertEqual((result['status'], result['reason']), ('warn', 'repository-readiness-retrying'))
+        self.assertEqual(result['detail']['heldUnder'], 'baseline-red')
+        self.assertIn('held under the previous cause baseline-red', result['remedy'])
+        result = self.readiness(self.readiness_line(7, 'error attempt=3/3 cause=infrastructure effective=cache-incomplete'))
+        self.assertEqual((result['status'], result['reason']), ('fail', 'repository-readiness-error-held'))
+        self.assertEqual((result['detail']['cause'], result['detail']['heldUnder']), ('infrastructure', 'cache-incomplete'))
+        self.assertIn('held under the previous cause cache-incomplete', result['remedy'])
+        self.assertIn('re-checked automatically', result['remedy'])
+        self.assertNotIn('proceed', result['remedy'])
+
     def test_repository_readiness_ignores_a_malformed_line(self):
         result = self.readiness(self.readiness_line(5, 'ready attempt=1/3 note=https://example.com/token')
                                 + self.READINESS_PREFIX % (6, 6) + 'repository readiness example/app abc: ready '

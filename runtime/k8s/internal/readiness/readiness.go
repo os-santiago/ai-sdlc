@@ -309,15 +309,15 @@ type Bounds struct {
 	// HoldMax bounds a record pending or running since its request, and an
 	// issue held as checking across base revisions (HoldMaxFor).
 	HoldMax time.Duration
-	// Inherit bounds how old an earlier base revision's ready result may be
-	// for the gate to inherit it while the current base revision is checked
-	// for the first time (NoteInherited): one attempt bound for the plan.
-	// With one lane per repository every delivery moves the base branch, so
-	// without inheritance every next issue of a healthy repository would
-	// wait a whole attempt. Bounding it to one attempt means a base revision
-	// that turns out not ready can receive issues for at most about one
-	// check after the last ready result; its own result then gates every
-	// later issue.
+	// Inherit bounds, from the current base revision's first request, how
+	// long the gate may inherit an earlier base revision's ready effective
+	// result while the current one has none (NoteInherited): one attempt
+	// bound for the plan. With one lane per repository every delivery moves
+	// the base branch, so without inheritance every next issue of a healthy
+	// repository would wait a whole attempt. Anchored to the current
+	// revision, a base revision that turns out not ready can receive issues
+	// for at most about one attempt; its own result then gates every later
+	// issue.
 	Inherit time.Duration
 }
 
@@ -347,13 +347,13 @@ type Decision struct {
 }
 
 // inherits reports whether the gate may inherit for r: r has no effective
-// result (it never finished), the most recent earlier record with an
-// effective result has the effective result ready, and that result was
-// recorded within window (a re-checked or superseded record has no
-// inheritable time).
+// result (it never finished), it was first requested within window (one
+// attempt bound: the exposure of a base revision that turns out not ready),
+// and the most recent earlier record with an effective result has the
+// effective result ready.
 func inherits(r store.Readiness, now time.Time, window time.Duration) bool {
 	p := r.Previous
-	return r.EffectiveResult == "" && p != nil && p.EffectiveResult == store.ReadinessReady && p.ReadyAt != nil && now.Sub(*p.ReadyAt) <= window
+	return r.EffectiveResult == "" && p != nil && p.EffectiveResult == store.ReadinessReady && !r.FirstRequestedAt.IsZero() && now.Sub(r.FirstRequestedAt) <= window
 }
 
 // Gate decides for one issue from the base revision's record, read at now,
@@ -372,10 +372,10 @@ func inherits(r store.Readiness, now time.Time, window time.Duration) bool {
 //     store.CacheRecheckAfter). So a re-check in flight, or one that ends in
 //     error, never releases issues onto a base known not to be ready;
 //   - error (state) otherwise: warn (fail open after bounded retries);
-//   - no effective result, while the most recent earlier record with an
-//     effective result is ready and was recorded within b.Inherit: dispatch
-//     with NoteInherited (the current record is still checked; once it
-//     finishes, its own result gates later issues);
+//   - no effective result, first requested within b.Inherit, while the most
+//     recent earlier record with an effective result has the effective
+//     result ready: dispatch with NoteInherited (the current record is still
+//     checked; once it finishes, its own result gates later issues);
 //   - pending or running otherwise (also a re-check after a ready or
 //     infrastructure result): hold as checking, unless no attempt claimed it
 //     within ClaimHorizon of its request (warn: unclaimed), it is still

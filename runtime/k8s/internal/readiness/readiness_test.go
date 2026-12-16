@@ -227,6 +227,8 @@ type fakeJournal struct {
 	renewals int
 	finished []store.ReadinessOutcome
 	recorded string
+	// effective is the effective result FinishReadiness returns.
+	effective string
 	// yieldAfter yields at the n-th yield check (0: never).
 	yieldAfter int
 	yields     int
@@ -254,12 +256,12 @@ func (f *fakeJournal) RenewReadiness(ctx context.Context, claim store.ReadinessC
 	return claim, f.renewErr
 }
 
-func (f *fakeJournal) FinishReadiness(ctx context.Context, claim store.ReadinessClaim, o store.ReadinessOutcome) (string, error) {
+func (f *fakeJournal) FinishReadiness(ctx context.Context, claim store.ReadinessClaim, o store.ReadinessOutcome) (string, string, error) {
 	f.finished = append(f.finished, o)
 	if f.recorded != "" {
-		return f.recorded, nil
+		return f.recorded, f.effective, nil
 	}
-	return o.State, nil
+	return o.State, f.effective, nil
 }
 
 // fakeCluster finishes every PipelineRun at once with the next scripted
@@ -394,6 +396,14 @@ func TestRunnerRecordsInfrastructureErrorsForRetry(t *testing.T) {
 	if err != nil || journal.finished[0].State != store.ReadinessError || report.Line() != "repository readiness example-org/project "+base+": error attempt=3/3 cause=infrastructure" {
 		t.Fatal(report.Line(), err)
 	}
+	// An error that kept an earlier not-ready cause names it: issues stay
+	// held under it (the doctor reads it).
+	journal = &fakeJournal{claim: store.ReadinessClaim{Repository: "example-org/project", BaseRevision: base, Attempt: 3, Token: "t"}, effective: store.CauseBaselineRed}
+	cluster = &fakeCluster{summaries: []string{green, green, green, green}, commit: strings.Repeat("f", 40)}
+	report, _, err = runner(journal, cluster).Step(context.Background())
+	if err != nil || report.Line() != "repository readiness example-org/project "+base+": error attempt=3/3 cause=infrastructure effective=baseline-red" {
+		t.Fatal(report.Line(), err)
+	}
 }
 
 // A lost lease or authority stops the attempt without recording a result:
@@ -513,50 +523,52 @@ func TestRunnerYieldsToANewerBaseRevision(t *testing.T) {
 	}
 }
 
-// While the current base revision has no effective result, a ready
-// effective result of the most recent earlier record with one is inherited
-// (dispatch with a note) when it was recorded within one attempt bound; a
-// not-ready or infrastructure one, a ready one without an inheritable time
-// (re-checked or superseded), or an older one never is. A revision with an
-// effective result decides by itself: a not-ready one holds in every state.
+// While the current base revision has no effective result and was first
+// requested within one attempt bound, a ready effective result of the most
+// recent earlier record with one is inherited (dispatch with a note); a
+// not-ready or infrastructure one never is, nor after the window. A revision
+// with an effective result decides by itself: a not-ready one holds in every
+// state.
 func TestGateInheritsOnlyARecentReadyResult(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	b := BoundsFor(manifest())
 	if b.Inherit != AttemptBoundFor(2, RunBoundFor(600)) || b.Inherit >= b.HoldMax {
 		t.Fatal("inherit bound", b)
 	}
-	previous := func(result string, age time.Duration) *store.PreviousReadiness {
-		at := now.Add(-age)
-		return &store.PreviousReadiness{BaseRevision: base, EffectiveResult: result, ReadyAt: &at}
+	previous := func(result string) *store.PreviousReadiness {
+		return &store.PreviousReadiness{BaseRevision: base, EffectiveResult: result}
+	}
+	head := func(state string, first time.Duration, effective string, p *store.PreviousReadiness) store.Readiness {
+		return store.Readiness{State: state, RequestedAt: now, FirstRequestedAt: now.Add(-first), EffectiveResult: effective, Previous: p}
 	}
 	checking := Decision{Action: Hold, Cause: store.HoldCauseChecking}
+	inherited := Decision{Action: Dispatch, Note: NoteInherited, Inherited: base}
+	red := head(store.ReadinessNotReady, time.Minute, store.CauseBaselineRed, previous(store.ReadinessReady))
+	red.Cause = store.CauseBaselineRed
+	failed := head(store.ReadinessError, time.Minute, store.CauseInfrastructure, previous(store.ReadinessReady))
+	failed.Cause = store.CauseInfrastructure
+	failedAfterRed := head(store.ReadinessError, time.Minute, store.CauseBaselineRed, previous(store.ReadinessReady))
+	failedAfterRed.Cause = store.CauseInfrastructure
 	for _, tc := range []struct {
 		name   string
 		record store.Readiness
 		want   Decision
 	}{
-		{"pending inherits", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessReady, time.Minute)},
-			Decision{Action: Dispatch, Note: NoteInherited, Inherited: base}},
-		{"running inherits", store.Readiness{State: store.ReadinessRunning, Attempts: 1, RequestedAt: now, Previous: previous(store.ReadinessReady, b.Inherit)},
-			Decision{Action: Dispatch, Note: NoteInherited, Inherited: base}},
-		{"too old", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessReady, b.Inherit+time.Second)}, checking},
-		{"previous ready without an inheritable time", store.Readiness{State: store.ReadinessPending, RequestedAt: now,
-			Previous: &store.PreviousReadiness{BaseRevision: base, EffectiveResult: store.ReadinessReady}}, checking},
-		{"previous not ready", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.CauseBaselineRed, time.Minute)}, checking},
-		{"previous error", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.CauseInfrastructure, time.Minute)}, checking},
-		{"no previous", store.Readiness{State: store.ReadinessPending, RequestedAt: now}, checking},
-		{"re-checked after cache-incomplete holds under it", store.Readiness{State: store.ReadinessPending, RequestedAt: now, EffectiveResult: store.CauseCacheIncomplete, Previous: previous(store.ReadinessReady, time.Minute)},
+		{"pending inherits", head(store.ReadinessPending, time.Minute, "", previous(store.ReadinessReady)), inherited},
+		{"running inherits at the end of the window", head(store.ReadinessRunning, b.Inherit, "", previous(store.ReadinessReady)), inherited},
+		{"past the window from the head's first request", head(store.ReadinessPending, b.Inherit+time.Second, "", previous(store.ReadinessReady)), checking},
+		{"previous not ready", head(store.ReadinessPending, time.Minute, "", previous(store.CauseBaselineRed)), checking},
+		{"previous error", head(store.ReadinessPending, time.Minute, "", previous(store.CauseInfrastructure)), checking},
+		{"no previous", head(store.ReadinessPending, time.Minute, "", nil), checking},
+		{"re-checked after cache-incomplete holds under it", head(store.ReadinessPending, time.Minute, store.CauseCacheIncomplete, previous(store.ReadinessReady)),
 			Decision{Action: Hold, Cause: store.CauseCacheIncomplete}},
-		{"re-checked after red holds under it while running", store.Readiness{State: store.ReadinessRunning, Attempts: 1, RequestedAt: now, EffectiveResult: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
+		{"re-checked after red holds under it while running", head(store.ReadinessRunning, time.Minute, store.CauseBaselineRed, previous(store.ReadinessReady)),
 			Decision{Action: Hold, Cause: store.CauseBaselineRed}},
-		{"re-checked after ready never inherits", store.Readiness{State: store.ReadinessPending, RequestedAt: now, EffectiveResult: store.ReadinessReady, Previous: previous(store.ReadinessReady, time.Minute)}, checking},
-		{"re-checked after error never inherits", store.Readiness{State: store.ReadinessPending, RequestedAt: now, EffectiveResult: store.CauseInfrastructure, Previous: previous(store.ReadinessReady, time.Minute)}, checking},
-		{"current not ready decides", store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed, EffectiveResult: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
-			Decision{Action: Hold, Cause: store.CauseBaselineRed}},
-		{"current error decides", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure, EffectiveResult: store.CauseInfrastructure, Previous: previous(store.ReadinessReady, time.Minute)},
-			Decision{Action: Warn, Warning: WarnError}},
-		{"error after a re-check of a red base holds", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure, EffectiveResult: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
-			Decision{Action: Hold, Cause: store.CauseBaselineRed}},
+		{"re-checked after ready never inherits", head(store.ReadinessPending, time.Minute, store.ReadinessReady, previous(store.ReadinessReady)), checking},
+		{"re-checked after error never inherits", head(store.ReadinessPending, time.Minute, store.CauseInfrastructure, previous(store.ReadinessReady)), checking},
+		{"current not ready decides", red, Decision{Action: Hold, Cause: store.CauseBaselineRed}},
+		{"current error decides", failed, Decision{Action: Warn, Warning: WarnError}},
+		{"error after a re-check of a red base holds", failedAfterRed, Decision{Action: Hold, Cause: store.CauseBaselineRed}},
 	} {
 		if got := Gate(tc.record, now, b, time.Time{}); got != tc.want {
 			t.Errorf("%s: %+v", tc.name, got)

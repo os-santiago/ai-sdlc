@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/forge"
@@ -212,7 +213,10 @@ func main() {
 
 // headReadinessLine is the log line of the proactive readiness request of
 // the base-branch head, or "" when readiness does not apply. It names the
-// base revision and the record's fixed state and cause only.
+// base revision and the record's fixed state and cause only, and
+// effective=<cause> when the record is not not-ready itself but its
+// effective result is a not-ready cause (a re-check in flight, or one that
+// ended in error): issues stay held under it.
 func headReadinessLine(r store.Readiness, err error) string {
 	switch {
 	case errors.Is(err, intake.ErrReadinessNotApplicable):
@@ -223,6 +227,9 @@ func headReadinessLine(r store.Readiness, err error) string {
 	line := "intake repository readiness of base revision " + r.BaseRevision + ": " + r.State
 	if r.Cause != "" {
 		line += " cause=" + r.Cause
+	}
+	if r.State != store.ReadinessNotReady && slices.Contains(store.ReadinessCauses, r.EffectiveResult) {
+		line += " effective=" + r.EffectiveResult
 	}
 	return line
 }

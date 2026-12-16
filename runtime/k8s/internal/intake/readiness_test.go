@@ -218,6 +218,10 @@ func TestReadinessRecheckReturnsTheRecordToPending(t *testing.T) {
 		t.Fatal("re-check without a record", err)
 	}
 	f.scan(t)
+	// A revision the intake never requested is refused (fifth audit, L1).
+	if _, err := f.poller.RecheckReadiness(context.Background(), strings.Repeat("9", 40), "operator", "never requested"); !errors.Is(err, ErrNoReadiness) {
+		t.Fatal("re-check of an unrequested revision", err)
+	}
 	f.finish(t, base, store.ReadinessNotReady, store.CauseCacheIncomplete)
 	got, err := f.poller.RecheckReadiness(context.Background(), "", "operator", "cache refilled")
 	if err != nil || got.BaseRevision != base || got.Before != store.ReadinessNotReady {
@@ -359,10 +363,11 @@ func (f laneFixture) anyIssue() int {
 }
 
 // A healthy repository does not wait a whole attempt on every base move:
-// while the new base revision is checked, an issue is recorded on the
-// previous base revision's recent ready result (readiness-inherited); once
-// the new revision's own result is not ready, it gates later issues. A
-// not-ready, error or too-old previous result is never inherited.
+// while the new base revision is checked, within one attempt bound of its
+// first request, an issue is recorded on the previous base revision's ready
+// result (readiness-inherited); once the new revision's own result is not
+// ready, it gates later issues. A not-ready or error previous result is
+// never inherited, nor past the window.
 func TestReadinessGateInheritsARecentReadyResultWhileTheHeadIsChecked(t *testing.T) {
 	f := readinessSetup(t, 80)
 	f.poller.ConcurrentLanes = true
@@ -399,16 +404,43 @@ func TestReadinessGateInheritsARecentReadyResultWhileTheHeadIsChecked(t *testing
 	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
 		t.Fatalf("inherited from an error record %+v", held)
 	}
-	// A ready result older than the inherit window is not inherited.
+	// Past one attempt bound from the head's first request, nothing is
+	// inherited: the head waits for its own result.
 	f.exec(t, `UPDATE repository_readiness SET state='ready',cause='',effective_result='ready' WHERE base_revision=$1`, strings.Repeat("b", 40))
-	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE base_revision=$2`,
-		int64((inherit+time.Minute)/time.Second), strings.Repeat("b", 40))
+	f.exec(t, `UPDATE repository_readiness SET first_requested_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE base_revision=$2`,
+		int64((inherit+time.Minute)/time.Second), strings.Repeat("c", 40))
 	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
-		t.Fatalf("inherited a stale result %+v", held)
+		t.Fatalf("inherited past the window %+v", held)
 	}
-	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp() WHERE base_revision=$1`, strings.Repeat("b", 40))
+	f.exec(t, `UPDATE repository_readiness SET first_requested_at=clock_timestamp() WHERE base_revision=$1`, strings.Repeat("c", 40))
 	if open := f.scan(t); open.Recorded != 1 || len(open.ReadinessInherited) != 1 {
-		t.Fatalf("a recent ready result was not inherited %+v", open)
+		t.Fatalf("a ready result was not inherited within the window %+v", open)
+	}
+}
+
+// The window is anchored to the head's own first request (fifth audit): a
+// ready result recorded long ago is inherited by a head first requested
+// just now, so a healthy repository whose deliveries take longer than one
+// attempt has no serial delay. The exposure stays one attempt bound from the
+// head's first request.
+func TestReadinessGateInheritsFromTheHeadsFirstRequest(t *testing.T) {
+	f := readinessSetup(t, 88)
+	f.poller.ConcurrentLanes = true
+	m, _ := project.Bound(f.poller.Config.Repository, f.policy.ProjectSHA256)
+	inherit := readiness.BoundsFor(m).Inherit
+	ready := f.lanes.main
+	f.scan(t)
+	f.finish(t, ready, store.ReadinessReady, "")
+	if f.scan(t).Recorded != 1 {
+		t.Fatal("not recorded on the ready base")
+	}
+	// The ready result is older than the window when the base moves.
+	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE base_revision=$2`, int64((3*inherit)/time.Second), ready)
+	f.lanes.main = strings.Repeat("b", 40)
+	f.addIssue(89)
+	inherited := f.scan(t)
+	if inherited.Recorded != 1 || len(inherited.ReadinessInherited) != 1 || inherited.ReadinessInherited[0] != (ReadinessInherited{Issue: 89, Base: f.lanes.main, Inherited: ready}) {
+		t.Fatalf("a fresh head did not inherit an older ready result %+v", inherited)
 	}
 }
 

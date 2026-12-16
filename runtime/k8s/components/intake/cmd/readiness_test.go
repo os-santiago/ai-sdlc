@@ -59,6 +59,11 @@ func TestHeadReadinessLine(t *testing.T) {
 	if line != "intake repository readiness of base revision "+readinessBase+": not-ready cause=cache-incomplete" {
 		t.Fatal(line)
 	}
+	// An error that kept an earlier not-ready cause names it.
+	line = headReadinessLine(store.Readiness{BaseRevision: readinessBase, State: store.ReadinessError, Cause: store.CauseInfrastructure, EffectiveResult: store.CauseBaselineRed}, nil)
+	if line != "intake repository readiness of base revision "+readinessBase+": error cause=infrastructure effective=baseline-red" {
+		t.Fatal(line)
+	}
 }
 
 // recheck-readiness prints the re-checked record and forwards the actor,

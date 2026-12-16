@@ -86,11 +86,11 @@ func TestReadinessJournalClaimFinishAndBoundedRetry(t *testing.T) {
 	if _, err := f.worker.RenewReadiness(ctx, stale, 30*time.Minute); err == nil {
 		t.Fatal("a foreign lease renewed")
 	}
-	recorded, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure, Runs: []ReadinessRun{{Pipeline: "maven-build-test", Module: "rest-heroes", Run: 1, State: "error"}}})
+	recorded, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure, Runs: []ReadinessRun{{Pipeline: "maven-build-test", Module: "rest-heroes", Run: 1, State: "error"}}})
 	if err != nil || recorded != ReadinessPending {
 		t.Fatal("retry", recorded, err)
 	}
-	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err == nil {
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err == nil {
 		t.Fatal("finished twice")
 	}
 	// Backoff: not due before ReadinessBackoff(1).
@@ -105,7 +105,7 @@ func TestReadinessJournalClaimFinishAndBoundedRetry(t *testing.T) {
 		if err != nil || !found || claim.Attempt != attempt {
 			t.Fatal(attempt, claim, found, err)
 		}
-		recorded, err = f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure})
+		recorded, _, err = f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure})
 		want := ReadinessPending
 		if attempt == ReadinessMaxAttempts {
 			want = ReadinessError
@@ -128,7 +128,7 @@ func TestReadinessJournalClaimFinishAndBoundedRetry(t *testing.T) {
 	}
 	// Flaky tests are recorded on a ready record, never as a cause.
 	flaky := []string{"io.example.FlakyTest.sometimes"}
-	if recorded, err = f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady, FlakyTests: flaky, FailingTests: 1}); err != nil || recorded != ReadinessReady {
+	if recorded, _, err = f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady, FlakyTests: flaky, FailingTests: 1}); err != nil || recorded != ReadinessReady {
 		t.Fatal(recorded, err)
 	}
 	latest, found, err := LatestReadiness(ctx, f.intake, f.repository)
@@ -265,7 +265,7 @@ func TestReadinessAttemptYieldsToANewerRequest(t *testing.T) {
 	if state, _, attempts := f.record(readinessBase('a')); state != ReadinessPending || attempts != 0 {
 		t.Fatal("yielded record", state, attempts)
 	}
-	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err == nil {
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err == nil {
 		t.Fatal("a yielded attempt recorded a result")
 	}
 	f.request(readinessBase('b'))
@@ -291,7 +291,7 @@ func TestReadinessCacheIncompleteIsRecheckedByTimeWithinABound(t *testing.T) {
 		if err != nil || !found || claim.BaseRevision != base {
 			t.Fatal("claim", claim, found, err)
 		}
-		if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: cause}); err != nil {
+		if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: cause}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -512,7 +512,7 @@ func TestReadinessRequestSupersedesARecordWaitingForARetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recorded, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil || recorded != ReadinessPending {
+	if recorded, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil || recorded != ReadinessPending {
 		t.Fatal(recorded, err)
 	}
 	f.request(readinessBase('b'))
@@ -543,7 +543,7 @@ func TestReadinessLapsedOlderRecordNeverRunsAfterANewerOne(t *testing.T) {
 	if state, _, attempts := f.record(readinessBase('a')); state != ReadinessPending || attempts != 0 {
 		t.Fatal("the lapsed older record was not returned to pending", state, attempts)
 	}
-	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err != nil {
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err != nil {
 		t.Fatal(err)
 	}
 	if stale, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute); err != nil || found {
@@ -554,7 +554,7 @@ func TestReadinessLapsedOlderRecordNeverRunsAfterANewerOne(t *testing.T) {
 		t.Fatal("not superseded, or a previous record for the head itself", state, head.Previous)
 	}
 	next := f.request(readinessBase('c'))
-	if next.Previous == nil || next.Previous.BaseRevision != readinessBase('b') || next.Previous.EffectiveResult != ReadinessReady || next.Previous.ReadyAt == nil {
+	if next.Previous == nil || next.Previous.BaseRevision != readinessBase('b') || next.Previous.EffectiveResult != ReadinessReady {
 		t.Fatal("previous finished record", next.Previous)
 	}
 }
@@ -656,7 +656,7 @@ func TestReadinessCurrentBaseRevisionWinsAfterARevert(t *testing.T) {
 	if yielded, err := f.worker.YieldReadiness(ctx, claimB); err != nil || yielded {
 		t.Fatal("B yielded to an earlier revision", yielded, err)
 	}
-	if _, err := f.worker.FinishReadiness(ctx, claimB, ReadinessOutcome{State: ReadinessReady}); err != nil {
+	if _, _, err := f.worker.FinishReadiness(ctx, claimB, ReadinessOutcome{State: ReadinessReady}); err != nil {
 		t.Fatal(err)
 	}
 	f.request(a)
@@ -673,7 +673,7 @@ func TestReadinessCurrentBaseRevisionWinsAfterARevert(t *testing.T) {
 	if err != nil || cb.BaseRevision != b {
 		t.Fatal(cb, err)
 	}
-	if _, err := g.worker.FinishReadiness(ctx, cb, ReadinessOutcome{State: ReadinessReady}); err != nil {
+	if _, _, err := g.worker.FinishReadiness(ctx, cb, ReadinessOutcome{State: ReadinessReady}); err != nil {
 		t.Fatal(err)
 	}
 	if back := g.request(a); back.State != ReadinessPending || back.Previous != nil {
@@ -682,9 +682,9 @@ func TestReadinessCurrentBaseRevisionWinsAfterARevert(t *testing.T) {
 }
 
 // An operator re-check of an old revision while the current one is pending
-// (third audit, B2) never starves the current revision: the intake's next
-// request supersedes the old one or, if an attempt already claimed it, makes
-// it yield before its next run.
+// (third audit, B2) never starves the current revision: the re-check does not
+// move the old revision ahead in the claim's order, so the current one is
+// claimed, and the intake's next request supersedes the old one.
 func TestReadinessRecheckOfAnOldRevisionDoesNotStarveTheCurrentOne(t *testing.T) {
 	f := newReadinessFixture(t)
 	ctx := context.Background()
@@ -694,28 +694,139 @@ func TestReadinessRecheckOfAnOldRevisionDoesNotStarveTheCurrentOne(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.worker.FinishReadiness(ctx, cx, ReadinessOutcome{State: ReadinessReady}); err != nil {
+	if _, _, err := f.worker.FinishReadiness(ctx, cx, ReadinessOutcome{State: ReadinessReady}); err != nil {
 		t.Fatal(err)
 	}
 	f.request(b)
 	if _, err := RecheckReadiness(ctx, f.intake, f.repository, x, "operator", "old revision"); err != nil {
 		t.Fatal(err)
 	}
-	claimX, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
-	if err != nil || !found || claimX.BaseRevision != x {
-		t.Fatal(claimX, found, err)
-	}
-	f.request(b)
-	if yielded, err := f.worker.YieldReadiness(ctx, claimX); err != nil || !yielded {
-		t.Fatal("the old revision's attempt did not yield to the current one", yielded, err)
+	claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || claim.BaseRevision != b {
+		t.Fatal("the current revision was starved", claim, found, err)
 	}
 	f.request(b)
 	if state, _, _ := f.record(x); state != ReadinessSuperseded {
 		t.Fatal("the old re-check was not superseded", state)
 	}
+}
+
+// A crash of the current revision's attempt does not let a re-checked
+// earlier revision run ahead of it (fifth audit, L2): the lapsed attempt is
+// claimed again.
+func TestReadinessLapsedCurrentAttemptRunsBeforeARecheckedEarlierRevision(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	x, h := readinessBase('d'), readinessBase('e')
+	f.request(x)
+	cx, _, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.worker.FinishReadiness(ctx, cx, ReadinessOutcome{State: ReadinessReady}); err != nil {
+		t.Fatal(err)
+	}
+	f.request(h)
+	if ch, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute); err != nil || !found || ch.BaseRevision != h {
+		t.Fatal(ch, found, err)
+	}
+	if _, err := RecheckReadiness(ctx, f.intake, f.repository, x, "operator", "old revision"); err != nil {
+		t.Fatal(err)
+	}
+	// The current attempt's worker crashes: its lease lapses.
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET lease_until=clock_timestamp()-interval '1 second' WHERE repository=$1 AND base_revision=$2`, f.repository, h); err != nil {
+		t.Fatal(err)
+	}
 	claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
-	if err != nil || !found || claim.BaseRevision != b {
-		t.Fatal("the current revision was starved", claim, found, err)
+	if err != nil || !found || claim.BaseRevision != h || claim.Attempt != 2 {
+		t.Fatal("a re-checked earlier revision ran ahead of the current one", claim, found, err)
+	}
+}
+
+// A re-check applies to a revision the intake requested only (fifth audit,
+// L1): a base revision without a record is refused and nothing is written.
+func TestReadinessRecheckRefusesARevisionWithoutARecord(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	f.request(readinessBase('a'))
+	if _, err := RecheckReadiness(ctx, f.intake, f.repository, readinessBase('b'), "operator", "never requested"); !errors.Is(err, ErrNoReadinessRecord) {
+		t.Fatal("re-check of an unrequested revision", err)
+	}
+	var n int
+	if err := f.admin.Pool.QueryRow(`SELECT count(*) FROM repository_readiness WHERE repository=$1`, f.repository).Scan(&n); err != nil || n != 1 {
+		t.Fatal("a refused re-check wrote a record", n, err)
+	}
+}
+
+// A cache-incomplete re-check whose attempts all end in an infrastructure
+// error keeps cache-incomplete as its effective result and is re-checked by
+// time again, within the same bound (fifth audit, M1): the hold never
+// outlives the bound.
+func TestReadinessCacheRecheckEndingInErrorIsRecheckedAgainWithinTheBound(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	base := readinessBase('c')
+	age := func() {
+		t.Helper()
+		if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET finished_at=clock_timestamp()-$2::bigint*interval '1 second' WHERE repository=$1`,
+			f.repository, int64((CacheRecheckAfter+time.Minute)/time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fail := func() {
+		t.Helper()
+		for attempt := 1; attempt <= ReadinessMaxAttempts; attempt++ {
+			if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET next_attempt_at=clock_timestamp() WHERE repository=$1`, f.repository); err != nil {
+				t.Fatal(err)
+			}
+			claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+			if err != nil || !found {
+				t.Fatal(attempt, found, err)
+			}
+			if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	f.request(base)
+	claim, _, _ := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete}); err != nil {
+		t.Fatal(err)
+	}
+	for recheck := 1; recheck <= MaxCacheRechecks; recheck++ {
+		age()
+		if r := f.request(base); r.State != ReadinessPending || r.EffectiveResult != CauseCacheIncomplete {
+			t.Fatal("not re-checked", recheck, r.State, r.EffectiveResult)
+		}
+		fail()
+		if r := f.request(base); r.State != ReadinessError || r.EffectiveResult != CauseCacheIncomplete {
+			t.Fatal("error after the cache re-check", recheck, r.State, r.EffectiveResult)
+		}
+	}
+	age()
+	if r := f.request(base); r.State != ReadinessError || r.EffectiveResult != CauseCacheIncomplete {
+		t.Fatal("re-checked past MaxCacheRechecks", r.State, r.EffectiveResult)
+	}
+	// An error with no not-ready result is never re-checked by time.
+	g := newReadinessFixture(t)
+	g.request(base)
+	for attempt := 1; attempt <= ReadinessMaxAttempts; attempt++ {
+		if _, err := g.admin.Pool.Exec(`UPDATE repository_readiness SET next_attempt_at=clock_timestamp() WHERE repository=$1`, g.repository); err != nil {
+			t.Fatal(err)
+		}
+		claim, _, err := g.worker.ClaimReadiness(ctx, g.repository, 30*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := g.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := g.admin.Pool.Exec(`UPDATE repository_readiness SET finished_at=clock_timestamp()-interval '10 hours' WHERE repository=$1`, g.repository); err != nil {
+		t.Fatal(err)
+	}
+	if r := g.request(base); r.State != ReadinessError || r.EffectiveResult != CauseInfrastructure {
+		t.Fatal("an infrastructure error was re-checked by time", r.State, r.EffectiveResult)
 	}
 }
 
@@ -731,7 +842,7 @@ func TestReadinessRecheckOfAnOldRevisionNeverPreemptsTheRunningCurrentOne(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.worker.FinishReadiness(ctx, cx, ReadinessOutcome{State: ReadinessReady}); err != nil {
+	if _, _, err := f.worker.FinishReadiness(ctx, cx, ReadinessOutcome{State: ReadinessReady}); err != nil {
 		t.Fatal(err)
 	}
 	f.request(b)
@@ -749,7 +860,7 @@ func TestReadinessRecheckOfAnOldRevisionNeverPreemptsTheRunningCurrentOne(t *tes
 	if state, _, _ := f.record(x); state != ReadinessSuperseded {
 		t.Fatal("the old re-check was not superseded", state)
 	}
-	if recorded, err := f.worker.FinishReadiness(ctx, claimB, ReadinessOutcome{State: ReadinessReady}); err != nil || recorded != ReadinessReady {
+	if recorded, _, err := f.worker.FinishReadiness(ctx, claimB, ReadinessOutcome{State: ReadinessReady}); err != nil || recorded != ReadinessReady {
 		t.Fatal(recorded, err)
 	}
 }
@@ -757,15 +868,15 @@ func TestReadinessRecheckOfAnOldRevisionNeverPreemptsTheRunningCurrentOne(t *tes
 // The effective result is written only by a recorded result: both re-check
 // paths keep it, a supersede keeps it, and an error keeps an earlier
 // not-ready cause (fourth audit, M1) but is infrastructure otherwise. The
-// next revision's previous record is the superseded re-check, with no
-// inheritable time (fourth audit, H1).
+// next revision's previous record is the superseded re-check (fourth
+// audit, H1).
 func TestReadinessEffectiveResultSurvivesRechecksSupersedesAndErrors(t *testing.T) {
 	f := newReadinessFixture(t)
 	ctx := context.Background()
 	base := readinessBase('f')
 	f.request(base)
 	claim, _, _ := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
-	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete}); err != nil {
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete}); err != nil {
 		t.Fatal(err)
 	}
 	if r := f.request(base); r.EffectiveResult != CauseCacheIncomplete {
@@ -778,7 +889,7 @@ func TestReadinessEffectiveResultSurvivesRechecksSupersedesAndErrors(t *testing.
 		t.Fatal("automatic re-check", r.State, r.EffectiveResult)
 	}
 	claim, _, _ = f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
-	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseBaselineRed}); err != nil {
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseBaselineRed}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := RecheckReadiness(ctx, f.intake, f.repository, base, "operator", "fixed"); err != nil {
@@ -796,7 +907,7 @@ func TestReadinessEffectiveResultSurvivesRechecksSupersedesAndErrors(t *testing.
 		if err != nil || !found {
 			t.Fatal(attempt, found, err)
 		}
-		if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil {
+		if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -810,7 +921,7 @@ func TestReadinessEffectiveResultSurvivesRechecksSupersedesAndErrors(t *testing.
 	}
 	next := f.request(readinessBase('9'))
 	if state, _, _ := f.record(base); state != ReadinessSuperseded || next.Previous == nil || next.Previous.BaseRevision != base ||
-		next.Previous.EffectiveResult != CauseBaselineRed || next.Previous.ReadyAt != nil {
+		next.Previous.EffectiveResult != CauseBaselineRed {
 		t.Fatal("previous across a superseded re-check", state, next.Previous)
 	}
 	// An error with no earlier not-ready result is infrastructure.
@@ -824,7 +935,7 @@ func TestReadinessEffectiveResultSurvivesRechecksSupersedesAndErrors(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := g.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil {
+		if _, _, err := g.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil {
 			t.Fatal(err)
 		}
 	}

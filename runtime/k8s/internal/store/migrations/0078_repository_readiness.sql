@@ -25,7 +25,9 @@
 --   - ready / not-ready: the named result (cause baseline-red,
 --     cache-incomplete or verification-unrunnable). A cache-incomplete
 --     result is requested again by the intake after 30 minutes, at most 4
---     times (auto_rechecks), since the CI cache fill may still be running;
+--     times (auto_rechecks), since the CI cache fill may still be running
+--     (also when such a re-check ended in error, which keeps
+--     cache-incomplete as the effective result);
 --   - error: every attempt (at most 3) ended in an infrastructure error. The
 --     intake then records issues with a warning (fail open) instead of
 --     holding them on evidence it does not have;
@@ -34,7 +36,8 @@
 --     one), so it is never run.
 --
 -- An operator re-check (the intake's recheck-readiness subcommand) returns
--- the record of a base revision to pending and records who asked and why.
+-- the existing record of a base revision to pending and records who asked
+-- and why; a revision without a record is refused.
 -- The table is created empty and no migration fills it.
 CREATE TABLE repository_readiness (
     repository text NOT NULL CHECK (repository ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'),

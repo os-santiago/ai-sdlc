@@ -82,6 +82,10 @@ const MaxReadinessRuns = 32
 // SQL and row contents are never returned.
 var ErrReadiness = errors.New("repository readiness journal denied")
 
+// ErrNoReadinessRecord is RecheckReadiness's refusal of a base revision the
+// intake never requested: a re-check applies to an existing record only.
+var ErrNoReadinessRecord = errors.New("no repository readiness record for the base revision")
+
 var (
 	readinessRevision = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	// ReadinessTestName is the charset a known-flaky test name must match
@@ -127,10 +131,6 @@ type Readiness struct {
 type PreviousReadiness struct {
 	BaseRevision    string
 	EffectiveResult string
-	// ReadyAt is when its ready result was recorded, set only while the
-	// record is ready (a re-checked or superseded record has no
-	// inheritable time).
-	ReadyAt *time.Time
 }
 
 // effectiveResultOnError is the effective result an error records: an
@@ -278,10 +278,12 @@ func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) 
 		// CI cache fill: it is requested again once CacheRecheckAfter old,
 		// at most MaxCacheRechecks times. The hold continues under
 		// cache-incomplete (the effective result) until the re-check
-		// finishes.
+		// finishes. A re-check that ended in error keeps cache-incomplete as
+		// its effective result and is requested again the same way, so the
+		// hold never outlives the bound.
 		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',cause='',attempts=0,auto_rechecks=auto_rechecks+1,next_attempt_at=clock_timestamp(),
  requested_at=clock_timestamp(),started_at=NULL,finished_at=NULL
- WHERE repository=$1 AND base_revision=$2 AND state='not-ready' AND cause='`+CauseCacheIncomplete+`' AND auto_rechecks<$3
+ WHERE repository=$1 AND base_revision=$2 AND state IN ('not-ready','error') AND effective_result='`+CauseCacheIncomplete+`' AND auto_rechecks<$3
  AND finished_at<=clock_timestamp()-$4::bigint*interval '1 second'`, repository, base, MaxCacheRechecks, int64(CacheRecheckAfter/time.Second)); err != nil {
 			return Readiness{}, ErrReadiness
 		}
@@ -303,8 +305,8 @@ func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) 
 		return Readiness{}, ErrReadiness
 	}
 	var previous PreviousReadiness
-	err = tx.QueryRowContext(ctx, `SELECT base_revision,effective_result,CASE WHEN state='ready' THEN finished_at END FROM repository_readiness
- WHERE repository=$1 AND base_revision<>$2 AND effective_result<>'' AND first_requested_at<$3 ORDER BY first_requested_at DESC LIMIT 1`, repository, base, r.FirstRequestedAt).Scan(&previous.BaseRevision, &previous.EffectiveResult, &previous.ReadyAt)
+	err = tx.QueryRowContext(ctx, `SELECT base_revision,effective_result FROM repository_readiness
+ WHERE repository=$1 AND base_revision<>$2 AND effective_result<>'' AND first_requested_at<$3 ORDER BY first_requested_at DESC LIMIT 1`, repository, base, r.FirstRequestedAt).Scan(&previous.BaseRevision, &previous.EffectiveResult)
 	switch {
 	case err == nil:
 		r.Previous = &previous
@@ -316,14 +318,18 @@ func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) 
 
 // RecheckReadiness is the operator's re-check (the intake's recheck-readiness
 // subcommand): it returns the base revision's record to pending with no
-// attempts, records who asked and why, and requests the record when there is
-// none. A record that is running keeps its attempt; the re-check then applies
-// to the next one. It reports the state the record had ("" when it had none).
+// attempts and records who asked and why. It refuses a base revision without
+// a record (ErrNoReadinessRecord): only a revision the intake requested can be
+// re-checked. A record that is running keeps its attempt; the re-check then
+// applies to the next one. It reports the state the record had.
 // The record keeps its effective result, so the gate holds under a not-ready
 // one while it is checked again and never inherits an earlier revision's
-// result for it. Only the current base revision runs: a re-check of another
-// revision is superseded by the intake's next request, and a running attempt
-// never yields to it (YieldReadiness yields to later revisions only).
+// result for it. Only the current base revision runs: a re-check moves
+// requested_at (the claim's order) only for the repository's latest revision
+// by first request, so a re-check of an earlier revision never runs ahead of
+// the current one (also after a crash of its attempt) and is superseded by
+// the intake's next request; a running attempt never yields to it
+// (YieldReadiness yields to later revisions only).
 func RecheckReadiness(ctx context.Context, db *DB, repository, base, actor, note string) (string, error) {
 	if db == nil || !validReadinessKey(repository, base) || !readinessActor.MatchString(actor) || note == "" || len([]rune(note)) > 200 {
 		return "", ErrReadiness
@@ -336,10 +342,7 @@ func RecheckReadiness(ctx context.Context, db *DB, repository, base, actor, note
 		err := tx.QueryRowContext(ctx, `SELECT state FROM repository_readiness WHERE repository=$1 AND base_revision=$2 FOR UPDATE`, repository, base).Scan(&before)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			_, err = tx.ExecContext(ctx, `INSERT INTO repository_readiness(repository,base_revision) VALUES($1,$2)`, repository, base)
-			if err != nil {
-				return err
-			}
+			return ErrNoReadinessRecord
 		case err != nil:
 			return err
 		case before == ReadinessRunning:
@@ -348,10 +351,14 @@ func RecheckReadiness(ctx context.Context, db *DB, repository, base, actor, note
 			// to re-check once it has finished.
 			return nil
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',cause='',attempts=0,auto_rechecks=0,next_attempt_at=clock_timestamp(),requested_at=clock_timestamp(),
+		_, err = tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',cause='',attempts=0,auto_rechecks=0,next_attempt_at=clock_timestamp(),
+ requested_at=CASE WHEN EXISTS (SELECT 1 FROM repository_readiness o WHERE o.repository=$1 AND o.first_requested_at>repository_readiness.first_requested_at) THEN requested_at ELSE clock_timestamp() END,
  started_at=NULL,finished_at=NULL,recheck_actor=$3,recheck_note=$4,rechecked_at=clock_timestamp() WHERE repository=$1 AND base_revision=$2`, repository, base, actor, note)
 		return err
 	})
+	if errors.Is(err, ErrNoReadinessRecord) {
+		return "", ErrNoReadinessRecord
+	}
 	if err != nil {
 		return "", ErrReadiness
 	}
@@ -509,10 +516,12 @@ func (db *DB) YieldReadiness(ctx context.Context, claim ReadinessClaim) (bool, e
 // FinishReadiness records an attempt's outcome under its lease, exactly once:
 // a named result (ready or not-ready), or an infrastructure error, which
 // returns the record to pending after ReadinessBackoff while attempts remain
-// and records ReadinessError on the last one.
-func (db *DB) FinishReadiness(ctx context.Context, claim ReadinessClaim, o ReadinessOutcome) (string, error) {
+// and records ReadinessError on the last one. It returns the recorded state
+// and the record's effective result (an error, or a retry, keeps an earlier
+// not-ready cause: issues stay held under it).
+func (db *DB) FinishReadiness(ctx context.Context, claim ReadinessClaim, o ReadinessOutcome) (string, string, error) {
 	if !validReadinessKey(claim.Repository, claim.BaseRevision) || claim.Token == "" || !o.valid() {
-		return "", ErrReadiness
+		return "", "", ErrReadiness
 	}
 	if o.FlakyTests == nil {
 		o.FlakyTests = []string{}
@@ -523,23 +532,23 @@ func (db *DB) FinishReadiness(ctx context.Context, claim ReadinessClaim, o Readi
 	flaky, _ := json.Marshal(o.FlakyTests)
 	runs, _ := json.Marshal(o.Runs)
 	if AssertComponent(ctx, db.Pool, "worker") != nil {
-		return "", ErrReadiness
+		return "", "", ErrReadiness
 	}
 	state, cause := o.State, o.Cause
 	query := `UPDATE repository_readiness SET state=$4,cause=$5,effective_result=CASE WHEN $4='` + ReadinessError + `' THEN ` + effectiveResultOnError + ` WHEN $4='` + ReadinessReady + `' THEN 'ready' ELSE $5 END,flaky_tests=$6,failing_tests=$7,pipeline_runs=$8,lease_token=NULL,lease_until=NULL,finished_at=clock_timestamp()
- WHERE repository=$1 AND base_revision=$2 AND lease_token=$3 AND state='running' RETURNING state`
+ WHERE repository=$1 AND base_revision=$2 AND lease_token=$3 AND state='running' RETURNING state,effective_result`
 	args := []any{claim.Repository, claim.BaseRevision, claim.Token, state, cause, flaky, o.FailingTests, runs}
 	if o.State == ReadinessError && claim.Attempt < ReadinessMaxAttempts {
 		query = `UPDATE repository_readiness SET state='pending',cause='',pipeline_runs=$4,lease_token=NULL,lease_until=NULL,
   next_attempt_at=clock_timestamp()+$5::bigint*interval '1 second'
- WHERE repository=$1 AND base_revision=$2 AND lease_token=$3 AND state='running' RETURNING state`
+ WHERE repository=$1 AND base_revision=$2 AND lease_token=$3 AND state='running' RETURNING state,effective_result`
 		args = []any{claim.Repository, claim.BaseRevision, claim.Token, runs, int64(ReadinessBackoff(claim.Attempt) / time.Second)}
 	}
-	var recorded string
-	if err := db.Pool.QueryRowContext(ctx, query, args...).Scan(&recorded); err != nil {
-		return "", ErrReadiness
+	var recorded, effective string
+	if err := db.Pool.QueryRowContext(ctx, query, args...).Scan(&recorded, &effective); err != nil {
+		return "", "", ErrReadiness
 	}
-	return recorded, nil
+	return recorded, effective, nil
 }
 
 // HoldIssueNotReady records that issue waits for the repository's

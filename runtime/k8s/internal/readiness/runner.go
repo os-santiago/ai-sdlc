@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 type Journal interface {
 	ClaimReadiness(ctx context.Context, repository string, lease time.Duration) (store.ReadinessClaim, bool, error)
 	RenewReadiness(ctx context.Context, claim store.ReadinessClaim, lease time.Duration) (store.ReadinessClaim, error)
-	FinishReadiness(ctx context.Context, claim store.ReadinessClaim, o store.ReadinessOutcome) (string, error)
+	FinishReadiness(ctx context.Context, claim store.ReadinessClaim, o store.ReadinessOutcome) (string, string, error)
 	YieldReadiness(ctx context.Context, claim store.ReadinessClaim) (bool, error)
 }
 
@@ -84,6 +85,10 @@ type Report struct {
 	Attempt      int
 	Recorded     string
 	Cause        string
+	// Effective is the record's effective result after a retry or an
+	// error: a not-ready cause the base revision had before (issues stay
+	// held under it), or "".
+	Effective    string
 	FlakyTests   []string
 	Dropped      int
 	FailingTests int
@@ -91,8 +96,10 @@ type Report struct {
 
 // Line is the worker's log line of a step (the doctor's repository-readiness
 // check reads the newest one; docs/operations/repository-readiness.md). It
-// names the repository, the base revision, fixed result words and causes,
-// counts and known-flaky test names that passed store.ReadinessTestName.
+// names the repository, the base revision, fixed result words and causes
+// (effective=<cause> when a retry or an error kept an earlier not-ready
+// cause), counts and known-flaky test names that passed
+// store.ReadinessTestName.
 func (r Report) Line() string {
 	result := r.Recorded
 	switch r.Recorded {
@@ -107,6 +114,9 @@ func (r Report) Line() string {
 	line := fmt.Sprintf("repository readiness %s %s: %s attempt=%d/%d", r.Repository, r.BaseRevision, result, r.Attempt, store.ReadinessMaxAttempts)
 	if r.Cause != "" {
 		line += " cause=" + r.Cause
+	}
+	if r.Effective != "" {
+		line += " effective=" + r.Effective
 	}
 	if r.FailingTests > 0 {
 		line += fmt.Sprintf(" failingTests=%d", r.FailingTests)
@@ -192,13 +202,16 @@ func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 	report.Cause, report.FlakyTests, report.Dropped, report.FailingTests = decided.Outcome.Cause, decided.Outcome.FlakyTests, decided.Dropped, decided.Outcome.FailingTests
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer stop()
-	recorded, ferr := r.Journal.FinishReadiness(finish, claim, decided.Outcome)
+	recorded, effective, ferr := r.Journal.FinishReadiness(finish, claim, decided.Outcome)
 	if ferr != nil {
 		return report, true, ErrRunner
 	}
 	report.Recorded = recorded
 	if recorded == store.ReadinessPending {
 		report.Cause = store.CauseInfrastructure
+	}
+	if (recorded == store.ReadinessPending || recorded == store.ReadinessError) && slices.Contains(store.ReadinessCauses, effective) {
+		report.Effective = effective
 	}
 	return report, true, nil
 }

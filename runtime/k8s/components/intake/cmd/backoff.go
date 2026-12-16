@@ -101,7 +101,7 @@ func recheck(ctx context.Context, args []string, resetter backoffResetter, out i
 	result, err := resetter.RecheckReadiness(ctx, *revision, *actor, *note)
 	switch {
 	case errors.Is(err, intake.ErrNoReadiness):
-		return errors.New("the repository has no readiness record yet: the intake requests one with the next eligible issue or head refresh")
+		return errors.New("no readiness record for that base revision (or the repository has none yet): only a revision the intake requested can be re-checked; the intake requests the base-branch head with the next eligible issue or head refresh")
 	case err != nil:
 		return errors.New("the re-check was refused (actor, note or revision invalid) or the intake journal is unavailable")
 	}
