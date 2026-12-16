@@ -804,10 +804,16 @@ reviewer confirmation reads the candidate's test files and is asked whether
 they would pass whatever the code does; the operator's confirmation stays
 the final safeguard.
 
-**Upgrade.** Commands signed under `decide/v11` no longer verify, so drain
-the inner loop (no verification queued or claimed) before upgrading. No
-schema, chart value, installer option or image contract changes beyond the
-verifier's revision.
+**Upgrade.** `decide/v12` changes the recipe revision, so work signed under
+`decide/v11` is rejected or skipped after the upgrade at every later stage
+that checks it, not only verification: a passed verification still waiting
+for review, publication or merge, or a pull request already opened from
+it, is not carried forward, and nothing converts its evidence. Upgrade with
+no lane in flight (no work item between admission and merge), or re-label
+the affected work afterwards, as for `decide/v11`
+([independent review](../operations/independent-review-controller.md)).
+The signature check is not relaxed. No schema, chart value, installer
+option or image contract changes beyond the verifier's revision.
 
 ### Rules `decide/v8` (issue #1092)
 
