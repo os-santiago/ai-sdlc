@@ -162,6 +162,17 @@ func TestPreparationAddsTheContextPack(t *testing.T) {
 	if !slices.Equal(packed, []string{"symbol:src/main/java/Document.java", "test:src/test/java/DocumentTest.java"}) {
 		t.Fatalf("pack %q", packed)
 	}
+	// The module map lists the module's build file, roots and in-scope files
+	// with their sizes; the out-of-scope README is neither listed nor counted.
+	pack := a.ContextPack
+	if pack.Version != contextpack.VersionMap || len(pack.Modules) != 1 || pack.Modules[0].Path != "src" || pack.Modules[0].Build != "src/pom.xml" ||
+		!slices.Equal(pack.Modules[0].Roots, []string{"src/main/java", "src/test/java"}) || pack.Modules[0].MoreFiles != 0 || len(pack.Modules[0].Dirs) != 3 ||
+		pack.Modules[0].Dirs[1].Path != "src/main/java" || pack.Modules[0].Dirs[1].Files[0] != (contextpack.Entry{Name: "Document.java", Bytes: len("class Document {}\n")}) {
+		t.Fatalf("module map %+v", pack.Modules)
+	}
+	if raw, _ := json.Marshal(pack); strings.Contains(string(raw), "README") {
+		t.Fatal("an out-of-scope file reached the map")
+	}
 }
 
 // The pack and the tree digest come from the same bundle: a delta applied to
