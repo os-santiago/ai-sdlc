@@ -8,11 +8,15 @@ rules is checked against the corpus without copying them here.
 import copy
 import json
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import evalcorpus
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import admission_readiness  # noqa: E402  (tools/: the readiness rules, read from readiness.go)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -66,6 +70,17 @@ def criteria(body):
     return items, body[:found.start()] + (rest[end.start():] if end else '')
 
 
+def nested_criteria(body):
+    """The criteria section as admission_readiness.section_items, for the readiness context rule."""
+    found = CANONICAL.search(body)
+    if not found:
+        return []
+    rest = body[found.end():]
+    end = NEXT_HEADING.search(rest)
+    section = rest[:end.start()] if end else rest
+    return admission_readiness.section_items(section)
+
+
 def admission(title, body):
     """Decision and risk as admission.Evaluate would decide on the text alone
     (an authorized actor and a complete identity assumed)."""
@@ -81,6 +96,10 @@ def admission(title, body):
         return 'requires-decomposition', 'low'
     if any(p.search(text) for p in ELEVATED):
         return 'needs-human', 'high'
+    # Readiness (RD2/RD4), with the patterns readiness.go compiles; the Go
+    # test TestReadinessKeepsEvaluationCorpusOutcomes runs the full rules.
+    if admission_readiness.refusals(nested_criteria(body)):
+        return 'needs-clarification', 'low'
     return 'accepted', 'low'
 
 

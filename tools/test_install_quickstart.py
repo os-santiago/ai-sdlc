@@ -790,7 +790,7 @@ class QuickstartFlowTests(Fixture):
 
     def test_the_review_stop_is_not_a_failure_and_prints_the_rerun_command(self):
         # #1120 item 1.
-        def proposal(repository, output, force=False):
+        def proposal(repository, output, force=False, keep_existing_form=False):
             output.write_text('{}')
             output.with_name(output.name + '.review.md').write_text('# REVIEW BEFORE USE')
             return output

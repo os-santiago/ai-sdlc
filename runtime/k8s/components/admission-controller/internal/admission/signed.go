@@ -54,6 +54,7 @@ func signedEffect(component *bootstrap.Component, config intake.Config, trusted 
 			result.Decision = Rejected
 			result.Reasons = []string{"Issue is closed or its current admission authorization was withdrawn."}
 			result.Codes = []string{string(admissionfeedback.Ineligible)}
+			result.Warnings, result.WarningCodes = nil, nil
 		}
 		decision := intake.Admission{Snapshot: snapshot, Decision: string(result.Decision), Risk: result.Risk, Reasons: result.Reasons, RequiredGates: result.RequiredGates, PolicyVersion: result.PolicyVersion}
 		if err := decision.Validate(config); err != nil {
@@ -104,12 +105,18 @@ func recordFeedbackIsolated(ctx context.Context, tx *sql.Tx, snapshot intake.Sna
 // can act on, in the decision's own transaction (docs/operations/
 // admission-feedback.md). An ineligible snapshot (closed issue, withdrawn
 // label or authorization) is never commented. The journal keeps one comment
-// per issue content revision; it holds only the fixed codes.
+// per issue content revision; it holds only the fixed codes: the blocking
+// codes and the advisory readiness codes, which the comment lists apart.
 func recordFeedback(ctx context.Context, tx *sql.Tx, snapshot intake.Snapshot, result Result) (bool, error) {
 	if !snapshot.Eligible || !admissionfeedback.Commented(string(result.Decision)) {
 		return false, nil
 	}
-	codes, err := admissionfeedback.Normalize(result.Codes)
+	codes, err := admissionfeedback.Normalize(append(slices.Clone(result.Codes), result.WarningCodes...))
+	if err != nil {
+		// Advisories never cost the author the comment: past the code
+		// bound, only the blocking codes are journaled.
+		codes, err = admissionfeedback.Normalize(result.Codes)
+	}
 	if err != nil || slices.Contains(codes, string(admissionfeedback.Ineligible)) {
 		return false, errors.New("invalid admission feedback")
 	}

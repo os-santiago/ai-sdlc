@@ -1,0 +1,235 @@
+{
+ "notVague": [
+  "`TrimValues(m)` returns a new map.",
+  "A `picture` longer than 2048 characters returns `400`.",
+  "Search returns the same results",
+  "Heroes are sorted alphabetically by name",
+  "Sorting ignores case",
+  "Users can filter villains by name",
+  "Fights are ordered newest first",
+  "The heroes list is paginated",
+  "Deleting a hero removes it from the list",
+  "Search is case-insensitive",
+  "The hero name is trimmed before saving",
+  "La lista de héroes se ordena por nombre",
+  "La búsqueda no distingue mayúsculas de minúsculas",
+  "El formulario muestra un mensaje cuando el nombre está vacío",
+  "Search answers in under 200 ms, faster than today.",
+  "`GET /heroes` works correctly with an empty database.",
+  "The navigation bar is fixed to the top of the page while scrolling",
+  "The hero picture URL is resolved against the API base URL",
+  "The validation message is improved: it names the field that failed",
+  "Error pages show a user-friendly message instead of a stack trace",
+  "The villain form works well with keyboard navigation: Tab moves between fields",
+  "The parser is robust to trailing whitespace in the name",
+  "The heroes list uses the optimized query from the repository",
+  "Error messages tell the user which field is wrong, making them easier to fix",
+  "Los resultados exactos aparecen primero para una mejor búsqueda",
+  "El botón de guardar queda visible para que sea más fácil guardar",
+  "Exact name matches appear before partial matches for better relevance",
+  "The search box is focused when the page loads to make searching easier",
+  "The cleaner job removes expired sessions",
+  "The client is robust against a dropped connection and retries once",
+  "Audit logging is enhanced with the actor and timestamp",
+  "Contrast improves to meet WCAG AA on the hero card",
+  "Hero images are cached so repeat visits are faster",
+  "The login redirect loop is fixed",
+  "Title is fixed",
+  "Navigation bar is fixed",
+  "The hero import is stable",
+  "La importación de héroes es estable",
+  "Dark mode looks good"
+ ],
+ "vague": [
+  "The thing is fixed.",
+  "Search is faster.",
+  "The experience feels smoother and more intuitive.",
+  "Users are happier with it.",
+  "The code works correctly.",
+  "Should work as appropriate.",
+  "La búsqueda funciona correctamente.",
+  "La pantalla es más rápida y mejor.",
+  "A tela fica mais rápida e melhorada.",
+  "It works correctly",
+  "Faster",
+  "Funciona correctamente",
+  "LA PANTALLA ES MÁS RÁPIDA",
+  "The bug is fixed",
+  "The page loads faster.",
+  "Error handling is improved.",
+  "The form is more intuitive.",
+  "El problema está resuelto.",
+  "This is good.",
+  "Everything works fine."
+ ],
+ "contradictory": [
+  [
+   "`POST /api/heroes` with an empty `name` returns `400`.",
+   "`POST /api/heroes` with an empty `name` returns `422`."
+  ],
+  [
+   "`Midpoint(2, 8)` returns 5.",
+   "`Midpoint(2, 8)` returns 6."
+  ],
+  [
+   "The `name` field accepts at most 50 characters.",
+   "The `name` field accepts at most 100 characters."
+  ],
+  [
+   "`p95` never exceeds 200 ms.",
+   "`p95` never exceeds 500 ms."
+  ],
+  [
+   "`p95` does not exceed 200 ms.",
+   "`p95` does not exceed 500 ms."
+  ],
+  [
+   "GET /api/fights responds with 200.",
+   "GET /api/fights responds with 204."
+  ],
+  [
+   "The `size` parameter is <= 20.",
+   "The `size` parameter is <= 50."
+  ],
+  [
+   "`x` returns 99999999999999999999998.",
+   "`x` returns 99999999999999999999999."
+  ]
+ ],
+ "consistent": [
+  [
+   "`GET /items?page=1` returns 10 items.",
+   "`GET /items?page=2` returns 10 items."
+  ],
+  [
+   "`Midpoint(2, 8)` returns 5.",
+   "`Midpoint(4, 8)` returns 6."
+  ],
+  [
+   "`GET /api/heroes/1` returns `200`.",
+   "`GET /api/heroes/999` returns `404`."
+  ],
+  [
+   "A `picture` longer than 2048 characters returns `400`.",
+   "Tests cover a 2049-character `picture`."
+  ],
+  [
+   "An `otherName` longer than 255 characters returns `400`.",
+   "An `otherName` of exactly 255 characters is accepted."
+  ],
+  [
+   "`name` shows at most 20 characters in the list view.",
+   "`name` stores at most 255 characters in the database."
+  ],
+  [
+   "`size` defaults to at most 20 items.",
+   "`size` accepts at most 100 items."
+  ],
+  [
+   "`p95` is at most 200 ms in staging.",
+   "`p95` is at most 500 ms in production."
+  ],
+  [
+   "`p95` never exceeds 200 ms in staging.",
+   "`p95` never exceeds 500 ms in production."
+  ],
+  [
+   "The `name` field accepts at most 50 characters.",
+   "The `name` field is validated to at most 100 characters."
+  ],
+  [
+   "The `name` field accepts at most 50 characters.",
+   "For villains, the `name` field accepts at most 100 characters."
+  ],
+  [
+   "A `title` longer than 80 characters returns `400`.",
+   "A `title` longer than 120 characters returns `400`."
+  ],
+  [
+   "Page sizes over 100 are rejected.",
+   "Page sizes over 1000 are rejected."
+  ],
+  [
+   "Requests longer than 10 seconds time out.",
+   "Requests longer than 30 seconds time out."
+  ],
+  [
+   "`limit` < 10 is refused.",
+   "`limit` < 20 is refused."
+  ],
+  [
+   "The client uses http 1 for `GET /a`.",
+   "The client uses http 2 for `GET /a`."
+  ],
+  [
+   "`GET /A` returns `200`.",
+   "`GET /a` returns `404`."
+  ],
+  [
+   "Leading zeros: `code` returns 0400.",
+   "Leading zeros: `code` returns 400."
+  ],
+  [
+   "`x` returns 99999999999999999999999.",
+   "`x` returns 99999999999999999999999."
+  ],
+  [
+   "A password of at least 8 characters is accepted.",
+   "A password of at least 12 characters is accepted."
+  ]
+ ],
+ "nested": [
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- For villains:\n  - `GET /api/item/{id}` returns `404`\n- For heroes:\n  - `GET /api/item/{id}` returns `200`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- Before the fix:\n  - `GET /api/heroes` returns `500`\n- After the fix:\n  - `GET /api/heroes` returns `200`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- With `FEATURE_X=true`:\n  - `GET /api/fights` returns `200`\n- With `FEATURE_X=false`:\n  - `GET /api/fights` returns `404`\n"
+  },
+  {
+   "contradictory": true,
+   "body": "## Acceptance criteria\n\n- For villains:\n  - `GET /api/item/{id}` returns `404`\n  - `GET /api/item/{id}` returns `410`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n**As an anonymous user**\n- `DELETE /api/heroes/{id}` returns `401`\n\n**As an admin**\n- `DELETE /api/heroes/{id}` returns `204`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\nFor villains:\n- `GET /api/item/{id}` returns `404`\n\nFor heroes:\n- `GET /api/item/{id}` returns `200`\n"
+  },
+  {
+   "contradictory": true,
+   "body": "## Acceptance criteria\n\nFor villains:\n- `GET /api/item/{id}` returns `404`\n- `GET /api/item/{id}` returns `410`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- Before this change, with the default configuration and\n  an empty database:\n  - `GET /api/heroes/random` returns `500`\n- After this change, with the default configuration and\n  an empty database:\n  - `GET /api/heroes/random` returns `404`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\nFor a request from a villain account, on the public\nheroes endpoint:\n- `GET /api/heroes` returns `403`\n\nFor a request from a hero account, on the public\nheroes endpoint:\n- `GET /api/heroes` returns `200`\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- `GET /api/heroes` returns `403` for a request\n  from a villain account\n- `GET /api/heroes` returns `200` for a request\n  from a hero account\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\n- If the upstream returns 404:\n  - `GET /x` returns 200\n- If the upstream returns 500:\n  - `GET /x` returns 200\n"
+  },
+  {
+   "contradictory": true,
+   "body": "## Acceptance criteria\n\n- If the upstream returns 404:\n  - `GET /x` returns 200\n  - `GET /x` returns 502\n"
+  },
+  {
+   "contradictory": false,
+   "body": "## Acceptance criteria\n\nFor heroes:\n\n```text\nexample\n```\n\n- `GET /x` returns `200`\n\nFor villains:\n\n```text\nexample\n```\n\n- `GET /x` returns `404`\n"
+  }
+ ]
+}

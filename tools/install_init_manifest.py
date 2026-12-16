@@ -41,7 +41,17 @@ Functions for the quickstart wizard (Q1):
     checkout(repository, path=None) -> context manager yielding a Path
     init_manifest(repository, path=None, output=None, force=False, ecosystem=None,
                   modules=None, check=None) -> dict
-    write_proposal(repository, output, path=None, force=False) -> Path   (quickstart seam)
+    write_proposal(repository, output, path=None, force=False, keep_existing_form=False) -> Path   (quickstart seam)
+    issue_form(repository, modules=()) -> str      (the target repository's issue form, #1340)
+
+Beside the manifest it also writes `<manifest>.issue-form.yml`, a GitHub
+issue form for the target repository (`--no-issue-form` skips it). The
+operator reviews it and commits it there as `.github/ISSUE_TEMPLATE/ai-sdlc.yml`:
+this tool never writes to, pushes to or opens anything in the target
+repository. An issue filed with the form renders the section headings
+admission reads (`### Acceptance criteria` above all) and asks for what the
+admission readiness rules check: a module, observable criteria, examples and
+what is out of scope.
 """
 import argparse
 from contextlib import contextmanager
@@ -49,6 +59,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -2091,6 +2102,125 @@ def write_manifest(path, manifest, notes, force=False):
     return path, review
 
 
+# ------------------------------------------------------------ issue form ---
+
+# Where the operator commits the form in the target repository.
+ISSUE_FORM_TARGET = '.github/ISSUE_TEMPLATE/ai-sdlc.yml'
+# The field labels become the rendered issue's `### <label>` headings. Admission
+# reads "Acceptance criteria" (normalizedevent canonicalHeading) and "Module or
+# component" (the readiness module rule); keep both labels exactly.
+ISSUE_FORM_CRITERIA = 'Acceptance criteria'
+ISSUE_FORM_MODULE = 'Module or component'
+_FORM_MODULE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_./-]{0,63}$')
+
+
+def issue_form_path(manifest_path):
+    """The proposed issue form beside a manifest: `<manifest>.issue-form.yml`."""
+    manifest_path = Path(manifest_path)
+    return manifest_path.with_name(manifest_path.name + '.issue-form.yml')
+
+
+def _yaml_text(value):
+    """A double-quoted YAML scalar (JSON strings are valid YAML)."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _block(text, indent):
+    pad = ' ' * indent
+    return '|\n' + '\n'.join((pad + line) if line else '' for line in text.split('\n'))
+
+
+def issue_form(repository, modules=()):
+    """The GitHub issue form (YAML text) for repository's ai-sdlc issues.
+
+    It applies no label: the trigger label must come from a maintainer the
+    installation authorizes, never from whoever files the form. Detected
+    module directories only appear as a placeholder example."""
+    if not isinstance(repository, str) or not project_install.REPOSITORY.fullmatch(repository.lower()):
+        raise ValueError('Repository must be OWNER/REPO')
+    shown = [m for m in modules if isinstance(m, str) and m not in ('', '.') and _FORM_MODULE.fullmatch(m)][:4]
+    placeholder = ('for example: ' + ', '.join(shown)) if shown else 'for example: the api module, src/orders/, GET /api/orders'
+    intro = ('ai-sdlc reads this issue before any work starts. It starts only when the issue has at least one '
+             'acceptance criterion, and it works best on one small change in one module, with criteria a test or '
+             'reviewer can check.\n\n'
+             'Filing the issue starts nothing: a maintainer applies the installation\'s trigger label. '
+             'Format: https://github.com/os-santiago/ai-sdlc/blob/main/docs/try-it.md#issue-format')
+    criteria_help = ('One observable criterion per line, each line starting with `- `. Name what a test can check: '
+                     'a status code, field, file, message, command output, endpoint, UI element or test name. '
+                     'Use 1 to 8 criteria; more usually means more than one issue. Do not repeat what ai-sdlc '
+                     'enforces anyway (independent review, required checks, deployment).')
+    criteria_placeholder = ('- `POST /api/orders` with an empty `name` returns `400`.\n'
+                            '- A `name` of exactly 255 characters is accepted.\n'
+                            '- Tests cover an empty, a 255-character and a 256-character `name`.')
+    fields = [
+        ('input', 'module', ISSUE_FORM_MODULE,
+         'Where the change lives: a module, component, file or endpoint.', placeholder, True),
+        ('textarea', 'current', 'Current behaviour',
+         'What happens today, with the input and what you observe (status code, message, output).', None, False),
+        ('textarea', 'expected', 'Expected behaviour', 'What should happen instead.', None, True),
+        ('textarea', 'acceptance', ISSUE_FORM_CRITERIA, criteria_help, criteria_placeholder, True),
+        ('textarea', 'examples', 'Example inputs and outputs',
+         'Concrete requests, commands or values and the result each must give.', None, False),
+        ('textarea', 'out-of-scope', 'Out of scope',
+         'What this issue must not change, so the change stays small.', None, False),
+    ]
+    lines = [
+        '# ai-sdlc issue form for %s, proposed by ./install.sh init-manifest.' % repository,
+        '# Review it, then commit it to that repository as %s.' % ISSUE_FORM_TARGET,
+        '# It applies no label on purpose: an authorized maintainer adds the trigger label.',
+        'name: ai-sdlc change',
+        'description: ' + _yaml_text('One small change ai-sdlc can deliver: a module, observable acceptance criteria.'),
+        'body:',
+        '  - type: markdown',
+        '    attributes:',
+        '      value: ' + _block(intro, 8),
+    ]
+    for kind, field_id, label, description, hint, required in fields:
+        lines += ['  - type: ' + kind, '    id: ' + field_id, '    attributes:',
+                  '      label: ' + _yaml_text(label), '      description: ' + _yaml_text(description)]
+        if hint:
+            lines.append('      placeholder: ' + (_block(hint, 8) if '\n' in hint else _yaml_text(hint)))
+        lines += ['    validations:', '      required: ' + ('true' if required else 'false')]
+    return '\n'.join(lines) + '\n'
+
+
+def _check_target(target, force):
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise ValueError('Refusing to write ' + str(target) + ': not a regular file')
+    if target.exists() and not force:
+        raise ValueError('Refusing to overwrite ' + str(target) + '; add --force')
+
+
+def write_issue_form(path, text, force=False):
+    """Write the issue form atomically; refuse to replace it unless force."""
+    path = Path(path)
+    _check_target(path, force)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.')
+    try:
+        with os.fdopen(descriptor, 'w') as stream:
+            stream.write(text)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return path
+
+
+def issue_form_instructions(repository, form, checkout_path=None):
+    """How to adopt the proposed form: lines for the operator, nothing run."""
+    lines = ['Issue form: ' + str(form) + ' is a GitHub issue form for ' + repository + '. Review it, then commit it to '
+             'that repository as ' + ISSUE_FORM_TARGET + ' (nothing was written to the repository):']
+    destination = (str(Path(checkout_path) / ISSUE_FORM_TARGET) if checkout_path else ISSUE_FORM_TARGET)
+    # Git runs in the target checkout, wherever the command is run from.
+    git = 'git -C ' + shlex.quote(str(checkout_path)) if checkout_path else 'git'
+    lines += ['  mkdir -p ' + shlex.quote(str(Path(destination).parent)),
+              '  cp ' + shlex.quote(str(form)) + ' ' + shlex.quote(destination),
+              '  ' + git + ' add ' + shlex.quote(ISSUE_FORM_TARGET) + ' && ' + git + ' commit -m "Add the ai-sdlc issue form"',
+              'Its fields render as the headings admission reads, including "### ' + ISSUE_FORM_CRITERIA + '"; '
+              'see docs/bring-your-own-repository.md#issue-form.']
+    return lines
+
+
 # The only variables a public clone needs: no provider keys or tokens reach git.
 CLONE_ENV_KEEP = ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TZ', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY',
                   'http_proxy', 'NO_PROXY', 'no_proxy', 'ALL_PROXY', 'all_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
@@ -2132,24 +2262,60 @@ def checkout(repository, path=None):
         yield target
 
 
-def init_manifest(repository, path=None, output=None, force=False, ecosystem=None, modules=None, check=None):
+def init_manifest(repository, path=None, output=None, force=False, ecosystem=None, modules=None, check=None,
+                  issue_form_file=True, keep_existing_form=False):
     """Inspect, propose, validate and write. Returns
-    {'manifest': path, 'review': path, 'notes': [...], 'document': manifest}."""
+    {'manifest': path, 'review': path, 'notes': [...], 'document': manifest,
+     'issueForm': path or None, 'issueFormInstructions': [...]}."""
+    if not isinstance(repository, str) or not project_install.REPOSITORY.fullmatch(repository.lower()):
+        raise ValueError('Repository must be OWNER/REPO')
+    output = Path(output) if output else Path(repository.lower().split('/', 1)[1] + '.project.json')
+    form_path = issue_form_path(output) if issue_form_file else None
+    # An existing form is kept as it is (its edits included) when asked to.
+    keep_form = form_path is not None and keep_existing_form and form_path.is_file() and not form_path.is_symlink()
+    if form_path is not None and not keep_form:
+        # Checked before anything is written, so a refusal writes nothing.
+        _check_target(form_path, force)
     with checkout(repository, path) as root:
         manifest, notes = propose_manifest(repository, root, ecosystem=ecosystem, modules=modules, check=check)
-    output = Path(output) if output else Path(repository.lower().split('/', 1)[1] + '.project.json')
-    manifest_path, review = write_manifest(output, manifest, notes, force=force)
-    return {'manifest': str(manifest_path), 'review': str(review), 'notes': notes, 'document': manifest}
+        found = inspect_repository(root)['modules'] if form_path is not None and not keep_form else {}
+    # The form is written before the manifest is published: a manifest on
+    # disk (which quickstart reuses without a new review stop) always has its
+    # form beside it. A form this run created is removed if the manifest
+    # cannot be written, so a retry starts clean.
+    created_form = False
+    if form_path is not None and not keep_form:
+        for target in (output, output.with_name(output.name + '.review.md')):
+            _check_target(target, force)
+        detected = modules or [m for ecosystem_modules in found.values() for m in ecosystem_modules]
+        existed = form_path.exists()
+        write_issue_form(form_path, issue_form(manifest['repository'], detected), force=force)
+        created_form = not existed
+    try:
+        manifest_path, review = write_manifest(output, manifest, notes, force=force)
+    except BaseException:
+        if created_form:
+            form_path.unlink(missing_ok=True)
+        raise
+    summary = {'manifest': str(manifest_path), 'review': str(review), 'notes': notes, 'document': manifest,
+               'issueForm': None, 'issueFormInstructions': []}
+    if form_path is not None:
+        summary['issueForm'] = str(form_path)
+        summary['issueFormInstructions'] = issue_form_instructions(manifest['repository'], form_path, path)
+    return summary
 
 
-def write_proposal(repository, output, path=None, force=False):
+def write_proposal(repository, output, path=None, force=False, keep_existing_form=False):
     """The quickstart seam (Q1): write the proposal for repository (a shallow
     clone unless path names a checkout) to output, print its REVIEW BEFORE
-    USE notes on standard error, and return the manifest path."""
-    summary = init_manifest(repository, path=path, output=output, force=force)
+    USE notes on standard error, and return the manifest path. With
+    keep_existing_form, an issue form already beside output is kept."""
+    summary = init_manifest(repository, path=path, output=output, force=force, keep_existing_form=keep_existing_form)
     review = Path(summary['review'])
     print('REVIEW BEFORE USE: ' + summary['manifest'] + ' is a proposal; read ' + str(review), file=sys.stderr)
     print(review.read_text(), file=sys.stderr)
+    for line in summary['issueFormInstructions']:
+        print(line, file=sys.stderr)
     return Path(summary['manifest'])
 
 
@@ -2164,15 +2330,23 @@ def main(argv=None):
                         help='Maven/Gradle module directory to verify (repeatable; default: every module with tests)')
     parser.add_argument('--check', help='Required CI check context (default: detected from .github/workflows)')
     parser.add_argument('--force', action='store_true', help='Replace existing output files')
+    parser.add_argument('--no-issue-form', dest='issue_form', action='store_false',
+                        help='Do not write the proposed issue form (MANIFEST.issue-form.yml) for the repository')
     args = parser.parse_args(argv)
     summary = init_manifest(args.repository, path=args.path, output=args.output, force=args.force,
-                            ecosystem=args.ecosystem, modules=args.modules, check=args.check)
+                            ecosystem=args.ecosystem, modules=args.modules, check=args.check,
+                            issue_form_file=args.issue_form)
     # The notes are printed from the written review file; service values
     # (throwaway credentials) stay in the manifest and are not echoed.
     review = Path(summary['review'])
     print('REVIEW BEFORE USE: ' + summary['manifest'] + ' is a proposal; read ' + str(review), file=sys.stderr)
     print(review.read_text(), file=sys.stderr)
-    print(json.dumps({'manifest': summary['manifest'], 'review': str(review)}, indent=2))
+    for line in summary['issueFormInstructions']:
+        print(line, file=sys.stderr)
+    result = {'manifest': summary['manifest'], 'review': str(review)}
+    if summary['issueForm']:
+        result['issueForm'] = summary['issueForm']
+    print(json.dumps(result, indent=2))
     return 0
 
 

@@ -33,15 +33,53 @@ the unit tests only, and CI also ran the integration tests
 ```
 
 It only reads files (a local checkout, or a temporary shallow clone): no
-build, script or test of the repository runs. It writes two files:
+build, script or test of the repository runs. It writes three files:
 
 - `REPO.project.json`: a strict `ai-sdlc.project/v1` manifest, already checked
   by the installer's loader;
 - `REPO.project.json.review.md`: the **review before use** notes, also
-  printed on standard error.
+  printed on standard error;
+- `REPO.project.json.issue-form.yml`: a proposed GitHub
+  [issue form](#issue-form) for the repository (`--no-issue-form` skips it).
 
 `./install.sh quickstart --generate-manifest` runs the same generator and
-stops for your review.
+stops for your review; its stop message names the issue form too.
+
+### Issue form
+
+Issues that reach Delivered name one module, state criteria a test can check
+and do not contradict themselves; admission now checks exactly that
+([readiness](../spec/definition-of-ready.md#readiness-rd1-rd4)). The proposed
+issue form asks for it, so people filing issues in your repository start from
+the right shape. Its fields:
+
+| Field | Required | Why |
+|---|---|---|
+| Module or component | yes | Where the change lives (detected modules are the placeholder) |
+| Current behaviour | no | What happens today, with the input and what is observed |
+| Expected behaviour | yes | What should happen instead |
+| Acceptance criteria | yes | One observable criterion per line, each starting with `- `: status code, field, file, message, command output, endpoint, UI element or test name; 1 to 8 |
+| Example inputs and outputs | no | Concrete values and the result each must give |
+| Out of scope | no | What the change must not touch |
+
+GitHub renders each field as a `### <label>` section, so an issue filed with
+the form has the `### Acceptance criteria` list admission reads and a
+`### Module or component` answer the module rule accepts.
+
+`init-manifest` never writes to the repository. Review the file, then commit
+it yourself (the command prints these lines with your paths):
+
+```bash
+mkdir -p .github/ISSUE_TEMPLATE
+cp REPO.project.json.issue-form.yml .github/ISSUE_TEMPLATE/ai-sdlc.yml
+git add .github/ISSUE_TEMPLATE/ai-sdlc.yml && git commit -m "Add the ai-sdlc issue form"
+```
+
+The form applies **no label** on purpose: filing an issue starts nothing,
+and the trigger label must still come from a maintainer the installation
+authorizes. Issues written by hand work as before; the form is a guide, not a
+requirement. ai-sdlc itself never edits `.github/**` in your repository
+(publication always denies it), so this file only changes when you commit it.
 
 ## 2. Review the notes and adjust
 
@@ -309,7 +347,9 @@ and rerun, then file and label an issue ([your first issue](quickstart.md#your-f
 
 **The issue must have a `## Acceptance criteria` heading with a bullet list
 under it**, or one of the other accepted forms listed in the
-[issue format](try-it.md#issue-format). A heading such as `## Expected`,
+[issue format](try-it.md#issue-format); the [issue form](#issue-form)
+produces it. At least one criterion must name something a test can check,
+and no two may contradict each other. A heading such as `## Expected`,
 `## Requirements` or a bare `## Acceptance` leaves the issue
 `needs-clarification`, and it never starts. For example:
 

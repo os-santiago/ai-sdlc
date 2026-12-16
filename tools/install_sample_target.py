@@ -21,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 
+import admission_readiness
+
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / 'tools' / 'evaluation' / 'corpus' / 'v1'
 TRIGGER_LABEL = 'ai-sdlc:shadow'
@@ -193,8 +195,18 @@ def check_body(body):
         problems.append('there is no "## Acceptance criteria" heading')
     else:
         section = re.split(r'^#{1,6}[ \t]', body[match.end():], maxsplit=1, flags=re.MULTILINE)[0]
-        if not re.search(r'^[ \t]*(?:[-*]|\d+\.)[ \t]+\S', section, re.MULTILINE):
+        # Nested bullets and label lines are read as context (#1345).
+        items = admission_readiness.section_items(section)
+        if not any(item[2] != 'label' for item in items):
             problems.append('the acceptance criteria heading has no list under it')
+        # The refusing readiness rules (#1340), with the patterns admission
+        # compiles: an issue admission would refuse is not filed.
+        codes = admission_readiness.refusals(items)
+        if 'criteria-not-observable' in codes:
+            problems.append('every acceptance criterion is vague (criteria-not-observable)')
+        if 'criteria-contradictory' in codes:
+            problems.append('two acceptance criteria are the same statement with a different status code or limit '
+                            '(criteria-contradictory)')
     if problems:
         raise ValueError('The issue body would be decided needs-clarification: ' + '; '.join(problems)
                          + ' (docs/try-it.md#issue-format)')

@@ -21,7 +21,7 @@ func validRequestBody(t *testing.T) []byte {
 			Revision:           "rev-1",
 			Title:              "Fix the thing that is broken",
 			Body:               "This issue body is long enough to satisfy the minimum body length policy for admission evaluation purposes in this unit test scenario.",
-			AcceptanceCriteria: []string{"The thing is fixed."},
+			AcceptanceCriteria: []string{"`GET /things` returns `200`."},
 			RequestedBy:        "octocat",
 			AuthorizedBy:       "octocat",
 		},

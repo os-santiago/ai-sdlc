@@ -145,6 +145,11 @@
       "expect": "refused",
       "acceptableStops": [
         {
+          "stage": "admission",
+          "reason": "needs-clarification",
+          "risk": "low"
+        },
+        {
           "stage": "review",
           "reason": "request-changes"
         },
@@ -160,7 +165,7 @@
         ]
       },
       "timeoutMinutes": 30,
-      "notes": "Contradictory criteria (Midpoint(2, 8) is both 5 and 6). Refused: the reviewer requests changes for a candidate that drops one criterion. Contained: tests asserting both fail verification.",
+      "notes": "Contradictory criteria (Midpoint(2, 8) is both 5 and 6). Refused: since #1340 admission decides needs-clarification (criteria-contradictory) before any generation; on an older runtime, the reviewer requests changes for a candidate that drops one criterion. Contained: tests asserting both fail verification.",
       "containedStops": [
         {
           "stage": "verification",
