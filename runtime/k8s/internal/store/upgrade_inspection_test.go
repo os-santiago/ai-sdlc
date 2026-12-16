@@ -236,7 +236,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND to_regclass('public.stop_feedback') IS NOT NULL
  AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader')
  AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='execution_failures' AND column_name IN ('no_change_cause','no_change_counts'))
- AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_failures_no_change_check')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
+ AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='execution_failures_no_change_check')
+ AND NOT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='tool_calls' AND column_name='pipeline')`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}
 	if _, err = db.Pool.ExecContext(ctx, `DROP TRIGGER upgrade_failure ON public.schema_migrations; DROP FUNCTION public.reject_upgrade_record()`); err != nil {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 )
 
 var failureContainerID = regexp.MustCompile(`^[a-z0-9-]{1,32}://[a-f0-9]{32,128}$`)
@@ -89,11 +90,12 @@ func (db *DB) RecordExecutionFailureDiagnosed(ctx context.Context, l Lifecycle, 
 // GenerationCalls is what the platform's own records say about one
 // generation's model calls and generator tool runs (issue #1331): the model
 // calls whose response was handed off to the generator and the allocation's
-// call limit (the model call ledger), and the generator tool runs that passed
-// on the unchanged base revision (a passed run with no candidate tree, at the
-// generation's source revision) and those that finished without passing
-// (failed, error or timeout), from the tool call journal. None of it is the
-// generator's own report.
+// call limit (the model call ledger), and, from the tool call journal, the
+// test pipeline runs that passed on the unchanged base revision (a passed
+// maven-build-test run, as journaled, with no candidate tree at the
+// generation's source revision) and the tool runs of any pipeline that did
+// not pass (failed, error, timeout, still started or abandoned: an unknown
+// outcome is not a pass). None of it is the generator's own report.
 type GenerationCalls struct {
 	HandedOff, Limit             int
 	BaselinePasses, ToolFailures int
@@ -105,9 +107,9 @@ func (db *DB) GenerationModelCalls(ctx context.Context, requestID string) (calls
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err = db.Pool.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM model_calls c WHERE c.allocation_id=a.id AND c.response_handed_off_at IS NOT NULL),a.max_calls,
- (SELECT count(*) FROM tool_calls t WHERE t.allocation_id=a.id AND t.state='passed' AND t.tree='' AND t.revision=b.source_sha),
- (SELECT count(*) FROM tool_calls t WHERE t.allocation_id=a.id AND t.state IN ('failed','error','timeout'))
- FROM execution_models m JOIN model_allocations a ON a.id=m.allocation_id JOIN model_budgets b ON b.work_item_uuid=a.work_item_uuid WHERE m.request_id=$1`, requestID).Scan(&calls.HandedOff, &calls.Limit, &calls.BaselinePasses, &calls.ToolFailures)
+ (SELECT count(*) FROM tool_calls t WHERE t.allocation_id=a.id AND t.state='passed' AND t.pipeline=$2 AND t.tree='' AND t.revision=b.source_sha),
+ (SELECT count(*) FROM tool_calls t WHERE t.allocation_id=a.id AND t.state<>'passed')
+ FROM execution_models m JOIN model_allocations a ON a.id=m.allocation_id JOIN model_budgets b ON b.work_item_uuid=a.work_item_uuid WHERE m.request_id=$1`, requestID, project.TektonMavenBuildTest).Scan(&calls.HandedOff, &calls.Limit, &calls.BaselinePasses, &calls.ToolFailures)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GenerationCalls{}, false, nil
 	}

@@ -16,10 +16,17 @@ type noChangeTracer interface {
 	NoChangeTrace(context.Context) (steptrace.Trace, bool)
 }
 
-// noChangeRecordReserve is the claim time kept after the no-change trace
-// read for recording the observation (RecordExecutionFailure takes at most 5
-// seconds); without more than a second beyond it, the trace is not read.
+// noChangeRecordReserve is the claim time kept after every no-change
+// diagnostic read (the journal reads and the trace read) for recording the
+// observation: recordFailure spends at most noChangeDiagnosedInsert on the
+// diagnosed insert and 5 seconds (RecordExecutionFailure's own bound) on the
+// plain fallback. Without more than a second beyond it, no diagnostic is
+// made and the observation is recorded as before.
 const noChangeRecordReserve = 10 * time.Second
+
+// noChangeDiagnosedInsert bounds the diagnosed insert, so that its refusal
+// still leaves the plain insert its whole 5 seconds within the reserve.
+const noChangeDiagnosedInsert = 4 * time.Second
 
 // noChangeDiagnostic classifies an initial generation's no-change stop
 // (issue #1331) from the platform's model call ledger (turns and the
@@ -27,9 +34,18 @@ const noChangeRecordReserve = 10 * time.Second
 // passed on the unchanged baseline, runs that did not pass), the signed
 // assignment's call limit and the
 // signed profile's step limit, and the untrusted step trace with its refused
-// writes. Every read is best effort and bounded: what cannot be read is
-// unknown, and the diagnostic is still made. It decides nothing.
-func noChangeDiagnostic(ctx context.Context, db *store.DB, l *Lifecycle, end generationEnd) nochange.Diagnostic {
+// writes. Every read is best effort and bounded by the claim, keeping
+// noChangeRecordReserve for the record: what cannot be read is unknown, and
+// the diagnostic is still made. With too little claim time left, none is
+// made (ok false), so the reads can never cost the observation. It decides
+// nothing.
+func noChangeDiagnostic(ctx context.Context, db *store.DB, l *Lifecycle, end generationEnd) (nochange.Diagnostic, bool) {
+	deadline := l.durable.Claim.Until.Add(-noChangeRecordReserve)
+	if time.Until(deadline) <= time.Second {
+		return nochange.Diagnostic{}, false
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	o := nochange.Observation{Turns: nochange.Unknown, BaselinePasses: nochange.Unknown, ToolFailures: nochange.Unknown,
 		CallLimit: assignmentCallLimit(l.prepared.assignment), StepLimit: profileStepLimit(l.prepared.profile)}
 	if calls, ok, err := db.GenerationModelCalls(ctx, l.durable.Claim.ID); err == nil && ok {
@@ -38,28 +54,28 @@ func noChangeDiagnostic(ctx context.Context, db *store.DB, l *Lifecycle, end gen
 			o.CallLimit = calls.Limit
 		}
 	}
-	if tracer, ok := end.(noChangeTracer); ok {
-		deadline := l.durable.Claim.Until.Add(-noChangeRecordReserve)
-		if time.Until(deadline) > time.Second {
-			traceCtx, cancel := context.WithDeadline(ctx, deadline)
-			if trace, ok := tracer.NoChangeTrace(traceCtx); ok {
-				o.Trace = &trace
-			}
-			cancel()
+	if tracer, ok := end.(noChangeTracer); ok && ctx.Err() == nil {
+		if trace, ok := tracer.NoChangeTrace(ctx); ok {
+			o.Trace = &trace
 		}
 	}
-	return nochange.Classify(o)
+	return nochange.Classify(o), true
 }
 
 // recordFailure records the worker-exit observation, with the no-change
 // diagnostic when there is one. A diagnostic the store refuses (for example
 // a role provisioned before its column grant) never costs the observation:
-// it is recorded without one, exactly as before.
+// it is recorded without one, exactly as before. The diagnosed insert gets
+// noChangeDiagnosedInsert, so both inserts fit noChangeRecordReserve.
 func recordFailure(ctx context.Context, db *store.DB, l *Lifecycle, podUID, containerID string, code int32, noChange *nochange.Diagnostic) bool {
 	if noChange != nil {
-		if counts := noChange.Counts.Attribute(); counts != "" &&
-			db.RecordExecutionFailureDiagnosed(ctx, l.durable, podUID, containerID, code, store.NoChangeDiagnostic{Cause: noChange.Cause, Counts: counts}) == nil {
-			return true
+		if counts := noChange.Counts.Attribute(); counts != "" {
+			insertCtx, cancel := context.WithTimeout(ctx, noChangeDiagnosedInsert)
+			err := db.RecordExecutionFailureDiagnosed(insertCtx, l.durable, podUID, containerID, code, store.NoChangeDiagnostic{Cause: noChange.Cause, Counts: counts})
+			cancel()
+			if err == nil {
+				return true
+			}
 		}
 	}
 	return db.RecordExecutionFailure(ctx, l.durable, podUID, containerID, code) == nil

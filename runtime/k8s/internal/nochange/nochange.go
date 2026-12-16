@@ -15,8 +15,8 @@
 //     (calls whose response was handed off to the generator) and the signed
 //     allocation and assignment. The step limit is the signed profile's. So
 //     are the tool runs: the generator tool call journal (tool_calls), where
-//     the controller records each catalog run (build_test) and its outcome; a
-//     run with no candidate tree ran the base revision unchanged.
+//     the controller records each catalog run, its catalog pipeline and its
+//     outcome; a run with no candidate tree ran the base revision unchanged.
 //   - The tool steps, write outcomes and refusals come from SCC's audit log
 //     through the content-free step trace (steptrace), which the generator's
 //     sandbox writes. They are untrusted: a forged log can only produce
@@ -48,13 +48,20 @@ const (
 	// (turns at the call limit) or its whole tool step budget (steps at the
 	// step limit). A retry with the same budgets would end the same way.
 	BudgetExhausted = "step-or-call-budget-exhausted"
-	// BaselineTestsPass: the platform ran a generator tool (build_test) on
-	// the unchanged base revision and it passed, no generator tool run
-	// failed, and the generation never tried to write. The requirement is
-	// most likely already met (or the repository's tests cannot show it is
-	// not): the no-change is probably the correct outcome. An operator
-	// should check whether an earlier change delivered it, and a retry must
-	// not be made for it.
+	// BaselineTestsPass: existing baseline tests pass at the source
+	// revision; the requirement was not shown to be met. It holds only on
+	// strong evidence: the platform journaled a passed maven-build-test run
+	// (the test pipeline) with no candidate tree at the generation's source
+	// revision, every journaled tool run passed (none failed, errored, timed
+	// out, is still started or was abandoned), and a complete step trace
+	// (every step traced) shows no write attempt. A passing run covers only
+	// the module it built. The cause says the repository's own tests could
+	// not tell the generator what to change, which is what an
+	// already-delivered requirement looks like (quarkus-super-heroes#87),
+	// and also what a new feature the tests do not exercise looks like: an
+	// operator checks whether an earlier change delivered it. It is never
+	// retried blindly. With weaker evidence the stop falls through to the
+	// causes below (usually ModelGaveUp).
 	BaselineTestsPass = "baseline-tests-pass"
 	// WritesRefused: the generation tried to write, SCC refused at least one
 	// write by its access policy or phase (a path outside the workspace or
@@ -81,11 +88,12 @@ var Causes = []string{BudgetExhausted, BaselineTestsPass, WritesRefused, NoRepos
 // RetryAdvised reports whether a bounded generation retry with feedback may
 // address a cause: the generator answered without looking
 // (NoRepositoryReads), ended without trying (ModelGaveUp) or aimed its writes
-// outside what it may write (WritesRefused). It is false for a requirement
-// the baseline's own tests already pass (BaselineTestsPass, most likely
-// already met), for an exhausted budget (the same budgets end the same way)
-// and for Other or any unknown cause. It is advisory: a retry stays bounded
-// on its own.
+// outside what it may write (WritesRefused). It is false for
+// BaselineTestsPass, which is not proof that the requirement is met but
+// leaves a retry nothing new to tell the generator (the same tests pass the
+// same way) and needs an operator to check for an earlier delivery; for an
+// exhausted budget (the same budgets end the same way); and for Other or any
+// unknown cause. It is advisory: a retry stays bounded on its own.
 func RetryAdvised(cause string) bool {
 	switch cause {
 	case NoRepositoryReads, ModelGaveUp, WritesRefused:
@@ -126,9 +134,10 @@ type Observation struct {
 	CallLimit int
 	// StepLimit is the signed profile's tool step budget, 0 when unknown.
 	StepLimit int
-	// BaselinePasses is the number of generator tool runs that passed on
-	// the unchanged base revision (no candidate tree), and ToolFailures the
-	// number that finished without passing (failed, error or timeout), both
+	// BaselinePasses is the number of journaled maven-build-test runs that
+	// passed with no candidate tree at the generation's source revision, and
+	// ToolFailures the number of journaled tool runs of any pipeline that did
+	// not pass (failed, error, timeout, still started or abandoned), both
 	// from the tool call journal, or Unknown.
 	BaselinePasses, ToolFailures int
 	// Trace is the generation's untrusted step trace with its refused write
@@ -169,8 +178,9 @@ func (c Counts) reads() int {
 // causes are tested in a fixed order and exactly one applies:
 //  1. BudgetExhausted when the turns reached a known call limit or the
 //     steps reached a known step limit;
-//  2. BaselineTestsPass when a generator tool run passed on the unchanged
-//     baseline, none failed and the readable trace shows no write attempt;
+//  2. BaselineTestsPass when a test pipeline run passed on the unchanged
+//     source revision, every tool run passed and a complete trace (no step
+//     beyond steptrace.MaxSteps) shows no write attempt;
 //  3. Other when the step trace could not be read;
 //  4. WritesRefused when a write was refused and none succeeded;
 //  5. NoRepositoryReads when nothing inspected the repository and nothing
@@ -185,7 +195,9 @@ func Classify(o Observation) Diagnostic {
 	if o.BaselinePasses >= 0 && o.BaselinePasses <= MaxToolRuns && o.ToolFailures >= 0 && o.ToolFailures <= MaxToolRuns {
 		c.BaselinePasses, c.ToolFailures = o.BaselinePasses, o.ToolFailures
 	}
-	if o.Trace != nil {
+	// A trace whose steps are not exactly its first min(Total, MaxSteps)
+	// (for example one cut by an older helper) is not read at all.
+	if o.Trace != nil && len(o.Trace.Steps) == min(max(o.Trace.Total, 0), steptrace.MaxSteps) {
 		c.Steps = min(max(o.Trace.Total, 0), steptrace.MaxTotal)
 		for i, s := range o.Trace.Steps {
 			if i >= steptrace.MaxSteps {
@@ -205,7 +217,7 @@ func Classify(o Observation) Diagnostic {
 	switch {
 	case (o.CallLimit > 0 && c.Turns >= o.CallLimit) || (o.StepLimit > 0 && c.Steps >= o.StepLimit):
 		d.Cause = BudgetExhausted
-	case c.BaselinePasses > 0 && c.ToolFailures == 0 && c.Steps != Unknown && c.Writes == 0:
+	case c.BaselinePasses > 0 && c.ToolFailures == 0 && c.Steps != Unknown && c.Steps <= steptrace.MaxSteps && c.Writes == 0:
 		d.Cause = BaselineTestsPass
 	case c.Steps == Unknown:
 		d.Cause = Other

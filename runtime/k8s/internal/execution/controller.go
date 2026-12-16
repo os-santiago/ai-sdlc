@@ -596,8 +596,9 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		// it changes neither the stop nor whether the observation is kept.
 		var noChange *nochange.Diagnostic
 		if observed && modelStop == nil && exitStage == GenerationNoChangeStage {
-			d := noChangeDiagnostic(ctx, db, l, end)
-			noChange = &d
+			if d, ok := noChangeDiagnostic(ctx, db, l, end); ok {
+				noChange = &d
+			}
 		}
 		recorded := observed && recordFailure(ctx, db, l, uid, container, code, noChange)
 		if modelStop != nil && !recorded {

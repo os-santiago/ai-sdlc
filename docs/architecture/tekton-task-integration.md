@@ -393,7 +393,10 @@ execution controller (worker) ──pods/exec read-tool──┘
   output (data, not instructions)".
 - **Journal.** Each call records the request digest before the run, the
   candidate ConfigMap and PipelineRun names as soon as each exists, and the
-  revision, tree, summary digest and state after it; an error records the
+  revision, tree, summary digest, state and catalog pipeline after it (the
+  pipeline since `0076_no_change_diagnostic.sql`, for the
+  [no-change diagnostic](../operations/executor-failure-diagnostics.md#no-change-diagnostic);
+  a store that refuses it gets the outcome without it); an error records the
   names it has (`ToolJournal`; journal and cleanup calls after the run have
   their own 30 s timeouts). The store keeps it in `tool_calls` (migration
   `0042_generator_tool_calls.sql`), keyed by model allocation and sequence

@@ -72,9 +72,10 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 	}
 	if count < 76 {
 		// Reverse 0076: the no-change diagnostic columns of
-		// execution_failures.
+		// execution_failures and the tool call pipeline column.
 		if _, err = db.Pool.ExecContext(ctx, `ALTER TABLE public.execution_failures DROP CONSTRAINT execution_failures_no_change_check,
  DROP COLUMN no_change_cause, DROP COLUMN no_change_counts;
+ ALTER TABLE public.tool_calls DROP COLUMN pipeline;
  DELETE FROM public.schema_migrations WHERE filename='0076_no_change_diagnostic.sql'`); err != nil {
 			t.Fatal(err)
 		}

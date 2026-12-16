@@ -50,16 +50,27 @@ func TestClassifyNamesEachCause(t *testing.T) {
 		"forged refusal count is capped":   {Observation{Turns: 1, Trace: trace("rkek", 5)}, Other, "t1.p0.f0.n2.r1.l0.s0.q0.e1.b0.h0.o0.x0.d0"},
 		// A requirement already met (quarkus-super-heroes#87): build_test
 		// passed on the unchanged baseline and nothing tried to write.
-		"baseline passes, no write":            {Observation{Turns: 9, BaselinePasses: 1, Trace: trace("rkrkskbk", 0)}, BaselineTestsPass, "t9.p1.f0.n4.r2.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
-		"baseline passes twice, no reads":      {Observation{Turns: 3, BaselinePasses: 2, Trace: trace("bkbk", 0)}, BaselineTestsPass, "t3.p2.f0.n2.r0.l0.s0.q0.e0.b2.h0.o0.x0.d0"},
-		"baseline passes but a write tried":    {Observation{Turns: 9, BaselinePasses: 1, Trace: trace("rkbkef", 0)}, Other, "t9.p1.f0.n3.r1.l0.s0.q0.e1.b1.h0.o0.x1.d0"},
-		"baseline passes but a refused write":  {Observation{Turns: 9, BaselinePasses: 1, Trace: trace("rkbkef", 1)}, WritesRefused, "t9.p1.f0.n3.r1.l0.s0.q0.e1.b1.h0.o0.x1.d1"},
-		"baseline passes but a run failed":     {Observation{Turns: 9, BaselinePasses: 1, ToolFailures: 1, Trace: trace("rkbkbk", 0)}, ModelGaveUp, "t9.p1.f1.n3.r1.l0.s0.q0.e0.b2.h0.o0.x0.d0"},
-		"baseline passes, trace unreadable":    {Observation{Turns: 9, BaselinePasses: 1}, Other, "t9.p1.f0.n-"},
-		"baseline passes, budget spent":        {Observation{Turns: 32, CallLimit: 32, BaselinePasses: 1, Trace: trace("bk", 0)}, BudgetExhausted, "t32.p1.f0.n1.r0.l0.s0.q0.e0.b1.h0.o0.x0.d0"},
-		"tool runs unknown":                    {Observation{Turns: 9, BaselinePasses: Unknown, ToolFailures: Unknown, Trace: trace("rkbk", 0)}, ModelGaveUp, "t9.p-.f-.n2.r1.l0.s0.q0.e0.b1.h0.o0.x0.d0"},
-		"tool runs out of bounds are unknown":  {Observation{Turns: 9, BaselinePasses: MaxToolRuns + 1, Trace: trace("rkbk", 0)}, ModelGaveUp, "t9.p-.f-.n2.r1.l0.s0.q0.e0.b1.h0.o0.x0.d0"},
-		"a claimed trace run is not a passing": {Observation{Turns: 9, Trace: trace("rkbkbk", 0)}, ModelGaveUp, "t9.p0.f0.n3.r1.l0.s0.q0.e0.b2.h0.o0.x0.d0"},
+		"baseline passes, no write":           {Observation{Turns: 9, BaselinePasses: 1, Trace: trace("rkrkskbk", 0)}, BaselineTestsPass, "t9.p1.f0.n4.r2.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
+		"baseline passes twice, no reads":     {Observation{Turns: 3, BaselinePasses: 2, Trace: trace("bkbk", 0)}, BaselineTestsPass, "t3.p2.f0.n2.r0.l0.s0.q0.e0.b2.h0.o0.x0.d0"},
+		"baseline passes but a write tried":   {Observation{Turns: 9, BaselinePasses: 1, Trace: trace("rkbkef", 0)}, Other, "t9.p1.f0.n3.r1.l0.s0.q0.e1.b1.h0.o0.x1.d0"},
+		"baseline passes but a refused write": {Observation{Turns: 9, BaselinePasses: 1, Trace: trace("rkbkef", 1)}, WritesRefused, "t9.p1.f0.n3.r1.l0.s0.q0.e1.b1.h0.o0.x1.d1"},
+		"baseline passes but a run failed":    {Observation{Turns: 9, BaselinePasses: 1, ToolFailures: 1, Trace: trace("rkbkbk", 0)}, ModelGaveUp, "t9.p1.f1.n3.r1.l0.s0.q0.e0.b2.h0.o0.x0.d0"},
+		"baseline passes, trace unreadable":   {Observation{Turns: 9, BaselinePasses: 1}, Other, "t9.p1.f0.n-"},
+		"baseline passes, budget spent":       {Observation{Turns: 32, CallLimit: 32, BaselinePasses: 1, Trace: trace("bk", 0)}, BudgetExhausted, "t32.p1.f0.n1.r0.l0.s0.q0.e0.b1.h0.o0.x0.d0"},
+		"tool runs unknown":                   {Observation{Turns: 9, BaselinePasses: Unknown, ToolFailures: Unknown, Trace: trace("rkbk", 0)}, ModelGaveUp, "t9.p-.f-.n2.r1.l0.s0.q0.e0.b1.h0.o0.x0.d0"},
+		"tool runs out of bounds are unknown": {Observation{Turns: 9, BaselinePasses: MaxToolRuns + 1, Trace: trace("rkbk", 0)}, ModelGaveUp, "t9.p-.f-.n2.r1.l0.s0.q0.e0.b1.h0.o0.x0.d0"},
+		// The audit probe (#1346): a generator that read twelve times, saw the
+		// test pipeline pass on the unchanged source and wrote nothing. With
+		// this strong evidence the cause stays baseline-tests-pass (never
+		// retried); any weaker evidence falls through to model-gave-up.
+		"probe: strong evidence":                 {Observation{Turns: 7, BaselinePasses: 1, Trace: trace(strings.Repeat("rk", 12), 0)}, BaselineTestsPass, "t7.p1.f0.n12.r12.l0.s0.q0.e0.b0.h0.o0.x0.d0"},
+		"probe: an unfinished run is not strong": {Observation{Turns: 7, BaselinePasses: 1, ToolFailures: 1, Trace: trace(strings.Repeat("rk", 12), 0)}, ModelGaveUp, "t7.p1.f1.n12.r12.l0.s0.q0.e0.b0.h0.o0.x0.d0"},
+		"probe: no test pipeline pass":           {Observation{Turns: 7, Trace: trace(strings.Repeat("rk", 12), 0)}, ModelGaveUp, "t7.p0.f0.n12.r12.l0.s0.q0.e0.b0.h0.o0.x0.d0"},
+		"probe: steps beyond the traced ones":    {Observation{Turns: 7, BaselinePasses: 1, Trace: &steptrace.Trace{Total: steptrace.MaxSteps + 1, Steps: steps(strings.Repeat("rk", steptrace.MaxSteps))}}, ModelGaveUp, "t7.p1.f0.n65.r64.l0.s0.q0.e0.b0.h0.o0.x0.d0"},
+		"probe: exactly the traced steps":        {Observation{Turns: 7, BaselinePasses: 1, Trace: &steptrace.Trace{Total: steptrace.MaxSteps, Steps: steps(strings.Repeat("rk", steptrace.MaxSteps))}}, BaselineTestsPass, "t7.p1.f0.n64.r64.l0.s0.q0.e0.b0.h0.o0.x0.d0"},
+		"a legacy cut trace is unread":           {Observation{Turns: 7, BaselinePasses: 1, Trace: &steptrace.Trace{Total: 50, Steps: steps(strings.Repeat("rk", 48))}}, Other, "t7.p1.f0.n-"},
+		"a trace with more steps than its total": {Observation{Turns: 7, Trace: &steptrace.Trace{Total: 1, Steps: steps("rkrk")}}, Other, "t7.p0.f0.n-"},
+		"a claimed trace run is not a passing":   {Observation{Turns: 9, Trace: trace("rkbkbk", 0)}, ModelGaveUp, "t9.p0.f0.n3.r1.l0.s0.q0.e0.b2.h0.o0.x0.d0"},
 	} {
 		d := Classify(c.o)
 		if d.Cause != c.cause || d.Counts.Attribute() != c.counts {
@@ -196,6 +207,10 @@ func TestRetryIsAdvisedOnlyForAddressableCauses(t *testing.T) {
 		if RetryAdvised(cause) != want[cause] {
 			t.Errorf("%s: retry %v", cause, RetryAdvised(cause))
 		}
+	}
+	// The audit probe's classification is never retried.
+	if d := Classify(Observation{Turns: 7, BaselinePasses: 1, Trace: trace(strings.Repeat("rk", 12), 0)}); d.Cause != BaselineTestsPass || RetryAdvised(d.Cause) {
+		t.Error("probe", d.Cause)
 	}
 	for _, cause := range []string{"", "requirement-already-satisfied", "MODEL-GAVE-UP"} {
 		if RetryAdvised(cause) {

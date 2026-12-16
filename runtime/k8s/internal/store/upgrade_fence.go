@@ -448,21 +448,26 @@ var StopFeedbackMigrations = []string{"0075_stop_feedback.sql"}
 // NoChangeDiagnosticMigrations is NOT a relaxation either: 0076 adds the
 // no_change_cause and no_change_counts columns to execution_failures (issue
 // #1331), the operator-only diagnostic of an initial generation that ended
-// without proposing a change. The configuration fence admits a source
-// missing it by the same reviewed argument as the generation trace (0056),
-// which added a column to a worker-written table:
-//   - both columns are NULL for every existing observation, which is what
-//     such an observation is: no earlier release records a diagnostic, and an
-//     observation without one reads as before everywhere;
+// without proposing a change, and the pipeline column to tool_calls (the
+// run's catalog pipeline, which the diagnostic's baseline-tests-pass cause
+// counts by). The configuration fence admits a source missing it by the
+// same reviewed argument as the generation trace (0056), which added a
+// column to a worker-written table:
+//   - both diagnostic columns are NULL for every existing observation, which
+//     is what such an observation is: no earlier release records a
+//     diagnostic, and an observation without one reads as before everywhere;
+//     every existing tool call keeps an empty pipeline, which records none
+//     and which nothing but the diagnostic reads (it never counts);
 //   - it is evaluation data only: no stop, retry, candidate, verification,
 //     review, publication, merge or issue comment reads it, so no decision
 //     changes meaning, and the release manager's column grant on the table
 //     does not include it;
 //   - it adds no table, role or policy (role provisioning extends the
-//     worker's column insert grant and the observer's column read grant), so
+//     worker's column insert and update grants and the observer's column
+//     read grant), so
 //     the fence locks and inventories the same tables;
-//   - an observation recorded across the upgrade belongs to a claimed
-//     execution, in-flight work the fence already refuses.
+//   - an observation or tool call recorded across the upgrade belongs to a
+//     claimed execution, in-flight work the fence already refuses.
 var NoChangeDiagnosticMigrations = []string{"0076_no_change_diagnostic.sql"}
 
 var deliveryDrillTables = []string{"delivery_drill_uses", "delivery_drills"}

@@ -6,11 +6,14 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
 // noChangeEnd is a fakeEnd that also reads the no-change form of the step
@@ -45,6 +48,7 @@ type toolRun struct {
 	baseline bool
 	revision string // another revision than the source, when set
 	tree     bool   // a candidate diff was applied
+	pipeline string // the journaled catalog pipeline: maven-build-test unless set; "-" for none (an earlier release)
 }
 
 // seedToolRuns journals runs for the generation's allocation as the admin.
@@ -56,6 +60,17 @@ func seedToolRuns(t *testing.T, f *lifecycleFixture, allocation string, runs []t
 	}
 	for i, run := range runs {
 		revision, tree, summary, pipeline := "", "", "", ""
+		catalog := run.pipeline
+		switch catalog {
+		case "":
+			catalog = project.TektonMavenBuildTest
+		case "-":
+			catalog = ""
+		}
+		finished := "clock_timestamp()"
+		if run.state == "started" {
+			finished = "NULL"
+		}
 		if run.state == "passed" || run.state == "failed" {
 			revision, summary, pipeline = source, strings.Repeat("a", 64), "run-aaaa"
 			if run.revision != "" {
@@ -65,8 +80,8 @@ func seedToolRuns(t *testing.T, f *lifecycleFixture, allocation string, runs []t
 				tree = strings.Repeat("e", 40)
 			}
 		}
-		if _, err := f.Admin.Pool.Exec(`INSERT INTO tool_calls(allocation_id,sequence,request_sha256,state,pipeline_run,revision,tree,summary_sha256,finished_at) VALUES($1,$2,repeat('d',64),$3,$4,$5,$6,$7,clock_timestamp())`,
-			allocation, i+1, run.state, pipeline, revision, tree, summary); err != nil {
+		if _, err := f.Admin.Pool.Exec(`INSERT INTO tool_calls(allocation_id,sequence,request_sha256,state,pipeline_run,revision,tree,summary_sha256,pipeline,finished_at) VALUES($1,$2,repeat('d',64),$3,$4,$5,$6,$7,$8,`+finished+`)`,
+			allocation, i+1, run.state, pipeline, revision, tree, summary, catalog); err != nil {
 			t.Fatal(run, err)
 		}
 	}
@@ -102,10 +117,14 @@ func TestGenerationNoChangeRecordsItsDiagnostic(t *testing.T) {
 		"unreadable trace":        {nil, true, 0, nil, nochange.Other, "t1.p0.f0.n-"},
 		// quarkus-super-heroes#87: the requirement was already delivered;
 		// build_test passed on the unchanged baseline and nothing was written.
-		"baseline tests pass":         {noChangeTrace("rkskbk", 0), true, 0, []toolRun{{state: "passed"}}, nochange.BaselineTestsPass, "t1.p1.f0.n3.r1.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
-		"a candidate pass is not one": {noChangeTrace("rkskbk", 0), true, 0, []toolRun{{state: "passed", tree: true}}, nochange.ModelGaveUp, "t1.p0.f0.n3.r1.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
-		"a failed run blocks it":      {noChangeTrace("rkbkbk", 0), true, 0, []toolRun{{state: "passed"}, {state: "failed"}}, nochange.ModelGaveUp, "t1.p1.f1.n3.r1.l0.s0.q0.e0.b2.h0.o0.x0.d0"},
-		"end without a tracer":        {nil, false, 0, nil, nochange.Other, "t1.p0.f0.n-"},
+		"baseline tests pass":                        {noChangeTrace("rkskbk", 0), true, 0, []toolRun{{state: "passed"}}, nochange.BaselineTestsPass, "t1.p1.f0.n3.r1.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
+		"a candidate pass is not one":                {noChangeTrace("rkskbk", 0), true, 0, []toolRun{{state: "passed", tree: true}}, nochange.ModelGaveUp, "t1.p0.f0.n3.r1.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
+		"an npm-lock-update pass is not a test pass": {noChangeTrace("rkskbk", 0), true, 0, []toolRun{{state: "passed", pipeline: project.TektonNpmLockUpdate}}, nochange.ModelGaveUp, "t1.p0.f0.n3.r1.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
+		"a pass without a journaled pipeline":        {noChangeTrace("rkskbk", 0), true, 0, []toolRun{{state: "passed", pipeline: "-"}}, nochange.ModelGaveUp, "t1.p0.f0.n3.r1.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
+		"an abandoned run blocks it":                 {noChangeTrace("rkskbk", 0), true, 0, []toolRun{{state: "passed"}, {state: "abandoned"}}, nochange.ModelGaveUp, "t1.p1.f1.n3.r1.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
+		"a started run blocks it":                    {noChangeTrace("rkskbk", 0), true, 0, []toolRun{{state: "passed"}, {state: "started"}}, nochange.ModelGaveUp, "t1.p1.f1.n3.r1.l0.s1.q0.e0.b1.h0.o0.x0.d0"},
+		"a failed run blocks it":                     {noChangeTrace("rkbkbk", 0), true, 0, []toolRun{{state: "passed"}, {state: "failed"}}, nochange.ModelGaveUp, "t1.p1.f1.n3.r1.l0.s0.q0.e0.b2.h0.o0.x0.d0"},
+		"end without a tracer":                       {nil, false, 0, nil, nochange.Other, "t1.p0.f0.n-"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, l, scope, raw, pod := exitedWorkerFixture(t)
@@ -274,11 +293,13 @@ func TestGenerationModelCallsReadsTheLedger(t *testing.T) {
  VALUES($1,2,repeat('c',64),2,32,$2,'stopped')`, scope.AllocationID, scope.ExpiresAt); err != nil {
 		t.Fatal(err)
 	}
-	// One pass on the unchanged source revision counts; a pass on a
-	// candidate tree or on another revision and an abandoned run do not; the
-	// failed, error and timeout runs are not passed.
+	// One test pipeline pass on the unchanged source revision counts; a pass
+	// on a candidate tree or on another revision, an npm-lock-update pass and
+	// a pass journaled without a pipeline do not; the abandoned, failed and
+	// timeout runs did not pass (eight rows: the journal's sequence bound).
 	seedToolRuns(t, f, scope.AllocationID, []toolRun{{state: "passed"}, {state: "passed", tree: true}, {state: "passed", revision: strings.Repeat("f", 40)},
-		{state: "abandoned"}, {state: "failed"}, {state: "error"}, {state: "timeout"}})
+		{state: "passed", pipeline: project.TektonNpmLockUpdate}, {state: "passed", pipeline: "-"},
+		{state: "abandoned"}, {state: "failed"}, {state: "timeout"}})
 	calls, ok, err := f.db.GenerationModelCalls(context.Background(), l.durable.Claim.ID)
 	if err != nil || !ok || calls.HandedOff != 1 || calls.Limit < 1 || calls.BaselinePasses != 1 || calls.ToolFailures != 3 {
 		t.Fatal("ledger", calls, ok, err)
@@ -301,4 +322,91 @@ func TestNoChangeLimitsFromSignedInputs(t *testing.T) {
 			t.Errorf("step limit %s: %d, want %d", raw, got, want)
 		}
 	}
+}
+
+// With the claim too close to its end to read the journals and the trace
+// and still keep noChangeRecordReserve for the record, no diagnostic is
+// made: nothing is read, and the observation is recorded as before.
+func TestANoChangeNearTheClaimEndRecordsTheObservationOnly(t *testing.T) {
+	f, l, scope, raw, pod := exitedWorkerFixture(t)
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	seedToolRuns(t, f, scope.AllocationID, []toolRun{{state: "passed"}})
+	setClaimUntil(t, f, l, time.Now().Add(noChangeRecordReserve+500*time.Millisecond))
+	base := &fakeEnd{pod: pod, container: "containerd://" + strings.Repeat("b", 64), code: candidate.NoChangeExitCode, raw: raw}
+	tracer := &noChangeEnd{fakeEnd: base, noChange: noChangeTrace("rkbk", 0)}
+	stage := "execution"
+	_, err := finishGeneration(context.Background(), f.db, l, tracer, nonzeroWorkerExit{candidate.NoChangeExitCode}, &stage)
+	code, recorded := WorkerFailureDiagnostic(err)
+	if DiagnosticStage(err) != GenerationNoChangeStage || code != candidate.NoChangeExitCode || !recorded {
+		t.Fatal("no-change stop changed", err, code, recorded)
+	}
+	if _, _, ok := NoChangeDiagnostic(err); ok || tracer.reads != 0 {
+		t.Fatal("diagnosed near the claim end", ok, tracer.reads)
+	}
+	if cause, counts := storedNoChange(t, f); cause.Valid || counts.Valid {
+		t.Fatal("stored diagnostic", cause, counts)
+	}
+	if f.Count(t, `SELECT count(*) FROM execution_failures WHERE exit_code=10`) != 1 {
+		t.Fatal("observation not recorded")
+	}
+	// With more time the same stop is diagnosed.
+	setClaimUntil(t, f, l, time.Now().Add(time.Minute))
+	if d, ok := noChangeDiagnostic(context.Background(), f.db, l, tracer); !ok || d.Cause != nochange.BaselineTestsPass || tracer.reads != 1 {
+		t.Fatal("diagnostic with time left", d, ok)
+	}
+}
+
+// The tool journal records each run's catalog pipeline, and a worker role
+// provisioned before the pipeline column grant still journals the outcome,
+// without the pipeline (which the no-change diagnostic then never counts).
+func TestToolJournalRecordsThePipelineOrFallsBack(t *testing.T) {
+	f, _, scope, _, _ := exitedWorkerFixture(t)
+	candidatePrivileges(t, f.preparationFixture.fixture)
+	ctx := context.Background()
+	journal := newToolJournal(f.db, scope.AllocationID)
+	record := tektontasks.ToolRecord{PipelineRun: "run-aaaa", Revision: strings.Repeat("a", 40), SummarySHA256: strings.Repeat("c", 64), State: "passed", Pipeline: project.TektonMavenBuildTest}
+	stored := func(sequence int) (state, pipeline string) {
+		t.Helper()
+		if err := f.Admin.Pool.QueryRow(`SELECT state,pipeline FROM tool_calls WHERE allocation_id=$1 AND sequence=$2`, scope.AllocationID, sequence).Scan(&state, &pipeline); err != nil {
+			t.Fatal(err)
+		}
+		return state, pipeline
+	}
+	sequence, err := journal.Begin(ctx, strings.Repeat("d", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.Finish(ctx, sequence, record); err != nil {
+		t.Fatal(err)
+	}
+	if state, pipeline := stored(sequence); state != "passed" || pipeline != project.TektonMavenBuildTest {
+		t.Fatal("journaled", state, pipeline)
+	}
+	if _, err := f.Admin.Pool.Exec(`REVOKE UPDATE(pipeline) ON tool_calls FROM aisdlc_worker`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = f.Admin.Pool.Exec(`GRANT UPDATE(pipeline) ON tool_calls TO aisdlc_worker`) })
+	if sequence, err = journal.Begin(ctx, strings.Repeat("e", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.Finish(ctx, sequence, record); err != nil {
+		t.Fatal("outcome lost without the pipeline grant", err)
+	}
+	if state, pipeline := stored(sequence); state != "passed" || pipeline != "" {
+		t.Fatal("journaled without the grant", state, pipeline)
+	}
+}
+
+// setClaimUntil moves the execution's claim end in the request, its
+// lifecycle row and the in-memory lifecycle, which must all match for any
+// write under the claim.
+func setClaimUntil(t *testing.T, f *lifecycleFixture, l *Lifecycle, until time.Time) {
+	t.Helper()
+	until = until.Truncate(time.Microsecond)
+	for _, update := range []string{`UPDATE execution_requests SET claim_until=$2 WHERE id=$1`, `UPDATE execution_lifecycles SET claim_until=$2 WHERE request_id=$1`} {
+		if _, err := f.Admin.Pool.Exec(update, l.durable.Claim.ID, until); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.durable.Claim.Until = until
 }
