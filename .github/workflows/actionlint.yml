@@ -13,3 +13,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: shellcheck --version
       - run: bash tools/actionlint.sh -color
+      - name: Check that CI pulls Docker Hub images only through the mirror (issue #1175)
+        run: |
+          python3 tools/check_docker_hub_refs.py
+          python3 -m unittest discover -s tools -p test_check_docker_hub_refs.py -v

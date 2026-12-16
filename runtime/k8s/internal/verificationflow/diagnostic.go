@@ -332,9 +332,12 @@ func compareRunsWith(v project.Verification, changes []repositorytests.Change, p
 			refused.Failure, refused.CandidateResultSHA256 = &empty, logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
 		} else if decision.Reason == repositorytests.AlreadySatisfied {
 			// No failure record (so never repaired as it stands), but the
-			// candidate result digest a reviewer's disagreement needs to
-			// record it as the repairable "no-failing-test" (issue #1102).
+			// candidate result digest an unconfirmed stop of modified-file
+			// evidence needs to record the repairable "no-failing-test"
+			// (unconfirmedAlreadySatisfied, issue #1337), and the evidence
+			// kind that decides it.
 			refused.CandidateResultSHA256 = logs[repositorytests.LedgerKind(repositorytests.RunCandidate)]
+			refused.Evidence = decision.Summary.AlreadySatisfiedEvidence
 		}
 		return decision, nil, refused
 	}

@@ -1,31 +1,26 @@
 name: review-controller
 on:
   pull_request:
-    paths: ['runtime/k8s/**', 'tools/verify_review_flow.py', 'tools/verify_review_repair_composition.py', 'tools/test_verify_review_repair_composition.py', 'tools/verify_verification_flow.py', 'tools/verify_candidate_runtime.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', '.github/workflows/review-controller.yml']
+    paths: ['runtime/k8s/**', 'tools/verify_review_flow.py', 'tools/verify_review_repair_composition.py', 'tools/test_verify_review_repair_composition.py', 'tools/verify_verification_flow.py', 'tools/verify_candidate_runtime.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', '.github/workflows/review-controller.yml', 'tools/ci_docker_hub_mirror.py', 'tools/ci_postgres_service.py', '.github/buildkitd.toml']
   push:
     branches: [main]
-    paths: ['runtime/k8s/**', 'tools/verify_review_flow.py', 'tools/verify_review_repair_composition.py', 'tools/test_verify_review_repair_composition.py', 'tools/verify_verification_flow.py', 'tools/verify_candidate_runtime.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', '.github/workflows/review-controller.yml']
+    paths: ['runtime/k8s/**', 'tools/verify_review_flow.py', 'tools/verify_review_repair_composition.py', 'tools/test_verify_review_repair_composition.py', 'tools/verify_verification_flow.py', 'tools/verify_candidate_runtime.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', '.github/workflows/review-controller.yml', 'tools/ci_docker_hub_mirror.py', 'tools/ci_postgres_service.py', '.github/buildkitd.toml']
 permissions:
   contents: read
 jobs:
   review-kind:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: local-ci-only
-          POSTGRES_DB: ai_sdlc_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py --pull-buildkit
+      # A step, not a services: container, so the pull uses the mirror, the
+      # Docker Hub fallback and a bounded retry (issue #1175).
+      - name: Start the disposable PostgreSQL
+        run: python3 tools/ci_postgres_service.py
       - name: Prepare disposable kind and offline runtime
         run: |
           ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
@@ -44,7 +39,9 @@ jobs:
           ./install.sh sandbox --config "$RUNNER_TEMP/local-install.json"
       - name: Build and import exact reviewer fixture images
         run: |
-          docker buildx create --name ai-sdlc-review-fixtures --driver docker-container
+          docker buildx create --name ai-sdlc-review-fixtures --driver docker-container \
+            --driver-opt image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c \
+            --buildkitd-config .github/buildkitd.toml
           for component in worker model-mailbox; do
             docker buildx build --builder ai-sdlc-review-fixtures --provenance=false --load \
               --output "type=oci,name=localhost/ai-sdlc-${component}:conformance,dest=$RUNNER_TEMP/${component}.oci" \

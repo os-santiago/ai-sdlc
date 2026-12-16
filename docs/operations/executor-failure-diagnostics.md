@@ -1341,11 +1341,14 @@ different `tests-observe-container tests:oom-killed` stop above.
 `already-satisfied` (issue #1100) means the candidate changed only test
 files and its new tests already pass on the base code: the requested
 behaviour appears to exist already. No diagnostic lines follow (every run
-passed), and the stop is not repaired. With verification repair enabled the
-independent reviewer was asked to confirm it first (issue #1102), and the
-line ends with its outcome: `already-satisfied review=confirmed` or
-`review=uncertain` keep the stop, while a disagreement is logged as
-`refused-no-failing-test review=disagreed` and repaired once. See the
+passed), and the stop is not repaired. Since issue #1337 it is logged only
+after the independent reviewer's explicit confirmation (issue #1102, only
+with verification repair enabled): `already-satisfied review=confirmed
+evidence=new-tests`. Any other answer, or no reviewer, is logged as
+`refused-no-failing-test review=<disagreed|uncertain|not-asked>
+evidence=<new-tests|modified-files>`: with `new-tests` it is not repaired,
+with `modified-files` (assertions added to an existing test file) it keeps
+its repair, exactly as before `decide/v12`. See the
 [already-satisfied rule](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100).
 
 ### The runner's own failure

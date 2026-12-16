@@ -2,6 +2,7 @@ package repositorytests
 
 import (
 	"sort"
+	"strings"
 
 	delta "github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -35,6 +36,9 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 		files[f.Path] = f
 	}
 	changes := make([]Change, 0, len(d.Changes))
+	// keyFiles counts, per class key, the candidate files that have it; it
+	// is built once, and only when a modified test file needs it.
+	var keyFiles map[string]int
 	for _, c := range d.Changes {
 		change := Change{Path: c.Path, Deleted: c.After == nil, Added: c.Before == nil}
 		if base, ok := files[c.Path]; ok && c.Before != nil && c.After != nil && v.VersionUpdatable(c.Path) {
@@ -47,6 +51,16 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 			// candidate (a module POM inheriting it, a filtered resource).
 			if change.VersionOnly && !project.PropertyReferencesIsolated(c.Path, change.DependencyVersions, candidateFiles(result)) {
 				change.DependencyVersions, change.VersionOnly = nil, false
+			}
+		}
+		if c.Before != nil && c.After != nil && v.MatchesTest(c.Path) && !change.VersionOnly {
+			if base, ok := files[c.Path]; ok {
+				change.RemovesLines = removesLines(base.Data, c.After.Data)
+				change.AddsLines = removesLines(c.After.Data, base.Data)
+				if keyFiles == nil {
+					keyFiles = classKeyFiles(result)
+				}
+				change.SharedClassKeys = sharedClassKeys(c.Path, keyFiles)
 			}
 		}
 		changes = append(changes, change)
@@ -67,6 +81,64 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 		return Trees{}, ErrWorkload
 	}
 	return Trees{Baseline: source, Cross: cross, Candidate: result, Changes: changes}, nil
+}
+
+// classKeyFiles counts, per class key (changedTestClassKeys), the files of
+// tree that have it.
+func classKeyFiles(tree workspacebundle.Bundle) map[string]int {
+	counts := map[string]int{}
+	for _, f := range tree.Files {
+		keys := map[string]bool{}
+		changedTestClassKeys(f.Path, keys)
+		for key := range keys {
+			counts[key]++
+		}
+	}
+	return counts
+}
+
+// sharedClassKeys returns, sorted, the class keys of file
+// (changedTestClassKeys) that another file of the tree also has, given the
+// tree's classKeyFiles (file itself is one of them): a report case with such
+// a class may come from either file.
+func sharedClassKeys(file string, keyFiles map[string]int) []string {
+	keys := map[string]bool{}
+	changedTestClassKeys(file, keys)
+	var out []string
+	for key := range keys {
+		if keyFiles[key] > 1 {
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// removesLines reports whether after lacks a non-blank line of before,
+// counting repeated lines: a line edited in place, or removed, is missing
+// from after; a line only moved, or one whose trailing whitespace or line
+// ending changed, is not. It reads no language, so it errs towards true (a
+// renamed import or a rewritten assertion both count), which only keeps the
+// already-satisfied rule from applying (Change.RemovesLines).
+func removesLines(before, after []byte) bool {
+	counts := map[string]int{}
+	for _, line := range strings.Split(string(before), "\n") {
+		if line = strings.TrimRight(line, " \t\r"); strings.TrimSpace(line) != "" {
+			counts[line]++
+		}
+	}
+	for _, line := range strings.Split(string(after), "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		if counts[line] > 0 {
+			counts[line]--
+		}
+	}
+	for _, n := range counts {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // candidateFiles is a tree's files in the form the project package reads.

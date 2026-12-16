@@ -198,9 +198,11 @@ correct candidate pay for one repair round, which the same rules bound.
 files, whose new tests pass on the base code and on the candidate, is refused
 `already-satisfied` instead of `no-failing-test`
 ([already-satisfied rule](#already-satisfied-by-the-base)). It is not a
-missing-tests refusal and is never repaired, unless the independent reviewer
-disagrees with it: it then becomes this repairable `no-failing-test`
-(issue #1102).
+missing-tests refusal and is never repaired. Since issue #1337 the verifier
+records it only on the independent reviewer's explicit confirmation (issue
+#1102); otherwise it records `no-failing-test`, not repaired for new-test
+evidence and repaired once (as before `decide/v12`) for evidence from test
+files modified by adding lines.
 
 **Dependency maintenance.** With the installation's
 [dependency maintenance rule](../architecture/generic-inner-loop.md#dependency-maintenance)
@@ -1071,7 +1073,12 @@ Since `decide/v7` the verifier names such a candidate `already-satisfied`
 The rule requires a JUnit report, a candidate that changes only test files
 (no non-test file, no dependency version update), a passing baseline, cross
 run and candidate, and at least one new test that passes on the candidate,
-with every such test also passing on the base code. The stop:
+with every such test also passing on the base code. Since `decide/v12`
+(issue #1337) a test file modified only by adding lines, whose tests all ran
+and passed on the candidate and on the base code, also counts without a new
+test: quarkus-super-heroes #94 added an assertion inside an existing test
+method and was refused `no-failing-test`, then repaired to the same shape.
+The stop:
 
 - is recorded as a decision refusal (`comparison-failed`, decision
   `already-satisfied`), but with no failure record and no refusal fact, so
@@ -1083,6 +1090,10 @@ with every such test also passing on the base code. The stop:
   verification outcomes on the issue.
 
 A candidate with any non-test change keeps the repairable `no-failing-test`.
+So does, since `decide/v12` (issue #1337), a test-only candidate that
+weakened a test: it removed or disabled a test of the baseline report, or
+removed a line from a test file it modifies
+([weakened tests are no evidence](../architecture/generic-inner-loop.md#weakened-tests-are-no-evidence-added-assertions-are-decidev12-issue-1337)).
 
 The decision is evidence, not proof. For a test-only candidate the cross
 tree is identical to the candidate tree, so the condition that the new tests
@@ -1092,25 +1103,41 @@ trivial new test next to `@Disabled` ones also qualify. Such a candidate
 costs at most the one repair and is never delivered: it is refused either
 way.
 
-**Reviewer confirmation** (issue #1102). With verification repair enabled,
-the verifier asks the independent reviewer one fixed question before it
-records the stop: *do the new tests exercise the issue's acceptance criteria
-against the existing code?* The reviewer reads the issue and the changed
-test files in one bounded call to the reviewer model
-([details](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100)).
+**Reviewer confirmation** (issue #1102). Only with verification repair
+enabled is a reviewer wired: the verifier asks it one fixed question before
+it records the stop: *does the candidate's change to the test files add
+tests or assertions that, run against the existing code, prove the issue's
+acceptance criteria hold?* The reviewer reads the issue and the changed test
+files, a modified file as diff hunks against the base, in one bounded call
+to the reviewer model. If the changes do not fit the bounds the reviewer is
+not asked and the answer is `uncertain`, so nothing is confirmed on lines it
+did not see ([details](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100)).
 
-- `ANSWER: YES` (`confirmed`) or no usable answer (`uncertain`) keeps the
-  `already-satisfied` stop.
-- `ANSWER: NO` (`disagreed`) records the stop as the repairable
-  `no-failing-test` refusal instead, with its failure record and refusal
-  fact, so this section's repair runs once with its fixed feedback.
+Since issue #1337 only `ANSWER: YES` (`confirmed`) records the
+`already-satisfied` stop, the one the flow console and the delivery funnel
+count as resolved. Every other case records `no-failing-test`:
 
-The reviewer can only disagree: its answer never makes a candidate pass and
-its text goes nowhere. The log line carries the outcome
-(`already-satisfied review=confirmed`, `refused-no-failing-test
-review=disagreed`) and `ai_sdlc_already_satisfied_reviews_total{outcome}`
-counts it. The operator's confirmation, before the issue is closed, stays the
-final safeguard for a confirmed stop.
+- new-test evidence (`evidence=new-tests`): `ANSWER: NO` (`disagreed`), no
+  usable answer (`uncertain`) or no reviewer (`not-asked`) record it with no
+  failure record and no refusal fact, so no repair runs. Before, a
+  disagreement was repaired once with the fixed missing-tests feedback, and
+  `uncertain` or no reviewer recorded the resolved `already-satisfied`. The
+  trade-off: an unmet requirement for which the generator wrote irrelevant
+  new tests no longer gets that one repair; the flow stops unresolved for an
+  operator to rewrite the issue;
+- evidence from test files modified by adding lines
+  (`evidence=modified-files`, the quarkus-super-heroes #94 shape): the
+  report cannot show that an added line ran or asserts anything, so an
+  unconfirmed one keeps the repairable `no-failing-test` exactly as before
+  `decide/v12`, and this section's repair runs once.
+
+The reviewer can only confirm: its answer never makes a candidate pass and
+its text goes nowhere. The log line carries the outcome and evidence kind
+(`already-satisfied review=confirmed evidence=new-tests`,
+`refused-no-failing-test review=uncertain evidence=modified-files`) and
+`ai_sdlc_already_satisfied_reviews_total{outcome}` counts each answer. The
+operator's confirmation, before the issue is closed, stays the final
+safeguard for a confirmed stop.
 
 ### Test order
 
@@ -1205,14 +1232,14 @@ logs it with the generation's step trace, and the request's stop reason is
   a fixed text chosen by the reason, so replaying a derivation or a
   preparation yields the same bytes.
 - **Already-satisfied reviewer** (issue #1102). The reviewer's answer is
-  untrusted model output reduced to one of three outcomes, and only
-  `disagreed` changes anything: it selects the repairable `no-failing-test`
-  refusal over `already-satisfied`. Both refuse the candidate; the repair
-  that follows is re-verified and reviewed in full, and its feedback is the
-  fixed missing-tests text. The reviewer's text is never logged, stored or
-  passed to the generator. The question's issue and test text are delimited,
-  neutralized untrusted blocks; an injection can only move the outcome
-  between the two refusals.
+  untrusted model output reduced to one of three outcomes, and since issue
+  #1337 only `confirmed` changes anything: it selects the resolved
+  `already-satisfied` refusal over `no-failing-test`. Both refuse the
+  candidate. The reviewer's text is never logged, stored or passed to the
+  generator. The question's issue and test text are delimited, neutralized
+  untrusted blocks; an injection can at most make it confirm, a resolved
+  stop of a refused candidate that the operator confirms before closing the
+  issue.
 - **Missing-tests feedback.** It is trusted, reviewed text in the executor,
   never data: the verifier, orchestrator and worker each refuse a
   missing-tests record or feedback row whose summary is not exactly empty.

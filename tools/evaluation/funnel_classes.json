@@ -1,6 +1,6 @@
 {
   "version": "ai-sdlc.funnel-classes/v1",
-  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved; unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class. repository-not-ready (issue #1339) is an issue the intake holds because the repository is not ready at its base revision: early; a flow still held counts as held, not as a stop.",
+  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved (since issue #1337 the verifier records already-satisfied only on the independent reviewer's explicit confirmation; an unconfirmed one is the unresolved no-failing-test refusal); unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class. repository-not-ready (issue #1339) is an issue the intake holds because the repository is not ready at its base revision: early; a flow still held counts as held, not as a stop.",
   "stages": [
     "admitted",
     "probed",
@@ -358,6 +358,24 @@
       "generationStarted": false,
       "class": "admission-refused",
       "phase": "early"
+    },
+    {
+      "category": "verification-refused",
+      "station": "verification",
+      "cause": "no-failing-test",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "verification-refused",
+      "phase": "late"
+    },
+    {
+      "category": "repair-refused",
+      "station": "repair",
+      "cause": "terminal-rejection",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "repair-stopped",
+      "phase": "late"
     }
   ]
 }

@@ -48,6 +48,9 @@ class BatteryClasses(unittest.TestCase):
             (('handoff', 'unsupported-recipe'), ('generation-stopped', 'late')),
             (('verification', 'comparison-failed'), ('verification-refused', 'late')),
             (('verification', 'already-satisfied'), ('already-satisfied', 'late')),
+            # Issue #1337: a disputed test-only candidate is an unresolved
+            # verification refusal, never already-satisfied.
+            (('verification', 'no-failing-test'), ('verification-refused', 'late')),
             (('review', 'rejected'), ('review-rejected', 'late')),
             (('review', 'criterion-conflict'), ('criterion-conflict', 'late')),
             (('publication', 'denied-path'), ('publication-refused', 'late')),

@@ -60,8 +60,16 @@ const Recipe = "repository-tests/v1"
 // candidate report shows at least one passing case of, which the independent
 // review's level substitution rule lets stand in for a stronger level, and
 // Summary.ExecutedTestFilesUnmatched. It changes no outcome, only the
-// summary the proof binds.
-const RulesVersion = "decide/v11"
+// summary the proof binds; v12 narrows the already-satisfied rule (issue
+// #1337): a test-only candidate that deletes or disables a test of the
+// baseline report, or removes a line from a test file it modifies
+// (Change.RemovesLines), is never already satisfied, since a weakened test
+// is no evidence. It stays "no-failing-test", as before decide/v7. v12 also
+// accepts, as already-satisfied evidence of its own kind
+// (EvidenceModifiedFiles), test files the candidate modified only by adding
+// lines whose tests all ran and passed on the base code and on the
+// candidate (modifiedEvidence), without a new test identity.
+const RulesVersion = "decide/v12"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
@@ -71,9 +79,11 @@ const RulesVersion = "decide/v11"
 // cannot add behaviour the base already has, and its fixed missing-tests
 // feedback would ask for a test that fails where nothing is missing). See
 // DecideWith for when it applies. The decision is evidence, not proof that
-// the issue is satisfied: trivially true or unrelated tests get it too, so
-// the independent reviewer may turn it back into "no-failing-test" (issue
-// #1102) and the operator confirms it.
+// the issue is satisfied: trivially true or unrelated tests get it too.
+// Since issue #1337 the verifier records it only on the independent
+// reviewer's explicit confirmation (issue #1102); otherwise it records
+// "no-failing-test" (Summary.AlreadySatisfiedEvidence decides whether that
+// keeps a repair), and the operator confirms before closing the issue.
 const AlreadySatisfied = project.AlreadySatisfied
 
 // CandidateDependenciesUnavailable is the reason of a decision that neither
@@ -397,6 +407,25 @@ type Change struct {
 	// change). Decide then does not count it as a harness change.
 	VersionOnly        bool
 	DependencyVersions []project.DependencyVersionChange
+	// RemovesLines is set by BuildTrees on a modified test file (neither
+	// added nor deleted, and no version update) whose candidate content
+	// lacks a non-blank line of its base content (removesLines): an
+	// assertion, a test or a whole check may be gone, which a per-test
+	// report cannot show when the test keeps its identity and still passes.
+	// Only the already-satisfied rule reads it (decide/v12, issue #1337): a
+	// possibly weakened test is never evidence that the base code already
+	// does what the issue asks.
+	RemovesLines bool
+	// AddsLines is set by BuildTrees on the same files when the candidate
+	// content has a non-blank line the base content lacks. A modified file
+	// that only gained blank lines (or only lost them) is no evidence.
+	AddsLines bool
+	// SharedClassKeys are set by BuildTrees on the same files: the class
+	// keys of the file (changedTestClassKeys) that another file of the
+	// candidate tree also has, for example an unchanged class with the same
+	// fully qualified name in another module. A report case with such a
+	// class cannot be attributed to this file.
+	SharedClassKeys []string
 }
 
 // Evidence is everything a decision depends on.
@@ -488,7 +517,26 @@ type Summary struct {
 	// them maps to a changed test file. It says only that the mapping
 	// matched nothing, never that no test passed.
 	ExecutedTestFilesUnmatched bool `json:"executedTestFilesUnmatched,omitempty"`
+	// AlreadySatisfiedEvidence (decide/v12, issue #1337) is set only on an
+	// AlreadySatisfied decision: EvidenceNewTests when a new test identity
+	// passes on the base code, otherwise EvidenceModifiedFiles. The verifier
+	// reads it to decide what the stop needs (verificationflow): modified-
+	// file evidence names a candidate already satisfied only on the
+	// independent reviewer's explicit confirmation.
+	AlreadySatisfiedEvidence string `json:"alreadySatisfiedEvidence,omitempty"`
 }
+
+// The kinds of already-satisfied evidence (Summary.AlreadySatisfiedEvidence).
+const (
+	// EvidenceNewTests: at least one new test identity passes on the
+	// candidate and on the base code (decide/v7).
+	EvidenceNewTests = "new-tests"
+	// EvidenceModifiedFiles: no new test identity; the test files the
+	// candidate modified by adding lines have tests that ran and passed on
+	// both (modifiedEvidence, decide/v12). The report cannot show that the
+	// added lines ran or assert anything, so this evidence is weaker.
+	EvidenceModifiedFiles = "modified-files"
+)
 
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
 // checked in this order:
@@ -613,10 +661,20 @@ type Summary struct {
 //     file deleted, or a harness change, is refused earlier);
 //   - the baseline, the cross run and every candidate run exit zero, with no
 //     regression and no test failing on the base code (FailToPass is zero);
-//   - at least one test is new (in the candidate's report but not the
-//     baseline's) and passes on the candidate, and every such new passing
-//     test also passes on the base code: it is in the cross report with
-//     status pass (a test skipped or missing there proves nothing).
+//   - every new test (in the candidate's report but not the baseline's)
+//     that passes on the candidate also passes on the base code: it is in
+//     the cross report with status pass (a test skipped or missing there
+//     proves nothing); and there is evidence: at least one such new test,
+//     or (decide/v12, issue #1337) every test file the candidate modified,
+//     only by adding lines, has tests that ran and all passed on the
+//     candidate and on the base code (modifiedEvidence);
+//   - no test was weakened (decide/v12, issue #1337): every test of the
+//     baseline report is in the candidate's report, none that ran on the
+//     baseline is skipped on the candidate, and no modified test file lost
+//     a non-blank line of its base content (Change.RemovesLines). A deleted,
+//     disabled or rewritten test can make the remaining tests pass on the
+//     base code without the behaviour existing, so such a candidate keeps
+//     the repairable "no-failing-test".
 //
 // For a test-only candidate BuildTrees makes the cross tree identical to the
 // candidate tree, so the last condition holds whenever the candidate run is
@@ -639,11 +697,13 @@ type Summary struct {
 // the operator and in the flow console. The cost of a wrong name is that a
 // missing behaviour is stopped as already satisfied instead of being
 // repaired once. With verification repair enabled, the verifier asks the
-// independent reviewer one fixed question about the new tests before it
-// stops (verificationflow.AlreadySatisfiedConfirmer, issue #1102); only a
-// reviewer that disagrees changes the outcome, back to the repairable
-// "no-failing-test". The operator's confirmation before the issue is closed
-// stays the final safeguard. The work can be asked for again.
+// independent reviewer one fixed question about the candidate's test
+// changes before it stops (verificationflow.AlreadySatisfiedConfirmer,
+// issue #1102), and since issue #1337 records the already-satisfied stop
+// only on an explicit confirmation; without verification repair nothing is
+// asked and nothing is recorded as already satisfied. The operator's
+// confirmation before the issue is closed stays the final safeguard. The
+// work can be asked for again.
 //
 // The infrastructure kill rule (decide/v9, issue #1303) stops a
 // verification whose baseline, cross run or any candidate repetition the
@@ -797,8 +857,12 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	// other: a non-test change that is not an accepted version update,
 	// which the dependency maintenance rule refuses. nonTest: any change
 	// other than a changed test file, which the already-satisfied rule
-	// refuses.
-	other, nonTest := false, false
+	// refuses. weakened: a modified test file that lost a line of its base
+	// content, which the already-satisfied rule refuses too (decide/v12).
+	other, nonTest, weakened := false, false, false
+	// modified: the changed test files that exist at the base revision,
+	// which the already-satisfied rule's modified-file evidence reads.
+	modified := map[string]Change{}
 	for _, change := range e.Changes {
 		if project.CleanPath(change.Path) != nil || (change.Added && change.Deleted) {
 			return result(false, "invalid-delta")
@@ -824,6 +888,10 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 				deleted = true
 			} else {
 				tests[change.Path] = true
+				weakened = weakened || (change.RemovesLines && !change.Added)
+				if !change.Added {
+					modified[change.Path] = change
+				}
 			}
 		}
 	}
@@ -941,8 +1009,11 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 			if len(tests) == 0 {
 				return result(false, "no-test-change")
 			}
-			if !nonTest && alreadySatisfied(e) {
-				return result(false, AlreadySatisfied)
+			if !nonTest && !weakened {
+				if kind := alreadySatisfied(e, tests, modified); kind != "" {
+					s.AlreadySatisfiedEvidence = kind
+					return result(false, AlreadySatisfied)
+				}
 			}
 			return result(false, "no-failing-test")
 		}
@@ -1051,16 +1122,29 @@ func stoppedRepeating(v project.Verification, runs []Run) bool {
 
 // alreadySatisfied is the part of the already-satisfied rule the runs decide
 // (see Decide), for a report-backed decision that found no regression and no
-// test failing on the base code: every run passed, and at least one new test
-// passes on the candidate and every such test on the base code.
-func alreadySatisfied(e Evidence) bool {
+// test failing on the base code, a test-only delta and no weakened test file:
+// every run passed, no test of the baseline report is missing from the
+// candidate's or newly skipped there (decide/v12: a deleted or disabled test
+// is never evidence), every new test that passes on the candidate also
+// passes on the base code, and there is evidence. It returns the kind:
+// EvidenceNewTests when at least one such new test exists, otherwise
+// EvidenceModifiedFiles when modifiedEvidence holds, otherwise "".
+func alreadySatisfied(e Evidence, tests map[string]bool, modified map[string]Change) string {
 	if e.Baseline.ExitCode != 0 || e.Cross.ExitCode != 0 {
-		return false
+		return ""
 	}
 	newPassing := 0
 	for _, run := range e.Candidate {
 		if run.ExitCode != 0 {
-			return false
+			return ""
+		}
+	}
+	for id, base := range e.Baseline.Tests {
+		// A passing baseline test that no longer passes is already a
+		// regression; this also catches a failing or skipped one the
+		// candidate removed, and a failing one it disabled.
+		if status, ok := e.Candidate[0].Tests[id]; !ok || (status == Skip && base != Skip) {
+			return ""
 		}
 	}
 	for id, status := range e.Candidate[0].Tests {
@@ -1068,11 +1152,83 @@ func alreadySatisfied(e Evidence) bool {
 			continue
 		}
 		if e.Cross.Tests[id] != Pass {
-			return false
+			return ""
 		}
 		newPassing++
 	}
-	return newPassing > 0
+	switch {
+	case newPassing > 0:
+		return EvidenceNewTests
+	case modifiedEvidence(e, tests, modified):
+		return EvidenceModifiedFiles
+	}
+	return ""
+}
+
+// modifiedEvidence is the already-satisfied rule's evidence from test files
+// the candidate modified only by adding lines (decide/v12, issue #1337;
+// quarkus-super-heroes #94 added an assertion inside an existing test
+// method, so no test identity was new). It holds when there is at least one
+// modified test file and every one of them:
+//
+//   - gained a non-blank line (Change.AddsLines; the caller has already
+//     refused one that lost a line, Change.RemovesLines);
+//   - has at least one test in the candidate run whose class maps to the
+//     file (changedTestClassKeys, as for ExecutedTestFiles), and to no other
+//     changed test file and no other file of the candidate tree
+//     (Change.SharedClassKeys);
+//   - has every such test passing on the candidate and in the cross run
+//     (the base code with the candidate's test files).
+//
+// It shows only that the modified files' tests ran and passed on the base
+// code. A per-test report cannot show that an added line ran or asserts
+// anything: a method without a test annotation, a commented-out assertion,
+// an assertion inside a catch-all, after an early return or in an unused
+// helper, or an added comment all qualify. It is therefore evidence for the
+// independent reviewer, not a verdict: the verifier names such a candidate
+// already satisfied only on an explicit confirmation, and otherwise keeps
+// the repairable "no-failing-test" (verificationflow). A modified file with
+// no test that ran (a helper, a fixture, a report shape whose class maps to
+// no path, such as a Go package or a pytest class), a class another file
+// shares, or a test there that did not pass in both runs leaves it unproven.
+func modifiedEvidence(e Evidence, tests map[string]bool, modified map[string]Change) bool {
+	if len(modified) == 0 {
+		return false
+	}
+	owners := map[string]int{}
+	fileKeys := map[string]map[string]bool{}
+	for file := range tests {
+		keys := map[string]bool{}
+		changedTestClassKeys(file, keys)
+		fileKeys[file] = keys
+		for key := range keys {
+			owners[key]++
+		}
+	}
+	for file, change := range modified {
+		if !change.AddsLines {
+			return false
+		}
+		shared := map[string]bool{}
+		for _, key := range change.SharedClassKeys {
+			shared[key] = true
+		}
+		ran := 0
+		for id, status := range e.Candidate[0].Tests {
+			class := e.Candidate[0].Classes[id]
+			if class == "" || !fileKeys[file][class] {
+				continue
+			}
+			if owners[class] != 1 || shared[class] || status != Pass || e.Cross.Tests[id] != Pass {
+				return false
+			}
+			ran++
+		}
+		if ran == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Kinds of a harness change (HarnessKind), for the operator's stop log.

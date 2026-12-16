@@ -307,10 +307,16 @@ tooltips and the *Definitions* panel).
   (the candidate only added tests that already pass on the base code, issue
   #1100) is the one decision refusal shown as stopped: its verdict is
   `stopped-safely`, so the flow reads `verification-stopped` with cause
-  `already-satisfied`, and it raises no andon incident. When the independent
-  reviewer disagrees with that decision (issue #1102) the verification is
-  recorded as the `no-failing-test` refusal instead, and the flow shows that
-  refusal and its repair. An infrastructure stop (uncertain, decision
+  `already-satisfied`, and it raises no andon incident. Since issue #1337
+  the verifier records that decision only on the independent reviewer's
+  explicit confirmation (issue #1102), which needs verification repair to
+  be enabled; any other answer, or no reviewer, records the
+  `no-failing-test` refusal instead: the flow reads `verification-refused`
+  with cause `no-failing-test`, unresolved. Stops recorded before the
+  verifier's `decide/v12` rules carried no confirmation: an
+  `already-satisfied` stop from that time, confirmed or not, still reads
+  as resolved in any window that contains it, because the record does not
+  say which ones were confirmed. An infrastructure stop (uncertain, decision
   `candidate-dependencies-unavailable`, migration 0069, issue #1092) reads
   `verification-stopped` with that cause instead of `uncertain`; like every
   uncertain stop it raises the andon, since an operator must complete the
@@ -594,7 +600,7 @@ column.
   | `generation-no-change` | cause `generation-no-change`, any other or no diagnostic (kept as the cause's `detail`) | late |
   | `baseline-passes-unconfirmed` | a generation `generation-no-change` stop whose `noChange` attribute is `baseline-tests-pass` (#1331): the existing baseline tests pass at the source revision. That does not show the requirement is met (a new feature the tests do not exercise looks the same), so it is unresolved, kept apart for an operator to review | late |
   | `generation-stopped` | any other generation stop, `repair-no-change` included | late |
-  | `verification-refused` | station verification, refused or stopped | late |
+  | `verification-refused` | station verification, refused or stopped; also a test-only candidate whose already-satisfied decision the independent reviewer did not explicitly confirm (disagreed, uncertain or not asked; cause `no-failing-test`, issue #1337): unconfirmed, so never resolved | late |
   | `repair-stopped` | station repair (a verification repair that ended the flow) | late |
   | `review-rejected` | station review, any cause other than `criterion-conflict` | late |
   | `criterion-conflict` | review cause `criterion-conflict` (#1022) | late |

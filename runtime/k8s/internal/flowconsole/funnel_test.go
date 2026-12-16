@@ -114,6 +114,14 @@ func TestFunnelClassOfMapping(t *testing.T) {
 		{"generation-refused", "generation", "capture-denied-path", "", true, StopGenerationStopped, PhaseLate},
 		{"verification-refused", "verification", "regression", "", true, StopVerificationRefused, PhaseLate},
 		{"verification-stopped", "verification", "already-satisfied", "", true, StopAlreadySatisfied, PhaseLate},
+		// Issue #1337: an unconfirmed already-satisfied stop (the reviewer
+		// disputed, was uncertain or was not asked) with new-tests evidence
+		// stops at verification as no-failing-test, without repair:
+		// unresolved, never already-satisfied. With modified-files evidence
+		// it keeps its repair, as before decide/v12, and is counted where
+		// repair ends.
+		{"verification-refused", "verification", "no-failing-test", "", true, StopVerificationRefused, PhaseLate},
+		{"repair-refused", "repair", "terminal-rejection", "", true, StopRepairStopped, PhaseLate},
 		{"repair-stopped", "repair", "exhausted", "", true, StopRepairStopped, PhaseLate},
 		{"review-refused", "review", "request-changes", "", true, StopReviewRejected, PhaseLate},
 		{"review-refused", "review", "criterion-conflict", "", true, StopCriterionConflict, PhaseLate},
@@ -577,5 +585,42 @@ func TestFunnelRedispatchThroughPlanningJoinsTheAttempts(t *testing.T) {
 	if v.Class != StopGenerationStopped || v.Phase != PhaseLate || !v.Dispatched.Equal(first) || v.Reached != FunnelVerified ||
 		*v.CostMs != f.Decided.Time.Sub(first).Milliseconds() {
 		t.Fatalf("%+v %+v", f, v)
+	}
+}
+
+// Issue #1337: the verifier records the already-satisfied decision only on
+// the independent reviewer's explicit confirmation; an unconfirmed one
+// (disagreed, uncertain, or no reviewer) is recorded as the
+// "no-failing-test" refusal. The funnel therefore counts a confirmed stop
+// as resolved and an unconfirmed one as an unresolved verification refusal,
+// from the same journal rows it reads for every verification stop.
+func TestFunnelCountsOnlyAConfirmedAlreadySatisfiedAsResolved(t *testing.T) {
+	base := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	stopped := base.Add(4 * time.Minute)
+	for decision, want := range map[string]struct {
+		class    string
+		resolved bool
+	}{
+		project.AlreadySatisfied: {StopAlreadySatisfied, true},
+		"no-failing-test":        {StopVerificationRefused, false},
+	} {
+		link := store.FlowLink{WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Repository: "example/app"}
+		j := store.FlowJournal{ObservedAt: base.Add(time.Hour),
+			Verifications: []store.FlowVerdict{{ID: "v", FlowLink: link, State: "failed", Reason: "comparison-failed", Cleanup: "complete", CreatedAt: base,
+				ExpiresAt: base.Add(30 * time.Minute), Candidate: "execution-v", StoppedAt: &stopped, Decision: decision}},
+		}
+		doc := Factory(Derive(j, DeriveOptions{}), Status{Source: "journal"}, j.ObservedAt)
+		var got *FactoryFlowFunnel
+		for _, f := range doc.Flows {
+			if f.Funnel != nil {
+				got = f.Funnel
+			}
+		}
+		if got == nil || got.Class != want.class || got.Resolved != want.resolved || got.Phase != PhaseLate {
+			t.Fatalf("%s: %+v", decision, got)
+		}
+		if (doc.Funnel.Total.AlreadySatisfied == 1) != want.resolved {
+			t.Fatalf("%s: %+v", decision, doc.Funnel.Total)
+		}
 	}
 }
