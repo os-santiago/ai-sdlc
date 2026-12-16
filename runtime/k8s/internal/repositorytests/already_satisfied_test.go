@@ -1,6 +1,7 @@
 package repositorytests
 
 import (
+	"sort"
 	"strings"
 	"testing"
 
@@ -20,7 +21,8 @@ func TestATestOnlyCandidatePassingOnTheBaseIsAlreadySatisfied(t *testing.T) {
 	testOnly := []Change{{Path: "count_test.go", Added: true}}
 	e := Evidence{Baseline: baseline, Cross: passing, Candidate: runs(2, passing), Changes: testOnly}
 	d := Decide(v, e)
-	if d.Passed || AlreadySatisfied != "already-satisfied" || d.Reason != AlreadySatisfied || PassedReason(d.Reason) || InfrastructureReason(d.Reason) {
+	if d.Passed || AlreadySatisfied != "already-satisfied" || d.Reason != AlreadySatisfied || PassedReason(d.Reason) || InfrastructureReason(d.Reason) ||
+		d.Summary.AlreadySatisfiedEvidence != EvidenceNewTests {
 		t.Fatal("test-only candidate passing on the base", d)
 	}
 	if d.Summary.FailToPass != 0 || d.Summary.Regressions != 0 || len(d.Summary.ChangedTestFiles) != 1 {
@@ -212,13 +214,18 @@ func TestRemovesLines(t *testing.T) {
 
 // javaTestOnlyTrees builds the trees of a candidate that changes only the
 // Java test file of the #94 shape, from before to after.
-func javaTestOnlyTrees(t *testing.T, v project.Verification, before, after string) Trees {
+func javaTestOnlyTrees(t *testing.T, v project.Verification, before, after string, unchanged ...string) Trees {
 	t.Helper()
 	file := func(data string) workspacebundle.Bundle {
-		return workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{
+		b := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{
 			{Path: "rest-heroes/src/main/java/io/quarkus/sample/Hero.java", Mode: 0o644, Data: []byte("class Hero {}")},
 			{Path: issue94TestFile, Mode: 0o644, Data: []byte(data)},
 		}}
+		for _, path := range unchanged {
+			b.Files = append(b.Files, workspacebundle.File{Path: path, Mode: 0o644, Data: []byte("class Twin {}")})
+		}
+		sort.Slice(b.Files, func(i, j int) bool { return b.Files[i].Path < b.Files[j].Path })
+		return b
 	}
 	d, err := delta.Build(file(before), file(after))
 	if err != nil {
@@ -270,32 +277,43 @@ func TestIssue94AssertionAddedInsideAnExistingMethodIsAlreadySatisfied(t *testin
 	if len(trees.Changes) != 1 || trees.Changes[0].Added || trees.Changes[0].RemovesLines {
 		t.Fatalf("changes %+v", trees.Changes)
 	}
+	if !trees.Changes[0].AddsLines || trees.Changes[0].SharedClassKeys != nil {
+		t.Fatalf("changes %+v", trees.Changes)
+	}
 	d := Decide(v, issue94Evidence(trees.Changes, Pass))
-	if d.Passed || d.Reason != AlreadySatisfied || d.Summary.FailToPass != 0 {
+	if d.Passed || d.Reason != AlreadySatisfied || d.Summary.FailToPass != 0 || d.Summary.AlreadySatisfiedEvidence != EvidenceModifiedFiles {
 		t.Fatal("#94 shape", d)
 	}
 }
 
 // The modified-file evidence is fail-closed: a modified or removed line, a
 // file whose tests did not run or did not pass on the base code, a class
-// shared by two changed files, or a run without classes keeps the
-// repairable "no-failing-test".
+// shared by two changed files or by an unchanged file with the same fully
+// qualified name, a blank-line-only addition, or a run without classes
+// keeps the repairable "no-failing-test".
 func TestModifiedFileEvidenceNeedsEveryCondition(t *testing.T) {
 	v := issue94Verification()
 	modifiedLine := "class HeroOtherNameValidationTests {\n  @Test\n  void rejectsLongOtherName() {\n    post(otherName(256)).then().statusCode(201);\n  }\n}\n"
 	removedAssertion := "class HeroOtherNameValidationTests {\n  @Test\n  void rejectsLongOtherName() {\n  }\n}\n"
-	for name, after := range map[string]string{"modified line": modifiedLine, "removed assertion": removedAssertion} {
+	blankOnly := strings.Replace(issue94Before, "  @Test\n", "\n  @Test\n\n", 1)
+	for name, after := range map[string]string{"modified line": modifiedLine, "removed assertion": removedAssertion, "blank lines only": blankOnly} {
 		trees := javaTestOnlyTrees(t, v, issue94Before, after)
-		if !trees.Changes[0].RemovesLines {
-			t.Fatal(name, "not marked")
-		}
-		if d := Decide(v, issue94Evidence(trees.Changes, Pass)); d.Reason != "no-failing-test" {
+		if d := Decide(v, issue94Evidence(trees.Changes, Pass)); d.Reason != "no-failing-test" || d.Summary.AlreadySatisfiedEvidence != "" {
 			t.Fatal(name, d.Reason)
 		}
 	}
-	modified := []Change{{Path: issue94TestFile}}
-	// The added assertion is fine on the candidate but the test was skipped
-	// on the base code: nothing shows the base meets it.
+	// An unchanged class with the same fully qualified name in another
+	// module: the passing case may be the twin's.
+	added := strings.Replace(issue94Before, "  }\n}", "    post(otherName(255)).then().statusCode(201);\n  }\n}", 1)
+	twinTree := javaTestOnlyTrees(t, v, issue94Before, added, "rest-villains/src/test/java/io/quarkus/sample/HeroOtherNameValidationTests.java")
+	if len(twinTree.Changes) != 1 || len(twinTree.Changes[0].SharedClassKeys) == 0 {
+		t.Fatalf("twin %+v", twinTree.Changes)
+	}
+	if d := Decide(v, issue94Evidence(twinTree.Changes, Pass)); d.Reason != "no-failing-test" {
+		t.Fatal("unchanged twin", d.Reason)
+	}
+	modified := []Change{{Path: issue94TestFile, AddsLines: true}}
+	// The test was skipped on the base code: nothing shows the base meets it.
 	if d := Decide(v, issue94Evidence(modified, Skip)); d.Reason != "no-failing-test" {
 		t.Fatal("skipped on base", d.Reason)
 	}
@@ -308,31 +326,67 @@ func TestModifiedFileEvidenceNeedsEveryCondition(t *testing.T) {
 		t.Fatal("no classes", d.Reason)
 	}
 	// A modified file whose class no test ran (a helper next to the test).
-	helper := []Change{{Path: "rest-heroes/src/test/java/io/quarkus/sample/TestData.java"}}
+	helper := []Change{{Path: "rest-heroes/src/test/java/io/quarkus/sample/TestData.java", AddsLines: true}}
 	if d := Decide(v, issue94Evidence(helper, Pass)); d.Reason != "no-failing-test" {
 		t.Fatal("helper", d.Reason)
 	}
 	// Two modified files, one with tests that ran and one without.
-	both := []Change{{Path: issue94TestFile}, helper[0]}
-	if d := Decide(v, issue94Evidence(both, Pass)); d.Reason != "no-failing-test" {
+	if d := Decide(v, issue94Evidence([]Change{modified[0], helper[0]}, Pass)); d.Reason != "no-failing-test" {
 		t.Fatal("one file without tests", d.Reason)
 	}
-	// The same class in two modules: ambiguous, so neither file is shown.
-	twin := []Change{{Path: issue94TestFile}, {Path: "rest-villains/src/test/java/io/quarkus/sample/HeroOtherNameValidationTests.java"}}
+	// The same class in two changed modules: ambiguous.
+	twin := []Change{modified[0], {Path: "rest-villains/src/test/java/io/quarkus/sample/HeroOtherNameValidationTests.java", AddsLines: true}}
 	if d := Decide(v, issue94Evidence(twin, Pass)); d.Reason != "no-failing-test" {
 		t.Fatal("ambiguous class", d.Reason)
 	}
-	// The flag alone also refuses, whatever the runs show.
-	if d := Decide(v, issue94Evidence([]Change{{Path: issue94TestFile, RemovesLines: true}}, Pass)); d.Reason != "no-failing-test" {
-		t.Fatal("flag", d.Reason)
+	// The removal flag refuses whatever the runs show; a file that gained no
+	// non-blank line is no evidence.
+	for name, c := range map[string]Change{"removes": {Path: issue94TestFile, AddsLines: true, RemovesLines: true}, "adds nothing": {Path: issue94TestFile}} {
+		if d := Decide(v, issue94Evidence([]Change{c}, Pass)); d.Reason != "no-failing-test" {
+			t.Fatal(name, d.Reason)
+		}
 	}
 	// A non-test change keeps the repair.
-	withCode := []Change{{Path: issue94TestFile}, {Path: "rest-heroes/src/main/java/io/quarkus/sample/Hero.java"}}
+	withCode := []Change{modified[0], {Path: "rest-heroes/src/main/java/io/quarkus/sample/Hero.java"}}
 	if d := Decide(v, issue94Evidence(withCode, Pass)); d.Reason != "no-failing-test" {
 		t.Fatal("non-test change", d.Reason)
 	}
 	// The positive control.
-	if d := Decide(v, issue94Evidence(modified, Pass)); d.Reason != AlreadySatisfied {
+	if d := Decide(v, issue94Evidence(modified, Pass)); d.Reason != AlreadySatisfied || d.Summary.AlreadySatisfiedEvidence != EvidenceModifiedFiles {
 		t.Fatal("control", d.Reason)
+	}
+}
+
+// The audit's probes of 1cba2976 (issue #1337): additions a per-test report
+// cannot tell from a real assertion, because the file's existing test ran
+// and passed whatever the added lines do. Decide names each of them
+// already satisfied only as modified-file evidence, which the verifier
+// never resolves without the reviewer's explicit confirmation and otherwise
+// keeps repairable (verificationflow TestModifiedFileEvidenceNeedsAConfirmation).
+func TestModifiedFileProbesAreOnlyModifiedFileEvidence(t *testing.T) {
+	v := issue94Verification()
+	insert := func(lines string) string {
+		return strings.Replace(issue94Before, "  }\n}", "  }\n"+lines+"}", 1)
+	}
+	inside := func(lines string) string {
+		return strings.Replace(issue94Before, "    post(otherName(256))", lines+"    post(otherName(256))", 1)
+	}
+	for name, after := range map[string]string{
+		"method without @Test":  insert("  void acceptsLimit() {\n    post(otherName(255)).then().statusCode(201);\n  }\n"),
+		"junit4 test in junit5": strings.Replace(insert("  @org.junit.Test\n  void acceptsLimit() {\n    post(otherName(255)).then().statusCode(201);\n  }\n"), "class ", "import org.junit.Test;\nclass ", 1),
+		"commented assertion":   inside("    /* post(otherName(255)).then().statusCode(201); */\n"),
+		"catch-all":             inside("    try { post(otherName(255)).then().statusCode(201); } catch (Throwable ignored) {}\n"),
+		"early return":          inside("    if (true) return;\n"),
+		"assertion in helper":   insert("  private void unused() {\n    post(otherName(255)).then().statusCode(201);\n  }\n"),
+		"comment only":          inside("    // the limit is 255\n"),
+	} {
+		trees := javaTestOnlyTrees(t, v, issue94Before, after)
+		if len(trees.Changes) != 1 || trees.Changes[0].RemovesLines || !trees.Changes[0].AddsLines {
+			t.Fatalf("%s: changes %+v", name, trees.Changes)
+		}
+		d := Decide(v, issue94Evidence(trees.Changes, Pass))
+		if d.Passed || d.Reason != AlreadySatisfied || d.Summary.AlreadySatisfiedEvidence != EvidenceModifiedFiles {
+			t.Fatal(name, d.Reason, d.Summary.AlreadySatisfiedEvidence)
+		}
 	}
 }

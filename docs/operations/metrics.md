@@ -161,9 +161,10 @@ controller faults from verdicts, filter `stage=~"refused.*"`.
 `ai_sdlc_already_satisfied_reviews_total{outcome}` counts each time the
 verifier asked the independent reviewer to confirm an `already-satisfied`
 decision (issue #1102, only with verification repair enabled): `confirmed`
-(the stop stays `already-satisfied`), `disagreed` (it becomes the
-`no-failing-test` refusal, not repaired since issue #1337) or `uncertain`
-(no usable answer; the stop stays).
+(the stop is `already-satisfied`), `disagreed` or `uncertain` (no usable
+answer). Since issue #1337 both of the latter record the `no-failing-test`
+refusal, so only `confirmed` stops count as resolved; a decision on an
+installation without verification repair is never asked and not counted.
 Read against `ai_sdlc_stops_total{loop="verification",stage="already-satisfied"}`
 and the installed generator model, a rising share of already-satisfied stops
 or of disagreements is the sign of a generator that writes passing tests

@@ -20,8 +20,12 @@ import (
 // the same loopback gateway and credential the review controller uses, with
 // the reviewer profile's model and call window:
 //
-//	Do the new tests exercise the issue's acceptance criteria against the
-//	existing code?
+//	Does the candidate's change to the test files add tests or assertions
+//	that, run against the existing code, prove the issue's acceptance
+//	criteria hold?
+//
+// A test file that already existed is shown at the base and on the
+// candidate (issue #1337), so the reviewer judges what was added.
 //
 // The answer is read as exactly one "ANSWER: YES" or "ANSWER: NO" line, and
 // only as the reply's last non-empty line, as the answer rule requires. YES
@@ -29,7 +33,7 @@ import (
 // an unavailable gateway, a failed call, no such line at the end, an answer
 // line earlier in the reply, or more than one) is uncertain. The model's
 // text is never logged, stored or passed on: only the outcome leaves this
-// function, and the verifier uses it only to disagree
+// function, and since issue #1337 the verifier uses it only to confirm
 // (verificationflow.AlreadySatisfiedConfirmer).
 //
 // The one call is outside the model ledger's reservation and call cap,
@@ -65,11 +69,15 @@ const alreadySatisfiedSystem = "You are the independent reviewer of an automated
 
 // alreadySatisfiedQuestionText is the fixed question and the context the
 // verifier established.
-const alreadySatisfiedQuestionText = "Fixed question: do the new tests below exercise the issue's acceptance criteria against the existing code?\n\n" +
+const alreadySatisfiedQuestionText = "Fixed question: does the candidate's change to the test files below add tests or assertions that, run against the existing code, prove the issue's acceptance criteria hold?\n\n" +
 	"What verification established: the candidate change modifies only the test files shown below. The repository's own test suite passes on the unchanged code and on the candidate, " +
-	"and every test the candidate adds also passes on the unchanged code. If the tests really check what the acceptance criteria ask for, the requested behaviour already exists. " +
-	"Answer NO if the tests are trivially true, test something other than the acceptance criteria, check only part of them, would pass whatever the code does, " +
-	"or if you cannot tell from the data. Answer YES only if their passing on the unchanged code shows that the requested behaviour already exists."
+	"every test the candidate adds also passes on the unchanged code, and the tests of every test file it modifies ran and passed on the unchanged code. " +
+	"A file that already existed is shown twice, as it is in the unchanged code (BASE) and as the candidate leaves it (CANDIDATE); judge only what the candidate added. " +
+	"The test report cannot show whether an added line ran: check it yourself. " +
+	"Answer NO if the added tests or assertions are trivially true, test something other than the acceptance criteria, check only part of them, would pass whatever the code does, " +
+	"would not run as tests (a method the test framework does not run, a commented-out assertion, an assertion inside a catch-all, after an early return or in a helper nothing calls), " +
+	"assert nothing (only comments or blank lines were added), or if you cannot tell from the data. " +
+	"Answer YES only if their passing on the unchanged code shows that the requested behaviour already exists."
 
 // alreadySatisfiedAnswerRule closes the user message.
 const alreadySatisfiedAnswerRule = "Give a short justification, then end your answer with exactly one line, either\nANSWER: YES\nor\nANSWER: NO"
@@ -129,12 +137,24 @@ func alreadySatisfiedRequest(profile executor.Profile, q verificationflow.Alread
 	var omitted []string
 	for _, f := range q.Tests {
 		content := cut(string(f.Content), maxQuestionFile)
-		if !utf8.ValidString(content) || size+len(content) > maxQuestionFiles {
+		if f.Before == nil {
+			if !utf8.ValidString(content) || size+len(content) > maxQuestionFiles {
+				omitted = append(omitted, f.Path)
+				continue
+			}
+			fmt.Fprintf(&b, "=== %s (ADDED) ===\n%s\n", neutralize(f.Path), neutralize(content))
+			size += len(content)
+			continue
+		}
+		// A modified file is shown whole on both sides or not at all: half
+		// of it could not show what was added.
+		before := cut(string(f.Before), maxQuestionFile)
+		if !utf8.ValidString(content) || !utf8.ValidString(before) || size+len(content)+len(before) > maxQuestionFiles {
 			omitted = append(omitted, f.Path)
 			continue
 		}
-		fmt.Fprintf(&b, "=== %s ===\n%s\n", neutralize(f.Path), neutralize(content))
-		size += len(content)
+		fmt.Fprintf(&b, "=== %s (BASE) ===\n%s\n=== %s (CANDIDATE) ===\n%s\n", neutralize(f.Path), neutralize(before), neutralize(f.Path), neutralize(content))
+		size += len(content) + len(before)
 	}
 	if len(omitted) > 0 {
 		names, _ := json.Marshal(omitted)

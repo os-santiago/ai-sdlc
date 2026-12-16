@@ -8,60 +8,104 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 func alreadySatisfiedForTest() DecisionError {
-	return DecisionError{Reason: repositorytests.AlreadySatisfied, CandidateResultSHA256: strings.Repeat("c", 64)}
+	return DecisionError{Reason: repositorytests.AlreadySatisfied, CandidateResultSHA256: strings.Repeat("c", 64), Evidence: repositorytests.EvidenceNewTests}
 }
 
-// Issue #1102: the reviewer's answer is used only to disagree. A
-// disagreement turns the already-satisfied stop into the "no-failing-test"
-// refusal; a confirmation, an uncertain answer or any other value keeps the
-// already-satisfied stop. Nothing makes the candidate pass. Since issue
-// #1337 the disagreement carries no failure record, so it is never repaired:
-// the candidate changed only tests that pass on the base code, and a repair
-// asked for a failing test cannot add a behaviour the base already has
-// (quarkus-super-heroes #94 spent a second full attempt on it).
-func TestReviewerOnlyDisagreesWithAnAlreadySatisfiedStop(t *testing.T) {
+func modifiedFilesForTest() DecisionError {
+	d := alreadySatisfiedForTest()
+	d.Evidence = repositorytests.EvidenceModifiedFiles
+	return d
+}
+
+// recordsRepair reports whether a stop records the missing-tests failure
+// record an installation with verification repair repairs.
+func recordsRepair(refused DecisionError) bool {
+	_, recorded := failureToRecord(true, true, "comparison-failed", refused, "verification-"+strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("d", 64))
+	return recorded
+}
+
+// Issue #1337: only the reviewer's explicit confirmation records the
+// already-satisfied stop, which the flow console and the delivery funnel
+// count as resolved. A disagreement, an uncertain answer, any other value,
+// or no reviewer at all records the "no-failing-test" refusal (unresolved).
+// For new-test evidence it carries no failure record (no repair, as the
+// decide/v7 stop had none); nothing makes the candidate pass.
+func TestOnlyAConfirmationResolvesAnAlreadySatisfiedStop(t *testing.T) {
 	ok := func() error { return nil }
 	deadline := time.Now().Add(time.Minute)
+	confirmed := reviewAlreadySatisfied(context.Background(), func(context.Context, AlreadySatisfiedQuestion) string { return ReviewConfirmed }, AlreadySatisfiedQuestion{}, alreadySatisfiedForTest(), deadline, ok, ok)
+	var refused DecisionError
+	if !errors.As(confirmed, &refused) || !refused.AlreadySatisfied() || refused.Review != ReviewConfirmed || refused.Failure != nil || recordsRepair(refused) {
+		t.Fatalf("confirmed: %#v", confirmed)
+	}
+	if stopDecision("comparison-failed", refused) != repositorytests.AlreadySatisfied || DiagnosticStage(confirmed) != repositorytests.AlreadySatisfied ||
+		StopDetail(confirmed) != "review=confirmed evidence=new-tests" {
+		t.Fatal(stopDecision("comparison-failed", refused), DiagnosticStage(confirmed), StopDetail(confirmed))
+	}
 	for answer, want := range map[string]string{
-		ReviewConfirmed: ReviewConfirmed,
+		ReviewDisagreed: ReviewDisagreed,
 		ReviewUncertain: ReviewUncertain,
 		"":              ReviewUncertain,
 		"approve":       ReviewUncertain,
-		"ANSWER: NO":    ReviewUncertain,
+		"ANSWER: YES":   ReviewUncertain,
 	} {
 		e := reviewAlreadySatisfied(context.Background(), func(context.Context, AlreadySatisfiedQuestion) string { return answer }, AlreadySatisfiedQuestion{}, alreadySatisfiedForTest(), deadline, ok, ok)
 		var refused DecisionError
-		if !errors.As(e, &refused) || !refused.AlreadySatisfied() || refused.Review != want || refused.Failure != nil {
+		if !errors.As(e, &refused) || refused.Reason != "no-failing-test" || refused.AlreadySatisfied() || refused.Review != want || refused.Failure != nil || len(refused.Diagnostics) != 0 {
 			t.Fatalf("answer %q: %#v", answer, e)
 		}
-		if _, recorded := failureToRecord(true, true, "comparison-failed", refused, "id", "digest", "tree"); recorded {
-			t.Fatalf("answer %q made the stop repairable", answer)
+		for _, repairable := range []bool{true, false} {
+			if _, recorded := failureToRecord(true, repairable, "comparison-failed", refused, "id", "digest", "tree"); recorded {
+				t.Fatalf("answer %q recorded a failure record, repairable %v", answer, repairable)
+			}
 		}
-		if StopDetail(e) != "review="+want || DiagnosticStage(e) != repositorytests.AlreadySatisfied {
-			t.Fatal(answer, StopDetail(e), DiagnosticStage(e))
+		if stopDecision("comparison-failed", refused) != "no-failing-test" || DiagnosticStage(e) != "refused-no-failing-test" || StopDetail(e) != "review="+want+" evidence=new-tests" {
+			t.Fatal(answer, stopDecision("comparison-failed", refused), DiagnosticStage(e), StopDetail(e))
 		}
 	}
-	e := reviewAlreadySatisfied(context.Background(), func(context.Context, AlreadySatisfiedQuestion) string { return ReviewDisagreed }, AlreadySatisfiedQuestion{}, alreadySatisfiedForTest(), deadline, ok, ok)
+	// No reviewer asked (verification repair off).
+	e := unconfirmedAlreadySatisfied(alreadySatisfiedForTest(), ReviewNotAsked)
+	if e.Reason != "no-failing-test" || e.Failure != nil || StopDetail(e) != "review=not-asked evidence=new-tests" {
+		t.Fatalf("not asked: %#v %s", e, StopDetail(e))
+	}
+}
+
+// Issue #1337: modified-file evidence (an assertion added to an existing
+// test file, the quarkus-super-heroes #94 shape, and every shape the audit
+// probed that a report cannot tell from it) is resolved only on an explicit
+// confirmation. Unconfirmed, it is exactly decide/v11's repairable
+// "no-failing-test", with the canonical empty summary.
+func TestModifiedFileEvidenceNeedsAConfirmation(t *testing.T) {
+	ok := func() error { return nil }
+	deadline := time.Now().Add(time.Minute)
+	confirmed := reviewAlreadySatisfied(context.Background(), func(context.Context, AlreadySatisfiedQuestion) string { return ReviewConfirmed }, AlreadySatisfiedQuestion{}, modifiedFilesForTest(), deadline, ok, ok)
 	var refused DecisionError
-	if !errors.As(e, &refused) || refused.Reason != "no-failing-test" || refused.AlreadySatisfied() || refused.Review != ReviewDisagreed ||
-		refused.Failure != nil || len(refused.Diagnostics) != 0 {
-		t.Fatalf("disagreement: %#v", e)
+	if !errors.As(confirmed, &refused) || !refused.AlreadySatisfied() || recordsRepair(refused) || StopDetail(confirmed) != "review=confirmed evidence=modified-files" {
+		t.Fatalf("confirmed: %#v", confirmed)
 	}
-	// Never repairable: no failure record, so no refusal fact, with or
-	// without verification repair; its decision is still recorded with the
-	// stop, so the flow console names a verification refusal (unresolved).
-	for _, repairable := range []bool{true, false} {
-		if _, recorded := failureToRecord(true, repairable, "comparison-failed", refused, "verification-"+strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("d", 64)); recorded {
-			t.Fatal("a disagreement recorded a failure record, repairable:", repairable)
+	stops := map[string]error{"not asked": unconfirmedAlreadySatisfied(modifiedFilesForTest(), ReviewNotAsked)}
+	for _, answer := range []string{ReviewDisagreed, ReviewUncertain, "approve"} {
+		stops[answer] = reviewAlreadySatisfied(context.Background(), func(context.Context, AlreadySatisfiedQuestion) string { return answer }, AlreadySatisfiedQuestion{}, modifiedFilesForTest(), deadline, ok, ok)
+	}
+	for name, e := range stops {
+		var refused DecisionError
+		if !errors.As(e, &refused) || refused.Reason != "no-failing-test" || refused.Failure == nil || !failuresummary.IsEmpty(*refused.Failure) ||
+			refused.CandidateResultSHA256 != strings.Repeat("c", 64) || !recordsRepair(refused) {
+			t.Fatalf("%s: %#v", name, e)
 		}
-	}
-	if stopDecision("comparison-failed", refused) != "no-failing-test" || DiagnosticStage(e) != "refused-no-failing-test" || StopDetail(e) != "review=disagreed" {
-		t.Fatal(stopDecision("comparison-failed", refused), DiagnosticStage(e), StopDetail(e))
+		// Without verification repair it is a plain refusal, as in v11.
+		if _, recorded := failureToRecord(true, false, "comparison-failed", refused, "id", "digest", "tree"); recorded {
+			t.Fatal(name, "recorded a failure record without verification repair")
+		}
+		if stopDecision("comparison-failed", refused) != "no-failing-test" {
+			t.Fatal(name, stopDecision("comparison-failed", refused))
+		}
 	}
 }
 
@@ -83,7 +127,7 @@ func TestAlreadySatisfiedReviewKeepsTheClaim(t *testing.T) {
 	e := reviewAlreadySatisfied(context.Background(), func(context.Context, AlreadySatisfiedQuestion) string { asked = true; return ReviewDisagreed },
 		AlreadySatisfiedQuestion{}, alreadySatisfiedForTest(), time.Now().Add(-time.Second), ok, ok)
 	var refused DecisionError
-	if asked || !errors.As(e, &refused) || !refused.AlreadySatisfied() || refused.Review != ReviewUncertain {
+	if asked || !errors.As(e, &refused) || refused.Reason != "no-failing-test" || refused.Review != ReviewUncertain {
 		t.Fatal("a question without time", asked, e)
 	}
 	// The reviewer's call is bounded by the deadline, and a panic in it is
@@ -94,7 +138,7 @@ func TestAlreadySatisfiedReviewKeepsTheClaim(t *testing.T) {
 		}
 		panic("reviewer")
 	}, AlreadySatisfiedQuestion{}, alreadySatisfiedForTest(), time.Now().Add(time.Minute), ok, ok)
-	if !errors.As(e, &refused) || !refused.AlreadySatisfied() || refused.Review != ReviewUncertain {
+	if !errors.As(e, &refused) || refused.Reason != "no-failing-test" || refused.Review != ReviewUncertain {
 		t.Fatal("panic", e)
 	}
 	if DiagnosticStage(ControllerError{"already-satisfied-review-renew"}) != "already-satisfied-review-renew" {
@@ -107,12 +151,24 @@ func TestAlreadySatisfiedReviewKeepsTheClaim(t *testing.T) {
 func TestAlreadySatisfiedQuestionData(t *testing.T) {
 	body := "Count heroes.\n\n## Acceptance criteria\n- GET /api/heroes/count returns the number of heroes\n"
 	delta := candidate.Delta{Changes: []candidate.Change{{Path: "src/test/java/HeroCountTest.java", After: &workspacebundle.File{Mode: 0o644, Data: []byte("class HeroCountTest {}")}}}}
-	q := alreadySatisfiedQuestion("example/app", 43, "Count heroes", body, delta)
+	q := alreadySatisfiedQuestion("example/app", 43, "Count heroes", body, delta, workspacebundle.Bundle{})
 	if q.Repository != "example/app" || q.IssueNumber != 43 || q.Title != "Count heroes" || q.Body != body || len(q.Tests) != 1 ||
 		q.Tests[0].Path != "src/test/java/HeroCountTest.java" || string(q.Tests[0].Content) != "class HeroCountTest {}" {
 		t.Fatalf("%+v", q)
 	}
 	if len(q.AcceptanceCriteria) != 1 || !strings.Contains(q.AcceptanceCriteria[0], "/api/heroes/count") {
 		t.Fatal("criteria", q.AcceptanceCriteria)
+	}
+	if q.Tests[0].Before != nil {
+		t.Fatal("an added file has no base content")
+	}
+	// A modified file carries its base content, read from the base tree
+	// (issue #1337), so the reviewer sees what the candidate added.
+	modified := candidate.Delta{Changes: []candidate.Change{{Path: "src/test/java/HeroCountTest.java", Before: &candidate.Identity{Mode: 0o644, Bytes: 6, SHA256: strings.Repeat("e", 64)},
+		After: &workspacebundle.File{Mode: 0o644, Data: []byte("class HeroCountTest { void more() {} }")}}}}
+	base := workspacebundle.Bundle{Files: []workspacebundle.File{{Path: "src/test/java/HeroCountTest.java", Mode: 0o644, Data: []byte("class HeroCountTest {}")}}}
+	q = alreadySatisfiedQuestion("example/app", 94, "Limit", body, modified, base)
+	if len(q.Tests) != 1 || string(q.Tests[0].Before) != "class HeroCountTest {}" || string(q.Tests[0].Content) != "class HeroCountTest { void more() {} }" {
+		t.Fatalf("modified %+v", q.Tests)
 	}
 }

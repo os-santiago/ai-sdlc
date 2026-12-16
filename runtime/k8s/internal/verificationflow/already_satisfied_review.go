@@ -6,28 +6,34 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 // The outcomes of the independent reviewer's confirmation of an
 // already-satisfied decision (issue #1102), and the review detail of the
-// stop it leads to (DecisionError.Review).
+// stop it leads to (DecisionError.Review). Since issue #1337 only
+// ReviewConfirmed records the already-satisfied stop, which the flow
+// console and the delivery funnel count as resolved; every other outcome
+// records the "no-failing-test" refusal (unconfirmedAlreadySatisfied).
 const (
-	// ReviewConfirmed: the reviewer answered that the new tests exercise
-	// the issue's acceptance criteria against the existing code. The stop
-	// stays already-satisfied.
+	// ReviewConfirmed: the reviewer answered that the tests show the
+	// issue's acceptance criteria hold on the existing code. The stop is
+	// already-satisfied.
 	ReviewConfirmed = "confirmed"
-	// ReviewDisagreed: the reviewer answered that they do not. The stop
-	// becomes the "no-failing-test" refusal, without a failure record, so it
-	// is not repaired (issue #1337) and is not counted as resolved.
+	// ReviewDisagreed: the reviewer answered that they do not.
 	ReviewDisagreed = "disagreed"
 	// ReviewUncertain: no usable answer (no reviewer configuration, an
 	// unavailable gateway, a failed or bounded-out call, an answer that is
-	// not exactly one of the two, or no time left). The stop stays
-	// already-satisfied, exactly as without the gate.
+	// not exactly one of the two, or no time left).
 	ReviewUncertain = "uncertain"
+	// ReviewNotAsked: the verifier has no reviewer to ask (verification
+	// repair is off, which is the only installation that wires one). Never
+	// a reviewer's answer, and not counted by the review metric.
+	ReviewNotAsked = "not-asked"
 )
 
 // AlreadySatisfiedQuestion is the data the independent reviewer reads to
@@ -45,21 +51,25 @@ type AlreadySatisfiedQuestion struct {
 }
 
 // TestFile is one changed test file of the candidate, by repository path,
-// with its content on the candidate.
+// with its content on the candidate and, for a file that exists at the base
+// revision, its content there (Before, nil for an added file), so the
+// reviewer judges what the candidate added to an existing test file
+// (issue #1337).
 type TestFile struct {
 	Path    string
 	Content []byte
+	Before  []byte
 }
 
 // AlreadySatisfiedConfirmer asks the independent reviewer the fixed
 // already-satisfied question and returns ReviewConfirmed, ReviewDisagreed or
 // ReviewUncertain; any other value counts as ReviewUncertain. It is bounded
-// by ctx. The reviewer is untrusted model output: its answer is used only to
-// disagree. A disagreement turns an already-satisfied stop into the
-// "no-failing-test" refusal without a failure record (issue #1337), so the
-// flow stops unresolved instead of being named already satisfied; nothing a
-// reviewer answers can make a candidate pass, add a failure record to any
-// refusal, start a repair, or reach the generator.
+// by ctx. The reviewer is untrusted model output, and since issue #1337 its
+// answer is used only to confirm: only ReviewConfirmed records the
+// already-satisfied stop; anything else records the "no-failing-test"
+// refusal (unconfirmedAlreadySatisfied). Nothing a reviewer answers can
+// make a candidate pass, add a failure record to any refusal, or reach the
+// generator.
 // reviewflow.AlreadySatisfiedReviewer implements it.
 type AlreadySatisfiedConfirmer func(ctx context.Context, q AlreadySatisfiedQuestion) string
 
@@ -74,12 +84,22 @@ const maxAlreadySatisfiedReview = 10 * time.Minute
 const alreadySatisfiedStopMargin = 30 * time.Second
 
 // alreadySatisfiedQuestion builds the reviewer's data from the signed issue
-// snapshot and the verified delta.
-func alreadySatisfiedQuestion(repository string, issue int, title, body string, delta candidate.Delta) AlreadySatisfiedQuestion {
+// snapshot, the verified delta and the base tree (BuildTrees checked it
+// against the delta's base identities), which gives a modified file's base
+// content.
+func alreadySatisfiedQuestion(repository string, issue int, title, body string, delta candidate.Delta, base workspacebundle.Bundle) AlreadySatisfiedQuestion {
 	q := AlreadySatisfiedQuestion{Repository: repository, IssueNumber: issue, Title: title, Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	before := map[string][]byte{}
+	for _, f := range base.Files {
+		before[f.Path] = f.Data
+	}
 	for _, change := range delta.Changes {
 		if change.After != nil {
-			q.Tests = append(q.Tests, TestFile{Path: change.Path, Content: change.After.Data})
+			f := TestFile{Path: change.Path, Content: change.After.Data}
+			if change.Before != nil {
+				f.Before = before[change.Path]
+			}
+			q.Tests = append(q.Tests, f)
 		}
 	}
 	return q
@@ -87,19 +107,11 @@ func alreadySatisfiedQuestion(repository string, issue int, title, body string, 
 
 // reviewAlreadySatisfied asks confirm about an already-satisfied refusal
 // while renewing the verification claim, and returns the stop to record:
-// the same refusal with its review outcome, or, only when the reviewer
-// disagrees, the "no-failing-test" refusal with ReviewDisagreed and no
-// failure record. Before issue #1337 the disagreement carried the canonical
-// empty summary and so the missing-tests repair, but the candidate changed
-// only tests that pass on the base code: a repair generation asked for a
-// test that fails there either finds none, when the behaviour exists
-// (quarkus-super-heroes #94: a second full attempt, then a terminal
-// rejection), or must rewrite the work the reviewer doubted. The stop is
-// therefore not repaired, whatever the installation enables, and the flow
-// console names it a verification refusal, never already satisfied. renew keeps the claim (it renews only when the claim is
-// close to its end) and fence checks the current authority and claim; a
-// failure of either is a controller stop, so nothing is recorded as a
-// refusal under a lost claim. deadline bounds the question.
+// the same refusal with ReviewConfirmed, or, for any other outcome,
+// unconfirmedAlreadySatisfied. renew keeps the claim (it renews only when
+// the claim is close to its end) and fence checks the current authority and
+// claim; a failure of either is a controller stop, so nothing is recorded as
+// a refusal under a lost claim. deadline bounds the question.
 func reviewAlreadySatisfied(ctx context.Context, confirm AlreadySatisfiedConfirmer, q AlreadySatisfiedQuestion, refused DecisionError, deadline time.Time, renew, fence func() error) error {
 	outcome := ReviewUncertain
 	if limit := time.Now().Add(maxAlreadySatisfiedReview); deadline.After(limit) {
@@ -147,11 +159,39 @@ func reviewAlreadySatisfied(ctx context.Context, confirm AlreadySatisfiedConfirm
 	if renew() != nil || fence() != nil {
 		return ControllerError{"authority"}
 	}
-	if outcome != ReviewDisagreed {
+	if outcome == ReviewConfirmed {
 		refused.Review = outcome
 		return refused
 	}
-	return DecisionError{Reason: "no-failing-test", CandidateResultSHA256: refused.CandidateResultSHA256, Review: ReviewDisagreed}
+	return unconfirmedAlreadySatisfied(refused, outcome)
+}
+
+// unconfirmedAlreadySatisfied is the stop of an already-satisfied decision
+// the independent reviewer did not confirm (review is ReviewDisagreed,
+// ReviewUncertain or ReviewNotAsked): the "no-failing-test" refusal, which
+// the flow console and the delivery funnel never count as resolved (issue
+// #1337). Whether it keeps a repair depends on the evidence kind:
+//
+//   - modified-file evidence (repositorytests.EvidenceModifiedFiles): the
+//     report shows only that the modified files' tests ran and passed on the
+//     base code, not that the added lines ran or assert anything. The stop
+//     is exactly decide/v11's: the repairable refusal with the canonical
+//     empty summary, so verification repair (when enabled) asks once for a
+//     test that fails on the base code;
+//   - new-test evidence (repositorytests.EvidenceNewTests): no failure
+//     record, so no repair, as decide/v7's already-satisfied stop had none.
+//     A repair asked for a failing test cannot add a behaviour the base
+//     already has, and when the reviewer is right that the new tests miss
+//     the criteria, the work needs a rewritten issue or an operator. Before
+//     issue #1337 a disagreement here was repaired once, and an uncertain
+//     or unasked decision was recorded as the resolved already-satisfied.
+func unconfirmedAlreadySatisfied(refused DecisionError, review string) DecisionError {
+	stop := DecisionError{Reason: "no-failing-test", CandidateResultSHA256: refused.CandidateResultSHA256, Review: review, Evidence: refused.Evidence}
+	if refused.Evidence == repositorytests.EvidenceModifiedFiles {
+		empty := failuresummary.Empty()
+		stop.Failure = &empty
+	}
+	return stop
 }
 
 // alreadySatisfiedRefusal reports whether err is an already-satisfied
@@ -164,16 +204,24 @@ func alreadySatisfiedRefusal(err error) (DecisionError, bool) {
 	return refused, true
 }
 
-// reviewDetail is the bounded detail of a stop the reviewer's confirmation
-// decided, for example "review=disagreed", or "" for any other error.
+// reviewDetail is the bounded detail of a stop an already-satisfied
+// decision led to, for example "review=disagreed evidence=modified-files",
+// or "" for any other error.
 func reviewDetail(err error) string {
 	var refused DecisionError
 	if !errors.As(err, &refused) {
 		return ""
 	}
+	detail := ""
 	switch refused.Review {
-	case ReviewConfirmed, ReviewDisagreed, ReviewUncertain:
-		return "review=" + refused.Review
+	case ReviewConfirmed, ReviewDisagreed, ReviewUncertain, ReviewNotAsked:
+		detail = "review=" + refused.Review
+	default:
+		return ""
 	}
-	return ""
+	switch refused.Evidence {
+	case repositorytests.EvidenceNewTests, repositorytests.EvidenceModifiedFiles:
+		detail += " evidence=" + refused.Evidence
+	}
+	return detail
 }

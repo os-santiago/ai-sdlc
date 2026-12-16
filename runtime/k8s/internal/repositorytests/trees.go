@@ -53,6 +53,8 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 		if c.Before != nil && c.After != nil && v.MatchesTest(c.Path) && !change.VersionOnly {
 			if base, ok := files[c.Path]; ok {
 				change.RemovesLines = removesLines(base.Data, c.After.Data)
+				change.AddsLines = removesLines(c.After.Data, base.Data)
+				change.SharedClassKeys = sharedClassKeys(c.Path, result)
 			}
 		}
 		changes = append(changes, change)
@@ -73,6 +75,39 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 		return Trees{}, ErrWorkload
 	}
 	return Trees{Baseline: source, Cross: cross, Candidate: result, Changes: changes}, nil
+}
+
+// sharedClassKeys returns, sorted, the class keys of file
+// (changedTestClassKeys) that another file of tree also has: a report case
+// with such a class may come from either file.
+func sharedClassKeys(file string, tree workspacebundle.Bundle) []string {
+	keys := map[string]bool{}
+	changedTestClassKeys(file, keys)
+	if len(keys) == 0 {
+		return nil
+	}
+	shared := map[string]bool{}
+	for _, f := range tree.Files {
+		if f.Path == file {
+			continue
+		}
+		other := map[string]bool{}
+		changedTestClassKeys(f.Path, other)
+		for key := range other {
+			if keys[key] {
+				shared[key] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(shared))
+	for key := range shared {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // removesLines reports whether after lacks a non-blank line of before,

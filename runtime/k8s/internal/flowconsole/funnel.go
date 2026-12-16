@@ -121,7 +121,10 @@ var funnelAfterGeneration = []string{"verification", "repair", "review", "public
 // FunnelSatisfiedStations, a stop whose cause names it at a station that
 // decides it. Today that is only the verification decision
 // already-satisfied (issue #1100; the candidate only added tests that
-// already pass on the base code). The same string at any other station
+// already pass on the base code), which the verifier records only on the
+// independent reviewer's explicit confirmation (issue #1337): an
+// unconfirmed one is recorded as the "no-failing-test" refusal, an
+// unresolved verification-refused stop. The same string at any other station
 // (review, admission, publication, repair, generation) is no signal. A
 // criteria probe (issue #1337) joins by adding its station to the table,
 // without a schema change.
