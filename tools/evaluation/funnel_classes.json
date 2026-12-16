@@ -1,6 +1,6 @@
 {
   "version": "ai-sdlc.funnel-classes/v1",
-  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal.",
+  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved; unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class.",
   "stages": [
     "admitted",
     "probed",
@@ -21,7 +21,7 @@
   "satisfiedStations": [
     "verification"
   ],
-  "satisfiedNoChange": [
+  "unconfirmedNoChange": [
     "baseline-tests-pass"
   ],
   "classes": [
@@ -47,6 +47,11 @@
     },
     {
       "class": "generation-no-change",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "baseline-passes-unconfirmed",
       "phase": "late",
       "resolved": false
     },
@@ -157,7 +162,7 @@
       "cause": "generation-no-change",
       "noChange": "baseline-tests-pass",
       "generationStarted": true,
-      "class": "already-satisfied",
+      "class": "baseline-passes-unconfirmed",
       "phase": "late"
     },
     {

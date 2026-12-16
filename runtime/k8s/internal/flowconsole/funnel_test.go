@@ -27,13 +27,13 @@ func TestFunnelClassTableParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	var table struct {
-		Stages            []string      `json:"stages"`
-		EarlyStations     []string      `json:"earlyStations"`
-		SatisfiedCauses   []string      `json:"satisfiedCauses"`
-		SatisfiedStations []string      `json:"satisfiedStations"`
-		SatisfiedNoChange []string      `json:"satisfiedNoChange"`
-		Classes           []FunnelClass `json:"classes"`
-		Examples          []struct {
+		Stages              []string      `json:"stages"`
+		EarlyStations       []string      `json:"earlyStations"`
+		SatisfiedCauses     []string      `json:"satisfiedCauses"`
+		SatisfiedStations   []string      `json:"satisfiedStations"`
+		UnconfirmedNoChange []string      `json:"unconfirmedNoChange"`
+		Classes             []FunnelClass `json:"classes"`
+		Examples            []struct {
 			Category, Station, Cause, NoChange string
 			GenerationStarted                  bool
 			Class, Phase                       string
@@ -43,12 +43,12 @@ func TestFunnelClassTableParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, pair := range map[string][2]any{
-		"stages":            {table.Stages, FunnelStages},
-		"earlyStations":     {table.EarlyStations, FunnelEarlyStations},
-		"satisfiedCauses":   {table.SatisfiedCauses, FunnelSatisfiedCauses},
-		"satisfiedStations": {table.SatisfiedStations, FunnelSatisfiedStations},
-		"satisfiedNoChange": {table.SatisfiedNoChange, FunnelSatisfiedNoChange},
-		"classes":           {table.Classes, FunnelClasses},
+		"stages":              {table.Stages, FunnelStages},
+		"earlyStations":       {table.EarlyStations, FunnelEarlyStations},
+		"satisfiedCauses":     {table.SatisfiedCauses, FunnelSatisfiedCauses},
+		"satisfiedStations":   {table.SatisfiedStations, FunnelSatisfiedStations},
+		"unconfirmedNoChange": {table.UnconfirmedNoChange, FunnelUnconfirmedNoChange},
+		"classes":             {table.Classes, FunnelClasses},
 	} {
 		if !reflect.DeepEqual(pair[0], pair[1]) {
 			t.Errorf("funnel_classes.json %s %v, console %v", name, pair[0], pair[1])
@@ -107,7 +107,9 @@ func TestFunnelClassOfMapping(t *testing.T) {
 		{"verification-stopped", "verification", "already-satisfied", "", false, StopAlreadySatisfied, PhaseLate},
 		{"generation-stopped", "generation", "generation-no-change", "model-gave-up", true, StopGenerationNoChange, PhaseLate},
 		{"generation-stopped", "generation", "generation-no-change", "", true, StopGenerationNoChange, PhaseLate},
-		{"generation-stopped", "generation", "generation-no-change", "baseline-tests-pass", true, StopAlreadySatisfied, PhaseLate},
+		// Baseline tests passing does not show the requirement is met: an
+		// unresolved late stop of its own, never already-satisfied.
+		{"generation-stopped", "generation", "generation-no-change", "baseline-tests-pass", true, StopBaselineUnconfirmed, PhaseLate},
 		{"generation-stopped", "generation", "repair-no-change", "baseline-tests-pass", true, StopGenerationStopped, PhaseLate},
 		{"generation-refused", "generation", "capture-denied-path", "", true, StopGenerationStopped, PhaseLate},
 		{"verification-refused", "verification", "regression", "", true, StopVerificationRefused, PhaseLate},
@@ -164,7 +166,8 @@ func funnelFixture(t *testing.T) []flowevent.Event {
 		func(b *fb) {
 			withNoChange(b.admitted().stage(1, "execution", S, "generation-no-change", "reason", "worker-exit", "exitCode", "10"), "model-gave-up")
 		},
-		// 5 already-satisfied: baseline tests pass at the source revision
+		// 5 baseline-passes-unconfirmed: baseline tests pass at the source
+		// revision, the requirement is not shown to be met
 		func(b *fb) {
 			withNoChange(b.admitted().stage(1, "execution", S, "generation-no-change", "reason", "worker-exit", "exitCode", "10"), "baseline-tests-pass")
 		},
@@ -242,7 +245,7 @@ func TestFunnelClassifiesEveryStopFromEvents(t *testing.T) {
 	doc := Factory(events, Status{}, time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
 	want := map[int][3]string{
 		1: {"", "", FunnelDelivered}, 2: {StopAdmissionRefused, PhaseEarly, ""}, 3: {StopNotStarted, PhaseEarly, FunnelAdmitted},
-		4: {StopGenerationNoChange, PhaseLate, FunnelAdmitted}, 5: {StopAlreadySatisfied, PhaseLate, FunnelAdmitted},
+		4: {StopGenerationNoChange, PhaseLate, FunnelAdmitted}, 5: {StopBaselineUnconfirmed, PhaseLate, FunnelAdmitted},
 		6: {StopGenerationStopped, PhaseLate, FunnelAdmitted}, 7: {StopVerificationRefused, PhaseLate, FunnelGenerated},
 		8: {StopAlreadySatisfied, PhaseLate, FunnelGenerated}, 9: {StopRepairStopped, PhaseLate, FunnelGenerated},
 		10: {StopReviewRejected, PhaseLate, FunnelVerified}, 11: {StopCriterionConflict, PhaseLate, FunnelVerified},
@@ -256,7 +259,7 @@ func TestFunnelClassifiesEveryStopFromEvents(t *testing.T) {
 			t.Errorf("#%d %s/%s: %+v", issue, f.Category, f.Cause, v)
 			continue
 		}
-		if v.Resolved != (issue == 1 || issue == 5 || issue == 8) {
+		if v.Resolved != (issue == 1 || issue == 8) {
 			t.Errorf("#%d resolved %v", issue, v.Resolved)
 		}
 		// The cost is the wall time from dispatch (the flow's first event)
@@ -274,10 +277,10 @@ func TestFunnelClassifiesEveryStopFromEvents(t *testing.T) {
 	}
 
 	total := doc.Funnel.Total
-	if total.Dispatched != 16 || total.Delivered != 1 || total.AlreadySatisfied != 2 || total.InProgress != 1 || total.Decided != 15 || total.Stopped != 12 {
+	if total.Dispatched != 16 || total.Delivered != 1 || total.AlreadySatisfied != 1 || total.InProgress != 1 || total.Decided != 15 || total.Stopped != 13 {
 		t.Fatalf("totals %+v", total)
 	}
-	if *total.Rate != 3.0/16 || *total.DecidedRate != 3.0/15 || total.EarlyStops != 2 || total.LateStops != 10 || *total.EarlyShare != 2.0/12 {
+	if *total.Rate != 2.0/16 || *total.DecidedRate != 2.0/15 || total.EarlyStops != 2 || total.LateStops != 11 || *total.EarlyShare != 2.0/13 {
 		t.Fatalf("rates %+v", total)
 	}
 	if len(total.Stops) != len(FunnelClasses) {
@@ -286,8 +289,6 @@ func TestFunnelClassifiesEveryStopFromEvents(t *testing.T) {
 	for _, s := range total.Stops {
 		n := 1
 		switch s.Class {
-		case StopAlreadySatisfied:
-			n = 2
 		case StopProbeRefused:
 			n = 0
 		}
@@ -296,9 +297,12 @@ func TestFunnelClassifiesEveryStopFromEvents(t *testing.T) {
 		}
 	}
 	satisfied := funnelStop(t, total, StopAlreadySatisfied)
-	if len(satisfied.Causes) != 2 || satisfied.Causes[0] != (FunnelCause{Cause: "already-satisfied", Count: 1}) ||
-		satisfied.Causes[1] != (FunnelCause{Cause: "generation-no-change", Detail: "baseline-tests-pass", Count: 1}) {
+	if len(satisfied.Causes) != 1 || satisfied.Causes[0] != (FunnelCause{Cause: "already-satisfied", Count: 1}) {
 		t.Fatal("already-satisfied causes", satisfied.Causes)
+	}
+	if u := funnelStop(t, total, StopBaselineUnconfirmed); u.Resolved || len(u.Causes) != 1 ||
+		u.Causes[0] != (FunnelCause{Cause: "generation-no-change", Detail: "baseline-tests-pass", Count: 1}) {
+		t.Fatal("baseline-passes-unconfirmed", u)
 	}
 	notStarted := funnelStop(t, total, StopNotStarted)
 	if notStarted.Early != 1 || notStarted.CostP50Ms == nil || *notStarted.CostP50Ms != notStarted.CostTotalMs || total.EarlyCostMs == 0 {
@@ -530,16 +534,48 @@ func TestFunnelRedispatchAfterAStop(t *testing.T) {
 
 // The journal's real no-change diagnostic (#1331): an initial generation
 // that proposed no change while the baseline tests pass at its source
-// revision is already satisfied, late; another cause stays
+// revision is baseline-passes-unconfirmed, late and unresolved; another
+// cause stays
 // generation-no-change with its cause as detail.
 func TestFunnelReadsTheJournalNoChangeDiagnostic(t *testing.T) {
 	counts := "t7.p1.f0.n12.r8.l2.s2.q0.e0.b0.h0.o0.x0.d0"
-	for cause, class := range map[string]string{nochange.BaselineTestsPass: StopAlreadySatisfied, nochange.ModelGaveUp: StopGenerationNoChange} {
+	for cause, class := range map[string]string{nochange.BaselineTestsPass: StopBaselineUnconfirmed, nochange.ModelGaveUp: StopGenerationNoChange} {
 		j, _ := noChangeJournal(1, cause, counts)
 		doc := Factory(Derive(j, DeriveOptions{}), Status{Source: "journal"}, j.ObservedAt)
 		f := failedFlow(t, doc)
 		if v := f.Funnel; v == nil || v.Class != class || v.Phase != PhaseLate || v.Detail != cause || v.Resolved != (class == StopAlreadySatisfied) {
 			t.Fatalf("%s: %+v %+v", cause, f, f.Funnel)
 		}
+	}
+}
+
+// N2: an admission decision between a work item's claim and its stop opens
+// a new cycle, but the stop's own work item was claimed before it: the stop
+// is late, never not-started, even without an exit code.
+func TestFunnelClaimBeforeANewAdmissionIsStarted(t *testing.T) {
+	b := newFB(t, 81).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(10*time.Second, 1, "execution", "claim", flowevent.KindStarted, "").
+		add(time.Minute, 0, "admission", "decision", C(), "", "decision", "accepted").
+		add(time.Minute, 1, "execution", "stop", flowevent.KindStoppedSafely, "uncertain", "reason", "uncertain")
+	if v := classifyOne(t, b).Funnel; v.Class != StopGenerationStopped || v.Phase != PhaseLate {
+		t.Fatalf("%+v", v)
+	}
+}
+
+// N3: a revision dispatched again through planning only, without a new
+// admission decision, joins the earlier attempt: its dispatch, stages and
+// cost include the first attempt (errs toward late and costlier).
+func TestFunnelRedispatchThroughPlanningJoinsTheAttempts(t *testing.T) {
+	b := newFB(t, 82).admitted()
+	first := b.events[0].Time
+	b.stage(1, "execution", C(), "").stage(1, "verification", C(), "").
+		stage(1, "review", flowevent.KindFailed, "request-changes", "reason", "request-changes").
+		add(72*time.Hour, 2, "planning", "work-item", C(), "").
+		stage(2, "execution", flowevent.KindStoppedSafely, "worker-exit-22", "reason", "uncertain", "exitCode", "22")
+	f := classifyOne(t, b)
+	v := f.Funnel
+	if v.Class != StopGenerationStopped || v.Phase != PhaseLate || !v.Dispatched.Equal(first) || v.Reached != FunnelVerified ||
+		*v.CostMs != f.Decided.Time.Sub(first).Milliseconds() {
+		t.Fatalf("%+v %+v", f, v)
 	}
 }

@@ -62,11 +62,15 @@ const (
 const (
 	// StopAlreadySatisfied is resolved, not failed: the platform recorded an
 	// explicit signal that the work was already done (see alreadySatisfied).
-	StopAlreadySatisfied    = "already-satisfied"
-	StopAdmissionRefused    = "admission-refused"
-	StopProbeRefused        = "probe-refused"
-	StopNotStarted          = "not-started"
-	StopGenerationNoChange  = "generation-no-change"
+	StopAlreadySatisfied   = "already-satisfied"
+	StopAdmissionRefused   = "admission-refused"
+	StopProbeRefused       = "probe-refused"
+	StopNotStarted         = "not-started"
+	StopGenerationNoChange = "generation-no-change"
+	// StopBaselineUnconfirmed is a generation-no-change stop whose baseline
+	// tests pass at the source revision: unresolved (see
+	// FunnelUnconfirmedNoChange).
+	StopBaselineUnconfirmed = "baseline-passes-unconfirmed"
 	StopGenerationStopped   = "generation-stopped"
 	StopVerificationRefused = "verification-refused"
 	StopRepairStopped       = "repair-stopped"
@@ -93,6 +97,7 @@ var FunnelClasses = []FunnelClass{
 	{StopProbeRefused, PhaseEarly, false},
 	{StopNotStarted, PhaseEarly, false},
 	{StopGenerationNoChange, PhaseLate, false},
+	{StopBaselineUnconfirmed, PhaseLate, false},
 	{StopGenerationStopped, PhaseLate, false},
 	{StopVerificationRefused, PhaseLate, false},
 	{StopRepairStopped, PhaseLate, false},
@@ -112,26 +117,28 @@ var FunnelEarlyStations = []string{"intake", "admission", "probe"}
 var funnelAfterGeneration = []string{"verification", "repair", "review", "publication", "external-review", "merge"}
 
 // Explicit already-satisfied signals. A stop is resolved only when the
-// platform recorded one:
-//   - FunnelSatisfiedCauses at FunnelSatisfiedStations: a stop whose cause
-//     names it at a station that decides it, today only the verification
-//     decision already-satisfied (issue #1100; the candidate only added
-//     tests that already pass on the base code). The same string at any
-//     other station (review, admission, publication, repair) is no signal.
-//     A criteria probe (issue #1337) joins by adding its station to the
-//     table, without a schema change;
-//   - FunnelSatisfiedNoChange: a generation-no-change stop whose no-change
-//     diagnostic (event attribute noChange, issue #1331) is one of these
-//     causes.
+// platform recorded that the requirement is met: FunnelSatisfiedCauses at
+// FunnelSatisfiedStations, a stop whose cause names it at a station that
+// decides it. Today that is only the verification decision
+// already-satisfied (issue #1100; the candidate only added tests that
+// already pass on the base code). The same string at any other station
+// (review, admission, publication, repair, generation) is no signal. A
+// criteria probe (issue #1337) joins by adding its station to the table,
+// without a schema change.
 var (
 	FunnelSatisfiedCauses   = []string{"already-satisfied"}
 	FunnelSatisfiedStations = []string{"verification"}
-	// FunnelSatisfiedNoChange must remain a platform measurement, never a
-	// model's claim: nochange.BaselineTestsPass holds only when a journaled
-	// test pipeline run passed on the unchanged tree at the generation's
-	// source revision, with a complete trace and no write attempt.
-	FunnelSatisfiedNoChange = []string{nochange.BaselineTestsPass}
 )
+
+// FunnelUnconfirmedNoChange are the no-change diagnostics (event attribute
+// noChange, issue #1331) of a generation-no-change stop that fall in the
+// unresolved class baseline-passes-unconfirmed. nochange.BaselineTestsPass
+// says the existing baseline tests pass at the source revision; it does not
+// show that the requirement is met, and a new feature the existing tests do
+// not exercise looks the same. So it is never resolved: it stays a late stop
+// of its own, visible for an operator to review. A future explicit operator
+// confirmation could promote it; nothing does today.
+var FunnelUnconfirmedNoChange = []string{nochange.BaselineTestsPass}
 
 // AttributeNoChange is the no-change diagnostic's cause on a
 // generation-no-change stop (issue #1331).
@@ -157,8 +164,7 @@ func funnelClassOf(category, station, cause, noChange string, generationStarted 
 		return StopQuarantined, phase
 	case category == CategoryUnclassified:
 		return StopOther, phase
-	case contains(FunnelSatisfiedCauses, cause) && contains(FunnelSatisfiedStations, station),
-		station == "generation" && cause == candidate.GenerationNoChangeStage && contains(FunnelSatisfiedNoChange, noChange):
+	case contains(FunnelSatisfiedCauses, cause) && contains(FunnelSatisfiedStations, station):
 		return StopAlreadySatisfied, phase
 	}
 	switch station {
@@ -173,6 +179,9 @@ func funnelClassOf(category, station, cause, noChange string, generationStarted 
 	}
 	switch station {
 	case "generation":
+		if cause == candidate.GenerationNoChangeStage && contains(FunnelUnconfirmedNoChange, noChange) {
+			return StopBaselineUnconfirmed, phase
+		}
 		if cause == candidate.GenerationNoChangeStage {
 			return StopGenerationNoChange, phase
 		}
@@ -277,6 +286,31 @@ func startedBy(e *flowevent.Event) bool {
 		e.Diagnostic == candidate.GenerationNoChangeStage || e.Diagnostic == "repair-no-change"
 }
 
+// claimedSinceMerge reports that the deciding stop's own work item started
+// generation at or before the stop, anywhere since the newest merge before
+// it: a newer admission decision that opened a new cycle between its claim
+// and its stop does not make the stop early.
+func claimedSinceMerge(f FactoryFlow, lane []flowevent.Event, decided *flowevent.Event) bool {
+	if decided == nil || decided.WorkItem == "" {
+		return false
+	}
+	started := false
+	for _, e := range lane {
+		if e.Time.After(f.Decided.Time) {
+			break
+		}
+		switch {
+		case e.ID == f.Decided.ID:
+			return started
+		case verdictCompleted(e, "merge"):
+			started = false
+		case e.WorkItem == decided.WorkItem && generationStart(e):
+			started = true
+		}
+	}
+	return started
+}
+
 // dispatchStart reports an event that can open a dispatch: intake,
 // admission or planning. A cycle whose first retained event is anything
 // else began before the window, so it is never inferred early.
@@ -364,7 +398,7 @@ func flowFunnel(f FactoryFlow, lane []flowevent.Event) FactoryFlowFunnel {
 			noChange = v
 		}
 	}
-	out.Class, out.Phase = funnelClassOf(f.Category, f.Station, f.Cause, noChange, started || startedBy(decided))
+	out.Class, out.Phase = funnelClassOf(f.Category, f.Station, f.Cause, noChange, started || startedBy(decided) || claimedSinceMerge(f, lane, decided))
 	out.Resolved = out.Class == StopAlreadySatisfied
 	out.Detail = noChange
 	return out

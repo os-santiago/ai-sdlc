@@ -99,7 +99,7 @@
   // Delivery funnel (/api/factory funnel, issue #1341). The stop classes
   // are the server's closed set (funnel.go); the page only labels them.
   const FUNNEL_CLASSES = ['already-satisfied', 'admission-refused', 'probe-refused', 'not-started', 'generation-no-change',
-    'generation-stopped', 'verification-refused', 'repair-stopped', 'review-rejected', 'criterion-conflict',
+    'baseline-passes-unconfirmed', 'generation-stopped', 'verification-refused', 'repair-stopped', 'review-rejected', 'criterion-conflict',
     'publication-refused', 'merge-refused', 'quarantined', 'other'];
   const FUNNEL_STAGES = ['admitted', 'probed', 'generated', 'verified', 'reviewed', 'merged', 'delivered'];
   function funnelClassLabel(c, t) { return t('fx.dfn.c.' + (FUNNEL_CLASSES.indexOf(c) >= 0 ? c : 'other')); }

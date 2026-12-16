@@ -587,11 +587,12 @@ column.
 
   | Class | Mapping | Phase |
   |---|---|---|
-  | `already-satisfied` (resolved) | cause `already-satisfied` at a station of `satisfiedStations` (today only verification: the decision of issue #1100; the same string at review, admission, publication, repair or generation is no signal; a criteria probe, #1337, joins by adding its station to the table), or a generation `generation-no-change` stop whose `noChange` attribute is `baseline-tests-pass` (#1331: a journaled test pipeline run passed on the unchanged tree at the source revision, with a complete trace and no write; a platform measurement, never a model's claim) | either |
+  | `already-satisfied` (resolved) | cause `already-satisfied` at a station of `satisfiedStations` (today only verification: the decision of issue #1100; the same string at review, admission, publication, repair or generation is no signal; a criteria probe, #1337, joins by adding its station to the table) | either |
   | `admission-refused` | station intake or admission (admission and planning stops; readiness and scope refusals made there) | early |
   | `probe-refused` | station `probe` (reserved for #1337) | early |
   | `not-started` | a generation stop with no generation started in the cycle (for example a queued execution that expired unclaimed): see *Early and late* | early |
   | `generation-no-change` | cause `generation-no-change`, any other or no diagnostic (kept as the cause's `detail`) | late |
+  | `baseline-passes-unconfirmed` | a generation `generation-no-change` stop whose `noChange` attribute is `baseline-tests-pass` (#1331): the existing baseline tests pass at the source revision. That does not show the requirement is met (a new feature the tests do not exercise looks the same), so it is unresolved, kept apart for an operator to review | late |
   | `generation-stopped` | any other generation stop, `repair-no-change` included | late |
   | `verification-refused` | station verification, refused or stopped | late |
   | `repair-stopped` | station repair (a verification repair that ended the flow) | late |
@@ -613,7 +614,16 @@ column.
   cycle began before the window, so early is never inferred). Stations after
   generation act on a generated candidate, so their stops are late even when
   the window no longer holds the execution. Already-satisfied counts as resolved, not as a
-  refusal, and only on these explicit signals.
+  refusal, and only on the verification decision. A generation stop counts
+  as started when its own work item was claimed at any point since the
+  newest merge, even when a newer admission decision opened the cycle after
+  the claim. A revision dispatched again through planning only, without a
+  new admission decision, stays in the same cycle as the earlier attempt
+  (its dispatch, stages and cost include it: the funnel errs toward late
+  and costlier).
+- **Future work.** An explicit operator confirmation could later promote a
+  `baseline-passes-unconfirmed` stop to resolved; no such signal exists
+  today, so none does.
 - **Time cost.** The wall time from dispatch to the event that decided the
   flow (`flows[].funnel.costMs`). Each class reports its total and its
   nearest-rank p50 and p90, and the funnel totals the cost of early and late

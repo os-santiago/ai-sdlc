@@ -94,6 +94,15 @@
         "costTotalMs": 0
       },
       {
+        "class": "baseline-passes-unconfirmed",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "generation-stopped",
         "phase": "late",
         "resolved": false,
@@ -1269,7 +1278,7 @@
     {
       "kind": "factory",
       "name": "battery-29-partial-factory.json",
-      "sha256": "sha256:b142b6707ae454dcc0fc24b8ad0bc5d90ee0b7fdf8c9432e65d053b13b10fcd8",
+      "sha256": "sha256:79407af41e71eb13e198c73886ba25a6e6a765fd5e1f7b85928febec0e33cc8f",
       "now": "2026-11-25T16:10:00Z",
       "events": 592,
       "truncated": false,

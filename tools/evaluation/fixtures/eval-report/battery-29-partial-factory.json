@@ -1570,6 +1570,18 @@
           "causes": []
         },
         {
+          "class": "baseline-passes-unconfirmed",
+          "phase": "late",
+          "resolved": false,
+          "count": 0,
+          "early": 0,
+          "late": 0,
+          "costTotalMs": 0,
+          "costP50Ms": null,
+          "costP90Ms": null,
+          "causes": []
+        },
+        {
           "class": "generation-stopped",
           "phase": "late",
           "resolved": false,
@@ -1785,6 +1797,18 @@
           },
           {
             "class": "generation-no-change",
+            "phase": "late",
+            "resolved": false,
+            "count": 0,
+            "early": 0,
+            "late": 0,
+            "costTotalMs": 0,
+            "costP50Ms": null,
+            "costP90Ms": null,
+            "causes": []
+          },
+          {
+            "class": "baseline-passes-unconfirmed",
             "phase": "late",
             "resolved": false,
             "count": 0,

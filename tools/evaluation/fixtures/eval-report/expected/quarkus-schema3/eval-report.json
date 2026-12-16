@@ -97,6 +97,15 @@
         "costTotalMs": 0
       },
       {
+        "class": "baseline-passes-unconfirmed",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "generation-stopped",
         "phase": "late",
         "resolved": false,
@@ -682,7 +691,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:d9920438e4855406f09f9da2277fe1efe7dc93f9a0019a46276c344475d0e021",
+      "sha256": "sha256:aa2a755e8cceb8b2d9c6f5f24df8c3ef2ac341c2bf4f44e229c631d81bbb6086",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

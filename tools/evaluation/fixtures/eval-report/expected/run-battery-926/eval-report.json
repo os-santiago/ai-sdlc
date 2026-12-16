@@ -97,6 +97,15 @@
         "costTotalMs": 0
       },
       {
+        "class": "baseline-passes-unconfirmed",
+        "phase": "late",
+        "resolved": false,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "generation-stopped",
         "phase": "late",
         "resolved": false,

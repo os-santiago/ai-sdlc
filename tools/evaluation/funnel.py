@@ -29,7 +29,7 @@ STAGES = tuple(TABLE['stages'])
 EARLY_STATIONS = frozenset(TABLE['earlyStations'])
 SATISFIED_CAUSES = frozenset(TABLE['satisfiedCauses'])
 SATISFIED_STATIONS = frozenset(TABLE['satisfiedStations'])
-SATISFIED_NO_CHANGE = frozenset(TABLE['satisfiedNoChange'])
+UNCONFIRMED_NO_CHANGE = frozenset(TABLE['unconfirmedNoChange'])
 CLASSES = tuple(TABLE['classes'])
 CLASS_NAMES = tuple(c['class'] for c in CLASSES)
 RESOLVED = frozenset(c['class'] for c in CLASSES if c['resolved'])
@@ -56,9 +56,9 @@ def class_of(category, station, cause, no_change='', generation_started=True):
     if category == 'unclassified':
         return OTHER, phase
     # already-satisfied counts only where the platform decides it
-    # (verification); the no-change path needs the platform-measured cause.
-    if ((cause in SATISFIED_CAUSES and station in SATISFIED_STATIONS)
-            or (station == 'generation' and cause == GENERATION_NO_CHANGE and no_change in SATISFIED_NO_CHANGE)):
+    # (verification). Baseline tests passing (unconfirmedNoChange) never
+    # resolves a stop: it has its own unresolved class below.
+    if cause in SATISFIED_CAUSES and station in SATISFIED_STATIONS:
         return ALREADY_SATISFIED, phase
     if station in ('intake', 'admission'):
         return 'admission-refused', phase
@@ -67,6 +67,8 @@ def class_of(category, station, cause, no_change='', generation_started=True):
     if station == 'generation':
         if not generation_started:
             return 'not-started', phase
+        if cause == GENERATION_NO_CHANGE and no_change in UNCONFIRMED_NO_CHANGE:
+            return 'baseline-passes-unconfirmed', phase
         return (GENERATION_NO_CHANGE if cause == GENERATION_NO_CHANGE else 'generation-stopped'), phase
     if station == 'verification':
         return 'verification-refused', phase
