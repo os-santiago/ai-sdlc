@@ -11,6 +11,16 @@ It is built for platform and security teams who want AI-assisted delivery they
 can **audit and bound**: an issue is the only external input, there are no
 hidden human steps, and an independent check gates each consequential action.
 
+> **Community beta: `v0.2.0-beta.1` (pre-release).** Outside teams can now
+> test the end-to-end autonomous flow on OpenShift, from a labelled issue to
+> a merged pull request and, with a delivery manifest, production, with
+> generated code verified in Kata sandboxes. Use a disposable cluster: it is
+> not production-supported, parts of the OpenShift path are still marked
+> unit-tested only in their guides, and no delivery rate has been measured
+> for it yet. Start with the
+> **[beta testing guide](docs/beta-testing.md)**: prerequisites, a 30-minute
+> path, what to expect, known limitations and how to report results.
+
 > **Status: alpha (`v0.1.0-alpha.1`).** The inner loop (issue → verified,
 > independently reviewed and merged pull request) now works for **your own
 > repository** from a reviewed project manifest, with verification by the
