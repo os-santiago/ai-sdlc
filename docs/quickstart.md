@@ -463,6 +463,11 @@ The `delivery` profile turns on
 one comment naming the fix (`--no-admission-feedback` turns it off). To prepare your own repository's manifest
 so that verification runs what its CI runs, follow
 [bring your own repository](bring-your-own-repository.md).
+`--generate-manifest` also proposes an
+[issue form](bring-your-own-repository.md#issue-form) for your repository
+(`project-manifest.proposed.json.issue-form.yml` in the working directory):
+commit it there as `.github/ISSUE_TEMPLATE/ai-sdlc.yml` so issues start from
+the shape admission accepts. Quickstart never writes to your repository.
 
 ## Troubleshooting
 

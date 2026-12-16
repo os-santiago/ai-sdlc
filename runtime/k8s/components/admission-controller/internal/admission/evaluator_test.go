@@ -145,7 +145,7 @@ func TestEvaluateEmitsFixedReasonCodes(t *testing.T) {
 			[]string{"issue-too-short", "destructive-request"}},
 		"decomposition": {func(i *Issue) {
 			i.AcceptanceCriteria = []string{"one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
-		}, []string{"too-many-criteria"}},
+		}, []string{"too-many-criteria", "criteria-not-observable"}},
 		"delivery obligations": {func(i *Issue) {
 			i.AcceptanceCriteria = []string{"Obtain independent verification", "Passing required checks"}
 		}, []string{"criterion-delivery-obligation"}},

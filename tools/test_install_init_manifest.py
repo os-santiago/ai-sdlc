@@ -462,6 +462,115 @@ class ReviewFindingTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
 
+READINESS_FIXTURES = Path(__file__).resolve().parent.parent / \
+    'runtime/k8s/components/admission-controller/internal/admission/testdata/readiness'
+NORMALIZED_GO = Path(__file__).resolve().parent.parent / 'runtime/k8s/internal/normalizedevent/normalizedevent.go'
+
+
+def render_issue(form, answers):
+    """The issue body GitHub renders from an issue form: one `### <label>`
+    heading per field, in order, with the answer or `_No response_`."""
+    parts = []
+    for element in form['body']:
+        if element['type'] == 'markdown':
+            continue
+        answer = answers.get(element['id'], '').strip()
+        parts.append('### %s\n\n%s' % (element['attributes']['label'], answer or '_No response_'))
+    return '\n\n'.join(parts) + '\n'
+
+
+class IssueFormTests(unittest.TestCase):
+    """#1340: init-manifest proposes the target repository's issue form; the
+    operator commits it, the tool never writes to the repository."""
+
+    def form(self, modules=()):
+        import yaml
+        return yaml.safe_load(init.issue_form('example/shop', modules))
+
+    def test_form_is_a_github_issue_form_without_labels(self):
+        form = self.form()
+        self.assertEqual(set(form), {'name', 'description', 'body'})
+        self.assertNotIn('labels', form)
+        fields = [e for e in form['body'] if e['type'] != 'markdown']
+        self.assertEqual([(e['type'], e['id'], e['attributes']['label'], e['validations']['required']) for e in fields], [
+            ('input', 'module', 'Module or component', True),
+            ('textarea', 'current', 'Current behaviour', False),
+            ('textarea', 'expected', 'Expected behaviour', True),
+            ('textarea', 'acceptance', 'Acceptance criteria', True),
+            ('textarea', 'examples', 'Example inputs and outputs', False),
+            ('textarea', 'out-of-scope', 'Out of scope', False),
+        ])
+        for element in fields:
+            self.assertRegex(element['id'], r'^[a-z][a-z-]*$')
+            self.assertTrue(element['attributes']['description'])
+        self.assertIn('`- `', fields[3]['attributes']['description'])
+        self.assertIn('trigger label', form['body'][0]['attributes']['value'])
+
+    def test_rendered_issue_has_the_headings_admission_reads(self):
+        import re
+        canonical = re.compile(re.search(r'var canonicalHeading = regexp\.MustCompile\(`([^`]*)`\)',
+                                         NORMALIZED_GO.read_text()).group(1))
+        title, expected = (READINESS_FIXTURES / 'issue-form.md').read_text().split('\n\n', 1)
+        self.assertTrue(title)
+        # The same answers as the Go admission fixture, which admission accepts
+        # with no code and no advisory (readiness_test.go, "issue-form").
+        sections = dict(re.findall(r'^### (.+?)\n\n(.*?)(?=\n\n### |\n\Z)', expected, re.S | re.M))
+        form = self.form()
+        answers = {e['id']: sections[e['attributes']['label']] for e in form['body'] if e['type'] != 'markdown'}
+        answers['out-of-scope'] = ''
+        rendered = render_issue(form, answers)
+        self.assertEqual(rendered, expected)
+        self.assertEqual(len(canonical.findall(rendered)), 1)
+        self.assertIn('### Module or component\n\nrest-villains', rendered)
+
+    def test_detected_modules_only_fill_the_placeholder(self):
+        placeholder = self.form(['rest-heroes', '.', 'bad name', 'rest-villains'])['body'][1]['attributes']['placeholder']
+        self.assertEqual(placeholder, 'for example: rest-heroes, rest-villains')
+        self.assertIn('for example:', self.form()['body'][1]['attributes']['placeholder'])
+        # Repository text can never break out of a YAML scalar.
+        self.assertEqual(self.form(['a"b', 'x\ny'])['body'][1]['attributes']['placeholder'],
+                         self.form()['body'][1]['attributes']['placeholder'])
+
+    def test_init_manifest_writes_the_form_beside_the_manifest_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(FIXTURES['quarkus-super-heroes'], Path(directory, 'repo'))
+            before = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
+            output = Path(directory, 'out', 'qsh.project.json')
+            summary = init.init_manifest('example/qsh', path=root, output=output)
+            form = Path(summary['issueForm'])
+            self.assertEqual(form, Path(directory, 'out', 'qsh.project.json.issue-form.yml'))
+            self.assertIn('rest-villains', form.read_text())
+            self.assertEqual(sorted(str(p.relative_to(root)) for p in root.rglob('*')), before)
+            instructions = '\n'.join(summary['issueFormInstructions'])
+            self.assertIn('.github/ISSUE_TEMPLATE/ai-sdlc.yml', instructions)
+            self.assertIn(str(root / '.github/ISSUE_TEMPLATE/ai-sdlc.yml'), instructions)
+            # An existing form is never replaced without --force, and the
+            # refusal comes before the manifest is written again.
+            output.unlink()
+            with self.assertRaisesRegex(ValueError, 'Refusing to overwrite .*issue-form.yml'):
+                init.init_manifest('example/qsh', path=root, output=output)
+            self.assertFalse(output.exists())
+            init.init_manifest('example/qsh', path=root, output=output, force=True)
+
+    def test_cli_prints_instructions_and_can_skip_the_form(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(FIXTURES['maven-single'], Path(directory, 'repo'))
+            output = Path(directory, 'calc.project.json')
+            stderr, stdout = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                self.assertEqual(init.main(['--repository', 'example/calc', '--path', str(root), '--output', str(output)]), 0)
+            self.assertEqual(json.loads(stdout.getvalue())['issueForm'], str(output) + '.issue-form.yml')
+            self.assertIn('Issue form: ', stderr.getvalue())
+            other = Path(directory, 'other.project.json')
+            stderr, stdout = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                self.assertEqual(init.main(['--repository', 'example/calc', '--path', str(root), '--output', str(other),
+                                            '--no-issue-form']), 0)
+            self.assertNotIn('issueForm', json.loads(stdout.getvalue()))
+            self.assertFalse(Path(str(other) + '.issue-form.yml').exists())
+            self.assertNotIn('Issue form: ', stderr.getvalue())
+
+
 class CiParityTests(unittest.TestCase):
     """Bring-your-own-repository trial (2026-12-15): the proposal must require the checks CI really reports
     and state what the required job runs, so verification can match it."""
@@ -1485,13 +1594,19 @@ class OutputTests(unittest.TestCase):
                 calls.append(force)
                 output.write_text('{}')
                 output.with_name(output.name + '.review.md').write_text('# REVIEW BEFORE USE')
+                output.with_name(output.name + '.issue-form.yml').write_text('name: ai-sdlc change\n')
                 return output
 
             answers = {'profile': 'maintenance', 'repository': 'example/x', 'generateManifest': True,
                        'images': str(workdir / 'images.lock.json')}
             with patch.object(install_quickstart, 'seam', return_value=proposal):
-                with self.assertRaisesRegex(install_quickstart.ReviewStop, 'REVIEW BEFORE USE'):
+                with self.assertRaisesRegex(install_quickstart.ReviewStop, 'REVIEW BEFORE USE') as stop:
                     install_quickstart.materialize(dict(answers), workdir)
+                # #1340: the proposed issue form is named, with where to commit it.
+                form = workdir / 'project-manifest.proposed.json.issue-form.yml'
+                self.assertIn(form, stop.exception.files)
+                self.assertIn('commit the proposed issue form %s to example/x as .github/ISSUE_TEMPLATE/ai-sdlc.yml'
+                              % form, stop.exception.message)
                 files = install_quickstart.materialize(dict(answers), workdir)
                 self.assertEqual(files['projectManifest'], workdir / 'project-manifest.proposed.json')
                 self.assertEqual(calls, [True])

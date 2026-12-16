@@ -116,7 +116,55 @@ reviewable criterion preserved; RV2 clauses cut only when a self-contained
 statement remains, otherwise reported unresolved). The proposal grants no
 authority: only a revised issue revision can be admitted.
 
+## Readiness (RD1-RD4)
+
+`runtime/k8s` admission also checks, deterministically, that the criteria give
+the generator and the verifier a precise target
+(`components/admission-controller/internal/admission/readiness.go`). A false
+refusal costs adoption more than a late stop, so only RD2 (all criteria) and
+RD4 refuse; every other finding is an **advisory**: reported with the decision
+(`warningCodes`) and listed apart in the
+[admission feedback](../docs/operations/admission-feedback.md) comment when
+the decision gets one, never changing the decision, risk or reasons.
+
+```
+RD1  1-8 criteria. Zero: R2/R3 (acceptance-criteria-missing). Above
+     triggers.acceptance_criteria.max when set: too-many-criteria (refused).
+     Above 8 with no max set: criteria-count-high (advisory), so the opt-in
+     ceiling is never imposed by a release.
+RD2  Each criterion names something observable: a code span, a quoted
+     literal, a number, an HTTP method, an endpoint or file path, a code
+     identifier, or a word of the observable lexicon (status, field, file,
+     message, command, endpoint, UI element, test, and outcome verbs such as
+     returns, shows, rejects). None does: criteria-not-observable (refused,
+     needs-clarification). Some do not: criterion-not-observable (advisory).
+RD3  A module, component, file or endpoint is named somewhere: a labeled line
+     ("Module: rest-heroes"), a conventional title scope, an answered issue
+     form "Module or component" field, a path, identifier or code span, or a
+     noun such as module, service, endpoint or page outside headings.
+     Otherwise: module-not-named (advisory).
+RD4  No criteria in tension: two criteria identical except one number that
+     follows an outcome lead ("returns", "responds with", "status", "at most",
+     "longer than", ...), or two unconditional criteria (no if/when/for/...)
+     that give the same code-span field set one bound of the same kind and
+     unit with different numbers. Otherwise: criteria-contradictory (refused,
+     needs-clarification).
+```
+
+The lexicon and patterns are conservative on purpose. They are calibrated on
+the delivered beta issues and the evaluation corpus (fixtures under
+`internal/admission/testdata/readiness`), which keep their decisions, and the
+reasons name criteria only by position, never by their text.
+
 ## Issue-template mapping
+
+`./install.sh init-manifest` proposes a GitHub issue form for the target
+repository (`.github/ISSUE_TEMPLATE/ai-sdlc.yml`, committed by the operator;
+see [bring your own repository](../docs/bring-your-own-repository.md#issue-form)).
+Its fields render as `### <label>` sections: `Module or component` (RD3),
+`Current behaviour`, `Expected behaviour`, `Acceptance criteria` (R2/R3, one
+`- ` line per criterion), `Example inputs and outputs` and `Out of scope`. It
+applies no label: the trigger label comes from an authorized maintainer.
 
 For a repo with a `bug` and `feature` template:
 

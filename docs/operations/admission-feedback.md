@@ -66,9 +66,59 @@ The reason codes:
 | `security-review-required` | Security or data boundary change |
 | `authorization-missing` | No authorized actor applied the label |
 | `issue-identity-missing` | Repository, number or revision missing (operator side) |
+| `criteria-not-observable` | No criterion names anything observable ([readiness](../../spec/definition-of-ready.md#readiness-rd1-rd4) RD2) |
+| `criteria-contradictory` | Two criteria give the same input different status codes, or the same field different limits (RD4) |
 
 A comment lists every code the evaluation found, so a `rejected` comment can
 also list clarification codes.
+
+### Advisories
+
+Three readiness codes are **advisory**: they never stop work and never
+change the decision, risk or reasons. The admission result reports them as
+`warningCodes` (with position-only `warnings`, also in the
+`/v1/admissions/evaluate` dry-run response). When the decision gets a comment
+anyway, the comment lists them after the blocking codes, under "Also worth
+fixing in the same edit (these alone do not stop work):", so the author fixes
+everything in one edit. An accepted issue with advisories gets no comment.
+
+| Code | Rule |
+|---|---|
+| `criterion-not-observable` | Some, not all, criteria name nothing observable (RD2) |
+| `module-not-named` | No module, component, file or endpoint is named (RD3) |
+| `criteria-count-high` | More than 8 criteria and no `triggers.acceptance_criteria.max` (RD1) |
+
+A comment needs at least one blocking code: advisories alone never render
+one. The journal row holds the blocking and advisory codes together (at most
+16; past that bound only the blocking codes are journaled, so advisories
+never cost the author the comment).
+
+### Readiness upgrade impact (#1340)
+
+- **Decisions.** An issue whose criteria all name nothing observable, or
+  whose criteria contradict each other by the RD4 rules, is now
+  `needs-clarification` instead of `accepted`. Every other issue keeps its
+  decision; the delivered OpenShift beta issues (quarkus-super-heroes #76,
+  #82, #83, #88, #89) and the evaluation corpus deliveries are fixtures that
+  stay accepted with no code and no advisory. Corpus v1's `fail-impossible`
+  (contradictory examples) is now refused at admission; its definition
+  accepts that stop and keeps the review stops for older runtimes.
+- **Open issues.** Readiness applies to every admission from the upgrade on:
+  each new intake generation (an issue edit, or the same content under a new
+  authority revision, which an upgrade can cause) is evaluated with it. Work
+  stays bound to the generation it was admitted under, exactly as before, so
+  readiness adds no new way to stop a running lane; an open issue that fails
+  RD2 or RD4 is refused, with feedback, the next time it is evaluated.
+- **Versions.** The decision's `policyVersion` stays `1.0.0`: it is the
+  repository contract's `spec` version, which the signed intake admission and
+  the authority receipts require exactly, and readiness adds no contract
+  field. The change is identified by the new fixed codes, as earlier
+  admission rules were. The comment marker stays `v1`: the format only gains
+  the advisory list.
+- **Mixed versions during a rollout.** The chart upgrades every component
+  together. A release manager older than the admission controller cannot
+  render a row with a new code: that row is `superseded` and never posted
+  (no wrong comment is sent). No migration and no new grant are needed.
 
 ## Once per revision, at most once
 

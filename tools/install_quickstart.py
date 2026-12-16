@@ -779,8 +779,17 @@ def materialize(answers, workdir, notes=None):
             proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True))
             # A generated manifest is a proposal: stop so it is reviewed before
             # anything is installed; the rerun reuses the (edited) proposal.
-            raise ReviewStop('REVIEW BEFORE USE: review and edit the proposed project manifest ' + str(proposed)
-                             + ' (notes: ' + str(review) + ')', [proposed, review])
+            # The generator also proposes the target repository's issue form
+            # (#1340), which the operator commits there; quickstart never does.
+            form = proposed.with_name(proposed.name + '.issue-form.yml')
+            message = ('REVIEW BEFORE USE: review and edit the proposed project manifest ' + str(proposed)
+                       + ' (notes: ' + str(review) + ')')
+            reviewed = [proposed, review]
+            if form.is_file():
+                message += ('; commit the proposed issue form ' + str(form) + ' to ' + answers['repository']
+                            + ' as .github/ISSUE_TEMPLATE/ai-sdlc.yml (docs/bring-your-own-repository.md#issue-form)')
+                reviewed.append(form)
+            raise ReviewStop(message, reviewed)
         files['projectManifest'] = proposed
     files.setdefault('images', install.LOCAL / 'images.lock.json')
     return files

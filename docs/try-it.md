@@ -113,6 +113,23 @@ Admission reads the issue before any work starts. It needs:
   "every other file unchanged" clauses, and no sections with approvals,
   expiry, budget or deadline notes. See
   [Definition of Ready](../spec/definition-of-ready.md).
+- **Criteria a test can check** ([readiness](../spec/definition-of-ready.md#readiness-rd1-rd4)):
+  at least one criterion must name something observable, such as a status
+  code, field, file, message, command and its output, endpoint, UI element
+  or test name (`criteria-not-observable` otherwise: "Search is faster" alone
+  is refused). Two criteria that are the same statement with a different
+  status code or limit (`POST /api/heroes` with an empty `name` returns `400`
+  / returns `422`), or that give the same field two limits of the same kind,
+  are refused as `criteria-contradictory`.
+
+Admission also reports **advisories** that never stop work: some (not all)
+criteria name nothing observable (`criterion-not-observable`), no module,
+component, file or endpoint is named (`module-not-named`), or more than 8
+criteria where the installation sets no ceiling (`criteria-count-high`).
+When the issue is refused for another reason, the feedback comment lists them
+too, so one edit fixes everything. The
+[issue form](bring-your-own-repository.md#issue-form) that `init-manifest`
+proposes for your repository asks for each of these.
 
 An issue that does not meet these is decided `needs-clarification` and never
 starts. With [admission feedback](operations/admission-feedback.md), ai-sdlc

@@ -66,7 +66,14 @@ type Result struct {
 	// blocking reasons, in evaluation order and without duplicates. Unlike a
 	// reason, a code never carries issue text, so it may be shown on the
 	// issue. An accepted issue has none.
-	Codes         []string `json:"codes,omitempty"`
+	Codes []string `json:"codes,omitempty"`
+	// Warnings and WarningCodes are the advisory readiness findings
+	// (ReadinessFindings): reported with the decision and listed in the
+	// feedback comment when the decision gets one, but they never change the
+	// decision, the risk or the reasons. Like Codes, WarningCodes never carry
+	// issue text; a warning names criteria only by position.
+	Warnings      []string `json:"warnings,omitempty"`
+	WarningCodes  []string `json:"warningCodes,omitempty"`
 	RequiredGates []string `json:"requiredGates"`
 	PolicyVersion string   `json:"policyVersion"`
 }
@@ -217,6 +224,21 @@ func Evaluate(issue Issue, policy Policy) Result {
 			result.Decision = NeedsHuman
 			result.block(admissionfeedback.SecurityReview, "Security or data boundary changes require human review.")
 		}
+	}
+	// Readiness (Definition of Ready RD1-RD4): criteria that name nothing
+	// observable or contradict each other cannot be verified, so the issue
+	// is not ready; the other findings are advisories. It runs before
+	// reviewability, whose reason cap keeps the decision within 20 reasons.
+	for _, finding := range ReadinessFindings(issue, policy) {
+		if !finding.Blocking {
+			result.Warnings = append(result.Warnings, finding.Reason)
+			result.WarningCodes = append(result.WarningCodes, string(finding.Code))
+			continue
+		}
+		if result.Decision == Accepted {
+			result.Decision = NeedsClarification
+		}
+		result.block(finding.Code, finding.Reason)
 	}
 	// Reviewability (Definition of Ready): admitting criteria the independent
 	// reviewer cannot judge would predetermine a rejection. Propose instead.

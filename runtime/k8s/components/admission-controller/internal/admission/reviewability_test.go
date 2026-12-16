@@ -177,7 +177,7 @@ func TestSignOffNotesAreNotCriteria(t *testing.T) {
 	// Each criterion with an operational note, under a tolerated heading.
 	issue := issueWith("## Acceptance Criteria:\n- Approval by the platform lead expires Friday\n- Budget authority stays with the PM\n")
 	findings := ReviewabilityFindings(issue)
-	if len(findings) != 2 || findings[0].Kind != OperationalCriterion || findings[0].Criterion != 1 || findings[1].Criterion != 2 || codes(issue) != "criterion-operational-note" {
+	if len(findings) != 2 || findings[0].Kind != OperationalCriterion || findings[0].Criterion != 1 || findings[1].Criterion != 2 || codes(issue) != "criteria-not-observable,criterion-operational-note" {
 		t.Fatalf("findings = %#v", findings)
 	}
 	if _, unresolved := ProposeRevision(issue); len(unresolved) != 2 {
