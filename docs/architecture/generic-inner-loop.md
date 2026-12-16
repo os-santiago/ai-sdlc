@@ -840,9 +840,12 @@ the same revision. No chart value or installer option changes.
 changed test files of which the first candidate run's report has at least
 one passing case whose recorded class maps to the file (the same mapping the
 baseline noise rule uses). A changed file the runner skipped (an `*IT` class
-outside Surefire, a disabled class), a helper or a fixture is not listed. The
-independent review's level substitution rule counts only these files as
-executed ([level substitution](../operations/independent-review-controller.md#level-substitution)).
+outside Surefire, a disabled class), a helper or a fixture is not listed.
+`Summary.ExecutedTestFilesUnmatched` is set when the report has passing
+classed cases but none maps to a changed test file (a Go import path, a
+pytest class). The independent review lets only listed files stand in for a
+stronger level; same-level coverage does not depend on the list
+([level substitution](../operations/independent-review-controller.md#level-substitution)).
 
 ### Baseline noise rule (`decide/v10`, issue #1317)
 

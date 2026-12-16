@@ -108,15 +108,18 @@ same behaviour at that level or a stronger one. The levels, weakest first:
 unit (the code under test with its collaborators mocked or stubbed),
 integration (real collaborators in the same test run, such as a real
 database and query, framework container, message broker or HTTP layer), and
-end-to-end (the packaged application driven from outside). A test counts as
-executed only if the task data lists its file among the changed test files
-that verification executed and passed, and it is not disabled or skipped.
-When an executed stronger-level test covers a criterion, accept it, say so in
-one line that names the criterion and the test ("level substitution: ..."),
-and do not request changes for the level alone. A weaker level than the one
-named (mocked where the criterion names real collaborators), a test that
-verification did not execute, or a test that does not exercise the stated
-behaviour does not cover the criterion.
+end-to-end (the packaged application driven from outside). A test at the
+level the criterion names is judged as any other coverage, by the rule above
+on executed coverage; this rule does not change that. A test at a stronger
+level stands in for the named level only if the task data lists its file
+among the changed test files that verification executed and passed, and it
+is not disabled or skipped. When such a listed stronger-level test covers a
+criterion, accept it, say so in one line that names the criterion and the
+test ("level substitution: ..."), and do not request changes for the level
+alone. A weaker level than the one named (mocked where the criterion names
+real collaborators), an unlisted test standing in for a stronger level, or a
+test that does not exercise the stated behaviour does not cover the
+criterion.
 ```
 
 The executed files are not the reviewer's or the generator's claim, and not
@@ -133,23 +136,35 @@ noise rule matches them). Preparation lists them in the review data
 Changed test files that verification executed and passed (its candidate report has a passing test in each, every candidate run passed, and its test selection does not exclude them): ["rest-villains/src/test/java/.../VillainResourceTest.java"].
 ```
 
+The listing restricts only level substitution: a test at the level the
+criterion names is judged exactly as before, by the executed coverage rule
+(`executor.ReviewExecutedCoverageRule`), whether or not its file is listed.
+
 Only a passed v2 decision with a per-test report (`junitPath`) whose
 candidate runs all exited 0 lists files, and a file the test selection
-excludes never counts. When the decision has changed test files but confirms
-none of them ran (a weak decision without a report, a report without
-classes, or a decision recorded under an earlier rule version), the list is
-never rebuilt from the changed files; the data says instead:
+excludes never counts. The list is never rebuilt from the changed files.
+The class mapping covers class-per-file languages (a class named as its
+file), path classnames (Vitest, Jest reporters that write the file path)
+and pytest module functions. Other report shapes map to no file: a Go
+package import path (gotestsum), Jest describe text, a pytest class
+(`tests.test_foo.TestX`), a JUnit 5 display name, or a Kotlin class named
+unlike its file. When the report has passing classed cases but none maps to
+a changed test file (`Summary.ExecutedTestFilesUnmatched`), the data says
+only that:
 
 ```text
-Verification could not confirm which changed test files ran (no candidate report shows a passing test in any of them), so none of them counts as executed for level substitution.
+Verification's candidate report has per-test classes, but they could not be matched to the changed test files, so no level substitution may rely on a changed test file. This says nothing about whether those tests ran; same-level coverage is judged as usual.
 ```
 
-A file whose classes cannot be matched to its path (a class in another
-file, or a language the class mapping does not cover) is therefore not
-listed, and no level is substituted on it. The note is left out when it does
-not fit the body bound, like the other notes. `decide/v11` changes the
-recipe revision, so a verification command signed under `decide/v10` no
-longer verifies after the upgrade, as on every rule version change.
+A report without per-test classes, a weak decision, or a decision recorded
+under an earlier rule version gets no note at all; level substitution then
+has nothing to rely on, and same-level coverage is unchanged. The note is
+left out when it does not fit the body bound, like the other notes.
+
+`decide/v11` changes the recipe revision. Nothing needs re-signing, but a
+verification in flight across the upgrade is rejected or skipped, as on
+every rule version change: upgrade with no lane in flight, or re-label the
+affected work afterwards.
 
 ## Criterion conflicts
 

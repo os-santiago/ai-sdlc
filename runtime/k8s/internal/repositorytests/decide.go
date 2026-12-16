@@ -58,8 +58,9 @@ const Recipe = "repository-tests/v1"
 // the baseline and the cross run, is never fail-to-pass evidence; v11 adds
 // Summary.ExecutedTestFiles (issue #1022): the changed test files the
 // candidate report shows at least one passing case of, which the independent
-// review's level substitution rule counts as executed. It changes no
-// outcome, only the summary the proof binds.
+// review's level substitution rule lets stand in for a stronger level, and
+// Summary.ExecutedTestFilesUnmatched. It changes no outcome, only the
+// summary the proof binds.
 const RulesVersion = "decide/v11"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
@@ -476,8 +477,17 @@ type Summary struct {
 	// the runner skips (an *IT class outside Surefire, a disabled class), a
 	// helper or a fixture. Omitted when there is none, including every
 	// decision without a report or without classes, so earlier summaries
-	// are unchanged.
+	// are unchanged. The mapping covers class-per-file languages (a class
+	// named as its file), Vitest/Jest-style path classnames and pytest
+	// module functions; other report shapes (a Go package import path,
+	// Jest describe text, a pytest class, a JUnit 5 display name) map to no
+	// file, so a missing file is not evidence that its tests did not run.
 	ExecutedTestFiles []string `json:"executedTestFiles,omitempty"`
+	// ExecutedTestFilesUnmatched (decide/v11) is set when the first
+	// candidate run's report has passing cases with classes but none of
+	// them maps to a changed test file. It says only that the mapping
+	// matched nothing, never that no test passed.
+	ExecutedTestFilesUnmatched bool `json:"executedTestFilesUnmatched,omitempty"`
 }
 
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
@@ -893,7 +903,7 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 		for file := range tests {
 			changedTestClassKeys(file, changedClasses)
 		}
-		s.ExecutedTestFiles = executedTestFiles(tests, first)
+		s.ExecutedTestFiles, s.ExecutedTestFilesUnmatched = executedTestFiles(tests, first)
 		for id, status := range first.Tests {
 			// An explicit failure on the base code counts, unless it is
 			// baseline noise; a test that is skipped there proves nothing,
@@ -956,8 +966,9 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 // has at least one passing case whose recorded class maps to the file
 // (changedTestClassKeys), sorted and bounded by MaxSummaryPaths, or nil.
 // A file without such a case, or a run without classes, contributes
-// nothing: nothing else shows that a file's tests ran.
-func executedTestFiles(tests map[string]bool, run Run) []string {
+// nothing: nothing else shows that a file's tests ran. unmatched is true
+// when the run has passing cases with classes but no file matched one.
+func executedTestFiles(tests map[string]bool, run Run) (files []string, unmatched bool) {
 	passing := map[string]bool{}
 	for id, status := range run.Tests {
 		if class := run.Classes[id]; status == Pass && class != "" {
@@ -965,7 +976,7 @@ func executedTestFiles(tests map[string]bool, run Run) []string {
 		}
 	}
 	if len(passing) == 0 {
-		return nil
+		return nil, false
 	}
 	var out []string
 	for file := range tests {
@@ -982,7 +993,7 @@ func executedTestFiles(tests map[string]bool, run Run) []string {
 	if len(out) > MaxSummaryPaths {
 		out = out[:MaxSummaryPaths]
 	}
-	return out
+	return out, len(out) == 0 && len(tests) > 0
 }
 
 // InfrastructureStop names the infrastructure kill rule's outcome (see

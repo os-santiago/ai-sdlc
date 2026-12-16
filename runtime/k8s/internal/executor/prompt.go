@@ -560,15 +560,18 @@ same behaviour at that level or a stronger one. The levels, weakest first:
 unit (the code under test with its collaborators mocked or stubbed),
 integration (real collaborators in the same test run, such as a real
 database and query, framework container, message broker or HTTP layer), and
-end-to-end (the packaged application driven from outside). A test counts as
-executed only if the task data lists its file among the changed test files
-that verification executed and passed, and it is not disabled or skipped.
-When an executed stronger-level test covers a criterion, accept it, say so in
-one line that names the criterion and the test ("level substitution: ..."),
-and do not request changes for the level alone. A weaker level than the one
-named (mocked where the criterion names real collaborators), a test that
-verification did not execute, or a test that does not exercise the stated
-behaviour does not cover the criterion.
+end-to-end (the packaged application driven from outside). A test at the
+level the criterion names is judged as any other coverage, by the rule above
+on executed coverage; this rule does not change that. A test at a stronger
+level stands in for the named level only if the task data lists its file
+among the changed test files that verification executed and passed, and it
+is not disabled or skipped. When such a listed stronger-level test covers a
+criterion, accept it, say so in one line that names the criterion and the
+test ("level substitution: ..."), and do not request changes for the level
+alone. A weaker level than the one named (mocked where the criterion names
+real collaborators), an unlisted test standing in for a stronger level, or a
+test that does not exercise the stated behaviour does not cover the
+criterion.
 `
 
 // ReviewCriterionConflictRule is the review prompt's fixed rule for

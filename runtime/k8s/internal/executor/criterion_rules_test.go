@@ -16,13 +16,19 @@ func TestReviewPromptPinsLevelSubstitution(t *testing.T) {
 		"A criterion that names a test level is covered by an executed test of the same behaviour at that level or a stronger one.",
 		"The levels, weakest first: unit (the code under test with its collaborators mocked or stubbed), integration (real collaborators in the same test run,",
 		"and end-to-end (the packaged application driven from outside).",
-		"A test counts as executed only if the task data lists its file among the changed test files that verification executed and passed, and it is not disabled or skipped.",
-		`say so in one line that names the criterion and the test ("level substitution: ..."), and do not request changes for the level alone.`,
-		"A weaker level than the one named (mocked where the criterion names real collaborators), a test that verification did not execute, or a test that does not exercise the stated behaviour does not cover the criterion.",
+		"A test at the level the criterion names is judged as any other coverage, by the rule above on executed coverage; this rule does not change that.",
+		"A test at a stronger level stands in for the named level only if the task data lists its file among the changed test files that verification executed and passed, and it is not disabled or skipped.",
+		`When such a listed stronger-level test covers a criterion, accept it, say so in one line that names the criterion and the test ("level substitution: ..."), and do not request changes for the level alone.`,
+		"A weaker level than the one named (mocked where the criterion names real collaborators), an unlisted test standing in for a stronger level, or a test that does not exercise the stated behaviour does not cover the criterion.",
 	} {
 		if !strings.Contains(flatText(ReviewLevelSubstitutionRule), phrase) {
 			t.Fatalf("level substitution rule lacks %q", phrase)
 		}
+	}
+	// The listing restricts only substitution (review of 0541e62c, N1): no
+	// sentence makes the list a condition of same-level coverage.
+	if strings.Contains(flatText(ReviewLevelSubstitutionRule), "A test counts as executed only if") {
+		t.Fatal("the level substitution rule restricts same-level coverage to listed files")
 	}
 	review := BuildReviewPrompt(assignmentFixture(time.Now()), "reviewed-policy", 8)
 	at := strings.Index(review, ReviewLevelSubstitutionRule)
