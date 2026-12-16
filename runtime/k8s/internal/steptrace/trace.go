@@ -97,9 +97,19 @@ type Step struct {
 func (s Step) Changed() bool { return s.Class == ClassEdit && s.OK }
 
 // Trace is a generation's steps, the first MaxSteps of Total.
+//
+// Refused counts the traced write steps (ClassEdit, not OK) that SCC refused
+// by its own access policy or phase (issue #1331): a result whose phase is
+// read_only_phase, or whose error starts with SCC's fixed "Access denied"
+// prefix (a path outside the workspace or matching a deny pattern). Only
+// that prefix test is made; the error text itself is dropped. Refused is
+// set by Parse and carried only by the no-change form (EncodeNoChange); the
+// trace wire form (Encode) and every stored record leave it out, so it is
+// zero after Decode.
 type Trace struct {
-	Total int
-	Steps []Step
+	Total   int
+	Steps   []Step
+	Refused int
 }
 
 // Bucket maps a byte count to its size bucket: 0 for none, 1 below 1 KiB,
@@ -151,6 +161,22 @@ type auditEvent struct {
 	Args       *struct {
 		Bytes *int `json:"bytes"`
 	} `json:"args_digest"`
+	// Phase and Error only decide whether a failed write was refused
+	// (refusedResult); neither is kept.
+	Phase string `json:"phase"`
+	Error string `json:"error"`
+}
+
+// accessDenied is the fixed prefix of SCC's path policy refusals
+// (src/utils/path-security.ts): a path outside the workspace, a workspace
+// root it cannot resolve, or a path matching a deny pattern.
+const accessDenied = "Access denied"
+
+// refusedResult reports a failed tool result that SCC refused by its policy
+// rather than one that failed on its own (for example an edit whose old text
+// did not match): a mutating call in a read-only phase, or a path refusal.
+func (e auditEvent) refusedResult() bool {
+	return e.Phase == "read_only_phase" || strings.HasPrefix(e.Error, accessDenied)
 }
 
 // Parse reads an SCC audit log, at most MaxAuditBytes, and returns its tool
@@ -227,6 +253,9 @@ func (t *Trace) add(line []byte, pending map[string][]int) {
 		}
 		if len(t.Steps) < MaxSteps {
 			t.Steps = append(t.Steps, step)
+			if step.Class == ClassEdit && !step.OK && e.refusedResult() {
+				t.Refused++
+			}
 		}
 	}
 }
@@ -294,6 +323,49 @@ func Decode(raw string) (Trace, error) {
 	steps, ok := decodeSteps(m[2])
 	t := Trace{Total: total, Steps: steps}
 	if !ok || t.Total > MaxTotal || !readable(t.Total, len(t.Steps)) {
+		return Trace{}, ErrInvalid
+	}
+	return t, nil
+}
+
+// failedWrites is the number of traced write steps that did not succeed:
+// the bound of Refused.
+func (t Trace) failedWrites() int {
+	n := 0
+	for _, s := range t.Steps {
+		if s.Class == ClassEdit && !s.OK {
+			n++
+		}
+	}
+	return n
+}
+
+// EncodeNoChange is the trace's no-change form (issue #1331), "<trace>;<refused>":
+// the wire form Encode writes and the refused write count. At most
+// 5+4*MaxSteps+3 bytes.
+func (t Trace) EncodeNoChange() (string, error) {
+	encoded, err := t.Encode()
+	if err != nil || t.Refused < 0 || t.Refused > t.failedWrites() {
+		return "", ErrInvalid
+	}
+	return encoded + ";" + strconv.Itoa(t.Refused), nil
+}
+
+var refusedPattern = regexp.MustCompile(`^(0|[1-9][0-9]?)$`)
+
+// DecodeNoChange accepts exactly the form EncodeNoChange writes: a trace
+// Decode accepts and a refused count no larger than its failed writes.
+func DecodeNoChange(raw string) (Trace, error) {
+	encoded, refused, ok := strings.Cut(raw, ";")
+	if !ok || !refusedPattern.MatchString(refused) {
+		return Trace{}, ErrInvalid
+	}
+	t, err := Decode(encoded)
+	if err != nil {
+		return Trace{}, ErrInvalid
+	}
+	t.Refused, _ = strconv.Atoi(refused)
+	if t.Refused > t.failedWrites() {
 		return Trace{}, ErrInvalid
 	}
 	return t, nil

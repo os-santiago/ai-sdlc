@@ -292,6 +292,11 @@ The stops, all derived from enumerated journal values only:
 | `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow | Make each criterion observable by a test |
 | `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
 
+The comment never includes the operator-only
+[no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
+of a `generation-no-change` stop (#1331): the release manager is not granted
+its columns, and the comment text does not depend on it.
+
 A stop caused by a withdrawn authority (generation `authority-revoked`,
 verification `revoked`: the label or authorization was removed, or the issue
 closed) is never commented. Review, publication and merge stops are not

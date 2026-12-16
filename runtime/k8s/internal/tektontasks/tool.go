@@ -142,6 +142,10 @@ type ToolRecord struct {
 	Tree          string
 	SummarySHA256 string
 	State         string // passed | failed | error | timeout
+	// Pipeline is the run's catalog pipeline (the request's), recorded so
+	// readers never infer it (the no-change diagnostic counts only test
+	// pipeline passes).
+	Pipeline string
 }
 
 // ToolTimeoutError reports a tool run cancelled because its deadline passed
@@ -312,6 +316,7 @@ func journaledRun(ctx context.Context, cluster Cluster, journal ToolJournal, req
 		return journaledOutcome{}, err
 	}
 	finish := func(record ToolRecord) error {
+		record.Pipeline = request.Pipeline
 		c, cancel := cleanupContext()
 		defer cancel()
 		if err := journal.Finish(c, sequence, record); err != nil {

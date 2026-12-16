@@ -93,6 +93,7 @@ budget by one batch of tool calls.
 | Form | Grammar | Where |
 |---|---|---|
 | Helper output | `<steps>:<per-step>` | the `trace` helper's stdout |
+| No-change helper output | `<steps>:<per-step>;<refused>` | the `no-change-trace` helper's stdout, read only for a `generation-no-change` stop (#1331): the same trace plus the count of traced writes SCC refused by its policy ([no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)); never stored as a trace |
 | Stored record | `<steps>:<testFiles>:<per-step>` | `execution_candidates.generation_trace` (migration 0056, widened by 0060), at most 264 bytes |
 | Counts | `n<steps>.r<n>.l<n>.s<n>.q<n>.e<n>t<testFiles>.b<n>.h<n>.o<n>.x<errors>` | flow event attribute `trace`, worker log line |
 
@@ -131,7 +132,11 @@ release.
   ([capture stops](executor-failure-diagnostics.md#candidate-capture-stops)),
   including a time-budget run that left no change (`capture-no-change`),
   with `t-` because the refused delta's test files are not counted. Neither
-  trace is stored: there is no candidate to keep it with.
+  trace is stored: there is no candidate to keep it with. An initial
+  generation that exited 10 (`generation-no-change`) reads the trace through
+  the `no-change-trace` helper instead and logs and stores only its
+  [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
+  counts (`noChangeCounts=...`), never the trace itself.
 - **Flow console.** The `execution/candidate` event carries the counts as
   attribute `trace` (flow-event v3). In `/api/factory`, the `generating`
   milestone carries `trace`: the summary line of the lineage head's newest

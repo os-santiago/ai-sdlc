@@ -161,6 +161,11 @@ var attributeKeys = map[string]bool{
 	// one module and revision (a drilled run and a later delivery of the
 	// same revision).
 	"run": true,
+	// v3: the operator-only no-change diagnostic of an initial generation
+	// that ended without proposing a change (issue #1331): its cause from a
+	// fixed set and its bounded counts (nochange attribute form, for example
+	// t7.p0.f0.n12.r8.l2.s2.q0.e0.b0.h0.o0.x0.d0). Neither carries model text.
+	"noChange": true, "noChangeCounts": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

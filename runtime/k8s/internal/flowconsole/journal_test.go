@@ -572,3 +572,31 @@ func TestJournalDerivesToolCallsAndExternalReview(t *testing.T) {
 		t.Fatal("journal read without the reply policy", err, j.Partial, len(j.ReviewReplies), len(j.ReviewRounds))
 	}
 }
+
+// The console reads an initial generation's no-change diagnostic (0076)
+// through its column grants and derives it onto the generation-no-change stop
+// (issue #1331). A console role provisioned before those grants still reads
+// the stop, without the diagnostic.
+func TestJournalDerivesTheNoChangeDiagnostic(t *testing.T) {
+	f := newJournalFixture(t)
+	item := f.workItem(t, 1331, "ready")
+	id, rows := split(t, f.execution(t, item, 1, "stopped", "uncertain", -50, ""))
+	rows = append(rows, f.lifecycle(id, "start-ready", "complete", 1, -49.9),
+		fmt.Sprintf(`INSERT INTO execution_failures(request_id,pod_uid,container_id,exit_code,observed_at,no_change_cause,no_change_counts) VALUES('%s','%s','containerd://%s',10,%s,'model-gave-up','t7.p0.f0.n12.r8.l2.s2.q0.e0.b0.h0.o0.x0.d0')`,
+			id, store.NewID(), digest(id, "container"), f.at(-45)))
+	f.seed(t, rows...)
+	stop := must(t, f.derive(t)["execution"], flowevent.KindStoppedSafely, "stop", "generation-no-change")
+	if stop.Attributes["exitCode"] != "10" || stop.Attributes["noChange"] != "model-gave-up" || stop.Attributes["noChangeCounts"] != "t7.p0.f0.n12.r8.l2.s2.q0.e0.b0.h0.o0.x0.d0" {
+		t.Fatalf("stop %+v", stop)
+	}
+	if _, err := f.admin.Pool.Exec(`REVOKE SELECT (no_change_cause,no_change_counts) ON execution_failures FROM ` + store.FlowConsoleRole); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.admin.Pool.Exec(`GRANT SELECT (no_change_cause,no_change_counts) ON execution_failures TO ` + store.FlowConsoleRole)
+	})
+	stop = must(t, f.derive(t)["execution"], flowevent.KindStoppedSafely, "stop", "generation-no-change")
+	if stop.Attributes["exitCode"] != "10" || stop.Attributes["noChange"] != "" || stop.Attributes["noChangeCounts"] != "" {
+		t.Fatalf("stop without the diagnostic grant %+v", stop)
+	}
+}
