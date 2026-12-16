@@ -1746,12 +1746,12 @@ class ConsoleOAuthReachTests(Base):
         self.assertEqual(code, 0)
         report = json.loads(out)
         oauth = report['consoleOAuth']
-        self.assertEqual(oauth['warning'], up.console_oauth.UNCOVERED)
+        self.assertEqual(oauth['warning'], up.route_dns.UNCOVERED)
         self.assertEqual(oauth['host'], 'oauth-openshift.apps.example.net')
         self.assertEqual(oauth['resolvedInCluster'], ['10.10.10.101'])
         self.assertIn('"10.10.10.101/32"', oauth['remedy'])
-        self.assertIn(up.console_oauth.warning_line(oauth), report['warnings'])
-        self.assertIn('WARNING: ' + up.console_oauth.UNCOVERED, self.stderr)
+        self.assertIn(up.route_dns.warning_line(oauth), report['warnings'])
+        self.assertIn('WARNING: ' + up.route_dns.UNCOVERED, self.stderr)
         # The installer still runs with exactly the configured networks.
         local = installer.calls[-1]
         self.assertEqual([local[i + 1] for i, a in enumerate(local) if a == '--console-route-oauth-cidr'],
@@ -1760,7 +1760,7 @@ class ConsoleOAuthReachTests(Base):
         # prepared, as the administrator, before the installer; then deleted.
         pods = [m for m in fake.mutations if m[1] == 'Pod']
         self.assertEqual([m[0] for m in pods], ['create'])
-        self.assertTrue(pods[0][2].startswith(up.console_oauth.POD_PREFIX))
+        self.assertTrue(pods[0][2].startswith(up.route_dns.POD_PREFIX))
         self.assertIn(('delete', 'pods', pods[0][2]), fake.mutations)
         self.assertIsNone(fake.find('pods', pods[0][2], 'ai-sdlc-netcheck'))
         logs = [call for call in fake.calls if call[7:8] == ['logs']]
@@ -1778,7 +1778,7 @@ class ConsoleOAuthReachTests(Base):
         self.assertEqual(code, 0)
         self.assertNotIn('warning', report['consoleOAuth'])
         self.assertTrue(report['consoleOAuth']['checked'])
-        self.assertFalse(any(up.console_oauth.UNCOVERED in w for w in report.get('warnings', [])))
+        self.assertFalse(any(up.route_dns.UNCOVERED in w for w in report.get('warnings', [])))
         fake = registry_cluster()
         code, out = self.main(['up', '--config', str(self.write())], fake, Installer())
         self.assertNotIn('consoleOAuth', json.loads(out))
@@ -1792,7 +1792,7 @@ class ConsoleOAuthReachTests(Base):
         self.assertEqual(code, 0)
         self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
         report = json.loads(out)
-        self.assertEqual(report['consoleOAuth']['warning'], up.console_oauth.UNCHECKED)
+        self.assertEqual(report['consoleOAuth']['warning'], up.route_dns.UNCHECKED)
         self.assertIn('getent ahostsv4', report['consoleOAuth']['remedy'])
 
     def test_plan_names_the_check(self):

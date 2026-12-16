@@ -175,7 +175,8 @@ def check(cluster, config, cluster_uid, prepared, seconds=RESOLVE_SECONDS):
     """The report of the check: the host, the in-cluster addresses and, when
     one is outside console.route.oauthCIDRs or the check could not run, a
     warning with its detail and remedy. Never raises for a failed check."""
-    networks = list(config['console']['route']['oauthCIDRs'])
+    # Only compared, never echoed: the report names the resolved addresses.
+    networks = config['console']['route']['oauthCIDRs']
     host = None
     try:
         host = token_host(cluster)
@@ -187,18 +188,18 @@ def check(cluster, config, cluster_uid, prepared, seconds=RESOLVE_SECONDS):
         if not addresses:
             raise ValueError('getent printed no IPv4 address for ' + host)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return {'checked': False, 'oauthCIDRs': networks, **({'host': host} if host else {}), 'warning': UNCHECKED,
+        return {'checked': False, **({'host': host} if host else {}), 'warning': UNCHECKED,
                 'detail': 'cannot resolve the OAuth host from inside the cluster: '
                           + install_model_probe.sanitize(str(error), limit=400),
                 'remedy': 'console logins time out (504) when console.route.oauthCIDRs misses the address the OAuth '
                           'host resolves to inside the cluster; ' + manual_check(host)}
-    report = {'checked': True, 'host': host, 'resolvedInCluster': addresses, 'oauthCIDRs': networks}
+    report = {'checked': True, 'host': host, 'resolvedInCluster': addresses}
     uncovered = [address for address in addresses if not covered(address, networks)]
     if uncovered:
         report.update(uncovered=uncovered, warning=UNCOVERED,
                       detail='inside the cluster ' + host + ' resolves to ' + ', '.join(addresses) + ', and '
                              + ', '.join(uncovered) + (' is' if len(uncovered) == 1 else ' are') + ' outside '
-                             'console.route.oauthCIDRs (' + ', '.join(networks) + '): the console NetworkPolicy drops '
+                             'console.route.oauthCIDRs: the console NetworkPolicy drops '
                              'the proxy\'s token request, so OpenShift logins end in 504 Gateway Time-out',
                       remedy='add ' + ', '.join('"' + address + '/32"' for address in uncovered) + ' to '
                              'console.route.oauthCIDRs (split-horizon DNS: the address seen from the workstation is '

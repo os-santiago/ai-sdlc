@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 
 import openshift_bridge_egress as bridge
-import openshift_console_oauth as oauth
+import openshift_console_route_dns as oauth
 import openshift_up as up
 
 UID = 'kube-system-uid-1'
