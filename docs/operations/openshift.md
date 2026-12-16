@@ -2249,7 +2249,14 @@ object that appeared after the preflight is reported `present`. The report
 only. An existing group that misses some `console.route.members` stays as
 it is, and the report lists those users. Both objects carry up's ownership
 markers: `down` removes the group up created (it is listed with up's owned
-Groups) and the Secret with the `ai-sdlc-runtime` namespace.
+Groups), never a group up did not create. `down` deletes the
+`ai-sdlc-runtime` namespace, and with it any cookie Secret in it, including
+one an administrator created by hand; the next up creates a new one, which
+signs every user out.
+
+A console group equal to `admins.group` (with `install.tektonCI`) is the
+administrator Group that the admin-group step creates or adopts; this step
+neither creates nor refuses it, even with `console.route.prepare: false`.
 
 When up cannot prepare one, it stops in the preflight with a named reason
 and the one-time command to run:

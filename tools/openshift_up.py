@@ -3181,7 +3181,8 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     # within seconds, rather than after the installer's Helm wait.
     console_prerequisites = route_prerequisites.plan(cluster, config, cluster_uid, RELEASE_NAMESPACE,
                                                      None if service_account_mode(config)
-                                                     else runtime_namespace_object(config, cluster_uid))
+                                                     else runtime_namespace_object(config, cluster_uid),
+                                                     admin_group(config))
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:

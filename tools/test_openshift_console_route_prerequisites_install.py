@@ -158,6 +158,41 @@ class PrerequisiteTests(base.Base):
         cluster = up.Cluster(config, {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock)
         self.assertIn(GROUP, [item['name'] for item in up.plan_down(config, cluster)['adminGroups']])
 
+    def test_an_unmarked_group_and_secret_made_by_hand_are_untouched_and_never_removed_by_down(self):
+        # The fresh-cluster shape of #1351 after an administrator prepared
+        # both by hand: no up markers on either.
+        fake = base.registry_cluster()
+        fake.add(existing_secret())
+        fake.add({'kind': 'Group', 'metadata': {'name': GROUP, 'uid': 'by-hand'}, 'users': ['alice']})
+        _, _, report = self.up(fake)
+        self.assertFalse([m for m in fake.mutations if m[2:] in ((SECRET,), (GROUP,))], fake.mutations)
+        self.assertEqual(self.created_secret(fake), existing_secret())
+        self.assertEqual(fake.find(up.GROUP, GROUP), {'kind': 'Group', 'metadata': {'name': GROUP, 'uid': 'by-hand'},
+                                                      'users': ['alice']})
+        self.assertEqual({k: report['consoleRoutePrerequisites'][k]['action'] for k in ('cookieSecret', 'group')},
+                         {'cookieSecret': 'present', 'group': 'present'})
+        config = up.load(self.write(console=console()))
+        cluster = up.Cluster(config, {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock)
+        self.assertNotIn(GROUP, [item['name'] for item in up.plan_down(config, cluster)['adminGroups']])
+
+    def test_the_admin_group_as_console_group_is_left_to_the_admin_group_step(self):
+        # install.tektonCI (the example): admins.group defaults to ai-sdlc-admins.
+        fake = base.registry_cluster()
+        fake.add(existing_secret())
+        _, _, report = self.up(fake, console=console(group='ai-sdlc-admins', prepare=False))
+        group = report['consoleRoutePrerequisites']['group']
+        self.assertEqual(group['action'], 'present')
+        self.assertIn('admins.group', group['note'])
+        self.assertEqual([m for m in fake.mutations if m[2:] == ('ai-sdlc-admins',)],
+                         [('create', 'Group', 'ai-sdlc-admins')])
+        self.assertEqual(report['adminGroup']['action'], 'created')
+
+    def test_only_a_server_already_exists_counts_as_present(self):
+        fake, installer = base.registry_cluster(), base.Installer()
+        fake.create_errors['Secret'] = 'error: the object already exists somewhere'
+        with self.assertRaisesRegex(ValueError, '^' + MISSING + ': cookie-secret: cannot create Secret'):
+            self.main(['up', '--config', str(self.write(console=console()))], fake, installer)
+
     # -- refused in the preflight ----------------------------------------------
 
     def refused(self, fake, pattern, **changes):
@@ -201,6 +236,13 @@ class PrerequisiteTests(base.Base):
         fake.can_i = ['no']
         self.refused(fake, '^' + MISSING + ': group: Group ai-sdlc-console is absent and the administrator identity '
                      'may not create groups')
+
+    def test_an_unanswered_access_review_is_refused_not_taken_for_a_denial(self):
+        fake = base.registry_cluster()
+        fake.can_i = ['error']
+        self.refused(fake, '^' + MISSING + ': cookie-secret: cannot check whether the administrator identity may '
+                     r'create secrets -n ai-sdlc-runtime \(kubectl auth can-i exit 1: detail withheld\)\. '
+                     'Nothing was changed')
 
     def test_a_failed_existence_check_is_refused_and_withholds_detail(self):
         fake = base.registry_cluster()
@@ -247,6 +289,12 @@ class PrerequisiteTests(base.Base):
         report = json.loads(out)['consoleRoutePrerequisites']
         self.assertEqual((report['cookieSecret']['state'], report['group']['state'], report['problems']),
                          ('present', 'present', []))
+        # A failed Group read is a state, not a failed status.
+        fake.fail_reads = (up.GROUP,)
+        code, out = self.main(['status', '--config', str(self.write(console=console()))], fake)
+        report = json.loads(out)['consoleRoutePrerequisites']
+        self.assertRegex(report['group']['state'], '^' + MISSING + ': group: Cannot read groups.user.openshift.io')
+        self.assertEqual(report['problems'], [MISSING + ': group'])
 
     def test_configuration_rules(self):
         import jsonschema
