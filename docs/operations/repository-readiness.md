@@ -172,7 +172,14 @@ finishing, issues are dispatched on inherited readiness for at most one
 hold bound after the last recorded ready result. After that, issues hold
 as `checking` and fail open as `readiness-overdue` past the hold bound, as
 for any unfinished check. Within those bounds, a healthy repository whose
-deliveries take longer than one attempt has no serial delay. Only
+deliveries take longer than one attempt has no serial delay. One wait
+remains per idle period: when the current base revision finished ready
+more than one hold bound ago (for example overnight) and a delivery then
+merges, the earlier ready result is too old to inherit, so the next issue
+waits as `checking` for one real attempt on the new revision; later issues
+inherit again from that result. Both bounds are measured on the intake's
+clock (the database's `clock_timestamp()` for recorded times), so they are
+approximate under clock skew. Only
 revisions first requested before the current one count as
 previous, so a revert never inherits from the revision it reverted. A
 revision that is re-checked keeps its effective result, so it neither
