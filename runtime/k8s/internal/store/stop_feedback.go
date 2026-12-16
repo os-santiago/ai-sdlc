@@ -1,0 +1,381 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrStopFeedback never carries driver errors or row contents.
+var ErrStopFeedback = errors.New("stop feedback journal denied")
+
+// Stop feedback stages and stops (migration 0075). The stops are the closed
+// set internal/stopfeedback renders; the store only checks membership.
+const (
+	StopStageGeneration   = "generation"
+	StopStageVerification = "verification"
+)
+
+var stopFeedbackStops = map[string]string{
+	"generation-no-change": StopStageGeneration, "repair-no-change": StopStageGeneration, "generation-stopped": StopStageGeneration,
+	"verification-refused": StopStageVerification, "verification-stopped": StopStageVerification,
+}
+
+// StopCandidate is the terminal stop of a work item's newest attempt that
+// StopFeedbackCandidates found for one of the work item's issues. It carries
+// only enumerated journal values (stop reasons, an exit code, the repair
+// parent's kind), never payloads or output.
+type StopCandidate struct {
+	Repository       string
+	IssueNumber      int
+	WorkItem         string
+	Attempt          int
+	IntakeGeneration int64
+	Stage            string
+	// Generation: the execution request's stop reason, its observed worker
+	// exit code (nil when none) and its repair parent's kind ("verification",
+	// "review" or "" for none).
+	StopReason string
+	ExitCode   *int
+	RepairKind string
+	// Verification: the verification request's failure reason.
+	VerificationReason string
+	StoppedAt          time.Time
+}
+
+// StopFeedback is one journaled stop comment: the issue, the work item and
+// attempt it reports, the issue's intake generation when it was recorded,
+// and the fixed stop it renders.
+type StopFeedback struct {
+	Repository       string
+	IssueNumber      int
+	WorkItem         string
+	Attempt          int
+	IntakeGeneration int64
+	Stage            string
+	Stop             string
+	StoppedAt        time.Time
+}
+
+// StopFeedbackPerIssue bounds the stop comments one issue can receive across
+// all its lanes; superseded rows (never sent) do not count.
+const StopFeedbackPerIssue = 5
+
+// StopFeedbackIntentAge is how long a send may stay in intent before
+// SweepStopFeedback records it uncertain (as AdmissionFeedbackIntentAge).
+const StopFeedbackIntentAge = 10 * time.Minute
+
+// StopFeedbackPendingAge is how long a pending row may wait to be sent; an
+// older one is superseded instead of posted late.
+const StopFeedbackPendingAge = 24 * time.Hour
+
+// StopFeedbackHistory bounds the stops StopFeedbackCandidates looks at:
+// a stop older than this is never reported, so enabling the feature does not
+// comment on old work.
+const StopFeedbackHistory = 24 * time.Hour
+
+// StopFeedbackGenerationSettle is how long a generation stop must be the
+// work item's last change before it is reported (LaneSettle): no stage
+// continues a stopped generation, and the window covers a hand-off the check
+// cannot see. StopFeedbackVerificationSettle is the verification
+// equivalent (LaneMaxIdle): a refused verification may still be forwarded to
+// a verification repair, whose derivation can wait for a whole signed
+// hand-off before execution_repairs records it.
+const (
+	StopFeedbackGenerationSettle   = LaneSettle
+	StopFeedbackVerificationSettle = LaneMaxIdle
+)
+
+var stopFeedbackWorkItem = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// stopFeedbackBatch bounds the candidates one scan reads.
+const stopFeedbackBatch = 16
+
+func (f StopFeedback) valid() bool {
+	stage, ok := stopFeedbackStops[f.Stop]
+	return ok && stage == f.Stage && feedbackRepository.MatchString(f.Repository) && f.IssueNumber >= 1 && f.IssueNumber <= 2147483647 &&
+		stopFeedbackWorkItem.MatchString(f.WorkItem) && f.Attempt >= 1 && f.Attempt <= 16 && f.IntakeGeneration >= 1 && !f.StoppedAt.IsZero()
+}
+
+// stopFeedbackLaneCurrent holds for an issue (repository $r, issue $i), a
+// work item ($w), its stopped attempt ($a), the stop time ($s) and an intake
+// generation ($g) while the stop is still the issue's latest word: the
+// issue's newest intake revision is generation $g, is eligible, and planning
+// has processed it (an edited or relabeled issue, or one whose new revision
+// admission did not accept, has a newer revision that planning has not
+// processed); the work item is neither completed nor withdrawn (blocked); it
+// has no newer attempt; and no other work item of the issue was planned or
+// started a generation after the stop (a relabeled issue's new lane). An
+// earlier lane of the issue does not count: most stops leave their work item
+// running, so its status says nothing. A revision payload that
+// is not a JSON object (never written by the intake) counts as not eligible
+// instead of failing the statement. Its placeholders are
+// substituted by stopFeedbackCurrent and stopFeedbackCandidateQuery.
+const stopFeedbackLaneCurrent = `EXISTS(SELECT 1 FROM intake_heads h JOIN intake_revisions v ON v.repository=h.repository AND v.issue_number=h.issue_number AND v.generation=h.generation
+  JOIN planning_heads ph ON ph.repository=h.repository AND ph.issue_number=h.issue_number
+  WHERE h.repository=$r AND h.issue_number=$i AND h.generation=$g AND ph.generation>=h.generation
+   AND CASE WHEN convert_from(v.payload,'UTF8') ~ '^\s*\{' THEN convert_from(v.payload,'UTF8')::jsonb->>'eligible'='true' ELSE false END)
+ AND EXISTS(SELECT 1 FROM work_items cw WHERE cw.uuid=$w AND cw.status NOT IN ('completed','blocked'))
+ AND NOT EXISTS(SELECT 1 FROM execution_requests ce WHERE ce.work_item_uuid=$w AND ce.attempt>$a)
+ AND NOT EXISTS(SELECT 1 FROM work_items ow JOIN plans op ON op.id=ow.plan_id WHERE op.repository=$r AND ow.issue_numbers @> jsonb_build_array($i) AND ow.uuid<>$w
+  AND (ow.created_at>$s OR EXISTS(SELECT 1 FROM execution_requests oe WHERE oe.work_item_uuid=ow.uuid AND oe.created_at>$s)))`
+
+func stopFeedbackPredicate(r, i, w, a, s, g string) string {
+	return strings.NewReplacer("$r", r, "$i", i, "$w", w, "$a", a, "$s", s, "$g", g).Replace(stopFeedbackLaneCurrent)
+}
+
+// stopFeedbackCurrent is stopFeedbackLaneCurrent for a journal row (alias f).
+var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number", "f.work_item_uuid", "f.attempt", "f.stopped_at", "f.intake_generation")
+
+// stopFeedbackCandidateQuery returns the terminal stops of work items of the
+// repository ($1), newest first, that have no journal row yet, at most
+// stopFeedbackBatch. A candidate is the work item's newest attempt, for each
+// of its issues, and is either
+//
+//   - a generation stop: the request stopped without a captured candidate,
+//     for any reason except a withdrawn authority (authority-revoked), and
+//     its last change is older than StopFeedbackGenerationSettle ($2); or
+//   - a verification stop: the candidate was captured and its verification
+//     failed, for any reason except a withdrawn authority (revoked), it has
+//     no repair derived from it, and its last activity (creation or lease)
+//     is older than StopFeedbackVerificationSettle ($3);
+//
+// within StopFeedbackHistory ($4), while the stop is current
+// (stopFeedbackLaneCurrent, with the issue's present intake generation).
+var stopFeedbackCandidateQuery = `WITH stops AS (
+ SELECT r.repository, i.value::int AS issue, r.work_item_uuid AS work, r.id, r.attempt, r.created_at AS requested_at,
+  'generation' AS stage, r.stop_reason, f.exit_code,
+  CASE WHEN x.parent_verification_id IS NOT NULL THEN 'verification' WHEN x.parent_review_id IS NOT NULL THEN 'review' ELSE '' END AS repair_kind,
+  '' AS verification_reason, r.updated_at AS stopped_at
+ FROM execution_requests r JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
+ CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
+ LEFT JOIN execution_failures f ON f.request_id=r.id
+ LEFT JOIN execution_repairs x ON x.child_request_id=r.id
+ WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason NOT IN ('candidate-captured','authority-revoked')
+  AND r.updated_at<=clock_timestamp()-$2::bigint*interval '1 second' AND r.updated_at>clock_timestamp()-$4::bigint*interval '1 second'
+ UNION ALL
+ SELECT r.repository, i.value::int, r.work_item_uuid, r.id, r.attempt, r.created_at,
+  'verification', '', NULL, '', v.reason, GREATEST(v.created_at,v.claim_until)
+ FROM verification_requests v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
+ CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
+ WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason='candidate-captured' AND v.state='failed' AND v.reason<>'revoked'
+  AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_verification_id=v.id)
+  AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$3::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
+)
+SELECT s.repository, s.issue, s.work::text, s.attempt, h.generation, s.stage, s.stop_reason, s.exit_code, s.repair_kind, s.verification_reason, s.stopped_at
+FROM stops s JOIN intake_heads h ON h.repository=s.repository AND h.issue_number=s.issue
+WHERE s.issue>0 AND NOT EXISTS(SELECT 1 FROM stop_feedback e WHERE e.repository=s.repository AND e.issue_number=s.issue AND e.work_item_uuid=s.work)
+ AND ` + stopFeedbackPredicate("s.repository", "s.issue", "s.work", "s.attempt", "s.stopped_at", "h.generation") + `
+ORDER BY s.stopped_at DESC, s.issue LIMIT ` + strconv.Itoa(stopFeedbackBatch)
+
+func stopSeconds(d time.Duration) int64 { return int64(d / time.Second) }
+
+// StopFeedbackCandidates returns the terminal stops of the repository that
+// have no journal row yet (stopFeedbackCandidateQuery). Only the release
+// manager reads them.
+func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]StopCandidate, error) {
+	if !feedbackRepository.MatchString(repository) {
+		return nil, ErrStopFeedback
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var out []StopCandidate
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		if AssertComponent(ctx, tx, "release-manager") != nil {
+			return ErrStopFeedback
+		}
+		rows, err := tx.QueryContext(ctx, stopFeedbackCandidateQuery, repository, stopSeconds(StopFeedbackGenerationSettle), stopSeconds(StopFeedbackVerificationSettle), stopSeconds(StopFeedbackHistory))
+		if err != nil {
+			return ErrStopFeedback
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c StopCandidate
+			var code sql.NullInt64
+			if rows.Scan(&c.Repository, &c.IssueNumber, &c.WorkItem, &c.Attempt, &c.IntakeGeneration, &c.Stage, &c.StopReason, &code, &c.RepairKind, &c.VerificationReason, &c.StoppedAt) != nil {
+				return ErrStopFeedback
+			}
+			if code.Valid {
+				n := int(code.Int64)
+				c.ExitCode = &n
+			}
+			out = append(out, c)
+		}
+		if rows.Err() != nil {
+			return ErrStopFeedback
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, ErrStopFeedback
+	}
+	return out, nil
+}
+
+// RecordStopFeedback journals a pending comment for a terminal stop. It
+// records nothing, without error, when the issue and work item already have
+// a row (at most one comment per lane), when the issue reached
+// StopFeedbackPerIssue comments over its lifetime (the bound does not reset),
+// or when the stop is no longer current. It reports whether it recorded.
+func (db *DB) RecordStopFeedback(ctx context.Context, f StopFeedback) (bool, error) {
+	if !f.valid() {
+		return false, ErrStopFeedback
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return false, ErrStopFeedback
+	}
+	result, err := db.Pool.ExecContext(ctx, `INSERT INTO stop_feedback(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at)
+ SELECT $1::text,$2::integer,$3::uuid,$4::integer,$5::bigint,$6::text,$7::text,$8::timestamptz
+ WHERE (SELECT count(*) FROM stop_feedback WHERE repository=$1::text AND issue_number=$2::integer AND state<>'superseded') < $9::bigint
+  AND `+stopFeedbackPredicate("$1::text", "$2::integer", "$3::uuid", "$4::integer", "$8::timestamptz", "$5::bigint")+`
+ ON CONFLICT (repository,issue_number,work_item_uuid) DO NOTHING`,
+		f.Repository, f.IssueNumber, f.WorkItem, f.Attempt, f.IntakeGeneration, f.Stage, f.Stop, f.StoppedAt, StopFeedbackPerIssue)
+	if err != nil {
+		return false, ErrStopFeedback
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, ErrStopFeedback
+	}
+	return n == 1, nil
+}
+
+// SweepStopFeedback records every send left in intent for longer than
+// StopFeedbackIntentAge as uncertain, which is final, and supersedes every
+// pending row of the repository that is no longer current or is older than
+// StopFeedbackPendingAge. It returns the rows it changed.
+func (db *DB) SweepStopFeedback(ctx context.Context, repository string) (int64, error) {
+	if !feedbackRepository.MatchString(repository) {
+		return 0, ErrStopFeedback
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return 0, ErrStopFeedback
+	}
+	age := strconv.FormatInt(stopSeconds(StopFeedbackIntentAge), 10)
+	pendingAge := strconv.FormatInt(stopSeconds(StopFeedbackPendingAge), 10)
+	var total int64
+	for _, query := range []string{
+		`UPDATE stop_feedback SET state='uncertain',finished_at=clock_timestamp()
+ WHERE repository=$1 AND state='intent' AND started_at<=clock_timestamp()-interval '` + age + ` seconds'`,
+		`UPDATE stop_feedback f SET state='superseded',finished_at=clock_timestamp()
+ WHERE f.repository=$1 AND f.state='pending' AND (f.created_at<=clock_timestamp()-interval '` + pendingAge + ` seconds' OR NOT (` + stopFeedbackCurrent + `))`,
+	} {
+		result, err := db.Pool.ExecContext(ctx, query, repository)
+		if err != nil {
+			return total, ErrStopFeedback
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return total, ErrStopFeedback
+		}
+		total += n
+	}
+	return total, nil
+}
+
+const stopFeedbackColumns = `f.repository,f.issue_number,f.work_item_uuid::text,f.attempt,f.intake_generation,f.stage,f.stop,f.stopped_at`
+
+// BeginStopFeedback moves the oldest current pending row of the repository
+// to intent and returns it. It returns false, without error, when there is
+// none. Only an intent row is ever sent, and an intent is never returned
+// again.
+func (db *DB) BeginStopFeedback(ctx context.Context, repository string) (StopFeedback, bool, error) {
+	var f StopFeedback
+	if !feedbackRepository.MatchString(repository) {
+		return f, false, ErrStopFeedback
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	found := false
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		if AssertComponent(ctx, tx, "release-manager") != nil {
+			return ErrStopFeedback
+		}
+		err := tx.QueryRowContext(ctx, `SELECT `+stopFeedbackColumns+` FROM stop_feedback f
+ WHERE f.repository=$1 AND f.state='pending' AND `+stopFeedbackCurrent+`
+ ORDER BY f.created_at,f.issue_number LIMIT 1 FOR UPDATE OF f SKIP LOCKED`, repository).Scan(&f.Repository, &f.IssueNumber, &f.WorkItem, &f.Attempt, &f.IntakeGeneration, &f.Stage, &f.Stop, &f.StoppedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil || !f.valid() {
+			return ErrStopFeedback
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE stop_feedback SET state='intent',started_at=clock_timestamp()
+ WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3 AND state='pending'`, f.Repository, f.IssueNumber, f.WorkItem)
+		if err != nil {
+			return ErrStopFeedback
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return ErrStopFeedback
+		}
+		found = true
+		return nil
+	})
+	if err != nil {
+		return StopFeedback{}, false, ErrStopFeedback
+	}
+	if !found {
+		return StopFeedback{}, false, nil
+	}
+	return f, true, nil
+}
+
+// StopFeedbackLive is the write fence: the row is still in intent and still
+// current. The sender checks it immediately before the forge call.
+func (db *DB) StopFeedbackLive(ctx context.Context, f StopFeedback) (bool, error) {
+	if !f.valid() {
+		return false, ErrStopFeedback
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return false, ErrStopFeedback
+	}
+	var live bool
+	if err := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stop_feedback f
+ WHERE f.repository=$1 AND f.issue_number=$2 AND f.work_item_uuid=$3 AND f.state='intent' AND `+stopFeedbackCurrent+`)`, f.Repository, f.IssueNumber, f.WorkItem).Scan(&live); err != nil {
+		return false, ErrStopFeedback
+	}
+	return live, nil
+}
+
+// FinishStopFeedback records a send's outcome exactly once from intent:
+// "sent" with the ID of the posted comment, "uncertain" (the forge call may
+// have happened) or "superseded" (the write fence stopped it before any
+// forge call).
+func (db *DB) FinishStopFeedback(ctx context.Context, f StopFeedback, state string, commentID int64) error {
+	if !f.valid() || (state == "sent") != (commentID > 0) || commentID < 0 {
+		return ErrStopFeedback
+	}
+	switch state {
+	case "sent", "uncertain", "superseded":
+	default:
+		return ErrStopFeedback
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrStopFeedback
+	}
+	var id any
+	if commentID > 0 {
+		id = commentID
+	}
+	result, err := db.Pool.ExecContext(ctx, `UPDATE stop_feedback SET state=$4,comment_id=$5,finished_at=clock_timestamp()
+ WHERE repository=$1 AND issue_number=$2 AND work_item_uuid=$3 AND state='intent'`, f.Repository, f.IssueNumber, f.WorkItem, state, id)
+	if err != nil {
+		return ErrStopFeedback
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrStopFeedback
+	}
+	return nil
+}

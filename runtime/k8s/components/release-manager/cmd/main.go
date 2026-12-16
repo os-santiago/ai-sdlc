@@ -32,6 +32,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/releaseflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/releasing"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/stopfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/terminalflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/terminalwriter"
@@ -317,7 +318,9 @@ func main() {
 	defer stop()
 	// Admission feedback (off by default; docs/operations/admission-feedback.md)
 	// posts the journaled fixed-template comment on an issue admission did not
-	// start, with the publication credential this component already holds.
+	// start, and on an issue whose lane stopped at generation or verification
+	// (stop feedback), with the publication credential this component already
+	// holds.
 	if bootstrap.AdmissionFeedbackEnabled() {
 		stopFeedback := bootstrap.Periodic(15*time.Second, func(ctx context.Context) {
 			if p, _, e := c.Authority(); e != nil || p.Freeze {
@@ -340,6 +343,16 @@ func main() {
 				log.Print("admission feedback stopped safely")
 			} else if outcome != "idle" {
 				log.Print("admission feedback: " + outcome)
+			}
+			// Stop feedback (#1327), under the same option and writer: one
+			// fixed-template comment when a lane stops terminally at
+			// generation or verification.
+			outcome, e = stopfeedback.Sender{Journal: c.DB, Writer: w, Repository: w.Repository(), Enabled: bootstrap.AdmissionFeedbackEnabled}.Step(ctx)
+			if e != nil {
+				metrics.Stop("release-manager", "stop-feedback", metrics.Unclassified)
+				log.Print("stop feedback stopped safely")
+			} else if outcome != "idle" {
+				log.Print("stop feedback: " + outcome)
 			}
 		})
 		defer stopFeedback()

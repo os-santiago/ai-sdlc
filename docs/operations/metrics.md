@@ -131,6 +131,12 @@ line names:
   records the send `uncertain` in the journal and logs
   `admission feedback: uncertain`, so look there rather than at this counter
   (see [admission feedback](admission-feedback.md)).
+- release manager `stop-feedback`, only when admission feedback is enabled:
+  `unclassified` (the stop feedback journal's sweep, candidate read, record,
+  begin or finish failed). As for admission feedback, an unknown forge
+  outcome is journaled `uncertain` and logged `stop feedback: uncertain`,
+  not counted here (see
+  [stop feedback](admission-feedback.md#stop-feedback)).
 
 Model stages embed `modelbroker.SafeFailureStage`. The verifier's
 `repair-handoff` loop names the step that stopped (`repairflow.FailureStage`,

@@ -1,0 +1,117 @@
+// Package stopfeedback turns a lane that stopped terminally at generation or
+// verification into one bounded issue comment that tells the issue author,
+// in plain words, where the work stopped and what to do next (issue #1327).
+//
+// The comment is built only from fixed templates selected by a closed stop
+// name. It never contains issue text, model or generator output, SCC output,
+// test reports or any other content of the attempt.
+package stopfeedback
+
+import (
+	"errors"
+	"strings"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// The closed set of stops a comment can name. GenerationNoChange and
+// RepairNoChange are the flow console's diagnostics of the same stops.
+const (
+	GenerationNoChange  = candidate.GenerationNoChangeStage
+	RepairNoChange      = repair.NoChangeStage
+	GenerationStopped   = "generation-stopped"
+	VerificationRefused = "verification-refused"
+	VerificationStopped = "verification-stopped"
+)
+
+// ErrFeedback is the single error of rendering.
+var ErrFeedback = errors.New("stop feedback denied")
+
+// Marker opens every stop comment so people and tools can recognize it. It
+// carries no data.
+const Marker = "<!-- ai-sdlc:stop-feedback v1 -->"
+
+// DocsURL is the public description of the stops and of the issue format.
+const DocsURL = "https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/admission-feedback.md#stop-feedback"
+
+type template struct{ stage, what, next string }
+
+var templates = map[string]template{
+	GenerationNoChange: {store.StopStageGeneration,
+		"The generator finished without proposing a change: it read this issue and the repository and found nothing it could change to meet the acceptance criteria.",
+		"Make the acceptance criteria concrete and observable: name the behavior, endpoint, field or file that must change and the result a test can check. If the change already exists, say so or close the issue."},
+	RepairNoChange: {store.StopStageGeneration,
+		"Verification refused the proposed change, and the single repair attempt finished without changing it.",
+		"Check that the acceptance criteria can be demonstrated by a test that fails before the change and passes after it, and that they do not conflict with the existing tests."},
+	GenerationStopped: {store.StopStageGeneration,
+		"The generation attempt stopped before it produced a change that could be verified, for example on its time or step budget or an infrastructure stop.",
+		"If the issue asks for a large change, split it into smaller issues. Otherwise retry; if it stops again, ask the installation's operator to look at the flow console."},
+	VerificationRefused: {store.StopStageVerification,
+		"Independent verification refused the proposed change: its tests did not demonstrate the acceptance criteria, or the change failed the repository's tests.",
+		"Make each acceptance criterion observable by a test (an input and the expected result), and keep the request within what one change can demonstrate."},
+	VerificationStopped: {store.StopStageVerification,
+		"Verification could not finish, for an infrastructure reason (for example a time-out, memory or a dependency that was not available).",
+		"No change to the issue is needed. Retry later; if it stops again, ask the installation's operator to look at the flow console."},
+}
+
+// Stage returns the stage a stop belongs to, or "" for an unknown stop.
+func Stage(stop string) string { return templates[stop].stage }
+
+// Classify names a candidate stop (store.StopFeedbackCandidates) from its
+// enumerated journal values only, or returns "" when it cannot. A generation
+// that exited with SCC's no-change code is generation-no-change for an
+// initial generation (attempt 1, no repair parent) and repair-no-change for a
+// verification repair, as is a repair whose net tree was unchanged; every
+// other generation stop is generation-stopped. A verification refused on its
+// comparison or rejected is verification-refused; any other failed
+// verification (uncertain, expired) is verification-stopped.
+func Classify(c store.StopCandidate) string {
+	switch c.Stage {
+	case store.StopStageGeneration:
+		if c.StopReason == "" || c.StopReason == "candidate-captured" || c.StopReason == "authority-revoked" {
+			return ""
+		}
+		noChange := c.ExitCode != nil && *c.ExitCode == candidate.NoChangeExitCode
+		switch {
+		case c.StopReason == "capture-"+candidate.RefusalRepairUnchangedTree:
+			return RepairNoChange
+		case noChange && c.RepairKind == "verification":
+			return RepairNoChange
+		case noChange && c.RepairKind == "" && c.Attempt == 1:
+			return GenerationNoChange
+		}
+		return GenerationStopped
+	case store.StopStageVerification:
+		switch c.VerificationReason {
+		case "comparison-failed", "rejected":
+			return VerificationRefused
+		case "uncertain", "expired":
+			return VerificationStopped
+		}
+	}
+	return ""
+}
+
+// Body renders the comment for a stop. The output is a pure function of the
+// stop, from a closed set, so the same stop always renders the same bytes.
+func Body(stop string) (string, error) {
+	t, ok := templates[stop]
+	if !ok {
+		return "", ErrFeedback
+	}
+	var b strings.Builder
+	b.WriteString(Marker + "\n")
+	b.WriteString("**ai-sdlc stopped work on this issue at " + t.stage + ".**\n\n")
+	b.WriteString("Stop: `" + stop + "`. " + t.what + "\n\n")
+	b.WriteString("What you can do: " + t.next + "\n\n")
+	b.WriteString("To try again, edit the issue if needed, then remove the trigger label, wait about 30 seconds and add it again (a maintainer the installation authorizes must apply it). ")
+	b.WriteString("The stops are described in " + DocsURL + ".\n\n")
+	b.WriteString("<sub>Posted once for this attempt by ai-sdlc stop feedback. It contains no generated content.</sub>\n")
+	if b.Len() > admissionfeedback.MaxBody {
+		return "", ErrFeedback
+	}
+	return b.String(), nil
+}

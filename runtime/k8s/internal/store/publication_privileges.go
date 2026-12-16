@@ -45,3 +45,18 @@ var admissionFeedbackSenderPrivileges = []string{
 	`GRANT SELECT ON admission_feedback TO aisdlc_release_manager`,
 	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON admission_feedback TO aisdlc_release_manager`,
 }
+
+// Stop feedback (issue #1327; only an installation that enables admission
+// feedback): the release manager finds a terminal generation or verification
+// stop with the stage reads publication already grants, plus the observed
+// exit code of a stopped generation (migration 0075's SELECT-only policy) and
+// when each work item was planned, records one pending comment and moves it through intent to its outcome.
+// It cannot change a row's issue, work item, attempt or stop once recorded.
+var stopFeedbackSenderPrivileges = []string{
+	`GRANT SELECT ON stop_feedback TO aisdlc_release_manager`,
+	`GRANT INSERT(repository,issue_number,work_item_uuid,attempt,intake_generation,stage,stop,stopped_at) ON stop_feedback TO aisdlc_release_manager`,
+	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON stop_feedback TO aisdlc_release_manager`,
+	`GRANT SELECT(request_id,exit_code) ON execution_failures TO aisdlc_release_manager`,
+	// A lane planned after the stop (a relabel) makes the stop stale.
+	`GRANT SELECT(created_at) ON work_items TO aisdlc_release_manager`,
+}

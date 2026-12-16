@@ -12,6 +12,8 @@ gets a comment that names the heading to use.
 
 Admission feedback posts **one comment on the issue** that names each problem
 with a fixed reason code and says how to fix it. It is **off by default**.
+The same option also enables [stop feedback](#stop-feedback): one comment
+when an admitted issue's work stops for good at generation or verification.
 
 ## What is posted
 
@@ -168,6 +170,107 @@ journal with a send in `intent` that started within the last 10 minutes (see
 so a release manager stopped mid-send and a feature disabled since never
 block upgrades.
 
+## Stop feedback
+
+An admitted issue can still end without a pull request: the generator
+finishes without proposing a change, verification refuses the candidate and
+its repair is spent, or a stage stops for an infrastructure reason. Before
+issue #1327 the author saw nothing on the issue and could not tell a refusal
+from a hang. With admission feedback enabled, the release manager also posts
+**one comment** on the issue when its lane stops **terminally at generation
+or verification**. There is no separate option: `--admission-feedback`
+(`admissionFeedback.enabled`) enables both, and disabling it stops both.
+
+The comment names the stop with a fixed name, says in plain words what
+happened and what the author can do, and how to retry. It is built only from
+fixed templates (`runtime/k8s/internal/stopfeedback`) selected by the stop
+name: it **never contains issue text, model or generator output, SCC output
+or test reports**. Example:
+
+```markdown
+<!-- ai-sdlc:stop-feedback v1 -->
+**ai-sdlc stopped work on this issue at generation.**
+
+Stop: `generation-no-change`. The generator finished without proposing a change: it read this issue and the repository and found nothing it could change to meet the acceptance criteria.
+
+What you can do: Make the acceptance criteria concrete and observable: name the behavior, endpoint, field or file that must change and the result a test can check. If the change already exists, say so or close the issue.
+
+To try again, edit the issue if needed, then remove the trigger label, wait about 30 seconds and add it again (a maintainer the installation authorizes must apply it). The stops are described in https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/admission-feedback.md#stop-feedback.
+
+<sub>Posted once for this attempt by ai-sdlc stop feedback. It contains no generated content.</sub>
+```
+
+The stops, all derived from enumerated journal values only:
+
+| Stop | Stage | When | What the author can do |
+|---|---|---|---|
+| `generation-no-change` | generation | An initial generation (attempt 1) ended with SCC's no-change exit 10 ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)) | Make the acceptance criteria concrete and observable, or close the issue if the change exists |
+| `repair-no-change` | generation | A verification repair exited 10, or any repair's net tree was unchanged ([a repair without a change](verification-repair.md#a-repair-without-a-change)) | Make the criteria demonstrable by a test that fails before and passes after the change |
+| `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry) | Split a large request, or retry; ask the operator if it repeats |
+| `verification-refused` | verification | Verification refused the candidate (`comparison-failed` or `rejected`) and no repair followed | Make each criterion observable by a test |
+| `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`) | Retry later; ask the operator if it repeats |
+
+A stop caused by a withdrawn authority (generation `authority-revoked`,
+verification `revoked`: the label or authorization was removed, or the issue
+closed) is never commented. Review, publication and merge stops are not
+covered.
+
+**When a stop is terminal.** Each release manager feedback step (every 15
+seconds) looks, for the credential's repository, at the newest attempt of
+each work item:
+
+- a generation stop counts once it has been the attempt's last change for 5
+  minutes (`store.StopFeedbackGenerationSettle`, the
+  [repository lane](repository-lanes.md) settle window): no stage continues a
+  stopped generation;
+- a verification refusal or stop counts once no repair was derived from it
+  and its last activity is 30 minutes old
+  (`store.StopFeedbackVerificationSettle`, the lane check's maximum idle
+  time), which covers a forwarded verification repair whose derivation waits
+  for a signed hand-off. A refusal that gets a repair is not commented; the
+  repair's own stop is;
+- stops older than 24 hours are never commented, so enabling the option
+  does not comment on old work.
+
+The stop is reported only while it is still the issue's latest word: the
+issue's newest intake revision is eligible and planning has processed it,
+the work item is neither completed nor withdrawn and has no newer attempt,
+and no other work item of the issue was planned or started a generation after
+the stop (an earlier stopped lane of the same issue does not count). An issue
+planned as several work items gets one comment per stopped work item, even
+while its other work items continue.
+
+**At most once.** The release manager records a row in the `stop_feedback`
+journal (migration 0075) and sends it through the same states as admission
+feedback: `pending`, `intent` before the forge call, then `sent`,
+`uncertain` (final, never retried) or `superseded`. There is at most one row
+per issue and work item, so repeated scans never add a second comment for the
+same lane. A relabeled issue gets a new work item, so a new attempt that
+stops again gets its own comment, up to 5 stop comments per issue
+(`store.StopFeedbackPerIssue`; superseded rows do not count). A pending row is
+superseded, and never sent, when the stop is no longer current (above: for
+example the issue was edited or relabeled, or a newer attempt started) or it
+waited longer than 24 hours; the write fence re-checks currency and the
+option immediately before the forge call. An intent older than 10 minutes
+becomes `uncertain`.
+
+**Grants.** With the option enabled, role provisioning also grants the
+release manager `SELECT`, `INSERT` of the row's key, attempt, intake
+generation, stage, stop and stop time (`pending` only, by row security) and
+`UPDATE` of the state, comment ID and times on `stop_feedback`, plus
+`SELECT` of `request_id` and `exit_code` on `execution_failures` (admitted by
+migration 0075's read-only policy) to name a no-change generation, and
+`SELECT` of `created_at` on `work_items` to tell a lane planned after the
+stop. Every other stage table it reads is already granted for publication. It cannot
+change a recorded row's issue, work item, attempt or stop. Disabling the
+option revokes the grants. A configuration upgrade refuses a journal with a
+send in `intent` that started within the last 10 minutes
+(`store.StopFeedbackMigrations`), as for admission feedback.
+
+The comment is posted by the same writer, with the same publication
+credential and the same single effect (create one comment), as admission
+feedback.
+
 ## Observe it
 
 The release manager logs `admission feedback: sent`, `uncertain` or
@@ -179,4 +282,14 @@ when the journal or the send failed. The journal holds the history:
 ```sql
 SELECT issue_number, decision, codes, state, comment_id, created_at
 FROM admission_feedback ORDER BY created_at DESC LIMIT 20;
+```
+
+Stop feedback logs `stop feedback: sent`, `uncertain` or `superseded`, and
+`stop feedback stopped safely` (metric
+`ai_sdlc_stops_total{loop="stop-feedback"}`) when the journal or the send
+failed:
+
+```sql
+SELECT issue_number, work_item_uuid, attempt, stop, state, comment_id, created_at
+FROM stop_feedback ORDER BY created_at DESC LIMIT 20;
 ```

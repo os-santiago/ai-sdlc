@@ -1,0 +1,97 @@
+package stopfeedback
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// Journal is the at-most-once stop feedback journal (*store.DB).
+type Journal interface {
+	StopFeedbackCandidates(context.Context, string) ([]store.StopCandidate, error)
+	RecordStopFeedback(context.Context, store.StopFeedback) (bool, error)
+	SweepStopFeedback(context.Context, string) (int64, error)
+	BeginStopFeedback(context.Context, string) (store.StopFeedback, bool, error)
+	StopFeedbackLive(context.Context, store.StopFeedback) (bool, error)
+	FinishStopFeedback(context.Context, store.StopFeedback, string, int64) error
+}
+
+// Sender records terminal stops and posts at most one journaled comment per
+// step. It reuses the admission feedback forge writer
+// (admissionfeedback.Writer): the same single repository, the same
+// publication credential and the same one forge effect, creating one comment.
+type Sender struct {
+	Journal    Journal
+	Writer     admissionfeedback.Commenter
+	Repository string
+	// Enabled re-reads the installation option (admission feedback) before
+	// the step and again in the write fence.
+	Enabled func() bool
+}
+
+var errStale = errors.New("stop feedback no longer current")
+
+// Step sweeps the journal, records the terminal stops found since the last
+// step, then sends the oldest current pending comment, if any. It returns a
+// bounded outcome: disabled, idle, sent, uncertain or superseded. The row
+// reaches intent before the forge call, and an intent is never sent again,
+// so a comment is posted at most once per issue and work item.
+func (s Sender) Step(ctx context.Context) (string, error) {
+	if s.Journal == nil || s.Writer == nil || s.Enabled == nil {
+		return "", ErrFeedback
+	}
+	if !s.Enabled() {
+		return "disabled", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if _, err := s.Journal.SweepStopFeedback(ctx, s.Repository); err != nil {
+		return "", err
+	}
+	candidates, err := s.Journal.StopFeedbackCandidates(ctx, s.Repository)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range candidates {
+		stop := Classify(c)
+		if stop == "" {
+			continue
+		}
+		if _, err := s.Journal.RecordStopFeedback(ctx, store.StopFeedback{Repository: c.Repository, IssueNumber: c.IssueNumber, WorkItem: c.WorkItem,
+			Attempt: c.Attempt, IntakeGeneration: c.IntakeGeneration, Stage: Stage(stop), Stop: stop, StoppedAt: c.StoppedAt}); err != nil {
+			return "", err
+		}
+	}
+	row, ok, err := s.Journal.BeginStopFeedback(ctx, s.Repository)
+	if err != nil || !ok {
+		return "idle", err
+	}
+	body, err := Body(row.Stop)
+	if err != nil {
+		// Never sent: the journal's stop no longer renders.
+		return "superseded", s.Journal.FinishStopFeedback(ctx, row, "superseded", 0)
+	}
+	fence := func(ctx context.Context) error {
+		if !s.Enabled() {
+			return errStale
+		}
+		live, err := s.Journal.StopFeedbackLive(ctx, row)
+		if err != nil || !live {
+			return errStale
+		}
+		return nil
+	}
+	id, err := s.Writer.Comment(ctx, fence, row.IssueNumber, body)
+	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelFinish()
+	switch {
+	case errors.Is(err, admissionfeedback.ErrNotSent):
+		return "superseded", s.Journal.FinishStopFeedback(finish, row, "superseded", 0)
+	case err != nil:
+		return "uncertain", s.Journal.FinishStopFeedback(finish, row, "uncertain", 0)
+	}
+	return "sent", s.Journal.FinishStopFeedback(finish, row, "sent", id)
+}

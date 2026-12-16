@@ -1,0 +1,221 @@
+package stopfeedback
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+func code(n int) *int { return &n }
+
+// Each stop is named only from enumerated journal values (#1327).
+func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
+	g := func(attempt int, reason string, exit *int, repair string) store.StopCandidate {
+		return store.StopCandidate{Stage: store.StopStageGeneration, Attempt: attempt, StopReason: reason, ExitCode: exit, RepairKind: repair}
+	}
+	v := func(reason string) store.StopCandidate {
+		return store.StopCandidate{Stage: store.StopStageVerification, Attempt: 1, StopReason: "candidate-captured", VerificationReason: reason}
+	}
+	for name, c := range map[string]struct {
+		in   store.StopCandidate
+		want string
+	}{
+		"initial no change":                  {g(1, "uncertain", code(candidate.NoChangeExitCode), ""), GenerationNoChange},
+		"verification repair no change":      {g(2, "uncertain", code(candidate.NoChangeExitCode), "verification"), RepairNoChange},
+		"repair unchanged tree":              {g(2, "capture-repair-unchanged-tree", nil, "review"), RepairNoChange},
+		"review repair no change":            {g(2, "uncertain", code(candidate.NoChangeExitCode), "review"), GenerationStopped},
+		"later non-repair attempt no change": {g(2, "uncertain", code(candidate.NoChangeExitCode), ""), GenerationStopped},
+		"step budget without change":         {g(1, "uncertain", code(candidate.StepBudgetExitCode), ""), GenerationStopped},
+		"crash":                              {g(1, "uncertain", code(1), ""), GenerationStopped},
+		"no exit observed":                   {g(1, "uncertain", nil, ""), GenerationStopped},
+		"expired":                            {g(1, "expired", nil, ""), GenerationStopped},
+		"capture refused":                    {g(1, "capture-delta-build", nil, ""), GenerationStopped},
+		"captured is no stop":                {g(1, "candidate-captured", nil, ""), ""},
+		"withdrawn authority":                {g(1, "authority-revoked", nil, ""), ""},
+		"verification comparison":            {v("comparison-failed"), VerificationRefused},
+		"verification rejected":              {v("rejected"), VerificationRefused},
+		"verification uncertain":             {v("uncertain"), VerificationStopped},
+		"verification expired":               {v("expired"), VerificationStopped},
+		"verification revoked":               {v("revoked"), ""},
+		"unknown stage":                      {store.StopCandidate{Stage: "review"}, ""},
+	} {
+		if got := Classify(c.in); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+		if c.want != "" && Stage(c.want) != c.in.Stage {
+			t.Errorf("%s: stage %q", name, Stage(c.want))
+		}
+	}
+}
+
+// The comment is a fixed template: the marker, the stop in plain words, what
+// the author can do and how to retry, nothing else (#1327).
+func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
+	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped} {
+		body, err := Body(stop)
+		if err != nil || !strings.HasPrefix(body, Marker+"\n") || len(body) > admissionfeedback.MaxBody {
+			t.Fatal(stop, err)
+		}
+		again, _ := Body(stop)
+		if again != body {
+			t.Fatal("not deterministic", stop)
+		}
+		for _, want := range []string{"at " + Stage(stop) + ".**", "Stop: `" + stop + "`.", "What you can do:", "remove the trigger label", DocsURL} {
+			if !strings.Contains(body, want) {
+				t.Fatal(stop, "missing", want)
+			}
+		}
+		if strings.Contains(body, "@") {
+			t.Fatal(stop, "mention")
+		}
+	}
+	if b, _ := Body(GenerationNoChange); !strings.Contains(b, "finished without proposing a change") || !strings.Contains(b, "acceptance criteria") {
+		t.Fatal("generation-no-change wording", b)
+	}
+	for _, bad := range []string{"", "worker-exit-10", "generation-no-change ", "<script>"} {
+		if _, err := Body(bad); err == nil {
+			t.Fatal("rendered", bad)
+		}
+	}
+}
+
+type fakeJournal struct {
+	candidates []store.StopCandidate
+	recorded   []store.StopFeedback
+	pending    []store.StopFeedback
+	live       bool
+	finished   map[string]int64
+	sweepError error
+	recordErr  error
+}
+
+func (j *fakeJournal) StopFeedbackCandidates(context.Context, string) ([]store.StopCandidate, error) {
+	return j.candidates, nil
+}
+func (j *fakeJournal) RecordStopFeedback(_ context.Context, f store.StopFeedback) (bool, error) {
+	if j.recordErr != nil {
+		return false, j.recordErr
+	}
+	j.recorded = append(j.recorded, f)
+	j.pending = append(j.pending, f)
+	return true, nil
+}
+func (j *fakeJournal) SweepStopFeedback(context.Context, string) (int64, error) {
+	return 0, j.sweepError
+}
+func (j *fakeJournal) BeginStopFeedback(context.Context, string) (store.StopFeedback, bool, error) {
+	if len(j.pending) == 0 {
+		return store.StopFeedback{}, false, nil
+	}
+	f := j.pending[0]
+	j.pending = j.pending[1:]
+	return f, true, nil
+}
+func (j *fakeJournal) StopFeedbackLive(context.Context, store.StopFeedback) (bool, error) {
+	return j.live, nil
+}
+func (j *fakeJournal) FinishStopFeedback(_ context.Context, _ store.StopFeedback, state string, id int64) error {
+	if j.finished == nil {
+		j.finished = map[string]int64{}
+	}
+	j.finished[state] = id
+	return nil
+}
+
+type fakeCommenter struct {
+	calls  int
+	id     int64
+	err    error
+	number int
+	body   string
+}
+
+func (c *fakeCommenter) Comment(ctx context.Context, fence admissionfeedback.Fence, number int, body string) (int64, error) {
+	if fence(ctx) != nil {
+		return 0, admissionfeedback.ErrNotSent
+	}
+	c.calls++
+	c.number, c.body = number, body
+	return c.id, c.err
+}
+
+func noChange() store.StopCandidate {
+	return store.StopCandidate{Repository: "o/r", IssueNumber: 87, WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, IntakeGeneration: 3,
+		Stage: store.StopStageGeneration, StopReason: "uncertain", ExitCode: code(candidate.NoChangeExitCode), StoppedAt: time.Unix(1_800_000_000, 0)}
+}
+
+func TestSenderRecordsTheStopThenPostsOnce(t *testing.T) {
+	on := func() bool { return true }
+	cases := map[string]struct {
+		live    bool
+		id      int64
+		err     error
+		outcome string
+		calls   int
+	}{
+		"sent":            {true, 99, nil, "sent", 1},
+		"forge failure":   {true, 0, admissionfeedback.ErrForge, "uncertain", 1},
+		"issue moved on":  {false, 0, nil, "superseded", 0},
+		"refused locally": {true, 0, admissionfeedback.ErrNotSent, "superseded", 1},
+	}
+	for name, c := range cases {
+		journal := &fakeJournal{candidates: []store.StopCandidate{noChange(), {Stage: store.StopStageGeneration, StopReason: "authority-revoked"}}, live: c.live}
+		writer := &fakeCommenter{id: c.id, err: c.err}
+		outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}.Step(context.Background())
+		if err != nil || outcome != c.outcome || writer.calls != c.calls || len(journal.finished) != 1 {
+			t.Fatal(name, outcome, err, writer.calls, journal.finished)
+		}
+		// Only the classifiable stop is recorded, with its name and stage.
+		if len(journal.recorded) != 1 || journal.recorded[0].Stop != GenerationNoChange || journal.recorded[0].Stage != store.StopStageGeneration ||
+			journal.recorded[0].IntakeGeneration != 3 || journal.recorded[0].Attempt != 1 {
+			t.Fatal(name, "recorded", journal.recorded)
+		}
+		if c.calls == 1 && (writer.number != 87 || !strings.HasPrefix(writer.body, Marker) || !strings.Contains(writer.body, "`generation-no-change`")) {
+			t.Fatal(name, "wrong comment", writer.body)
+		}
+	}
+	// Disabled, idle, a failed sweep or record: no forge call.
+	writer := &fakeCommenter{id: 1}
+	if outcome, err := (Sender{Journal: &fakeJournal{candidates: []store.StopCandidate{noChange()}, live: true}, Writer: writer, Repository: "o/r", Enabled: func() bool { return false }}).Step(context.Background()); err != nil || outcome != "disabled" {
+		t.Fatal(outcome, err)
+	}
+	if outcome, err := (Sender{Journal: &fakeJournal{}, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err != nil || outcome != "idle" {
+		t.Fatal(outcome, err)
+	}
+	if _, err := (Sender{Journal: &fakeJournal{candidates: []store.StopCandidate{noChange()}, live: true, sweepError: errors.New("x")}, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err == nil {
+		t.Fatal("sweep failure ignored")
+	}
+	if _, err := (Sender{Journal: &fakeJournal{candidates: []store.StopCandidate{noChange()}, live: true, recordErr: errors.New("x")}, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err == nil {
+		t.Fatal("record failure ignored")
+	}
+	if writer.calls != 0 {
+		t.Fatal("forge called without a current intent")
+	}
+	// A journal row whose stop no longer renders is never sent.
+	journal := &fakeJournal{pending: []store.StopFeedback{{Repository: "o/r", IssueNumber: 1, Stop: "retired-stop"}}, live: true}
+	if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err != nil || outcome != "superseded" || writer.calls != 0 {
+		t.Fatal(outcome, err)
+	}
+	if _, err := (Sender{}).Step(context.Background()); err == nil {
+		t.Fatal("incomplete sender accepted")
+	}
+}
+
+// The write fence re-reads the option: disabled after the step began, the
+// send stops before the forge call and is superseded.
+func TestSenderFenceRechecksTheOption(t *testing.T) {
+	calls := 0
+	enabled := func() bool { calls++; return calls == 1 }
+	journal := &fakeJournal{candidates: []store.StopCandidate{noChange()}, live: true}
+	writer := &fakeCommenter{id: 5}
+	outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: enabled}.Step(context.Background())
+	if err != nil || outcome != "superseded" || writer.calls != 0 || calls != 2 {
+		t.Fatal(outcome, err, writer.calls, calls)
+	}
+}

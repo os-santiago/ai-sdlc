@@ -20,7 +20,7 @@ var Loops = []string{
 	// provenance verifier
 	"provenance", "promotion-dispatch",
 	// release manager
-	"publication", "merged-source-dispatch", "merge", "external-review", "ci-failure-repair", "admission-feedback", "terminal", "production-dispatch", "promotion", "planned-release-dispatch",
+	"publication", "merged-source-dispatch", "merge", "external-review", "ci-failure-repair", "admission-feedback", "stop-feedback", "terminal", "production-dispatch", "promotion", "planned-release-dispatch",
 	// build controller
 	"build",
 	// deployer

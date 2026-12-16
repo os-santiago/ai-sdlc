@@ -105,7 +105,11 @@ feedback the decision appears only in the console (stage `admission`,
 diagnostic `needs-clarification`).
 
 If it stops, the row's label names the stage and diagnostic (for example
-`verify · refused-candidate-failed`). Blocked or quarantined work also appears
-in the "What is wrong now" box.
+`verify · refused-candidate-failed`, or `generate · generation-no-change` when
+the generator finished without proposing a change). Blocked or quarantined
+work also appears in the "What is wrong now" box. With admission feedback
+enabled, a lane that stops for good at generation or verification also gets
+one comment on the issue that names the stop and what to do
+([stop feedback](operations/admission-feedback.md#stop-feedback)).
 To retry, remove the label, wait about 30 seconds and add it again. Common
 stops and fixes are in the [detailed guide](try-it-detailed.md#when-it-stops).

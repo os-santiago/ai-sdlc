@@ -299,6 +299,7 @@ func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords
 			}
 			if admissionFeedback && component == "release-manager" {
 				statements = append(statements, admissionFeedbackSenderPrivileges...)
+				statements = append(statements, stopFeedbackSenderPrivileges...)
 			}
 			if build && component == "release-manager" {
 				statements = append(statements, `GRANT SELECT ON build_handoffs TO aisdlc_release_manager`, `GRANT INSERT(merge_id,command_id,payload_digest) ON build_handoffs TO aisdlc_release_manager`)
