@@ -208,6 +208,10 @@
             {
               "name": "application.properties",
               "bytes": 23
+            },
+            {
+              "name": "villain-extra.txt",
+              "bytes": 6
             }
           ]
         },
@@ -304,5 +308,6 @@
       "path": "ui-super-heroes/src/main/webui",
       "build": "ui-super-heroes/src/main/webui/package.json"
     }
-  ]
+  ],
+  "direction": "directed"
 }

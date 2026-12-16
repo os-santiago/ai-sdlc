@@ -473,8 +473,25 @@ work touches:
   `moreFiles` counts the module's other eligible files (deployment manifests,
   static assets). The listing replaces the v1 `tests` list, since the test
   files are in it.
-- **Siblings.** The first module the issue names, or that holds a file it
-  names, is the target. A later named module in the same parent directory
+- **Modules named.** A module-like name in the issue is a module directory,
+  or a bare name that is the last segment of exactly one module directory
+  (`api-client` for `packages/api-client`).
+- **Direction.** The issue's cues choose the target, the module to change.
+  The word before a module name, within its sentence and at most three words
+  back (skipping articles and `existing`/`current`), is a target cue (`to`,
+  `in`, `into`, `for`, `on`, `inside`, `within`) or a reference cue (`like`,
+  `following`, `follow`, `mirror`, `as`, `from`, `matching`, `per`, and
+  `similar to`, `according to`, `as in`). Cues count twice in the title. The
+  target is the one module whose target cues outnumber its reference cues
+  the most. Failing that, it is the one named module without a reference cue,
+  when every other module has a reference cue or only holds a selected file
+  (`Validate rest-heroes pictures the way Villain does`). Otherwise the
+  direction is unknown: `direction` is `undirected`, the modules keep their
+  order, the sibling files have reason `sibling`, and the prompt asks the
+  generator to decide from the issue instead of telling it to follow a
+  module. A pack with siblings carries `direction` (`directed` or
+  `undirected`), and `Valid` checks that the reasons agree with it.
+- **Siblings.** A later module in the same parent directory as the target
   whose name differs in exactly one word of letters (`rest-villains` for
   `rest-heroes`; at most 2) is a reference. Its files correspond to the
   target's when renaming that word, plural before singular, in lower, Title
@@ -488,23 +505,30 @@ work touches:
   one exists. The ranking is integer and deterministic: a word counts its
   issue frequency (at most 8) times its rarity among the reference module's
   file names (eight-fold) or contents (only words in at most half of them);
-  the module words and `test` count nothing; at most 256 issue words and
-  4 MiB of contents are read.
+  the module words, `test` and words under four letters count nothing; at
+  most 256 issue words are used, and contents are read in path order until
+  4 MiB are spent (a file over 512 KiB is skipped).
 - **Analogs** (`analogs`, at most 16): the corresponding pairs, those of the
   selected files first, then non-test pairs, in path order.
 - **Layout** (`layout`, at most 32): the repository's other modules (manifest
-  modules and directories with an eligible build file), the shallowest
-  first, with their build files.
+  modules and directories with an eligible build file) that hold at least
+  one eligible file, the shallowest first, with their build files.
 
 The files are fitted first, within the pack bound less the room the map
 needs (at most 8 KiB). The map then takes what is left: the module headers,
 each module's listing (the longest prefix that fits, the target first), the
 analog pairs, then the layout. Only eligible files are listed, sized or
 paired, so the map names nothing the generator could not read itself, and
-every directory it names holds an eligible file. The prompt describes the
-reasons, the listing, the analogs and the layout, and asks the generator to
-compare each analog pair and apply the reference's approach when the issue
-asks for the same change as in a sibling module.
+every root, listed directory and layout module holds an eligible file (a
+module the issue names, or that holds a selected file, is named even when its
+build file is out of scope, as in v1). A listing groups each directory's
+files together (by directory, then path). A pack that fails `Valid` degrades
+to the largest valid pack (without the layout and analog pairs, then without
+the module listings, then without the modules); one that stays invalid with
+its files alone is an error, which stops preparation, never a silent pack
+omission. The prompt describes the reasons, the listing, the analogs and the
+layout; only a `directed` pack's prompt asks the generator to compare each
+analog pair and apply the reference's approach to the target.
 
 A replay of #87's text over the fork's tree at the time of the runs
 (`031a013`, with the delivery manifest's publication scope) gives, before,
@@ -531,6 +555,21 @@ path.
 and the 16 KiB bound) stays valid, so an assignment prepared before an
 upgrade parses after it, and its prompt section keeps its exact bytes
 (`TestRepairContextPackWording`). The controller writes only v2 packs.
+
+The pack is not readable the other way. A controller and executor of an
+older revision refuse a v2 pack (unknown version, members and reasons under
+strict decoding), so they fail closed:
+
+- During a rolling upgrade, an assignment a new controller prepared but an
+  old executor Pod or worker reads is refused at `ParseAssignment`. The
+  attempt stops with an invalid assignment, as for any other assignment
+  change. No generation runs on a misread pack.
+- On a rollback, assignments prepared by the newer revision that are still
+  in flight are refused in the same way; new assignments prepared by the
+  rolled-back controller carry v1 packs and run normally.
+
+Upgrade the controller and the executor image together, and let in-flight
+generations finish or stop before rolling back.
 
 **Repair generations.** A repair child (review repair or external review
 repair) receives the previous candidate's tree, and its pack starts from what

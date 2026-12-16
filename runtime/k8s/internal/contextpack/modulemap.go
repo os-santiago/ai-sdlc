@@ -374,7 +374,7 @@ func (s *selector) analogFiles(sib sibling, issueWeights map[string]int) []strin
 	nameWords := make([][]string, n)
 	contentWords := make([][]string, n)
 	nameDF, contentDF := map[string]int{}, map[string]int{}
-	scanned := 0
+	scanned, exhausted := 0, false
 	for i, file := range candidates {
 		if s.ctx.Err() != nil {
 			return nil
@@ -385,8 +385,14 @@ func (s *selector) analogFiles(sib sibling, issueWeights map[string]int) []strin
 				nameDF[w]++
 			}
 		}
+		// Contents are read in path order until the budget is spent; a file
+		// larger than maxScanFileBytes is skipped.
 		data := s.files[file]
-		if len(data) > maxScanFileBytes || scanned+len(data) > maxAnalogScanBytes {
+		if exhausted || len(data) > maxScanFileBytes {
+			continue
+		}
+		if scanned+len(data) > maxAnalogScanBytes {
+			exhausted = true
 			continue
 		}
 		scanned += len(data)
@@ -522,8 +528,11 @@ func (s *selector) listing(module string) moduleListing {
 // dirsOf groups listed files by directory, in path order. It reports false
 // when they need more than MaxModuleDirs directories.
 func (s *selector) dirsOf(files []string) ([]Dir, bool) {
+	// By directory, then path: a directory's files are contiguous even when
+	// a sibling file sorts after its subdirectories (go.mod, internal/x.go,
+	// main.go), and directories come in the order Valid requires.
 	sorted := slices.Clone(files)
-	slices.Sort(sorted)
+	slices.SortFunc(sorted, func(a, b string) int { return cmp.Or(strings.Compare(path.Dir(a), path.Dir(b)), strings.Compare(a, b)) })
 	var dirs []Dir
 	for _, f := range sorted {
 		dir := path.Dir(f)
@@ -540,8 +549,10 @@ func (s *selector) dirsOf(files []string) ([]Dir, bool) {
 }
 
 // layout lists the repository's other modules: the manifest's Maven modules
-// and the directories with an eligible build file, not in exclude, the
-// shallowest first, then in path order, at most MaxLayout.
+// and the directories with an eligible build file, not in exclude and
+// holding at least one eligible file (so it names no module the publication
+// scope hides entirely), the shallowest first, then in path order, at most
+// MaxLayout.
 func (s *selector) layout(exclude []string) []LayoutModule {
 	set := map[string]bool{}
 	for _, m := range s.modules {
@@ -554,7 +565,7 @@ func (s *selector) layout(exclude []string) []LayoutModule {
 	}
 	var dirs []string
 	for d := range set {
-		if !slices.Contains(exclude, d) && (d == "." || workspacebundle.ValidPath(d)) {
+		if !slices.Contains(exclude, d) && (d == "." || workspacebundle.ValidPath(d)) && s.holdsEligible(d) {
 			dirs = append(dirs, d)
 		}
 	}
@@ -570,6 +581,15 @@ func (s *selector) layout(exclude []string) []LayoutModule {
 		out = append(out, LayoutModule{Path: d, Build: s.buildFile(d)})
 	}
 	return out
+}
+
+// holdsEligible reports whether a directory holds an eligible file.
+func (s *selector) holdsEligible(dir string) bool {
+	if dir == "." {
+		return len(s.paths) > 0
+	}
+	i, _ := slices.BinarySearch(s.paths, dir+"/")
+	return i < len(s.paths) && strings.HasPrefix(s.paths[i], dir+"/")
 }
 
 // analogList is the pairs the pack lists: first the pairs of picked files,
@@ -643,6 +663,28 @@ func (p Pack) validMap() bool {
 		}
 	}
 	if len(p.Analogs) > MaxAnalogs || len(p.Layout) > MaxLayout {
+		return false
+	}
+	// Reasons and pairs agree with the direction.
+	directed, undirected := false, false
+	for _, f := range p.Files {
+		directed = directed || f.Reason == ReasonAnalog || f.Reason == ReasonCounterpart
+		undirected = undirected || f.Reason == ReasonSibling
+	}
+	switch p.Direction {
+	case "":
+		if directed || undirected || len(p.Analogs) > 0 {
+			return false
+		}
+	case DirectionDirected:
+		if undirected {
+			return false
+		}
+	case DirectionUndirected:
+		if directed {
+			return false
+		}
+	default:
 		return false
 	}
 	pairs := map[Analog]bool{}

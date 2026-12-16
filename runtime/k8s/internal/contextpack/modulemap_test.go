@@ -61,9 +61,12 @@ func superHeroesBundle() workspacebundle.Bundle {
 		"rest-villains/src/main/resources/application.properties": "quarkus.http.port=8084\n",
 		"rest-villains/src/main/resources/openapi/openapi.yml":    "openapi: 3.0.3\npicture:\n  pattern: ^https?://\n",
 		"rest-villains/credentials.json":                          "{}\n",
-		"rest-villains/.env":                                      "PASSWORD=not-for-the-model\n",
-		villainTst + "VillainTests.java":                          "class VillainTests {}\n",
-		villainTst + "rest/VillainResourceTests.java":             "class VillainResourceTests {\n  void shouldCreateVillain() {}\n}\n",
+		// An eligible reference file whose renamed counterpart is binary.
+		"rest-villains/src/main/resources/villain-extra.txt": "notes\n",
+		"rest-heroes/src/main/resources/hero-extra.txt":      "\x00binary\n",
+		"rest-villains/.env":                                 "PASSWORD=not-for-the-model\n",
+		villainTst + "VillainTests.java":                     "class VillainTests {}\n",
+		villainTst + "rest/VillainResourceTests.java":        "class VillainResourceTests {\n  void shouldCreateVillain() {}\n}\n",
 		villainTst + "rest/VillainPictureValidationTests.java": "class VillainPictureValidationTests {\n  void rejectsJavascriptPicture() {}\n" +
 			"  void rejectsDataPicture() {}\n  void rejectsSchemeRelativePicture() {}\n  void acceptsHttpsPicture() {}\n}\n",
 		"rest-fights/pom.xml": "<project/>\n",
@@ -205,6 +208,7 @@ func TestNoAnalogsWithoutSiblings(t *testing.T) {
 		t.Fatal("analogs without siblings", paths(p), p.Analogs)
 	}
 	for _, c := range []struct{ a, b, from, to string }{
+		{"rest-hero2", "rest-villain", "", ""},
 		{"rest-villains", "rest-heroes", "villains", "heroes"},
 		{"svc/rest_fights", "svc/rest_heroes", "fights", "heroes"},
 		{"rest-heroes", "ui-super-heroes", "", ""},
@@ -400,7 +404,7 @@ func TestValidRejectsModuleMapsOutsideTheirBounds(t *testing.T) {
 			Modules: []Module{{Path: "a", Build: "a/pom.xml", Roots: []string{"a/src/main/java"}, Dirs: []Dir{{Path: "a/src/main/java", Files: []Entry{{Name: "A.java", Bytes: 3}, {Name: "B.java", Bytes: 1}}}}, MoreFiles: 2},
 				{Path: ".", Dirs: []Dir{{Path: ".", Files: []Entry{{Name: "pom.xml", Bytes: 1}}}}}},
 			Analogs: []Analog{{Target: "a/A.java", Reference: "b/B.java"}},
-			Layout:  []LayoutModule{{Path: "c", Build: "c/package.json"}}}
+			Layout:  []LayoutModule{{Path: "c", Build: "c/package.json"}}, Direction: DirectionDirected}
 	}
 	if p := good(); p.Valid() != nil {
 		t.Fatal("valid module map refused")
@@ -423,7 +427,8 @@ func TestValidRejectsModuleMapsOutsideTheirBounds(t *testing.T) {
 		"dir order": func(p *Pack) {
 			p.Modules[0].Dirs = append(p.Modules[0].Dirs, Dir{Path: "a/src", Files: []Entry{{Name: "X.java"}}})
 		},
-		"name separator":  func(p *Pack) { p.Modules[0].Dirs[0].Files[0].Name = "x/A.java" },
+		// Still sorted and a valid joined path: only the separator check refuses it.
+		"name separator":  func(p *Pack) { p.Modules[0].Dirs[0].Files[0].Name = "0/A.java" },
 		"name dot":        func(p *Pack) { p.Modules[0].Dirs[0].Files[0].Name = ".." },
 		"name empty":      func(p *Pack) { p.Modules[0].Dirs[0].Files[0].Name = "" },
 		"name git":        func(p *Pack) { p.Modules[1].Dirs[0].Files[0].Name = ".git" },

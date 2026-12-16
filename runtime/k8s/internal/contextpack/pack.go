@@ -86,8 +86,18 @@ const (
 	ReasonFeedback = "feedback" // its review items or review feedback name the file
 	ReasonChanged  = "changed"  // its parent candidate changed the file
 	// VersionMap packs only: sibling modules (rest-heroes and rest-villains).
-	ReasonAnalog      = "analog"      // a sibling module's file that shares the issue's words
-	ReasonCounterpart = "counterpart" // the sibling module's file at a selected file's corresponding path
+	// With DirectionDirected, the issue says which module follows which.
+	ReasonAnalog      = "analog"      // a reference module's file the target should follow
+	ReasonCounterpart = "counterpart" // the target module's file corresponding to a reference file
+	// With DirectionUndirected, the issue names sibling modules without
+	// saying which one is the model.
+	ReasonSibling = "sibling" // a sibling module's file corresponding to another's
+)
+
+// Directions of a pack with sibling modules (Pack.Direction).
+const (
+	DirectionDirected   = "directed"   // the first module is the target, its siblings the references
+	DirectionUndirected = "undirected" // the issue does not say which sibling is the model
 )
 
 // validReason reports a reason a pack may carry.
@@ -95,7 +105,7 @@ func validReason(version, reason string) bool {
 	switch reason {
 	case ReasonNamed, ReasonSymbol, ReasonTest, ReasonFeedback, ReasonChanged:
 		return true
-	case ReasonAnalog, ReasonCounterpart:
+	case ReasonAnalog, ReasonCounterpart, ReasonSibling:
 		return version == VersionMap
 	}
 	return false
@@ -111,6 +121,8 @@ type Pack struct {
 	Modules []Module       `json:"modules,omitempty"`
 	Analogs []Analog       `json:"analogs,omitempty"`
 	Layout  []LayoutModule `json:"layout,omitempty"`
+	// Direction is set when the selection found sibling modules.
+	Direction string `json:"direction,omitempty"`
 }
 
 // File is one repository file: whole when Truncated is false, otherwise its
@@ -165,7 +177,7 @@ func (p Pack) Valid() error {
 
 // validLegacy checks a VersionLegacy pack's modules: test files only.
 func (p Pack) validLegacy() bool {
-	if p.Analogs != nil || p.Layout != nil {
+	if p.Analogs != nil || p.Layout != nil || p.Direction != "" {
 		return false
 	}
 	modules := map[string]bool{}
@@ -218,14 +230,17 @@ func Build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m pr
 // names and the nearby tests of every selected file, within the same bounds.
 // An empty focus gives exactly Build's pack.
 func BuildFocused(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle.Bundle, m project.Manifest) (*Pack, error) {
-	p := build(ctx, issue, focus, bundle, m)
+	p, err := build(ctx, issue, focus, bundle, m)
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err != nil {
 		return nil, err
 	}
 	return p, nil
 }
 
-func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle.Bundle, m project.Manifest) *Pack {
+func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle.Bundle, m project.Manifest) (*Pack, error) {
 	s := newSelector(ctx, bundle, m)
 	text := issue.Title + "\n" + issue.Body + "\n" + strings.Join(issue.AcceptanceCriteria, "\n")
 	paths, idents, modules := names(text)
@@ -263,33 +278,41 @@ func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle
 	for _, file := range s.bySymbol(unmatched) {
 		add(file, ReasonSymbol)
 	}
-	// Sibling modules: the first module named or holding a selected file is
-	// the target; a later one whose name differs in one word is a reference
-	// (rest-villains for rest-heroes). The corresponding files of the
-	// selected files come next, then for each reference the files named
-	// after the module word (Hero.java and Villain.java) and the reference
-	// files that share the issue's words, each after its target counterpart.
-	early := s.moduleOrder(nil, picked, modules)
+	// Sibling modules. The issue's directional cues choose the target (orient:
+	// "add it to rest-heroes", "same approach as rest-villains"); a later
+	// module whose name differs from it in one word is a reference
+	// (rest-villains for rest-heroes). Without a clear direction the modules
+	// keep their order and their files are only "sibling". The corresponding
+	// files of the selected files come next, then for each reference the
+	// files named after the module word (Hero.java and Villain.java) and the
+	// reference files that share the issue's words, each after its target
+	// counterpart.
+	named := s.resolveModules(modules)
+	early, directed := orient(issue, s.moduleOrder(nil, picked, named), named)
 	sibs := s.siblings(early)
+	direction, counterpart, analog := DirectionDirected, ReasonCounterpart, ReasonAnalog
+	if !directed {
+		direction, counterpart, analog = DirectionUndirected, ReasonSibling, ReasonSibling
+	}
 	if len(sibs) > 0 {
 		for _, p := range slices.Clone(picked) {
 			for _, sib := range sibs {
 				if c, ok := sib.counterpart[p.path]; ok {
-					add(c, ReasonCounterpart)
+					add(c, counterpart)
 				}
 			}
 		}
 		issueWeights := weights(text)
 		for _, sib := range sibs {
 			if a, ok := s.namesakePair(sib); ok {
-				add(a.Target, ReasonCounterpart)
-				add(a.Reference, ReasonAnalog)
+				add(a.Target, counterpart)
+				add(a.Reference, analog)
 			}
 			for _, ref := range s.analogFiles(sib, issueWeights) {
 				if c, ok := sib.counterpart[ref]; ok {
-					add(c, ReasonCounterpart)
+					add(c, counterpart)
 				}
-				add(ref, ReasonAnalog)
+				add(ref, analog)
 			}
 		}
 	}
@@ -303,11 +326,11 @@ func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle
 		}
 	}
 
-	moduleOrder := s.moduleOrder(early, picked, modules)
+	moduleOrder := s.moduleOrder(early, picked, named)
 	if len(picked) == 0 && len(moduleOrder) == 0 {
-		return nil
+		return nil, nil
 	}
-	return s.fit(picked, moduleOrder, sibs)
+	return s.fit(picked, moduleOrder, sibs, direction)
 }
 
 type pick struct{ path, reason string }
@@ -645,8 +668,11 @@ func (s *selector) isModule(dir string) bool {
 // (path, build file, source roots), each module's listing (the longest
 // prefix of its listing candidates that fits, the target first), the analog
 // pairs, then the layout of the other modules.
-func (s *selector) fit(picked []pick, modules []string, sibs []sibling) *Pack {
+func (s *selector) fit(picked []pick, modules []string, sibs []sibling, direction string) (*Pack, error) {
 	pack := &Pack{Version: Version, Files: []File{}}
+	if len(sibs) > 0 {
+		pack.Direction = direction
+	}
 	size := func() int { raw, _ := json.Marshal(pack); return len(raw) }
 
 	listings := make([]moduleListing, len(modules))
@@ -743,10 +769,40 @@ func (s *selector) fit(picked []pick, modules []string, sibs []sibling) *Pack {
 		}
 		return true
 	})
-	if len(pack.Files)+len(pack.Modules) == 0 || pack.Valid() != nil {
-		return nil
+	if len(pack.Files)+len(pack.Modules) == 0 {
+		return nil, nil
 	}
-	return pack
+	return settle(pack)
+}
+
+// settle returns the pack when it is valid; otherwise the largest valid
+// pack it degrades to, dropping first the layout and the analog pairs, then
+// the module listings (keeping the module paths), then the modules. A pack
+// that stays invalid with its files alone is an error, never a silent "no
+// pack": the selection broke an invariant, and preparation stops on it.
+func settle(p *Pack) (*Pack, error) {
+	if p.Valid() == nil {
+		return p, nil
+	}
+	steps := []func(){
+		func() { p.Layout, p.Analogs = nil, nil },
+		func() {
+			for i := range p.Modules {
+				p.Modules[i] = Module{Path: p.Modules[i].Path}
+			}
+		},
+		func() { p.Modules = nil },
+	}
+	for _, step := range steps {
+		step()
+		if len(p.Files)+len(p.Modules) == 0 {
+			return nil, ErrInvalid
+		}
+		if p.Valid() == nil {
+			return p, nil
+		}
+	}
+	return nil, ErrInvalid
 }
 
 // excerpt is the whole file when it fits, else its leading complete lines
