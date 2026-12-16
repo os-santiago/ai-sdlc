@@ -37,7 +37,8 @@
     "delivered": 1,
     "alreadySatisfied": 0,
     "stopped": 0,
-    "inProgress": 1,
+    "inProgress": 0,
+    "incomplete": 1,
     "decided": 1,
     "rate": 0.5,
     "decidedRate": 1.0,
@@ -201,7 +202,13 @@
       "observed": "incomplete",
       "verdictSource": null,
       "stop": null,
-      "funnel": null,
+      "funnel": {
+        "state": "incomplete",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": null
+      },
       "sourcesAgree": null,
       "consoleIgnored": true,
       "scored": null,
@@ -354,10 +361,10 @@
         "last": "2026-12-01T08:46:30.762544Z",
         "decidedAt": "2026-12-01T08:45:23.143299Z",
         "funnel": {
-          "dispatched": "2026-12-01T08:12:37.59434Z",
+          "dispatched": "2026-12-01T08:16:12.602162Z",
           "reached": "delivered",
           "resolved": true,
-          "costMs": 1965548
+          "costMs": 1750541
         }
       },
       "work": {
@@ -385,7 +392,7 @@
         "state": "stopped",
         "class": "repair-stopped",
         "phase": "late",
-        "costMs": 1783021,
+        "costMs": 1568566,
         "source": "console"
       },
       "sourcesAgree": null,
@@ -423,11 +430,11 @@
         "last": "2026-12-01T08:42:17.154688Z",
         "decidedAt": "2026-12-01T08:42:17.154688Z",
         "funnel": {
-          "dispatched": "2026-12-01T08:12:34.132786Z",
+          "dispatched": "2026-12-01T08:16:08.588266Z",
           "reached": "reviewed",
           "class": "repair-stopped",
           "phase": "late",
-          "costMs": 1783021
+          "costMs": 1568566
         }
       },
       "work": {
@@ -457,7 +464,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:cff817f06d96797741fc9646f6ed496d66d4cfc7e8df2ad2aa70e4803c08c2fe",
+      "sha256": "sha256:d9920438e4855406f09f9da2277fe1efe7dc93f9a0019a46276c344475d0e021",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

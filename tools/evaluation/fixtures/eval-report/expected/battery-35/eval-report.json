@@ -38,6 +38,7 @@
     "alreadySatisfied": 0,
     "stopped": 0,
     "inProgress": 0,
+    "incomplete": 0,
     "decided": 6,
     "rate": 1.0,
     "decidedRate": 1.0,

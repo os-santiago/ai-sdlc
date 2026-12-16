@@ -37,7 +37,7 @@
 
 ## Delivery funnel
 
-Delivered or already satisfied: 1 of 2 triggered (50%; 50% of the 2 decided). Stops before generation: 0 of 1 (0%).
+Delivered (merged) or already satisfied: 1 of 2 triggered (50%; 50% of the 2 decided, 0 timed out or incomplete, 0 in progress). Stops before generation: 0 of 1 (0%).
 
 | Stop class | Phase | Count | Early | Late | Time cost |
 |---|---|---:|---:|---:|---:|

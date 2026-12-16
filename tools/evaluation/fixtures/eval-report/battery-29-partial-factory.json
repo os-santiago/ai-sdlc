@@ -596,11 +596,11 @@
         "attempt": 2
       },
       "funnel": {
-        "dispatched": "2026-11-25T14:33:58.665Z",
+        "dispatched": "2026-11-25T14:40:33.764Z",
         "reached": "admitted",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 1311335
+        "costMs": 916236
       }
     },
     {
@@ -692,11 +692,11 @@
         "attempt": 2
       },
       "funnel": {
-        "dispatched": "2026-11-25T13:59:18.231Z",
+        "dispatched": "2026-11-25T14:18:51.433Z",
         "reached": "admitted",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 2070769
+        "costMs": 897567
       }
     },
     {
@@ -787,11 +787,11 @@
         "attempt": 2
       },
       "funnel": {
-        "dispatched": "2026-11-25T13:46:59.719Z",
+        "dispatched": "2026-11-25T13:57:32.267Z",
         "reached": "admitted",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 736388
+        "costMs": 103840
       }
     },
     {
@@ -884,11 +884,11 @@
         "attempt": 2
       },
       "funnel": {
-        "dispatched": "2026-11-25T13:25:38.535Z",
+        "dispatched": "2026-11-25T13:32:04.744Z",
         "reached": "admitted",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 1275465
+        "costMs": 889256
       }
     },
     {
@@ -979,11 +979,11 @@
         "attempt": 2
       },
       "funnel": {
-        "dispatched": "2026-11-25T13:06:17.017Z",
+        "dispatched": "2026-11-25T13:13:44.877Z",
         "reached": "admitted",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 1152983
+        "costMs": 705123
       }
     },
     {
@@ -1477,7 +1477,7 @@
       "lateStops": 5,
       "earlyShare": 0,
       "earlyCostMs": 0,
-      "lateCostMs": 6546940,
+      "lateCostMs": 3512022,
       "stages": [
         {
           "stage": "admitted",
@@ -1576,9 +1576,9 @@
           "count": 5,
           "early": 0,
           "late": 5,
-          "costTotalMs": 6546940,
-          "costP50Ms": 1275465,
-          "costP90Ms": 2070769,
+          "costTotalMs": 3512022,
+          "costP50Ms": 889256,
+          "costP90Ms": 916236,
           "causes": [
             {
               "cause": "worker-exit-22",
@@ -1703,7 +1703,7 @@
         "lateStops": 5,
         "earlyShare": 0,
         "earlyCostMs": 0,
-        "lateCostMs": 6546940,
+        "lateCostMs": 3512022,
         "stages": [
           {
             "stage": "admitted",
@@ -1802,9 +1802,9 @@
             "count": 5,
             "early": 0,
             "late": 5,
-            "costTotalMs": 6546940,
-            "costP50Ms": 1275465,
-            "costP90Ms": 2070769,
+            "costTotalMs": 3512022,
+            "costP50Ms": 889256,
+            "costP90Ms": 916236,
             "causes": [
               {
                 "cause": "worker-exit-22",

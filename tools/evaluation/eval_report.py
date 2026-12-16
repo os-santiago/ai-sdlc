@@ -303,25 +303,36 @@ def factory_view(flow):
 
 def funnel_row(observed, verdict, battery, flow):
     """The row's delivery funnel view: its state and, for a stop, its class,
-    phase and time cost, from the console's class when the console's flow
-    decided this trial (more signals: the no-change diagnostic, the
-    verification decision, the claim), else from the battery's stop
-    (funnel.battery_class). None for a row neither delivered nor stopped."""
+    phase and time cost.
+
+    A stop takes the console's class when the console's flow decided this
+    trial (more signals: the no-change diagnostic, the verification
+    decision, the claim), else the battery's stop (funnel.battery_class),
+    else the console flow's station and cause through funnel.class_of, else
+    other (late, cost unknown): a stopped row is always a stop, never
+    undecided. Undecided rows are `incomplete` (timed out or interrupted)
+    or `in-progress`; an untriggered row has no view (None)."""
     if observed == 'delivered':
         return {'state': 'delivered', 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
+    if observed in ('in-progress', 'incomplete'):
+        return {'state': observed, 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
     if observed != 'stopped':
         return None
-    view = (flow or {}).get('funnel')
+    flow = flow or {}
+    view = flow.get('funnel')
     if (isinstance(view, dict) and view.get('class') in funnel.CLASS_NAMES and flow.get('outcome') == 'failed'
             and (verdict == 'console' or (battery and current(flow, battery)))):
         return {'state': 'stopped', 'class': view['class'], 'phase': view.get('phase'), 'costMs': number(view.get('costMs')),
                 'source': 'console'}
-    if battery:
+    if battery and battery.get('stage'):
         name, phase = funnel.battery_class(battery.get('stage'), battery.get('reason'))
         seconds = number(battery.get('seconds'))
         return {'state': 'stopped', 'class': name, 'phase': phase, 'costMs': None if seconds is None else seconds * 1000,
                 'source': 'battery'}
-    return None
+    if flow.get('station'):
+        name, phase = funnel.class_of(flow.get('category'), flow.get('station'), flow.get('cause') or 'unknown')
+        return {'state': 'stopped', 'class': name, 'phase': phase, 'costMs': None, 'source': 'console-station'}
+    return {'state': 'stopped', 'class': funnel.OTHER, 'phase': funnel.LATE, 'costMs': None, 'source': None}
 
 
 def work_view(split):
@@ -634,13 +645,9 @@ def denominator(inside, outside):
 
 def delivery_funnel(inside):
     """The delivery funnel over the evaluation's triggered issues: delivered,
-    stopped (by class) or still undecided (in progress or incomplete)."""
-    rows = []
-    for r in inside:
-        if r['observed'] == 'not-triggered':
-            continue
-        rows.append(r['funnel'] or {'state': 'in-progress'})
-    return funnel.summarize(rows)
+    stopped (by class), incomplete (timed out or interrupted) or in
+    progress."""
+    return funnel.summarize([r['funnel'] for r in inside if r['observed'] != 'not-triggered' and r['funnel']])
 
 
 def histogram(counter):
@@ -775,9 +782,10 @@ def markdown(report):
     lines += ['| %s | %d |' % (label, d[key]) for key, label in labels]
     f = report['funnel']
     lines += ['', '## Delivery funnel', '',
-              'Delivered or already satisfied: %d of %d triggered (%s; %s of the %d decided). Stops before generation: %d of %d (%s).' % (
+              'Delivered (merged) or already satisfied: %d of %d triggered (%s; %s of the %d decided, %d timed out or incomplete, '
+              '%d in progress). Stops before generation: %d of %d (%s).' % (
                   f['delivered'] + f['alreadySatisfied'], f['dispatched'], share(f['rate']), share(f['decidedRate']), f['decided'],
-                  f['earlyStops'], f['earlyStops'] + f['lateStops'], share(f['earlyShare'])), '']
+                  f['incomplete'], f['inProgress'], f['earlyStops'], f['earlyStops'] + f['lateStops'], share(f['earlyShare'])), '']
     stopped = [s for s in f['stops'] if s['count']]
     lines += (['| Stop class | Phase | Count | Early | Late | Time cost |', '|---|---|---:|---:|---:|---:|']
               + ['| %s%s | %s | %d | %d | %d | %s |' % (s['class'], ' (resolved)' if s['resolved'] else '', s['phase'], s['count'],

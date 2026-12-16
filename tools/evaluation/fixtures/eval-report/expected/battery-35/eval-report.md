@@ -37,7 +37,7 @@
 
 ## Delivery funnel
 
-Delivered or already satisfied: 6 of 6 triggered (100%; 100% of the 6 decided). Stops before generation: 0 of 0 (-).
+Delivered (merged) or already satisfied: 6 of 6 triggered (100%; 100% of the 6 decided, 0 timed out or incomplete, 0 in progress). Stops before generation: 0 of 0 (-).
 
 No stops.
 

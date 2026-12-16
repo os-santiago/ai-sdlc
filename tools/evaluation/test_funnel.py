@@ -39,6 +39,9 @@ class BatteryClasses(unittest.TestCase):
     def test_battery_stops(self):
         cases = [
             (('admission', 'rejected'), ('admission-refused', 'early')),
+            (('admission', 'already-satisfied'), ('admission-refused', 'early')),
+            (('review', 'already-satisfied'), ('review-rejected', 'late')),
+            (('publication', 'already-satisfied'), ('publication-refused', 'late')),
             (('admission', 'needs-clarification'), ('admission-refused', 'early')),
             (('execution', 'uncertain'), ('generation-stopped', 'late')),
             (('execution', 'generation-no-change'), ('generation-no-change', 'late')),
@@ -66,11 +69,12 @@ class Summary(unittest.TestCase):
             {'state': 'stopped', 'class': 'review-rejected', 'phase': 'late', 'costMs': None},
             {'state': 'stopped', 'class': 'no-such-class', 'phase': 'late', 'costMs': 4000},
             {'state': 'in-progress'},
+            {'state': 'incomplete'},
         ]
         f = funnel.summarize(rows)
-        self.assertEqual((f['dispatched'], f['delivered'], f['alreadySatisfied'], f['stopped'], f['inProgress'], f['decided']),
-                         (7, 1, 1, 4, 1, 6))
-        self.assertEqual((f['rate'], f['decidedRate'], f['earlyStops'], f['lateStops'], f['earlyShare']), (0.2857, 0.3333, 1, 3, 0.25))
+        self.assertEqual((f['dispatched'], f['delivered'], f['alreadySatisfied'], f['stopped'], f['inProgress'], f['incomplete'], f['decided']),
+                         (8, 1, 1, 4, 1, 1, 6))
+        self.assertEqual((f['rate'], f['decidedRate'], f['earlyStops'], f['lateStops'], f['earlyShare']), (0.25, 0.3333, 1, 3, 0.25))
         self.assertEqual((f['earlyCostMs'], f['lateCostMs']), (2000, 7000))
         self.assertEqual([s['class'] for s in f['stops']], list(funnel.CLASS_NAMES))
         stops = {s['class']: s for s in f['stops']}
@@ -105,8 +109,24 @@ class ReportRows(unittest.TestCase):
         self.assertEqual(eval_report.funnel_row('stopped', 'console', None, self.flow('2026-12-01T09:00:00Z', 'admission-refused'))['class'],
                          'admission-refused')
         self.assertEqual(eval_report.funnel_row('delivered', 'battery', self.battery(), None)['state'], 'delivered')
-        self.assertIsNone(eval_report.funnel_row('in-progress', 'battery', self.battery(), None))
-        self.assertIsNone(eval_report.funnel_row('stopped', 'console', None, {'outcome': 'failed', 'funnel': None}))
+        self.assertEqual(eval_report.funnel_row('in-progress', 'battery', self.battery(), None)['state'], 'in-progress')
+        self.assertEqual(eval_report.funnel_row('incomplete', None, self.battery(), None)['state'], 'incomplete')
+        self.assertIsNone(eval_report.funnel_row('not-triggered', None, None, None))
+
+    def test_a_stopped_row_is_always_a_stop(self):
+        # A console document without funnel views (an older console): the
+        # flow's station and cause map through class_of.
+        row = eval_report.funnel_row('stopped', 'console', None, {'outcome': 'failed', 'category': 'review-refused', 'station': 'review',
+                                                                  'cause': 'criterion-conflict', 'funnel': None})
+        self.assertEqual((row['state'], row['class'], row['phase'], row['source']), ('stopped', 'criterion-conflict', 'late', 'console-station'))
+        # Nothing names the stop: other, late, cost unknown.
+        row = eval_report.funnel_row('stopped', 'console', None, {'outcome': 'failed', 'funnel': None})
+        self.assertEqual(row, {'state': 'stopped', 'class': 'other', 'phase': 'late', 'costMs': None, 'source': None})
+        row = eval_report.funnel_row('stopped', 'battery', self.battery(stage=None), None)
+        self.assertEqual((row['class'], row['phase']), ('other', 'late'))
+        # Counted as a stop, so the decided rate is not inflated.
+        f = funnel.summarize([{'state': 'delivered'}, row, {'state': 'incomplete'}])
+        self.assertEqual((f['decided'], f['stopped'], f['incomplete'], f['inProgress'], f['decidedRate']), (2, 1, 1, 0, 0.5))
 
 
 if __name__ == '__main__':

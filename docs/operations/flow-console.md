@@ -565,7 +565,11 @@ column.
 
 - **Dispatched.** Every flow of the window (a flow without a repository
   counts only in the total). Its dispatch time is the first event of its
-  current cycle: a reopened issue starts a new cycle after its delivery.
+  current dispatch: after the newest merge before the deciding event (a
+  reopened issue), or at the newest admission decision with the intake
+  events right before it (a revision dispatched again after an earlier
+  attempt stopped), whichever is newer. An earlier attempt's start, stages
+  and cost never count for the new dispatch.
   `/api/funnel` selects flows by dispatch time, `from` inclusive and `to`
   exclusive.
 - **Stages.** `admitted` (an admission decision or planning completed),
@@ -573,7 +577,8 @@ column.
   stays 0 until probes exist, #1337), `generated` (an execution candidate
   completed), `verified`, `reviewed` and `merged` (that stage's verdict
   completed) and `delivered` (the factory outcome delivered, which is the
-  merge today, so `merged` and `delivered` are equal). Every stage except
+  merge today, so `merged` and `delivered` are equal; the console labels it
+  *Delivered (merged)* until the outer loop feeds real delivery). Every stage except
   `probed` also counts as reached once a later stage is. `flows[].funnel.reached`
   is the furthest stage.
 - **Stop classes.** A failed flow falls in exactly one class. The class comes
@@ -582,10 +587,10 @@ column.
 
   | Class | Mapping | Phase |
   |---|---|---|
-  | `already-satisfied` (resolved) | cause `already-satisfied` (the verification decision of issue #1100; a criteria probe's stop with that cause), or a `generation-no-change` stop whose `noChange` attribute is `baseline-tests-pass` (#1331) | either |
+  | `already-satisfied` (resolved) | cause `already-satisfied` at a station of `satisfiedStations` (today only verification: the decision of issue #1100; the same string at review, admission, publication, repair or generation is no signal; a criteria probe, #1337, joins by adding its station to the table), or a generation `generation-no-change` stop whose `noChange` attribute is `baseline-tests-pass` (#1331: a journaled test pipeline run passed on the unchanged tree at the source revision, with a complete trace and no write; a platform measurement, never a model's claim) | either |
   | `admission-refused` | station intake or admission (admission and planning stops; readiness and scope refusals made there) | early |
   | `probe-refused` | station `probe` (reserved for #1337) | early |
-  | `not-started` | a generation stop with no generation started in the cycle (for example a queued execution that expired unclaimed) | early |
+  | `not-started` | a generation stop with no generation started in the cycle (for example a queued execution that expired unclaimed): see *Early and late* | early |
   | `generation-no-change` | cause `generation-no-change`, any other or no diagnostic (kept as the cause's `detail`) | late |
   | `generation-stopped` | any other generation stop, `repair-no-change` included | late |
   | `verification-refused` | station verification, refused or stopped | late |
@@ -599,9 +604,15 @@ column.
 
 - **Early and late.** A stop is early when its station comes before
   generation (intake, admission, probe), or when it stopped generation before
-  any execution of its cycle was claimed. Stations after generation act on a
-  generated candidate, so their stops are late even when the window no
-  longer holds the execution. Already-satisfied counts as resolved, not as a
+  generation started. Generation counts as started when an execution of the
+  cycle was claimed, progressed or completed; when the deciding stop's own
+  event shows it ran (model calls above zero, an exit code, a
+  `worker-exit-*` diagnostic, a capture refusal, a no-change stop or a
+  candidate), even if its claim fell out of the window; and whenever the
+  cycle's first retained event is not intake, admission or planning (the
+  cycle began before the window, so early is never inferred). Stations after
+  generation act on a generated candidate, so their stops are late even when
+  the window no longer holds the execution. Already-satisfied counts as resolved, not as a
   refusal, and only on these explicit signals.
 - **Time cost.** The wall time from dispatch to the event that decided the
   flow (`flows[].funnel.costMs`). Each class reports its total and its

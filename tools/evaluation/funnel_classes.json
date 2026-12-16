@@ -18,6 +18,9 @@
   "satisfiedCauses": [
     "already-satisfied"
   ],
+  "satisfiedStations": [
+    "verification"
+  ],
   "satisfiedNoChange": [
     "baseline-tests-pass"
   ],
@@ -127,7 +130,7 @@
       "cause": "already-satisfied",
       "noChange": "",
       "generationStarted": false,
-      "class": "already-satisfied",
+      "class": "probe-refused",
       "phase": "early"
     },
     {
@@ -272,6 +275,60 @@
       "noChange": "",
       "generationStarted": true,
       "class": "other",
+      "phase": "late"
+    },
+    {
+      "category": "review-refused",
+      "station": "review",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "review-rejected",
+      "phase": "late"
+    },
+    {
+      "category": "admission-refused",
+      "station": "admission",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "admission-refused",
+      "phase": "early"
+    },
+    {
+      "category": "publication-refused",
+      "station": "publication",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "publication-refused",
+      "phase": "late"
+    },
+    {
+      "category": "repair-stopped",
+      "station": "repair",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "repair-stopped",
+      "phase": "late"
+    },
+    {
+      "category": "generation-stopped",
+      "station": "generation",
+      "cause": "already-satisfied",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "generation-stopped",
+      "phase": "late"
+    },
+    {
+      "category": "merge-refused",
+      "station": "merge",
+      "cause": "generation-no-change",
+      "noChange": "baseline-tests-pass",
+      "generationStarted": true,
+      "class": "merge-refused",
       "phase": "late"
     }
   ]

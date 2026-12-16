@@ -37,12 +37,12 @@
 
 ## Delivery funnel
 
-Delivered or already satisfied: 1 of 4 triggered (25%; 25% of the 4 decided). Stops before generation: 0 of 3 (0%).
+Delivered (merged) or already satisfied: 1 of 4 triggered (25%; 25% of the 4 decided, 0 timed out or incomplete, 0 in progress). Stops before generation: 0 of 3 (0%).
 
 | Stop class | Phase | Count | Early | Late | Time cost |
 |---|---|---:|---:|---:|---:|
 | verification-refused | late | 1 | 0 | 1 | 8m 03s |
-| repair-stopped | late | 1 | 0 | 1 | 29m 43s |
+| repair-stopped | late | 1 | 0 | 1 | 26m 09s |
 | publication-refused | late | 1 | 0 | 1 | 10m 40s |
 
 ## Issues
@@ -75,7 +75,7 @@ Delivered or already satisfied: 1 of 4 triggered (25%; 25% of the 4 decided). St
 | Kind | Name | sha256 |
 |---|---|---|
 | battery | quarkus-schema3-battery.json | `sha256:ef1309fdb39a990b7f7775e46d073ac61cf3adc7f481b6fd41525e06f5260c10` |
-| factory | quarkus-live-factory.json | `sha256:cff817f06d96797741fc9646f6ed496d66d4cfc7e8df2ad2aa70e4803c08c2fe` |
+| factory | quarkus-live-factory.json | `sha256:d9920438e4855406f09f9da2277fe1efe7dc93f9a0019a46276c344475d0e021` |
 | work | quarkus-live-work.json | `sha256:529c41749ad3254afaa71f6f4dd7cc28fadb58aaf9065156ae4176e2be194444` |
 
 Not joinable on repository#issue: 0 factory flows, 0 work lanes, 0 measured executions.

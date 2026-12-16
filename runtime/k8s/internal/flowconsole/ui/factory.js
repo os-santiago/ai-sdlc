@@ -218,19 +218,30 @@
 
   // The repository the funnel shows ('' for every repository).
   let funnelRepository = '';
+  // The repository list the <select> was built from: it is rebuilt only
+  // when the list changes, so a refresh keeps its focus and selection.
+  let funnelRepos = null;
   function renderFunnel(d) {
     const funnels = d.funnel;
     const select = $('fx-dfn-repo');
     const repos = ((funnels && funnels.repositories) || []).map((r) => r.repository);
     $('fx-dfn-repo-label').hidden = repos.length < 2;
     if (repos.indexOf(funnelRepository) < 0) funnelRepository = '';
-    select.textContent = '';
-    const all = el('option', null, t('fx.dfn.all'), select);
-    all.value = '';
-    for (const r of repos) el('option', null, r, select).value = r;
-    select.value = funnelRepository;
+    const key = repos.join('\n');
+    if (key !== funnelRepos) {
+      const focused = document.activeElement === select;
+      funnelRepos = key;
+      select.textContent = '';
+      el('option', null, t('fx.dfn.all'), select).value = '';
+      for (const r of repos) el('option', null, r, select).value = r;
+      if (focused) select.focus({ preventScroll: true });
+    }
+    // The "all" option follows the page's language without a rebuild.
+    if (select.options.length) select.options[0].textContent = t('fx.dfn.all');
+    if (select.value !== funnelRepository) select.value = funnelRepository;
     const f = funnelRepository ? funnelFor(funnels, funnelRepository) : (funnels && funnels.total);
     $('fx-dfn-headline').textContent = funnelHeadline(f, t);
+    $('fx-dfn-headline').title = t('fx.dfn.headline.help');
     const stages = $('fx-dfn-stages');
     stages.textContent = '';
     const total = (f && f.dispatched) || 0;

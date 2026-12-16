@@ -2,10 +2,13 @@ package flowconsole
 
 import (
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 )
 
 // The delivery funnel (issue #1341): where dispatched issues stop, how much
@@ -42,8 +45,11 @@ var FunnelStages = []string{FunnelAdmitted, FunnelProbed, FunnelGenerated, Funne
 
 // Stop phases. A stop is early when its station comes before generation
 // (intake, admission, probe) or when it stopped the generation station
-// before any generation of the flow's cycle started (not-started);
-// otherwise late. A class whose phase is "either" takes the
+// before any generation of the flow's cycle started (not-started): no
+// execution was claimed in a cycle that opened in the window (intake,
+// admission or planning first), and the stop's own event shows no model
+// call, exit code, worker exit, capture refusal or candidate. Otherwise
+// late. A class whose phase is "either" takes the
 // phase of each stop.
 const (
 	PhaseEarly  = "early"
@@ -107,16 +113,24 @@ var funnelAfterGeneration = []string{"verification", "repair", "review", "public
 
 // Explicit already-satisfied signals. A stop is resolved only when the
 // platform recorded one:
-//   - FunnelSatisfiedCauses: a stop whose cause names it, today the
-//     verification decision already-satisfied (issue #1100; the candidate
-//     only added tests that already pass on the base code), and a future
-//     criteria probe's stop with that cause (issue #1337);
+//   - FunnelSatisfiedCauses at FunnelSatisfiedStations: a stop whose cause
+//     names it at a station that decides it, today only the verification
+//     decision already-satisfied (issue #1100; the candidate only added
+//     tests that already pass on the base code). The same string at any
+//     other station (review, admission, publication, repair) is no signal.
+//     A criteria probe (issue #1337) joins by adding its station to the
+//     table, without a schema change;
 //   - FunnelSatisfiedNoChange: a generation-no-change stop whose no-change
 //     diagnostic (event attribute noChange, issue #1331) is one of these
-//     causes: the baseline tests pass at the source revision.
+//     causes.
 var (
 	FunnelSatisfiedCauses   = []string{"already-satisfied"}
-	FunnelSatisfiedNoChange = []string{"baseline-tests-pass"}
+	FunnelSatisfiedStations = []string{"verification"}
+	// FunnelSatisfiedNoChange must remain a platform measurement, never a
+	// model's claim: nochange.BaselineTestsPass holds only when a journaled
+	// test pipeline run passed on the unchanged tree at the generation's
+	// source revision, with a complete trace and no write attempt.
+	FunnelSatisfiedNoChange = []string{nochange.BaselineTestsPass}
 )
 
 // AttributeNoChange is the no-change diagnostic's cause on a
@@ -143,8 +157,8 @@ func funnelClassOf(category, station, cause, noChange string, generationStarted 
 		return StopQuarantined, phase
 	case category == CategoryUnclassified:
 		return StopOther, phase
-	case contains(FunnelSatisfiedCauses, cause),
-		cause == candidate.GenerationNoChangeStage && contains(FunnelSatisfiedNoChange, noChange):
+	case contains(FunnelSatisfiedCauses, cause) && contains(FunnelSatisfiedStations, station),
+		station == "generation" && cause == candidate.GenerationNoChangeStage && contains(FunnelSatisfiedNoChange, noChange):
 		return StopAlreadySatisfied, phase
 	}
 	switch station {
@@ -207,18 +221,30 @@ type FactoryFlowFunnel struct {
 	CostMs     *int64    `json:"costMs,omitempty"`
 }
 
-// funnelCycle is the flow's current cycle up to the event that decided it:
-// the lane's events after the newest merge completed before that event (a
-// reopened issue starts a new cycle), without admission labels or outer-loop
-// events.
+// funnelCycle is the flow's current dispatch up to the event that decided
+// it, without admission labels or outer-loop events. It starts after the
+// newest merge completed before that event (a reopened issue), or at the
+// newest admission decision (a revision dispatched again, for example after
+// an earlier attempt stopped), together with the intake events right
+// before it; whichever is newer. An earlier attempt's start, stages and
+// cost never count for the new dispatch.
 func funnelCycle(f FactoryFlow, lane []flowevent.Event) []flowevent.Event {
 	from := 0
 	for i, e := range lane {
 		if e.Time.After(f.Decided.Time) {
 			break
 		}
-		if e.ID != f.Decided.ID && verdictCompleted(e, "merge") {
+		switch {
+		case e.ID != f.Decided.ID && verdictCompleted(e, "merge"):
 			from = i + 1
+		case e.Stage == "admission" && e.Step == "decision":
+			start := i
+			for start > from && lane[start-1].Stage == "intake" {
+				start--
+			}
+			if start > from {
+				from = start
+			}
 		}
 	}
 	var out []flowevent.Event
@@ -232,6 +258,30 @@ func funnelCycle(f FactoryFlow, lane []flowevent.Event) []flowevent.Event {
 		out = append(out, e)
 	}
 	return out
+}
+
+// startedBy reports a deciding stop whose own event shows that generation
+// ran, even when its claim fell out of the retained window: model calls,
+// an exit code, a worker exit diagnostic, a capture refusal or a candidate.
+func startedBy(e *flowevent.Event) bool {
+	if e == nil || e.Stage != "execution" {
+		return false
+	}
+	if n, err := strconv.Atoi(e.Attributes["modelCalls"]); err == nil && n > 0 {
+		return true
+	}
+	if _, ok := candidate.CaptureRefusalOf(e.Attributes["reason"]); ok {
+		return true
+	}
+	return e.Attributes["exitCode"] != "" || strings.HasPrefix(e.Diagnostic, "worker-exit-") || e.Step == "candidate" ||
+		e.Diagnostic == candidate.GenerationNoChangeStage || e.Diagnostic == "repair-no-change"
+}
+
+// dispatchStart reports an event that can open a dispatch: intake,
+// admission or planning. A cycle whose first retained event is anything
+// else began before the window, so it is never inferred early.
+func dispatchStart(e flowevent.Event) bool {
+	return e.Stage == "intake" || e.Stage == "admission" || e.Stage == "planning"
 }
 
 // generationStart reports an event that shows generation started: an
@@ -249,7 +299,9 @@ func flowFunnel(f FactoryFlow, lane []flowevent.Event) FactoryFlowFunnel {
 		out.Dispatched = cycle[0].Time
 	}
 	reached := map[string]bool{}
-	started, past := false, false
+	// A cycle whose first retained event is not intake, admission or
+	// planning started before the window: generation may have run.
+	started, past := len(cycle) > 0 && !dispatchStart(cycle[0]), false
 	var decided *flowevent.Event
 	for i := range cycle {
 		e := &cycle[i]
@@ -308,11 +360,11 @@ func flowFunnel(f FactoryFlow, lane []flowevent.Event) FactoryFlowFunnel {
 	}
 	noChange := ""
 	if decided != nil && f.Cause == candidate.GenerationNoChangeStage {
-		if v := decided.Attributes[AttributeNoChange]; flowevent.IsName(v) {
+		if v := decided.Attributes[AttributeNoChange]; nochange.KnownCause(v) {
 			noChange = v
 		}
 	}
-	out.Class, out.Phase = funnelClassOf(f.Category, f.Station, f.Cause, noChange, started)
+	out.Class, out.Phase = funnelClassOf(f.Category, f.Station, f.Cause, noChange, started || startedBy(decided))
 	out.Resolved = out.Class == StopAlreadySatisfied
 	out.Detail = noChange
 	return out

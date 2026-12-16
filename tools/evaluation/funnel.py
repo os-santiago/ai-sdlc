@@ -28,6 +28,7 @@ TABLE = json.loads(TABLE_PATH.read_text(encoding='utf-8'))
 STAGES = tuple(TABLE['stages'])
 EARLY_STATIONS = frozenset(TABLE['earlyStations'])
 SATISFIED_CAUSES = frozenset(TABLE['satisfiedCauses'])
+SATISFIED_STATIONS = frozenset(TABLE['satisfiedStations'])
 SATISFIED_NO_CHANGE = frozenset(TABLE['satisfiedNoChange'])
 CLASSES = tuple(TABLE['classes'])
 CLASS_NAMES = tuple(c['class'] for c in CLASSES)
@@ -54,7 +55,10 @@ def class_of(category, station, cause, no_change='', generation_started=True):
         return 'quarantined', phase
     if category == 'unclassified':
         return OTHER, phase
-    if cause in SATISFIED_CAUSES or (cause == GENERATION_NO_CHANGE and no_change in SATISFIED_NO_CHANGE):
+    # already-satisfied counts only where the platform decides it
+    # (verification); the no-change path needs the platform-measured cause.
+    if ((cause in SATISFIED_CAUSES and station in SATISFIED_STATIONS)
+            or (station == 'generation' and cause == GENERATION_NO_CHANGE and no_change in SATISFIED_NO_CHANGE)):
         return ALREADY_SATISFIED, phase
     if station in ('intake', 'admission'):
         return 'admission-refused', phase
@@ -88,15 +92,17 @@ def battery_class(stage, reason):
 def summarize(rows):
     """The funnel over classed rows.
 
-    Each row is a dict with `state` (`delivered`, `stopped` or `in-progress`),
-    and for a stop `class`, `phase` and `costMs` (or None). The fields are
-    the console's FactoryFunnel subset: counts, the headline rate
-    (delivered + already-satisfied) / dispatched, the rate over decided
-    flows, early against late stops (resolved stops excepted) and every
-    class with its count, early, late and total cost, in table order."""
+    Each row is a dict with `state` (`delivered`, `stopped`, `incomplete`
+    or `in-progress`), and for a stop `class`, `phase` and `costMs` (or
+    None). The fields are the console's FactoryFunnel subset: counts, the
+    headline rate (delivered + already-satisfied) / dispatched, the rate
+    over decided flows, early against late stops (resolved stops excepted)
+    and every class with its count, early, late and total cost, in table
+    order. `incomplete` (timed out or interrupted, battery only) is counted
+    apart from `inProgress`; neither is decided."""
     stops = {name: {'class': c['class'], 'phase': c['phase'], 'resolved': c['resolved'], 'count': 0, 'early': 0,
                     'late': 0, 'costTotalMs': 0} for name, c in zip(CLASS_NAMES, CLASSES)}
-    out = {'dispatched': 0, 'delivered': 0, 'alreadySatisfied': 0, 'stopped': 0, 'inProgress': 0, 'decided': 0,
+    out = {'dispatched': 0, 'delivered': 0, 'alreadySatisfied': 0, 'stopped': 0, 'inProgress': 0, 'incomplete': 0, 'decided': 0,
            'rate': None, 'decidedRate': None, 'earlyStops': 0, 'lateStops': 0, 'earlyShare': None,
            'earlyCostMs': 0, 'lateCostMs': 0}
     for row in rows:
@@ -104,6 +110,9 @@ def summarize(rows):
         state = row.get('state')
         if state == 'delivered':
             out['delivered'] += 1
+            continue
+        if state == 'incomplete':
+            out['incomplete'] += 1
             continue
         if state != 'stopped':
             out['inProgress'] += 1
@@ -121,7 +130,7 @@ def summarize(rows):
         out['stopped'] += 1
         out['earlyStops' if early else 'lateStops'] += 1
         out['earlyCostMs' if early else 'lateCostMs'] += cost
-    out['decided'] = out['dispatched'] - out['inProgress']
+    out['decided'] = out['dispatched'] - out['inProgress'] - out['incomplete']
     resolved = out['delivered'] + out['alreadySatisfied']
     out['rate'] = ratio(resolved, out['dispatched'])
     out['decidedRate'] = ratio(resolved, out['decided'])

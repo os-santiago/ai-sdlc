@@ -134,10 +134,10 @@
         "total": 7
       },
       "funnel": {
-        "dispatched": "2026-12-01T08:12:37.59434Z",
+        "dispatched": "2026-12-01T08:16:12.602162Z",
         "reached": "delivered",
         "resolved": true,
-        "costMs": 1965548
+        "costMs": 1750541
       }
     },
     {
@@ -250,11 +250,11 @@
         "repair": "external-review"
       },
       "funnel": {
-        "dispatched": "2026-12-01T08:12:34.132786Z",
+        "dispatched": "2026-12-01T08:16:08.588266Z",
         "reached": "reviewed",
         "class": "repair-stopped",
         "phase": "late",
-        "costMs": 1783021
+        "costMs": 1568566
       }
     },
     {
@@ -631,7 +631,7 @@
       "lateStops": 2,
       "earlyShare": 0,
       "earlyCostMs": 0,
-      "lateCostMs": 2265623,
+      "lateCostMs": 2051168,
       "stages": [
         {
           "stage": "admitted",
@@ -759,9 +759,9 @@
           "count": 1,
           "early": 0,
           "late": 1,
-          "costTotalMs": 1783021,
-          "costP50Ms": 1783021,
-          "costP90Ms": 1783021,
+          "costTotalMs": 1568566,
+          "costP50Ms": 1568566,
+          "costP90Ms": 1568566,
           "causes": [
             {
               "cause": "terminal-rejection",
@@ -858,7 +858,7 @@
         "lateStops": 2,
         "earlyShare": 0,
         "earlyCostMs": 0,
-        "lateCostMs": 2265623,
+        "lateCostMs": 2051168,
         "stages": [
           {
             "stage": "admitted",
@@ -986,9 +986,9 @@
             "count": 1,
             "early": 0,
             "late": 1,
-            "costTotalMs": 1783021,
-            "costP50Ms": 1783021,
-            "costP90Ms": 1783021,
+            "costTotalMs": 1568566,
+            "costP50Ms": 1568566,
+            "costP90Ms": 1568566,
             "causes": [
               {
                 "cause": "terminal-rejection",

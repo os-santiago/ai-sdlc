@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -29,6 +30,7 @@ func TestFunnelClassTableParity(t *testing.T) {
 		Stages            []string      `json:"stages"`
 		EarlyStations     []string      `json:"earlyStations"`
 		SatisfiedCauses   []string      `json:"satisfiedCauses"`
+		SatisfiedStations []string      `json:"satisfiedStations"`
 		SatisfiedNoChange []string      `json:"satisfiedNoChange"`
 		Classes           []FunnelClass `json:"classes"`
 		Examples          []struct {
@@ -44,6 +46,7 @@ func TestFunnelClassTableParity(t *testing.T) {
 		"stages":            {table.Stages, FunnelStages},
 		"earlyStations":     {table.EarlyStations, FunnelEarlyStations},
 		"satisfiedCauses":   {table.SatisfiedCauses, FunnelSatisfiedCauses},
+		"satisfiedStations": {table.SatisfiedStations, FunnelSatisfiedStations},
 		"satisfiedNoChange": {table.SatisfiedNoChange, FunnelSatisfiedNoChange},
 		"classes":           {table.Classes, FunnelClasses},
 	} {
@@ -87,7 +90,16 @@ func TestFunnelClassOfMapping(t *testing.T) {
 		{"admission-refused", "admission", "rejected", "", true, StopAdmissionRefused, PhaseEarly},
 		// A future criteria probe (#1337) slots in without a schema change.
 		{"probe-refused", "probe", "unmet", "", false, StopProbeRefused, PhaseEarly},
-		{"probe-stopped", "probe", "already-satisfied", "", false, StopAlreadySatisfied, PhaseEarly},
+		// Until a criteria probe joins FunnelSatisfiedStations, its stop is
+		// a refusal whatever its cause says.
+		{"probe-stopped", "probe", "already-satisfied", "", false, StopProbeRefused, PhaseEarly},
+		// already-satisfied is a signal only where verification decides it.
+		{"review-refused", "review", "already-satisfied", "", true, StopReviewRejected, PhaseLate},
+		{"admission-refused", "admission", "already-satisfied", "", false, StopAdmissionRefused, PhaseEarly},
+		{"publication-refused", "publication", "already-satisfied", "", true, StopPublicationRefused, PhaseLate},
+		{"repair-stopped", "repair", "already-satisfied", "", true, StopRepairStopped, PhaseLate},
+		{"generation-stopped", "generation", "already-satisfied", "", true, StopGenerationStopped, PhaseLate},
+		{"merge-refused", "merge", "generation-no-change", "baseline-tests-pass", true, StopMergeRefused, PhaseLate},
 		{"generation-stopped", "generation", "expired", "", false, StopNotStarted, PhaseEarly},
 		// Verification acts on a candidate: generation ran, even when the
 		// window no longer retains the execution.
@@ -463,6 +475,71 @@ func TestFunnelEndpoint(t *testing.T) {
 		"?from=2026-12-01T00:00:00Z&to=2026-12-01T00:00:00Z", "?repository=a/b&repository=c/d", "?lane=x"} {
 		if code, _ := get(query); code != http.StatusBadRequest {
 			t.Errorf("%s: %d", query, code)
+		}
+	}
+}
+
+// A late generation failure whose claim fell out of the retained window is
+// never classed early: the stop's own event shows generation ran (model
+// calls, exit code, worker exit), and a cycle that does not open with
+// intake, admission or planning began before the window.
+func TestFunnelTruncatedClaimIsLate(t *testing.T) {
+	S := flowevent.KindStoppedSafely
+	only := newFB(t, 61).add(0, 1, "execution", "stop", S, "worker-exit-22", "reason", "uncertain", "exitCode", "22", "modelCalls", "17")
+	if v := classifyOne(t, only).Funnel; v.Class != StopGenerationStopped || v.Phase != PhaseLate {
+		t.Fatalf("only the stop retained: %+v", v)
+	}
+	// The cycle opened in the window and no claim is retained, but the stop
+	// made model calls.
+	calls := newFB(t, 62).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(time.Hour, 1, "execution", "stop", S, "uncertain", "reason", "uncertain", "modelCalls", "3")
+	if v := classifyOne(t, calls).Funnel; v.Class != StopGenerationStopped || v.Phase != PhaseLate {
+		t.Fatalf("model calls: %+v", v)
+	}
+	// A stop without evidence in a cycle that began before the window.
+	truncated := newFB(t, 63).add(0, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(time.Hour, 1, "execution", "stop", S, "expired", "reason", "expired")
+	if v := classifyOne(t, truncated).Funnel; v.Class != StopGenerationStopped || v.Phase != PhaseLate {
+		t.Fatalf("truncated cycle: %+v", v)
+	}
+	// Admitted in the window, queued and expired unclaimed: not started.
+	unclaimed := newFB(t, 64).admitted().add(time.Second, 1, "execution", "queued", flowevent.KindWaiting, "").
+		add(time.Hour, 1, "execution", "stop", S, "expired", "reason", "expired", "modelCalls", "0")
+	if v := classifyOne(t, unclaimed).Funnel; v.Class != StopNotStarted || v.Phase != PhaseEarly {
+		t.Fatalf("unclaimed: %+v", v)
+	}
+}
+
+// A revision dispatched again after an earlier attempt stopped is a new
+// dispatch: a review refusal followed 72 h later by an admission refusal
+// is an early admission refusal costing the second dispatch's time only,
+// with none of the first attempt's stages.
+func TestFunnelRedispatchAfterAStop(t *testing.T) {
+	b := newFB(t, 71).admitted().stage(1, "execution", C(), "").stage(1, "verification", C(), "").
+		stage(1, "review", flowevent.KindFailed, "request-changes", "reason", "request-changes")
+	b.add(72*time.Hour, 0, "intake", "observed", C(), "")
+	intake := b.at
+	b.add(time.Second, 0, "admission", "decision", flowevent.KindFailed, "rejected", "decision", "rejected", "risk", "high")
+	f := classifyOne(t, b)
+	v := f.Funnel
+	if f.Station != "admission" || v.Class != StopAdmissionRefused || v.Phase != PhaseEarly || v.Reached != "" ||
+		!v.Dispatched.Equal(intake) || *v.CostMs != time.Second.Milliseconds() {
+		t.Fatalf("%+v %+v", f, v)
+	}
+}
+
+// The journal's real no-change diagnostic (#1331): an initial generation
+// that proposed no change while the baseline tests pass at its source
+// revision is already satisfied, late; another cause stays
+// generation-no-change with its cause as detail.
+func TestFunnelReadsTheJournalNoChangeDiagnostic(t *testing.T) {
+	counts := "t7.p1.f0.n12.r8.l2.s2.q0.e0.b0.h0.o0.x0.d0"
+	for cause, class := range map[string]string{nochange.BaselineTestsPass: StopAlreadySatisfied, nochange.ModelGaveUp: StopGenerationNoChange} {
+		j, _ := noChangeJournal(1, cause, counts)
+		doc := Factory(Derive(j, DeriveOptions{}), Status{Source: "journal"}, j.ObservedAt)
+		f := failedFlow(t, doc)
+		if v := f.Funnel; v == nil || v.Class != class || v.Phase != PhaseLate || v.Detail != cause || v.Resolved != (class == StopAlreadySatisfied) {
+			t.Fatalf("%s: %+v %+v", cause, f, f.Funnel)
 		}
 	}
 }

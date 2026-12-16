@@ -38,6 +38,7 @@
     "alreadySatisfied": 0,
     "stopped": 5,
     "inProgress": 1,
+    "incomplete": 0,
     "decided": 10,
     "rate": 0.4545,
     "decidedRate": 0.5,
@@ -45,7 +46,7 @@
     "lateStops": 5,
     "earlyShare": 0.0,
     "earlyCostMs": 0,
-    "lateCostMs": 6546940,
+    "lateCostMs": 3512022,
     "stops": [
       {
         "class": "already-satisfied",
@@ -99,7 +100,7 @@
         "count": 5,
         "early": 0,
         "late": 5,
-        "costTotalMs": 6546940
+        "costTotalMs": 3512022
       },
       {
         "class": "verification-refused",
@@ -308,7 +309,7 @@
         "state": "stopped",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 1152983,
+        "costMs": 705123,
         "source": "console"
       },
       "sourcesAgree": true,
@@ -377,11 +378,11 @@
         "last": "2026-11-25T13:25:30Z",
         "decidedAt": "2026-11-25T13:25:30Z",
         "funnel": {
-          "dispatched": "2026-11-25T13:06:17.017Z",
+          "dispatched": "2026-11-25T13:13:44.877Z",
           "reached": "admitted",
           "class": "generation-stopped",
           "phase": "late",
-          "costMs": 1152983
+          "costMs": 705123
         }
       },
       "work": {
@@ -409,7 +410,7 @@
         "state": "stopped",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 1275465,
+        "costMs": 889256,
         "source": "console"
       },
       "sourcesAgree": true,
@@ -478,11 +479,11 @@
         "last": "2026-11-25T13:46:54Z",
         "decidedAt": "2026-11-25T13:46:54Z",
         "funnel": {
-          "dispatched": "2026-11-25T13:25:38.535Z",
+          "dispatched": "2026-11-25T13:32:04.744Z",
           "reached": "admitted",
           "class": "generation-stopped",
           "phase": "late",
-          "costMs": 1275465
+          "costMs": 889256
         }
       },
       "work": {
@@ -510,7 +511,7 @@
         "state": "stopped",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 736388,
+        "costMs": 103840,
         "source": "console"
       },
       "sourcesAgree": true,
@@ -579,11 +580,11 @@
         "last": "2026-11-25T13:59:16.107Z",
         "decidedAt": "2026-11-25T13:59:16.107Z",
         "funnel": {
-          "dispatched": "2026-11-25T13:46:59.719Z",
+          "dispatched": "2026-11-25T13:57:32.267Z",
           "reached": "admitted",
           "class": "generation-stopped",
           "phase": "late",
-          "costMs": 736388
+          "costMs": 103840
         }
       },
       "work": {
@@ -611,7 +612,7 @@
         "state": "stopped",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 2070769,
+        "costMs": 897567,
         "source": "console"
       },
       "sourcesAgree": true,
@@ -680,11 +681,11 @@
         "last": "2026-11-25T14:33:49Z",
         "decidedAt": "2026-11-25T14:33:49Z",
         "funnel": {
-          "dispatched": "2026-11-25T13:59:18.231Z",
+          "dispatched": "2026-11-25T14:18:51.433Z",
           "reached": "admitted",
           "class": "generation-stopped",
           "phase": "late",
-          "costMs": 2070769
+          "costMs": 897567
         }
       },
       "work": {
@@ -712,7 +713,7 @@
         "state": "stopped",
         "class": "generation-stopped",
         "phase": "late",
-        "costMs": 1311335,
+        "costMs": 916236,
         "source": "console"
       },
       "sourcesAgree": true,
@@ -781,11 +782,11 @@
         "last": "2026-11-25T14:55:50Z",
         "decidedAt": "2026-11-25T14:55:50Z",
         "funnel": {
-          "dispatched": "2026-11-25T14:33:58.665Z",
+          "dispatched": "2026-11-25T14:40:33.764Z",
           "reached": "admitted",
           "class": "generation-stopped",
           "phase": "late",
-          "costMs": 1311335
+          "costMs": 916236
         }
       },
       "work": {
@@ -1170,7 +1171,13 @@
       "observed": "in-progress",
       "verdictSource": "battery",
       "stop": null,
-      "funnel": null,
+      "funnel": {
+        "state": "in-progress",
+        "class": null,
+        "phase": null,
+        "costMs": null,
+        "source": "battery"
+      },
       "sourcesAgree": null,
       "consoleIgnored": false,
       "scored": null,
@@ -1262,7 +1269,7 @@
     {
       "kind": "factory",
       "name": "battery-29-partial-factory.json",
-      "sha256": "sha256:ce0e6ea6625c944f4396829559d73cdfe574d0b87999373b005af5349a825f72",
+      "sha256": "sha256:b142b6707ae454dcc0fc24b8ad0bc5d90ee0b7fdf8c9432e65d053b13b10fcd8",
       "now": "2026-11-25T16:10:00Z",
       "events": 592,
       "truncated": false,
