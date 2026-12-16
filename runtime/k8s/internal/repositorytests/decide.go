@@ -964,10 +964,15 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 
 // executedTestFiles returns the changed test files of which run's report
 // has at least one passing case whose recorded class maps to the file
-// (changedTestClassKeys), sorted and bounded by MaxSummaryPaths, or nil.
-// A file without such a case, or a run without classes, contributes
-// nothing: nothing else shows that a file's tests ran. unmatched is true
-// when the run has passing cases with classes but no file matched one.
+// (changedTestClassKeys) and to no other changed test file, sorted and
+// bounded by MaxSummaryPaths, or nil. A file without such a case, or a run
+// without classes, contributes nothing: nothing else shows that a file's
+// tests ran. A passing class that maps to more than one changed test file
+// is ambiguous and confirms none of them: the report records the class, not
+// the module or source root, so two modules' com/example/OrderTest (or two
+// default-package OrderTest files) cannot be told apart, and the one
+// verification did not run must never be listed. unmatched is true when
+// the run has passing cases with classes but no file is confirmed.
 func executedTestFiles(tests map[string]bool, run Run) (files []string, unmatched bool) {
 	passing := map[string]bool{}
 	for id, status := range run.Tests {
@@ -978,12 +983,22 @@ func executedTestFiles(tests map[string]bool, run Run) (files []string, unmatche
 	if len(passing) == 0 {
 		return nil, false
 	}
-	var out []string
+	matched := map[string][]string{}
+	owners := map[string]int{}
 	for file := range tests {
 		keys := map[string]bool{}
 		changedTestClassKeys(file, keys)
 		for key := range keys {
 			if passing[key] {
+				matched[file] = append(matched[file], key)
+				owners[key]++
+			}
+		}
+	}
+	var out []string
+	for file, keys := range matched {
+		for _, key := range keys {
+			if owners[key] == 1 {
 				out = append(out, file)
 				break
 			}

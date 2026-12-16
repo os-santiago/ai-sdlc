@@ -128,8 +128,11 @@ tests the runner skips, such as an `*IT` class outside Surefire or a
 disabled class, or helpers and fixtures). The verification decision records
 them (`decide/v11`, `Summary.ExecutedTestFiles`): the changed test files of
 which the first candidate run's report has at least one passing case whose
-class maps to the file (the run's recorded classes, matched as the baseline
-noise rule matches them). Preparation lists them in the review data
+class maps to the file, and to no other changed test file (the run's
+recorded classes, matched as the baseline noise rule matches them). The
+report records the class, not the module, so a passing class that maps to
+two changed files (`com/example/OrderTest` in two modules, or two
+default-package `OrderTest` files) confirms neither. Preparation lists them in the review data
 (`reviewflow.executedTestsNote`), from the bound behavior proof only:
 
 ```text
@@ -196,7 +199,8 @@ provider-bound text (not the withheld fixed text, not rewritten by SCC's
 redaction), with at least one non-empty explanation line, then exactly
 `CRITERION-CONFLICT` as the last non-empty line before the verdict line, and
 no other marker line (in any casing or markdown dress, with spaces, tabs
-and marks such as `>`, `*` or `#` trimmed together). Anything else,
+and marks such as `>`, `*`, `#`, list markers `-`, `+`, `1.` or `1)`
+trimmed together). Anything else,
 including a bare marker without an explanation, is an ordinary request for
 changes and keeps the repair path: a malformed marker spends a repair, it
 never skips one. An approval whose last non-empty line before the verdict line is

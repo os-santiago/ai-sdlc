@@ -103,11 +103,23 @@ func strictMarker(message, verdict string) bool {
 }
 
 // markerLine reports whether line is CriterionConflictLine in any casing
-// once whitespace (tabs included) and markdown marks are trimmed together,
-// so "> CRITERION-CONFLICT", ">\tCRITERION-CONFLICT" and
+// once whitespace (tabs included), markdown marks ("*", "`", "_", "#", ">",
+// "-", "+") and numbered list prefixes ("1." or "1)") are trimmed
+// together, so "> CRITERION-CONFLICT", ">\tCRITERION-CONFLICT",
+// "+ CRITERION-CONFLICT", "1. CRITERION-CONFLICT" and
 // "**criterion-conflict**" are all marker lines.
 func markerLine(line string) bool {
-	return strings.EqualFold(strings.TrimFunc(line, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune("*`_#>-", r)
-	}), CriterionConflictLine)
+	for {
+		trimmed := strings.TrimFunc(line, func(r rune) bool {
+			return unicode.IsSpace(r) || strings.ContainsRune("*`_#>-+", r)
+		})
+		digits := strings.TrimLeftFunc(trimmed, unicode.IsDigit)
+		if len(digits) < len(trimmed) && (strings.HasPrefix(digits, ".") || strings.HasPrefix(digits, ")")) {
+			trimmed = digits[1:]
+		}
+		if trimmed == line {
+			return strings.EqualFold(line, CriterionConflictLine)
+		}
+		line = trimmed
+	}
 }

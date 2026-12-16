@@ -44,9 +44,22 @@ func TestCriterionConflictMarker(t *testing.T) {
 // mentioned any other way, such as a "## Criterion-conflict" heading
 // followed by "None.", leaves a sound approval alone.
 func TestMarkerLineTrimsWhitespaceAndMarksTogether(t *testing.T) {
-	for _, line := range []string{">\tCRITERION-CONFLICT", "> CRITERION-CONFLICT", "\t-\t**criterion-conflict**\t", "#\u00a0CRITERION-CONFLICT"} {
+	for _, line := range []string{">\tCRITERION-CONFLICT", "> CRITERION-CONFLICT", "\t-\t**criterion-conflict**\t", "#\u00a0CRITERION-CONFLICT",
+		"+ CRITERION-CONFLICT", "- CRITERION-CONFLICT", "* CRITERION-CONFLICT", "1. CRITERION-CONFLICT", "12) criterion-conflict", "> 1. **CRITERION-CONFLICT**"} {
 		if !markerLine(line) {
 			t.Fatalf("%q is not a marker line", line)
+		}
+	}
+	for _, line := range []string{"CRITERION-CONFLICT here", "1.5 CRITERION-CONFLICTS", "No CRITERION-CONFLICT", ""} {
+		if markerLine(line) {
+			t.Fatalf("%q is a marker line", line)
+		}
+	}
+	// A listed earlier marker, in any list form, voids the strict form, so
+	// the request for changes keeps the repair path.
+	for _, prefix := range []string{"+ ", "- ", "* ", "1. ", "1) "} {
+		if strictMarker("Why.\n"+prefix+"CRITERION-CONFLICT\nCRITERION-CONFLICT\nVERDICT: request_changes", "VERDICT: request_changes") {
+			t.Fatalf("an earlier %q marker kept the strict form", prefix)
 		}
 	}
 }
