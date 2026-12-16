@@ -438,14 +438,148 @@ bounded `contextPack` to the assignment (`internal/contextpack`):
   (`FooTest`, `FooTests`, `FooIT`, `TestFoo`, `test_foo`, `foo_test`,
   `foo.test`, `foo.spec`) or, without one, in the mirrored test directory
   (`src/main/...` to `src/test/...`);
-- the modules of those files (the longest manifest `tekton.modules` entry,
-  else the nearest directory with a build file) and the paths of each
-  module's test files (up to 32, with a count of the rest).
+- when the issue names sibling modules, the corresponding files of the
+  target and the reference module (reasons `counterpart` and `analog`; see
+  the module map below);
+- a module map: the modules of those files and the modules the issue names
+  (the longest manifest `tekton.modules` entry, else the nearest directory
+  with a build file), each with its build file, source roots and a listing
+  of its files with their sizes, the analog pairs of sibling modules, and the
+  repository's other modules.
 
 Files are sent whole up to 6 KiB, otherwise as their first complete lines,
-or by path alone when the budget is spent; at most 8 files and 16 KiB of
-encoded JSON in all. Selection order is fixed (named paths, then names, then
-symbols, then tests), so the same issue and tree always give the same bytes.
+or by path alone when the budget is spent; at most 8 files. The encoded pack
+is at most 20 KiB less 64 bytes (`contextpack.MaxBytes`). Selection order is
+fixed (focus, named paths, names, symbols, sibling counterparts, analogs,
+then tests), so the same issue and tree always give the same bytes.
+
+**Module map (issue #1002).** In quarkus-super-heroes#27 (2026-12-06) the
+first attempt ended on its 35-step budget with the trace
+`n35.r18...e13t3`: 18 of its 35 steps were `read_file`. In the OpenShift beta,
+quarkus-super-heroes#87 (validate `picture` in rest-heroes "with the same
+approach as" rest-villains) ended without a change several times; the issue
+names two modules and no file, so its pack held only the two modules' test
+paths. The pack (`ai-sdlc.context-pack/v2`) now also maps the modules the
+work touches:
+
+- **Modules** (`modules`, at most 8, the target first): each module's build
+  file (`pom.xml`, `build.gradle`, `build.gradle.kts`, `package.json`,
+  `go.mod`, `Cargo.toml`, `pyproject.toml`, `setup.py`), its source roots
+  (`src/<set>/<kind>`, at most 8) and a listing grouped by directory
+  (`dirs`: a path and the file names in it with their sizes). Source files
+  come first, then the files at most two levels below a source root
+  (`application.properties`, `openapi/openapi.yml`) or directly in the module
+  directory, each group in path order, at most 128 files in 64 directories;
+  `moreFiles` counts the module's other eligible files (deployment manifests,
+  static assets). The listing replaces the v1 `tests` list, since the test
+  files are in it.
+- **Modules named.** A module-like name in the issue is a module directory,
+  or a bare name that is the last segment of exactly one module directory
+  (`api-client` for `packages/api-client`).
+- **Direction.** The issue's cues choose the target, the module to change.
+  The words before a module name, within its sentence and at most three
+  words back (skipping articles and `existing`/`current`), may hold a cue:
+  - a strong target cue: `to` or `into` (`add it to payment-service`), or a
+    change verb right before the name (`change`, `update`, `modify`,
+    `extend`, `harden`, `patch`, `bring`, `fix`);
+  - a weak target cue: `in`, `on`, `for`, `inside`, `within`. These are as
+    often about the reference (`the fix in rest-villains`, `added in
+    rest-villains`), so they never pick a target alone; they only break a tie
+    between strong candidates;
+  - a reference cue: `like`, `following`, `follow`, `mirror`, `as`, `from`,
+    `matching`, `per`, and `similar to`, `according to`, `as in`, `in line
+    with`.
+
+  Cues count twice in the title. The target is the module whose strong
+  target cues outnumber its reference cues the most; a tie the weak cues do
+  not break gives no direction. Without such a module, the target is the one
+  named module without a reference cue, when every other module has a
+  reference cue or only holds a selected file (`Validate rest-heroes
+  pictures the way Villain does`). Otherwise the direction is unknown:
+  `direction` is `undirected`, the modules keep their order, the sibling
+  files have reason `sibling`, and the prompt asks the generator to decide
+  from the issue instead of telling it to follow a module. A pack with
+  siblings carries `direction` (`directed` or `undirected`), and `Valid`
+  checks that the reasons agree with it.
+- **Siblings.** A later module in the same parent directory as the target
+  whose name differs in exactly one word of letters (`rest-villains` for
+  `rest-heroes`; at most 2) is a reference. Its files correspond to the
+  target's when renaming that word, plural before singular, in lower, Title
+  and UPPER case (`villain/Villain.java` and `hero/Hero.java`), maps one
+  module-relative path onto the other, in either direction. A renamed path
+  is only looked up among the eligible files of the bundle.
+- **Selected sibling files.** Each selected file's counterpart comes next
+  (`counterpart`). Then, per reference: the pair named after the module word
+  (`Hero.java` and `Villain.java`), and the two reference files that best
+  share the issue's words (`analog`), each after its target counterpart when
+  one exists. The ranking is integer and deterministic: a word counts its
+  issue frequency (at most 8) times its rarity among the reference module's
+  file names (eight-fold) or contents (only words in at most half of them);
+  the module words, `test` and words under four letters count nothing; at
+  most 256 issue words are used, and contents are read in path order until
+  4 MiB are spent (a file over 512 KiB is skipped).
+- **Analogs** (`analogs`, at most 16): the corresponding pairs, those of the
+  selected files first, then non-test pairs, in path order.
+- **Layout** (`layout`, at most 32): the repository's other modules (manifest
+  modules and directories with an eligible build file) that hold at least
+  one eligible file, the shallowest first, with their build files.
+
+The files are fitted first, within the pack bound less the room the map
+needs (at most 8 KiB). The map then takes what is left: the module headers,
+each module's listing (the longest prefix that fits, the target first), the
+analog pairs, then the layout. Only eligible files are listed, sized or
+paired, so the map names nothing the generator could not read itself, and
+every root, listed directory and layout module holds an eligible file (a
+module the issue names, or that holds a selected file, is named even when its
+build file is out of scope, as in v1). A listing groups each directory's
+files together (by directory, then path). A pack that fails `Valid` degrades
+to the largest valid pack (without the layout and analog pairs, then without
+the module listings, then without the modules); one that stays invalid with
+its files alone is an error, which stops preparation at the named step
+`context-pack`, never a silent pack omission. The prompt describes the reasons, the listing, the analogs and the
+layout; only a `directed` pack's prompt asks the generator to compare each
+analog pair and apply the reference's approach to the target.
+
+A replay of #87's text over the fork's tree at the time of the runs
+(`031a013`, with the delivery manifest's publication scope) gives, before,
+a 5 KiB pack holding no file and the paths of 27 and 24 tests; after, a
+20 KiB pack holding `Hero.java` and `Villain.java` (the entity with the
+reference's picture constraint), `HeroPictureValidationTests.java`, the
+reference's `VillainPictureValidationTests.java` and
+`UIResourcePictureTest.java`, a nearby test, both modules' listings (39 and
+38 files) and 9 analog pairs. The step-count effect is measured by the step
+trace that every generation already records (issue #974: the `trace`
+attribute, `r` read, `l` list, `s` search and `e` edit steps per generation,
+and its summary in the factory view), compared on a replayed or live run of
+the same issue.
+
+Batched reads are not added. A `read_files` tool would be a second file
+reader beside SCC's own `read_file`, and it would have to repeat SCC's deny
+rules, the publication scope and the workspace bounds exactly, in the
+generator's CI tools server, which reads no workspace files today. The pack
+already sends the files a batched read would fetch first, whole when they fit,
+and lists every other file with its size, so a further read targets one known
+path.
+
+**Compatibility.** A `ai-sdlc.context-pack/v1` pack (with its `tests` list
+and the 16 KiB bound) stays valid, so an assignment prepared before an
+upgrade parses after it, and its prompt section keeps its exact bytes
+(`TestRepairContextPackWording`). The controller writes only v2 packs.
+
+The pack is not readable the other way. A controller and executor of an
+older revision refuse a v2 pack (unknown version, members and reasons under
+strict decoding), so they fail closed:
+
+- During a rolling upgrade, an assignment a new controller prepared but an
+  old executor Pod or worker reads is refused at `ParseAssignment`. The
+  attempt stops with an invalid assignment, as for any other assignment
+  change. No generation runs on a misread pack.
+- On a rollback, assignments prepared by the newer revision that are still
+  in flight are refused in the same way; new assignments prepared by the
+  rolled-back controller carry v1 packs and run normally.
+
+Upgrade the controller and the executor image together, and let in-flight
+generations finish or stop before rolling back.
 
 **Repair generations.** A repair child (review repair or external review
 repair) receives the previous candidate's tree, and its pack starts from what
@@ -496,9 +630,9 @@ names that test.
 - **Binding.** The pack is part of the assignment, so the assignment digest
   that the Pod, the claim and every later record bind also binds the pack.
   `ParseAssignment` checks its shape and bounds; it may take the room of its
-  own encoding beyond the 64 KiB assignment bound (at most 16 KiB, within the
-  external review items' room, which it excludes, so the wire bound is
-  unchanged). The reviewer never receives it.
+  own encoding beyond the 64 KiB assignment bound (at most 20 KiB less
+  64 bytes, within the external review items' 20 KiB room, which it
+  excludes, so the wire bound is unchanged; a compile-time check pins it). The reviewer never receives it.
 - **Scope.** Only generations offered the manifest's CI tools (the profile's
   `tools` and the manifest's `tekton.tools`) get a pack, including repairs
   and external review rounds. Every other assignment, prompt and workload is
