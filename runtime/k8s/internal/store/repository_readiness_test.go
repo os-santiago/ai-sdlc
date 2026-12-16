@@ -442,7 +442,7 @@ func TestReadinessFeedbackJournalOncePerHold(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seed(20, CauseCacheIncomplete, 5)
+	seed(20, CauseCacheIncomplete, 40)
 	seed(21, HoldCauseChecking, 5)
 	seed(22, CauseBaselineRed, 1)
 	candidates, err := f.sender.ReadinessFeedbackCandidates(ctx, f.repository)
@@ -498,5 +498,132 @@ func TestReadinessFeedbackJournalOncePerHold(t *testing.T) {
 	}
 	if _, err := f.sender.Pool.Exec(`DELETE FROM readiness_feedback`); err == nil {
 		t.Fatal("the release manager deleted journal rows")
+	}
+}
+
+// A record waiting for a retry after an infrastructure error (started_at
+// set) is superseded by a newer request like an unclaimed one, so it never
+// runs after the newer revision.
+func TestReadinessRequestSupersedesARecordWaitingForARetry(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	f.request(readinessBase('a'))
+	claim, _, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recorded, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessError, Cause: CauseInfrastructure}); err != nil || recorded != ReadinessPending {
+		t.Fatal(recorded, err)
+	}
+	f.request(readinessBase('b'))
+	if state, _, _ := f.record(readinessBase('a')); state != ReadinessSuperseded {
+		t.Fatal("a record waiting for a retry was not superseded", state)
+	}
+}
+
+// A lapsed running record of an older base revision is never claimed again
+// once a newer record exists, not even after the newer one finished: it is
+// returned to pending as never claimed, and the next request supersedes it.
+// The newest finished record is reported for the gate to inherit.
+func TestReadinessLapsedOlderRecordNeverRunsAfterANewerOne(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	f.request(readinessBase('a'))
+	if _, _, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	f.request(readinessBase('b'))
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET lease_until=clock_timestamp()-interval '1 second' WHERE repository=$1 AND base_revision=$2`, f.repository, readinessBase('a')); err != nil {
+		t.Fatal(err)
+	}
+	claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || claim.BaseRevision != readinessBase('b') {
+		t.Fatal(claim, found, err)
+	}
+	if state, _, attempts := f.record(readinessBase('a')); state != ReadinessPending || attempts != 0 {
+		t.Fatal("the lapsed older record was not returned to pending", state, attempts)
+	}
+	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err != nil {
+		t.Fatal(err)
+	}
+	if stale, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute); err != nil || found {
+		t.Fatal("the stale older record ran after the newer one", stale, err)
+	}
+	head := f.request(readinessBase('b'))
+	if state, _, _ := f.record(readinessBase('a')); state != ReadinessSuperseded || head.Previous != nil {
+		t.Fatal("not superseded, or a previous record for the head itself", state, head.Previous)
+	}
+	next := f.request(readinessBase('c'))
+	if next.Previous == nil || next.Previous.BaseRevision != readinessBase('b') || next.Previous.State != ReadinessReady || next.Previous.FinishedAt.IsZero() {
+		t.Fatal("previous finished record", next.Previous)
+	}
+}
+
+// Readiness feedback settles from the first observation of the hold's
+// current cause, and a cache-incomplete cause only once it outlasted an
+// automatic re-check. A pending row superseded because the cause changed
+// leaves room for the later definitive cause of the same hold, still at most
+// one live comment per hold.
+func TestReadinessFeedbackSettlesPerCauseAndAllowsALaterCause(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	hold := func(cause string) {
+		t.Helper()
+		if err := f.intake.WithTx(ctx, func(tx *sql.Tx) error {
+			_, err := HoldIssueNotReady(ctx, tx, f.repository, 30, cause, readinessBase('a'))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age := func(minutes float64) {
+		t.Helper()
+		if _, err := f.admin.Pool.Exec(`UPDATE intake_lane_holds SET cause_since=`+minutesAgo(minutes)+`,held_since=LEAST(held_since,`+minutesAgo(minutes)+`) WHERE repository=$1 AND issue_number=30`, f.repository); err != nil {
+			t.Fatal(err)
+		}
+	}
+	candidates := func() []ReadinessHold {
+		t.Helper()
+		c, err := f.sender.ReadinessFeedbackCandidates(ctx, f.repository)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	hold(CauseCacheIncomplete)
+	age(10)
+	if c := candidates(); len(c) != 0 {
+		t.Fatal("cache-incomplete commented before its automatic re-check", c)
+	}
+	age(CacheRecheckAfter.Minutes() + 5)
+	c := candidates()
+	if len(c) != 1 || c[0].Cause != CauseCacheIncomplete {
+		t.Fatal("cache-incomplete past its re-check", c)
+	}
+	if ok, err := f.sender.RecordReadinessFeedback(ctx, c[0]); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	// The cause changes before the send: the pending row is superseded and
+	// the new cause settles from its own first observation.
+	hold(CauseBaselineRed)
+	if n, err := f.sender.SweepReadinessFeedback(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("sweep", n, err)
+	}
+	if c := candidates(); len(c) != 0 {
+		t.Fatal("the new cause did not settle from its first observation", c)
+	}
+	age(5)
+	c = candidates()
+	if len(c) != 1 || c[0].Cause != CauseBaselineRed {
+		t.Fatal("a later definitive cause of the same hold", c)
+	}
+	if ok, err := f.sender.RecordReadinessFeedback(ctx, c[0]); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if ok, _ := f.sender.RecordReadinessFeedback(ctx, c[0]); ok {
+		t.Fatal("two live rows for one hold")
+	}
+	if c := candidates(); len(c) != 0 {
+		t.Fatal("a hold with a live row is still a candidate", c)
 	}
 }

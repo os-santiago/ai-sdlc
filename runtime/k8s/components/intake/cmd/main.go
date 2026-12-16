@@ -45,6 +45,9 @@ func holdLines(result intake.ScanResult) []string {
 	for _, w := range result.ReadinessWarnings {
 		lines = append(lines, fmt.Sprintf("warning: intake recorded issue #%d without a ready repository: %s (base revision %s)", w.Issue, w.Warning, w.Base))
 	}
+	for _, r := range result.ReadinessInherited {
+		lines = append(lines, fmt.Sprintf("intake recorded issue #%d: readiness-inherited from base revision %s (base revision %s is still checked)", r.Issue, r.Inherited, r.Base))
+	}
 	if result.ReadinessUnavailable > 0 {
 		lines = append(lines, fmt.Sprintf("warning: intake repository readiness gate unavailable; recorded %d issue transitions without it", result.ReadinessUnavailable))
 	}

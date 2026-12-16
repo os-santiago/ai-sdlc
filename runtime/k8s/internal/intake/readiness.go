@@ -36,6 +36,18 @@ type readinessOutcome struct {
 	hold        *Hold
 	warning     string
 	unavailable bool
+	// inherited is the earlier base revision whose recent ready result the
+	// issue was recorded on while its own base revision is checked.
+	inherited string
+}
+
+// ReadinessInherited is an issue recorded on an earlier base revision's
+// recent ready result (readiness.NoteInherited) while its own base
+// revision Base is still checked.
+type ReadinessInherited struct {
+	Issue     int
+	Base      string
+	Inherited string
 }
 
 // readinessGate runs the gate for an eligible snapshot in the recording
@@ -76,6 +88,10 @@ func (p Poller) readinessGate(ctx context.Context, tx *sql.Tx, snapshot Snapshot
 		out.hold = &Hold{Issue: snapshot.Issue.Number, Reason: store.LaneHoldNotReady, Cause: decision.Cause, Base: snapshot.BaseSHA, Fresh: fresh}
 	case readiness.Warn:
 		out.warning = decision.Warning
+	case readiness.Dispatch:
+		if decision.Note == readiness.NoteInherited {
+			out.inherited = decision.Inherited
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT intake_readiness_gate`); err != nil {
 		return readinessOutcome{}, err

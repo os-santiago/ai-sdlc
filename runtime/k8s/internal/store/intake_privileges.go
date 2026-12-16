@@ -38,9 +38,9 @@ var intakeReadinessPrivileges = []string{
 // helper that returns that one bit (migration 0072); the intake reads no
 // other producer's outbox row.
 var intakeLanePrivileges = []string{
-	`GRANT SELECT(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
-	`GRANT INSERT(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since) ON intake_lane_holds TO aisdlc_intake`,
-	`GRANT UPDATE(blocking_issue,reason,cause,base_revision,checking_since,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT SELECT(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since,cause_since,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT INSERT(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since,cause_since) ON intake_lane_holds TO aisdlc_intake`,
+	`GRANT UPDATE(blocking_issue,reason,cause,base_revision,checking_since,cause_since,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_intake`,
 	`GRANT SELECT(id,repository) ON plans TO aisdlc_intake`,
 	`GRANT SELECT(plan_id,uuid,issue_numbers,status,updated_at) ON work_items TO aisdlc_intake`,
 	`GRANT SELECT(repository,issue_number,generation) ON planning_heads TO aisdlc_intake`,

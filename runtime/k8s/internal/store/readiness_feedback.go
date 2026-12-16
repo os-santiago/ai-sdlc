@@ -27,9 +27,14 @@ type ReadinessHold struct {
 	Cause       string
 }
 
-// ReadinessFeedbackSettle is how long a readiness hold must have lasted
-// before it is commented on, so a hold that ends at the next scan (an
-// operator re-check that succeeds at once) adds no comment.
+// ReadinessFeedbackSettle is how long a readiness hold's current cause must
+// have lasted (from its first observation, cause_since) before it is
+// commented on, so a hold that ends at the next scan (an operator re-check
+// that succeeds at once) adds no comment. A cache-incomplete cause waits
+// CacheRecheckAfter longer: the intake re-checks it automatically after
+// that time (the CI cache fill may still have been running after an
+// install), so it is commented on only once it outlasted a re-check, that
+// is, once the automatic re-checks are exhausted.
 const ReadinessFeedbackSettle = 2 * time.Minute
 
 // ReadinessFeedbackRenewed bounds how old a hold's latest renewal may be:
@@ -61,14 +66,18 @@ func (h ReadinessHold) valid() bool {
 
 // readinessFeedbackCurrent holds for a journal row (alias f) while its hold
 // continues: the issue's hold row has the same start, is not released, and
-// still holds it for readiness with a definitive cause.
+// still holds it for readiness with the row's cause. A row whose hold
+// changed cause is superseded before its send, so the comment never names a
+// cause the hold no longer has, and the new cause can be journaled.
 var readinessFeedbackCurrent = `EXISTS(SELECT 1 FROM intake_lane_holds h WHERE h.repository=f.repository AND h.issue_number=f.issue_number
- AND h.held_since=f.held_since AND h.released_at IS NULL AND h.reason='` + LaneHoldNotReady + `'
+ AND h.held_since=f.held_since AND h.released_at IS NULL AND h.reason='` + LaneHoldNotReady + `' AND h.cause=f.cause
  AND h.cause IN ('` + CauseBaselineRed + `','` + CauseCacheIncomplete + `','` + CauseVerificationUnrunnable + `'))`
 
 // ReadinessFeedbackCandidates returns the active readiness holds of the
-// repository with a definitive cause that lasted ReadinessFeedbackSettle, were
-// renewed within ReadinessFeedbackRenewed and have no journal row, oldest
+// repository with a definitive cause that lasted ReadinessFeedbackSettle
+// (plus CacheRecheckAfter for cache-incomplete) since its first observation,
+// were renewed within ReadinessFeedbackRenewed and have no journal row other
+// than superseded ones, oldest
 // first, at most readinessFeedbackBatch, skipping issues that reached
 // ReadinessFeedbackPerIssue comments.
 func (db *DB) ReadinessFeedbackCandidates(ctx context.Context, repository string) ([]ReadinessHold, error) {
@@ -85,11 +94,12 @@ func (db *DB) ReadinessFeedbackCandidates(ctx context.Context, repository string
 		rows, err := tx.QueryContext(ctx, `SELECT h.repository,h.issue_number,h.held_since,h.cause FROM intake_lane_holds h
  WHERE h.repository=$1 AND h.released_at IS NULL AND h.reason='`+LaneHoldNotReady+`'
   AND h.cause IN ('`+CauseBaselineRed+`','`+CauseCacheIncomplete+`','`+CauseVerificationUnrunnable+`')
-  AND h.held_since<=clock_timestamp()-$2::bigint*interval '1 second' AND h.observed_at>clock_timestamp()-$3::bigint*interval '1 second'
-  AND NOT EXISTS(SELECT 1 FROM readiness_feedback e WHERE e.repository=h.repository AND e.issue_number=h.issue_number AND e.held_since=h.held_since)
+  AND COALESCE(h.cause_since,h.held_since)<=clock_timestamp()-(CASE WHEN h.cause='`+CauseCacheIncomplete+`' THEN $2::bigint+$5::bigint ELSE $2::bigint END)*interval '1 second'
+  AND h.observed_at>clock_timestamp()-$3::bigint*interval '1 second'
+  AND NOT EXISTS(SELECT 1 FROM readiness_feedback e WHERE e.repository=h.repository AND e.issue_number=h.issue_number AND e.held_since=h.held_since AND e.state<>'superseded')
   AND (SELECT count(*) FROM readiness_feedback c WHERE c.repository=h.repository AND c.issue_number=h.issue_number AND c.state<>'superseded')<$4
  ORDER BY h.held_since,h.issue_number LIMIT `+strconv.Itoa(readinessFeedbackBatch),
-			repository, int64(ReadinessFeedbackSettle/time.Second), int64(ReadinessFeedbackRenewed/time.Second), ReadinessFeedbackPerIssue)
+			repository, int64(ReadinessFeedbackSettle/time.Second), int64(ReadinessFeedbackRenewed/time.Second), ReadinessFeedbackPerIssue, int64(CacheRecheckAfter/time.Second))
 		if err != nil {
 			return ErrReadinessFeedback
 		}
@@ -126,10 +136,10 @@ func (db *DB) RecordReadinessFeedback(ctx context.Context, h ReadinessHold) (boo
 		return false, ErrReadinessFeedback
 	}
 	result, err := db.Pool.ExecContext(ctx, `INSERT INTO readiness_feedback(repository,issue_number,held_since,cause)
- SELECT f.repository,f.issue_number,f.held_since,$4::text FROM (SELECT $1::text AS repository,$2::integer AS issue_number,$3::timestamptz AS held_since) f
+ SELECT f.repository,f.issue_number,f.held_since,f.cause FROM (SELECT $1::text AS repository,$2::integer AS issue_number,$3::timestamptz AS held_since,$4::text AS cause) f
  WHERE (SELECT count(*) FROM readiness_feedback c WHERE c.repository=f.repository AND c.issue_number=f.issue_number AND c.state<>'superseded')<$5::bigint
   AND `+readinessFeedbackCurrent+`
- ON CONFLICT (repository,issue_number,held_since) DO NOTHING`, h.Repository, h.IssueNumber, h.HeldSince, h.Cause, ReadinessFeedbackPerIssue)
+ ON CONFLICT (repository,issue_number,held_since) WHERE state<>'superseded' DO NOTHING`, h.Repository, h.IssueNumber, h.HeldSince, h.Cause, ReadinessFeedbackPerIssue)
 	if err != nil {
 		return false, ErrReadinessFeedback
 	}

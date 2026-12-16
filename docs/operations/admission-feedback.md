@@ -491,12 +491,19 @@ says the issue needs no change and starts by itself once the repository is
 ready, and links the readiness document. It never contains issue text, test
 names or build output.
 
-- A hold is commented on once it has lasted 2 minutes
-  (`store.ReadinessFeedbackSettle`), only while a scan renewed it in the last
+- A hold is commented on once its current cause has lasted 2 minutes since
+  its first observation (`store.ReadinessFeedbackSettle`, measured from the
+  hold's `cause_since`). A `cache-incomplete` cause waits 30 minutes longer
+  (`store.CacheRecheckAfter`): the intake re-checks it automatically after
+  that time, because the CI cache fill may still be running after an
+  install, so it is commented on only once the automatic re-checks are
+  exhausted. A hold is commented on only while a scan renewed it in the last
   10 minutes, and never while its cause is `checking`.
-- One row per hold episode (`readiness_feedback`, key repository, issue and
-  the hold's start): a hold whose cause changes is the same episode. At most
-  3 comments per issue over its lifetime.
+- One live row per hold episode (`readiness_feedback`, unique on repository,
+  issue and the hold's start among rows that are not superseded): a hold
+  whose cause changes is the same episode. A pending row whose hold changed
+  cause before the send is superseded, and the later definitive cause can
+  then be journaled. At most 3 comments per issue over its lifetime.
 - The row moves `pending` → `intent` before the forge call, and the write
   fence re-checks that the hold continues and the option is still on; a
   released hold's pending row is superseded, and an intent older than the

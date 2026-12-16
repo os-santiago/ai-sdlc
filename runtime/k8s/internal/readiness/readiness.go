@@ -304,11 +304,38 @@ func HoldMaxFor(m project.Manifest) time.Duration {
 	return bound
 }
 
+// InheritWindow bounds how old a ready result of an earlier base revision
+// may be for the gate to inherit it while the current base revision is
+// checked (NoteInherited). With one lane per repository every delivery
+// moves the base branch, so without inheritance every next issue of a
+// healthy repository would wait a whole attempt. A base branch rarely goes
+// from ready to red between two commits, and when it does, the current
+// record's own result gates every later issue. A day covers a working
+// day's sequence of merges (the delay inheritance removes) while keeping
+// the inherited evidence recent: a repository idle for longer is checked on
+// its exact base revision before its next issue.
+const InheritWindow = 24 * time.Hour
+
+// NoteInherited marks a Dispatch decided on an earlier base revision's
+// ready result while the current one is checked.
+const NoteInherited = "readiness-inherited"
+
 // Decision is the gate's decision for one issue.
 type Decision struct {
 	Action  string
 	Cause   string // Hold: store.HoldCauseChecking or a definitive cause
 	Warning string // Warn: WarnError, WarnUnclaimed or WarnOverdue
+	// Note is NoteInherited on a Dispatch that inherited readiness, with
+	// Inherited the earlier base revision.
+	Note      string
+	Inherited string
+}
+
+// inherits reports whether r's previous finished record is a ready result
+// recent enough to inherit (never a not-ready or error one).
+func inherits(r store.Readiness, now time.Time) bool {
+	p := r.Previous
+	return p != nil && p.State == store.ReadinessReady && !p.FinishedAt.IsZero() && now.Sub(p.FinishedAt) <= InheritWindow
 }
 
 // Gate decides for one issue from the base revision's record, read at now,
@@ -321,7 +348,12 @@ type Decision struct {
 //   - not-ready: hold with its cause, until the record changes (a new base
 //     revision, an operator re-check, or for cache-incomplete the bounded
 //     automatic re-check, store.CacheRecheckAfter);
-//   - pending or running: hold as checking, unless no attempt claimed it
+//   - pending, running or superseded while the repository's newest finished
+//     record of another base revision is ready and finished within
+//     InheritWindow: dispatch with NoteInherited (the current record is
+//     still checked; once it finishes, its own result gates later issues).
+//     A not-ready or error previous record is never inherited;
+//   - pending or running otherwise: hold as checking, unless no attempt claimed it
 //     within ClaimHorizon of its request (warn: unclaimed), it is still
 //     unfinished holdMax after its request, or the issue has been held as
 //     checking for longer than holdMax across base revisions (warn:
@@ -343,6 +375,11 @@ func Gate(r store.Readiness, now time.Time, holdMax time.Duration, checkingSince
 		return Decision{Action: Hold, Cause: r.Cause}
 	case store.ReadinessError:
 		return Decision{Action: Warn, Warning: WarnError}
+	}
+	if inherits(r, now) {
+		return Decision{Action: Dispatch, Note: NoteInherited, Inherited: r.Previous.BaseRevision}
+	}
+	switch r.State {
 	case store.ReadinessPending, store.ReadinessRunning:
 		age := now.Sub(r.RequestedAt)
 		if r.StartedAt == nil && r.Attempts == 0 && !r.RepositoryRunning && age > ClaimHorizon {

@@ -47,9 +47,10 @@ Each attempt runs every declared Tekton module (sorted, at most 4 modules)
 once, and a second time only when its first run did not pass, offline,
 without a candidate, under the installation's sandbox RuntimeClass, against
 the base revision. Each run is bounded by the verification timeout plus 10
-minutes (10 to 30 minutes). An attempt is bounded by its plan: two runs per
-module at the run bound, plus 5 minutes (at most 4 h 5 min for 4 modules
-of 30-minute runs), so a multi-module repository never times out by
+minutes (the manifest caps the verification timeout at 600 seconds, so 10
+min 30 s to 20 minutes). An attempt is bounded by its plan: two runs per
+module at the run bound, plus 5 minutes (at most 2 h 45 min, for 4 modules
+of 20-minute runs), so a multi-module repository never times out by
 construction. A run that cannot be created, observed or parsed, that checks
 out another revision, or that does not finish within its bound is an
 infrastructure failure. It decides nothing: the attempt stops, and the
@@ -109,17 +110,30 @@ longer current. The gate then decides:
 | --- | --- |
 | `ready` | Record the issue (dispatch). An existing readiness hold is released. |
 | `not-ready` | Hold the issue: reason `repository-not-ready`, cause = the record's cause. |
+| `pending`, `running`, after a recent ready result | Record the issue with the note `readiness-inherited` when the repository's newest finished record of another base revision is `ready` and finished within the last 24 hours. The current record is still checked. Once it finishes, its own result gates later issues. A `not-ready` or `error` record, or one older than 24 hours, is never inherited. |
 | `pending`, `running` | Hold the issue with cause `checking`, unless the record was never claimed 10 minutes after its request while no other attempt of the repository runs (warning `readiness-unclaimed`), or it is still unfinished one hold bound after its request, or the issue has been held as `checking` for longer than one hold bound across base revisions (warning `readiness-overdue`). |
 | `error` | Record the issue with warning `readiness-error`. |
 
 The hold bound follows the manifest's plan: 3 attempts of the attempt
 bound, their backoff, one run bound for an older revision's attempt to
-yield, and 30 minutes of slack. For 2 modules with a 10-minute verification
-timeout it is 5 h 11 min; for 4 modules of 30-minute runs, 13 h 21 min. The
+yield, and 30 minutes of slack. For 2 modules with the maximum 600-second
+verification timeout (20-minute runs) it is 5 h 11 min; the largest
+possible bound, 4 modules of 20-minute runs, is 9 h 11 min. The
 per-issue bound uses the hold's `checking_since`, the start of its
 continuous `checking` period, kept across base revisions (cleared by a
 definitive cause). A base branch that moves faster than one attempt
 therefore never holds an issue forever.
+
+Inheritance exists because, with one lane per repository, every delivery
+moves the base branch. Without it, every next issue of a healthy repository
+would wait a whole attempt on the exact new revision. A base branch rarely
+goes from ready to red in one merge, and when it does, the new record's own
+result gates every issue after it. The 24-hour window
+(`readiness.InheritWindow`) covers a working day's sequence of merges and
+keeps the inherited evidence recent: a repository idle for longer is
+checked on its exact base revision before its next issue. Each inherited
+issue is logged (`intake recorded issue #N: readiness-inherited from base
+revision <sha> (base revision <sha> is still checked)`).
 
 A held issue is recorded and observed nowhere, exactly like a
 [lane hold](repository-lanes.md). The hold row in `intake_lane_holds`
@@ -195,8 +209,10 @@ re-check.
 ## The author's comment
 
 When admission feedback is enabled, the release manager posts one comment
-per hold episode with a definitive cause, after the hold has lasted 2
-minutes and only while a scan renewed it in the last 10 minutes. Each issue
+per hold episode with a definitive cause, once that cause has lasted 2
+minutes since its first observation (`cache-incomplete`: 32 minutes, so
+only after it outlasted the automatic re-check) and only while a scan
+renewed the hold in the last 10 minutes. Each issue
 gets at most 3 such comments over its lifetime. The comment uses a fixed
 template per cause, with the marker `<!-- ai-sdlc:readiness-feedback v1 -->`.
 It tells the author that nothing is wrong with the issue and that it starts
@@ -281,6 +297,14 @@ Upgrade the components together, migrator first:
 1. Migrator (0078 and role provisioning).
 2. Intake, worker, release manager and flow console.
 
+The migrator Job must complete before the new intake starts. The readiness
+gate itself runs under a savepoint and falls back to `gate-unavailable` on
+an older schema, but the lane hold path (`store.HoldIssue`) writes the new
+hold columns (`cause`, `base_revision`, `checking_since`, `cause_since`)
+outside that savepoint. On a schema without 0078, an intake that holds an
+issue for another issue's lane would fail its scan until the migration
+runs.
+
 An intake newer than its schema or grants records issues without the gate,
 logs the warning and counts `gate-unavailable`. An intake newer than its
 worker holds as `checking` for at most the 10-minute claim horizon, then
@@ -297,6 +321,9 @@ column) reports the journal as partial until the migration runs.
   run passes is not run again. Verification's noise rule still applies.
 - A base branch that moves faster than one attempt makes issues fail open
   after the hold bound (`readiness-overdue`) rather than wait.
+- An inherited issue (`readiness-inherited`) can start on a base revision
+  that its own attempt later finds not ready. Verification still decides
+  that issue, and the new result holds every later one.
 - At most 4 modules are checked. A repository with more modules has the
   rest checked only by verification.
 - The doctor reads the current worker pod's log. After a pod restart the

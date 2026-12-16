@@ -102,6 +102,9 @@ ALTER TABLE intake_lane_holds ADD COLUMN base_revision text
 ALTER TABLE intake_lane_holds ADD COLUMN checking_since timestamptz;
 ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_checking_since
     CHECK ((cause = 'checking') = (checking_since IS NOT NULL));
+-- The first observation of the hold's current cause: readiness feedback
+-- settles from it, not from the start of the whole hold.
+ALTER TABLE intake_lane_holds ADD COLUMN cause_since timestamptz;
 ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_shape CHECK (
     (reason = 'repository-busy' AND blocking_issue IS NOT NULL AND cause = '' AND base_revision IS NULL)
     OR (reason = 'repository-not-ready' AND blocking_issue IS NULL AND cause <> '' AND base_revision IS NOT NULL));
@@ -109,7 +112,7 @@ ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_shape CHEC
 -- Readiness feedback: an at-most-once journal of the one issue comment that
 -- tells a held issue's author that the repository is not ready, by a fixed
 -- cause, and that the issue starts by itself once it is (docs/operations/
--- admission-feedback.md#readiness-feedback). One row per hold: the issue and
+-- admission-feedback.md#readiness-feedback). One live (not superseded) row per hold: the issue and
 -- the hold's start (held_since), so a hold that continues across base
 -- revisions gets one comment. The release manager records it (pending) for a
 -- hold with a definitive cause (never checking) and owns the send, exactly as
@@ -127,13 +130,17 @@ CREATE TABLE readiness_feedback (
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     started_at timestamptz,
     finished_at timestamptz,
-    PRIMARY KEY (repository, issue_number, held_since),
+    PRIMARY KEY (repository, issue_number, held_since, created_at),
     CHECK ((comment_id IS NOT NULL) = (state = 'sent')),
     CHECK (state NOT IN ('intent', 'sent', 'uncertain') OR started_at IS NOT NULL),
     CHECK (state <> 'pending' OR started_at IS NULL),
     CHECK ((finished_at IS NOT NULL) = (state IN ('sent', 'uncertain', 'superseded')))
 );
 CREATE INDEX readiness_feedback_pending ON readiness_feedback(created_at) WHERE state = 'pending';
+-- At most one comment per hold: one row that is not superseded. A pending
+-- row superseded before its send (the cause changed, or the hold ended)
+-- leaves room for a later definitive cause of the same hold.
+CREATE UNIQUE INDEX readiness_feedback_one_per_hold ON readiness_feedback(repository, issue_number, held_since) WHERE state <> 'superseded';
 
 ALTER TABLE readiness_feedback ENABLE ROW LEVEL SECURITY;
 ALTER TABLE readiness_feedback FORCE ROW LEVEL SECURITY;

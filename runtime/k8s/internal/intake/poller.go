@@ -73,6 +73,9 @@ type ScanResult struct {
 	// recorded without the readiness gate because it could not run.
 	ReadinessWarnings    []ReadinessWarning
 	ReadinessUnavailable int
+	// ReadinessInherited lists the issues recorded on an earlier base
+	// revision's recent ready result while their own is checked.
+	ReadinessInherited []ReadinessInherited
 }
 type lease struct {
 	token    string
@@ -259,6 +262,9 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			}
 			if outcome.readiness.unavailable {
 				result.ReadinessUnavailable++
+			}
+			if outcome.readiness.inherited != "" {
+				result.ReadinessInherited = append(result.ReadinessInherited, ReadinessInherited{Issue: snapshot.Issue.Number, Base: snapshot.BaseSHA, Inherited: outcome.readiness.inherited})
 			}
 		}
 		if len(issues) < 100 {

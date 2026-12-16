@@ -510,3 +510,38 @@ func TestRunnerYieldsToANewerBaseRevision(t *testing.T) {
 		t.Fatal(line)
 	}
 }
+
+// While the current base revision is checked, a recent ready result of the
+// repository's newest finished record is inherited (dispatch with a note);
+// a not-ready or error result, or one older than InheritWindow, never is.
+// A finished current record always decides by itself.
+func TestGateInheritsOnlyARecentReadyResult(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	holdMax := HoldMaxFor(manifest())
+	previous := func(state string, age time.Duration) *store.FinishedReadiness {
+		return &store.FinishedReadiness{BaseRevision: base, State: state, FinishedAt: now.Add(-age)}
+	}
+	checking := Decision{Action: Hold, Cause: store.HoldCauseChecking}
+	for _, tc := range []struct {
+		name   string
+		record store.Readiness
+		want   Decision
+	}{
+		{"pending inherits", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessReady, time.Hour)},
+			Decision{Action: Dispatch, Note: NoteInherited, Inherited: base}},
+		{"running inherits", store.Readiness{State: store.ReadinessRunning, Attempts: 1, RequestedAt: now, Previous: previous(store.ReadinessReady, InheritWindow)},
+			Decision{Action: Dispatch, Note: NoteInherited, Inherited: base}},
+		{"too old", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessReady, InheritWindow+time.Second)}, checking},
+		{"previous not ready", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessNotReady, time.Minute)}, checking},
+		{"previous error", store.Readiness{State: store.ReadinessPending, RequestedAt: now, Previous: previous(store.ReadinessError, time.Minute)}, checking},
+		{"no previous", store.Readiness{State: store.ReadinessPending, RequestedAt: now}, checking},
+		{"current not ready decides", store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed, Previous: previous(store.ReadinessReady, time.Minute)},
+			Decision{Action: Hold, Cause: store.CauseBaselineRed}},
+		{"current error decides", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure, Previous: previous(store.ReadinessReady, time.Minute)},
+			Decision{Action: Warn, Warning: WarnError}},
+	} {
+		if got := Gate(tc.record, now, holdMax, time.Time{}); got != tc.want {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+	}
+}

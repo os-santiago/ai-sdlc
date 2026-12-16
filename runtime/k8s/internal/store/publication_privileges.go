@@ -71,5 +71,5 @@ var readinessFeedbackSenderPrivileges = []string{
 	`GRANT SELECT ON readiness_feedback TO aisdlc_release_manager`,
 	`GRANT INSERT(repository,issue_number,held_since,cause) ON readiness_feedback TO aisdlc_release_manager`,
 	`GRANT UPDATE(state,comment_id,started_at,finished_at) ON readiness_feedback TO aisdlc_release_manager`,
-	`GRANT SELECT(repository,issue_number,reason,cause,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_release_manager`,
+	`GRANT SELECT(repository,issue_number,reason,cause,cause_since,held_since,observed_at,released_at) ON intake_lane_holds TO aisdlc_release_manager`,
 }

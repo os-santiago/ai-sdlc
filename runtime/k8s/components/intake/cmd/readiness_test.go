@@ -24,10 +24,12 @@ func TestHoldLinesNameReadinessHoldsAndWarnings(t *testing.T) {
 			{Issue: 71, Reason: store.LaneHoldNotReady, Cause: store.HoldCauseChecking, Base: readinessBase}},
 		ReadinessWarnings:    []intake.ReadinessWarning{{Issue: 72, Base: readinessBase, Warning: "readiness-error"}},
 		ReadinessUnavailable: 2,
+		ReadinessInherited:   []intake.ReadinessInherited{{Issue: 73, Base: readinessBase, Inherited: strings.Repeat("f", 40)}},
 	})
 	want := []string{
 		"intake held issue #70: repository-not-ready cause=baseline-red (base revision " + readinessBase + ")",
 		"warning: intake recorded issue #72 without a ready repository: readiness-error (base revision " + readinessBase + ")",
+		"intake recorded issue #73: readiness-inherited from base revision " + strings.Repeat("f", 40) + " (base revision " + readinessBase + " is still checked)",
 		"warning: intake repository readiness gate unavailable; recorded 2 issue transitions without it",
 	}
 	if !slices.Equal(lines, want) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -337,5 +338,71 @@ func TestHeadReadinessIsRefreshedOnlyWhileIssuesNeedIt(t *testing.T) {
 	last := now.Add(-ReadinessRefresh)
 	if HeadReadinessDue(last, now, false) || !HeadReadinessDue(last, now, true) || HeadReadinessDue(now.Add(-time.Minute), now, true) {
 		t.Fatal("refresh")
+	}
+}
+
+// addIssue adds an eligible issue to the fixture source.
+func (f laneFixture) addIssue(n int) {
+	issue := f.lanes.issues[f.anyIssue()]
+	issue.ID, issue.Number, issue.Title, issue.UpdatedAt = int64(1000+n), n, "feat: lane fixture "+strconv.Itoa(n), time.Now().UTC()
+	f.lanes.issues[n] = issue
+}
+
+func (f laneFixture) anyIssue() int {
+	for n := range f.lanes.issues {
+		return n
+	}
+	return 0
+}
+
+// A healthy repository does not wait a whole attempt on every base move:
+// while the new base revision is checked, an issue is recorded on the
+// previous base revision's recent ready result (readiness-inherited); once
+// the new revision's own result is not ready, it gates later issues. A
+// not-ready, error or too-old previous result is never inherited.
+func TestReadinessGateInheritsARecentReadyResultWhileTheHeadIsChecked(t *testing.T) {
+	f := readinessSetup(t, 80)
+	f.poller.ConcurrentLanes = true
+	ready := f.lanes.main
+	f.scan(t)
+	f.finish(t, ready, store.ReadinessReady, "")
+	if f.scan(t).Recorded != 1 {
+		t.Fatal("not recorded on the ready base")
+	}
+	f.lanes.main = strings.Repeat("b", 40)
+	f.addIssue(81)
+	inherited := f.scan(t)
+	if inherited.Recorded != 1 || len(inherited.Holds) != 0 || len(inherited.ReadinessWarnings) != 0 || len(inherited.ReadinessInherited) != 1 ||
+		inherited.ReadinessInherited[0] != (ReadinessInherited{Issue: 81, Base: f.lanes.main, Inherited: ready}) || f.recorded(t, 81) != f.lanes.main {
+		t.Fatalf("%+v", inherited)
+	}
+	if f.readinessState(t, f.lanes.main) != store.ReadinessPending {
+		t.Fatal("the head is no longer checked")
+	}
+	f.finish(t, f.lanes.main, store.ReadinessNotReady, store.CauseBaselineRed)
+	f.addIssue(82)
+	if held := f.scan(t); held.Recorded != 0 || len(held.Holds) != 1 || held.Holds[0].Issue != 82 || held.Holds[0].Cause != store.CauseBaselineRed {
+		t.Fatalf("the head's own result did not gate %+v", held)
+	}
+	// The newest finished record is not ready: nothing is inherited.
+	f.lanes.main = strings.Repeat("c", 40)
+	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
+		t.Fatalf("inherited from a not-ready record %+v", held)
+	}
+	// An error record is never inherited either.
+	f.exec(t, `UPDATE repository_readiness SET state='error',cause='infrastructure',attempts=3 WHERE base_revision=$1`, strings.Repeat("b", 40))
+	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
+		t.Fatalf("inherited from an error record %+v", held)
+	}
+	// A ready result older than the inherit window is not inherited.
+	f.exec(t, `UPDATE repository_readiness SET state='ready',cause='' WHERE base_revision=$1`, strings.Repeat("b", 40))
+	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE base_revision=$2`,
+		int64((readiness.InheritWindow+time.Hour)/time.Second), strings.Repeat("b", 40))
+	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.HoldCauseChecking || len(held.ReadinessInherited) != 0 {
+		t.Fatalf("inherited a stale result %+v", held)
+	}
+	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp() WHERE base_revision=$1`, strings.Repeat("b", 40))
+	if open := f.scan(t); open.Recorded != 1 || len(open.ReadinessInherited) != 1 {
+		t.Fatalf("a recent ready result was not inherited %+v", open)
 	}
 }

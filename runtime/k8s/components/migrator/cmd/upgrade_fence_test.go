@@ -77,7 +77,7 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
  DROP TABLE public.repository_readiness;
  DROP POLICY readiness_feedback_reader ON public.intake_lane_holds;
  DELETE FROM public.intake_lane_holds WHERE reason<>'repository-busy';
- ALTER TABLE public.intake_lane_holds DROP CONSTRAINT intake_lane_holds_reason_shape, DROP COLUMN cause, DROP COLUMN base_revision;
+ ALTER TABLE public.intake_lane_holds DROP CONSTRAINT intake_lane_holds_reason_shape, DROP CONSTRAINT intake_lane_holds_checking_since, DROP COLUMN checking_since, DROP COLUMN cause_since, DROP COLUMN cause, DROP COLUMN base_revision;
  ALTER TABLE public.intake_lane_holds DROP CONSTRAINT intake_lane_holds_reason_check;
  ALTER TABLE public.intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_check CHECK (reason IN ('repository-busy'));
  ALTER TABLE public.intake_lane_holds ALTER COLUMN blocking_issue SET NOT NULL;

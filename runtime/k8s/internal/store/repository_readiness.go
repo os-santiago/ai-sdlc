@@ -109,6 +109,18 @@ type Readiness struct {
 	// another base revision of the repository is running: attempts run one
 	// at a time, so this record waits for it.
 	RepositoryRunning bool
+	// Previous (RequestReadiness only) is the repository's newest finished
+	// record of another base revision (ready, not-ready or error, by
+	// request time), or nil: the gate may inherit a recent ready result
+	// from it while this record is checked (readiness.InheritWindow).
+	Previous *FinishedReadiness
+}
+
+// FinishedReadiness is a finished record as the gate reads it to inherit.
+type FinishedReadiness struct {
+	BaseRevision string
+	State        string
+	FinishedAt   time.Time
 }
 
 // ReadinessRun is one PipelineRun of an attempt.
@@ -215,8 +227,9 @@ func scanReadiness(row interface{ Scan(...any) error }) (Readiness, error) {
 // RequestReadiness returns the readiness record of the repository's base
 // revision, requesting it (pending) when there is none, in the intake's
 // transaction. A new request supersedes every older pending record of the
-// repository that no attempt has claimed yet, so at most one run per base
-// revision is spent and none on a base revision that is no longer current.
+// repository that is not running (never claimed, or waiting for a retry),
+// so at most one run per base revision is spent and none on a base revision
+// that is no longer current.
 // A superseded record of this base revision (the base branch moved back to
 // it) is requested again.
 func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) (Readiness, error) {
@@ -249,8 +262,11 @@ func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) 
 			return Readiness{}, ErrReadiness
 		}
 	}
+	// Any older pending record is superseded, also one waiting for a retry
+	// after an infrastructure error or returned by a yield or a lapsed
+	// lease (started_at set): its result would gate no issue.
 	if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='superseded',finished_at=GREATEST(clock_timestamp(),requested_at)
- WHERE repository=$1 AND base_revision<>$2 AND state='pending' AND started_at IS NULL AND requested_at<=(SELECT requested_at FROM repository_readiness WHERE repository=$1 AND base_revision=$2)`, repository, base); err != nil {
+ WHERE repository=$1 AND base_revision<>$2 AND state='pending' AND requested_at<=(SELECT requested_at FROM repository_readiness WHERE repository=$1 AND base_revision=$2)`, repository, base); err != nil {
 		return Readiness{}, ErrReadiness
 	}
 	r, err := scanReadiness(tx.QueryRowContext(ctx, `SELECT `+readinessColumns+` FROM repository_readiness WHERE repository=$1 AND base_revision=$2`, repository, base))
@@ -258,6 +274,15 @@ func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) 
 		return Readiness{}, ErrReadiness
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM repository_readiness WHERE repository=$1 AND base_revision<>$2 AND state='running' AND lease_until>clock_timestamp())`, repository, base).Scan(&r.RepositoryRunning); err != nil {
+		return Readiness{}, ErrReadiness
+	}
+	var previous FinishedReadiness
+	err = tx.QueryRowContext(ctx, `SELECT base_revision,state,finished_at FROM repository_readiness WHERE repository=$1 AND base_revision<>$2 AND state IN ('ready','not-ready','error')
+ ORDER BY requested_at DESC LIMIT 1`, repository, base).Scan(&previous.BaseRevision, &previous.State, &previous.FinishedAt)
+	switch {
+	case err == nil:
+		r.Previous = &previous
+	case !errors.Is(err, sql.ErrNoRows):
 		return Readiness{}, ErrReadiness
 	}
 	return r, nil
@@ -341,7 +366,10 @@ func RequestBaseReadiness(ctx context.Context, db *DB, repository, base string) 
 // attempt under a lease: a pending record whose retry time has come, or a
 // running record whose lease lapsed (its attempt counts). A running record
 // whose lease lapsed on its last attempt is recorded as ReadinessError
-// first, so a crashed worker never leaves a record running. Attempts of one
+// first, so a crashed worker never leaves a record running. Only the
+// repository's newest record (by request time, superseded ones aside) is
+// claimed: an older pending or lapsed record is never run once a newer base
+// revision was requested, even after the newer one finished. Attempts of one
 // repository run one at a time: nothing is claimed while another record of
 // the repository is running under a live lease, and claims of one repository
 // are serialized by a transaction-scoped advisory lock. It returns false
@@ -359,6 +387,15 @@ func (db *DB) ClaimReadiness(ctx context.Context, repository string, lease time.
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('ai-sdlc.repository-readiness:'||$1, 0))`, repository); err != nil {
 			return err
 		}
+		// A lapsed running record of an older base revision than another
+		// record of the repository is returned to pending as never claimed
+		// (like a yield), for the intake's next request to supersede, and
+		// is never claimed again while the newer record exists.
+		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness r SET state='pending',attempts=GREATEST(r.attempts-1,0),lease_token=NULL,lease_until=NULL,started_at=NULL,next_attempt_at=clock_timestamp()
+ WHERE r.repository=$1 AND r.state='running' AND r.lease_until<=clock_timestamp()
+  AND EXISTS (SELECT 1 FROM repository_readiness n WHERE n.repository=$1 AND n.requested_at>r.requested_at AND n.state<>'superseded')`, repository); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='error',cause='infrastructure',lease_token=NULL,lease_until=NULL,finished_at=clock_timestamp()
  WHERE repository=$1 AND state='running' AND lease_until<=clock_timestamp() AND attempts>=$2`, repository, ReadinessMaxAttempts); err != nil {
 			return err
@@ -369,6 +406,7 @@ func (db *DB) ClaimReadiness(ctx context.Context, repository string, lease time.
  WHERE (r.repository,r.base_revision)=(SELECT repository,base_revision FROM repository_readiness
   WHERE repository=$1 AND attempts<$4 AND ((state='pending' AND next_attempt_at<=clock_timestamp()) OR (state='running' AND lease_until<=clock_timestamp()))
   AND NOT EXISTS (SELECT 1 FROM repository_readiness o WHERE o.repository=$1 AND o.state='running' AND o.lease_until>clock_timestamp())
+  AND NOT EXISTS (SELECT 1 FROM repository_readiness n WHERE n.repository=$1 AND n.requested_at>repository_readiness.requested_at AND n.state<>'superseded')
   ORDER BY requested_at DESC LIMIT 1 FOR UPDATE SKIP LOCKED)
  RETURNING r.repository,r.base_revision,r.attempts,r.lease_until`, repository, token, int64(lease/time.Second), ReadinessMaxAttempts).Scan(&claim.Repository, &claim.BaseRevision, &claim.Attempt, &claim.Until)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -476,7 +514,9 @@ func (db *DB) FinishReadiness(ctx context.Context, claim ReadinessClaim, o Readi
 // changes, so a readiness feedback comment is posted once per hold. While
 // the cause is checking, checking_since keeps the start of the continuous
 // checking period across base revisions (the gate's per-issue bound,
-// ReadinessCheckingSince); it is NULL for a definitive cause.
+// ReadinessCheckingSince); it is NULL for a definitive cause. cause_since
+// is the first observation of the current cause (readiness feedback
+// settles from it).
 func HoldIssueNotReady(ctx context.Context, tx *sql.Tx, repository string, issue int, cause, base string) (bool, error) {
 	if tx == nil || !laneRepository.MatchString(repository) || issue < 1 || !readinessRevision.MatchString(base) || !validHoldCause(cause) {
 		return false, ErrLaneCheck
@@ -486,11 +526,12 @@ func HoldIssueNotReady(ctx context.Context, tx *sql.Tx, repository string, issue
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, ErrLaneCheck
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO intake_lane_holds AS h(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since)
- VALUES($1,$2,NULL,'`+LaneHoldNotReady+`',$3,$4,CASE WHEN $3='`+HoldCauseChecking+`' THEN now() END)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO intake_lane_holds AS h(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since,cause_since)
+ VALUES($1,$2,NULL,'`+LaneHoldNotReady+`',$3,$4,CASE WHEN $3='`+HoldCauseChecking+`' THEN now() END,now())
  ON CONFLICT(repository,issue_number) DO UPDATE SET blocking_issue=NULL,reason=EXCLUDED.reason,cause=EXCLUDED.cause,base_revision=EXCLUDED.base_revision,
   checking_since=CASE WHEN EXCLUDED.cause<>'`+HoldCauseChecking+`' THEN NULL
    WHEN h.released_at IS NULL AND h.cause='`+HoldCauseChecking+`' AND h.checking_since IS NOT NULL THEN h.checking_since ELSE now() END,
+  cause_since=CASE WHEN h.released_at IS NULL AND h.reason='`+LaneHoldNotReady+`' AND h.cause=EXCLUDED.cause AND h.cause_since IS NOT NULL THEN h.cause_since ELSE now() END,
   held_since=CASE WHEN h.released_at IS NULL THEN h.held_since ELSE now() END,
   observed_at=GREATEST(now(),h.held_since), released_at=NULL`, repository, issue, cause, base); err != nil {
 		return false, ErrLaneCheck

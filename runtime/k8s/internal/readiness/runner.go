@@ -28,7 +28,9 @@ const attemptMargin = 5 * time.Minute
 // its last run: every module run Runs times, each within run. It is the
 // worst case (every first run failed); a run still going when it passes is
 // cancelled and the attempt is an infrastructure error (retried, then failed
-// open). With MaxModules modules and MaxRunBound it is 4 h 5 min.
+// open). The manifest caps the verification timeout at 600 s, so the run
+// bound is at most 20 minutes and an attempt at most 2 h 45 min (MaxModules
+// modules).
 func AttemptBoundFor(modules int, run time.Duration) time.Duration {
 	return time.Duration(Runs*max(modules, 1))*run + attemptMargin
 }
