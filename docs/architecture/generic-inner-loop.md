@@ -830,6 +830,82 @@ without its decision, and the flow console then shows the generic
 `uncertain`. The verifier, migrator and flow console images must come from
 the same revision. No chart value or installer option changes.
 
+### Baseline noise rule (`decide/v10`, issue #1317)
+
+Before `decide/v10` a test that passed on the candidate and failed in the
+cross run counted as fail-to-pass whatever the baseline showed. Since
+verification runs Failsafe integration tests that start the packaged
+application, such a test can fail because the application did not report
+its start in time under load (quarkus-super-heroes#87: rest-villains
+`UIResourceIT` errored with "Unable to determine the status of the running
+process"). A test in a module the candidate never touched that failed that
+way in the cross run (or in both the baseline and the cross run) and passed
+on the candidate passed a candidate whose own tests failed nowhere.
+
+With a report, a test that passes on the candidate and fails in the cross
+run is no longer counted in `failToPass` when:
+
+1. it already fails in the baseline report (`baselineNoise`): the base code
+   fails it without the candidate's tests, so its cross failure says nothing
+   about them;
+2. it is in the baseline report and its class, as the candidate run recorded
+   it, maps to none of the test source files the candidate adds or modifies
+   (`crossNoise`). The test's own source is then the base code's in both
+   runs, so a different result is either nondeterminism or an indirect
+   effect of a changed test resource, helper or base class, and neither
+   shows that the test checks the change. A modified test still counts.
+
+A class maps to a changed test source file in two ways. A class-per-file
+source (`.java`, `.kt`, `.scala`, `.groovy`, and a `.py` module) maps
+through the same keys the [compile-failure rule](#verification-with-the-repositorys-own-tests-repository-testsv1)
+uses. A JavaScript, TypeScript, Go or Python source also maps when the
+classname is the file's own path, or a trailing part of it (Vitest and Jest
+reporters write `src/foo.test.ts`, relative to their root). Any other changed
+file, such as a test resource, maps to nothing, so adding
+`src/test/resources/.../UIResourceIT.txt` cannot bring a flaky, untouched
+`UIResourceIT` back as evidence.
+
+New tests are read as before, and a test failing in the baseline was already
+no regression. A candidate left without evidence is refused as the
+repairable `no-failing-test`, also when the discarded test is one it
+changed: a new test that fails on the base code answers it. The summary
+carries both counts (omitted when zero, so other summaries are unchanged),
+and the independent reviewer is told how many tests were not counted. An
+empty baseline report (a base that does not build) makes every test new, so
+neither exclusion applies; this is a known limit, not a change.
+
+A baseline that fails only in an untouched test never refuses a candidate by
+itself, before or after this rule: such a test is neither a regression nor
+evidence. A flake in the candidate run stays `candidate-failed`, since one run
+cannot tell it from a regression the candidate caused. Neither is an
+infrastructure stop: unlike the [infrastructure kill rule](#infrastructure-kill-rule-decidev9-issue-1303),
+the runner observes nothing, and the only signal is untrusted test output.
+Lower the flake rate in the manifest instead (for Quarkus integration tests,
+`quarkus.test.wait-time`; see
+[project manifest installation](../operations/project-manifest-installation.md#run-the-tests-of-the-required-ci-check-integration-tests)).
+
+*Fail-closed.* The rule only removes evidence: it can turn a pass into a
+refusal, never a refusal into a pass. A candidate cannot produce baseline
+noise, since the baseline runs the base code only; in the cross run, a
+failure of an existing test it did not change is what the rule discards.
+The cost is yield. These no longer count, so such a candidate gets the
+repairable `no-failing-test` and needs a new failing test:
+
+| Language | Evidence that no longer counts |
+|---|---|
+| any | a test the base code already fails, changed or not (a fix to a broken test, or an integration test that failed in both base code runs) |
+| Go | a table case added to an existing test without `t.Run` (no new test identity; a Go classname is the package path); an existing test whose golden file under `testdata` changed while the test file did not |
+| JavaScript, TypeScript | a modified existing `it()` whose reporter writes a classname other than the file's path |
+| Python | a modified test method of a pytest class (its classname adds the class to the module path) |
+| Java and other class-per-file languages | a resource-driven test whose resource changed but not its class; a test that fails on the base code only through a changed shared helper or base class; a class in a file named otherwise (a Kotlin file) |
+
+**Upgrade.** Commands signed under `decide/v9` no longer verify, so drain the
+inner loop (no verification queued or claimed) before upgrading. No result
+line field, decision, migration, chart value or installer option changes.
+The verifier and
+reviewer images must come from the same revision, as they already must (the
+reviewer decodes the summary strictly).
+
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the
 read-only reviewer receives the changed test files for that judgement.
