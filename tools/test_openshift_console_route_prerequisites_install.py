@@ -1,0 +1,279 @@
+"""openshift up's console route prerequisites (#1351) against the mocked cluster:
+the oauth-proxy cookie Secret and the console Group, created once when
+absent, never replaced or read, and refused in the preflight with a named
+reason when creation is disabled or forbidden."""
+import io
+import json
+import re
+from contextlib import redirect_stdout
+import unittest
+
+# Module import, so unittest does not collect that module's tests again here.
+import test_openshift_up_install as base
+import openshift_console_route_prerequisites as prerequisites
+import openshift_up as up
+
+SECRET = 'console-cookie'
+GROUP = 'ai-sdlc-console'
+NAMESPACE = 'ai-sdlc-runtime'
+MISSING = prerequisites.REASON
+
+
+def console(**changes):
+    return {'route': dict(base.CONSOLE['route'], **changes)}
+
+
+def existing_secret():
+    return {'kind': 'Secret', 'type': 'Opaque', 'metadata': {'name': SECRET, 'namespace': NAMESPACE, 'uid': 'kept'},
+            'data': {'session_secret': 'b3BlcmF0b3Itb3duZWQ='}}
+
+
+class PrerequisiteTests(base.Base):
+    def up(self, fake=None, installer=None, **changes):
+        fake = fake or base.registry_cluster()
+        installer = installer or base.Installer()
+        config = dict({'console': console()}, **changes)
+        code, out = self.main(['up', '--config', str(self.write(**config))], fake, installer)
+        self.assertEqual(code, 0)
+        return fake, installer, json.loads(out)
+
+    def created_secret(self, fake):
+        return fake.find('secrets', SECRET, NAMESPACE)
+
+    def assert_value_never_shown(self, fake, out=''):
+        value = self.created_secret(fake)['stringData']['session_secret']
+        for call in fake.calls:
+            self.assertFalse(any(value in arg for arg in call), 'the value is never in an argv')
+        self.assertNotIn(value, out)
+        self.assertNotIn(value, self.stderr)
+
+    # -- created when absent --------------------------------------------------
+
+    def test_a_fresh_cluster_gets_the_secret_and_an_empty_group_before_the_installer(self):
+        fake, installer, report = self.up()
+        item = self.created_secret(fake)
+        # 16 random bytes in hex (openssl rand -hex 16), generated in-process, under the one key the proxy reads.
+        self.assertEqual(set(item['stringData']), {'session_secret'})
+        self.assertRegex(item['stringData']['session_secret'], r'\A[0-9a-f]{32}\Z')
+        self.assertNotIn('data', item)
+        self.assertEqual(item['type'], 'Opaque')
+        self.assertTrue(up.is_up_owned(item, base.UID, 'ai-sdlc-beta'))
+        group = fake.find(up.GROUP, GROUP)
+        self.assertEqual(group['users'], [])
+        self.assertTrue(up.is_up_owned(group, base.UID, 'ai-sdlc-beta'))
+        # After the bootstrap tier prepared ai-sdlc-runtime, before the installer.
+        order = [m for m in fake.mutations if m[:2] in (('create', 'Namespace'), ('create', 'Secret'), ('create', 'Group'))]
+        self.assertLess(order.index(('create', 'Namespace', NAMESPACE)), order.index(('create', 'Secret', SECRET)))
+        self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
+        # The report: names and created or present, nothing else.
+        self.assertEqual(report['consoleRoutePrerequisites']['cookieSecret'],
+                         {'namespace': NAMESPACE, 'name': SECRET, 'key': 'session_secret', 'action': 'created'})
+        self.assertEqual(report['consoleRoutePrerequisites']['group']['action'], 'created')
+        self.assertIn('adm groups add-users ' + GROUP, report['consoleRoutePrerequisites']['group']['note'])
+        self.assert_value_never_shown(fake, json.dumps(report))
+
+    def test_each_run_generates_a_new_random_value(self):
+        first, _, _ = self.up()
+        second, _, _ = self.up()
+        self.assertNotEqual(self.created_secret(first)['stringData'], self.created_secret(second)['stringData'])
+
+    def test_members_populate_the_group_up_creates(self):
+        fake, _, report = self.up(console=console(members=['alice', 'bob@example.com']))
+        self.assertEqual(fake.find(up.GROUP, GROUP)['users'], ['alice', 'bob@example.com'])
+        self.assertEqual(report['consoleRoutePrerequisites']['group'],
+                         {'name': GROUP, 'action': 'created', 'members': ['alice', 'bob@example.com']})
+
+    def test_kubeconfig_mode_prepares_the_runtime_namespace_first(self):
+        fake, _, report = self.up(installerIdentity={'mode': 'kubeconfig'})
+        creates = [m for m in fake.mutations if m[0] == 'create' and m[2] in (NAMESPACE, SECRET)]
+        self.assertEqual(creates, [('create', 'Namespace', NAMESPACE), ('create', 'Secret', SECRET)])
+        namespace = fake.find('namespaces', NAMESPACE)
+        expected = up.runtime_namespace_object(json.loads(self.write().read_text()), base.UID)
+        self.assertEqual(namespace['metadata']['labels'], expected['metadata']['labels'])
+        self.assertEqual(report['consoleRoutePrerequisites']['namespace'], {'name': NAMESPACE, 'action': 'created'})
+        # Prepared by up: not foreign to a rerun.
+        self.assertFalse(up.foreign_installation(up.Cluster({'kubeconfig': 'k', 'context': 'admin'}, {'kubectl': 'kubectl'},
+                                                            fake, fake.sleep, fake.clock), base.UID))
+
+    def test_a_secret_created_since_the_preflight_is_reported_present(self):
+        fake = base.registry_cluster()
+        fake.create_errors['Secret'] = 'Error from server (AlreadyExists): secrets "console-cookie" already exists'
+        _, installer, report = self.up(fake)
+        self.assertEqual(report['consoleRoutePrerequisites']['cookieSecret']['action'], 'present')
+        self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
+
+    def test_a_failed_create_names_the_reason_and_withholds_kubectl_output(self):
+        fake, installer = base.registry_cluster(), base.Installer()
+        fake.create_errors['Secret'] = ('The Secret "console-cookie" is invalid: stringData.session_secret: '
+                                        'Invalid value: "echoed-value"')
+        with self.assertRaisesRegex(ValueError, '^' + MISSING + ': cookie-secret: cannot create Secret '
+                                    'ai-sdlc-runtime/console-cookie') as raised:
+            self.main(['up', '--config', str(self.write(console=console()))], fake, installer)
+        self.assertNotIn('echoed-value', str(raised.exception))
+        self.assertEqual([c[0] for c in installer.calls], ['plan'])
+
+    # -- untouched when present -----------------------------------------------
+
+    def test_an_existing_secret_and_group_are_never_replaced_or_read(self):
+        fake = base.registry_cluster()
+        fake.add(existing_secret())
+        fake.add({'kind': 'Group', 'metadata': {'name': GROUP, 'uid': 'g'}, 'users': ['carol']})
+        _, installer, report = self.up(fake, console=console(members=['carol', 'dave']))
+        self.assertFalse([m for m in fake.mutations if m[2:] in ((SECRET,), (GROUP,))], fake.mutations)
+        self.assertEqual(self.created_secret(fake), dict(existing_secret(), metadata=dict(
+            existing_secret()['metadata'])), 'unchanged')
+        self.assertEqual(fake.find(up.GROUP, GROUP)['users'], ['carol'])
+        # The only Secret request is the existence check by name: no -o, so
+        # kubectl asks for the server-side table, never the object's data.
+        # (kubectl auth can-i, the installer identity's access checks, reads nothing.)
+        secret_calls = [c for c in fake.calls if c[7:9] != ['auth', 'can-i']
+                        and any(re.fullmatch(r'secrets?(/.*)?', a) for a in c)]
+        self.assertEqual([c[7:] for c in secret_calls],
+                         [['get', 'secret', SECRET, '-n', NAMESPACE, '--ignore-not-found', '--no-headers']])
+        self.assertFalse(any(a.startswith(('-o', '--output')) for c in secret_calls for a in c))
+        self.assertNotIn('b3BlcmF0b3Itb3duZWQ=', json.dumps(report) + self.stderr)
+        result = report['consoleRoutePrerequisites']
+        self.assertEqual(result['cookieSecret']['action'], 'present')
+        self.assertEqual(result['group']['action'], 'present')
+        self.assertIn('console.route.members it does not list: dave', result['group']['note'])
+        self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
+
+    def test_a_rerun_creates_nothing(self):
+        fake, _, _ = self.up()
+        value = self.created_secret(fake)['stringData']
+        fake.mutations.clear()
+        _, _, report = self.up(fake)
+        self.assertFalse([m for m in fake.mutations if m[2:] in ((SECRET,), (GROUP,))])
+        self.assertEqual(self.created_secret(fake)['stringData'], value)
+        self.assertEqual({k: report['consoleRoutePrerequisites'][k]['action'] for k in ('cookieSecret', 'group')},
+                         {'cookieSecret': 'present', 'group': 'present'})
+
+    def test_down_removes_the_group_up_created(self):
+        fake, _, _ = self.up()
+        config = up.load(self.write(console=console()))
+        cluster = up.Cluster(config, {'kubectl': 'kubectl', 'helm': 'helm'}, fake, fake.sleep, fake.clock)
+        self.assertIn(GROUP, [item['name'] for item in up.plan_down(config, cluster)['adminGroups']])
+
+    # -- refused in the preflight ----------------------------------------------
+
+    def refused(self, fake, pattern, **changes):
+        installer = base.Installer()
+        with self.assertRaisesRegex(ValueError, pattern):
+            self.main(['up', '--config', str(self.write(**dict({'console': console()}, **changes)))], fake, installer)
+        # Before any change, the operators and the installer's Helm wait.
+        self.assertEqual(fake.mutations, [])
+        self.assertEqual([c[0] for c in installer.calls], ['plan'])
+
+    def test_creation_disabled_refuses_an_absent_secret_with_the_named_reason(self):
+        fake = base.registry_cluster()
+        self.refused(fake, '^' + MISSING + r': cookie-secret: Secret ai-sdlc-runtime/console-cookie \(key session_secret\) '
+                     r'is absent and console.route.prepare is false\. Nothing was changed\. Create it once .*'
+                     r'openssl rand -hex 16', console=console(prepare=False))
+        self.assertEqual(fake.secret_checks, [SECRET])
+
+    def test_creation_disabled_refuses_an_absent_group_with_the_named_reason(self):
+        fake = base.registry_cluster()
+        fake.add(existing_secret())
+        self.refused(fake, '^' + MISSING + ': group: Group ai-sdlc-console is absent and console.route.prepare is false'
+                     r'.*adm groups new ai-sdlc-console', console=console(prepare=False))
+
+    def test_creation_disabled_passes_when_both_exist(self):
+        fake = base.registry_cluster()
+        fake.add(existing_secret())
+        fake.add({'kind': 'Group', 'metadata': {'name': GROUP}, 'users': []})
+        _, _, report = self.up(fake, console=console(prepare=False))
+        self.assertEqual(report['consoleRoutePrerequisites']['cookieSecret']['action'], 'present')
+
+    def test_a_forbidden_secret_create_is_refused_with_the_named_reason(self):
+        fake = base.registry_cluster()
+        fake.can_i = ['no']
+        self.refused(fake, '^' + MISSING + ': cookie-secret: .*may not create secrets in ai-sdlc-runtime '
+                     r'\(kubectl auth can-i\)\. Nothing was changed')
+        self.assertIn(['auth', 'can-i', 'create', 'secrets', '-n', NAMESPACE], [c[7:] for c in fake.calls])
+
+    def test_a_forbidden_group_create_is_refused_with_the_named_reason(self):
+        fake = base.registry_cluster()
+        fake.add(existing_secret())
+        fake.can_i = ['no']
+        self.refused(fake, '^' + MISSING + ': group: Group ai-sdlc-console is absent and the administrator identity '
+                     'may not create groups')
+
+    def test_a_failed_existence_check_is_refused_and_withholds_detail(self):
+        fake = base.registry_cluster()
+        fake.secret_check_error = 'Error from server (Forbidden): secrets "console-cookie" is forbidden: User "x"'
+        self.refused(fake, '^' + MISSING + r': cookie-secret: cannot check whether Secret ai-sdlc-runtime/console-cookie '
+                     r'exists \(kubectl exit 1: Error from server \(Forbidden\) \(detail withheld\)\)')
+
+    # -- plan, status, configuration -------------------------------------------
+
+    def plan(self, **changes):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write(**dict({'console': console()}, **changes))), '--plan'],
+                    runner=None, installer=None)
+        return json.loads(out.getvalue())
+
+    def test_plan_lists_the_step_before_the_oauth_check_and_the_installer(self):
+        plan = self.plan()
+        names = [step['step'] for step in plan['steps']]
+        self.assertLess(names.index('console-route-prerequisites'), names.index('console-oauth-reach'))
+        step = plan['steps'][names.index('console-route-prerequisites')]
+        self.assertEqual(step['identity'], 'admin')
+        self.assertEqual([(i['kind'], i['name']) for i in step['createIfAbsent']], [('Secret', SECRET), ('Group', GROUP)])
+        self.assertIn('in-process (Python secrets)', step['createIfAbsent'][0]['value'])
+        self.assertIn('installer-identity', step['createIfAbsent'][0]['namespaceCreatedBy'])
+        self.assertIn(MISSING + ': cookie-secret', step['preflight'])
+        self.assertIn('never its data', step['preflight'])
+        disabled = self.plan(console=console(prepare=False))['steps']
+        step = next(s for s in disabled if s['step'] == 'console-route-prerequisites')
+        self.assertNotIn('createIfAbsent', step)
+        self.assertIn('console.route.prepare is false', step['preflight'])
+        self.assertNotIn('console-route-prerequisites', [s['step'] for s in self.plan(console=None)['steps']])
+
+    def test_status_reports_both_prerequisites(self):
+        fake = base.registry_cluster()
+        code, out = self.main(['status', '--config', str(self.write(console=console()))], fake)
+        report = json.loads(out)['consoleRoutePrerequisites']
+        self.assertEqual((report['cookieSecret']['state'], report['group']['state']), ('absent', 'absent'))
+        self.assertEqual(report['problems'], [MISSING + ': cookie-secret', MISSING + ': group'])
+        self.assertFalse(json.loads(out)['ready'])
+        fake.add(existing_secret())
+        fake.add({'kind': 'Group', 'metadata': {'name': GROUP}, 'users': []})
+        code, out = self.main(['status', '--config', str(self.write(console=console()))], fake)
+        report = json.loads(out)['consoleRoutePrerequisites']
+        self.assertEqual((report['cookieSecret']['state'], report['group']['state'], report['problems']),
+                         ('present', 'present', []))
+
+    def test_configuration_rules(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        example = json.loads(base.EXAMPLE.read_text())
+        for route in (console(prepare=False), console(members=['alice', 'bob@example.com']), console(prepare=True)):
+            config = dict(example, console=route)
+            jsonschema.validate(config, schema)
+            up.validate(config)
+        cases = {
+            'prepare not a boolean': console(prepare='no'),
+            'invalid member': console(members=['system:admin']),
+            'empty members': console(members=[]),
+            'repeated member': console(members=['alice', 'alice']),
+        }
+        for name, route in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(dict(example, console=route), schema)
+                with self.assertRaises(ValueError):
+                    up.validate(dict(example, console=route))
+        # Rules only the loader enforces.
+        with self.assertRaisesRegex(ValueError, 'console.route.members requires up to create the Group'):
+            up.validate(dict(example, console=console(prepare=False, members=['alice'])))
+        with self.assertRaisesRegex(ValueError, 'console.route.group is admins.group'):
+            up.validate(dict(example, console=console(group='ai-sdlc-admins', members=['alice'])))
+        # up's own fields never reach the installer.
+        argv = up.console_route_args(dict(example, console=console(prepare=False, members=['alice'])))
+        self.assertNotIn('alice', argv)
+        self.assertFalse([a for a in argv if 'prepare' in a or 'member' in a])
+
+
+if __name__ == '__main__':
+    unittest.main()
