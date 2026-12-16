@@ -137,7 +137,7 @@
         "mavenArgs": [
           "-Dtest=!*IT",
           "-Dsurefire.failIfNoSpecifiedTests=false",
-          "-DskipITs=true"
+          "-Dfailsafe.failIfNoSpecifiedTests=false"
         ],
         "browser": true
       },
@@ -148,7 +148,7 @@
         "mavenArgs": [
           "-Dtest=!*IT",
           "-Dsurefire.failIfNoSpecifiedTests=false",
-          "-DskipITs=true"
+          "-Dfailsafe.failIfNoSpecifiedTests=false"
         ],
         "browser": true
       }
