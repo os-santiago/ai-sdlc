@@ -1098,18 +1098,25 @@ TEST_SUFFIXES = ('.java', '.kt', '.groovy', '.scala')
 _DOCKER_SOURCE = re.compile(r'\borg\.testcontainers\b|@Testcontainers\b|\bGenericContainer\b|'
                             r'\bDockerComposeContainer\b|\bComposeContainer\b|\bDockerClientFactory\b|'
                             r'spring\.docker\.compose\.skip\.in-tests\s*=\s*false')
-# A test that skips itself without Docker: it is a gap, not a failure.
-_DOCKER_GATED = re.compile(r'disabledWithoutDocker\s*=\s*true|\bisDockerAvailable\s*\(|'
-                           r'@EnabledIfDockerAvailable\b|@DisabledIfDockerUnavailable\b')
+# A test that skips itself without Docker: it is a gap, not a failure. The
+# class-level forms are JUnit extensions that subclasses inherit, so they
+# gate in any class (a gated abstract base gates its tests); a call to
+# isDockerAvailable() gates only a test class, since a helper making the call
+# may still start containers for the tests that use it.
+_DOCKER_CLASS_GATE = re.compile(r'disabledWithoutDocker\s*=\s*true|@EnabledIfDockerAvailable\b|'
+                                r'@DisabledIfDockerUnavailable\b')
+_DOCKER_CALL_GATE = re.compile(r'\bisDockerAvailable\s*\(')
 # Failsafe's and Surefire's default includes: the classes each plugin of a
 # `mvn verify` runs when the POM selects nothing else. A name can match both
 # (ITEMRepositoryTest): Surefire then runs it in the test phase.
 _FAILSAFE_NAME = re.compile(r'(IT[A-Za-z0-9_]*|[A-Za-z0-9_]*IT|[A-Za-z0-9_]*ITCase)\Z')
 _SUREFIRE_NAME = re.compile(r'(Test[A-Za-z0-9_]*|[A-Za-z0-9_]*Test|[A-Za-z0-9_]*Tests|[A-Za-z0-9_]*TestCase)\Z')
 _IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-# Plugin configuration that replaces the default includes: -Dit.test would
-# override Failsafe's, and Surefire's may run any class.
-_SELECTION_TAGS = {'includes', 'excludes', 'includesFile', 'excludesFile', 'test'}
+# Plugin configuration that changes the classes a plugin runs: -Dit.test
+# would replace any of Failsafe's; for Surefire only an inclusion can add a
+# class to its default names (excludes keep the default includes).
+_SELECTION_TAGS = {'maven-failsafe-plugin': {'includes', 'excludes', 'includesFile', 'excludesFile', 'test'},
+                   'maven-surefire-plugin': {'includes', 'includesFile', 'test'}}
 _CLASS_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,127}\Z')
 # Build plugins that run Docker when one of their goals is bound to the build.
 _DOCKER_PLUGINS = {('io.fabric8', 'docker-maven-plugin'), ('com.spotify', 'docker-maven-plugin'),
@@ -1133,15 +1140,15 @@ def _text(element, name):
 
 def _selects_tests(poms, artifact):
     """Whether any POM configures which classes the plugin artifact runs
-    (includes, excludes, their files or test), in its build plugins or
-    plugin management, executions included."""
+    (_SELECTION_TAGS), in its build plugins or plugin management,
+    executions included."""
     for pom in poms:
         build = pom.find('build') if pom is not None else None
         plugins = _children(build, 'plugins') + _children(build.find('pluginManagement') if build is not None else None,
                                                           'plugins')
         for plugin in plugins:
             if _text(plugin, 'artifactId') == artifact and \
-                    any(e.tag in _SELECTION_TAGS for e in plugin.iter() if isinstance(e.tag, str)):
+                    any(e.tag in _SELECTION_TAGS[artifact] for e in plugin.iter() if isinstance(e.tag, str)):
                 return True
     return False
 
@@ -1261,9 +1268,7 @@ def _docker_evidence(root, module, sources):
         if not _DOCKER_SOURCE.search(text):
             continue
         name = names[path]
-        # Only a test class that gates itself is skipped without Docker; a
-        # helper with a gate still starts containers for the tests using it.
-        if _DOCKER_GATED.search(text) and _TEST_ANNOTATION.search(text):
+        if _DOCKER_CLASS_GATE.search(text) or (_DOCKER_CALL_GATE.search(text) and _TEST_ANNOTATION.search(text)):
             evidence['gated'].append(name)
             continue
         referrers = sorted({names[p] for p in users.get(name, []) if p != path})

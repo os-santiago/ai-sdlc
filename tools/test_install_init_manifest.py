@@ -1070,9 +1070,34 @@ class DockerDependentTestTests(unittest.TestCase):
                                                                          '</executions>'))
         surefire = self.base(dict(container_it, **{'pom.xml': managed}))
         self.assertEqual(self.plan(surefire)[0], {'.': ('placeholder', None)})
+        # Surefire excludes keep its default includes: no class is added.
+        excludes = self.base(dict(container_it, **{'pom.xml': with_build(pom('orders'), [plugin(
+            'org.apache.maven.plugins', 'maven-surefire-plugin',
+            '<configuration><excludes><exclude>**/Slow*.java</exclude></excludes></configuration>')])}))
+        self.assertEqual(self.plan(excludes)[0], {'.': ('exclude', ['PostgresIT'])})
         unrelated = self.base(dict(container_it, **{'pom.xml': with_build(pom('orders'), [plugin(
             'org.apache.maven.plugins', 'maven-failsafe-plugin', '<configuration><skip>false</skip></configuration>')])}))
         self.assertEqual(self.plan(unrelated)[0], {'.': ('exclude', ['PostgresIT'])})
+
+    def test_a_gated_base_class_gates_its_subclasses(self):
+        """Re-audit R1: a class-level gate on an abstract base is inherited by
+        the tests that extend it, so nothing changes (N3: a unit test, N2: an
+        integration test)."""
+        base = ('package org.example;\nimport org.testcontainers.containers.PostgreSQLContainer;\n'
+                '@Testcontainers(disabledWithoutDocker = true)\n'
+                'abstract class %s {\n  @Container static PostgreSQLContainer<?> db = new PostgreSQLContainer<>("postgres:17");\n}\n')
+        for gate in ('@Testcontainers(disabledWithoutDocker = true)', '@EnabledIfDockerAvailable',
+                     '@DisabledIfDockerUnavailable'):
+            for base_name, test_name in (('AbstractIntegrationTest', 'UserRepositoryTest'), ('BaseIT', 'FooIT')):
+                files = self.base({
+                    self.TESTS + base_name + '.java': base.replace('@Testcontainers(disabledWithoutDocker = true)',
+                                                                   gate) % base_name,
+                    self.TESTS + test_name + '.java': 'class %s extends %s { @Test void a() {} }\n' % (test_name,
+                                                                                                    base_name)})
+                manifest, notes = self.propose(files)
+                self.assertNotIn('set -f', manifest['verification']['command'][2], (gate, base_name))
+                self.assertFalse(any('WARNING' in n and 'Docker' in n for n in notes), notes)
+                self.assertTrue(any('skip themselves without Docker (%s)' % base_name in n for n in notes), notes)
 
     def test_a_gate_counts_only_in_a_test_class(self):
         """Audit item 3: a helper that checks for Docker and holds a container
@@ -1180,19 +1205,20 @@ class DockerDependentTestTests(unittest.TestCase):
             self.assertEqual((list(sources), complete), (['src/test/a/b/c/Deep.java'], True))
 
     def test_the_referrer_scan_is_linear(self):
-        """Audit item 1: every file names many identifiers; the scan reads
-        each file once, so the full file bound stays fast."""
-        body = ' '.join('Name%d' % i for i in range(200))
+        """Audit item 1: 2,000 files, 500 of them container tests. A scan that
+        searched every file for each container class (about 7 s on a
+        16-core host) fails the bound; the tokenized scan takes about 0.1 s."""
+        body = ' '.join('Name%d' % i for i in range(100))
         sources = {'src/test/java/p/C%dTest.java' % i: 'class C%dTest { %s @Test void a() {} }' % (i, body)
-                   for i in range(init.MAX_TEST_FILES)}
-        sources.update({'src/test/java/p/K%dIT.java' % i: CONTAINER_IT % ('K%dIT' % i) for i in range(50)})
+                   for i in range(init.MAX_TEST_FILES - 500)}
+        sources.update({'src/test/java/p/K%dIT.java' % i: CONTAINER_IT % ('K%dIT' % i) for i in range(500)})
         with tempfile.TemporaryDirectory() as directory:
             root = materialize({'pom.xml': pom('big')}, directory)
             started = time.monotonic()
             evidence = init._docker_evidence(root, '.', sources)
             elapsed = time.monotonic() - started
-        self.assertEqual(len(evidence['phase']), 1)
-        self.assertLess(elapsed, 10, elapsed)
+        self.assertEqual(evidence['phase'], ['500 integration tests start containers'])
+        self.assertLess(elapsed, 3, elapsed)
 
     def test_the_test_source_scan_is_bounded(self):
         files = self.base({self.TESTS + 'T%d.java' % i: 'class T%d {}\n' % i for i in range(5)})
