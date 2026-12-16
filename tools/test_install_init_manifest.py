@@ -13,6 +13,7 @@ import os
 import subprocess
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -132,7 +133,14 @@ FIXTURES = {
         'src/main/resources/application-postgres.properties':
             'spring.datasource.url=${POSTGRES_URL:jdbc:postgresql://localhost/petclinic}\n',
         'src/main/java/org/springframework/samples/petclinic/PetClinicApplication.java': 'package x;\n',
-        'src/test/java/org/springframework/samples/petclinic/PostgresIntegrationTests.java': 'package x;\n',
+        # As in spring-petclinic: both container tests skip themselves without Docker.
+        'src/test/java/org/springframework/samples/petclinic/PostgresIntegrationTests.java':
+            'package x;\nimport org.testcontainers.DockerClientFactory;\nclass PostgresIntegrationTests {\n'
+            '  @BeforeAll static void available() { assumeTrue(DockerClientFactory.instance().isDockerAvailable()); }\n'
+            '  @Test void findAll() {}\n}\n',
+        'src/test/java/org/springframework/samples/petclinic/MySqlIntegrationTests.java':
+            'package x;\n@Testcontainers(disabledWithoutDocker = true)\nclass MySqlIntegrationTests {\n'
+            '  @Container static MySQLContainer<?> container = new MySQLContainer<>("mysql:9");\n  @Test void findAll() {}\n}\n',
         'docker-compose.yml': 'services:\n  mysql:\n    image: mysql:9.5\n  postgres:\n    image: postgres:18.1\n',
         '.github/workflows/deploy-and-test-cluster.yml':
             'name: Deploy and Test Cluster\non:\n  push:\n    branches: [main]\n    paths:\n      - k8s/**\n'
@@ -148,6 +156,27 @@ FIXTURES = {
             "    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        java: [ '17' ]\n    steps:\n"
             "      - uses: actions/setup-java@v5\n        with:\n          java-version: ${{matrix.java}}\n"
             "      - name: Build with Maven\n        run: ./mvnw -B verify\n",
+    },
+    # Docker-dependent tests (#1303): an integration test that starts its own
+    # container (excluded by name), a unit test that does (a failing
+    # placeholder) and a plain module.
+    'maven-testcontainers': {
+        'pom.xml': pom('shop', modules=['orders', 'billing', 'catalog'], packaging='pom'),
+        'orders/pom.xml': pom('orders', ['org.junit.jupiter:junit-jupiter', 'org.testcontainers:postgresql']),
+        'orders/src/main/java/shop/orders/Order.java': 'package shop.orders;\n',
+        'orders/src/test/java/shop/orders/OrderTest.java': 'package shop.orders;\nclass OrderTest { @Test void a() {} }\n',
+        'orders/src/test/java/shop/orders/OrderRepositoryIT.java':
+            'package shop.orders;\nimport org.testcontainers.containers.PostgreSQLContainer;\n'
+            'class OrderRepositoryIT { @Test void b() {} }\n',
+        'billing/pom.xml': pom('billing', ['org.junit.jupiter:junit-jupiter', 'org.testcontainers:kafka']),
+        'billing/src/main/java/shop/billing/Invoice.java': 'package shop.billing;\n',
+        'billing/src/test/java/shop/billing/InvoiceTest.java':
+            'package shop.billing;\n@Testcontainers\nclass InvoiceTest { @Container static KafkaContainer k; }\n',
+        'catalog/pom.xml': pom('catalog', ['org.junit.jupiter:junit-jupiter']),
+        'catalog/src/main/java/shop/catalog/Item.java': 'package shop.catalog;\n',
+        'catalog/src/test/java/shop/catalog/ItemTest.java': 'package shop.catalog;\nclass ItemTest {}\n',
+        '.github/workflows/ci.yml': 'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+                                    '    steps:\n      - run: ./mvnw -B verify\n',
     },
     # Shaped like kentcdodds/cross-env (bring-your-own-repository trial): npm and Vitest, a lockfile
     # whose entries lack resolved/integrity, and a matrix job with a name.
@@ -244,6 +273,10 @@ class GoldenProposalTests(unittest.TestCase):
         self.assertIn('**/src/main/resources/import.sql', v['harnessGlobs'])
         self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
         self.assertTrue(any('MongoDB' in n for n in notes) and any('Kafka' in n for n in notes))
+        # #1303 item 7: the memory default comes with how to size it.
+        self.assertEqual(v['memory'], '3Gi')
+        self.assertTrue(any(n.startswith('verification.memory is 3Gi') and 'about 80% use' in n
+                            and 'verification-out-of-memory' in n for n in notes))
 
     def test_module_selection(self):
         manifest, _ = self.propose('quarkus-super-heroes', modules=['rest-villains'])
@@ -829,8 +862,13 @@ class CiParityTests(unittest.TestCase):
         v = manifest['verification']
         self.assertNotIn('services', v)
         self.assertNotIn('env', v)
-        self.assertTrue(any('Testcontainers and Spring Boot Docker Compose' in n and 'fewer tests than CI' in n
+        self.assertTrue(any('uses Spring Boot Docker Compose' in n and 'fewer tests than CI' in n for n in notes))
+        # The Testcontainers tests skip themselves without Docker: a gap, not a command change (#1303).
+        self.assertTrue(any('skip themselves without Docker (MySqlIntegrationTests, PostgresIntegrationTests)' in n
                             for n in notes))
+        self.assertFalse(any('WARNING' in n and 'Docker' in n for n in notes))
+        self.assertNotIn('-Dit.test', v['command'][2])
+        self.assertNotIn('skipITs', v['command'][2])
         # A default-profile PostgreSQL datasource in application.yml does get one.
         files = dict(FIXTURES['spring-petclinic'])
         files['src/main/resources/application.yml'] = 'spring:\n  datasource:\n    url: jdbc:postgresql://db:5432/clinic\n'
@@ -873,6 +911,431 @@ class CiParityTests(unittest.TestCase):
         files['.git/HEAD'] = 'ref: refs/heads/main\n'
         _, notes = self.propose(files)
         self.assertFalse(any('WARNING: the checkout' in n for n in notes))
+
+
+def plugin(group, artifact, body=''):
+    return '<plugin><groupId>%s</groupId><artifactId>%s</artifactId>%s</plugin>' % (group, artifact, body)
+
+
+def with_build(pom_text, plugins):
+    return pom_text.replace('</project>', '<build><plugins>%s</plugins></build>\n</project>' % ''.join(plugins))
+
+
+CONTAINER_IT = ('package org.example;\nimport org.testcontainers.containers.PostgreSQLContainer;\n'
+                'class %s {\n  static PostgreSQLContainer<?> db = new PostgreSQLContainer<>("postgres:17");\n'
+                '  @Test void works() {}\n}\n')
+
+
+class DockerDependentTestTests(unittest.TestCase):
+    """#1303 item 6: tests that need Docker are found in the repository files
+    and handled explicitly, never by a silent guess."""
+
+    TESTS = 'src/test/java/org/example/'
+
+    def base(self, extra=(), dependencies=('org.junit.jupiter:junit-jupiter',)):
+        files = {'pom.xml': pom('orders', list(dependencies)),
+                 'src/main/java/org/example/Orders.java': 'package org.example;\nclass Orders {}\n',
+                 self.TESTS + 'OrdersTest.java': 'package org.example;\nclass OrdersTest {\n  @Test void a() {}\n}\n'}
+        files.update(dict(extra))
+        return files
+
+    def propose(self, files, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            return init.propose_manifest('example/orders', materialize(files, directory), **options)
+
+    def plan(self, files, modules=('.',)):
+        with tempfile.TemporaryDirectory() as directory:
+            return init._docker_plan(materialize(files, directory), list(modules))
+
+    def test_container_integration_tests_are_excluded_by_name_with_a_warning(self):
+        files = self.base({self.TESTS + 'PostgresIT.java': CONTAINER_IT % 'PostgresIT',
+                           self.TESTS + 'ApiIT.java': 'package org.example;\nclass ApiIT { @Test void b() {} }\n'},
+                          ['org.junit.jupiter:junit-jupiter', 'org.testcontainers:postgresql'])
+        manifest, notes = self.propose(files)
+        script = manifest['verification']['command'][2]
+        self.assertIn("case $m in .) x='-Dit.test=IT*,*IT,*ITCase,!PostgresIT -Dfailsafe.failIfNoSpecifiedTests=false';; esac", script)
+        self.assertIn('-f "$m/pom.xml" verify $x || s=1; done; set +f;', script)
+        self.assertTrue(script.startswith("M='.'; s=0; set -f; for m in $M; do x=; "))
+        warning = [n for n in notes if n.startswith('WARNING: . excludes the integration tests PostgresIT')]
+        self.assertEqual(len(warning), 1)
+        self.assertIn('CI still runs them', warning[0])
+
+    def test_shared_or_namesake_container_integration_tests_skip_the_module_integration_tests(self):
+        shared = self.base({self.TESTS + 'AbstractContainerIT.java': CONTAINER_IT % 'AbstractContainerIT',
+                            self.TESTS + 'OrderIT.java': 'package org.example;\nclass OrderIT extends AbstractContainerIT {}\n'})
+        namesake = self.base({self.TESTS + 'DbIT.java': CONTAINER_IT % 'DbIT',
+                              'src/test/java/org/other/DbIT.java': 'package org.other;\nclass DbIT {}\n'})
+        # Test code that starts containers for integration tests only.
+        resource = self.base({self.TESTS + 'PostgresResource.java': 'import org.testcontainers.containers.*;\n'
+                                                                    'class PostgresResource {}\n',
+                              self.TESTS + 'OrdersIT.java': '@QuarkusTestResource(PostgresResource.class)\nclass OrdersIT {}\n'})
+        self.assertIn('PostgresResource starts containers and only integration tests use it (OrdersIT)',
+                      ' '.join(self.plan(resource)[1]['.']))
+        for files in (shared, namesake, resource):
+            manifest, notes = self.propose(files)
+            self.assertIn('case $m in .) x=-DskipITs;; esac', manifest['verification']['command'][2])
+            self.assertTrue(any(n.startswith('WARNING: . runs with -DskipITs') and 'fails CI' in n for n in notes))
+        many = self.base({self.TESTS + 'C%dIT.java' % i: CONTAINER_IT % ('C%dIT' % i)
+                          for i in range(init.MAX_DOCKER_EXCLUSIONS + 1)})
+        self.assertEqual(self.plan(many)[0], {'.': ('skip-its', None)})
+        self.assertEqual(self.plan(dict(many, **{self.TESTS + 'C0IT.java': 'class C0IT {}'}))[0]['.'][0], 'exclude')
+
+    def test_quarkus_container_image_builds_and_failsafe_docker_configuration(self):
+        quarkus = self.base({
+            'pom.xml': pom('orders', ['io.quarkus:quarkus-junit5', 'io.quarkus:quarkus-container-image-jib']),
+            'src/main/resources/application.properties': 'quarkus.container-image.build=true\n',
+            self.TESTS + 'OrdersResourceIT.java': 'package org.example;\n@QuarkusIntegrationTest\nclass OrdersResourceIT {}\n'})
+        # The image is built in the package phase, before Failsafe: -DskipITs
+        # cannot avoid the engine, so the module gets the placeholder.
+        self.assertEqual(self.plan(quarkus)[0], {'.': ('placeholder', None)})
+        self.assertIn('-Dquarkus.container-image.build=false builds the jar instead', ' '.join(self.plan(quarkus)[1]['.']))
+        no_its = dict(quarkus)
+        del no_its[self.TESTS + 'OrdersResourceIT.java']
+        self.assertEqual(self.plan(no_its)[0], {'.': ('placeholder', None)})
+        # Without the image build, @QuarkusIntegrationTest runs the jar: no Docker.
+        jar = dict(quarkus, **{'src/main/resources/application.properties': 'quarkus.http.port=8080\n'})
+        self.assertEqual(self.plan(jar)[0], {})
+        failsafe = self.base({'pom.xml': with_build(pom('orders'), [plugin(
+            'org.apache.maven.plugins', 'maven-failsafe-plugin',
+            '<configuration><environmentVariables><DOCKER_HOST>unix:///var/run/docker.sock</DOCKER_HOST>'
+            '</environmentVariables></configuration>')])})
+        self.assertEqual(self.plan(failsafe)[0], {'.': ('skip-its', None)})
+        plain = self.base({'pom.xml': with_build(pom('orders'), [plugin('org.apache.maven.plugins',
+                                                                        'maven-failsafe-plugin')])})
+        self.assertEqual(self.plan(plain)[0], {})
+
+    def test_unit_tests_shared_helpers_and_docker_build_plugins_get_a_failing_placeholder(self):
+        unit = self.base({self.TESTS + 'RepositoryTest.java': '@Testcontainers\nclass RepositoryTest { @Container '
+                                                              'static GenericContainer<?> c; }\n'})
+        helper = self.base({self.TESTS + 'PostgresResource.java': 'import org.testcontainers.containers.*;\n'
+                                                                  'class PostgresResource {}\n',
+                            self.TESTS + 'OrdersIT.java': '@QuarkusTestResource(PostgresResource.class)\nclass OrdersIT {}\n',
+                            self.TESTS + 'OrdersResourceTest.java':
+                                '@QuarkusTestResource(PostgresResource.class)\nclass OrdersResourceTest {}\n'})
+        bound = self.base({'pom.xml': with_build(pom('orders'), [plugin(
+            'io.fabric8', 'docker-maven-plugin', '<executions><execution><goals><goal>start</goal></goals>'
+            '</execution></executions>')])})
+        for files, reason in ((unit, 'RepositoryTest starts containers and runs as a unit test (Surefire)'),
+                              (helper, 'PostgresResource starts containers and is used by OrdersIT, OrdersResourceTest'),
+                              (bound, 'the build plugin io.fabric8:docker-maven-plugin has goals bound to the build')):
+            manifest, notes = self.propose(files)
+            script = manifest['verification']['command'][2]
+            self.assertIn("case $m in .) echo 'AI-SDLC-REVIEW-DOCKER: . needs Docker; edit verification.command' "
+                          ">&2; s=1; continue;; esac", script)
+            warning = [n for n in notes if n.startswith('WARNING: . needs Docker')]
+            self.assertEqual(len(warning), 1, notes)
+            self.assertIn(reason, warning[0])
+            self.assertIn('fails until you edit it', warning[0])
+        # A Docker plugin with no goals bound to the build does not run in `mvn verify`.
+        idle = self.base({'pom.xml': with_build(pom('orders'), [plugin('io.fabric8', 'docker-maven-plugin')])})
+        self.assertEqual(self.plan(idle)[0], {})
+
+    def test_container_classes_surefire_runs_get_the_placeholder(self):
+        """Audit B1: a concrete class with a Surefire default name runs in the
+        test phase, so -DskipITs does not avoid its container."""
+        # quarkus-super-heroes' pattern: UIResourceIT extends UIResourceTests.
+        extended = self.base({self.TESTS + 'UIResourceTests.java': CONTAINER_IT % 'UIResourceTests',
+                              self.TESTS + 'UIResourceIT.java': 'class UIResourceIT extends UIResourceTests {}\n'})
+        # A name both plugins select: Surefire runs it.
+        dual = self.base({self.TESTS + 'ITEMRepositoryTest.java': CONTAINER_IT % 'ITEMRepositoryTest'})
+        # An integration test used by a class Surefire runs, or by a class neither default selects.
+        used = self.base({self.TESTS + 'DbIT.java': CONTAINER_IT % 'DbIT',
+                          self.TESTS + 'OrdersTest.java': 'class OrdersTest { DbIT db; @Test void a() {} }\n'})
+        spec = self.base({self.TESTS + 'DbIT.java': CONTAINER_IT % 'DbIT',
+                          self.TESTS + 'OrdersSpec.java': 'class OrdersSpec { DbIT db; }\n'})
+        for files, reason in ((extended, 'UIResourceTests starts containers and runs as a unit test (Surefire), used '
+                                         'by UIResourceIT'),
+                              (dual, 'ITEMRepositoryTest starts containers and runs as a unit test (Surefire)'),
+                              (used, 'DbIT starts containers and is used by OrdersTest'),
+                              (spec, 'DbIT starts containers and is used by OrdersSpec')):
+            plan, notes, _ = self.plan(files)
+            self.assertEqual(plan, {'.': ('placeholder', None)}, reason)
+            self.assertIn(reason, ' '.join(notes['.']))
+        # An abstract base with a Surefire name runs only through its integration subclasses.
+        abstract = self.base({self.TESTS + 'ContainerTests.java': 'abstract class ContainerTests {\n'
+                                                                  'static GenericContainer<?> c; }\n',
+                              self.TESTS + 'OrderIT.java': 'class OrderIT extends ContainerTests {}\n'})
+        self.assertEqual(self.plan(abstract)[0], {'.': ('skip-its', None)})
+
+    def test_configured_test_selections_are_not_overridden(self):
+        """Audit item 2: -Dit.test replaces Failsafe's configured includes, and
+        a configured Surefire selection may run any class."""
+        container_it = {self.TESTS + 'PostgresIT.java': CONTAINER_IT % 'PostgresIT'}
+        includes = '<configuration><includes><include>**/*IntegrationTest.java</include></includes></configuration>'
+        failsafe = self.base(dict(container_it, **{'pom.xml': with_build(pom('orders'), [plugin(
+            'org.apache.maven.plugins', 'maven-failsafe-plugin', includes)])}))
+        plan, notes, _ = self.plan(failsafe)
+        self.assertEqual(plan, {'.': ('skip-its', None)})
+        self.assertIn("configures Failsafe's includes or excludes, which -Dit.test would replace", ' '.join(notes['.']))
+        managed = pom('orders').replace('</project>', '<build><pluginManagement><plugins>%s</plugins></pluginManagement>'
+                                        '</build>\n</project>' % plugin('org.apache.maven.plugins',
+                                                                         'maven-surefire-plugin',
+                                                                         '<executions><execution><configuration><test>'
+                                                                         '*IT</test></configuration></execution>'
+                                                                         '</executions>'))
+        surefire = self.base(dict(container_it, **{'pom.xml': managed}))
+        self.assertEqual(self.plan(surefire)[0], {'.': ('placeholder', None)})
+        # Surefire excludes keep its default includes: no class is added.
+        excludes = self.base(dict(container_it, **{'pom.xml': with_build(pom('orders'), [plugin(
+            'org.apache.maven.plugins', 'maven-surefire-plugin',
+            '<configuration><excludes><exclude>**/Slow*.java</exclude></excludes></configuration>')])}))
+        self.assertEqual(self.plan(excludes)[0], {'.': ('exclude', ['PostgresIT'])})
+        unrelated = self.base(dict(container_it, **{'pom.xml': with_build(pom('orders'), [plugin(
+            'org.apache.maven.plugins', 'maven-failsafe-plugin', '<configuration><skip>false</skip></configuration>')])}))
+        self.assertEqual(self.plan(unrelated)[0], {'.': ('exclude', ['PostgresIT'])})
+
+    def test_a_gated_base_class_gates_its_subclasses(self):
+        """Re-audit R1: a class-level gate on an abstract base is inherited by
+        the tests that extend it, so nothing changes (N3: a unit test, N2: an
+        integration test)."""
+        base = ('package org.example;\nimport org.testcontainers.containers.PostgreSQLContainer;\n'
+                '@Testcontainers(disabledWithoutDocker = true)\n'
+                'abstract class %s {\n  @Container static PostgreSQLContainer<?> db = new PostgreSQLContainer<>("postgres:17");\n}\n')
+        for gate in ('@Testcontainers(disabledWithoutDocker = true)', '@EnabledIfDockerAvailable',
+                     '@DisabledIfDockerUnavailable'):
+            for base_name, test_name in (('AbstractIntegrationTest', 'UserRepositoryTest'), ('BaseIT', 'FooIT')):
+                files = self.base({
+                    self.TESTS + base_name + '.java': base.replace('@Testcontainers(disabledWithoutDocker = true)',
+                                                                   gate) % base_name,
+                    self.TESTS + test_name + '.java': 'class %s extends %s { @Test void a() {} }\n' % (test_name,
+                                                                                                    base_name)})
+                manifest, notes = self.propose(files)
+                self.assertNotIn('set -f', manifest['verification']['command'][2], (gate, base_name))
+                self.assertFalse(any('WARNING' in n and 'Docker' in n for n in notes), notes)
+                self.assertTrue(any('skip themselves without Docker (%s)' % base_name in n for n in notes), notes)
+
+    def test_a_gate_counts_only_in_a_test_class(self):
+        """Audit item 3: a helper that checks for Docker and holds a container
+        still starts it for the tests that use it."""
+        helper = self.base({self.TESTS + 'Containers.java': 'class Containers { static boolean up = '
+                                                            'DockerClientFactory.instance().isDockerAvailable(); }\n',
+                            self.TESTS + 'OrderIT.java': 'class OrderIT { Containers c; @Test void a() {} }\n'})
+        plan, notes, _ = self.plan(helper)
+        self.assertEqual(plan, {'.': ('skip-its', None)})
+        self.assertFalse(any('skip themselves' in n for n in notes['.']))
+
+    def test_gated_tests_and_declarations_without_use_change_no_command(self):
+        gated = self.base({self.TESTS + 'RepositoryTest.java': CONTAINER_IT.replace(
+            'class %s', '@Testcontainers(disabledWithoutDocker = true)\nclass %s') % 'RepositoryTest'})
+        manifest, notes = self.propose(gated)
+        self.assertNotIn('set -f', manifest['verification']['command'][2])
+        self.assertTrue(any(n.startswith('. has tests that skip themselves without Docker (RepositoryTest)')
+                            for n in notes))
+        declared = self.base(dependencies=['org.testcontainers:junit-jupiter'])
+        manifest, notes = self.propose(declared)
+        self.assertNotIn('set -f', manifest['verification']['command'][2])
+        self.assertTrue(any(n.startswith('WARNING: . depends on org.testcontainers:junit-jupiter, but no test '
+                                         'source that starts a container was found') for n in notes))
+        # Managed versions only, or nothing at all: no note.
+        managed = self.base({'pom.xml': pom('orders').replace(
+            '<dependencies></dependencies>', '<dependencyManagement><dependencies><dependency><groupId>'
+            'org.testcontainers</groupId><artifactId>testcontainers-bom</artifactId></dependency></dependencies>'
+            '</dependencyManagement><dependencies></dependencies>')})
+        for files in (managed, self.base()):
+            manifest, notes = self.propose(files)
+            self.assertFalse(any('Docker' in n or 'container' in n.lower() for n in notes), notes)
+            self.assertNotIn('set -f', manifest['verification']['command'][2])
+
+    def test_inherited_dependencies_and_per_module_switches(self):
+        files = {'pom.xml': pom('shop', ['org.testcontainers:testcontainers'], modules=['api', 'web'], packaging='pom'),
+                 'api/pom.xml': pom('api').replace('<packaging>', '<parent><artifactId>shop</artifactId></parent>'
+                                                                  '<packaging>'),
+                 'api/src/test/java/a/ApiTest.java': 'class ApiTest {}\n',
+                 'web/pom.xml': pom('web'),
+                 'web/src/test/java/w/WebIT.java': CONTAINER_IT % 'WebIT'}
+        plan, notes, _ = self.plan(files, ['api', 'web'])
+        self.assertEqual(plan, {'web': ('exclude', ['WebIT'])})
+        self.assertTrue(notes['api'][0].startswith('WARNING: api depends on org.testcontainers:testcontainers'))
+        manifest, _ = self.propose(files)
+        self.assertIn("case $m in web) x='-Dit.test=IT*,*IT,*ITCase,!WebIT -Dfailsafe.failIfNoSpecifiedTests=false';; esac",
+                      manifest['verification']['command'][2])
+
+    def test_the_script_runs_each_module_with_its_own_switches(self):
+        files = {'pom.xml': pom('shop', modules=['api', 'web', 'jobs'], packaging='pom'),
+                 'api/pom.xml': pom('api'), 'api/src/test/java/a/ApiTest.java': 'class ApiTest {}\n',
+                 'web/pom.xml': pom('web'), 'web/src/test/java/w/WebIT.java': CONTAINER_IT % 'WebIT',
+                 'jobs/pom.xml': pom('jobs'), 'jobs/src/test/java/j/JobTest.java': '@Testcontainers class JobTest {}\n'}
+        manifest, _ = self.propose(files)
+        script = manifest['verification']['command'][2]
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(files, Path(directory, 'repo'))
+            tools = Path(directory, 'bin')
+            tools.mkdir()
+            # A stand-in mvn records the arguments of each module's run.
+            (tools / 'mvn').write_text('#!/bin/sh\necho "$*" >> "$LOG"\n')
+            (tools / 'mvn').chmod(0o755)
+            # A file the switch would match as a glob: globbing is off while it expands.
+            (root / '-Dit.test=ITa,bIT,cITCase,!WebIT').write_text('')
+            log = Path(directory, 'log')
+            result = subprocess.run(['sh', '-c', script], cwd=root, capture_output=True, text=True,
+                                    env={'PATH': '%s:/usr/bin:/bin' % tools, 'LOG': str(log)})
+            calls = log.read_text().splitlines()
+            self.assertTrue((root / 'ai-sdlc-junit.xml').is_file())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('AI-SDLC-REVIEW-DOCKER: jobs needs Docker; edit verification.command', result.stderr)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].endswith('-f api/pom.xml verify'), calls)
+        self.assertTrue(calls[1].endswith('-f web/pom.xml verify -Dit.test=IT*,*IT,*ITCase,!WebIT -Dfailsafe.failIfNoSpecifiedTests=false'))
+
+    def test_quarkus_image_build_needs_a_container_image_extension(self):
+        files = self.base({
+            'pom.xml': pom('orders', ['io.quarkus:quarkus-junit5']),
+            'src/main/resources/application.properties': 'quarkus.container-image.build=true\n',
+            self.TESTS + 'OrdersResourceIT.java': '@QuarkusIntegrationTest\nclass OrdersResourceIT {}\n'})
+        self.assertEqual(self.plan(files)[0], {})
+        in_pom = dict(files, **{'pom.xml': pom('orders', ['io.quarkus:quarkus-container-image-docker']).replace(
+            '<packaging>', '<properties><quarkus.container-image.build>true</quarkus.container-image.build>'
+            '</properties><packaging>'), 'src/main/resources/application.properties': ''})
+        self.assertEqual(self.plan(in_pom)[0], {'.': ('placeholder', None)})
+
+    def test_test_selection_in_a_profile_is_kept(self):
+        """Review: a profile (active by default or not) that selects
+        Failsafe's tests would be replaced by -Dit.test."""
+        container_it = {self.TESTS + 'PostgresIT.java': CONTAINER_IT % 'PostgresIT'}
+        for activation in ('<activation><activeByDefault>true</activeByDefault></activation>', ''):
+            profile = ('<profiles><profile><id>checks</id>%s<build><plugins>%s</plugins></build></profile></profiles>'
+                       % (activation, plugin('org.apache.maven.plugins', 'maven-failsafe-plugin',
+                                             '<configuration><includes><include>**/*Check.java</include></includes>'
+                                             '</configuration>')))
+            files = self.base(dict(container_it, **{'pom.xml': pom('orders').replace('</project>', profile + '</project>')}))
+            self.assertEqual(self.plan(files)[0], {'.': ('skip-its', None)}, activation)
+
+    def test_docker_plugins_count_only_with_a_goal_verify_runs(self):
+        idle = ['<executions/>', '<executions><execution><id>x</id></execution></executions>',
+                '<executions><execution><phase>install</phase><goals><goal>build</goal></goals></execution></executions>',
+                '<executions><execution><phase>none</phase><goals><goal>start</goal></goals></execution></executions>']
+        for body in idle:
+            files = self.base({'pom.xml': with_build(pom('orders'), [plugin('io.fabric8', 'docker-maven-plugin', body)])})
+            self.assertEqual(self.plan(files)[0], {}, body)
+        bound = ('<executions><execution><phase>pre-integration-test</phase><goals><goal>start</goal></goals>'
+                 '</execution></executions>')
+        files = self.base({'pom.xml': with_build(pom('orders'), [plugin('io.fabric8', 'docker-maven-plugin', bound)])})
+        plan, notes, _ = self.plan(files)
+        self.assertEqual(plan, {'.': ('placeholder', None)})
+        self.assertIn('has goals bound to the build (start)', ' '.join(notes['.']))
+
+    def test_a_truncated_test_source_makes_the_scan_incomplete(self):
+        files = self.base({self.TESTS + 'LongIT.java': 'class LongIT {\n' + '// x\n' * (init.MAX_READ // 5) +
+                           'org.testcontainers.containers.GenericContainer c;\n}\n'})
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(files, directory)
+            sources, complete = init._test_sources(root, [init.MAX_TEST_BYTES])
+            self.assertFalse(complete)
+            self.assertEqual(len(sources[self.TESTS + 'LongIT.java']), init.MAX_READ)
+            plan, notes, _ = init._docker_plan(root, ['.'])
+        self.assertEqual(plan, {})
+        self.assertTrue(notes['.'][0].startswith('WARNING: . has more test sources than init-manifest reads'))
+        self.assertIn('256 KiB per file', notes['.'][0])
+
+    def test_a_long_exclusion_list_falls_back_to_skipping_integration_tests(self):
+        """Review: one module's exclusion list must not overflow the
+        1,024-byte command argument."""
+        names = ['C%d' % i + 'X' * 62 + 'IT' for i in range(init.MAX_DOCKER_EXCLUSIONS)]
+        files = self.base({self.TESTS + n + '.java': CONTAINER_IT % n for n in names})
+        manifest, notes = self.propose(files)
+        script = manifest['verification']['command'][2]
+        self.assertLessEqual(len(script.encode()), init.MAX_COMMAND_ARG)
+        self.assertIn('case $m in .) x=-DskipITs;; esac', script)
+        self.assertTrue(any(n.startswith('WARNING: . runs with -DskipITs') and 'does not fit the 1024-byte command' in n
+                            for n in notes))
+        self.assertFalse(any(n.startswith('WARNING: . excludes') for n in notes))
+        # Short names still fit and keep the exclusion.
+        short = self.base({self.TESTS + 'C%dIT.java' % i: CONTAINER_IT % ('C%dIT' % i) for i in range(8)})
+        self.assertIn("x='-Dit.test=IT*,*IT,*ITCase,!C0IT", self.propose(short)[0]['verification']['command'][2])
+
+    def test_the_case_count_leaves_out_skipped_and_excluded_tests(self):
+        """Review: tests the plan does not run are not counted against the
+        report bound."""
+        many = ''.join('@Test void t%d() {}\n' % i for i in range(60))
+        its = {self.TESTS + 'Box%dIT.java' % i: (CONTAINER_IT % ('Box%dIT' % i)).replace('@Test void works() {}', many)
+               for i in range(9)}
+        skipped = self.base(its)
+        self.assertEqual(self.plan(skipped)[0], {'.': ('skip-its', None)})
+        _, notes = self.propose(skipped)
+        self.assertFalse(any('test cases' in n for n in notes), notes)
+        excluded = self.base({k: v for k, v in list(its.items())[:8]})
+        self.assertEqual(self.plan(excluded)[0]['.'][0], 'exclude')
+        _, notes = self.propose(excluded)
+        self.assertFalse(any('test cases' in n for n in notes), notes)
+        self.assertEqual(init._planned_cases({'a/T.java': '@Test @Test', 'a/XIT.java': '@Test', 'a/ITEMTest.java': '@Test'},
+                                             ('skip-its', None)), 3)
+
+    def test_the_byte_budget_and_depth_cap_stop_the_scan(self):
+        files = self.base({self.TESTS + 'A%d.java' % i: 'x' * 100 for i in range(4)})
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(files, directory)
+            budget = [250]
+            sources, complete = init._test_sources(root, budget)
+            self.assertFalse(complete)
+            self.assertLessEqual(len(sources), 3)
+            self.assertLessEqual(budget[0], 0)
+            # The budget is shared: the next module reads nothing.
+            self.assertEqual(init._test_sources(root, budget), ({}, False))
+            with patch.object(init, 'MAX_TEST_BYTES', 250):
+                _, notes, _ = init._docker_plan(root, ['.'])
+            self.assertTrue(notes['.'][0].startswith('WARNING: . has more test sources than init-manifest reads'))
+            deep = materialize({'src/test/a/b/c/Deep.java': CONTAINER_IT % 'Deep'}, Path(directory, 'deep'))
+            with patch.object(init, 'MAX_TEST_DEPTH', 2):
+                sources, complete = init._test_sources(deep, [init.MAX_TEST_BYTES])
+            self.assertEqual((sources, complete), ({}, False))
+            sources, complete = init._test_sources(deep, [init.MAX_TEST_BYTES])
+            self.assertEqual((list(sources), complete), (['src/test/a/b/c/Deep.java'], True))
+
+    def test_the_referrer_scan_is_linear(self):
+        """Audit item 1: 2,000 files, 500 of them container tests. A scan that
+        searched every file for each container class (about 7 s on a
+        16-core host) fails the bound; the tokenized scan takes about 0.1 s."""
+        body = ' '.join('Name%d' % i for i in range(100))
+        sources = {'src/test/java/p/C%dTest.java' % i: 'class C%dTest { %s @Test void a() {} }' % (i, body)
+                   for i in range(init.MAX_TEST_FILES - 500)}
+        sources.update({'src/test/java/p/K%dIT.java' % i: CONTAINER_IT % ('K%dIT' % i) for i in range(500)})
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize({'pom.xml': pom('big')}, directory)
+            started = time.monotonic()
+            evidence = init._docker_evidence(root, '.', sources)
+            elapsed = time.monotonic() - started
+        self.assertEqual(evidence['phase'], ['500 integration tests start containers'])
+        self.assertLess(elapsed, 3, elapsed)
+
+    def test_the_test_source_scan_is_bounded(self):
+        files = self.base({self.TESTS + 'T%d.java' % i: 'class T%d {}\n' % i for i in range(5)})
+        with patch.object(init, 'MAX_TEST_FILES', 3):
+            _, notes = self.propose(files)
+        self.assertTrue(any(n.startswith('WARNING: . has more test sources than init-manifest reads') for n in notes))
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = materialize(self.base(), directory)
+            Path(outside, 'LinkedIT.java').write_text(CONTAINER_IT % 'LinkedIT')
+            (root / 'src' / 'test' / 'java' / 'linked').symlink_to(outside)
+            self.assertEqual(init._docker_plan(root, ['.'])[0], {})
+            sources, complete = init._test_sources(root, [init.MAX_TEST_BYTES])
+            self.assertTrue(complete)
+            self.assertFalse(any('linked' in path for path in sources), sources)
+
+
+class ReportCaseBoundTests(unittest.TestCase):
+    """#1303 item 6: a proposal's tests against the runner's 512-case bound."""
+
+    def test_static_case_count_counts_inherited_tests_and_skips_abstract_classes(self):
+        sources = {'a/UIResourceTests.java': 'class UIResourceTests {\n@Test void a() {}\n@ParameterizedTest void b() {}\n}',
+                   'a/UIResourceIT.java': 'class UIResourceIT extends UIResourceTests {}',
+                   'a/Base.java': 'abstract class Base { @Test void c() {} }',
+                   'a/Child.java': 'class Child extends Base { @RepeatedTest(3) void d() {} }'}
+        self.assertEqual(init._test_cases(sources), 2 + 2 + 2)
+
+    def test_proposals_near_or_over_the_bound_are_flagged(self):
+        def notes_for(count):
+            body = ''.join('@Test void t%d() {}\n' % i for i in range(count))
+            files = {'pom.xml': pom('big'), 'src/test/java/BigTest.java': 'class BigTest {\n%s}\n' % body}
+            with tempfile.TemporaryDirectory() as directory:
+                return init.propose_manifest('example/big', materialize(files, directory))[1]
+        self.assertFalse(any('test cases' in n for n in notes_for(init.NEAR_REPORT_CASES)))
+        self.assertTrue(any('at least 385 test cases' in n and not n.startswith('WARNING') for n in notes_for(385)))
+        self.assertTrue(any(n.startswith('WARNING: the verified modules have at least 513 test cases')
+                            for n in notes_for(513)))
+
+    def test_bound_matches_the_runner(self):
+        decide = GOLDEN.parent.parent.parent / 'repositorytests' / 'decide.go'
+        self.assertRegex(decide.read_text(), r'\n\s*MaxTests\s*=\s*%d\n' % init.MAX_REPORT_CASES)
 
 
 class ValidationTests(unittest.TestCase):

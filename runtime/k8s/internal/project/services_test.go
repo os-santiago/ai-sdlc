@@ -1,6 +1,7 @@
 package project
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"slices"
@@ -240,9 +241,71 @@ func TestQuarkusUITestsExampleParses(t *testing.T) {
 	if m.Tekton == nil || len(m.Tekton.Modules) != 2 {
 		t.Fatal("the example must declare its Tekton modules", m.Tekton)
 	}
+	// build_test runs what verification runs (#1303 item 5): verification
+	// runs `mvn verify` with the integration tests, so the generator's tool
+	// runs them too, with the switches the reviewed Tekton catalog measured
+	// for the module, and never skips them.
+	catalog := readCatalogModules(t)
 	for name, module := range m.Tekton.Modules {
 		if !module.Browser || !slices.Contains(module.MavenArgs, "-Dtest=!*IT") || strings.Contains(strings.Join(module.MavenArgs, " "), "UIResource") {
 			t.Fatal(name, "the module must run its UI tests in the browser pipeline, as verification does", module.MavenArgs)
 		}
+		if strings.Contains(strings.Join(module.MavenArgs, " "), "skipITs") || !slices.Equal(module.MavenArgs, catalog[name].MavenArgs) ||
+			module.Browser != catalog[name].Browser {
+			t.Fatal(name, "build_test must run the integration tests verification runs, as the catalog does", module.MavenArgs, catalog[name])
+		}
+	}
+}
+
+// readCatalogModules reads the reviewed Tekton catalog entry of
+// quarkus-super-heroes (deploy/tekton-ci/projects).
+func readCatalogModules(t *testing.T) map[string]struct {
+	MavenArgs []string `json:"mavenArgs"`
+	Browser   bool     `json:"browser"`
+} {
+	t.Helper()
+	raw, err := os.ReadFile("../../deploy/tekton-ci/projects/quarkus-super-heroes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catalog struct {
+		Modules map[string]struct {
+			MavenArgs []string `json:"mavenArgs"`
+			Browser   bool     `json:"browser"`
+		} `json:"modules"`
+	}
+	if err := json.Unmarshal(raw, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	return catalog.Modules
+}
+
+// The plain rest-villains example verifies with `mvn test` (Surefire only:
+// its Maven image has no browser for UIResourceIT), so its build_test module
+// selects the same unit tests and skips Failsafe: the tool runs what
+// verification runs (#1303 item 5).
+func TestQuarkusRestVillainsExampleToolMatchesVerification(t *testing.T) {
+	raw, err := os.ReadFile("../../../../examples/quarkus-super-heroes-rest-villains.project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := m.Verification.Command
+	module, ok := m.Tekton.Modules["rest-villains"]
+	if !ok || !slices.Contains(command, "test") || slices.Contains(command, "verify") {
+		t.Fatalf("unexpected rest-villains example: %v %+v", command, m.Tekton)
+	}
+	for _, arg := range command {
+		if strings.HasPrefix(arg, "-Dtest=") || strings.HasPrefix(arg, "-Dsurefire.") {
+			if !slices.Contains(module.MavenArgs, arg) {
+				t.Fatal("build_test must select the tests verification selects", arg, module.MavenArgs)
+			}
+		}
+	}
+	if !slices.Contains(module.MavenArgs, "-DskipITs=true") {
+		t.Fatal("verification runs no integration test, so build_test must not either", module.MavenArgs)
 	}
 }

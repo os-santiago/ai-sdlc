@@ -12,7 +12,11 @@ reporter can), backing services the tests expect (PostgreSQL from Quarkus or
 default-profile Spring datasources and from a docker-compose file), and the
 CI job to require for merge: the pull request job that runs the tests, with
 one check per matrix combination, described in the notes (its commands and
-toolchain version) so verification can be made to match it.
+toolchain version) so verification can be made to match it. Maven tests that
+start containers, which the offline verifier cannot, are excluded by name,
+skipped with -DskipITs or replaced by a failing placeholder, each with a
+WARNING note (_docker_plan), and a static test count near or over the
+runner's 512-case report bound is noted (_test_cases).
 
 The proposal never weakens the manifest defaults: network stays `none`, the
 exit code is always required, the merge section requires strict checks,
@@ -1075,7 +1079,404 @@ def _postgres(name, database, port):
     return service
 
 
-def _jvm_script(ecosystem, root, modules, reports):
+# ------------------------------------------------- Docker-dependent tests ---
+#
+# The verifier has no container engine (Kata/gVisor, network none), while a
+# hosted CI runner has Docker. A Maven module whose tests start containers
+# would fail every verification run, so the proposal finds them in the
+# repository files and handles each module explicitly (_docker_plan).
+
+# Test sources read per module, and the bytes read for all modules.
+MAX_TEST_FILES = 2000
+MAX_TEST_BYTES = 16 * 1024 * 1024
+MAX_TEST_DEPTH = 16
+# Integration tests excluded by name in one module before the proposal skips
+# the module's integration tests instead.
+MAX_DOCKER_EXCLUSIONS = 8
+TEST_SUFFIXES = ('.java', '.kt', '.groovy', '.scala')
+# A test that starts a container itself.
+_DOCKER_SOURCE = re.compile(r'\borg\.testcontainers\b|@Testcontainers\b|\bGenericContainer\b|'
+                            r'\bDockerComposeContainer\b|\bComposeContainer\b|\bDockerClientFactory\b|'
+                            r'spring\.docker\.compose\.skip\.in-tests\s*=\s*false')
+# A test that skips itself without Docker: it is a gap, not a failure. The
+# class-level forms are JUnit extensions that subclasses inherit, so they
+# gate in any class (a gated abstract base gates its tests); a call to
+# isDockerAvailable() gates only a test class, since a helper making the call
+# may still start containers for the tests that use it.
+_DOCKER_CLASS_GATE = re.compile(r'disabledWithoutDocker\s*=\s*true|@EnabledIfDockerAvailable\b|'
+                                r'@DisabledIfDockerUnavailable\b')
+_DOCKER_CALL_GATE = re.compile(r'\bisDockerAvailable\s*\(')
+# Failsafe's and Surefire's default includes: the classes each plugin of a
+# `mvn verify` runs when the POM selects nothing else. A name can match both
+# (ITEMRepositoryTest): Surefire then runs it in the test phase.
+_FAILSAFE_NAME = re.compile(r'(IT[A-Za-z0-9_]*|[A-Za-z0-9_]*IT|[A-Za-z0-9_]*ITCase)\Z')
+_SUREFIRE_NAME = re.compile(r'(Test[A-Za-z0-9_]*|[A-Za-z0-9_]*Test|[A-Za-z0-9_]*Tests|[A-Za-z0-9_]*TestCase)\Z')
+_IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# Plugin configuration that changes the classes a plugin runs: -Dit.test
+# would replace any of Failsafe's; for Surefire only an inclusion can add a
+# class to its default names (excludes keep the default includes).
+_SELECTION_TAGS = {'maven-failsafe-plugin': {'includes', 'excludes', 'includesFile', 'excludesFile', 'test'},
+                   'maven-surefire-plugin': {'includes', 'includesFile', 'test'}}
+_CLASS_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,127}\Z')
+# Build plugins that run Docker when one of their goals is bound to the build.
+_DOCKER_PLUGINS = {('io.fabric8', 'docker-maven-plugin'), ('com.spotify', 'docker-maven-plugin'),
+                   ('com.spotify', 'dockerfile-maven-plugin'), ('com.dkanejs.maven.plugins', 'docker-compose-maven-plugin'),
+                   ('io.brachu', 'docker-compose-maven-plugin')}
+_QUARKUS_IMAGE_EXTENSIONS = ('quarkus-container-image-docker', 'quarkus-container-image-podman',
+                             'quarkus-container-image-jib', 'quarkus-container-image-buildpack')
+# The note's marker for a module that cannot run offline as proposed.
+DOCKER_PLACEHOLDER = 'AI-SDLC-REVIEW-DOCKER'
+
+
+def _children(element, name):
+    child = element.find(name) if element is not None else None
+    return list(child) if child is not None else []
+
+
+def _text(element, name):
+    child = element.find(name) if element is not None else None
+    return (child.text or '').strip() if child is not None else ''
+
+
+def _selects_tests(poms, artifact):
+    """Whether any POM configures which classes the plugin artifact runs
+    (_SELECTION_TAGS), in its build plugins or plugin management, in the
+    main build or any profile, executions included."""
+    for pom in poms:
+        builds = [pom.find('build') if pom is not None else None]
+        # Every profile counts, active by default or not: CI may activate one.
+        builds += [profile.find('build') for profile in _children(pom, 'profiles')]
+        plugins = []
+        for build in builds:
+            plugins += _children(build, 'plugins') + \
+                _children(build.find('pluginManagement') if build is not None else None, 'plugins')
+        for plugin in plugins:
+            if _text(plugin, 'artifactId') == artifact and \
+                    any(e.tag in _SELECTION_TAGS[artifact] for e in plugin.iter() if isinstance(e.tag, str)):
+                return True
+    return False
+
+
+# Phases a `mvn verify` does not reach: an execution bound there (or to
+# none) does not run.
+_PHASES_AFTER_VERIFY = {'install', 'deploy', 'none'}
+
+
+def _bound_goals(plugin):
+    """The goals of the plugin's executions that a `mvn verify` may run: an
+    execution with at least one goal, whose phase is not after verify. An
+    execution without a phase runs at its goal's default phase, which this
+    scan cannot know, so it counts."""
+    goals = []
+    for execution in _children(plugin, 'executions'):
+        phase = _text(execution, 'phase')
+        if phase in _PHASES_AFTER_VERIFY:
+            continue
+        goals += [g.text.strip() for g in _children(execution, 'goals') if g.text and g.text.strip()]
+    return goals
+
+
+def _pom_parts(pom):
+    """(dependency coordinates, build plugins) a POM declares for every build:
+    project/dependencies and project/build/plugins, not dependencyManagement,
+    pluginManagement or profiles."""
+    if pom is None:
+        return [], []
+    dependencies = [(_text(d, 'groupId'), _text(d, 'artifactId')) for d in _children(pom, 'dependencies')]
+    return dependencies, _children(pom.find('build'), 'plugins')
+
+
+def _inherits_from(pom, parent):
+    """Whether pom names parent (the root POM) as its <parent>."""
+    declared = pom.find('parent') if pom is not None else None
+    return declared is not None and parent is not None and _text(declared, 'artifactId') != '' \
+        and _text(declared, 'artifactId') == _text(parent, 'artifactId')
+
+
+def _test_sources(module_root, budget):
+    """({relative path: text} of the module's test sources, complete). The
+    scan is bounded in depth, file count and bytes (budget is a one-item list
+    of bytes left, shared by every module); complete is False when a bound
+    stopped it. Links are not followed."""
+    start = module_root / 'src' / 'test'
+    found, stack, complete = {}, [(start, 0)], True
+    if not start.is_dir() or not _direct(start):
+        return found, True
+    while stack:
+        directory, depth = stack.pop()
+        try:
+            with os.scandir(directory) as scan:
+                entries = sorted(scan, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if depth < MAX_TEST_DEPTH:
+                    stack.append((Path(entry.path), depth + 1))
+                else:
+                    complete = False
+            elif entry.is_file() and entry.name.endswith(TEST_SUFFIXES):
+                if len(found) >= MAX_TEST_FILES or budget[0] <= 0:
+                    return found, False
+                text = _read(Path(entry.path))
+                budget[0] -= len(text)
+                found[Path(entry.path).relative_to(module_root).as_posix()] = text
+                try:
+                    # _read keeps the first MAX_READ bytes: the rest is unread.
+                    complete = complete and entry.stat(follow_symlinks=False).st_size <= MAX_READ
+                except OSError:
+                    complete = False
+    return found, complete
+
+
+def _stem(path):
+    return path.rsplit('/', 1)[-1].rsplit('.', 1)[0]
+
+
+def _docker_evidence(root, module, sources):
+    """What makes the module's tests need Docker, from its POM (and the root
+    POM it inherits from) and its test sources:
+
+        {'dependency': [...], 'excludable': [class...], 'phase': [reason...],
+         'unsafe': [reason...], 'gated': [class...]}
+
+    excludable: Failsafe integration tests that start containers themselves
+    and that no other test source names, so excluding them by name leaves
+    every other test running. phase: Docker needed only by integration tests
+    that cannot be singled out (skipping Failsafe avoids it). unsafe: Docker
+    needed by unit tests, shared test code or a build plugin bound to the
+    build, which no test selection avoids. gated: tests that skip themselves
+    without Docker."""
+    pom = _xml(_read(root / _prefix(module) / 'pom.xml'))
+    parent = _xml(_read(root / 'pom.xml')) if module != '.' else None
+    dependencies, plugins = _pom_parts(pom)
+    if _inherits_from(pom, parent):
+        inherited_dependencies, inherited_plugins = _pom_parts(parent)
+        dependencies, plugins = dependencies + inherited_dependencies, plugins + inherited_plugins
+    evidence = {'dependency': sorted({'%s:%s' % d for d in dependencies
+                                      if d[0] == 'org.testcontainers' or 'testcontainers' in d[1]}),
+                'excludable': [], 'phase': [], 'unsafe': [], 'gated': []}
+    for plugin in plugins:
+        coordinates = (_text(plugin, 'groupId') or 'org.apache.maven.plugins', _text(plugin, 'artifactId'))
+        if coordinates in _DOCKER_PLUGINS and _bound_goals(plugin):
+            evidence['unsafe'].append('the build plugin %s:%s has goals bound to the build (%s)'
+                                      % (coordinates + (', '.join(_bound_goals(plugin)[:4]),)))
+        if coordinates[1] == 'maven-failsafe-plugin' and \
+                re.search(r'docker|testcontainers', ElementTree.tostring(plugin, encoding='unicode'), re.I):
+            evidence['phase'].append('the Failsafe plugin configuration names Docker or Testcontainers')
+    poms = [pom] + ([parent] if _inherits_from(pom, parent) else [])
+    surefire_selects = _selects_tests(poms, 'maven-surefire-plugin')
+    failsafe_selects = _selects_tests(poms, 'maven-failsafe-plugin')
+    names = {path: _stem(path) for path in sources}
+    stems = list(names.values())
+    # Each file is tokenized once; a class's referrers are the other files
+    # with its name as an identifier, so the scan is linear in the sources.
+    users = {}
+    for path, text in sources.items():
+        for token in set(_IDENTIFIER.findall(text)):
+            users.setdefault(token, []).append(path)
+    pom_text = ElementTree.tostring(pom, encoding='unicode') if pom is not None else ''
+    properties = _properties(_read(root / _prefix(module) / 'src' / 'main' / 'resources' / 'application.properties'))
+    image_build = properties.get('quarkus.container-image.build', '').lower() == 'true' or \
+        bool(re.search(r'<quarkus\.container-image\.build>\s*true\s*<', pom_text))
+    if image_build and any(e in pom_text for e in _QUARKUS_IMAGE_EXTENSIONS):
+        # The image is built in the package phase, before Failsafe, and the
+        # Docker, Podman and Jib (without push) builders need an engine; a
+        # push needs the network. -DskipITs does not stop it.
+        evidence['unsafe'].append('the build makes a container image in the package phase '
+                                  '(quarkus.container-image.build=true), which needs a container engine; '
+                                  '-Dquarkus.container-image.build=false builds the jar instead, and '
+                                  '@QuarkusIntegrationTest then tests the jar, not the image')
+
+    def surefire_runs(path):
+        # A concrete class that Surefire's selection may pick: a default
+        # Surefire name, or any class when the POM selects Surefire's tests.
+        return not _ABSTRACT.search(sources[path]) and (surefire_selects or bool(_SUREFIRE_NAME.fullmatch(names[path])))
+
+    for path, text in sources.items():
+        if not _DOCKER_SOURCE.search(text):
+            continue
+        name = names[path]
+        if _DOCKER_CLASS_GATE.search(text) or (_DOCKER_CALL_GATE.search(text) and _TEST_ANNOTATION.search(text)):
+            evidence['gated'].append(name)
+            continue
+        referrers = sorted({names[p] for p in users.get(name, []) if p != path})
+        referring = [p for p in users.get(name, []) if p != path]
+        integration = _FAILSAFE_NAME.fullmatch(name)
+        if surefire_runs(path) or any(surefire_runs(p) or not _FAILSAFE_NAME.fullmatch(names[p]) for p in referring):
+            evidence['unsafe'].append('%s starts containers %s' % (
+                name, 'and is used by %s' % ', '.join(referrers[:4]) if referrers and not surefire_runs(path)
+                else 'and runs as a unit test (Surefire)' + (', used by %s' % ', '.join(referrers[:4]) if referrers
+                                                             else '')))
+        elif integration and not referrers and stems.count(name) == 1 and _CLASS_NAME.fullmatch(name) \
+                and not failsafe_selects:
+            evidence['excludable'].append(name)
+        elif integration or referrers:
+            evidence['phase'].append('%s starts containers%s' % (
+                name, ' and only integration tests use it (%s)' % ', '.join(referrers[:4]) if referrers
+                else ' and the POM configures Failsafe\'s includes or excludes, which -Dit.test would replace'
+                if failsafe_selects else ' and has a namesake in the module'))
+        else:
+            evidence['unsafe'].append('%s starts containers and Surefire or Failsafe may run it' % name)
+    for key in ('excludable', 'gated'):
+        evidence[key] = sorted(set(evidence[key]))
+    if len(evidence['excludable']) > MAX_DOCKER_EXCLUSIONS:
+        evidence['phase'].append('%d integration tests start containers' % len(evidence['excludable']))
+        evidence['excludable'] = []
+    return evidence
+
+
+# Failsafe's default includes as -Dit.test patterns. An -Dit.test with only
+# exclusions (!Name) makes Failsafe run every test class, unit tests
+# included (measured on quarkus-super-heroes, #1303), so the includes are
+# stated with the exclusions.
+FAILSAFE_INCLUDES = 'IT*,*IT,*ITCase'
+
+
+def _exclusion(classes):
+    """The Failsafe switches that run every integration test but classes."""
+    return '-Dit.test=%s,%s -Dfailsafe.failIfNoSpecifiedTests=false' % (FAILSAFE_INCLUDES,
+                                                                        ','.join('!' + c for c in classes))
+
+
+def _skip_its_note(shown, reasons):
+    return ('WARNING: %s runs with -DskipITs, so verification runs none of its integration tests and CI runs them '
+            'all: %s, and the offline verifier has no Docker. A candidate that breaks only an integration test then '
+            'passes verification and fails CI. Exclude only the tests that need Docker '
+            '(-Dit.test=IT*,*IT,*ITCase,!Name, if the POM selects no Failsafe includes), or give them a reviewed '
+            'verification.services entry, if you can.' % (shown, '; '.join(_visible(r) for r in reasons[:4])))
+
+
+def _docker_plan(root, modules):
+    """(plan, notes, sources) of the Maven modules:
+
+        plan:    {module: ('exclude', [classes]) | ('skip-its', None) | ('placeholder', None)}
+                 for the modules whose tests need Docker;
+        notes:   {module: [review notes]}, one for each such module and for every gap;
+        sources: {module: {path: text}}, the test sources read.
+
+    Nothing changes silently: each command change has a WARNING note that
+    names it."""
+    plan, every, read, budget = {}, {}, {}, [MAX_TEST_BYTES]
+    for module in modules:
+        notes = every.setdefault(module, [])
+        sources, complete = _test_sources(root / _prefix(module), budget)
+        read[module] = sources
+        evidence = _docker_evidence(root, module, sources)
+        shown = _visible(module)
+        if not complete:
+            notes.append('WARNING: %s has more test sources than init-manifest reads (%d files per module, %d MiB in '
+                         'all, %d KiB per file, %d directory levels), so tests that need Docker may be missed. Check the integration tests the required CI '
+                         'check runs before installing.' % (shown, MAX_TEST_FILES, MAX_TEST_BYTES // (1024 * 1024), MAX_READ // 1024,
+                            MAX_TEST_DEPTH))
+        if evidence['gated']:
+            notes.append('%s has tests that skip themselves without Docker (%s): CI, which has Docker, runs them, and '
+                         'verification skips them. Check the skipped tests in the first JUnit report; where a test '
+                         'only needs a database, configure a reviewed verification.services entry instead, and accept '
+                         'the rest as a known gap.' % (shown, ', '.join(_visible(c) for c in evidence['gated'][:8])))
+        if evidence['unsafe']:
+            plan[module] = ('placeholder', None)
+            notes.append('WARNING: %s needs Docker, which the offline verifier does not have: %s. No test selection '
+                         'avoids it, so verification.command does not build this module: it prints %s and fails '
+                         'until you edit it. Choose one: give those tests a reviewed verification.services entry and '
+                         'configure them to use it; exclude them with -Dtest=!Name (unit tests) or '
+                         '-Dit.test=IT*,*IT,*ITCase,!Name (integration tests: an -Dit.test with only exclusions runs '
+                         'every class); skip a Docker build plugin with its own switch; or leave the module '
+                         'out (--module). CI still runs what you exclude.'
+                         % (shown, '; '.join(_visible(r) for r in evidence['unsafe'][:4]), DOCKER_PLACEHOLDER))
+        elif evidence['phase']:
+            plan[module] = ('skip-its', None)
+            notes.append(_skip_its_note(shown, evidence['phase']))
+        elif evidence['excludable']:
+            plan[module] = ('exclude', evidence['excludable'])
+            notes.append('WARNING: %s excludes the integration tests %s (-Dit.test), because they start containers and '
+                         'the offline verifier has no Docker. CI still runs them, so a candidate that breaks only '
+                         'those tests passes verification and fails CI. Give them a reviewed verification.services '
+                         'entry instead if you can.' % (shown, ', '.join(evidence['excludable'])))
+        elif evidence['dependency'] and not evidence['gated']:
+            notes.append('WARNING: %s depends on %s, but no test source that starts a container was found. If a test '
+                         'starts one through shared code or a library, it fails offline: run the command locally '
+                         '(docs/bring-your-own-repository.md#4-check-it-locally-before-installing) before installing.'
+                         % (shown, ', '.join(_visible(d) for d in evidence['dependency'][:4])))
+    return plan, every, read
+
+
+# The runner's bound on the cases of one JUnit report
+# (repositorytests.MaxTests in runtime/k8s/internal/repositorytests/decide.go).
+MAX_REPORT_CASES = 512
+# The share of that bound from which the proposal notes the count.
+NEAR_REPORT_CASES = 384
+_TEST_ANNOTATION = re.compile(r'@(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b')
+_EXTENDS = re.compile(r'\bclass\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>{]{0,200}>)?\s+extends\s+([A-Za-z_][A-Za-z0-9_]*)')
+_ABSTRACT = re.compile(r'\babstract\s+class\b')
+
+
+def _test_cases(sources):
+    """A lower bound on the JUnit cases the test sources report: one per test
+    annotation (JUnit 4 and 5, TestNG's @Test) in each concrete class, plus
+    the annotated methods a test class inherits from a test class of the
+    same module (one level, as UIResourceIT extends UIResourceTests).
+    Parameterized, repeated and dynamic tests report more cases than this."""
+    own = {}
+    for path, text in sources.items():
+        own[_stem(path)] = own.get(_stem(path), 0) + len(_TEST_ANNOTATION.findall(text))
+    total = 0
+    for path, text in sources.items():
+        if _ABSTRACT.search(text):
+            continue
+        total += len(_TEST_ANNOTATION.findall(text))
+        base = _EXTENDS.search(text)
+        if base and base.group(1) != _stem(path):
+            total += own.get(base.group(1), 0)
+    return total
+
+
+def _planned_cases(sources, planned):
+    """_test_cases of the sources a module's Docker plan entry still runs:
+    without the integration tests it skips (Failsafe names that are not also
+    Surefire names) or the classes it excludes."""
+    action, classes = planned or (None, None)
+    if action == 'skip-its':
+        sources = {p: t for p, t in sources.items()
+                   if not _FAILSAFE_NAME.fullmatch(_stem(p)) or _SUREFIRE_NAME.fullmatch(_stem(p))}
+    elif action == 'exclude':
+        sources = {p: t for p, t in sources.items() if _stem(p) not in classes}
+    return _test_cases(sources)
+
+
+def _case_notes(cases, modules, notes):
+    """Review notes on the report's case bound for a lower bound of cases."""
+    if cases > MAX_REPORT_CASES:
+        notes.append('WARNING: the verified modules have at least %d test cases by a static count of test annotations '
+                     '(integration tests the proposal skips or excludes are not counted), more than the %d cases the '
+                     'verifier reads from one JUnit report. A report over that bound is refused, and then no '
+                     'verification can decide: count the cases of a local run, and verify fewer modules (--module), '
+                     'one installation per group, if it is over.' % (cases, MAX_REPORT_CASES))
+    elif cases > NEAR_REPORT_CASES:
+        notes.append('The verified modules (%s) have at least %d test cases (a static count; parameterized and '
+                     'dynamic tests add more), close to the %d cases the verifier reads from one JUnit report. Count '
+                     'the cases of the first local run; above the bound, verify fewer modules (--module).'
+                     % (', '.join(_visible(m) for m in modules), cases, MAX_REPORT_CASES))
+
+
+def _docker_arms(plan):
+    """The case arms that set a module's extra Maven switches (x), or skip a
+    placeholder module with a failure."""
+    arms = []
+    for module, (action, classes) in plan.items():
+        if action == 'exclude':
+            arms.append("%s) x='%s';;" % (module, _exclusion(classes)))
+        elif action == 'skip-its':
+            arms.append('%s) x=-DskipITs;;' % module)
+        else:
+            arms.append("%s) echo '%s: %s needs Docker; edit verification.command' >&2; s=1; continue;;"
+                        % (module, DOCKER_PLACEHOLDER, module))
+    return ' '.join(arms)
+
+
+def _jvm_script(ecosystem, root, modules, reports, plan=None):
     """One sh -c script that runs every module's tests (Maven: one
     `mvn -f <module>/pom.xml verify` each, since a reactor selection is refused
     with a dependency cache; Gradle: one wrapper run of the selected test
@@ -1084,9 +1485,18 @@ def _jvm_script(ecosystem, root, modules, reports):
 
     Maven runs `verify`, not `test`, so Failsafe's integration tests run as a
     typical required CI check (`mvn verify`) runs them, and their reports are
-    merged next to Surefire's: the decision rules then see them too."""
+    merged next to Surefire's: the decision rules then see them too.
+
+    plan (_docker_plan) gives the modules whose tests need Docker their own
+    switches, or a placeholder that fails; without one the script is
+    unchanged. Globbing is off while the switches are expanded unquoted."""
     listed = ' '.join(modules)
-    if ecosystem == 'maven':
+    plan = {m: plan[m] for m in modules if plan and m in plan}
+    if ecosystem == 'maven' and plan:
+        run = ('s=0; set -f; for m in $M; do x=; case $m in %s esac; mvn -B -o -C -Dmaven.repo.local=/tmp/m2 '
+               '-Dmaven.repo.local.tail=%s -f "$m/pom.xml" verify $x || s=1; done; set +f'
+               % (_docker_arms(plan), DEPENDENCY_CACHE))
+    elif ecosystem == 'maven':
         run = ('s=0; for m in $M; do mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=%s '
                '-f "$m/pom.xml" verify || s=1; done' % DEPENDENCY_CACHE)
     else:
@@ -1104,11 +1514,11 @@ def _reports(ecosystem):
     return ['target/surefire-reports', 'target/failsafe-reports'] if ecosystem == 'maven' else ['build/test-results/test']
 
 
-def _fit_modules(ecosystem, root, modules, notes):
+def _fit_modules(ecosystem, root, modules, notes, plan=None):
     """The leading modules whose script fits one command argument."""
     reports = _reports(ecosystem)
     kept = list(modules)
-    while len(kept) > 1 and len(_jvm_script(ecosystem, root, kept, reports).encode()) > MAX_COMMAND_ARG:
+    while len(kept) > 1 and len(_jvm_script(ecosystem, root, kept, reports, plan).encode()) > MAX_COMMAND_ARG:
         kept.pop()
     if len(kept) < len(modules):
         notes.append('Only %d of %d modules fit one verification command; pass --module to choose.'
@@ -1118,7 +1528,25 @@ def _fit_modules(ecosystem, root, modules, notes):
 
 def _jvm(ecosystem, root, modules, notes):
     """verification, publication and testGlobs of a Maven or Gradle repository."""
-    modules = _fit_modules(ecosystem, root, modules, notes)
+    if ecosystem == 'maven':
+        plan, docker_notes, sources = _docker_plan(root, modules)
+    else:
+        budget = [MAX_TEST_BYTES]
+        plan, docker_notes, sources = {}, {}, {m: _test_sources(root / _prefix(m), budget)[0] for m in modules}
+    modules = _fit_modules(ecosystem, root, modules, notes, plan)
+    # One module can still overflow the command argument with a long
+    # exclusion list: skip those modules' integration tests instead, longest
+    # list first, each with its own WARNING.
+    while len(_jvm_script(ecosystem, root, modules, _reports(ecosystem), plan).encode()) > MAX_COMMAND_ARG:
+        excluding = [m for m in modules if plan.get(m, (None,))[0] == 'exclude']
+        if not excluding:
+            break
+        module = max(excluding, key=lambda m: len(_exclusion(plan[m][1])))
+        classes, shown = plan[module][1], _visible(module)
+        plan[module] = ('skip-its', None)
+        docker_notes[module] = [n for n in docker_notes[module] if not n.startswith('WARNING: %s excludes ' % shown)]
+        docker_notes[module].append(_skip_its_note(shown, ['excluding %s does not fit the %d-byte command'
+                                                           % (', '.join(classes), MAX_COMMAND_ARG)]))
     env, services, taken = {}, [], set()
     reports = _reports(ecosystem)
     harness = list(HARNESS[ecosystem])
@@ -1138,9 +1566,10 @@ def _jvm(ecosystem, root, modules, notes):
                 notes.append('%s uses %s: the offline verifier has no container engine and the proposal declares no '
                              'service for it. Add a reviewed verification.services entry (pinned image, throwaway '
                              'credentials) or exclude those tests.' % (module, what))
+        # Maven modules get the detailed Docker plan (_docker_plan) instead.
         docker = [what for marker, what in (('testcontainers', 'Testcontainers'),
                                             ('spring-boot-docker-compose', 'Spring Boot Docker Compose'))
-                  if marker in text]
+                  if marker in text and (ecosystem == 'gradle' or marker != 'testcontainers')]
         if docker:
             notes.append('%s uses %s: the offline verifier has no container engine, so tests that start containers '
                          'fail, or are skipped when they are disabled without Docker (disabledWithoutDocker, '
@@ -1194,14 +1623,21 @@ def _jvm(ecosystem, root, modules, notes):
                      'is created at startup.' % (module, name, port, database,
                                                  'Dev Services' if framework == 'quarkus' else 'the datasource'))
     modules = verified
+    for module in modules:
+        notes.extend(docker_notes.get(module, []))
+    _case_notes(sum(_planned_cases(sources[m], plan.get(m)) for m in modules), modules, notes)
     if quarkus:
         harness.append('**/src/main/resources/import.sql')
-    script = _jvm_script(ecosystem, root, modules, reports)
+    script = _jvm_script(ecosystem, root, modules, reports, plan)
     if ecosystem == 'maven':
         notes.append('Verification runs `mvn verify` for each module, so Failsafe integration tests run with the unit '
                      'tests, offline and against the declared services only, and both report directories are merged. '
                      'Make it run the same tests as the required CI check: if that check runs another goal or '
                      'excludes integration tests, edit verification.command to match.')
+    notes.append('verification.memory is 3Gi, measured for two Quarkus modules with integration and browser tests '
+                 '(2.09 GB anonymous peak). Size it from a local run by its anonymous memory, not memory.peak, which '
+                 'counts the page cache up to the limit; raise it above about 80% use or after a '
+                 'verification-out-of-memory stop (docs/bring-your-own-repository.md#memory).')
     if ecosystem == 'gradle':
         if not (root / 'gradlew').is_file():
             notes.append('No Gradle wrapper (gradlew) was found: the command needs one, or a toolchain image with '
