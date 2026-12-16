@@ -34,7 +34,10 @@ GitHub renders differently, colliding names, an expression in the name, a
 reusable workflow), the job id stands in and a warning asks for the real
 names. The notes list the commands that job runs and
 its toolchain version, to compare with `verification.command` and the image,
-and warn when the checkout's branch is not `main`. The
+and warn when the checkout's branch is not `main`. Maven tests that need
+Docker, which the verifier lacks, are excluded by name, skipped with
+`-DskipITs` or replaced by a failing placeholder, each with a `WARNING`; a
+static test count near or over the 512-case report bound is noted too. The
 [bring your own repository](../bring-your-own-repository.md) guide walks
 through the review and making verification match CI. The proposal
 keeps every default (no network, required exit code, strict checks, resolved
@@ -79,7 +82,10 @@ Frameworks such as Quarkus (Dev Services) and Spring Boot (Testcontainers)
 start databases and brokers for their tests through a container engine. The
 offline verifier has none, so those tests fail. `verification.services`
 declares up to six reviewed services instead. Each one runs as a sidecar of
-every test pod, and the tests reach it on `localhost`.
+every test pod, and the tests reach it on `localhost`. `init-manifest`
+finds Maven tests that start containers and excludes, skips or flags them,
+each with a review note
+([Docker-dependent tests](../bring-your-own-repository.md#docker-dependent-tests)).
 
 Example: the `rest-villains` module of
 [quarkus-super-heroes](https://github.com/os-santiago/quarkus-super-heroes)
@@ -583,11 +589,38 @@ that CI reported.
 Nothing was written to the pod-local Maven head (`/tmp` held 272 KB), and the
 workspace grew to 215 MB (1 GiB `emptyDir`).
 
+**Memory headroom (#1303).** The peak column counts the page cache, which
+the kernel lets grow to the limit and reclaims under pressure, so it says
+little about headroom. A rerun of the shipped command on `main` on
+2026-12-16, the same way, sampled the container's `memory.stat` every second:
+`memory.peak` reached the full 3 GiB and the `memory.events` `max` counter
+was 1, with no `oom_kill`, while the anonymous memory, which cannot be
+reclaimed, peaked at 2.09 GB (65% of the limit; page cache 1.08 GB; exit 0
+in 220 s, 319 cases). The 3 GiB default therefore stays, and stays
+configurable per project (`verification.memory`). How to size it, and when
+to raise it, is in
+[bring your own repository](../bring-your-own-repository.md#memory). A run
+that does exceed it stops as `verification-out-of-memory`.
+
 The `rest-villains` example
 ([`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json))
 stays the minimal, plain Maven image variant: without a browser it cannot
 run `UIResourceTests` or `UIResourceIT`, so it does not match the fork's
-required check. Use the UI-tests example's command for that repository.
+required check. Use the UI-tests example's command for that repository. Its
+`tekton.modules` entry passes `-DskipITs=true` because its verification runs
+`test`: the generator's `build_test` then runs what verification runs. The
+plain image could run the other integration tests: measured the same way,
+`verify '-Dtest=!UIResourceTests,!*IT' -Dsurefire.failIfNoSpecifiedTests=false
+'-Dit.test=IT*,*IT,*ITCase,!UIResourceIT' -Dfailsafe.failIfNoSpecifiedTests=false`
+ran 137 unit and 22 integration test cases on `main` (exit 0, 130 s, 1.31 GB
+anonymous peak) and failed PR #84's head with the 7 `VillainResourceIT`
+failures. It is not shipped, because the
+[test exclusion derivation](verification-repair.md#only-executed-tests-count-as-coverage)
+states no `-Dtest` exclusion in a run that reaches Failsafe and does not
+read `-Dit.test`, so the generator and the reviewer would no longer be told
+that `UIResourceTests` and `UIResourceIT` never run. An `-Dit.test` with
+exclusions only (`!UIResourceIT`) is not a shortcut: Failsafe then runs every
+test class, the unit tests included.
 
 ### Optional: a toolchain for the generator
 

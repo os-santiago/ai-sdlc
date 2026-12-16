@@ -1,0 +1,71 @@
+{
+  "version": "ai-sdlc.project/v1",
+  "repository": "example/maven-testcontainers",
+  "baseBranch": "main",
+  "verification": {
+    "image": "docker.io/library/maven@sha256:93b8a14ea2f412782e4e842651273b4d903e35cc496284f178fbbe2d67d00976",
+    "command": [
+      "sh",
+      "-c",
+      "M='orders billing catalog'; s=0; set -f; for m in $M; do x=; case $m in orders) x='-Dit.test=IT*,*IT,*ITCase,!OrderRepositoryIT -Dfailsafe.failIfNoSpecifiedTests=false';; billing) echo 'AI-SDLC-REVIEW-DOCKER: billing needs Docker; edit verification.command' >&2; s=1; continue;; esac; mvn -B -o -C -Dmaven.repo.local=/tmp/m2 -Dmaven.repo.local.tail=/deps -f \"$m/pom.xml\" verify $x || s=1; done; set +f; { echo '<testsuites>'; for m in $M; do for f in \"$m\"/target/surefire-reports/TEST-*.xml \"$m\"/target/failsafe-reports/TEST-*.xml; do [ -f \"$f\" ] && sed -e '1{/^<?xml/d}' -- \"$f\"; done; done; echo '</testsuites>'; } > ai-sdlc-junit.xml; exit $s"
+    ],
+    "timeoutSeconds": 600,
+    "cpu": "2",
+    "memory": "3Gi",
+    "ephemeralStorage": "2Gi",
+    "network": "none",
+    "result": {
+      "exitCode": true,
+      "junitPath": "ai-sdlc-junit.xml"
+    },
+    "repeat": 1,
+    "testGlobs": [
+      "orders/src/test/**",
+      "billing/src/test/**",
+      "catalog/src/test/**"
+    ],
+    "harnessGlobs": [
+      "pom.xml",
+      "**/pom.xml",
+      ".mvn/**",
+      "mvnw",
+      "mvnw.cmd",
+      "**/src/test/resources/**",
+      "**/src/main/resources/application*"
+    ],
+    "dependencies": {
+      "cachePath": "/deps",
+      "keyGlobs": [
+        "**/pom.xml",
+        ".mvn/**",
+        "mvnw",
+        "mvnw.cmd"
+      ]
+    }
+  },
+  "publication": {
+    "allow": [
+      "orders/src/main/java/**",
+      "orders/src/test/java/**",
+      "billing/src/main/java/**",
+      "billing/src/test/java/**",
+      "catalog/src/main/java/**",
+      "catalog/src/test/java/**"
+    ],
+    "maxChangedFiles": 8,
+    "maxChangedBytes": 65536,
+    "maxFileBytes": 32768
+  },
+  "merge": {
+    "rulesetID": 1,
+    "required": [
+      {
+        "context": "build",
+        "appID": 15368
+      }
+    ],
+    "strictChecks": true,
+    "resolveThreads": true,
+    "humanApprovals": 0
+  }
+}
