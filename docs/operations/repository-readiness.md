@@ -2,14 +2,18 @@
 
 Before the intake dispatches an eligible issue, it checks that the
 repository's base revision is fit to receive work: its own build and tests
-pass, they pass consistently, the offline dependency cache resolves
-everything the base revision needs, and the build can run in the sandbox. A
+pass, the offline dependency cache resolves everything the base revision
+needs, and the build can run in the sandbox. Tests that pass and fail on the
+same base code are reported as known-flaky, never held on. A
 generation started on a base that fails for one of these reasons cannot
 succeed whatever the model writes. It would spend a generation, a
 verification and up to three repairs before stopping with a misleading
 cause (issues #1339 and #1332).
 
-Readiness is pure CI/CD. A readiness attempt runs the reviewed Tekton
+Readiness is pure CI/CD: traditional programming and CI/CD come first,
+predictive AI only where it is better, and generative AI only when strictly
+needed; this gate needs neither and stays model-free. A readiness attempt
+runs the reviewed Tekton
 catalog's `maven-build-test` pipeline (the generator's `build_test` tool) on
 the base revision. Deterministic rules then name the result from the
 catalog's bounded summary. No model is called, no new service is deployed,
@@ -28,31 +32,44 @@ There is one record per repository and base revision
 | `ready` | The base revision is fit for work. |
 | `not-ready` | A definitive cause was found (below). |
 | `error` | Every attempt (at most 3) ended in an infrastructure error (cause `infrastructure`). |
-| `superseded` | A newer base revision was requested before any attempt claimed this one. |
+| `superseded` | A newer base revision was requested before any attempt claimed this one, or while its attempt ran (the attempt yielded). |
 
 Definitive causes of `not-ready`. When several apply, the first one in this
 list is reported:
 
 | Cause | Rule | What to do |
 | --- | --- | --- |
-| `cache-incomplete` | A run stopped at dependency resolution (`missingDependencies`). The CI cache is filled from the base revision, so the base revision cannot resolve its own dependencies offline. | Refill the dependency cache ([dependency cache](dependency-cache.md)), then re-check. |
+| `cache-incomplete` | A run stopped at dependency resolution (`missingDependencies`). The CI cache is filled from the base revision, so the base revision cannot resolve its own dependencies offline. | Usually none after an install: the CI cache fill runs in background, so the result is re-checked automatically 30 minutes after it was recorded, at most 4 times. Otherwise refill the dependency cache ([dependency cache](dependency-cache.md)), then re-check. |
 | `verification-unrunnable` | Both runs of a module failed with no failing test, no compiler error, no test report and no missing dependency: the build cannot run in the offline sandbox at all (a plugin, toolchain or service). | Fix the module's build or the manifest's Tekton module (services, Maven arguments), then re-check. |
 | `baseline-red` | Both runs failed on the base code: compiler errors, or failing tests in both runs. | Fix the base branch. Merging the fix moves the base revision, and the new revision is checked automatically. |
-| `baseline-flaky` | The two runs disagree: one passed and the other did not, or their failing tests differ. | Fix or quarantine the flaky tests named in `flaky_tests`, then re-check or merge the fix. |
 
-Each attempt runs every declared Tekton module twice (sorted, at most 4
-modules), offline, without a candidate, under the installation's sandbox
-RuntimeClass, against the base revision. Each run is bounded by the
-verification timeout plus 10 minutes (10 to 30 minutes), and an attempt by
-75 minutes. A run that cannot be created, observed or parsed, that checks
+Each attempt runs every declared Tekton module (sorted, at most 4 modules)
+once, and a second time only when its first run did not pass, offline,
+without a candidate, under the installation's sandbox RuntimeClass, against
+the base revision. Each run is bounded by the verification timeout plus 10
+minutes (10 to 30 minutes). An attempt is bounded by its plan: two runs per
+module at the run bound, plus 5 minutes (at most 4 h 5 min for 4 modules
+of 30-minute runs), so a multi-module repository never times out by
+construction. A run that cannot be created, observed or parsed, that checks
 out another revision, or that does not finish within its bound is an
 infrastructure failure. It decides nothing: the attempt stops, and the
 record returns to `pending` after a backoff of 2, then 4 minutes. The third
 failed attempt records `error`. A worker that crashes leaves its lease to
 lapse, and the next claim counts as an attempt.
 
-A test whose result differs between the two runs is reported as known-flaky
-(at most 10 names, `class.name` charset only, in `flaky_tests`).
+Attempts of one repository run one at a time: nothing is claimed while
+another record of the repository runs under a live lease. Before each run,
+an attempt yields when a newer base revision of the repository was
+requested: its record returns to `pending` as never claimed (the attempt is
+not counted), the intake's next request supersedes it, and the newer
+revision is checked at once.
+
+A test whose result differs between the two runs of a module is reported as
+known-flaky (at most 10 names, `class.name` charset only, in `flaky_tests`).
+A module whose runs disagree is ready: the record is `ready` with its
+known-flaky tests, the worker line names them and the doctor warns. A module
+whose first run passed is not run again, so a test that fails only in a
+second run is left to verification's noise rule.
 
 ### What readiness runs, and what it does not
 
@@ -74,8 +91,8 @@ the baseline and the cross run (cross noise). A known-flaky test therefore
 never counts as fail-to-pass and never refuses a candidate by itself,
 whichever base-code run it fails in. `TestAKnownFlakyTestIsExcludedByTheBaselineNoiseRuleWhereverItFails`
 in `runtime/k8s/internal/repositorytests` pins that. Readiness only names
-these tests early, so a repository that is flaky on its own is held as
-`baseline-flaky` instead of spending a lane on it.
+these tests early, for the operator to fix or quarantine: a flaky
+repository is not held (issue #1339: report and exclude flaky tests).
 
 ## The gate
 
@@ -92,8 +109,17 @@ longer current. The gate then decides:
 | --- | --- |
 | `ready` | Record the issue (dispatch). An existing readiness hold is released. |
 | `not-ready` | Hold the issue: reason `repository-not-ready`, cause = the record's cause. |
-| `pending`, `running` | Hold the issue with cause `checking`, unless the record was never claimed 10 minutes after its request while no other attempt of the repository runs (warning `readiness-unclaimed`), or it is still unfinished 4 h 30 min after its request (warning `readiness-overdue`). |
+| `pending`, `running` | Hold the issue with cause `checking`, unless the record was never claimed 10 minutes after its request while no other attempt of the repository runs (warning `readiness-unclaimed`), or it is still unfinished one hold bound after its request, or the issue has been held as `checking` for longer than one hold bound across base revisions (warning `readiness-overdue`). |
 | `error` | Record the issue with warning `readiness-error`. |
+
+The hold bound follows the manifest's plan: 3 attempts of the attempt
+bound, their backoff, one run bound for an older revision's attempt to
+yield, and 30 minutes of slack. For 2 modules with a 10-minute verification
+timeout it is 5 h 11 min; for 4 modules of 30-minute runs, 13 h 21 min. The
+per-issue bound uses the hold's `checking_since`, the start of its
+continuous `checking` period, kept across base revisions (cleared by a
+definitive cause). A base branch that moves faster than one attempt
+therefore never holds an issue forever.
 
 A held issue is recorded and observed nowhere, exactly like a
 [lane hold](repository-lanes.md). The hold row in `intake_lane_holds`
@@ -126,10 +152,14 @@ anyway. Each warning is logged per issue (`warning: intake recorded issue
 #N without a ready repository: <warning> (base revision <sha>)`) and counted
 in `ai_sdlc_intake_readiness_fail_open_total{warning}`.
 
-No hold is silent or permanent. A hold always has a named reason in the
-log, the flow console and metrics. It always has a re-check trigger: a new
-base revision, or an operator re-check. Holds as `checking` are bounded by
-the claim horizon and the overdue bound.
+No hold is silent, and no hold waits on the readiness machinery forever. A
+hold always has a named reason in the log, the flow console and metrics.
+Holds as `checking` are bounded per record (claim horizon and hold bound)
+and per issue across base revisions (hold bound), then fail open. A hold
+with a definitive cause lasts as long as the cause is true of the base
+revision, and always has a re-check trigger: a new base revision, an
+operator re-check, and for `cache-incomplete` the bounded automatic
+re-check.
 
 ### Re-check
 
@@ -137,10 +167,17 @@ the claim horizon and the overdue bound.
   `checking` for it and is never released on the older revision's result.
   When the base branch moves back to a superseded revision, that revision is
   requested again.
-- **Head refresh.** At start and every 30 minutes, the intake requests the
-  base-branch head's record without an issue (one forge call). After an
-  install or restore, a result is then ready for the doctor before the first
-  issue arrives.
+- **Head refresh.** At start, the intake requests the base-branch head's
+  record without an issue (one forge call). After an install or restore, a
+  result is then ready for the doctor before the first issue arrives. It
+  then requests it every 30 minutes only while the previous scan recorded or
+  held an issue, so a quiet repository spends no CI on a moving base branch.
+- **Cache fill.** A `cache-incomplete` record is requested again by the
+  intake 30 minutes after it was recorded, at most 4 times (about two hours,
+  longer than the installer's one-hour CI cache fill wait). The first
+  attempt after an install can run before the background fill completes;
+  the issue is then held as `checking` again instead of staying on a stale
+  cause until the next merge. An operator re-check resets the count.
 - **Operator.** After fixing the cause (refilling the cache, fixing the
   sandbox), ask for a re-check. It returns the record to `pending` with no
   attempts and records who asked and why. It never calls the forge:
@@ -173,6 +210,9 @@ hold gets at most one comment. `checking` holds are never commented on. See
 
 - **Worker log:** one line per attempt, which the doctor reads:
   `repository readiness <owner/repo> <sha>: <ready|repository-not-ready|retrying|error> attempt=n/3 [cause=…] [failingTests=n] [flakyTests=n [flaky=a,b]]`.
+  An attempt that yielded to a newer base revision logs
+  `repository readiness <owner/repo> <sha>: superseded by a newer base revision; the attempt yielded`,
+  which the doctor does not read as a result.
 - **Intake log:** `intake held issue #N: repository-not-ready cause=<cause> (base revision <sha>)`
   when a hold begins, plus the head refresh line
   `intake repository readiness of base revision <sha>: <state> [cause=…]`.
@@ -182,10 +222,11 @@ hold gets at most one comment. `checking` holds are never commented on. See
 - **Flow console:** the held issue waits at intake with reason
   `repository-not-ready` and its cause. In the factory funnel, the flow is
   in progress and counted in `held` and in the early class
-  `repository-not-ready`, never as a stop
+  `repository-not-ready`'s `held`, never in a class count or as a stop
   ([flow console](flow-console.md)).
 - **Doctor:** the `repository-readiness` check reads the newest worker line
-  and gives a remedy per cause, with the re-check command
+  and gives a remedy per cause, with the re-check command; a ready result
+  with known-flaky tests warns (`repository-ready-flaky-tests`)
   ([doctor](doctor.md#repository-readiness)). The local installer prints the
   same result after install (`repositoryReadiness`).
 
@@ -217,8 +258,8 @@ Migration 0078 does three things:
 
 - Creates `repository_readiness` and `readiness_feedback`, both empty.
 - Widens `intake_lane_holds`: `blocking_issue` becomes nullable, the reason
-  admits `repository-not-ready`, and new `cause` and `base_revision` columns
-  are added under a shape constraint.
+  admits `repository-not-ready`, and new `cause`, `base_revision` and
+  `checking_since` columns are added under shape constraints.
 - Adds a SELECT policy that lets the release manager read readiness holds.
 
 Role provisioning grants least privilege:
@@ -252,8 +293,10 @@ column) reports the journal as partial until the migration runs.
 - Readiness checks the base revision only through `build_test`. A failure
   that only the manifest's verification command shows is still caught by
   verification, after a generation.
-- Two runs can miss a flaky test that fails rarely. Verification's noise
-  rule still applies.
+- Two runs can miss a flaky test that fails rarely, and a module whose first
+  run passes is not run again. Verification's noise rule still applies.
+- A base branch that moves faster than one attempt makes issues fail open
+  after the hold bound (`readiness-overdue`) rather than wait.
 - At most 4 modules are checked. A repository with more modules has the
   rest checked only by verification.
 - The doctor reads the current worker pod's log. After a pod restart the

@@ -17,12 +17,21 @@ type Journal interface {
 	ClaimReadiness(ctx context.Context, repository string, lease time.Duration) (store.ReadinessClaim, bool, error)
 	RenewReadiness(ctx context.Context, claim store.ReadinessClaim, lease time.Duration) (store.ReadinessClaim, error)
 	FinishReadiness(ctx context.Context, claim store.ReadinessClaim, o store.ReadinessOutcome) (string, error)
+	YieldReadiness(ctx context.Context, claim store.ReadinessClaim) (bool, error)
 }
 
-// AttemptBound bounds one attempt from its claim to its last run; a run
-// still going when it passes is cancelled and the attempt is an
-// infrastructure error (retried, then failed open).
-const AttemptBound = 75 * time.Minute
+// attemptMargin is added to the runs' bounds in AttemptBoundFor: the
+// journal calls between runs and the PipelineRuns' creation.
+const attemptMargin = 5 * time.Minute
+
+// AttemptBoundFor bounds one attempt of a plan of modules, from its claim to
+// its last run: every module run Runs times, each within run. It is the
+// worst case (every first run failed); a run still going when it passes is
+// cancelled and the attempt is an infrastructure error (retried, then failed
+// open). With MaxModules modules and MaxRunBound it is 4 h 5 min.
+func AttemptBoundFor(modules int, run time.Duration) time.Duration {
+	return time.Duration(Runs*max(modules, 1))*run + attemptMargin
+}
 
 // RunBound is the bound of one maven-build-test run: the verification
 // timeout plus RunOverhead for scheduling, checkout and the sandbox start,
@@ -61,6 +70,8 @@ type Runner struct {
 	// Authorized re-checks, before each run, that the authority under
 	// which the step started still holds (not frozen, same policy).
 	Authorized func(context.Context) error
+	// runBound replaces RunBoundFor the manifest when set (tests only).
+	runBound time.Duration
 }
 
 // Report is a step's bounded outcome: the record, the attempt and what the
@@ -87,6 +98,9 @@ func (r Report) Line() string {
 		result = store.LaneHoldNotReady
 	case store.ReadinessPending:
 		result = "retrying"
+	case store.ReadinessSuperseded:
+		// Not a result: the doctor's line pattern (attempt=n/m) skips it.
+		return fmt.Sprintf("repository readiness %s %s: superseded by a newer base revision; the attempt yielded", r.Repository, r.BaseRevision)
 	}
 	line := fmt.Sprintf("repository readiness %s %s: %s attempt=%d/%d", r.Repository, r.BaseRevision, result, r.Attempt, store.ReadinessMaxAttempts)
 	if r.Cause != "" {
@@ -105,14 +119,20 @@ func (r Report) Line() string {
 }
 
 // Step claims the repository's newest due record, runs the plan on its base
-// revision and records the result. It returns false when readiness does not
-// apply to the manifest or nothing is due.
+// revision and records the result. Each module runs once, and once more only
+// when its first run did not pass. Before each run the attempt yields when a
+// newer base revision of the repository was requested (Report.Recorded
+// store.ReadinessSuperseded, nothing recorded as a result). It returns false
+// when readiness does not apply to the manifest or nothing is due.
 func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 	plan, ok := PlanOf(r.Manifest)
 	if !ok || r.Journal == nil || r.Cluster == nil || r.Authorized == nil || r.Manifest.Repository != r.Repository {
 		return Report{}, false, nil
 	}
 	runBound := RunBoundFor(r.Manifest.Verification.TimeoutSeconds)
+	if r.runBound > 0 {
+		runBound = r.runBound
+	}
 	lease := runBound + leaseMargin
 	if err := r.Authorized(ctx); err != nil {
 		return Report{}, false, ErrRunner
@@ -125,7 +145,7 @@ func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 		return Report{}, false, nil
 	}
 	report := Report{Repository: claim.Repository, BaseRevision: claim.BaseRevision, Attempt: claim.Attempt}
-	attemptCtx, cancel := context.WithTimeout(ctx, AttemptBound)
+	attemptCtx, cancel := context.WithTimeout(ctx, AttemptBoundFor(len(plan.Modules), runBound))
 	defer cancel()
 	var runs []RunResult
 	cluster, err := r.Cluster()
@@ -142,6 +162,14 @@ func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 			if r.Authorized(attemptCtx) != nil {
 				return report, true, ErrRunner
 			}
+			yielded, yerr := r.Journal.YieldReadiness(attemptCtx, claim)
+			if yerr != nil {
+				return report, true, ErrRunner
+			}
+			if yielded {
+				report.Recorded = store.ReadinessSuperseded
+				return report, true, nil
+			}
 			if claim, err = r.Journal.RenewReadiness(attemptCtx, claim, lease); err != nil {
 				return report, true, ErrRunner
 			}
@@ -150,6 +178,10 @@ func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 			if result.Infrastructure {
 				// Nothing is decided on partial evidence: stop the attempt.
 				err = errors.New("infrastructure")
+				break
+			}
+			if result.Summary.Passed() {
+				// Green on this run: the module is ready, no second run.
 				break
 			}
 		}

@@ -688,7 +688,6 @@ READINESS_LINE = re.compile(r'repository readiness ([A-Za-z0-9_.-]{1,100}/[A-Za-
 READINESS_DOCS = ' (docs/operations/repository-readiness.md)'
 READINESS_REMEDIES = {
     'baseline-red': 'fix the failing build or tests on the base branch',
-    'baseline-flaky': 'fix or quarantine the named flaky tests on the base branch',
     'cache-incomplete': 'refill the CI dependency cache (docs/operations/dependency-cache.md; rerun the install or '
                         'the fill)',
     'verification-unrunnable': 'make the build run offline in the sandbox',
@@ -733,6 +732,13 @@ def repository_readiness_check(run, kubectl, deployments, kubeconfig, context):
               'checkedAt': stamp}
     recheck = ', then re-check with: ' + recheck_command(kubeconfig, context) + READINESS_DOCS
     if result == 'ready':
+        if flaky_count:
+            # Known-flaky tests are reported, never held on: verification's
+            # noise rule already discards them (issue #1339).
+            detail.update(flakyTests=flaky.split(',') if flaky else [], flakyTestCount=int(flaky_count))
+            return check('repository-readiness', 'warn', 'repository-ready-flaky-tests', detail,
+                         'the repository is ready; fix or quarantine the named flaky tests on the base branch (they '
+                         'are excluded from verification decisions, not held on)' + READINESS_DOCS)
         return check('repository-readiness', 'ok', 'repository-ready', detail)
     if result == 'repository-not-ready':
         detail.update(cause=cause, failingTests=int(failing or 0))

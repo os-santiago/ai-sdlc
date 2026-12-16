@@ -626,9 +626,11 @@ column.
   [readiness hold](repository-readiness.md) at intake (step `held`,
   diagnostic `repository-not-ready`, attribute `reason` = the readiness
   cause, `checking` while the base revision is being checked) is counted in
-  `held` and in the early class `repository-not-ready` (its cause in
-  `causes`), and stays in `inProgress`: it is not a stop, not decided and
-  not in `earlyStops`. Its `flows[].funnel` has `held: true`, `class`,
+  the funnel's `held` and in the early class `repository-not-ready`'s
+  `held` (its cause in `causes`), and stays in `inProgress`: it is not a
+  stop, not decided, not in a class's `count` and not in `earlyStops`, so
+  the unresolved classes' counts sum to `stopped`. A class's `causes` count
+  its stopped and held flows. Its `flows[].funnel` has `held: true`, `class`,
   `phase` early and the cause as `detail`. It leaves `held` when the
   repository is ready and the issue is recorded.
 - **Future work.** An explicit operator confirmation could later promote a

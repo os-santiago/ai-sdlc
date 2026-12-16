@@ -791,7 +791,8 @@ def markdown(report):
               'Delivered (merged) or already satisfied: %d of %d triggered (%s; %s of the %d decided, %d timed out or incomplete, '
               '%d in progress). Stops before generation: %d of %d (%s).' % (
                   f['delivered'] + f['alreadySatisfied'], f['dispatched'], share(f['rate']), share(f['decidedRate']), f['decided'],
-                  f['incomplete'], f['inProgress'], f['earlyStops'], f['earlyStops'] + f['lateStops'], share(f['earlyShare'])), '']
+                  f['incomplete'], f['inProgress'], f['earlyStops'], f['earlyStops'] + f['lateStops'], share(f['earlyShare']))
+              + (' Held by the intake (repository not ready, in progress): %d.' % f['held'] if f.get('held') else ''), '']
     stopped = [s for s in f['stops'] if s['count']]
     lines += (['| Stop class | Phase | Count | Early | Late | Time cost |', '|---|---|---:|---:|---:|---:|']
               + ['| %s%s | %s | %d | %d | %d | %s |' % (s['class'], ' (resolved)' if s['resolved'] else '', s['phase'], s['count'],

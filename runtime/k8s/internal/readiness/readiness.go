@@ -3,11 +3,11 @@
 // #1332), with deterministic rules only: no model is called.
 //
 // A readiness attempt runs the reviewed Tekton catalog's maven-build-test
-// (the generator's build_test tool) twice per declared module on the base
+// (the generator's build_test tool) per declared module on the base
 // revision, offline and without a candidate, against the repository's CI
-// dependency cache. Decide names the result from the two bounded run
-// summaries per module; Gate turns a record into the intake's hold or
-// dispatch decision. The rules never read test output beyond the catalog's
+// dependency cache: once, and a second time only when the first run did not
+// pass. Decide names the result from the bounded run summaries per module;
+// Gate turns a record into the intake's hold or dispatch decision. The rules never read test output beyond the catalog's
 // bounded summary (exit code, counts, failing test names, compiler error
 // locations, missingDependencies).
 package readiness
@@ -22,13 +22,16 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 )
 
-// Runs is how many times an attempt runs each module on the base revision:
-// a test whose result differs between the two runs is flaky.
+// Runs is how many times at most an attempt runs each module on the base
+// revision. A module whose first run passed is ready and not run again; a
+// module whose first run did not pass is run once more, so a red build is
+// told from a flaky one (a test whose result differs between the two runs
+// is known-flaky).
 const Runs = 2
 
 // MaxModules bounds the modules one attempt runs (the manifest allows up to
 // project.MaxTektonModules): the first ones in sorted order. With Runs and
-// RunBound it bounds an attempt's cost (AttemptBound).
+// the run bound it bounds an attempt's cost (AttemptBoundFor).
 const MaxModules = 4
 
 // Plan is what an attempt runs: the build_test tool name and the modules, in
@@ -127,8 +130,9 @@ type Result struct {
 	Dropped int
 }
 
-// Decide names an attempt's result from its runs (Runs per module). The
-// rules, in order:
+// Decide names an attempt's result from its runs: one passed run of a
+// module, or Runs runs of a module whose first run did not pass. The rules,
+// in order:
 //
 //  1. any run that is an infrastructure failure: error (cause
 //     infrastructure), retried by the journal; nothing else is decided on
@@ -142,15 +146,20 @@ type Result struct {
 //     (unrunnable): verification-unrunnable;
 //  4. any module whose runs both failed on the base code (red, or one red
 //     and one unrunnable): baseline-red;
-//  5. any module whose runs disagree (one passed, the other did not, or the
-//     failing tests differ): baseline-flaky;
-//  6. otherwise ready.
+//  5. otherwise ready, also when a module's two runs disagree (one passed,
+//     the other did not, or the failing tests differ): those tests are
+//     recorded as known-flaky on the ready record, a warning in the worker
+//     log and the doctor, never a hold. Verification already discards them
+//     (decide/v10's baseline and cross noise rules, repositorytests.Decide),
+//     so they cannot refuse a candidate by themselves (issue #1339: report
+//     and exclude flaky tests, do not hold on them).
 //
 // A module failing in both runs with different failing tests is red, and
 // its differing tests are reported as known-flaky too. Known-flaky tests are
-// those whose result differs between the two runs of the same base code
-// (the premise of decide/v10's baseline noise rule, repositorytests.Decide),
-// as "class.name", sorted, at most store.MaxReadinessFlakyTests.
+// those whose result differs between the two runs of the same base code, as
+// "class.name", sorted, at most store.MaxReadinessFlakyTests. A module whose
+// first run passed is not run again, so a test that fails only in a second
+// run is not seen here; verification's noise rule still applies to it.
 func Decide(runs []RunResult) Result {
 	out := Result{Outcome: store.ReadinessOutcome{State: store.ReadinessReady}}
 	byModule := map[string][]RunResult{}
@@ -170,6 +179,10 @@ func Decide(runs []RunResult) Result {
 	flaky := map[string]bool{}
 	for _, module := range modules {
 		pair := byModule[module]
+		if len(pair) == 1 && pair[0].Run == 1 && !pair[0].Infrastructure && pair[0].Summary.Passed() {
+			// Green on its first run: ready, not run again.
+			continue
+		}
 		if len(pair) != Runs {
 			infrastructure = true
 			continue
@@ -190,8 +203,6 @@ func Decide(runs []RunResult) Result {
 			causes[store.CauseVerificationUnrunnable] = true
 		case (a.red() || a.unrunnable()) && (b.red() || b.unrunnable()):
 			causes[store.CauseBaselineRed] = true
-		case a.Summary.Passed() != b.Summary.Passed() || len(differing(a.Summary, b.Summary)) > 0:
-			causes[store.CauseBaselineFlaky] = true
 		}
 	}
 	names := make([]string, 0, len(flaky))
@@ -266,12 +277,32 @@ const (
 // the intake) never claims it.
 const ClaimHorizon = 10 * time.Minute
 
-// HoldMax bounds how long the gate holds for one record that is pending or
-// running since its request: every attempt is bounded (store.ReadinessMaxAttempts
-// attempts of at most AttemptBound plus their backoff, about 4 hours), so a
-// record still unfinished past it means the readiness machinery itself is
-// stuck.
-const HoldMax = 4*time.Hour + 30*time.Minute
+// holdSlack is added to the attempts' bound in HoldMaxFor: the worker's
+// claim poll, a lapsed lease's detection and the clock difference between
+// the intake and the database.
+const holdSlack = 30 * time.Minute
+
+// HoldMaxFor bounds how long the gate holds for one record that is pending
+// or running since its request, and how long it holds one issue as checking
+// across base revisions: every attempt is bounded (store.ReadinessMaxAttempts
+// attempts of at most AttemptBoundFor the manifest's plan, their backoff,
+// one run bound for an attempt of an older base revision to yield, and
+// holdSlack). A record or an issue still checking past it means the
+// readiness machinery itself is stuck, or the base branch moves faster than
+// one attempt: the gate then fails open (WarnOverdue). It is 0 when
+// readiness does not apply to the manifest.
+func HoldMaxFor(m project.Manifest) time.Duration {
+	plan, ok := PlanOf(m)
+	if !ok {
+		return 0
+	}
+	run := RunBoundFor(m.Verification.TimeoutSeconds)
+	bound := time.Duration(store.ReadinessMaxAttempts)*AttemptBoundFor(len(plan.Modules), run) + run + holdSlack
+	for attempt := 1; attempt < store.ReadinessMaxAttempts; attempt++ {
+		bound += store.ReadinessBackoff(attempt)
+	}
+	return bound
+}
 
 // Decision is the gate's decision for one issue.
 type Decision struct {
@@ -280,20 +311,31 @@ type Decision struct {
 	Warning string // Warn: WarnError, WarnUnclaimed or WarnOverdue
 }
 
-// Gate decides from the base revision's record, read at now:
+// Gate decides for one issue from the base revision's record, read at now,
+// with holdMax (HoldMaxFor the manifest) and checkingSince, the start of
+// the issue's continuous checking hold across base revisions (zero when the
+// issue is not held as checking; store.ReadinessCheckingSince):
 //
-//   - ready: dispatch;
+//   - ready: dispatch (known-flaky tests on the record are a warning in the
+//     worker log and the doctor, never a hold);
 //   - not-ready: hold with its cause, until the record changes (a new base
-//     revision, or an operator re-check);
+//     revision, an operator re-check, or for cache-incomplete the bounded
+//     automatic re-check, store.CacheRecheckAfter);
 //   - pending or running: hold as checking, unless no attempt claimed it
-//     within ClaimHorizon of its request (warn: unclaimed) or it is still
-//     unfinished HoldMax after its request (warn: overdue). A record that
-//     waits while another base revision's attempt of the repository runs is
-//     not unclaimed: attempts of one repository run one at a time;
+//     within ClaimHorizon of its request (warn: unclaimed), it is still
+//     unfinished holdMax after its request, or the issue has been held as
+//     checking for longer than holdMax across base revisions (warn:
+//     overdue). A record that waits while another base revision's attempt
+//     of the repository runs is not unclaimed: attempts of one repository
+//     run one at a time;
 //   - error: warn (fail open after bounded retries);
 //   - superseded (never returned for the base revision being recorded, which
-//     the intake requests again first): hold as checking.
-func Gate(r store.Readiness, now time.Time) Decision {
+//     the intake requests again first): hold as checking, within the same
+//     per-issue bound.
+//
+// So no hold as checking outlasts holdMax, and a not-ready hold always has
+// a named cause and a re-check trigger.
+func Gate(r store.Readiness, now time.Time, holdMax time.Duration, checkingSince time.Time) Decision {
 	switch r.State {
 	case store.ReadinessReady:
 		return Decision{Action: Dispatch}
@@ -306,9 +348,12 @@ func Gate(r store.Readiness, now time.Time) Decision {
 		if r.StartedAt == nil && r.Attempts == 0 && !r.RepositoryRunning && age > ClaimHorizon {
 			return Decision{Action: Warn, Warning: WarnUnclaimed}
 		}
-		if age > HoldMax {
+		if age > holdMax {
 			return Decision{Action: Warn, Warning: WarnOverdue}
 		}
+	}
+	if !checkingSince.IsZero() && now.Sub(checkingSince) > holdMax {
+		return Decision{Action: Warn, Warning: WarnOverdue}
 	}
 	return Decision{Action: Hold, Cause: store.HoldCauseChecking}
 }

@@ -18,8 +18,8 @@ func TestReadinessHoldIsWaitingAndHeldInTheFunnel(t *testing.T) {
 	f.seed(t,
 		fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at) VALUES('%s',70,NULL,'repository-not-ready','baseline-red','%040d',%s,%s)`,
 			f.repository, 0, f.at(-20), f.at(-1)),
-		fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at,released_at) VALUES('%s',71,NULL,'repository-not-ready','checking','%040d',%s,%s,%s)`,
-			f.repository, 0, f.at(-30), f.at(-10), f.at(-9)))
+		fmt.Sprintf(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at,released_at,checking_since) VALUES('%s',71,NULL,'repository-not-ready','checking','%040d',%s,%s,%s,%s)`,
+			f.repository, 0, f.at(-30), f.at(-10), f.at(-9), f.at(-30)))
 	events := f.derive(t)["intake"]
 	held := must(t, events, flowevent.KindWaiting, "held", "repository-not-ready")
 	if held.Issue != 70 || held.Attributes["reason"] != "baseline-red" || held.Attributes["waitedMs"] != "1140000" {
@@ -46,7 +46,7 @@ func TestReadinessHoldIsWaitingAndHeldInTheFunnel(t *testing.T) {
 		t.Fatalf("funnel %+v", total)
 	}
 	class := funnelStop(t, total, StopRepositoryNotReady)
-	if class.Count != 1 || class.Early != 1 || class.Phase != PhaseEarly || class.Resolved {
+	if class.Held != 1 || class.Count != 0 || class.Early != 0 || class.Phase != PhaseEarly || class.Resolved || len(class.Causes) != 1 || class.Causes[0].Detail != "baseline-red" {
 		t.Fatalf("class %+v", class)
 	}
 }

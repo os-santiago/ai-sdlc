@@ -130,10 +130,13 @@ func main() {
 		if !gate {
 			log.Print("intake repository readiness gate is off")
 		}
-		// The base-branch head's readiness is requested at start and every
-		// intake.ReadinessRefresh, without an eligible issue (one forge call
-		// each), so the doctor has a result after install or restore.
+		// The base-branch head's readiness is requested at start, so the
+		// doctor has a result after install or restore, then every
+		// intake.ReadinessRefresh only while the previous scan recorded or
+		// held an issue (one forge call each): a quiet repository spends no
+		// CI on a base branch that moves.
 		var headRequested time.Time
+		active := false
 		stop := bootstrap.Periodic(5*time.Second, func(ctx context.Context) {
 			current, _, err := component.Authority()
 			if err != nil || current.Freeze {
@@ -145,13 +148,14 @@ func main() {
 				return
 			}
 			poller := intake.Poller{DB: component.DB, Config: config, Source: client, Authority: component.Authority, ConcurrentLanes: concurrent, Readiness: gate}
-			if gate && time.Since(headRequested) >= intake.ReadinessRefresh {
+			if gate && intake.HeadReadinessDue(headRequested, time.Now(), active) {
 				headRequested = time.Now()
 				if line := headReadinessLine(poller.RequestHeadReadiness(ctx)); line != "" {
 					log.Print(line)
 				}
 			}
 			result, err := poller.PollScan(ctx, time.Now())
+			active = result.Recorded > 0 || len(result.Holds) > 0
 			for _, line := range holdLines(result) {
 				log.Print(line)
 			}

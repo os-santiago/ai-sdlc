@@ -74,7 +74,7 @@ func main() {
 		})
 		defer stop()
 		// Repository readiness (docs/operations/repository-readiness.md):
-		// one attempt at a time, each bounded by readiness.AttemptBound, on
+		// one attempt at a time, each bounded by readiness.AttemptBoundFor, on
 		// its own loop so a long attempt never delays generation work. It
 		// runs catalog pipelines only and calls no model.
 		stopReadiness := bootstrap.Periodic(30*time.Second, func(ctx context.Context) {

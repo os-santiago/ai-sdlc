@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/readiness"
@@ -258,5 +259,83 @@ func TestReadinessGateOffReleasesItsHolds(t *testing.T) {
 		if reason, _, _ := f.readinessHold(t, 76); reason != "" {
 			t.Fatal("a readiness hold outlived the gate", concurrent)
 		}
+	}
+}
+
+// A held issue moves to every new base revision, and each record's own
+// bounds restart with it. The issue's continuous checking period is bounded
+// too: past readiness.HoldMaxFor the manifest, the issue is recorded with
+// the overdue warning even though its current record is fresh, so a base
+// branch that moves faster than one attempt never holds an issue forever.
+func TestReadinessGateBoundsAnIssueCheckingAcrossBaseRevisions(t *testing.T) {
+	f := readinessSetup(t, 77)
+	f.scan(t)
+	f.lanes.main = strings.Repeat("d", 40)
+	if moved := f.scan(t); len(moved.Holds) != 1 || moved.Holds[0].Cause != store.HoldCauseChecking {
+		t.Fatalf("moved %+v", moved)
+	}
+	m, _ := project.Bound(f.poller.Config.Repository, f.policy.ProjectSHA256)
+	f.exec(t, `UPDATE intake_lane_holds SET checking_since=clock_timestamp()-$1::bigint*interval '1 second',held_since=clock_timestamp()-$1::bigint*interval '1 second'`,
+		int64((readiness.HoldMaxFor(m)+time.Minute)/time.Second))
+	f.lanes.main = strings.Repeat("e", 40)
+	open := f.scan(t)
+	if open.Recorded != 1 || len(open.Holds) != 0 || len(open.ReadinessWarnings) != 1 || open.ReadinessWarnings[0] != (ReadinessWarning{Issue: 77, Base: f.lanes.main, Warning: readiness.WarnOverdue}) {
+		t.Fatalf("%+v", open)
+	}
+	if reason, _, _ := f.readinessHold(t, 77); reason != "" || f.recorded(t, 77) != f.lanes.main {
+		t.Fatal("an overdue issue stayed held")
+	}
+}
+
+// A cache-incomplete result is re-checked by time (the CI cache fill may
+// still have been running): once store.CacheRecheckAfter old, the next scan
+// requests it again and the issue is held as checking, not on the stale
+// cause until the next merge.
+func TestReadinessGateRechecksACacheIncompleteResultByTime(t *testing.T) {
+	f := readinessSetup(t, 78)
+	base := f.lanes.main
+	f.scan(t)
+	f.finish(t, base, store.ReadinessNotReady, store.CauseCacheIncomplete)
+	if held := f.scan(t); len(held.Holds) != 1 || held.Holds[0].Cause != store.CauseCacheIncomplete {
+		t.Fatalf("%+v", held)
+	}
+	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second'`, int64((store.CacheRecheckAfter+time.Minute)/time.Second))
+	again := f.scan(t)
+	if len(again.Holds) != 1 || again.Holds[0].Cause != store.HoldCauseChecking || f.readinessState(t, base) != store.ReadinessPending {
+		t.Fatalf("not re-checked %+v", again)
+	}
+	f.finish(t, base, store.ReadinessReady, "")
+	if f.scan(t).Recorded != 1 {
+		t.Fatal("not recorded once ready")
+	}
+}
+
+// While the lane check cannot run, recording an issue never writes a hold
+// release (as before readiness): a role provisioning without the hold
+// grants must not stop intake.
+func TestReadinessGateDoesNotReleaseWhileTheLaneCheckIsUnavailable(t *testing.T) {
+	f := readinessSetup(t, 79)
+	if _, err := f.poller.RequestHeadReadiness(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.finish(t, f.lanes.main, store.ReadinessReady, "")
+	f.exec(t, `REVOKE SELECT ON delivery_runs FROM aisdlc_intake`)
+	f.exec(t, `REVOKE UPDATE ON intake_lane_holds FROM aisdlc_intake`)
+	result := f.scan(t)
+	if result.Recorded != 1 || result.LaneCheckUnavailable != 1 || len(result.ReadinessWarnings) != 0 {
+		t.Fatalf("%+v", result)
+	}
+}
+
+// The base-branch head is requested at start, then every ReadinessRefresh
+// only while issues are eligible or held.
+func TestHeadReadinessIsRefreshedOnlyWhileIssuesNeedIt(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	if !HeadReadinessDue(time.Time{}, now, false) {
+		t.Fatal("not requested at start")
+	}
+	last := now.Add(-ReadinessRefresh)
+	if HeadReadinessDue(last, now, false) || !HeadReadinessDue(last, now, true) || HeadReadinessDue(now.Add(-time.Minute), now, true) {
+		t.Fatal("refresh")
 	}
 }

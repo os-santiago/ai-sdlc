@@ -452,8 +452,8 @@ type FactoryFunnel struct {
 	InProgress       int    `json:"inProgress"`
 	// Held counts the flows in progress that the intake holds because the
 	// repository is not ready (issue #1339); they are part of InProgress
-	// and of the repository-not-ready class's count (early), never of the
-	// stops.
+	// and of the repository-not-ready class's Held, never of a class's
+	// Count or of the stops.
 	Held        int                 `json:"held"`
 	Decided     int                 `json:"decided"`
 	Rate        *float64            `json:"rate"`
@@ -478,9 +478,15 @@ type FunnelStageCount struct {
 // (null without stops), and its causes (the factory cause, and the no-change
 // cause as detail), most frequent first.
 type FunnelStopSummary struct {
-	Class       string        `json:"class"`
-	Phase       string        `json:"phase"`
-	Resolved    bool          `json:"resolved"`
+	Class    string `json:"class"`
+	Phase    string `json:"phase"`
+	Resolved bool   `json:"resolved"`
+	// Count, Early and Late count stopped (or resolved) flows only, so the
+	// unresolved classes' counts sum to FactoryFunnel.Stopped. Held counts
+	// the flows in progress the intake holds in this class (today only
+	// repository-not-ready, issue #1339); their causes are listed in Causes
+	// too, so Causes sum to Count plus Held.
+	Held        int           `json:"held"`
 	Count       int           `json:"count"`
 	Early       int           `json:"early"`
 	Late        int           `json:"late"`
@@ -567,8 +573,7 @@ func funnelOf(repository string, flows []FactoryFlow) FactoryFunnel {
 			out.InProgress++
 			if i, ok := classIndex[v.Class]; ok && v.Held {
 				out.Held++
-				out.Stops[i].Count++
-				out.Stops[i].Early++
+				out.Stops[i].Held++
 				if causes[i] == nil {
 					causes[i] = map[FunnelCause]int{}
 				}

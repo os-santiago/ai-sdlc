@@ -64,7 +64,7 @@ func (h ReadinessHold) valid() bool {
 // still holds it for readiness with a definitive cause.
 var readinessFeedbackCurrent = `EXISTS(SELECT 1 FROM intake_lane_holds h WHERE h.repository=f.repository AND h.issue_number=f.issue_number
  AND h.held_since=f.held_since AND h.released_at IS NULL AND h.reason='` + LaneHoldNotReady + `'
- AND h.cause IN ('` + CauseBaselineRed + `','` + CauseBaselineFlaky + `','` + CauseCacheIncomplete + `','` + CauseVerificationUnrunnable + `'))`
+ AND h.cause IN ('` + CauseBaselineRed + `','` + CauseCacheIncomplete + `','` + CauseVerificationUnrunnable + `'))`
 
 // ReadinessFeedbackCandidates returns the active readiness holds of the
 // repository with a definitive cause that lasted ReadinessFeedbackSettle, were
@@ -84,7 +84,7 @@ func (db *DB) ReadinessFeedbackCandidates(ctx context.Context, repository string
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT h.repository,h.issue_number,h.held_since,h.cause FROM intake_lane_holds h
  WHERE h.repository=$1 AND h.released_at IS NULL AND h.reason='`+LaneHoldNotReady+`'
-  AND h.cause IN ('`+CauseBaselineRed+`','`+CauseBaselineFlaky+`','`+CauseCacheIncomplete+`','`+CauseVerificationUnrunnable+`')
+  AND h.cause IN ('`+CauseBaselineRed+`','`+CauseCacheIncomplete+`','`+CauseVerificationUnrunnable+`')
   AND h.held_since<=clock_timestamp()-$2::bigint*interval '1 second' AND h.observed_at>clock_timestamp()-$3::bigint*interval '1 second'
   AND NOT EXISTS(SELECT 1 FROM readiness_feedback e WHERE e.repository=h.repository AND e.issue_number=h.issue_number AND e.held_since=h.held_since)
   AND (SELECT count(*) FROM readiness_feedback c WHERE c.repository=h.repository AND c.issue_number=h.issue_number AND c.state<>'superseded')<$4

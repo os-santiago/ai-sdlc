@@ -494,7 +494,9 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 		// A hold of this issue ends when its eligible revision is recorded.
 		// Any other hold that a complete scan did not renew is released at
 		// the end of the scan.
-		if snapshot.Eligible && ((!p.ConcurrentLanes && !outcome.laneUnavailable) || (p.Readiness && !outcome.readiness.unavailable)) {
+		// No hold is released while the lane check could not run (role
+		// provisioning older than its columns), as before readiness.
+		if snapshot.Eligible && !outcome.laneUnavailable && (!p.ConcurrentLanes || (p.Readiness && !outcome.readiness.unavailable)) {
 			if err := store.ReleaseIssueHold(ctx, tx, snapshot.Repository, snapshot.Issue.Number); err != nil {
 				return err
 			}

@@ -32,8 +32,6 @@ const DocsURL = "https://github.com/os-santiago/ai-sdlc/blob/main/docs/operation
 var templates = map[string]string{
 	store.CauseBaselineRed: "The repository's own build or tests fail on the base branch, before any change: work started now would fail " +
 		"verification for that reason, not because of this issue.",
-	store.CauseBaselineFlaky: "Some of the repository's own tests pass and fail on the base branch without any change (flaky tests): " +
-		"verification could not tell their failures apart from a problem in the change.",
 	store.CauseCacheIncomplete: "The installation's offline dependency cache is missing artifacts the repository needs on the base branch: " +
 		"the build cannot resolve its dependencies, so nothing could be built or verified.",
 	store.CauseVerificationUnrunnable: "The repository's build cannot run in the installation's offline sandbox on the base branch (it fails " +

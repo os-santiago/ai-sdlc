@@ -1,6 +1,6 @@
 -- Repository readiness (docs/operations/repository-readiness.md, issues
 -- #1339 and #1332): before the intake records an eligible issue, the
--- repository's base revision must be ready. A red or flaky baseline, an
+-- repository's base revision must be ready. A red baseline, an
 -- incomplete CI dependency cache or a build that cannot run offline makes
 -- every issue fail for reasons that are not the issue's; such an issue is held
 -- at intake with a named reason instead of being dispatched.
@@ -9,9 +9,12 @@
 -- intake requests it (pending) when it is about to record an eligible issue
 -- on a base revision without a record, and at most every 30 minutes for the
 -- base-branch head. The worker (execution controller) claims the newest
--- pending record of the repository, runs the reviewed Tekton catalog's
--- maven-build-test twice per declared module on the base revision, without a
--- candidate, and records a named result: ready, or not-ready with one cause.
+-- pending record of the repository (one attempt of a repository at a time),
+-- runs the reviewed Tekton catalog's maven-build-test per declared module on
+-- the base revision (a second time when the first run did not pass), without
+-- a candidate, and records a named result: ready, or not-ready with one
+-- cause. Tests whose result differs between two runs are recorded as
+-- known-flaky on a ready record; they are not a cause.
 -- Nothing in this table is model output; the rules that name the cause are
 -- deterministic (internal/readiness).
 --
@@ -20,12 +23,15 @@
 --   - running: claimed under a lease (lease_until); a lapsed lease is claimed
 --     again, which counts as an attempt;
 --   - ready / not-ready: the named result (cause baseline-red,
---     baseline-flaky, cache-incomplete or verification-unrunnable);
+--     cache-incomplete or verification-unrunnable). A cache-incomplete
+--     result is requested again by the intake after 30 minutes, at most 4
+--     times (auto_rechecks), since the CI cache fill may still be running;
 --   - error: every attempt (at most 3) ended in an infrastructure error. The
 --     intake then records issues with a warning (fail open) instead of
 --     holding them on evidence it does not have;
 --   - superseded: a newer base revision of the repository was requested
---     before this one was claimed, so it is never run.
+--     before this one was claimed (or after its attempt yielded to the newer
+--     one), so it is never run.
 --
 -- An operator re-check (the intake's recheck-readiness subcommand) returns
 -- the record of a base revision to pending and records who asked and why.
@@ -34,12 +40,13 @@ CREATE TABLE repository_readiness (
     repository text NOT NULL CHECK (repository ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'),
     base_revision text NOT NULL CHECK (base_revision ~ '^[0-9a-f]{40}$'),
     state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'ready', 'not-ready', 'error', 'superseded')),
-    cause text NOT NULL DEFAULT '' CHECK (cause IN ('', 'baseline-red', 'baseline-flaky', 'cache-incomplete', 'verification-unrunnable', 'infrastructure')),
+    cause text NOT NULL DEFAULT '' CHECK (cause IN ('', 'baseline-red', 'cache-incomplete', 'verification-unrunnable', 'infrastructure')),
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
+    auto_rechecks integer NOT NULL DEFAULT 0 CHECK (auto_rechecks BETWEEN 0 AND 4),
     next_attempt_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     lease_token text CHECK (lease_token IS NULL OR lease_token ~ '^[0-9a-f-]{36}$'),
     lease_until timestamptz,
-    -- Known-flaky tests (their result differed between the two runs) as
+    -- Known-flaky tests (their result differed between two runs) as
     -- "class.name", at most 10, each matching a strict name charset; the
     -- failing test count of the first run of every module.
     flaky_tests jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(flaky_tests) = 'array' AND jsonb_array_length(flaky_tests) <= 10),
@@ -54,7 +61,7 @@ CREATE TABLE repository_readiness (
     recheck_note text CHECK (recheck_note IS NULL OR char_length(recheck_note) BETWEEN 1 AND 200),
     rechecked_at timestamptz,
     PRIMARY KEY (repository, base_revision),
-    CHECK ((state = 'not-ready') = (cause IN ('baseline-red', 'baseline-flaky', 'cache-incomplete', 'verification-unrunnable'))),
+    CHECK ((state = 'not-ready') = (cause IN ('baseline-red', 'cache-incomplete', 'verification-unrunnable'))),
     CHECK ((state = 'error') = (cause = 'infrastructure')),
     CHECK ((state = 'running') = (lease_token IS NOT NULL AND lease_until IS NOT NULL)),
     CHECK ((finished_at IS NOT NULL) = (state IN ('ready', 'not-ready', 'error', 'superseded'))),
@@ -86,9 +93,15 @@ ALTER TABLE intake_lane_holds DROP CONSTRAINT intake_lane_holds_reason_check;
 ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_check
     CHECK (reason IN ('repository-busy', 'repository-not-ready'));
 ALTER TABLE intake_lane_holds ADD COLUMN cause text NOT NULL DEFAULT ''
-    CHECK (cause IN ('', 'checking', 'baseline-red', 'baseline-flaky', 'cache-incomplete', 'verification-unrunnable'));
+    CHECK (cause IN ('', 'checking', 'baseline-red', 'cache-incomplete', 'verification-unrunnable'));
 ALTER TABLE intake_lane_holds ADD COLUMN base_revision text
     CHECK (base_revision IS NULL OR base_revision ~ '^[0-9a-f]{40}$');
+-- The start of a readiness hold's continuous checking period, kept across
+-- base revisions: the gate bounds a hold per issue with it, so a base branch
+-- that moves faster than one attempt never holds an issue forever.
+ALTER TABLE intake_lane_holds ADD COLUMN checking_since timestamptz;
+ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_checking_since
+    CHECK ((cause = 'checking') = (checking_since IS NOT NULL));
 ALTER TABLE intake_lane_holds ADD CONSTRAINT intake_lane_holds_reason_shape CHECK (
     (reason = 'repository-busy' AND blocking_issue IS NOT NULL AND cause = '' AND base_revision IS NULL)
     OR (reason = 'repository-not-ready' AND blocking_issue IS NULL AND cause <> '' AND base_revision IS NOT NULL));
@@ -108,7 +121,7 @@ CREATE TABLE readiness_feedback (
     repository text NOT NULL CHECK (repository ~ '^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$'),
     issue_number integer NOT NULL CHECK (issue_number > 0),
     held_since timestamptz NOT NULL,
-    cause text NOT NULL CHECK (cause IN ('baseline-red', 'baseline-flaky', 'cache-incomplete', 'verification-unrunnable')),
+    cause text NOT NULL CHECK (cause IN ('baseline-red', 'cache-incomplete', 'verification-unrunnable')),
     state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'intent', 'sent', 'uncertain', 'superseded')),
     comment_id bigint CHECK (comment_id > 0),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),

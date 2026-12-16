@@ -288,7 +288,7 @@ dependency cache (see [repository readiness](repository-readiness.md)). Each
 attempt logs one bounded line:
 
 ```text
-repository readiness example/app <base revision>: repository-not-ready attempt=1/3 cause=baseline-flaky failingTests=1 flakyTests=2 flaky=FooTest#bar,BazTest#qux
+repository readiness example/app <base revision>: repository-not-ready attempt=1/3 cause=baseline-red failingTests=1 flakyTests=2 flaky=FooTest#bar,BazTest#qux
 ```
 
 The doctor reads the newest 1000 log lines of the worker Deployment and
@@ -297,14 +297,18 @@ reads the database. The detail gives the `repository`, `baseRevision`,
 `attempt`, `attempts` and `checkedAt`.
 
 - `repository-ready`: the newest attempt found the base revision ready.
+- `repository-ready-flaky-tests` (warning): the base revision is ready, but
+  some tests passed and failed on the same base code. The detail adds
+  `flakyTests` and `flakyTestCount`; the remedy is to fix or quarantine
+  them. Issues are not held: verification already excludes them.
 - `repository-not-ready` (failure): issues are held. The detail adds the
   `cause`, `failingTests` and, when the worker named them, `flakyTests` (the
   test names) and `flakyTestCount`. The remedy depends on the cause:
   - `baseline-red`: fix the failing build or tests on the base branch;
-  - `baseline-flaky`: fix or quarantine the named flaky tests on the base
-    branch;
   - `cache-incomplete`: refill the CI dependency cache (rerun the install or
-    the fill, see [dependency cache](dependency-cache.md));
+    the fill, see [dependency cache](dependency-cache.md)); right after an
+    install the intake re-checks it by itself every 30 minutes, at most 4
+    times;
   - `verification-unrunnable`: make the build run offline in the sandbox.
 
   Each remedy ends with the `recheck-readiness` command, bound to this

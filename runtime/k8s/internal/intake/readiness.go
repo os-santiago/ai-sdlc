@@ -61,7 +61,11 @@ func (p Poller) readinessGate(ctx context.Context, tx *sql.Tx, snapshot Snapshot
 	if err != nil {
 		return unavailable()
 	}
-	decision := readiness.Gate(record, time.Now())
+	checkingSince, err := store.ReadinessCheckingSince(ctx, tx, snapshot.Repository, snapshot.Issue.Number)
+	if err != nil {
+		return unavailable()
+	}
+	decision := readiness.Gate(record, time.Now(), readiness.HoldMaxFor(m), checkingSince)
 	var out readinessOutcome
 	switch decision.Action {
 	case readiness.Hold:
@@ -80,11 +84,22 @@ func (p Poller) readinessGate(ctx context.Context, tx *sql.Tx, snapshot Snapshot
 }
 
 // ReadinessRefresh is how often the intake requests the readiness of the
-// base-branch head without an eligible issue (RequestHeadReadiness), so a
-// fresh installation, a restore or a base branch that moved has a readiness
-// result for the doctor before the first issue arrives. It costs one forge
-// call per refresh.
+// base-branch head (RequestHeadReadiness) while issues are eligible or held.
+// The intake also requests it once at start, so a fresh installation or a
+// restore has a readiness result for the doctor before the first issue
+// arrives; a quiet repository spends no CI on a base branch that moves. It
+// costs one forge call per refresh.
 const ReadinessRefresh = 30 * time.Minute
+
+// HeadReadinessDue reports whether the intake requests the base-branch
+// head's readiness now: at start (last is zero), then every ReadinessRefresh
+// only while the previous scan recorded or held an issue (active).
+func HeadReadinessDue(last, now time.Time, active bool) bool {
+	if last.IsZero() {
+		return true
+	}
+	return active && now.Sub(last) >= ReadinessRefresh
+}
 
 // ErrReadinessNotApplicable reports a repository the gate never holds.
 var ErrReadinessNotApplicable = errors.New("repository readiness does not apply to this manifest")

@@ -24,11 +24,12 @@ const (
 	ReadinessSuperseded = "superseded"
 )
 
-// Readiness causes. A not-ready record names one of the four definitive
-// causes; an error record names CauseInfrastructure.
+// Readiness causes. A not-ready record names one of the three definitive
+// causes; an error record names CauseInfrastructure. Flaky tests are not a
+// cause: a record whose runs disagree is ready and lists them in FlakyTests
+// (verification's baseline noise rule already discards them).
 const (
 	CauseBaselineRed            = "baseline-red"
-	CauseBaselineFlaky          = "baseline-flaky"
 	CauseCacheIncomplete        = "cache-incomplete"
 	CauseVerificationUnrunnable = "verification-unrunnable"
 	CauseInfrastructure         = "infrastructure"
@@ -36,7 +37,7 @@ const (
 
 // ReadinessCauses are the definitive not-ready causes, in the order a run
 // reports them when several apply (internal/readiness.Decide).
-var ReadinessCauses = []string{CauseCacheIncomplete, CauseVerificationUnrunnable, CauseBaselineRed, CauseBaselineFlaky}
+var ReadinessCauses = []string{CauseCacheIncomplete, CauseVerificationUnrunnable, CauseBaselineRed}
 
 // LaneHoldNotReady is the reason of a readiness hold; HoldCauseChecking is
 // its cause while the record is pending or running.
@@ -58,6 +59,18 @@ func ReadinessBackoff(attempts int) time.Duration {
 	}
 	return time.Duration(1<<min(attempts, 3)) * time.Minute
 }
+
+// CacheRecheckAfter and MaxCacheRechecks bound the automatic re-check of a
+// cache-incomplete record. The CI dependency cache is filled in the
+// background after an install, so the first attempt can run before the fill
+// completes: RequestReadiness returns such a record to pending once it is
+// CacheRecheckAfter old, at most MaxCacheRechecks times per record (about two
+// hours, longer than the installer's one-hour CI cache fill wait). An
+// operator re-check resets the count.
+const (
+	CacheRecheckAfter = 30 * time.Minute
+	MaxCacheRechecks  = 4
+)
 
 // MaxReadinessFlakyTests bounds the known-flaky tests a record keeps.
 const MaxReadinessFlakyTests = 10
@@ -222,8 +235,17 @@ func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) 
 		return Readiness{}, ErrReadiness
 	}
 	if inserted == 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',attempts=0,next_attempt_at=clock_timestamp(),requested_at=clock_timestamp(),started_at=NULL,finished_at=NULL
+		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',attempts=0,auto_rechecks=0,next_attempt_at=clock_timestamp(),requested_at=clock_timestamp(),started_at=NULL,finished_at=NULL
  WHERE repository=$1 AND base_revision=$2 AND state='superseded'`, repository, base); err != nil {
+			return Readiness{}, ErrReadiness
+		}
+		// A cache-incomplete result may predate the end of the background
+		// CI cache fill: it is requested again once CacheRecheckAfter old,
+		// at most MaxCacheRechecks times (the hold continues as checking).
+		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',cause='',attempts=0,auto_rechecks=auto_rechecks+1,next_attempt_at=clock_timestamp(),
+ requested_at=clock_timestamp(),started_at=NULL,finished_at=NULL
+ WHERE repository=$1 AND base_revision=$2 AND state='not-ready' AND cause='`+CauseCacheIncomplete+`' AND auto_rechecks<$3
+ AND finished_at<=clock_timestamp()-$4::bigint*interval '1 second'`, repository, base, MaxCacheRechecks, int64(CacheRecheckAfter/time.Second)); err != nil {
 			return Readiness{}, ErrReadiness
 		}
 	}
@@ -270,7 +292,7 @@ func RecheckReadiness(ctx context.Context, db *DB, repository, base, actor, note
 			// to re-check once it has finished.
 			return nil
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',cause='',attempts=0,next_attempt_at=clock_timestamp(),requested_at=clock_timestamp(),
+		_, err = tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',cause='',attempts=0,auto_rechecks=0,next_attempt_at=clock_timestamp(),requested_at=clock_timestamp(),
  started_at=NULL,finished_at=NULL,recheck_actor=$3,recheck_note=$4,rechecked_at=clock_timestamp() WHERE repository=$1 AND base_revision=$2`, repository, base, actor, note)
 		return err
 	})
@@ -319,7 +341,10 @@ func RequestBaseReadiness(ctx context.Context, db *DB, repository, base string) 
 // attempt under a lease: a pending record whose retry time has come, or a
 // running record whose lease lapsed (its attempt counts). A running record
 // whose lease lapsed on its last attempt is recorded as ReadinessError
-// first, so a crashed worker never leaves a record running. It returns false
+// first, so a crashed worker never leaves a record running. Attempts of one
+// repository run one at a time: nothing is claimed while another record of
+// the repository is running under a live lease, and claims of one repository
+// are serialized by a transaction-scoped advisory lock. It returns false
 // when nothing is due.
 func (db *DB) ClaimReadiness(ctx context.Context, repository string, lease time.Duration) (ReadinessClaim, bool, error) {
 	if !laneRepository.MatchString(repository) || lease < time.Minute || lease > 6*time.Hour {
@@ -331,6 +356,9 @@ func (db *DB) ClaimReadiness(ctx context.Context, repository string, lease time.
 		if err := AssertComponent(ctx, tx, "worker"); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('ai-sdlc.repository-readiness:'||$1, 0))`, repository); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='error',cause='infrastructure',lease_token=NULL,lease_until=NULL,finished_at=clock_timestamp()
  WHERE repository=$1 AND state='running' AND lease_until<=clock_timestamp() AND attempts>=$2`, repository, ReadinessMaxAttempts); err != nil {
 			return err
@@ -340,6 +368,7 @@ func (db *DB) ClaimReadiness(ctx context.Context, repository string, lease time.
   started_at=clock_timestamp(),cause=''
  WHERE (r.repository,r.base_revision)=(SELECT repository,base_revision FROM repository_readiness
   WHERE repository=$1 AND attempts<$4 AND ((state='pending' AND next_attempt_at<=clock_timestamp()) OR (state='running' AND lease_until<=clock_timestamp()))
+  AND NOT EXISTS (SELECT 1 FROM repository_readiness o WHERE o.repository=$1 AND o.state='running' AND o.lease_until>clock_timestamp())
   ORDER BY requested_at DESC LIMIT 1 FOR UPDATE SKIP LOCKED)
  RETURNING r.repository,r.base_revision,r.attempts,r.lease_until`, repository, token, int64(lease/time.Second), ReadinessMaxAttempts).Scan(&claim.Repository, &claim.BaseRevision, &claim.Attempt, &claim.Until)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -373,6 +402,35 @@ func (db *DB) RenewReadiness(ctx context.Context, claim ReadinessClaim, lease ti
 	}
 	claim.Until = until
 	return claim, nil
+}
+
+// YieldReadiness gives up a claimed attempt once a newer base revision of
+// the repository was requested (a newer pending record): its result would
+// gate no issue, since the intake gates on the current base revision only.
+// The record returns to pending as never claimed (the attempt is not
+// counted), so the intake's next request of the newer revision supersedes
+// it, and the newer record can be claimed at once. It reports whether it
+// yielded; false means the attempt goes on.
+func (db *DB) YieldReadiness(ctx context.Context, claim ReadinessClaim) (bool, error) {
+	if !validReadinessKey(claim.Repository, claim.BaseRevision) || claim.Token == "" {
+		return false, ErrReadiness
+	}
+	if AssertComponent(ctx, db.Pool, "worker") != nil {
+		return false, ErrReadiness
+	}
+	var state string
+	err := db.Pool.QueryRowContext(ctx, `UPDATE repository_readiness r SET state='pending',attempts=GREATEST(r.attempts-1,0),lease_token=NULL,lease_until=NULL,started_at=NULL,
+  next_attempt_at=clock_timestamp()
+ WHERE r.repository=$1 AND r.base_revision=$2 AND r.lease_token=$3 AND r.state='running'
+  AND EXISTS (SELECT 1 FROM repository_readiness n WHERE n.repository=$1 AND n.base_revision<>$2 AND n.state='pending' AND n.requested_at>r.requested_at)
+ RETURNING r.state`, claim.Repository, claim.BaseRevision, claim.Token).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, ErrReadiness
+	}
+	return true, nil
 }
 
 // FinishReadiness records an attempt's outcome under its lease, exactly once:
@@ -415,7 +473,10 @@ func (db *DB) FinishReadiness(ctx context.Context, claim ReadinessClaim, o Readi
 // readiness at base with cause (HoldCauseChecking or a definitive cause). It
 // reports whether the hold is new, like HoldIssue. A hold that continues
 // keeps its start (held_since), also when its cause or base revision
-// changes, so a readiness feedback comment is posted once per hold.
+// changes, so a readiness feedback comment is posted once per hold. While
+// the cause is checking, checking_since keeps the start of the continuous
+// checking period across base revisions (the gate's per-issue bound,
+// ReadinessCheckingSince); it is NULL for a definitive cause.
 func HoldIssueNotReady(ctx context.Context, tx *sql.Tx, repository string, issue int, cause, base string) (bool, error) {
 	if tx == nil || !laneRepository.MatchString(repository) || issue < 1 || !readinessRevision.MatchString(base) || !validHoldCause(cause) {
 		return false, ErrLaneCheck
@@ -425,13 +486,40 @@ func HoldIssueNotReady(ctx context.Context, tx *sql.Tx, repository string, issue
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, ErrLaneCheck
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO intake_lane_holds AS h(repository,issue_number,blocking_issue,reason,cause,base_revision) VALUES($1,$2,NULL,'`+LaneHoldNotReady+`',$3,$4)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO intake_lane_holds AS h(repository,issue_number,blocking_issue,reason,cause,base_revision,checking_since)
+ VALUES($1,$2,NULL,'`+LaneHoldNotReady+`',$3,$4,CASE WHEN $3='`+HoldCauseChecking+`' THEN now() END)
  ON CONFLICT(repository,issue_number) DO UPDATE SET blocking_issue=NULL,reason=EXCLUDED.reason,cause=EXCLUDED.cause,base_revision=EXCLUDED.base_revision,
+  checking_since=CASE WHEN EXCLUDED.cause<>'`+HoldCauseChecking+`' THEN NULL
+   WHEN h.released_at IS NULL AND h.cause='`+HoldCauseChecking+`' AND h.checking_since IS NOT NULL THEN h.checking_since ELSE now() END,
   held_since=CASE WHEN h.released_at IS NULL THEN h.held_since ELSE now() END,
   observed_at=GREATEST(now(),h.held_since), released_at=NULL`, repository, issue, cause, base); err != nil {
 		return false, ErrLaneCheck
 	}
 	return !(active.Valid && active.Bool), nil
+}
+
+// ReadinessCheckingSince returns the start of the issue's continuous
+// checking period: the checking_since of its active readiness hold whose
+// cause is checking, or the zero time when it has none. The gate bounds a
+// hold per issue with it, since a held issue moves to every new base
+// revision and each record's own bounds restart with it.
+func ReadinessCheckingSince(ctx context.Context, tx *sql.Tx, repository string, issue int) (time.Time, error) {
+	if tx == nil || !laneRepository.MatchString(repository) || issue < 1 {
+		return time.Time{}, ErrLaneCheck
+	}
+	var since sql.NullTime
+	err := tx.QueryRowContext(ctx, `SELECT checking_since FROM intake_lane_holds WHERE repository=$1 AND issue_number=$2 AND released_at IS NULL
+ AND reason='`+LaneHoldNotReady+`' AND cause='`+HoldCauseChecking+`'`, repository, issue).Scan(&since)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, ErrLaneCheck
+	}
+	if !since.Valid {
+		return time.Time{}, nil
+	}
+	return since.Time, nil
 }
 
 func validHoldCause(cause string) bool {

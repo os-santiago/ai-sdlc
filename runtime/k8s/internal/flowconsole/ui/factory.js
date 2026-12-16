@@ -111,7 +111,7 @@
       e: pct(f.earlyShare), a: f.earlyStops, b: f.earlyStops + f.lateStops, c: dur(f.lateCostMs) });
   }
   // The funnel's stop rows worth a line: classes with at least one stop.
-  function funnelStops(f) { return ((f && f.stops) || []).filter((s) => s.count > 0); }
+  function funnelStops(f) { return ((f && f.stops) || []).filter((s) => s.count > 0 || s.held > 0); }
   // The funnel to show: the chosen repository's, else the total.
   function funnelFor(funnels, repository) {
     if (!funnels) return null;
@@ -264,7 +264,7 @@
       const th = el('th', null, funnelClassLabel(s.class, t) + (s.resolved ? ' · ' + t('fx.dfn.resolved') : ''), tr);
       th.scope = 'row';
       el('td', s.phase === 'early' ? 'fx-dfn-early' : '', t('fx.dfn.p.' + s.phase), tr);
-      el('td', 'num', String(s.count), tr);
+      el('td', 'num', String(s.count) + (s.held ? ' · ' + t('fx.dfn.held', { n: s.held }) : ''), tr);
       el('td', 'num fx-dfn-early', String(s.early), tr);
       el('td', 'num', String(s.late), tr);
       el('td', 'num', dur(s.costTotalMs) + ' · p50 ' + dur(s.costP50Ms), tr);

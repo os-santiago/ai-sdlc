@@ -483,7 +483,7 @@ feedback.
 
 When the intake holds an eligible issue because the repository is not ready
 at its base revision ([repository readiness](repository-readiness.md),
-issue #1339) with a definitive cause (`baseline-red`, `baseline-flaky`,
+issue #1339) with a definitive cause (`baseline-red`,
 `cache-incomplete`, `verification-unrunnable`), the release manager posts
 **one comment** per hold episode, under this option. The comment is a fixed
 template per cause, opens with `<!-- ai-sdlc:readiness-feedback v1 -->`,

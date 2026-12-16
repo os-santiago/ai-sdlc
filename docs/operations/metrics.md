@@ -371,8 +371,10 @@ itself once a fix moves the base revision or an operator re-checks.
 revisions recorded without a ready repository because the readiness
 machinery could not decide: `readiness-error` (every attempt ended in an
 infrastructure error), `readiness-unclaimed` (no worker claimed the request
-within 10 minutes), `readiness-overdue` (unfinished 4 h 30 min after the
-request) or `gate-unavailable` (schema or grants older than migration
+within 10 minutes), `readiness-overdue` (unfinished one hold bound after
+the request, or the issue held as checking for longer than one hold bound
+across base revisions; the bound follows the manifest's plan, see
+[repository readiness](repository-readiness.md#the-gate)) or `gate-unavailable` (schema or grants older than migration
 0078). The intake logs a warning per issue. Any increase needs attention:
 
 ```promql

@@ -118,7 +118,7 @@ func TestSenderRecordsTheHoldThenPostsOnce(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	// A failed forge call is uncertain (final), never retried.
-	j.holds, j.live, c.err = []store.ReadinessHold{hold(7, store.CauseBaselineFlaky)}, true, errors.New("forge")
+	j.holds, j.live, c.err = []store.ReadinessHold{hold(7, store.CauseVerificationUnrunnable)}, true, errors.New("forge")
 	if got, _ := s.Step(context.Background()); got != "uncertain" || j.finished[7] != "uncertain" {
 		t.Fatal(got)
 	}

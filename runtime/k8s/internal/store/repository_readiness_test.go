@@ -126,16 +126,19 @@ func TestReadinessJournalClaimFinishAndBoundedRetry(t *testing.T) {
 	if err != nil || !found || claim.Attempt != 1 {
 		t.Fatal("re-checked record not claimed", claim, found, err)
 	}
+	// Flaky tests are recorded on a ready record, never as a cause.
 	flaky := []string{"io.example.FlakyTest.sometimes"}
-	if recorded, err = f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseBaselineFlaky, FlakyTests: flaky, FailingTests: 1}); err != nil || recorded != ReadinessNotReady {
+	if recorded, err = f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady, FlakyTests: flaky, FailingTests: 1}); err != nil || recorded != ReadinessReady {
 		t.Fatal(recorded, err)
 	}
 	latest, found, err := LatestReadiness(ctx, f.intake, f.repository)
-	if err != nil || !found || latest.Cause != CauseBaselineFlaky || len(latest.FlakyTests) != 1 || latest.FlakyTests[0] != flaky[0] || latest.FailingTests != 1 {
+	if err != nil || !found || latest.State != ReadinessReady || latest.Cause != "" || len(latest.FlakyTests) != 1 || latest.FlakyTests[0] != flaky[0] || latest.FailingTests != 1 {
 		t.Fatal(latest, found, err)
 	}
-	// An outcome outside the closed sets is refused.
-	for _, o := range []ReadinessOutcome{{State: ReadinessNotReady, Cause: "other"}, {State: ReadinessReady, Cause: CauseBaselineRed}, {State: ReadinessNotReady, Cause: CauseBaselineFlaky, FlakyTests: []string{"a b"}}} {
+	// An outcome outside the closed sets is refused, and so is the former
+	// baseline-flaky cause (the schema refuses it too).
+	for _, o := range []ReadinessOutcome{{State: ReadinessNotReady, Cause: "other"}, {State: ReadinessNotReady, Cause: "baseline-flaky"}, {State: ReadinessReady, Cause: CauseBaselineRed},
+		{State: ReadinessNotReady, Cause: CauseBaselineRed, FlakyTests: []string{"a b"}}} {
 		if o.valid() {
 			t.Fatal("invalid outcome accepted", o)
 		}
@@ -209,6 +212,185 @@ func TestReadinessRequestSupersedesOnlyUnclaimedOlderRequests(t *testing.T) {
 	}
 }
 
+// Attempts of one repository run one at a time: while a record runs under a
+// live lease, no other record of the repository is claimed, even a newer
+// one; once its lease lapses, the newest due record is claimed.
+func TestReadinessClaimWaitsForALiveAttemptOfTheRepository(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	f.request(readinessBase('a'))
+	first, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || first.BaseRevision != readinessBase('a') {
+		t.Fatal(first, found, err)
+	}
+	f.request(readinessBase('b'))
+	if claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute); err != nil || found {
+		t.Fatal("a second attempt of the repository was claimed while one runs", claim, err)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET lease_until=clock_timestamp()-interval '1 second' WHERE repository=$1 AND base_revision=$2`, f.repository, readinessBase('a')); err != nil {
+		t.Fatal(err)
+	}
+	next, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || next.BaseRevision != readinessBase('b') {
+		t.Fatal("the newest due record was not claimed after the lease lapsed", next, found, err)
+	}
+	if _, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute); err != nil || found {
+		t.Fatal("the lapsed older record was claimed while the newer one runs", found, err)
+	}
+}
+
+// A running attempt yields once a newer base revision is requested: its
+// record returns to pending as never claimed, the next request of the newer
+// revision supersedes it, and the newer record is claimed at once.
+func TestReadinessAttemptYieldsToANewerRequest(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	f.request(readinessBase('a'))
+	claim, _, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if yielded, err := f.worker.YieldReadiness(ctx, claim); err != nil || yielded {
+		t.Fatal("yielded without a newer request", yielded, err)
+	}
+	f.request(readinessBase('b'))
+	stale := claim
+	stale.Token = NewID()
+	if yielded, _ := f.worker.YieldReadiness(ctx, stale); yielded {
+		t.Fatal("a foreign lease yielded")
+	}
+	if yielded, err := f.worker.YieldReadiness(ctx, claim); err != nil || !yielded {
+		t.Fatal("did not yield", yielded, err)
+	}
+	if state, _, attempts := f.record(readinessBase('a')); state != ReadinessPending || attempts != 0 {
+		t.Fatal("yielded record", state, attempts)
+	}
+	if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err == nil {
+		t.Fatal("a yielded attempt recorded a result")
+	}
+	f.request(readinessBase('b'))
+	if state, _, _ := f.record(readinessBase('a')); state != ReadinessSuperseded {
+		t.Fatal("the yielded record was not superseded", state)
+	}
+	next, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || next.BaseRevision != readinessBase('b') || next.Attempt != 1 {
+		t.Fatal(next, found, err)
+	}
+}
+
+// A cache-incomplete result can predate the end of the background CI cache
+// fill: the intake's request returns it to pending once it is
+// CacheRecheckAfter old, at most MaxCacheRechecks times; an operator
+// re-check resets the count. Other causes are never re-checked by time.
+func TestReadinessCacheIncompleteIsRecheckedByTimeWithinABound(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	finish := func(base, cause string) {
+		t.Helper()
+		claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+		if err != nil || !found || claim.BaseRevision != base {
+			t.Fatal("claim", claim, found, err)
+		}
+		if _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: cause}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age := func(base string, d time.Duration) {
+		t.Helper()
+		if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET finished_at=clock_timestamp()-$3::bigint*interval '1 second' WHERE repository=$1 AND base_revision=$2`,
+			f.repository, base, int64(d/time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := readinessBase('c')
+	f.request(base)
+	for recheck := 1; recheck <= MaxCacheRechecks; recheck++ {
+		finish(base, CauseCacheIncomplete)
+		if r := f.request(base); r.State != ReadinessNotReady {
+			t.Fatal("re-checked before CacheRecheckAfter", recheck, r.State)
+		}
+		age(base, CacheRecheckAfter+time.Minute)
+		if r := f.request(base); r.State != ReadinessPending || r.Attempts != 0 {
+			t.Fatal("not re-checked", recheck, r)
+		}
+	}
+	finish(base, CauseCacheIncomplete)
+	age(base, CacheRecheckAfter+time.Minute)
+	if r := f.request(base); r.State != ReadinessNotReady || r.Cause != CauseCacheIncomplete {
+		t.Fatal("re-checked past MaxCacheRechecks", r)
+	}
+	if _, err := RecheckReadiness(ctx, f.intake, f.repository, base, "operator", "cache refilled"); err != nil {
+		t.Fatal(err)
+	}
+	finish(base, CauseCacheIncomplete)
+	age(base, CacheRecheckAfter+time.Minute)
+	if r := f.request(base); r.State != ReadinessPending {
+		t.Fatal("the operator re-check did not reset the bound", r)
+	}
+	finish(base, CauseBaselineRed)
+	age(base, 10*CacheRecheckAfter)
+	if r := f.request(base); r.State != ReadinessNotReady || r.Cause != CauseBaselineRed {
+		t.Fatal("a red baseline was re-checked by time", r)
+	}
+}
+
+// checking_since is the start of an issue's continuous checking hold: kept
+// across base revisions, cleared by a definitive cause or a lane hold, and
+// restarted when checking begins again.
+func TestReadinessCheckingSinceSpansBaseRevisions(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	inTx := func(fn func(tx *sql.Tx) error) {
+		t.Helper()
+		if err := f.intake.WithTx(ctx, fn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold := func(cause, base string) {
+		inTx(func(tx *sql.Tx) error {
+			_, err := HoldIssueNotReady(ctx, tx, f.repository, 12, cause, base)
+			return err
+		})
+	}
+	since := func() time.Time {
+		var at time.Time
+		inTx(func(tx *sql.Tx) error {
+			var err error
+			at, err = ReadinessCheckingSince(ctx, tx, f.repository, 12)
+			return err
+		})
+		return at
+	}
+	if !since().IsZero() {
+		t.Fatal("an issue without a hold has a checking start")
+	}
+	hold(HoldCauseChecking, readinessBase('a'))
+	first := since()
+	if first.IsZero() {
+		t.Fatal("no checking start")
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE intake_lane_holds SET checking_since=checking_since-interval '1 hour',held_since=held_since-interval '1 hour' WHERE repository=$1 AND issue_number=12`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	hold(HoldCauseChecking, readinessBase('b'))
+	if got := since(); !got.Equal(first.Add(-time.Hour)) {
+		t.Fatal("a new base revision restarted the checking period", got, first)
+	}
+	hold(CauseBaselineRed, readinessBase('b'))
+	if !since().IsZero() {
+		t.Fatal("a definitive cause kept a checking start")
+	}
+	hold(HoldCauseChecking, readinessBase('c'))
+	if got := since(); got.IsZero() || !got.After(first.Add(-time.Hour)) {
+		t.Fatal("checking after a definitive cause did not restart", got)
+	}
+	inTx(func(tx *sql.Tx) error { _, err := HoldIssue(ctx, tx, f.repository, 12, 3); return err })
+	var checking sql.NullTime
+	if err := f.admin.Pool.QueryRow(`SELECT checking_since FROM intake_lane_holds WHERE repository=$1 AND issue_number=12`, f.repository).Scan(&checking); err != nil || checking.Valid {
+		t.Fatal("a lane hold kept a checking start", checking, err)
+	}
+}
+
 // A readiness hold keeps its start while its cause changes, and is not
 // renewed into a lane hold's blocker; a lane hold over it resets the cause.
 func TestReadinessHoldShape(t *testing.T) {
@@ -254,7 +436,8 @@ func TestReadinessFeedbackJournalOncePerHold(t *testing.T) {
 	f := newReadinessFixture(t)
 	ctx := context.Background()
 	seed := func(issue int, cause string, since float64) {
-		if _, err := f.admin.Pool.Exec(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at) VALUES($1,$2,NULL,'repository-not-ready',$3,$4,`+minutesAgo(since)+`,clock_timestamp())`,
+		if _, err := f.admin.Pool.Exec(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,held_since,observed_at,checking_since)
+ VALUES($1,$2,NULL,'repository-not-ready',$3,$4,`+minutesAgo(since)+`,clock_timestamp(),CASE WHEN $3='checking' THEN `+minutesAgo(since)+` END)`,
 			f.repository, issue, cause, readinessBase('a')); err != nil {
 			t.Fatal(err)
 		}

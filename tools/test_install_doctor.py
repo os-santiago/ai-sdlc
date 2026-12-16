@@ -459,7 +459,6 @@ class DoctorTests(unittest.TestCase):
 
     def test_repository_not_ready_fails_with_a_remedy_per_cause(self):
         expected = {'baseline-red': 'fix the failing build or tests on the base branch',
-                    'baseline-flaky': 'fix or quarantine the named flaky tests on the base branch',
                     'cache-incomplete': 'refill the CI dependency cache (docs/operations/dependency-cache.md',
                     'verification-unrunnable': 'make the build run offline in the sandbox'}
         for cause, remedy in expected.items():
@@ -474,11 +473,20 @@ class DoctorTests(unittest.TestCase):
                               'recheck-readiness --actor <you> --note', result['remedy'])
                 self.assertTrue(result['remedy'].endswith('(docs/operations/repository-readiness.md)'))
         result = self.readiness(self.readiness_line(
-            4, 'repository-not-ready attempt=2/3 cause=baseline-flaky failingTests=1 flakyTests=3 '
+            4, 'repository-not-ready attempt=2/3 cause=baseline-red failingTests=1 flakyTests=3 '
                'flaky=com.example.FooTest#bar,Baz$Inner.qux'))
         self.assertEqual(result['detail']['flakyTests'], ['com.example.FooTest#bar', 'Baz$Inner.qux'])
         self.assertEqual((result['detail']['flakyTestCount'], result['detail']['failingTests']), (3, 1))
         self.assertEqual(result['detail']['attempt'], 2)
+
+    def test_repository_ready_with_flaky_tests_warns_without_holding(self):
+        result = self.readiness(self.readiness_line(
+            4, 'ready attempt=1/3 failingTests=1 flakyTests=3 flaky=com.example.FooTest#bar,Baz$Inner.qux'))
+        self.assertEqual((result['status'], result['reason']), ('warn', 'repository-ready-flaky-tests'))
+        self.assertEqual(result['detail']['flakyTests'], ['com.example.FooTest#bar', 'Baz$Inner.qux'])
+        self.assertEqual(result['detail']['flakyTestCount'], 3)
+        self.assertIn('fix or quarantine the named flaky tests', result['remedy'])
+        self.assertNotIn('recheck-readiness', result['remedy'])
 
     def test_repository_readiness_retrying_and_error_warn(self):
         result = self.readiness(self.readiness_line(5, 'retrying attempt=2/3 cause=infrastructure'))

@@ -316,7 +316,7 @@ func HoldIssue(ctx context.Context, tx *sql.Tx, repository string, issue, blocke
 	// A readiness hold (migration 0078) that turns into a lane hold drops
 	// its cause and base revision; the hold itself continues.
 	if _, err = tx.ExecContext(ctx, `INSERT INTO intake_lane_holds AS h(repository,issue_number,blocking_issue) VALUES($1,$2,$3)
- ON CONFLICT(repository,issue_number) DO UPDATE SET blocking_issue=EXCLUDED.blocking_issue,reason='`+LaneHoldReason+`',cause='',base_revision=NULL,
+ ON CONFLICT(repository,issue_number) DO UPDATE SET blocking_issue=EXCLUDED.blocking_issue,reason='`+LaneHoldReason+`',cause='',base_revision=NULL,checking_since=NULL,
   held_since=CASE WHEN h.released_at IS NULL THEN h.held_since ELSE now() END,
   observed_at=GREATEST(now(),h.held_since), released_at=NULL`, repository, issue, blocker); err != nil {
 		return false, ErrLaneCheck

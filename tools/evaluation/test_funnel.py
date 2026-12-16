@@ -87,7 +87,9 @@ class Summary(unittest.TestCase):
         f = funnel.summarize([{'state': 'held', 'class': 'repository-not-ready', 'phase': 'early'}, {'state': 'delivered'}])
         self.assertEqual((f['dispatched'], f['inProgress'], f['held'], f['stopped'], f['decided'], f['earlyStops']), (2, 1, 1, 0, 1, 0))
         stops = {s['class']: s for s in f['stops']}
-        self.assertEqual((stops['repository-not-ready']['count'], stops['repository-not-ready']['early'], stops['repository-not-ready']['phase']), (1, 1, 'early'))
+        self.assertEqual((stops['repository-not-ready']['held'], stops['repository-not-ready']['count'], stops['repository-not-ready']['early'],
+                          stops['repository-not-ready']['phase']), (1, 0, 0, 'early'))
+        self.assertEqual(sum(s['count'] for s in f['stops'] if not s['resolved']), f['stopped'])
 
     def test_empty(self):
         f = funnel.summarize([])

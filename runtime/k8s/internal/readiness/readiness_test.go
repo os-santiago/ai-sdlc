@@ -90,8 +90,10 @@ func TestDecideNamesEachResult(t *testing.T) {
 		{"baseline red: the base does not compile", []RunResult{compile, func() RunResult { r := compile; r.Run = 2; return r }()}, store.ReadinessNotReady, store.CauseBaselineRed, nil},
 		{"baseline red with a flaky test besides", []RunResult{failing("rest-heroes", 1, "a.B.c", "a.B.d"), failing("rest-heroes", 2, "a.B.c")},
 			store.ReadinessNotReady, store.CauseBaselineRed, []string{"a.B.d"}},
-		{"baseline flaky: passes then fails", []RunResult{passed("rest-heroes", 1), failing("rest-heroes", 2, "x.Y.flaky")}, store.ReadinessNotReady, store.CauseBaselineFlaky, []string{"x.Y.flaky"}},
-		{"baseline flaky: fails then passes", []RunResult{failing("rest-heroes", 1, "x.Y.flaky"), passed("rest-heroes", 2)}, store.ReadinessNotReady, store.CauseBaselineFlaky, []string{"x.Y.flaky"}},
+		{"ready on each module's first run", []RunResult{passed("rest-heroes", 1), passed("rest-villains", 1)}, store.ReadinessReady, "", nil},
+		{"flaky is ready with known-flaky tests: passes then fails", []RunResult{passed("rest-heroes", 1), failing("rest-heroes", 2, "x.Y.flaky")}, store.ReadinessReady, "", []string{"x.Y.flaky"}},
+		{"flaky is ready with known-flaky tests: fails then passes", []RunResult{failing("rest-heroes", 1, "x.Y.flaky"), passed("rest-heroes", 2)}, store.ReadinessReady, "", []string{"x.Y.flaky"}},
+		{"flaky failing tests that differ, both runs red: red", []RunResult{failing("rest-heroes", 1, "x.Y.a"), failing("rest-heroes", 2, "x.Y.b")}, store.ReadinessNotReady, store.CauseBaselineRed, []string{"x.Y.a", "x.Y.b"}},
 		{"cache incomplete", []RunResult{passed("rest-heroes", 1), missing}, store.ReadinessNotReady, store.CauseCacheIncomplete, nil},
 		{"verification unrunnable", []RunResult{unrunnable(1), unrunnable(2)}, store.ReadinessNotReady, store.CauseVerificationUnrunnable, nil},
 		{"unrunnable once, red once: red", []RunResult{unrunnable(1), failing("rest-heroes", 2, "a.B.c")}, store.ReadinessNotReady, store.CauseBaselineRed, []string{"a.B.c"}},
@@ -99,7 +101,8 @@ func TestDecideNamesEachResult(t *testing.T) {
 			store.ReadinessNotReady, store.CauseCacheIncomplete, nil},
 		{"infrastructure", []RunResult{passed("rest-heroes", 1), {Module: "rest-heroes", Run: 2, Infrastructure: true}}, store.ReadinessError, store.CauseInfrastructure, nil},
 		{"timeout is infrastructure", []RunResult{passed("rest-heroes", 1), {Module: "rest-heroes", Run: 2, Infrastructure: true, TimedOut: true}}, store.ReadinessError, store.CauseInfrastructure, nil},
-		{"a module with one run is infrastructure", []RunResult{passed("rest-heroes", 1)}, store.ReadinessError, store.CauseInfrastructure, nil},
+		{"a module failing its only run is infrastructure", []RunResult{failing("rest-heroes", 1, "a.B.c")}, store.ReadinessError, store.CauseInfrastructure, nil},
+		{"a module with only a second run is infrastructure", []RunResult{passed("rest-heroes", 2)}, store.ReadinessError, store.CauseInfrastructure, nil},
 		{"no run is infrastructure", nil, store.ReadinessError, store.CauseInfrastructure, nil},
 	} {
 		got := Decide(tc.runs)
@@ -123,7 +126,7 @@ func TestDecideBoundsKnownFlakyNames(t *testing.T) {
 	}
 	names = append(names, "p.T.with space", "p.T.<script>")
 	got := Decide([]RunResult{passed("rest-heroes", 1), failing("rest-heroes", 2, names...)})
-	if len(got.Outcome.FlakyTests) != store.MaxReadinessFlakyTests || got.Dropped != 4 || got.Outcome.Cause != store.CauseBaselineFlaky {
+	if len(got.Outcome.FlakyTests) != store.MaxReadinessFlakyTests || got.Dropped != 4 || got.Outcome.State != store.ReadinessReady || got.Outcome.Cause != "" {
 		t.Fatal(got)
 	}
 	for _, name := range got.Outcome.FlakyTests {
@@ -152,12 +155,64 @@ func TestGateDecidesEachState(t *testing.T) {
 			Decision{Action: Hold, Cause: store.HoldCauseChecking}},
 		{"pending for a retry", store.Readiness{State: store.ReadinessPending, Attempts: 1, StartedAt: &started, RequestedAt: now.Add(-time.Hour)}, Decision{Action: Hold, Cause: store.HoldCauseChecking}},
 		{"running", store.Readiness{State: store.ReadinessRunning, Attempts: 1, StartedAt: &started, RequestedAt: now.Add(-time.Hour)}, Decision{Action: Hold, Cause: store.HoldCauseChecking}},
-		{"running overdue", store.Readiness{State: store.ReadinessRunning, Attempts: 3, StartedAt: &started, RequestedAt: now.Add(-HoldMax - time.Second)}, Decision{Action: Warn, Warning: WarnOverdue}},
+		{"running overdue", store.Readiness{State: store.ReadinessRunning, Attempts: 3, StartedAt: &started, RequestedAt: now.Add(-HoldMaxFor(manifest()) - time.Second)}, Decision{Action: Warn, Warning: WarnOverdue}},
 		{"error fails open", store.Readiness{State: store.ReadinessError, Cause: store.CauseInfrastructure}, Decision{Action: Warn, Warning: WarnError}},
 	} {
-		if got := Gate(tc.record, now); got != tc.want {
+		if got := Gate(tc.record, now, HoldMaxFor(manifest()), time.Time{}); got != tc.want {
 			t.Errorf("%s: %+v", tc.name, got)
 		}
+	}
+}
+
+// A held issue moves to every new base revision, and each record's bounds
+// restart with it; the issue's own continuous checking period is bounded
+// too, so a base branch that moves faster than one attempt never holds an
+// issue forever (it fails open as overdue). A definitive cause is not
+// bounded by it: it holds until the record changes.
+func TestGateBoundsAnIssueCheckingAcrossBaseRevisions(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	holdMax := HoldMaxFor(manifest())
+	fresh := store.Readiness{State: store.ReadinessPending, RequestedAt: now.Add(-time.Minute)}
+	if got := Gate(fresh, now, holdMax, now.Add(-holdMax+time.Minute)); got != (Decision{Action: Hold, Cause: store.HoldCauseChecking}) {
+		t.Fatal("within the bound", got)
+	}
+	if got := Gate(fresh, now, holdMax, now.Add(-holdMax-time.Second)); got != (Decision{Action: Warn, Warning: WarnOverdue}) {
+		t.Fatal("past the bound", got)
+	}
+	superseded := store.Readiness{State: store.ReadinessSuperseded, RequestedAt: now.Add(-time.Minute)}
+	if got := Gate(superseded, now, holdMax, now.Add(-holdMax-time.Second)); got.Action != Warn {
+		t.Fatal("superseded past the bound", got)
+	}
+	red := store.Readiness{State: store.ReadinessNotReady, Cause: store.CauseBaselineRed}
+	if got := Gate(red, now, holdMax, now.Add(-holdMax-time.Hour)); got != (Decision{Action: Hold, Cause: store.CauseBaselineRed}) {
+		t.Fatal("definitive cause", got)
+	}
+}
+
+// The attempt bound follows the plan (every module run twice in the worst
+// case), and the hold bound covers every attempt with its backoff: a
+// four-module repository at the largest run bound neither times out by
+// construction nor fails open while its attempts are still within bounds.
+func TestBoundsFollowThePlan(t *testing.T) {
+	if AttemptBoundFor(4, MaxRunBound) < 4*Runs*MaxRunBound || AttemptBoundFor(1, MinRunBound) < Runs*MinRunBound {
+		t.Fatal(AttemptBoundFor(4, MaxRunBound), AttemptBoundFor(1, MinRunBound))
+	}
+	m := manifest()
+	m.Verification.TimeoutSeconds = 7200
+	for i := 0; i < 2; i++ {
+		m.Tekton.Modules[fmt.Sprintf("m%d", i)] = project.TektonModule{}
+	}
+	attempt := AttemptBoundFor(4, MaxRunBound)
+	backoff := store.ReadinessBackoff(1) + store.ReadinessBackoff(2)
+	if got := HoldMaxFor(m); got < store.ReadinessMaxAttempts*attempt+backoff {
+		t.Fatal("hold bound below the attempts", got)
+	}
+	if HoldMaxFor(manifest()) >= HoldMaxFor(m) {
+		t.Fatal("the hold bound does not follow the plan", HoldMaxFor(manifest()), HoldMaxFor(m))
+	}
+	m.Tekton = nil
+	if HoldMaxFor(m) != 0 {
+		t.Fatal("not applicable")
 	}
 }
 
@@ -170,6 +225,16 @@ type fakeJournal struct {
 	renewals int
 	finished []store.ReadinessOutcome
 	recorded string
+	// yieldAfter yields at the n-th yield check (0: never).
+	yieldAfter int
+	yields     int
+}
+
+func (f *fakeJournal) YieldReadiness(ctx context.Context, claim store.ReadinessClaim) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.yields++
+	return f.yieldAfter > 0 && f.yields >= f.yieldAfter, nil
 }
 
 func (f *fakeJournal) ClaimReadiness(ctx context.Context, repository string, lease time.Duration) (store.ReadinessClaim, bool, error) {
@@ -261,28 +326,29 @@ func summary(t *testing.T, s tektontasks.MavenSummary) string {
 	return string(raw)
 }
 
-func runner(journal *fakeJournal, cluster *fakeCluster) Runner {
+func runner(journal *fakeJournal, cluster tektontasks.Cluster) Runner {
 	return Runner{Journal: journal, Repository: "example-org/project", Manifest: manifest(), RuntimeClass: "ai-sdlc-offline", Poll: time.Millisecond,
 		Cluster: func() (tektontasks.Cluster, error) { return cluster, nil }, Authorized: func(context.Context) error { return nil }}
 }
 
-// An attempt runs maven-build-test twice per module on the base revision,
-// without a candidate, under the sandbox class, and records the named
-// result with its runs and known-flaky tests.
-func TestRunnerRunsTheCatalogTwicePerModuleAndRecordsTheResult(t *testing.T) {
+// An attempt runs maven-build-test once per module on the base revision,
+// and a second time for a module whose first run did not pass, without a
+// candidate, under the sandbox class, and records the named result with its
+// runs and known-flaky tests: a flaky module is ready with a warning.
+func TestRunnerRunsTheCatalogPerModuleAndRecordsTheResult(t *testing.T) {
 	green := summary(t, tektontasks.MavenSummary{Module: "rest-heroes", Reports: 2, Tests: 8})
 	flaky := summary(t, tektontasks.MavenSummary{Module: "rest-villains", MavenExitCode: 1, Reports: 2, Tests: 8, Failures: 1, FailingTests: []string{"io.quarkus.Villains.flaky"}})
-	cluster := &fakeCluster{summaries: []string{green, green, green, flaky}}
+	cluster := &fakeCluster{summaries: []string{green, flaky, green}}
 	journal := &fakeJournal{claim: store.ReadinessClaim{Repository: "example-org/project", BaseRevision: base, Attempt: 1, Token: "t"}}
 	report, ran, err := runner(journal, cluster).Step(context.Background())
 	if err != nil || !ran || len(journal.finished) != 1 {
 		t.Fatal(report, ran, err)
 	}
 	o := journal.finished[0]
-	if o.State != store.ReadinessNotReady || o.Cause != store.CauseBaselineFlaky || !slices.Equal(o.FlakyTests, []string{"io.quarkus.Villains.flaky"}) || len(o.Runs) != 4 || journal.renewals != 4 {
+	if o.State != store.ReadinessReady || o.Cause != "" || !slices.Equal(o.FlakyTests, []string{"io.quarkus.Villains.flaky"}) || len(o.Runs) != 3 || journal.renewals != 3 {
 		t.Fatalf("%+v renewals %d", o, journal.renewals)
 	}
-	if len(cluster.objects) != 4 {
+	if len(cluster.objects) != 3 {
 		t.Fatal("runs", len(cluster.objects))
 	}
 	for i, object := range cluster.objects {
@@ -291,13 +357,13 @@ func TestRunnerRunsTheCatalogTwicePerModuleAndRecordsTheResult(t *testing.T) {
 		if strings.Contains(string(raw), `"candidate"`) || !strings.Contains(string(raw), base) || !strings.Contains(string(raw), "ai-sdlc-offline") {
 			t.Fatalf("run %d is not a sandboxed baseline run: %s", i, raw)
 		}
-		modules := []string{"rest-heroes", "rest-heroes", "rest-villains", "rest-villains"}
+		modules := []string{"rest-heroes", "rest-villains", "rest-villains"}
 		if !strings.Contains(string(raw), `"value":"`+modules[i]+`"`) {
 			t.Fatalf("run %d module: %s", i, raw)
 		}
 	}
 	line := report.Line()
-	if line != "repository readiness example-org/project "+base+": repository-not-ready attempt=1/3 cause=baseline-flaky flakyTests=1 flaky=io.quarkus.Villains.flaky" {
+	if line != "repository readiness example-org/project "+base+": ready attempt=1/3 failingTests=1 flakyTests=1 flaky=io.quarkus.Villains.flaky" {
 		t.Fatal(line)
 	}
 	// Nothing is due any more: the next step claims nothing and runs nothing.
@@ -362,5 +428,85 @@ func TestRunnerStopsWithoutAResultWhenTheLeaseOrAuthorityIsLost(t *testing.T) {
 func TestRunBoundIsClamped(t *testing.T) {
 	if RunBoundFor(0) != MinRunBound || RunBoundFor(600) != 20*time.Minute || RunBoundFor(7200) != MaxRunBound {
 		t.Fatal(RunBoundFor(0), RunBoundFor(600), RunBoundFor(7200))
+	}
+}
+
+// slowCluster finishes each PipelineRun only after delay, with a failing
+// summary (the worst case: every module runs twice).
+type slowCluster struct {
+	fakeCluster
+	delay   time.Duration
+	created map[string]time.Time
+}
+
+func (c *slowCluster) Create(ctx context.Context, object map[string]any) (string, string, error) {
+	name, uid, err := c.fakeCluster.Create(ctx, object)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.created == nil {
+		c.created = map[string]time.Time{}
+	}
+	c.created[name] = time.Now()
+	return name, uid, err
+}
+
+func (c *slowCluster) Get(ctx context.Context, name string) (map[string]any, error) {
+	c.mu.Lock()
+	started := c.created[name]
+	c.mu.Unlock()
+	if time.Since(started) < c.delay {
+		return nil, errors.New("still running")
+	}
+	return c.fakeCluster.Get(ctx, name)
+}
+
+// A four-module repository whose every first run fails runs eight runs in
+// sequence: the attempt is bounded by its plan, not by a fixed bound sized
+// for fewer runs, so it completes and records the named result instead of
+// timing out into an infrastructure error. The runs here are slower than a
+// fixed bound of two and a half run bounds (the former 75 minutes against
+// 30-minute runs) would allow.
+func TestRunnerBoundsAnAttemptByItsPlan(t *testing.T) {
+	m := manifest()
+	m.Tekton.Modules["rest-fights"] = project.TektonModule{Services: []string{"none"}}
+	m.Tekton.Modules["rest-narration"] = project.TektonModule{Services: []string{"none"}}
+	red := summary(t, tektontasks.MavenSummary{Module: "m", MavenExitCode: 1, Reports: 2, Tests: 8, Failures: 1, FailingTests: []string{"a.B.c"}})
+	cluster := &slowCluster{fakeCluster: fakeCluster{summaries: slices.Repeat([]string{red}, 8)}, delay: 80 * time.Millisecond}
+	journal := &fakeJournal{claim: store.ReadinessClaim{Repository: "example-org/project", BaseRevision: base, Attempt: 1, Token: "t"}}
+	r := runner(journal, cluster)
+	r.Manifest = m
+	r.runBound = 200 * time.Millisecond
+	started := time.Now()
+	report, ran, err := r.Step(context.Background())
+	if err != nil || !ran || len(journal.finished) != 1 {
+		t.Fatal(report, ran, err)
+	}
+	if elapsed := time.Since(started); elapsed < 5*r.runBound/2 {
+		t.Fatalf("the runs were not slower than the former fixed share: %v", elapsed)
+	}
+	o := journal.finished[0]
+	if o.State != store.ReadinessNotReady || o.Cause != store.CauseBaselineRed || len(o.Runs) != 8 || len(cluster.objects) != 8 {
+		t.Fatalf("%+v runs %d", o, len(cluster.objects))
+	}
+	for _, run := range o.Runs {
+		if run.State != "failed" {
+			t.Fatalf("run %+v", run)
+		}
+	}
+}
+
+// Once a newer base revision is requested, the running attempt yields
+// before its next run: nothing is recorded as its result, no further run is
+// created, and the worker's line is not a result the doctor reads.
+func TestRunnerYieldsToANewerBaseRevision(t *testing.T) {
+	red := summary(t, tektontasks.MavenSummary{Module: "rest-heroes", MavenExitCode: 1, Reports: 2, Tests: 8, Failures: 1, FailingTests: []string{"a.B.c"}})
+	cluster := &fakeCluster{summaries: []string{red, red, red, red}}
+	journal := &fakeJournal{claim: store.ReadinessClaim{Repository: "example-org/project", BaseRevision: base, Attempt: 1, Token: "t"}, yieldAfter: 2}
+	report, ran, err := runner(journal, cluster).Step(context.Background())
+	if err != nil || !ran || len(journal.finished) != 0 || len(cluster.objects) != 1 || report.Recorded != store.ReadinessSuperseded {
+		t.Fatal(report, ran, err, len(cluster.objects))
+	}
+	if line := report.Line(); strings.Contains(line, "attempt=") || !strings.Contains(line, "superseded") {
+		t.Fatal(line)
 	}
 }
