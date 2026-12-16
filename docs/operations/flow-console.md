@@ -323,7 +323,14 @@ tooltips and the *Definitions* panel).
   10, issue #1327) reads `generation-stopped` with cause
   `generation-no-change` instead of `worker-exit-10`
   ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)); a
-  verification repair that did reads `repair-no-change`. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
+  verification repair that did reads `repair-no-change`. When the stop
+  recorded its operator-only [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
+  (migration 0076, issue #1331), the flow carries `noChange` (`cause`, one of
+  `step-or-call-budget-exhausted`, `baseline-tests-pass`, `writes-refused-by-policy-or-scope`,
+  `no-repository-reads`, `model-gave-up` or `other`; `counts`; and a one-line
+  `summary`), and its generating milestone's `trace` reads
+  `no change, <summary>`. The failure group stays
+  `generation-stopped`/`generation-no-change`: the cause does not split it. A quarantine (`cleanup-uncertain`, `unresolved-effect`)
   that no later reconciliation or work followed, while no other work item of
   the flow runs, makes the flow failed with category `quarantined`, with the
   stop before it as its trigger. A stop at a step
@@ -860,7 +867,7 @@ ids it has not published before.
 | `execution_requests` | `waiting` (queued), `stale-wait`, `retried` (attempt > 1), `completed` (candidate captured), `stopped-safely` (stop reason, or `worker-exit-<code>` with an observed exit code; `repair-no-change` for a verification repair child that exited 10, SCC's no-change code, and `generation-no-change` for an initial generation, attempt 1, that exited 10: [no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)), `blocked` (`lease-lapsed`). A refused candidate capture (migration 0059) shows its stop reason `capture-<reason>` instead of `uncertain`, even after a step-budget exit: `repair-no-change` for a repair whose net tree is unchanged (`capture-repair-unchanged-tree`), `failed` for a refusal of the exported work (`capture-export-size`, `capture-external-review-declaration`, `capture-external-review-scope`, `capture-delta-build`), and `stopped-safely` for every other reason ([capture stops](executor-failure-diagnostics.md#candidate-capture-stops)) |
 | `execution_lifecycles` | `started` (claim), lifecycle `phase` on stops, `quarantined` (`cleanup-uncertain`), `degraded` (`cleanup-retried`) |
 | `execution_effects` | `progressed` for each acknowledged effect, with its duration |
-| `execution_failures` | the exit code of a stop (`worker-exit-22`, `worker-exit-25`) |
+| `execution_failures` | the exit code of a stop (`worker-exit-22`, `worker-exit-25`), and on a `generation-no-change` stop the attributes `noChange` and `noChangeCounts`, its [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic) (columns `no_change_cause` and `no_change_counts`, migration 0076; a console role provisioned before their grant reads the stop without them) |
 | `execution_candidates` | `changes` and `modelCalls` of the candidate, and `trace`, the counts of its [generation step trace](generation-step-trace.md) when it has one (column `generation_trace`, migration 0056) |
 | `execution_models`, `model_calls` | generator model calls: `progressed` with latency, `degraded` for a non-200 status or an `ambiguous` or `stopped` call |
 | `verification_requests`, `verification_effects` | verification `waiting`, `started`, `progressed`, `completed`, `failed` (`comparison-failed`, `rejected`) or `stopped-safely` (`expired`, `revoked`, `uncertain`), `quarantined` (`cleanup-uncertain`) |
@@ -909,7 +916,7 @@ The console accepts only `GET` and `HEAD`:
 | `/api/snapshot` | JSON (`ai-sdlc.flow-snapshot/v2`): one page of retained events after `?since=<cursor>` (from the oldest without it), at most `?limit=` events (default 1,000, maximum 5,000), with `next` (the cursor for the following page), `more`, the newest `cursor` and the source status. At most four snapshot requests run at once; further ones get 503. |
 | `/api/contract` | The contract `version`, the versions a fixture may use (`accepts`), `stages`, `kinds`, `work` classes, the attribute keys, the `generative` stage/step pairs (every other event is automated) and `workSplit`, how the split is computed. |
 | `/api/work` | JSON (`ai-sdlc.flow-work/v1`): the generative and automated split of the retained history, `overall` and per lane (`lanes`, keyed `<repository>#<issue>` or `work-item/<uuid>`): `modelCalls`, `generativeMs`, `automatedSteps`, `automatedMs`, `toolRuns`, `activeMs` (see [What it shows](#what-it-shows)). It shares the snapshot concurrency bound. |
-| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`); `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
+| `/api/factory` | JSON (`ai-sdlc.flow-factory/v1`): the [factory view](#factory-view) of the retained history, read at the source's last observation: `window`, `yield` (counts and the success, first-pass and repair recovery rates), `failures` (failed flows grouped by `category`, `station` and `cause`), `flows` (at most 1,000, newest first, each with its outcome, category, cause, trigger, state, attempts, repair origins, station `path` and the `decided` event), `stations` (completed, refused, stopped, WIP, queue and processing p50/p90 and totals, work class), `bottleneck`, `lots` (buckets, deliveries with their merge event id and lead time, lead p50/p90) and `incidents` (total, open, at most 500 items, the held modules `blocked` and the runs `awaitingApproval`, each absent when empty). Each flow carries its [progress bar](#progress-bar) (`milestones`, `progress`), and a flow that failed as `generation-no-change` its `noChange` diagnostic when the stop recorded one; `outerLoop` says whether the bars count the outer loop and `productionUrl` is the configured production link (absent when not set). `?lane=<lane>` (a flow lane, for example `os-santiago/quarkus-super-heroes#14`, URL-encoded) returns one flow instead: `{version, window, outerLoop, productionUrl, flow}`, the window covering that lane's events; an invalid lane is 400 and a lane without retained events 404. Only enumerated values, counts, durations, times and the lane, issue and event ids the events already carry. It shares the snapshot concurrency bound. |
 | `/healthz`, `/readyz` | Liveness, which answers as soon as the process listens, including while it waits for the database; readiness after the first successful journal read. While the journal database has never been reached, `/readyz` returns 503 `journal database not reachable yet; retrying`; once connected and until the first successful read, `source not ready`. |
 
 Every response carries a strict Content-Security-Policy (`default-src 'none'`;
@@ -1347,6 +1354,18 @@ ready.
   verdict is derived as `stopped-safely` (category `verification-stopped`,
   cause `already-satisfied`); every other decision refusal stays `failed`.
   `/api/factory` is unchanged in shape.
+- **Migration `0076_no_change_diagnostic.sql`** adds the nullable
+  `no_change_cause` and `no_change_counts` columns to `execution_failures`
+  (issue #1331, the [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)).
+  It adds no table, role or policy; role provisioning extends the worker's
+  column insert grant and grants the console the two columns. The
+  configuration upgrade fence admits a source without it by its own reviewed
+  list (`store.NoChangeDiagnosticMigrations`). A console whose role predates
+  the grant reads every stop as before, without the `noChange` and
+  `noChangeCounts` attributes. The event contract stays v3 and only gains
+  those two optional attributes; `/api/factory` stays
+  `ai-sdlc.flow-factory/v1` and only gains the optional `flows[].noChange`,
+  so the eval-report fixtures are unchanged.
 - **Event contract v2**: events now carry `ai-sdlc.flow-event/v2` and the
   `/api/snapshot` document is `ai-sdlc.flow-snapshot/v2`; v1 fixtures still
   replay.

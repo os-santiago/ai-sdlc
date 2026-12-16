@@ -13,7 +13,7 @@ var executionPrivileges = []string{
 	`GRANT SELECT ON external_repair_executions,external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT SELECT ON execution_failures TO aisdlc_worker`,
-	`GRANT INSERT(request_id,pod_uid,container_id,exit_code) ON execution_failures TO aisdlc_worker`,
+	`GRANT INSERT(request_id,pod_uid,container_id,exit_code,no_change_cause,no_change_counts) ON execution_failures TO aisdlc_worker`,
 	`GRANT SELECT ON execution_requests TO aisdlc_worker`,
 	`GRANT INSERT(id,work_item_uuid,attempt,repository,authority_revision,payload_digest,payload,receipt,expires_at) ON execution_requests TO aisdlc_worker`,
 	`GRANT UPDATE(state,claim_token,claim_until,stop_reason,updated_at) ON execution_requests TO aisdlc_worker`,
