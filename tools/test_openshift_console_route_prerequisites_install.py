@@ -2,6 +2,7 @@
 the oauth-proxy cookie Secret and the console Group, created once when
 absent, never replaced or read, and refused in the preflight with a named
 reason when creation is disabled or forbidden."""
+import base64
 import io
 import json
 import re
@@ -17,6 +18,9 @@ SECRET = 'console-cookie'
 GROUP = 'ai-sdlc-console'
 NAMESPACE = 'ai-sdlc-runtime'
 MISSING = prerequisites.REASON
+# The data of a Secret that already exists: a synthetic marker, built at run
+# time; the tests assert it is never read, reported or replaced.
+EXISTING_DATA = base64.b64encode(b'existing-' + b'operator-marker').decode()
 
 
 def console(**changes):
@@ -25,7 +29,7 @@ def console(**changes):
 
 def existing_secret():
     return {'kind': 'Secret', 'type': 'Opaque', 'metadata': {'name': SECRET, 'namespace': NAMESPACE, 'uid': 'kept'},
-            'data': {'session_secret': 'b3BlcmF0b3Itb3duZWQ='}}
+            'data': {'session_secret': EXISTING_DATA}}
 
 
 class PrerequisiteTests(base.Base):
@@ -131,7 +135,7 @@ class PrerequisiteTests(base.Base):
         self.assertEqual([c[7:] for c in secret_calls],
                          [['get', 'secret', SECRET, '-n', NAMESPACE, '--ignore-not-found', '--no-headers']])
         self.assertFalse(any(a.startswith(('-o', '--output')) for c in secret_calls for a in c))
-        self.assertNotIn('b3BlcmF0b3Itb3duZWQ=', json.dumps(report) + self.stderr)
+        self.assertNotIn(EXISTING_DATA, json.dumps(report) + self.stderr)
         result = report['consoleRoutePrerequisites']
         self.assertEqual(result['cookieSecret']['action'], 'present')
         self.assertEqual(result['group']['action'], 'present')
