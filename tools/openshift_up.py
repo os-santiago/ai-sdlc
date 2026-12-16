@@ -10,7 +10,10 @@ examples/openshift-beta.json) describes the whole stack:
   (2) with an internal delivery registry, the integrated registry's
   read-only preflight, and the opt-in disableRedirect patch; with
   production.bootstrap, the runtime base image seeded into the integrated
-  registry and the project manifest variant that names it (#1210); (3) the
+  registry and the project manifest variant that names it (#1210); with
+  console.route, the OAuth host resolved from inside the cluster and a
+  warning when console.route.oauthCIDRs misses an address (#1315,
+  openshift_console_oauth); (3) the
   existing installer, ./install.sh local --platform openshift, with the flags
   the file derives (storage classes, the console Route and that variant
   included, and, once the production role has exposed it, --production-url
@@ -86,6 +89,7 @@ import functools
 import install
 import install_console
 import openshift_bridge_egress as bridge_egress
+import openshift_console_oauth as console_oauth
 import openshift_install
 import openshift_installer_identity as installer_identity
 import openshift_operator_credential as operator_credential
@@ -1521,6 +1525,8 @@ def plan_up(config):
     if seeds_base(config):
         steps.append(production_seed_plan_step(config))
         install_base = with_project_manifest(config, production_manifest_variant(config))
+    if 'route' in config.get('console', {}):
+        steps.append(console_oauth_plan_step(config))
     for step in steps:
         step['identity'] = 'admin'
     install_config = dict(install_base, kubeconfig='INSTALLER_KUBECONFIG') if service_account_mode(config) else install_base
@@ -1618,6 +1624,15 @@ def installer_identity_plan_step(config):
             **({'administratorExemption': 'the installer passes --admin-user ' + installer_identity.USERNAME
                 + ': the Tekton CI admission policies exempt that user name (no OpenShift Group applies to a service '
                 'account token)'} if config['install'].get('tektonCI') else {})}
+
+
+def console_oauth_plan_step(config):
+    namespace = (installer_identity.NETWORK_PROBE_NAMESPACE if service_account_mode(config)
+                 else bridge_egress.NAMESPACE + '-<run id> (temporary)')
+    return {'step': 'console-oauth-reach',
+            'check': 'resolve the OAuth token endpoint host (' + console_oauth.DISCOVERY + ') from a pod in ' + namespace
+                     + ' (getent ahostsv4) and warn when an address is outside console.route.oauthCIDRs; never changes '
+                       'the configured networks (' + console_oauth.DOCS + ')'}
 
 
 def console_plan(config):
@@ -3145,6 +3160,13 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
             if key in report['productionSeed']:
                 report.setdefault('warnings', []).append(report['productionSeed'][key])
         install_base = with_project_manifest(config, report['productionSeed']['projectManifest'])
+    if 'route' in config.get('console', {}):
+        # As the administrator, after the bootstrap tier prepared the probe
+        # namespace (#1315): a warning, never a refusal or a changed network.
+        oauth = report['consoleOAuth'] = console_oauth.check(cluster, config, cluster_uid, service_account_mode(config))
+        if oauth.get('warning'):
+            report.setdefault('warnings', []).append(console_oauth.warning_line(oauth))
+            print('WARNING: ' + console_oauth.warning_line(oauth), file=sys.stderr, flush=True)
     print(json.dumps({'prerequisites': report}, indent=2), file=sys.stderr, flush=True)
     production_url, link = derived_production_url(cluster, config)
 

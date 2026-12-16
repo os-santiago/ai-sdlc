@@ -65,8 +65,11 @@ console Route and storage classes included, are checked against the real
 `./install.sh plan --platform openshift` (offline, with the chart render when
 the pinned helm is available). Nothing here has been run against a live
 OpenShift cluster yet. In particular, the OLM channels, Kata on the beta's
-nodes, the console's OAuth flow and the teardown of the operators are
-unverified.
+nodes and the teardown of the operators are unverified. The console's OAuth
+flow is partly verified on the live beta
+([verification state](#verification-state)), and the operator credential's
+bootstrap, status and up paths have run live
+([operator credential](openshift-operator-credential.md)).
 
 Three optional blocks complete the file:
 
@@ -86,7 +89,10 @@ Three optional blocks complete the file:
   fields are `cookieSecret`, `host`, `apiServerCIDRs` and
   `cookieExpireHours`. The administrator still creates the group and the
   cookie Secret beforehand. up names the Secret and never creates or reads it.
-  Each value is checked against the chart's schema.
+  Each value is checked against the chart's schema. `oauthCIDRs` must hold
+  the addresses the OAuth host resolves to **inside** the cluster, which can
+  differ from what your workstation resolves. up checks them and warns
+  ([OAuth host addresses](#oauth-host-addresses)).
 - `production` selects how the production role exposes each module
   ([production routes](#production-routes)): `exposure` is `route` (the
   example) or `nodeport`, and `appsDomain` (route only) sets the hosts. With
@@ -2115,7 +2121,7 @@ console:
     proxyImage: registry.redhat.io/openshift4/ose-oauth-proxy@sha256:<digest>
     # host: console.apps.beta.example.net   # empty: router-assigned
     # apiServerCIDRs: [10.0.0.10/32]         # API endpoint IPs; empty: candidate.apiServerCIDRs
-    oauthCIDRs: [203.0.113.10/32]            # router addresses the OAuth route host reaches
+    oauthCIDRs: [10.10.10.101/32]            # addresses the OAuth host resolves to INSIDE the cluster
     # cookieExpireHours: 8                   # 1 to 24
 ```
 
@@ -2168,11 +2174,10 @@ What the chart renders:
   read-only commands:
   - **API server:** the `kubernetes` endpoints in `default`:
     `oc get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'`.
-  - **OAuth route host:** the router's addresses as the proxy reaches them.
-    On a cloud cluster, these are the ingress load balancer's IPs: resolve
-    the host from `oc get route oauth-openshift -n openshift-authentication
-    -o jsonpath='{.spec.host}'`. With host-network routers, they are the
-    router nodes' addresses.
+  - **OAuth host:** the addresses the OAuth host resolves to **from inside
+    the cluster**, which are the addresses the proxy connects to. Do not
+    resolve it from your workstation. See
+    [OAuth host addresses](#oauth-host-addresses).
 
   Cloud load balancer IPs can change. Recheck them after cluster changes:
   when they are wrong, logins fail, closed, at the token exchange.
@@ -2181,6 +2186,83 @@ What the chart renders:
   without a cookie Secret name, without OAuth or API networks, with a `/0`
   network, or with a proxy port that collides with the console or a
   component.
+
+### OAuth host addresses
+
+After the browser comes back from the OAuth server, oauth-proxy redeems the
+code with a POST to the token endpoint that the API server advertises,
+`https://oauth-openshift.apps.<domain>/oauth/token`. The proxy resolves that
+name with the cluster's DNS, and the console NetworkPolicy admits the
+connection only when the address it gets is inside `oauthCIDRs`.
+
+Many clusters use **split-horizon DNS**: inside the cluster `*.apps.<domain>`
+resolves to an internal ingress VIP, and outside it resolves to a public load
+balancer. On the beta cluster the public address was outside the cluster and
+the internal VIP was `10.10.10.101`. With only the public address in
+`oauthCIDRs`, the redemption timed out:
+
+```
+oauthproxy.go:688: error redeeming code (...): Post "https://oauth-openshift.apps.<domain>/oauth/token": context deadline exceeded
+```
+
+The user saw **504 Gateway Time-out** after logging in (#1315).
+
+Find the in-cluster addresses with a one-shot pod. Run it as a cluster
+administrator in a namespace where you may create pods, such as
+`ai-sdlc-netcheck`, which up prepares for its installer service account:
+
+```bash
+host=$(oc get --raw /.well-known/oauth-authorization-server   | python3 -c 'import json,sys,urllib.parse; print(urllib.parse.urlsplit(json.load(sys.stdin)["token_endpoint"]).hostname)')
+oc run oauth-resolve -n ai-sdlc-netcheck --rm -i --restart=Never   --annotations=openshift.io/required-scc=restricted-v2   --image=registry.access.redhat.com/ubi9/ubi-minimal -- getent ahostsv4 "$host"
+```
+
+`getent ahostsv4` prints each address once per socket type, for example
+`10.10.10.101  STREAM oauth-openshift.apps.<domain>`. List every address it
+prints in `oauthCIDRs` as a `/32`, or as the smallest network that covers
+them. The `openshift.io/required-scc` annotation makes an administrator's pod
+run under `restricted-v2`, which the namespace's `restricted` Pod Security
+level admits (OpenShift 4.14 and later). With host-network routers, the
+addresses are usually the router nodes' addresses.
+
+**up checks this for you.** With `console.route`, `./install.sh openshift up`
+runs the same check as the administrator before the installer runs (plan step
+`console-oauth-reach`). It reads the token endpoint from
+`/.well-known/oauth-authorization-server`, then runs one short-lived
+`getent ahostsv4` pod: in `ai-sdlc-netcheck`, or, with
+`installerIdentity.mode: kubeconfig`, in a temporary
+`ai-sdlc-egress-probe-<id>` namespace that it deletes afterwards (the next up
+and down remove a leftover). The pod uses the bridge egress probe's pinned UBI
+image, `restricted-v2`, no service account token and no credential. up
+compares the printed addresses with `oauthCIDRs` and reports the result under
+`consoleOAuth`:
+
+- `console-oauth-cidr-uncovered`: an in-cluster address is outside
+  `oauthCIDRs`. The warning names each address to add (`"10.10.10.101/32"`).
+- `console-oauth-cidr-unchecked`: the check could not run, for example
+  because the metadata was unreadable, the name has no IPv4 address in the
+  cluster, or the pod did not finish within 120 s. The remedy is the manual
+  command above.
+
+Both are warnings: up continues, and the installer renders exactly the
+networks in the file. up never adds the resolved address itself. Every
+egress network of the installation is a reviewed value of the configuration
+(as for `deliveryRegistry.egressCIDRs` and `repositoryManager.egressCIDRs`),
+an unauthenticated DNS answer must not widen a NetworkPolicy on its own, and
+`plan` must render what `local` installs. A missing address does not refuse
+the installation either. The console Route is optional and everything else
+works, and the policy fails closed: the login fails and nothing more becomes
+reachable. Add the named address to `console.route.oauthCIDRs` and rerun up.
+
+### Verification state
+
+On 2026-12-15 the Route was rendered on the live OpenShift beta cluster. An
+unauthenticated request got the OpenShift sign-in page, and the redirect to
+the OAuth server and back worked. The login then failed with 504 until the
+in-cluster VIP was added to `oauthCIDRs` (#1315). Not yet verified on a
+cluster: the access review with `resourceAPIGroup` (`--openshift-sar`)
+admitting the group and refusing other users, and the API server extending
+the 3607-second projected token past one hour, which keeps logins working
+after the proxy has run for an hour.
 
 `./install.sh console --cluster NAME` on an OpenShift installation reads the
 Route (read-only, with the installation's kubeconfig and context). It

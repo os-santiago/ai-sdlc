@@ -15,10 +15,21 @@ troubleshooting guide. It complements the
 [installer service account](openshift.md#installer-service-account), which
 is unchanged.
 
-**State: unit-tested only.** `tools/test_openshift_operator_credential_install.py`
+**State: partly verified live.** `tools/test_openshift_operator_credential_install.py`
 covers the bootstrap, renewal, revocation, the one-time login and the
-configuration against a fake API server. Nothing on this page has run
-against a live cluster yet.
+configuration against a fake API server. On 2026-12-15 the credential ran on
+a live OpenShift 4 beta cluster:
+
+| Path | Live result |
+| --- | --- |
+| `credentials bootstrap` from a still-valid administrator kubeconfig | verified: the operator identity and its private kubeconfig were created |
+| `credentials status` | verified: it reported the credential valid and that the API server accepts the token |
+| `up` as the operator identity (an upgrade of an existing installation) | verified: it ran to completion with the operator kubeconfig |
+| Renewal of the token before it expires, and the renewal timer | not yet run live |
+| `credentials revoke` | not yet run live |
+| `--admin-user USER --password-stdin` (the OAuth password login) | not yet run live |
+
+Treat the paths marked "not yet run live" as unit-tested only.
 
 ## Requirements
 

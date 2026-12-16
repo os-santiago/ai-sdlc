@@ -17,7 +17,8 @@ import openshift_up as up
 
 EXAMPLE = install.ROOT / 'examples/openshift-beta.json'
 UID = 'kube-system-uid-1'
-ALIASES = {'runtimeclass': 'runtimeclasses.node.k8s.io', 'namespace': 'namespaces', 'route': 'routes.route.openshift.io'}
+ALIASES = {'runtimeclass': 'runtimeclasses.node.k8s.io', 'namespace': 'namespaces', 'route': 'routes.route.openshift.io',
+           'pod': 'pods'}
 KIND_RESOURCE = {'Subscription': up.SUBSCRIPTION, 'Namespace': 'namespaces', 'OperatorGroup': up.OPERATOR_GROUP,
                  'KataConfig': up.KATA_CONFIG, 'RuntimeClass': 'runtimeclasses.node.k8s.io',
                  'ValidatingAdmissionPolicy': 'validatingadmissionpolicies.admissionregistration.k8s.io',
@@ -25,7 +26,8 @@ KIND_RESOURCE = {'Subscription': up.SUBSCRIPTION, 'Namespace': 'namespaces', 'Op
                  'Group': up.GROUP, 'Node': 'nodes',
                  'ServiceAccount': 'serviceaccounts', 'ClusterRole': 'clusterroles.rbac.authorization.k8s.io',
                  'ClusterRoleBinding': 'clusterrolebindings.rbac.authorization.k8s.io',
-                 'Role': 'roles.rbac.authorization.k8s.io', 'RoleBinding': 'rolebindings.rbac.authorization.k8s.io'}
+                 'Role': 'roles.rbac.authorization.k8s.io', 'RoleBinding': 'rolebindings.rbac.authorization.k8s.io',
+                 'Pod': 'pods'}
 # What the fake TokenRequest API returns: never printed, logged or in an argv.
 FAKE_TOKEN = 'eyJhbGciOiJSUzI1NiJ9.installer-token-payload.signature_0123456789'
 FAKE_SERVER = 'https://api.beta.example:6443'
@@ -152,6 +154,10 @@ class FakeCluster:
         # whenever they exist).
         self.mcs, self.default_mcs, self.guard_effective = {}, 's0:c26,c10', None
         self.dry_runs = []
+        # The OAuth server metadata and what getent prints in the console
+        # OAuth check's resolver pod (#1315): split-horizon DNS by default.
+        self.oauth_discovery = {'token_endpoint': 'https://oauth-openshift.apps.example.net/oauth/token'}
+        self.resolver_output = '10.10.10.101    STREAM oauth-openshift.apps.example.net\n'
         if pipelines_ready:
             self.add({'kind': 'CustomResourceDefinition', 'metadata': {'name': 'pipelines.tekton.dev'}}, resource=CRD)
         self.now = 0.0
@@ -164,6 +170,9 @@ class FakeCluster:
             # The namespace security allocator annotates every namespace.
             item['metadata'].setdefault('annotations', {}).setdefault(
                 'openshift.io/sa.scc.mcs', self.mcs.get(item['metadata']['name'], self.default_mcs))
+            item['metadata']['annotations'].setdefault('openshift.io/sa.scc.uid-range', '1000700000/10000')
+        if item['kind'] == 'Pod':
+            item['status'] = {'phase': 'Succeeded'}
         self.objects[(resource, item['metadata'].get('namespace', ''), item['metadata']['name'])] = item
 
     def find(self, resource, name, namespace=''):
@@ -286,6 +295,16 @@ class FakeCluster:
             return completed('v1\nsecurity.openshift.io/v1\nroute.openshift.io/v1\n')
         if verb == 'get' and args[1:3] == ['namespace', 'kube-system']:
             return completed(self.uid)
+        if args[:3] == ['get', '--raw', '/.well-known/oauth-authorization-server']:
+            return completed(json.dumps(self.oauth_discovery))
+        if verb == 'get' and args[1:3] == ['serviceaccount', 'default']:
+            # Every namespace's default ServiceAccount, once the namespace exists.
+            namespace = args[args.index('-n') + 1]
+            return completed(json.dumps({'metadata': {'name': 'default', 'namespace': namespace}})
+                             if self.find('namespaces', namespace) else '')
+        if verb == 'logs':
+            assert self.find('pods', args[3], args[2]), args
+            return completed(self.resolver_output)
         if verb == 'get':
             assert 'secret' not in args[1] and 'secrets' not in args[1], 'never read a Secret'
             self.progress()
@@ -1715,6 +1734,78 @@ class RouteUpTests(Base):
         self.assertEqual(report['console']['routeNotAdmitted'], ['ai-sdlc-flow-console'])
         self.assertNotIn('--production-url', installer.calls[-1])
         self.assertEqual(report['production']['notAdmitted'], ['rest-villains'])
+
+
+class ConsoleOAuthReachTests(Base):
+    """#1315: with console.route, up resolves the OAuth host from inside the
+    cluster and warns when console.route.oauthCIDRs misses an address."""
+
+    def test_up_warns_when_the_in_cluster_address_is_outside_the_networks_and_changes_nothing(self):
+        fake, installer = registry_cluster(), Installer()
+        code, out = self.main(['up', '--config', str(self.write(console=CONSOLE))], fake, installer)
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        oauth = report['consoleOAuth']
+        self.assertEqual(oauth['warning'], up.console_oauth.UNCOVERED)
+        self.assertEqual(oauth['host'], 'oauth-openshift.apps.example.net')
+        self.assertEqual(oauth['resolvedInCluster'], ['10.10.10.101'])
+        self.assertIn('"10.10.10.101/32"', oauth['remedy'])
+        self.assertIn(up.console_oauth.warning_line(oauth), report['warnings'])
+        self.assertIn('WARNING: ' + up.console_oauth.UNCOVERED, self.stderr)
+        # The installer still runs with exactly the configured networks.
+        local = installer.calls[-1]
+        self.assertEqual([local[i + 1] for i, a in enumerate(local) if a == '--console-route-oauth-cidr'],
+                         ['203.0.113.10/32'])
+        # One resolver pod, in the network probe namespace the bootstrap tier
+        # prepared, as the administrator, before the installer; then deleted.
+        pods = [m for m in fake.mutations if m[1] == 'Pod']
+        self.assertEqual([m[0] for m in pods], ['create'])
+        self.assertTrue(pods[0][2].startswith(up.console_oauth.POD_PREFIX))
+        self.assertIn(('delete', 'pods', pods[0][2]), fake.mutations)
+        self.assertIsNone(fake.find('pods', pods[0][2], 'ai-sdlc-netcheck'))
+        logs = [call for call in fake.calls if call[7:8] == ['logs']]
+        self.assertEqual([call[8:11] for call in logs], [['-n', 'ai-sdlc-netcheck', pods[0][2]]])
+        # As the administrator (the configured kubeconfig), not the installer session.
+        self.assertEqual(logs[0][2], fake.calls[0][2])
+        self.assertLess(fake.calls.index(logs[0]), fake.calls.index(next(c for c in fake.calls if 'ai-sdlc-installer-' in c[2]
+                                                                         or up.installer_identity.SESSION_PREFIX in c[2])))
+
+    def test_a_covering_network_passes_and_no_route_means_no_check(self):
+        fake = registry_cluster()
+        console = {'route': dict(CONSOLE['route'], oauthCIDRs=['203.0.113.10/32', '10.10.10.0/24'])}
+        code, out = self.main(['up', '--config', str(self.write(console=console))], fake, Installer())
+        report = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertNotIn('warning', report['consoleOAuth'])
+        self.assertTrue(report['consoleOAuth']['checked'])
+        self.assertFalse(any(up.console_oauth.UNCOVERED in w for w in report.get('warnings', [])))
+        fake = registry_cluster()
+        code, out = self.main(['up', '--config', str(self.write())], fake, Installer())
+        self.assertNotIn('consoleOAuth', json.loads(out))
+        self.assertFalse(any(m[1] == 'Pod' for m in fake.mutations))
+        self.assertFalse(any(c[7:9] == ['get', '--raw'] for c in fake.calls))
+
+    def test_a_failed_check_is_a_warning_never_a_failed_up(self):
+        fake, installer = registry_cluster(), Installer()
+        fake.oauth_discovery = {'issuer': 'https://oauth-openshift.apps.example.net'}
+        code, out = self.main(['up', '--config', str(self.write(console=CONSOLE))], fake, installer)
+        self.assertEqual(code, 0)
+        self.assertEqual([c[0] for c in installer.calls], ['plan', 'local'])
+        report = json.loads(out)
+        self.assertEqual(report['consoleOAuth']['warning'], up.console_oauth.UNCHECKED)
+        self.assertIn('getent ahostsv4', report['consoleOAuth']['remedy'])
+
+    def test_plan_names_the_check(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write(console=CONSOLE)), '--plan'], runner=None, installer=None)
+        steps = {step['step']: step for step in json.loads(out.getvalue())['steps']}
+        self.assertIn('ai-sdlc-netcheck', steps['console-oauth-reach']['check'])
+        self.assertEqual(steps['console-oauth-reach']['identity'], 'admin')
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(self.write()), '--plan'], runner=None, installer=None)
+        self.assertNotIn('console-oauth-reach', [step['step'] for step in json.loads(out.getvalue())['steps']])
 
 
 class LowItemTests(Base):
