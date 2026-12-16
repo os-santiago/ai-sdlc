@@ -132,10 +132,10 @@ scan was incomplete), and handles what it finds:
 
 | Found | Proposal | Note |
 |---|---|---|
-| An integration test (Failsafe's names: `IT*`, `*IT`, `*ITCase`) that starts its own container (`org.testcontainers`, `@Testcontainers`, `GenericContainer`, `DockerComposeContainer`, `DockerClientFactory`), that no other test names, and whose name is unique in the module (at most 8 such tests) | The module runs `verify -Dit.test=IT*,*IT,*ITCase,!<Name>... -Dfailsafe.failIfNoSpecifiedTests=false`: every other integration test still runs | `WARNING: <module> excludes the integration tests ...` |
-| More such tests, container test code that only integration tests use (a base class, a Quarkus test resource), `@QuarkusIntegrationTest` with `quarkus.container-image.build=true` and a container-image extension (the test runs the image with Docker), or a Failsafe configuration that names Docker or Testcontainers | The module runs `verify -DskipITs`: none of its integration tests runs | `WARNING: <module> runs with -DskipITs ...` |
-| A unit test, or test code a unit test uses, that starts a container, or a Docker build plugin (`docker-maven-plugin`, `dockerfile-maven-plugin`, `docker-compose-maven-plugin`) with goals bound to the build | A placeholder: the command does not build the module; it prints `AI-SDLC-REVIEW-DOCKER: <module> needs Docker; edit verification.command` and fails, so every run fails until you edit it | `WARNING: <module> needs Docker ...`, naming what was found |
-| A container test that skips itself without Docker (`@Testcontainers(disabledWithoutDocker = true)`, `isDockerAvailable()`, `@EnabledIfDockerAvailable`) | No change: verification skips it, CI runs it | `... skip themselves without Docker ...` |
+| An integration test (Failsafe's names: `IT*`, `*IT`, `*ITCase`, and not also a Surefire name) that starts its own container (`org.testcontainers`, `@Testcontainers`, `GenericContainer`, `DockerComposeContainer`, `DockerClientFactory`), that no other test names, and whose name is unique in the module (at most 8 such tests), when the POM configures no Failsafe `includes`, `excludes` or `test` | The module runs `verify -Dit.test=IT*,*IT,*ITCase,!<Name>... -Dfailsafe.failIfNoSpecifiedTests=false`: every other integration test still runs | `WARNING: <module> excludes the integration tests ...` |
+| More such tests, container test code that only integration tests use (an abstract base class, a Quarkus test resource), an integration test in a module whose POM configures Failsafe's selection (`-Dit.test` would replace it), `@QuarkusIntegrationTest` with `quarkus.container-image.build=true` and a container-image extension (the test runs the image with Docker), or a Failsafe configuration that names Docker or Testcontainers | The module runs `verify -DskipITs`: none of its integration tests runs | `WARNING: <module> runs with -DskipITs ...` |
+| A concrete class Surefire runs (default names `Test*`, `*Test`, `*Tests`, `*TestCase`, even when an integration test extends it or the name also matches Failsafe's, as `ITEMRepositoryTest`; any concrete class when the POM configures Surefire's `includes`, `excludes` or `test`), test code such a class or a class outside both defaults uses, that starts a container, or a Docker build plugin (`docker-maven-plugin`, `dockerfile-maven-plugin`, `docker-compose-maven-plugin`) with goals bound to the build | A placeholder: the command does not build the module; it prints `AI-SDLC-REVIEW-DOCKER: <module> needs Docker; edit verification.command` and fails, so every run fails until you edit it | `WARNING: <module> needs Docker ...`, naming what was found |
+| A container test class that skips itself without Docker (`@Testcontainers(disabledWithoutDocker = true)`, `isDockerAvailable()`, `@EnabledIfDockerAvailable`, in the test class itself; a helper with such a check is not a gate for the tests that use it) | No change: verification skips it, CI runs it | `... skip themselves without Docker ...` |
 | A Testcontainers dependency and no test that starts a container | No change | `WARNING: <module> depends on ...`: check with a local run |
 
 Every change is named in the notes: none is silent. Two details matter if
@@ -161,6 +161,15 @@ Docker, and accept them as a known gap. A candidate that breaks only an
 excluded test passes verification and then fails CI. The scan reads files
 only; it does not resolve a test library that starts containers itself, so
 run the command locally (step 4) before installing.
+
+The scan matches text and names, so it errs towards changing the command
+(fail-closed), never towards a silent pass: a marker in a comment or a
+string counts as a container, a class name in a comment counts as a use, and
+a class is named after its file (a Kotlin file whose class has another name,
+or with several classes, is read as one class with the file's name). The
+review notes name what was found; undo a change the notes show is wrong.
+Each file is tokenized once, so the scan stays linear: about 1.3 s for 2,000
+files and 16 MiB.
 
 ## 4. Check it locally before installing
 

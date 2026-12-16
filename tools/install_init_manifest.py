@@ -1101,8 +1101,15 @@ _DOCKER_SOURCE = re.compile(r'\borg\.testcontainers\b|@Testcontainers\b|\bGeneri
 # A test that skips itself without Docker: it is a gap, not a failure.
 _DOCKER_GATED = re.compile(r'disabledWithoutDocker\s*=\s*true|\bisDockerAvailable\s*\(|'
                            r'@EnabledIfDockerAvailable\b|@DisabledIfDockerUnavailable\b')
-# Failsafe's default includes: the integration tests `mvn verify` runs.
+# Failsafe's and Surefire's default includes: the classes each plugin of a
+# `mvn verify` runs when the POM selects nothing else. A name can match both
+# (ITEMRepositoryTest): Surefire then runs it in the test phase.
 _FAILSAFE_NAME = re.compile(r'(IT[A-Za-z0-9_]*|[A-Za-z0-9_]*IT|[A-Za-z0-9_]*ITCase)\Z')
+_SUREFIRE_NAME = re.compile(r'(Test[A-Za-z0-9_]*|[A-Za-z0-9_]*Test|[A-Za-z0-9_]*Tests|[A-Za-z0-9_]*TestCase)\Z')
+_IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# Plugin configuration that replaces the default includes: -Dit.test would
+# override Failsafe's, and Surefire's may run any class.
+_SELECTION_TAGS = {'includes', 'excludes', 'includesFile', 'excludesFile', 'test'}
 _CLASS_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,127}\Z')
 # Build plugins that run Docker when one of their goals is bound to the build.
 _DOCKER_PLUGINS = {('io.fabric8', 'docker-maven-plugin'), ('com.spotify', 'docker-maven-plugin'),
@@ -1122,6 +1129,21 @@ def _children(element, name):
 def _text(element, name):
     child = element.find(name) if element is not None else None
     return (child.text or '').strip() if child is not None else ''
+
+
+def _selects_tests(poms, artifact):
+    """Whether any POM configures which classes the plugin artifact runs
+    (includes, excludes, their files or test), in its build plugins or
+    plugin management, executions included."""
+    for pom in poms:
+        build = pom.find('build') if pom is not None else None
+        plugins = _children(build, 'plugins') + _children(build.find('pluginManagement') if build is not None else None,
+                                                          'plugins')
+        for plugin in plugins:
+            if _text(plugin, 'artifactId') == artifact and \
+                    any(e.tag in _SELECTION_TAGS for e in plugin.iter() if isinstance(e.tag, str)):
+                return True
+    return False
 
 
 def _pom_parts(pom):
@@ -1208,8 +1230,17 @@ def _docker_evidence(root, module, sources):
         if coordinates[1] == 'maven-failsafe-plugin' and \
                 re.search(r'docker|testcontainers', ElementTree.tostring(plugin, encoding='unicode'), re.I):
             evidence['phase'].append('the Failsafe plugin configuration names Docker or Testcontainers')
+    poms = [pom] + ([parent] if _inherits_from(pom, parent) else [])
+    surefire_selects = _selects_tests(poms, 'maven-surefire-plugin')
+    failsafe_selects = _selects_tests(poms, 'maven-failsafe-plugin')
     names = {path: _stem(path) for path in sources}
     stems = list(names.values())
+    # Each file is tokenized once; a class's referrers are the other files
+    # with its name as an identifier, so the scan is linear in the sources.
+    users = {}
+    for path, text in sources.items():
+        for token in set(_IDENTIFIER.findall(text)):
+            users.setdefault(token, []).append(path)
     pom_text = ElementTree.tostring(pom, encoding='unicode') if pom is not None else ''
     properties = _properties(_read(root / _prefix(module) / 'src' / 'main' / 'resources' / 'application.properties'))
     image_build = properties.get('quarkus.container-image.build', '').lower() == 'true' or \
@@ -1220,25 +1251,39 @@ def _docker_evidence(root, module, sources):
         if launched:
             evidence['phase'].append('@QuarkusIntegrationTest runs the container image the build makes '
                                      '(quarkus.container-image.build=true): %s' % ', '.join(launched[:4]))
+
+    def surefire_runs(path):
+        # A concrete class that Surefire's selection may pick: a default
+        # Surefire name, or any class when the POM selects Surefire's tests.
+        return not _ABSTRACT.search(sources[path]) and (surefire_selects or bool(_SUREFIRE_NAME.fullmatch(names[path])))
+
     for path, text in sources.items():
         if not _DOCKER_SOURCE.search(text):
             continue
         name = names[path]
-        if _DOCKER_GATED.search(text):
+        # Only a test class that gates itself is skipped without Docker; a
+        # helper with a gate still starts containers for the tests using it.
+        if _DOCKER_GATED.search(text) and _TEST_ANNOTATION.search(text):
             evidence['gated'].append(name)
             continue
-        word = re.compile(r'\b%s\b' % re.escape(name))
-        referrers = sorted({names[p] for p, t in sources.items() if p != path and word.search(t)})
+        referrers = sorted({names[p] for p in users.get(name, []) if p != path})
+        referring = [p for p in users.get(name, []) if p != path]
         integration = _FAILSAFE_NAME.fullmatch(name)
-        if integration and not referrers and stems.count(name) == 1 and _CLASS_NAME.fullmatch(name):
+        if surefire_runs(path) or any(surefire_runs(p) or not _FAILSAFE_NAME.fullmatch(names[p]) for p in referring):
+            evidence['unsafe'].append('%s starts containers %s' % (
+                name, 'and is used by %s' % ', '.join(referrers[:4]) if referrers and not surefire_runs(path)
+                else 'and runs as a unit test (Surefire)' + (', used by %s' % ', '.join(referrers[:4]) if referrers
+                                                             else '')))
+        elif integration and not referrers and stems.count(name) == 1 and _CLASS_NAME.fullmatch(name) \
+                and not failsafe_selects:
             evidence['excludable'].append(name)
-        elif (integration or referrers) and all(_FAILSAFE_NAME.fullmatch(r) for r in referrers):
+        elif integration or referrers:
             evidence['phase'].append('%s starts containers%s' % (
                 name, ' and only integration tests use it (%s)' % ', '.join(referrers[:4]) if referrers
-                else ' and has a namesake in the module'))
+                else ' and the POM configures Failsafe\'s includes or excludes, which -Dit.test would replace'
+                if failsafe_selects else ' and has a namesake in the module'))
         else:
-            evidence['unsafe'].append('%s starts containers %s' % (
-                name, 'and is used by %s' % ', '.join(referrers[:4]) if referrers else 'in a unit test (Surefire)'))
+            evidence['unsafe'].append('%s starts containers and Surefire or Failsafe may run it' % name)
     for key in ('excludable', 'gated'):
         evidence[key] = sorted(set(evidence[key]))
     if len(evidence['excludable']) > MAX_DOCKER_EXCLUSIONS:
@@ -1291,8 +1336,9 @@ def _docker_plan(root, modules):
             notes.append('WARNING: %s needs Docker, which the offline verifier does not have: %s. No test selection '
                          'avoids it, so verification.command does not build this module: it prints %s and fails '
                          'until you edit it. Choose one: give those tests a reviewed verification.services entry and '
-                         'configure them to use it; exclude them with -Dtest=!Name (unit tests) or -Dit.test=!Name '
-                         '(integration tests); skip a Docker build plugin with its own switch; or leave the module '
+                         'configure them to use it; exclude them with -Dtest=!Name (unit tests) or '
+                         '-Dit.test=IT*,*IT,*ITCase,!Name (integration tests: an -Dit.test with only exclusions runs '
+                         'every class); skip a Docker build plugin with its own switch; or leave the module '
                          'out (--module). CI still runs what you exclude.'
                          % (shown, '; '.join(_visible(r) for r in evidence['unsafe'][:4]), DOCKER_PLACEHOLDER))
         elif evidence['phase']:
@@ -1300,7 +1346,7 @@ def _docker_plan(root, modules):
             notes.append('WARNING: %s runs with -DskipITs, so verification runs none of its integration tests and CI '
                          'runs them all: %s, and the offline verifier has no Docker. A candidate that breaks only an '
                          'integration test then passes verification and fails CI. Exclude only the tests that need '
-                         'Docker (-Dit.test=!Name), or give them a reviewed verification.services entry, if you can.'
+                         'Docker (-Dit.test=IT*,*IT,*ITCase,!Name, if the POM selects no Failsafe includes), or give them a reviewed verification.services entry, if you can.'
                          % (shown, '; '.join(_visible(r) for r in evidence['phase'][:4])))
         elif evidence['excludable']:
             plan[module] = ('exclude', evidence['excludable'])
