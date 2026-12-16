@@ -335,6 +335,24 @@
       "generationStarted": true,
       "class": "merge-refused",
       "phase": "late"
+    },
+    {
+      "category": "verification-refused",
+      "station": "verification",
+      "cause": "no-failing-test",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "verification-refused",
+      "phase": "late"
+    },
+    {
+      "category": "repair-refused",
+      "station": "repair",
+      "cause": "terminal-rejection",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "repair-stopped",
+      "phase": "late"
     }
   ]
 }

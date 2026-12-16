@@ -610,7 +610,9 @@ The candidate is now named `already-satisfied`, instead of
    baseline's) and passes on the candidate, and every such new test also
    passes on the base code: it is in the cross report with status pass. A
    new test skipped or missing there proves nothing, so the refusal stays
-   `no-failing-test`.
+   `no-failing-test`;
+5. no test was weakened (since `decide/v12`, issue #1337; see
+   [weakened tests are no evidence](#weakened-tests-are-no-evidence-decidev12-issue-1337)).
 
 Condition 4 is not a safeguard. For a test-only candidate,
 `BuildTrees` makes the cross tree identical to the candidate tree (the base
@@ -683,7 +685,7 @@ exactly one `ANSWER: YES` or `ANSWER: NO` line:
 | Answer | Outcome | Stop |
 | --- | --- | --- |
 | `ANSWER: YES` | `confirmed` | `already-satisfied`, as before |
-| `ANSWER: NO` | `disagreed` | the repairable `no-failing-test` refusal, exactly as `Decide` names it for a candidate with a non-test change: its failure record (the canonical empty summary) and refusal fact, so verification repair asks once for a test that fails on the base code |
+| `ANSWER: NO` | `disagreed` | the `no-failing-test` refusal, with no failure record and no refusal fact, so it is never repaired (since issue #1337; before, it was the repairable missing-tests refusal) |
 | anything else, or no answer | `uncertain` | `already-satisfied`, as before |
 
 `uncertain` covers a missing reviewer configuration, an unavailable gateway,
@@ -695,12 +697,30 @@ under the live claim and current authority; a claim that cannot be renewed
 stops the verification as uncertain (`already-satisfied-review-renew`).
 
 The reviewer is untrusted model output used only to disagree. Its answer
-selects between two refusals; it can never make a candidate pass, never adds
-a failure record to any other refusal, and its text is never logged, stored
-or passed on: the repair's feedback is the fixed missing-tests text. Issue
-and test text inside the question are delimited untrusted blocks. A prompt
-injection in a test file can at most make the reviewer say YES (the status
-quo before this gate) or NO (one repair, the status quo before `decide/v7`).
+selects between two refusals, neither of them repaired; it can never make a
+candidate pass, never adds a failure record to any refusal, and its text is
+never logged, stored or passed on. Issue and test text inside the question
+are delimited untrusted blocks. A prompt injection in a test file can at
+most make the reviewer say YES (the status quo before this gate) or NO (an
+unresolved `no-failing-test` stop instead of a resolved `already-satisfied`
+one).
+
+**No repair after a disagreement (issue #1337).** Until issue #1337 a
+disagreement was the repairable `no-failing-test` refusal. In
+quarkus-super-heroes #94 (2026-12-16) the issue asked for a limit the base
+already enforced after #88. The candidate changed only a test file, its
+tests passed on the base code, verification repair asked for a test that
+fails there, and the repaired candidate had the same shape: two full
+generation and verification attempts (about 30 minutes) and a
+`repair-stopped` / `terminal-rejection` stop. A repair cannot add behaviour
+the base already has, and when the reviewer is right that the tests miss
+the criteria, the work needs a rewritten issue or an operator, not a second
+generation from fixed feedback. So the disagreement now records the
+`no-failing-test` decision without a failure record: the flow stops at
+verification, unresolved (the [delivery funnel](../operations/flow-console.md#delivery-funnel)
+class `verification-refused`, never `already-satisfied`), and the operator
+log keeps `review=disagreed`. A `no-failing-test` refusal decided by
+`Decide` itself, for example one with a non-test change, keeps its repair.
 The question is asked at most once per verification: a verification claim
 is never reclaimed.
 
@@ -722,8 +742,9 @@ the counter against the installed model.
 `no-failing-test` refuse the candidate, so it is never delivered. A
 generator that writes only passing tests, to escape a repair or because it
 did not find the work, costs at most the one repair the issue would
-otherwise have had, and the safe stop is named in the operator log and the
-flow console. The real cost of a wrong name is that a missing behaviour is
+otherwise have had (since issue #1337 a disputed one is not repaired
+either, and stops unresolved), and the safe stop is named in the operator
+log and the flow console. The real cost of a wrong name is that a missing behaviour is
 stopped as already satisfied instead of being repaired once. The
 operator's confirmation catches that, and the work can be requested again.
 
@@ -739,6 +760,54 @@ it still records the refusal, but not its stop record, and the flow console
 then shows no decision for it. The verifier, migrator and flow console images
 must come from the same revision. No chart value or installer option
 changes.
+
+### Weakened tests are no evidence (`decide/v12`, issue #1337)
+
+`already-satisfied` reads a test-only candidate whose new tests pass on the
+base code as evidence that the behaviour exists. A test-only candidate can
+also make the suite pass on the base code by weakening it: deleting a test
+method that fails there, disabling it, or rewriting an assertion in place
+(the test keeps its identity and its pass). Since `decide/v12` such a
+candidate is never `already-satisfied`; it keeps the `no-failing-test`
+refusal and its repair, exactly as before `decide/v7`. Condition 5 of the
+rule holds only when all of these hold:
+
+- every test of the baseline report is in the candidate's report: a test
+  the candidate removed is gone whatever its baseline status (removing a
+  passing one already is a `regression`);
+- no test that ran on the baseline (pass or fail) is skipped on the
+  candidate: a disabled failing test is no evidence (disabling a passing one
+  already is a `regression`). A test skipped on both stays neutral;
+- no test file the candidate modifies lost a non-blank line of its base
+  content (`Change.RemovesLines`, set by `BuildTrees` from the base file and
+  the candidate file). The check counts lines, ignoring trailing whitespace,
+  line endings, blank lines and moves, and reads no language. A rewritten
+  assertion, a renamed import or a deleted check all count, so it errs
+  towards refusing the name, never towards granting it. An added file never
+  removes a line.
+
+A candidate that only adds lines to an existing test file, for example new
+test methods next to the ones an earlier change added
+(quarkus-super-heroes #94 after #88), still qualifies: the new methods are
+new test identities that pass on the base code, and nothing it had was
+taken away.
+
+The rule is fail-closed: it only removes the `already-satisfied` name, so it
+can turn an `already-satisfied` stop into the repairable `no-failing-test`,
+never the reverse, and it never makes a candidate pass. It involves no
+model: a comparison of test identities and statuses and a line count over
+the delta.
+
+What it cannot see: a test whose body was weakened by adding lines only (an
+early return before the assertions) keeps its identity and its pass. The
+reviewer confirmation reads the candidate's test files and is asked whether
+they would pass whatever the code does; the operator's confirmation stays
+the final safeguard.
+
+**Upgrade.** Commands signed under `decide/v11` no longer verify, so drain
+the inner loop (no verification queued or claimed) before upgrading. No
+schema, chart value, installer option or image contract changes beyond the
+verifier's revision.
 
 ### Rules `decide/v8` (issue #1092)
 

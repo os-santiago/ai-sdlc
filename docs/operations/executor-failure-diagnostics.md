@@ -1345,7 +1345,8 @@ passed), and the stop is not repaired. With verification repair enabled the
 independent reviewer was asked to confirm it first (issue #1102), and the
 line ends with its outcome: `already-satisfied review=confirmed` or
 `review=uncertain` keep the stop, while a disagreement is logged as
-`refused-no-failing-test review=disagreed` and repaired once. See the
+`refused-no-failing-test review=disagreed` and, since issue #1337, not
+repaired: the flow stops unresolved for the operator. See the
 [already-satisfied rule](../architecture/generic-inner-loop.md#already-satisfied-rule-decidev7-issue-1100).
 
 ### The runner's own failure

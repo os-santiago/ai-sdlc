@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -18,11 +17,13 @@ func alreadySatisfiedForTest() DecisionError {
 }
 
 // Issue #1102: the reviewer's answer is used only to disagree. A
-// disagreement turns the already-satisfied stop into the repairable
-// "no-failing-test" refusal with the canonical empty summary (exactly what
-// Decide's own no-failing-test carries); a confirmation, an uncertain
-// answer or any other value keeps the already-satisfied stop. Nothing makes
-// the candidate pass.
+// disagreement turns the already-satisfied stop into the "no-failing-test"
+// refusal; a confirmation, an uncertain answer or any other value keeps the
+// already-satisfied stop. Nothing makes the candidate pass. Since issue
+// #1337 the disagreement carries no failure record, so it is never repaired:
+// the candidate changed only tests that pass on the base code, and a repair
+// asked for a failing test cannot add a behaviour the base already has
+// (quarkus-super-heroes #94 spent a second full attempt on it).
 func TestReviewerOnlyDisagreesWithAnAlreadySatisfiedStop(t *testing.T) {
 	ok := func() error { return nil }
 	deadline := time.Now().Add(time.Minute)
@@ -48,16 +49,16 @@ func TestReviewerOnlyDisagreesWithAnAlreadySatisfiedStop(t *testing.T) {
 	e := reviewAlreadySatisfied(context.Background(), func(context.Context, AlreadySatisfiedQuestion) string { return ReviewDisagreed }, AlreadySatisfiedQuestion{}, alreadySatisfiedForTest(), deadline, ok, ok)
 	var refused DecisionError
 	if !errors.As(e, &refused) || refused.Reason != "no-failing-test" || refused.AlreadySatisfied() || refused.Review != ReviewDisagreed ||
-		refused.Failure == nil || !failuresummary.IsEmpty(*refused.Failure) || refused.CandidateResultSHA256 != strings.Repeat("c", 64) || len(refused.Diagnostics) != 0 {
+		refused.Failure != nil || len(refused.Diagnostics) != 0 {
 		t.Fatalf("disagreement: %#v", e)
 	}
-	// Repairable exactly as a decided no-failing-test: a failure record only
-	// with verification repair, and its decision recorded with the stop.
-	if _, recorded := failureToRecord(true, true, "comparison-failed", refused, "verification-"+strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("d", 64)); !recorded {
-		t.Fatal("a disagreement did not record the missing-tests failure record")
-	}
-	if _, recorded := failureToRecord(true, false, "comparison-failed", refused, "verification-"+strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("d", 64)); recorded {
-		t.Fatal("a disagreement recorded a failure record without verification repair")
+	// Never repairable: no failure record, so no refusal fact, with or
+	// without verification repair; its decision is still recorded with the
+	// stop, so the flow console names a verification refusal (unresolved).
+	for _, repairable := range []bool{true, false} {
+		if _, recorded := failureToRecord(true, repairable, "comparison-failed", refused, "verification-"+strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("d", 64)); recorded {
+			t.Fatal("a disagreement recorded a failure record, repairable:", repairable)
+		}
 	}
 	if stopDecision("comparison-failed", refused) != "no-failing-test" || DiagnosticStage(e) != "refused-no-failing-test" || StopDetail(e) != "review=disagreed" {
 		t.Fatal(stopDecision("comparison-failed", refused), DiagnosticStage(e), StopDetail(e))

@@ -2,6 +2,7 @@ package repositorytests
 
 import (
 	"sort"
+	"strings"
 
 	delta "github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -49,6 +50,11 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 				change.DependencyVersions, change.VersionOnly = nil, false
 			}
 		}
+		if c.Before != nil && c.After != nil && v.MatchesTest(c.Path) && !change.VersionOnly {
+			if base, ok := files[c.Path]; ok {
+				change.RemovesLines = removesLines(base.Data, c.After.Data)
+			}
+		}
 		changes = append(changes, change)
 		// A version update is not a test file (Decide), so the cross tree
 		// keeps the base POM even when testGlobs match it.
@@ -67,6 +73,33 @@ func BuildTrees(source workspacebundle.Bundle, d delta.Delta, v project.Verifica
 		return Trees{}, ErrWorkload
 	}
 	return Trees{Baseline: source, Cross: cross, Candidate: result, Changes: changes}, nil
+}
+
+// removesLines reports whether after lacks a non-blank line of before,
+// counting repeated lines: a line edited in place, or removed, is missing
+// from after; a line only moved, or one whose trailing whitespace or line
+// ending changed, is not. It reads no language, so it errs towards true (a
+// renamed import or a rewritten assertion both count), which only keeps the
+// already-satisfied rule from applying (Change.RemovesLines).
+func removesLines(before, after []byte) bool {
+	counts := map[string]int{}
+	for _, line := range strings.Split(string(before), "\n") {
+		if line = strings.TrimRight(line, " \t\r"); strings.TrimSpace(line) != "" {
+			counts[line]++
+		}
+	}
+	for _, line := range strings.Split(string(after), "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		if counts[line] > 0 {
+			counts[line]--
+		}
+	}
+	for _, n := range counts {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // candidateFiles is a tree's files in the form the project package reads.

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/normalizedevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
@@ -21,7 +20,8 @@ const (
 	// stays already-satisfied.
 	ReviewConfirmed = "confirmed"
 	// ReviewDisagreed: the reviewer answered that they do not. The stop
-	// becomes the repairable "no-failing-test" refusal.
+	// becomes the "no-failing-test" refusal, without a failure record, so it
+	// is not repaired (issue #1337) and is not counted as resolved.
 	ReviewDisagreed = "disagreed"
 	// ReviewUncertain: no usable answer (no reviewer configuration, an
 	// unavailable gateway, a failed or bounded-out call, an answer that is
@@ -56,9 +56,10 @@ type TestFile struct {
 // ReviewUncertain; any other value counts as ReviewUncertain. It is bounded
 // by ctx. The reviewer is untrusted model output: its answer is used only to
 // disagree. A disagreement turns an already-satisfied stop into the
-// repairable "no-failing-test" refusal; nothing a reviewer answers can make
-// a candidate pass, add a failure record to any other refusal, or reach the
-// generator (the repair's feedback is the fixed missing-tests text).
+// "no-failing-test" refusal without a failure record (issue #1337), so the
+// flow stops unresolved instead of being named already satisfied; nothing a
+// reviewer answers can make a candidate pass, add a failure record to any
+// refusal, start a repair, or reach the generator.
 // reviewflow.AlreadySatisfiedReviewer implements it.
 type AlreadySatisfiedConfirmer func(ctx context.Context, q AlreadySatisfiedQuestion) string
 
@@ -87,9 +88,15 @@ func alreadySatisfiedQuestion(repository string, issue int, title, body string, 
 // reviewAlreadySatisfied asks confirm about an already-satisfied refusal
 // while renewing the verification claim, and returns the stop to record:
 // the same refusal with its review outcome, or, only when the reviewer
-// disagrees, the repairable "no-failing-test" refusal (with the canonical
-// empty summary, exactly as Decide's own "no-failing-test" carries it) with
-// ReviewDisagreed. renew keeps the claim (it renews only when the claim is
+// disagrees, the "no-failing-test" refusal with ReviewDisagreed and no
+// failure record. Before issue #1337 the disagreement carried the canonical
+// empty summary and so the missing-tests repair, but the candidate changed
+// only tests that pass on the base code: a repair generation asked for a
+// test that fails there either finds none, when the behaviour exists
+// (quarkus-super-heroes #94: a second full attempt, then a terminal
+// rejection), or must rewrite the work the reviewer doubted. The stop is
+// therefore not repaired, whatever the installation enables, and the flow
+// console names it a verification refusal, never already satisfied. renew keeps the claim (it renews only when the claim is
 // close to its end) and fence checks the current authority and claim; a
 // failure of either is a controller stop, so nothing is recorded as a
 // refusal under a lost claim. deadline bounds the question.
@@ -144,8 +151,7 @@ func reviewAlreadySatisfied(ctx context.Context, confirm AlreadySatisfiedConfirm
 		refused.Review = outcome
 		return refused
 	}
-	empty := failuresummary.Empty()
-	return DecisionError{Reason: "no-failing-test", Failure: &empty, CandidateResultSHA256: refused.CandidateResultSHA256, Review: ReviewDisagreed}
+	return DecisionError{Reason: "no-failing-test", CandidateResultSHA256: refused.CandidateResultSHA256, Review: ReviewDisagreed}
 }
 
 // alreadySatisfiedRefusal reports whether err is an already-satisfied

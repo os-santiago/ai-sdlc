@@ -198,9 +198,9 @@ correct candidate pay for one repair round, which the same rules bound.
 files, whose new tests pass on the base code and on the candidate, is refused
 `already-satisfied` instead of `no-failing-test`
 ([already-satisfied rule](#already-satisfied-by-the-base)). It is not a
-missing-tests refusal and is never repaired, unless the independent reviewer
-disagrees with it: it then becomes this repairable `no-failing-test`
-(issue #1102).
+missing-tests refusal and is never repaired. When the independent reviewer
+disagrees with it (issue #1102) it becomes `no-failing-test`, but without a
+failure record, so it is not repaired either (issue #1337).
 
 **Dependency maintenance.** With the installation's
 [dependency maintenance rule](../architecture/generic-inner-loop.md#dependency-maintenance)
@@ -1083,6 +1083,10 @@ with every such test also passing on the base code. The stop:
   verification outcomes on the issue.
 
 A candidate with any non-test change keeps the repairable `no-failing-test`.
+So does, since `decide/v12` (issue #1337), a test-only candidate that
+weakened a test: it removed or disabled a test of the baseline report, or
+removed a line from a test file it modifies
+([weakened tests are no evidence](../architecture/generic-inner-loop.md#weakened-tests-are-no-evidence-decidev12-issue-1337)).
 
 The decision is evidence, not proof. For a test-only candidate the cross
 tree is identical to the candidate tree, so the condition that the new tests
@@ -1101,9 +1105,14 @@ test files in one bounded call to the reviewer model
 
 - `ANSWER: YES` (`confirmed`) or no usable answer (`uncertain`) keeps the
   `already-satisfied` stop.
-- `ANSWER: NO` (`disagreed`) records the stop as the repairable
-  `no-failing-test` refusal instead, with its failure record and refusal
-  fact, so this section's repair runs once with its fixed feedback.
+- `ANSWER: NO` (`disagreed`) records the stop as the `no-failing-test`
+  refusal instead, with no failure record and no refusal fact, so no repair
+  runs (issue #1337). Before, it was repaired once with the fixed
+  missing-tests feedback; in quarkus-super-heroes #94 the repaired
+  candidate had the same test-only shape and the flow ended
+  `repair-stopped` / `terminal-rejection` after about 30 minutes. The flow
+  now stops at verification, unresolved, for an operator to confirm the
+  behaviour or rewrite the issue.
 
 The reviewer can only disagree: its answer never makes a candidate pass and
 its text goes nowhere. The log line carries the outcome
@@ -1206,13 +1215,13 @@ logs it with the generation's step trace, and the request's stop reason is
   preparation yields the same bytes.
 - **Already-satisfied reviewer** (issue #1102). The reviewer's answer is
   untrusted model output reduced to one of three outcomes, and only
-  `disagreed` changes anything: it selects the repairable `no-failing-test`
-  refusal over `already-satisfied`. Both refuse the candidate; the repair
-  that follows is re-verified and reviewed in full, and its feedback is the
-  fixed missing-tests text. The reviewer's text is never logged, stored or
-  passed to the generator. The question's issue and test text are delimited,
-  neutralized untrusted blocks; an injection can only move the outcome
-  between the two refusals.
+  `disagreed` changes anything: it selects the `no-failing-test` refusal
+  over `already-satisfied`. Both refuse the candidate and neither is
+  repaired (issue #1337); the only difference is whether the flow counts as
+  resolved. The reviewer's text is never logged, stored or passed to the
+  generator. The question's issue and test text are delimited, neutralized
+  untrusted blocks; an injection can only move the outcome between the two
+  refusals.
 - **Missing-tests feedback.** It is trusted, reviewed text in the executor,
   never data: the verifier, orchestrator and worker each refuse a
   missing-tests record or feedback row whose summary is not exactly empty.

@@ -209,8 +209,8 @@ func main() {
 		if verificationRepair {
 			// The independent reviewer confirms an already-satisfied
 			// decision before it is recorded (issue #1102); only its
-			// disagreement changes the stop, into the repairable
-			// no-failing-test refusal.
+			// disagreement changes the stop, into a no-failing-test
+			// refusal that is not repaired (issue #1337).
 			r.AlreadySatisfiedReview = reviewflow.AlreadySatisfiedReviewer{Load: loadReview}.Confirm
 		}
 		var reviewPoll queuePoll

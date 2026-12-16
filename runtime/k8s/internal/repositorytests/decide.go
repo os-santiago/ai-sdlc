@@ -60,8 +60,12 @@ const Recipe = "repository-tests/v1"
 // candidate report shows at least one passing case of, which the independent
 // review's level substitution rule lets stand in for a stronger level, and
 // Summary.ExecutedTestFilesUnmatched. It changes no outcome, only the
-// summary the proof binds.
-const RulesVersion = "decide/v11"
+// summary the proof binds; v12 narrows the already-satisfied rule (issue
+// #1337): a test-only candidate that deletes or disables a test of the
+// baseline report, or removes a line from a test file it modifies
+// (Change.RemovesLines), is never already satisfied, since a weakened test
+// is no evidence. It stays "no-failing-test", as before decide/v7.
+const RulesVersion = "decide/v12"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
@@ -397,6 +401,15 @@ type Change struct {
 	// change). Decide then does not count it as a harness change.
 	VersionOnly        bool
 	DependencyVersions []project.DependencyVersionChange
+	// RemovesLines is set by BuildTrees on a modified test file (neither
+	// added nor deleted, and no version update) whose candidate content
+	// lacks a non-blank line of its base content (removesLines): an
+	// assertion, a test or a whole check may be gone, which a per-test
+	// report cannot show when the test keeps its identity and still passes.
+	// Only the already-satisfied rule reads it (decide/v12, issue #1337): a
+	// possibly weakened test is never evidence that the base code already
+	// does what the issue asks.
+	RemovesLines bool
 }
 
 // Evidence is everything a decision depends on.
@@ -616,7 +629,14 @@ type Summary struct {
 //   - at least one test is new (in the candidate's report but not the
 //     baseline's) and passes on the candidate, and every such new passing
 //     test also passes on the base code: it is in the cross report with
-//     status pass (a test skipped or missing there proves nothing).
+//     status pass (a test skipped or missing there proves nothing);
+//   - no test was weakened (decide/v12, issue #1337): every test of the
+//     baseline report is in the candidate's report, none that ran on the
+//     baseline is skipped on the candidate, and no modified test file lost
+//     a non-blank line of its base content (Change.RemovesLines). A deleted,
+//     disabled or rewritten test can make the remaining tests pass on the
+//     base code without the behaviour existing, so such a candidate keeps
+//     the repairable "no-failing-test".
 //
 // For a test-only candidate BuildTrees makes the cross tree identical to the
 // candidate tree, so the last condition holds whenever the candidate run is
@@ -641,9 +661,10 @@ type Summary struct {
 // repaired once. With verification repair enabled, the verifier asks the
 // independent reviewer one fixed question about the new tests before it
 // stops (verificationflow.AlreadySatisfiedConfirmer, issue #1102); only a
-// reviewer that disagrees changes the outcome, back to the repairable
-// "no-failing-test". The operator's confirmation before the issue is closed
-// stays the final safeguard. The work can be asked for again.
+// reviewer that disagrees changes the outcome, to a "no-failing-test" that
+// is not repaired either (issue #1337) and is not counted as resolved. The
+// operator's confirmation before the issue is closed stays the final
+// safeguard. The work can be asked for again.
 //
 // The infrastructure kill rule (decide/v9, issue #1303) stops a
 // verification whose baseline, cross run or any candidate repetition the
@@ -797,8 +818,9 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	// other: a non-test change that is not an accepted version update,
 	// which the dependency maintenance rule refuses. nonTest: any change
 	// other than a changed test file, which the already-satisfied rule
-	// refuses.
-	other, nonTest := false, false
+	// refuses. weakened: a modified test file that lost a line of its base
+	// content, which the already-satisfied rule refuses too (decide/v12).
+	other, nonTest, weakened := false, false, false
 	for _, change := range e.Changes {
 		if project.CleanPath(change.Path) != nil || (change.Added && change.Deleted) {
 			return result(false, "invalid-delta")
@@ -824,6 +846,7 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 				deleted = true
 			} else {
 				tests[change.Path] = true
+				weakened = weakened || (change.RemovesLines && !change.Added)
 			}
 		}
 	}
@@ -941,7 +964,7 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 			if len(tests) == 0 {
 				return result(false, "no-test-change")
 			}
-			if !nonTest && alreadySatisfied(e) {
+			if !nonTest && !weakened && alreadySatisfied(e) {
 				return result(false, AlreadySatisfied)
 			}
 			return result(false, "no-failing-test")
@@ -1051,7 +1074,9 @@ func stoppedRepeating(v project.Verification, runs []Run) bool {
 
 // alreadySatisfied is the part of the already-satisfied rule the runs decide
 // (see Decide), for a report-backed decision that found no regression and no
-// test failing on the base code: every run passed, and at least one new test
+// test failing on the base code: every run passed, no test of the baseline
+// report is missing from the candidate's or newly skipped there (decide/v12:
+// a deleted or disabled test is never evidence), and at least one new test
 // passes on the candidate and every such test on the base code.
 func alreadySatisfied(e Evidence) bool {
 	if e.Baseline.ExitCode != 0 || e.Cross.ExitCode != 0 {
@@ -1060,6 +1085,14 @@ func alreadySatisfied(e Evidence) bool {
 	newPassing := 0
 	for _, run := range e.Candidate {
 		if run.ExitCode != 0 {
+			return false
+		}
+	}
+	for id, base := range e.Baseline.Tests {
+		// A passing baseline test that no longer passes is already a
+		// regression; this also catches a failing or skipped one the
+		// candidate removed, and a failing one it disabled.
+		if status, ok := e.Candidate[0].Tests[id]; !ok || (status == Skip && base != Skip) {
 			return false
 		}
 	}

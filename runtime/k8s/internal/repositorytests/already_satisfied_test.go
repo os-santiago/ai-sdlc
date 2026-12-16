@@ -3,6 +3,7 @@ package repositorytests
 import (
 	"testing"
 
+	delta "github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 )
 
@@ -91,5 +92,117 @@ func TestAVersionUpdateIsNeverAlreadySatisfied(t *testing.T) {
 	e.Changes = e.Changes[1:]
 	if d := Decide(v, e); d.Reason != AlreadySatisfied {
 		t.Fatal("test only", d.Reason)
+	}
+}
+
+// buildTestOnlyTrees builds the trees of a candidate that changes only
+// textutil/textutil_test.go, from before to after.
+func buildTestOnlyTrees(t *testing.T, v project.Verification, before, after string) Trees {
+	t.Helper()
+	base := bundle(map[string]string{"go.mod": "module x\n", "textutil/textutil.go": "code", "textutil/textutil_test.go": before})
+	result := bundle(map[string]string{"go.mod": "module x\n", "textutil/textutil.go": "code", "textutil/textutil_test.go": after})
+	d, err := delta.Build(base, result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trees, err := BuildTrees(base, d, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trees
+}
+
+// Issue #1337 (quarkus-super-heroes #94): the issue asked for a limit the
+// base already enforced after #88, whose test file existed. The candidate
+// only added test methods to that file, and they pass on the base code. That
+// shape is already satisfied: no repair can add a behaviour the base already
+// has. The file only gained lines, so BuildTrees marks nothing removed.
+func TestIssue94AddedTestsInAnExistingFileAreAlreadySatisfied(t *testing.T) {
+	v := testPod().Verification
+	v.Result.JUnitPath = "report.xml"
+	before := "package textutil\n\nfunc TestOtherNameTooLong(t *testing.T) {\n\tassertStatus(t, 256, 400)\n}\n"
+	after := before + "\nfunc TestOtherNameAtTheLimit(t *testing.T) {\n\tassertStatus(t, 255, 201)\n}\n\nfunc TestOtherNameAbsent(t *testing.T) {\n\tassertStatus(t, 0, 201)\n}\n"
+	trees := buildTestOnlyTrees(t, v, before, after)
+	if len(trees.Changes) != 1 || trees.Changes[0].Added || trees.Changes[0].RemovesLines {
+		t.Fatalf("changes %+v", trees.Changes)
+	}
+	existing := map[string]string{id("a"): Pass}
+	passing := Run{ExitCode: 0, Tests: map[string]string{id("a"): Pass, id("b"): Pass, id("c"): Pass}}
+	d := Decide(v, Evidence{Baseline: Run{ExitCode: 0, Tests: existing}, Cross: passing, Candidate: runs(v.Repeat, passing), Changes: trees.Changes})
+	if d.Passed || d.Reason != AlreadySatisfied || d.Summary.FailToPass != 0 {
+		t.Fatal("issue #94 shape", d)
+	}
+}
+
+// Weakened or deleted tests are never evidence (decide/v12, issue #1337): a
+// test-only candidate whose remaining tests pass on the base code only
+// because it rewrote, deleted or disabled a test keeps the repairable
+// "no-failing-test", exactly as a candidate with a non-test change.
+func TestAWeakenedTestIsNeverAlreadySatisfied(t *testing.T) {
+	v := testPod().Verification
+	v.Result.JUnitPath = "report.xml"
+	before := "package textutil\n\nfunc TestOtherNameTooLong(t *testing.T) {\n\tassertStatus(t, 256, 400)\n}\n"
+	// The assertion is rewritten in place (it no longer checks the limit)
+	// and a passing test is added: the base content lost a line.
+	after := "package textutil\n\nfunc TestOtherNameTooLong(t *testing.T) {\n\tassertStatus(t, 256, 201)\n}\n\nfunc TestOtherNameAtTheLimit(t *testing.T) {\n\tassertStatus(t, 255, 201)\n}\n"
+	trees := buildTestOnlyTrees(t, v, before, after)
+	if len(trees.Changes) != 1 || !trees.Changes[0].RemovesLines {
+		t.Fatalf("changes %+v", trees.Changes)
+	}
+	passing := Run{ExitCode: 0, Tests: map[string]string{id("a"): Pass, id("b"): Pass}}
+	base := Run{ExitCode: 0, Tests: map[string]string{id("a"): Pass}}
+	if d := Decide(v, Evidence{Baseline: base, Cross: passing, Candidate: runs(v.Repeat, passing), Changes: trees.Changes}); d.Reason != "no-failing-test" {
+		t.Fatal("rewritten assertion", d.Reason)
+	}
+	// An added file never removes a line, whatever the flag says.
+	added := []Change{{Path: "textutil/extra_test.go", Added: true, RemovesLines: true}}
+	if d := Decide(v, Evidence{Baseline: base, Cross: passing, Candidate: runs(v.Repeat, passing), Changes: added}); d.Reason != AlreadySatisfied {
+		t.Fatal("added file", d.Reason)
+	}
+
+	testOnly := []Change{{Path: "textutil/textutil_test.go"}}
+	for name, c := range map[string]struct {
+		baseline, candidate map[string]string
+		want                string
+	}{
+		// A test failing on the base code is removed and a passing one added.
+		"failing test deleted": {map[string]string{id("a"): Pass, id("x"): Fail}, map[string]string{id("a"): Pass, id("b"): Pass}, "no-failing-test"},
+		// A skipped test is removed (it might have been enabled to fail).
+		"skipped test deleted": {map[string]string{id("a"): Pass, id("x"): Skip}, map[string]string{id("a"): Pass, id("b"): Pass}, "no-failing-test"},
+		// A test failing on the base code is disabled.
+		"failing test disabled": {map[string]string{id("a"): Pass, id("x"): Fail}, map[string]string{id("a"): Pass, id("x"): Skip, id("b"): Pass}, "no-failing-test"},
+		// A passing test removed or disabled is a regression, as before.
+		"passing test deleted":  {map[string]string{id("a"): Pass, id("x"): Pass}, map[string]string{id("a"): Pass, id("b"): Pass}, "regression"},
+		"passing test disabled": {map[string]string{id("a"): Pass, id("x"): Pass}, map[string]string{id("a"): Pass, id("x"): Skip, id("b"): Pass}, "regression"},
+		// A test skipped on the base code and still skipped proves nothing
+		// either way: the new passing test stands.
+		"skipped test kept": {map[string]string{id("a"): Pass, id("x"): Skip}, map[string]string{id("a"): Pass, id("x"): Skip, id("b"): Pass}, AlreadySatisfied},
+	} {
+		run := Run{ExitCode: 0, Tests: c.candidate}
+		d := Decide(v, Evidence{Baseline: Run{ExitCode: 0, Tests: c.baseline}, Cross: run, Candidate: runs(v.Repeat, run), Changes: testOnly})
+		if d.Passed || d.Reason != c.want {
+			t.Fatal(name, "want", c.want, "got", d.Reason)
+		}
+	}
+}
+
+func TestRemovesLines(t *testing.T) {
+	for name, c := range map[string]struct {
+		before, after string
+		want          bool
+	}{
+		"appended":            {"a\nb\n", "a\nb\nc\n", false},
+		"inserted":            {"a\nb\n", "a\nx\nb\n", false},
+		"moved":               {"a\nb\n", "b\na\n", false},
+		"line endings":        {"a\r\nb  \n", "a\nb\n", false},
+		"blank line removed":  {"a\n\n\nb\n", "a\nb\n", false},
+		"edited in place":     {"a\nb\n", "a\nB\n", true},
+		"removed":             {"a\nb\n", "a\n", true},
+		"duplicate removed":   {"a\na\n", "a\n", true},
+		"indentation changed": {"\ta\n", "a\n", true},
+	} {
+		if got := removesLines([]byte(c.before), []byte(c.after)); got != c.want {
+			t.Fatal(name, got)
+		}
 	}
 }

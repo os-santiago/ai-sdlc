@@ -54,9 +54,9 @@ type Runtime struct {
 	DependencyMaintenance bool
 	// AlreadySatisfiedReview asks the independent reviewer to confirm an
 	// already-satisfied decision before it is recorded (issue #1102). It
-	// applies only with VerificationRepair, the only installation in which
-	// the reviewer's disagreement changes anything (the decision becomes the
-	// repairable "no-failing-test"); nil records the decision as before.
+	// applies only with VerificationRepair, as before; the reviewer's
+	// disagreement turns the decision into a "no-failing-test" refusal that
+	// is not repaired (issue #1337); nil records the decision as before.
 	AlreadySatisfiedReview AlreadySatisfiedConfirmer
 }
 

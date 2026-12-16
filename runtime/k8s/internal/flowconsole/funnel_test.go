@@ -114,6 +114,12 @@ func TestFunnelClassOfMapping(t *testing.T) {
 		{"generation-refused", "generation", "capture-denied-path", "", true, StopGenerationStopped, PhaseLate},
 		{"verification-refused", "verification", "regression", "", true, StopVerificationRefused, PhaseLate},
 		{"verification-stopped", "verification", "already-satisfied", "", true, StopAlreadySatisfied, PhaseLate},
+		// Issue #1337: a test-only candidate the reviewer disputed stops at
+		// verification as no-failing-test, without repair: unresolved,
+		// never already-satisfied. Before the fix quarkus-super-heroes #94
+		// went through repair and stopped there (terminal-rejection).
+		{"verification-refused", "verification", "no-failing-test", "", true, StopVerificationRefused, PhaseLate},
+		{"repair-refused", "repair", "terminal-rejection", "", true, StopRepairStopped, PhaseLate},
 		{"repair-stopped", "repair", "exhausted", "", true, StopRepairStopped, PhaseLate},
 		{"review-refused", "review", "request-changes", "", true, StopReviewRejected, PhaseLate},
 		{"review-refused", "review", "criterion-conflict", "", true, StopCriterionConflict, PhaseLate},
