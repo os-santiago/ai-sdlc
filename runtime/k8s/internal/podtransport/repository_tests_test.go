@@ -388,10 +388,18 @@ func TestTestsRunAcceptsFewerLinesOnlyAfterAKill(t *testing.T) {
 		"one line without a kill":   `{"exitCode":124}` + "\n",
 		"kill before the last line": `{"exitCode":124,"timedOut":true}` + "\n" + `{"exitCode":0}` + "\n",
 		"mark on another exit code": `{"exitCode":1,"timedOut":true}` + "\n",
+		// One line more than the repetitions, each valid, the last one
+		// killed: only the upper bound on the line count refuses it.
+		"runs+1 lines ending in a kill":                strings.Repeat(`{"exitCode":0}`+"\n", 2) + `{"exitCode":124,"timedOut":true}` + "\n",
+		"runs+1 lines ending in an out-of-memory kill": strings.Repeat(`{"exitCode":0}`+"\n", 2) + `{"exitCode":137,"outOfMemory":true}` + "\n",
 	} {
 		if _, err := read(log); err == nil {
 			t.Fatal("accepted", name)
 		}
+	}
+	// The fixture repeats twice: runs+1 is three lines.
+	if p, _ := testsFixturePod(); repositorytests.Repetitions(p.Run, p.Verification) != 2 {
+		t.Fatal("fixture repetitions", repositorytests.Repetitions(p.Run, p.Verification))
 	}
 }
 
