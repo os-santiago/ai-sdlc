@@ -162,6 +162,17 @@ func TestPreparationAddsTheContextPack(t *testing.T) {
 	if !slices.Equal(packed, []string{"symbol:src/main/java/Document.java", "test:src/test/java/DocumentTest.java"}) {
 		t.Fatalf("pack %q", packed)
 	}
+	// The module map lists the module's build file, roots and in-scope files
+	// with their sizes; the out-of-scope README is neither listed nor counted.
+	pack := a.ContextPack
+	if pack.Version != contextpack.VersionMap || len(pack.Modules) != 1 || pack.Modules[0].Path != "src" || pack.Modules[0].Build != "src/pom.xml" ||
+		!slices.Equal(pack.Modules[0].Roots, []string{"src/main/java", "src/test/java"}) || pack.Modules[0].MoreFiles != 0 || len(pack.Modules[0].Dirs) != 3 ||
+		pack.Modules[0].Dirs[1].Path != "src/main/java" || pack.Modules[0].Dirs[1].Files[0] != (contextpack.Entry{Name: "Document.java", Bytes: len("class Document {}\n")}) {
+		t.Fatalf("module map %+v", pack.Modules)
+	}
+	if raw, _ := json.Marshal(pack); strings.Contains(string(raw), "README") {
+		t.Fatal("an out-of-scope file reached the map")
+	}
 }
 
 // The pack and the tree digest come from the same bundle: a delta applied to
@@ -241,5 +252,19 @@ func TestRepairPackStartsFromItemsAndParentChanges(t *testing.T) {
 	// A generation that is not a repair has no focus.
 	if f := repairFocus(executor.Assignment{}, delta); len(f.Paths) != 0 || f.Text != "" || !slices.Equal(f.Changed, []string{created, changed}) {
 		t.Fatalf("plain focus %+v", f)
+	}
+}
+
+// A pack the selection cannot make valid stops at the named step
+// "context-pack"; a cancelled preparation stays a plain authority stop.
+func TestInvalidContextPackStopsAtANamedStep(t *testing.T) {
+	var named interface{ AuthorityStep() string }
+	err := contextPackStop(contextpack.ErrInvalid)
+	if !errors.Is(err, ErrAuthority) || !errors.As(err, &named) || named.AuthorityStep() != "context-pack" {
+		t.Fatal("invalid pack stop", err)
+	}
+	err = contextPackStop(context.Canceled)
+	if err != ErrAuthority || errors.As(err, &named) {
+		t.Fatal("cancelled preparation stop", err)
 	}
 }

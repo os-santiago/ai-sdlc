@@ -14,6 +14,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
@@ -545,6 +546,7 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 				attrs("changes", changes, "modelCalls", modelCalls, "exitCode", exitCode, "trace", traceAttribute(r.Trace), "generationEnded", generationEnded(r.ExitCode)), key)
 		case r.State == "stopped":
 			diagnostic, kind := r.StopReason, flowevent.KindStoppedSafely
+			noChange, noChangeCounts := "", ""
 			if refusal, ok := candidate.CaptureRefusalOf(r.StopReason); ok {
 				// A refused capture names its reason, even after a
 				// step-budget exit (whose code is also observed). A repair
@@ -571,11 +573,13 @@ func (d *deriver) executions(rows []store.FlowExecution, effects map[string][]st
 						diagnostic = repair.NoChangeStage
 					case repairs[r.ID] == "" && r.Attempt == 1:
 						diagnostic = candidate.GenerationNoChangeStage
+						noChange, noChangeCounts = noChangeAttributes(r.NoChangeCause, r.NoChangeCounts)
 					}
 				}
 			}
 			d.emit(l, "execution", "stop", kind, diagnostic, r.UpdatedAt, ms(r.UpdatedAt.Sub(start)), 0,
-				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID]))), key)
+				attrs("reason", r.StopReason, "phase", r.Phase, "exitCode", exitCode, "modelCalls", strconv.Itoa(len(calls[r.ID])),
+					"noChange", noChange, "noChangeCounts", noChangeCounts), key)
 		case r.State == "claimed" && r.ClaimUntil != nil && r.ClaimUntil.Before(d.now):
 			d.emit(l, "execution", "lease", flowevent.KindBlocked, "lease-lapsed", *r.ClaimUntil, 0, 0, attrs("phase", r.Phase), key)
 		}
@@ -595,6 +599,16 @@ func generationEnded(code *int) string {
 		return ""
 	}
 	return candidate.GenerationEnded(int32(*code))
+}
+
+// noChangeAttributes are a stored no-change diagnostic's event attributes
+// (issue #1331): its cause and its counts, both omitted unless the cause is
+// one of nochange.Causes and the counts parse.
+func noChangeAttributes(cause, counts string) (string, string) {
+	if _, ok := nochange.ParseAttribute(counts); !ok || !nochange.KnownCause(cause) {
+		return "", ""
+	}
+	return cause, counts
 }
 
 // traceAttribute is a stored generation step trace as the event's compact

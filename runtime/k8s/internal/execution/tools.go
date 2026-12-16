@@ -406,7 +406,20 @@ func (j storeToolJournal) Created(ctx context.Context, sequence int, pipelineRun
 	return j.db.RecordToolCallObjects(ctx, j.allocationID, sequence, pipelineRun, configMap)
 }
 
+// Finish records the outcome with the run's catalog pipeline. A store that
+// refuses the pipeline (a schema before migration 0076, or a worker role
+// provisioned before its column grant) still gets the outcome, without it:
+// the journal's outcome never depends on the diagnostic's column. A refusal
+// rolled the update back, so the second update is the only one; an update
+// that committed while reporting an error is refused by it, as by the
+// caller's own retry.
 func (j storeToolJournal) Finish(ctx context.Context, sequence int, r tektontasks.ToolRecord) error {
-	return j.db.FinishToolCall(ctx, j.allocationID, sequence, store.ToolCallRecord{PipelineRun: r.PipelineRun, ConfigMap: r.ConfigMap, Revision: r.Revision,
-		Tree: r.Tree, SummarySHA256: r.SummarySHA256, State: r.State})
+	record := store.ToolCallRecord{PipelineRun: r.PipelineRun, ConfigMap: r.ConfigMap, Revision: r.Revision,
+		Tree: r.Tree, SummarySHA256: r.SummarySHA256, State: r.State, Pipeline: r.Pipeline}
+	err := j.db.FinishToolCall(ctx, j.allocationID, sequence, record)
+	if err != nil && record.Pipeline != "" {
+		record.Pipeline = ""
+		err = j.db.FinishToolCall(ctx, j.allocationID, sequence, record)
+	}
+	return err
 }

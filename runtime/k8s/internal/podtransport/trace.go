@@ -34,3 +34,30 @@ func (s *Session) ExportTrace(ctx context.Context) (steptrace.Trace, error) {
 	}
 	return steptrace.Decode(string(raw))
 }
+
+// ExportNoChangeTrace reads the no-change form of the generation's step trace
+// (steptrace.EncodeNoChange, issue #1331) through the fixed helper, after the
+// original worker exited: the same content-free trace as ExportTrace plus
+// the count of writes SCC refused by its access policy or phase. It is
+// untrusted evaluation data for the operator's no-change diagnostic only: a
+// failure only leaves that diagnostic without step counts, and the trace
+// grants and decides nothing. Reviews have no trace.
+func (s *Session) ExportNoChangeTrace(ctx context.Context) (steptrace.Trace, error) {
+	if s == nil || s.reviewProfile != nil {
+		return steptrace.Trace{}, ErrTransport
+	}
+	ctx, cancel := context.WithTimeout(ctx, traceBound)
+	defer cancel()
+	before, err := s.inspect(withReadReserve(ctx, 5*time.Second), true)
+	if err != nil || before.workerExitCode == nil {
+		return steptrace.Trace{}, ErrTransport
+	}
+	raw, code, err := s.exchangeFixed(ctx, helperOperation{
+		command:     []string{"/workspace-transfer", "no-change-trace", "--pod-uid", s.identity.PodUID, "--source-sha", s.sourceSHA},
+		outputLimit: 8 + 4*steptrace.MaxSteps + 3, frames: 64, timeout: 5 * time.Second,
+	}, nil)
+	if err != nil || code != 0 {
+		return steptrace.Trace{}, ErrTransport
+	}
+	return steptrace.DecodeNoChange(string(raw))
+}

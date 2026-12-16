@@ -445,6 +445,31 @@ var IntakeLaneMigrations = []string{"0072_intake_repository_lanes.sql"}
 //     restarted release manager sends it only while it is still current.
 var StopFeedbackMigrations = []string{"0075_stop_feedback.sql"}
 
+// NoChangeDiagnosticMigrations is NOT a relaxation either: 0076 adds the
+// no_change_cause and no_change_counts columns to execution_failures (issue
+// #1331), the operator-only diagnostic of an initial generation that ended
+// without proposing a change, and the pipeline column to tool_calls (the
+// run's catalog pipeline, which the diagnostic's baseline-tests-pass cause
+// counts by). The configuration fence admits a source missing it by the
+// same reviewed argument as the generation trace (0056), which added a
+// column to a worker-written table:
+//   - both diagnostic columns are NULL for every existing observation, which
+//     is what such an observation is: no earlier release records a
+//     diagnostic, and an observation without one reads as before everywhere;
+//     every existing tool call keeps an empty pipeline, which records none
+//     and which nothing but the diagnostic reads (it never counts);
+//   - it is evaluation data only: no stop, retry, candidate, verification,
+//     review, publication, merge or issue comment reads it, so no decision
+//     changes meaning, and the release manager's column grant on the table
+//     does not include it;
+//   - it adds no table, role or policy (role provisioning extends the
+//     worker's column insert and update grants and the observer's column
+//     read grant), so
+//     the fence locks and inventories the same tables;
+//   - an observation or tool call recorded across the upgrade belongs to a
+//     claimed execution, in-flight work the fence already refuses.
+var NoChangeDiagnosticMigrations = []string{"0076_no_change_diagnostic.sql"}
+
 var deliveryDrillTables = []string{"delivery_drill_uses", "delivery_drills"}
 
 var deliveryJournalTables = []string{"delivery_effects", "delivery_runs"}
@@ -460,11 +485,11 @@ var externalRepairTables = []string{"external_repair_executions", "external_repa
 // reviewed tool journal and external review additions.
 func configurationSource(source []MigrationIdentity) bool {
 	catalog, err := MigrationCatalog()
-	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations) {
+	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations) {
 		return false
 	}
 	for _, migration := range catalog[len(source):] {
-		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) && !slices.Contains(GenerationTraceMigrations, migration.Filename) && !slices.Contains(DeliveryQuarantineMigrations, migration.Filename) && !slices.Contains(DeliveryApprovalMigrations, migration.Filename) && !slices.Contains(DeliveryDrillMigrations, migration.Filename) && !slices.Contains(IntakeBackoffMigrations, migration.Filename) && !slices.Contains(IntakeLaneMigrations, migration.Filename) && !slices.Contains(StopFeedbackMigrations, migration.Filename) {
+		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) && !slices.Contains(GenerationTraceMigrations, migration.Filename) && !slices.Contains(DeliveryQuarantineMigrations, migration.Filename) && !slices.Contains(DeliveryApprovalMigrations, migration.Filename) && !slices.Contains(DeliveryDrillMigrations, migration.Filename) && !slices.Contains(IntakeBackoffMigrations, migration.Filename) && !slices.Contains(IntakeLaneMigrations, migration.Filename) && !slices.Contains(StopFeedbackMigrations, migration.Filename) && !slices.Contains(NoChangeDiagnosticMigrations, migration.Filename) {
 			return false
 		}
 	}
@@ -485,12 +510,12 @@ func scopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback bool
 
 func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback, repair bool) ([]string, error) {
 	catalog, err := MigrationCatalog()
-	if err != nil || len(catalog) != 75 || catalog[74].Filename != "0075_stop_feedback.sql" || catalog[73].Filename != "0074_verification_kill_stop_decisions.sql" || catalog[72].Filename != "0073_delivery_policy_frozen.sql" || catalog[71].Filename != "0072_intake_repository_lanes.sql" || catalog[70].Filename != "0071_publication_base_moved.sql" || catalog[69].Filename != "0070_tool_call_timeout.sql" || catalog[68].Filename != "0069_infrastructure_stop_decision.sql" || catalog[67].Filename != "0068_intake_backoff_resets.sql" || catalog[66].Filename != "0067_already_satisfied_decision.sql" || catalog[65].Filename != "0066_delivery_drills.sql" || catalog[64].Filename != "0065_delivery_approvals.sql" || catalog[63].Filename != "0064_delivery_quarantine_clears.sql" || catalog[62].Filename != "0063_delivery_production_soak.sql" || catalog[61].Filename != "0062_delivery_dependency_refresh.sql" || catalog[60].Filename != "0061_publication_lookup_retry.sql" || catalog[59].Filename != "0060_model_call_cap_64.sql" || catalog[58].Filename != "0059_capture_refusal_reasons.sql" || catalog[57].Filename != "0058_publication_scope_refusals.sql" || catalog[56].Filename != "0057_review_budget_exhausted.sql" || catalog[55].Filename != "0056_generation_trace.sql" || catalog[54].Filename != "0055_verification_repair_missing_tests.sql" || catalog[53].Filename != "0054_merge_required_check_failed.sql" || catalog[52].Filename != "0053_model_call_cap_48.sql" || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
+	if err != nil || len(catalog) != 76 || catalog[75].Filename != "0076_no_change_diagnostic.sql" || catalog[74].Filename != "0075_stop_feedback.sql" || catalog[73].Filename != "0074_verification_kill_stop_decisions.sql" || catalog[72].Filename != "0073_delivery_policy_frozen.sql" || catalog[71].Filename != "0072_intake_repository_lanes.sql" || catalog[70].Filename != "0071_publication_base_moved.sql" || catalog[69].Filename != "0070_tool_call_timeout.sql" || catalog[68].Filename != "0069_infrastructure_stop_decision.sql" || catalog[67].Filename != "0068_intake_backoff_resets.sql" || catalog[66].Filename != "0067_already_satisfied_decision.sql" || catalog[65].Filename != "0066_delivery_drills.sql" || catalog[64].Filename != "0065_delivery_approvals.sql" || catalog[63].Filename != "0064_delivery_quarantine_clears.sql" || catalog[62].Filename != "0063_delivery_production_soak.sql" || catalog[61].Filename != "0062_delivery_dependency_refresh.sql" || catalog[60].Filename != "0061_publication_lookup_retry.sql" || catalog[59].Filename != "0060_model_call_cap_64.sql" || catalog[58].Filename != "0059_capture_refusal_reasons.sql" || catalog[57].Filename != "0058_publication_scope_refusals.sql" || catalog[56].Filename != "0057_review_budget_exhausted.sql" || catalog[55].Filename != "0056_generation_trace.sql" || catalog[54].Filename != "0055_verification_repair_missing_tests.sql" || catalog[53].Filename != "0054_merge_required_check_failed.sql" || catalog[52].Filename != "0053_model_call_cap_48.sql" || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
 		return nil, ErrUpgradeFence
 	}
 	// The repair-scoped selection serves the 36-to-37 repair bridge and the
-	// configuration protocol (sources 37 to 75; see configurationSource).
-	if (repair && (len(source) < 36 || len(source) > 75)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
+	// configuration protocol (sources 37 to 76; see configurationSource).
+	if (repair && (len(source) < 36 || len(source) > 76)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
 		return nil, ErrUpgradeFence
 	}
 	// Historical bridges never admit the new feedback schema or its rows.

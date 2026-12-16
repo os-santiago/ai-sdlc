@@ -436,7 +436,7 @@ func refusedStage(stage string, err error) string {
 
 // The refusal steps of Dispatcher.authorize and the execution lifecycle's
 // Authorize; any other text stays unknown.
-var authorizationRefusalStage = regexp.MustCompile(`^authorization-(reservation|dispatch|publication)-(authority|deadline|claim-expired|scope-expired|busy|stopped|scope|panic|phase|model-proof|model-policy|prepared|binding|claim|claim-read|inputs|record|repair|external-review|snapshot|snapshot-stale|reload|manifest)$`)
+var authorizationRefusalStage = regexp.MustCompile(`^authorization-(reservation|dispatch|publication)-(authority|deadline|claim-expired|scope-expired|busy|stopped|scope|panic|phase|model-proof|model-policy|prepared|binding|claim|claim-read|inputs|record|repair|external-review|snapshot|snapshot-stale|reload|manifest|context-pack)$`)
 
 // reservationRefusalStage names a reservation that was refused rather than
 // uncertain: a deterministic store.ModelRefusal (request-too-large,

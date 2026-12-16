@@ -25,7 +25,9 @@ const FlowConsoleRole = "aisdlc_flow_console"
 // claim tokens, pod/resource identities, deltas, model observations and issue
 // content are deliberately absent. execution_candidates.generation_trace
 // (0056) is the content-free step trace: enumerated tool classes, outcomes
-// and size buckets only. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
+// and size buckets only. execution_failures.no_change_cause and
+// no_change_counts (0076) are the no-change diagnostic: a fixed cause and
+// bounded counts only. Migrations 0039, 0047, 0049, 0050 and 0052 add the matching
 // SELECT policies on tables with row security; this list is the column grant.
 var flowConsoleColumns = map[string][]string{
 	"plans":      {"id", "repository"},
@@ -38,7 +40,7 @@ var flowConsoleColumns = map[string][]string{
 	"execution_requests":    {"id", "work_item_uuid", "attempt", "repository", "state", "stop_reason", "expires_at", "claim_until", "created_at", "updated_at"},
 	"execution_lifecycles":  {"request_id", "phase", "cleanup_state", "cleanup_attempts", "created_at", "updated_at"},
 	"execution_effects":     {"request_id", "kind", "created_at", "completed_at"},
-	"execution_failures":    {"request_id", "exit_code", "observed_at"},
+	"execution_failures":    {"request_id", "exit_code", "observed_at", "no_change_cause", "no_change_counts"},
 	"execution_candidates":  {"request_id", "changes", "model_calls", "created_at", "generation_trace"},
 	"execution_models":      {"request_id", "allocation_id", "created_at"},
 	"model_calls":           {"allocation_id", "sequence", "state", "response_status", "input_bytes", "output_bytes", "response_handed_off_at"},
@@ -183,6 +185,10 @@ type FlowExecution struct {
 	// Trace is the candidate's stored generation step trace
 	// (steptrace.Record.Encode), empty when it has none.
 	Trace string
+	// NoChangeCause and NoChangeCounts are the stored no-change diagnostic
+	// of an initial generation's exit 10 (nochange cause and attribute
+	// form, issue #1331), empty when it has none.
+	NoChangeCause, NoChangeCounts string
 }
 
 // FlowEffect is one durable external effect of a stage (a Kubernetes object,
@@ -595,20 +601,39 @@ func (r *flowReader) traceReadable() bool {
 	return ok
 }
 
+// noChangeReadable reports whether the console may read the no-change
+// diagnostic (0076 and its column grants). Roles provisioned before the grant
+// still read every other execution column; their stops show no diagnostic.
+func (r *flowReader) noChangeReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT count(*)=2 FROM information_schema.columns WHERE table_schema='public' AND table_name='execution_failures' AND column_name IN ('no_change_cause','no_change_counts')`).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
+}
+
 func (r *flowReader) executions(j *FlowJournal) {
 	trace := "''"
 	if r.traceReadable() {
 		trace = "COALESCE(c.generation_trace,'')"
 	}
+	noChange := "'',''"
+	if r.noChangeReadable() {
+		noChange = "COALESCE(f.no_change_cause,''),COALESCE(f.no_change_counts,'')"
+	}
 	r.query(`SELECT r.id,r.work_item_uuid::text,r.attempt,r.repository,r.state,r.stop_reason,r.created_at,r.updated_at,r.expires_at,r.claim_until,
- COALESCE(l.phase,''),COALESCE(l.cleanup_state,''),COALESCE(l.cleanup_attempts,0),l.created_at,l.updated_at,f.exit_code,f.observed_at,c.changes,c.model_calls,c.created_at,`+trace+`
+ COALESCE(l.phase,''),COALESCE(l.cleanup_state,''),COALESCE(l.cleanup_attempts,0),l.created_at,l.updated_at,f.exit_code,f.observed_at,c.changes,c.model_calls,c.created_at,`+trace+`,`+noChange+`
  FROM execution_requests r LEFT JOIN execution_lifecycles l ON l.request_id=r.id LEFT JOIN execution_failures f ON f.request_id=r.id
  LEFT JOIN execution_candidates c ON c.request_id=r.id WHERE r.created_at>=$1 ORDER BY r.created_at DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowExecution
 		var claim, lifeAt, lifeUpdated, failedAt, candidateAt sql.NullTime
 		var exitCode, changes, calls sql.NullInt64
 		if err := rows.Scan(&v.ID, &v.WorkItem, &v.Attempt, &v.Repository, &v.State, &v.StopReason, &v.CreatedAt, &v.UpdatedAt, &v.ExpiresAt, &claim,
-			&v.Phase, &v.Cleanup, &v.CleanupAttempts, &lifeAt, &lifeUpdated, &exitCode, &failedAt, &changes, &calls, &candidateAt, &v.Trace); err != nil {
+			&v.Phase, &v.Cleanup, &v.CleanupAttempts, &lifeAt, &lifeUpdated, &exitCode, &failedAt, &changes, &calls, &candidateAt, &v.Trace, &v.NoChangeCause, &v.NoChangeCounts); err != nil {
 			return err
 		}
 		v.ClaimUntil, v.LifecycleAt, v.LifecycleUpdated, v.FailedAt, v.CandidateAt = timePtr(claim), timePtr(lifeAt), timePtr(lifeUpdated), timePtr(failedAt), timePtr(candidateAt)

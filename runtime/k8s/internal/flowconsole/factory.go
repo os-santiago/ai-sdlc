@@ -10,6 +10,7 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 )
 
@@ -133,6 +134,16 @@ type FactoryFailure struct {
 	Count    int    `json:"count"`
 }
 
+// FactoryNoChange is why an initial generation ended without proposing a
+// change: a cause from a fixed set (nochange.Causes), its bounded counts in
+// attribute form (nochange.Counts.Attribute) and their one-line reading. It
+// holds enumerated values and integers only, never model text.
+type FactoryNoChange struct {
+	Cause   string `json:"cause"`
+	Counts  string `json:"counts"`
+	Summary string `json:"summary"`
+}
+
 // FactoryCause is a station and the cause it recorded.
 type FactoryCause struct {
 	Station string `json:"station"`
@@ -185,6 +196,10 @@ type FactoryFlow struct {
 	// Modules is each module's state in the newest delivery run (outer
 	// loop only).
 	Modules []FactoryModule `json:"modules,omitempty"`
+	// NoChange is the operator-only no-change diagnostic of a flow that
+	// failed as generation-no-change, when the stop recorded one (issue
+	// #1331).
+	NoChange *FactoryNoChange `json:"noChange,omitempty"`
 
 	// block is the event that blocks a flow in progress (State blocked).
 	block *flowevent.Event
@@ -1579,6 +1594,28 @@ func generationTrace(cycle []flowevent.Event, inHead func(flowevent.Event) bool)
 	return line
 }
 
+// noChangeOf is the no-change diagnostic of a flow that failed as
+// generation-no-change: the noChange and noChangeCounts attributes of the
+// stop event that decided it, or nil when it carries none or they do not
+// parse.
+func noChangeOf(f FactoryFlow, lane []flowevent.Event) *FactoryNoChange {
+	if f.Outcome != OutcomeFailed || f.Cause != candidate.GenerationNoChangeStage {
+		return nil
+	}
+	for _, e := range lane {
+		if e.ID != f.Decided.ID || e.Stage != "execution" || e.Step != "stop" || e.Diagnostic != candidate.GenerationNoChangeStage {
+			continue
+		}
+		cause, raw := e.Attributes["noChange"], e.Attributes["noChangeCounts"]
+		counts, ok := nochange.ParseAttribute(raw)
+		if !ok || !nochange.KnownCause(cause) {
+			return nil
+		}
+		return &FactoryNoChange{Cause: cause, Counts: raw, Summary: nochange.Diagnostic{Cause: cause, Counts: counts}.Summary()}
+	}
+	return nil
+}
+
 // Factory computes the factory document over events (any order), read at
 // now, with the source's status and DefaultStaleWait.
 func Factory(events []flowevent.Event, status Status, now time.Time) FactoryDocument {
@@ -1630,6 +1667,14 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		lane := byLane[k]
 		f := classify(k, lane)
 		f.Milestones, f.Progress, f.Modules = progress(f, lane, options.OuterLoop)
+		if f.NoChange = noChangeOf(f, lane); f.NoChange != nil {
+			// The generating milestone, where the flow stopped, reads why.
+			for i := range f.Milestones {
+				if f.Milestones[i].Name == MilestoneGenerating && f.Milestones[i].Trace == "" {
+					f.Milestones[i].Trace = "no change, " + f.NoChange.Summary
+				}
+			}
+		}
 		y := &doc.Yield
 		y.Flows++
 		switch f.Outcome {

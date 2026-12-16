@@ -13,7 +13,7 @@ var executionPrivileges = []string{
 	`GRANT SELECT ON external_repair_executions,external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT UPDATE(reserved_calls,reserved_input_bytes,reserved_output_bytes,state,stop_reason) ON external_repair_model_budgets TO aisdlc_worker`,
 	`GRANT SELECT ON execution_failures TO aisdlc_worker`,
-	`GRANT INSERT(request_id,pod_uid,container_id,exit_code) ON execution_failures TO aisdlc_worker`,
+	`GRANT INSERT(request_id,pod_uid,container_id,exit_code,no_change_cause,no_change_counts) ON execution_failures TO aisdlc_worker`,
 	`GRANT SELECT ON execution_requests TO aisdlc_worker`,
 	`GRANT INSERT(id,work_item_uuid,attempt,repository,authority_revision,payload_digest,payload,receipt,expires_at) ON execution_requests TO aisdlc_worker`,
 	`GRANT UPDATE(state,claim_token,claim_until,stop_reason,updated_at) ON execution_requests TO aisdlc_worker`,
@@ -28,7 +28,7 @@ var executionPrivileges = []string{
 	// finish (and recovery) record the outcome. Keys and digests are immutable.
 	`GRANT SELECT ON tool_calls TO aisdlc_worker`,
 	`GRANT INSERT(allocation_id,sequence,request_sha256) ON tool_calls TO aisdlc_worker`,
-	`GRANT UPDATE(state,pipeline_run,config_map,revision,tree,summary_sha256,finished_at) ON tool_calls TO aisdlc_worker`,
+	`GRANT UPDATE(state,pipeline_run,config_map,revision,tree,summary_sha256,finished_at,pipeline) ON tool_calls TO aisdlc_worker`,
 	`GRANT SELECT(id,repository,correlation_id) ON plans TO aisdlc_worker`,
 	`GRANT SELECT(uuid,plan_id,status,issue_numbers,acceptance_criteria,depends_on) ON work_items TO aisdlc_worker`,
 	`GRANT SELECT(repository,issue_number,generation,content_key) ON intake_heads TO aisdlc_worker`,

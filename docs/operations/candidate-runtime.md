@@ -517,7 +517,10 @@ Tools are off by default. Enable them at installation:
 
 - **Minimal generator space.** A generation with tools also gets a bounded
   context pack in its assignment: the files, classes and functions the issue
-  names, their nearby tests and their modules' test files, selected
+  names, their nearby tests, the corresponding files of sibling modules the
+  issue names, and a module map (build files, source roots and file listings
+  with sizes of the modules involved, analog file pairs and the repository's
+  other modules), selected
   deterministically from the verified workspace within the manifest's
   publication scope. A repair generation's pack starts from the files its
   review items or feedback name and the files its parent changed. Its model

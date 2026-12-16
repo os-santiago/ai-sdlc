@@ -1,13 +1,19 @@
 // Package contextpack builds the bounded repository context a generation
 // starts from: the files and symbols the issue names, the modules they belong
 // to and their nearby tests, selected from the verified workspace bundle
-// before the generator runs.
+// before the generator runs, and a module map: those modules' build files,
+// source roots and file listings with sizes, the corresponding files of
+// sibling modules (rest-heroes and rest-villains), and the repository's
+// other modules. The map spares the generator the read_file and list_dir
+// steps it would otherwise spend finding its way (issue #1002).
 //
 // The issue text is untrusted. It never names a path that is opened: every
 // name it contains is only compared, as a string, against the paths of the
 // verified bundle, and only files the reviewed publication scope allows, that
 // the generator's own deny rules would let it read, and that are UTF-8 text
 // are eligible. No output of the generation that receives the pack chooses
+// files. A sibling module's corresponding path is derived from a bundle
+// path by renaming the module word and is only looked up among eligible
 // files. A repair generation's pack (BuildFocused) starts from its Focus:
 // recorded, authenticated facts the controller already holds (the paths its
 // review items name, the names in its recorded review feedback, and the paths
@@ -32,13 +38,26 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
-// Version identifies the pack format.
-const Version = "ai-sdlc.context-pack/v1"
+// Version identifies the pack format Build writes: the selected files and a
+// module map (modules with their build file, source roots and file listing,
+// analog pairs of sibling modules, and the repository's other modules).
+const Version = VersionMap
+
+// Pack formats. VersionLegacy packs (selected files and their modules' test
+// files) are still valid, so an assignment prepared before an upgrade parses
+// after it; Build never writes one.
+const (
+	VersionLegacy = "ai-sdlc.context-pack/v1"
+	VersionMap    = "ai-sdlc.context-pack/v2"
+)
 
 // Bounds of a pack. MaxBytes bounds its JSON encoding, the form it takes in
-// the assignment and the prompt.
+// the assignment and the prompt; it fills the assignment room the pack
+// shares with the external review items (executor.MaxContextPackBytes).
+// legacyMaxBytes is the VersionLegacy bound.
 const (
-	MaxBytes        = 16 * 1024
+	MaxBytes        = 20*1024 - 64
+	legacyMaxBytes  = 16 * 1024
 	MaxFiles        = 8
 	MaxExcerptBytes = 6 * 1024
 	MaxModules      = 8
@@ -66,23 +85,44 @@ const (
 	// A repair generation's Focus (BuildFocused) only.
 	ReasonFeedback = "feedback" // its review items or review feedback name the file
 	ReasonChanged  = "changed"  // its parent candidate changed the file
+	// VersionMap packs only: sibling modules (rest-heroes and rest-villains).
+	// With DirectionDirected, the issue says which module follows which.
+	ReasonAnalog      = "analog"      // a reference module's file the target should follow
+	ReasonCounterpart = "counterpart" // the target module's file corresponding to a reference file
+	// With DirectionUndirected, the issue names sibling modules without
+	// saying which one is the model.
+	ReasonSibling = "sibling" // a sibling module's file corresponding to another's
+)
+
+// Directions of a pack with sibling modules (Pack.Direction).
+const (
+	DirectionDirected   = "directed"   // the first module is the target, its siblings the references
+	DirectionUndirected = "undirected" // the issue does not say which sibling is the model
 )
 
 // validReason reports a reason a pack may carry.
-func validReason(reason string) bool {
+func validReason(version, reason string) bool {
 	switch reason {
 	case ReasonNamed, ReasonSymbol, ReasonTest, ReasonFeedback, ReasonChanged:
 		return true
+	case ReasonAnalog, ReasonCounterpart, ReasonSibling:
+		return version == VersionMap
 	}
 	return false
 }
 
-// Pack is the bounded repository context. Files come first in priority order;
-// Modules lists the modules of the selected files with their test files.
+// Pack is the bounded repository context. Files come first in priority order.
+// Modules lists the modules of the selected files and the named modules, the
+// target first; Analogs pairs corresponding files of the target and its
+// sibling modules; Layout lists the repository's other modules.
 type Pack struct {
-	Version string   `json:"version"`
-	Files   []File   `json:"files"`
-	Modules []Module `json:"modules,omitempty"`
+	Version string         `json:"version"`
+	Files   []File         `json:"files"`
+	Modules []Module       `json:"modules,omitempty"`
+	Analogs []Analog       `json:"analogs,omitempty"`
+	Layout  []LayoutModule `json:"layout,omitempty"`
+	// Direction is set when the selection found sibling modules.
+	Direction string `json:"direction,omitempty"`
 }
 
 // File is one repository file: whole when Truncated is false, otherwise its
@@ -94,15 +134,6 @@ type File struct {
 	Bytes     int    `json:"bytes"`
 	Content   string `json:"content"`
 	Truncated bool   `json:"truncated,omitempty"`
-}
-
-// Module is a module directory ("." for the repository root) and the paths of
-// its test files, the first MaxModuleTests in path order; MoreTests counts the
-// rest.
-type Module struct {
-	Path      string   `json:"path"`
-	Tests     []string `json:"tests,omitempty"`
-	MoreTests int      `json:"moreTests,omitempty"`
 }
 
 // ErrInvalid reports a pack outside its bounds.
@@ -118,35 +149,51 @@ type Issue struct {
 // Valid checks a pack's shape and bounds; it cannot check the selection,
 // which needs the bundle and the manifest.
 func (p Pack) Valid() error {
-	if p.Version != Version || len(p.Files) > MaxFiles || len(p.Modules) > MaxModules || len(p.Files)+len(p.Modules) == 0 || p.Files == nil {
+	if (p.Version != VersionMap && p.Version != VersionLegacy) || len(p.Files) > MaxFiles || len(p.Modules) > MaxModules || len(p.Files)+len(p.Modules) == 0 || p.Files == nil {
 		return ErrInvalid
 	}
 	seen := map[string]bool{}
 	for _, f := range p.Files {
-		if !workspacebundle.ValidPath(f.Path) || seen[f.Path] || !validReason(f.Reason) ||
+		if !workspacebundle.ValidPath(f.Path) || seen[f.Path] || !validReason(p.Version, f.Reason) ||
 			len(f.Content) > MaxExcerptBytes || f.Bytes < len(f.Content) || f.Bytes > workspacebundle.MaxFileBytes ||
 			!utf8.ValidString(f.Content) || f.Truncated != (len(f.Content) < f.Bytes) {
 			return ErrInvalid
 		}
 		seen[f.Path] = true
 	}
+	limit, shape := MaxBytes, p.validMap
+	if p.Version == VersionLegacy {
+		limit, shape = legacyMaxBytes, p.validLegacy
+	}
+	if !shape() {
+		return ErrInvalid
+	}
+	raw, err := json.Marshal(p)
+	if err != nil || len(raw) > limit {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// validLegacy checks a VersionLegacy pack's modules: test files only.
+func (p Pack) validLegacy() bool {
+	if p.Analogs != nil || p.Layout != nil || p.Direction != "" {
+		return false
+	}
 	modules := map[string]bool{}
 	for _, m := range p.Modules {
-		if (m.Path != "." && !workspacebundle.ValidPath(m.Path)) || modules[m.Path] || len(m.Tests) > MaxModuleTests || m.MoreTests < 0 || m.MoreTests > workspacebundle.MaxFiles {
-			return ErrInvalid
+		if (m.Path != "." && !workspacebundle.ValidPath(m.Path)) || modules[m.Path] || len(m.Tests) > MaxModuleTests || m.MoreTests < 0 || m.MoreTests > workspacebundle.MaxFiles ||
+			m.Build != "" || m.Roots != nil || m.Dirs != nil || m.MoreFiles != 0 {
+			return false
 		}
 		modules[m.Path] = true
 		for _, t := range m.Tests {
 			if !workspacebundle.ValidPath(t) {
-				return ErrInvalid
+				return false
 			}
 		}
 	}
-	raw, err := json.Marshal(p)
-	if err != nil || len(raw) > MaxBytes {
-		return ErrInvalid
-	}
-	return nil
+	return true
 }
 
 // Focus is what a repair generation's pack starts from, before the issue's
@@ -183,14 +230,17 @@ func Build(ctx context.Context, issue Issue, bundle workspacebundle.Bundle, m pr
 // names and the nearby tests of every selected file, within the same bounds.
 // An empty focus gives exactly Build's pack.
 func BuildFocused(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle.Bundle, m project.Manifest) (*Pack, error) {
-	p := build(ctx, issue, focus, bundle, m)
+	p, err := build(ctx, issue, focus, bundle, m)
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err != nil {
 		return nil, err
 	}
 	return p, nil
 }
 
-func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle.Bundle, m project.Manifest) *Pack {
+func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle.Bundle, m project.Manifest) (*Pack, error) {
 	s := newSelector(ctx, bundle, m)
 	text := issue.Title + "\n" + issue.Body + "\n" + strings.Join(issue.AcceptanceCriteria, "\n")
 	paths, idents, modules := names(text)
@@ -228,6 +278,44 @@ func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle
 	for _, file := range s.bySymbol(unmatched) {
 		add(file, ReasonSymbol)
 	}
+	// Sibling modules. The issue's directional cues choose the target (orient:
+	// "add it to rest-heroes", "same approach as rest-villains"); a later
+	// module whose name differs from it in one word is a reference
+	// (rest-villains for rest-heroes). Without a clear direction the modules
+	// keep their order and their files are only "sibling". The corresponding
+	// files of the selected files come next, then for each reference the
+	// files named after the module word (Hero.java and Villain.java) and the
+	// reference files that share the issue's words, each after its target
+	// counterpart.
+	named := s.resolveModules(modules)
+	early, directed := orient(issue, s.moduleOrder(nil, picked, named), named)
+	sibs := s.siblings(early)
+	direction, counterpart, analog := DirectionDirected, ReasonCounterpart, ReasonAnalog
+	if !directed {
+		direction, counterpart, analog = DirectionUndirected, ReasonSibling, ReasonSibling
+	}
+	if len(sibs) > 0 {
+		for _, p := range slices.Clone(picked) {
+			for _, sib := range sibs {
+				if c, ok := sib.counterpart[p.path]; ok {
+					add(c, counterpart)
+				}
+			}
+		}
+		issueWeights := weights(text)
+		for _, sib := range sibs {
+			if a, ok := s.namesakePair(sib); ok {
+				add(a.Target, counterpart)
+				add(a.Reference, analog)
+			}
+			for _, ref := range s.analogFiles(sib, issueWeights) {
+				if c, ok := sib.counterpart[ref]; ok {
+					add(c, counterpart)
+				}
+				add(ref, analog)
+			}
+		}
+	}
 	// Nearby tests of the selected non-test files, in selection order.
 	for _, p := range slices.Clone(picked) {
 		if s.isTest(p.path) {
@@ -238,26 +326,11 @@ func build(ctx context.Context, issue Issue, focus Focus, bundle workspacebundle
 		}
 	}
 
-	moduleSet := map[string]bool{}
-	var moduleOrder []string
-	addModule := func(dir string) {
-		if dir != "" && !moduleSet[dir] && len(moduleOrder) < MaxModules {
-			moduleSet[dir] = true
-			moduleOrder = append(moduleOrder, dir)
-		}
-	}
-	for _, p := range picked {
-		addModule(s.moduleOf(p.path))
-	}
-	for _, name := range modules {
-		if s.isModule(name) {
-			addModule(name)
-		}
-	}
+	moduleOrder := s.moduleOrder(early, picked, named)
 	if len(picked) == 0 && len(moduleOrder) == 0 {
-		return nil
+		return nil, nil
 	}
-	return s.fit(picked, moduleOrder)
+	return s.fit(picked, moduleOrder, sibs, direction)
 }
 
 type pick struct{ path, reason string }
@@ -588,11 +661,38 @@ func (s *selector) isModule(dir string) bool {
 	return false
 }
 
-// fit encodes the picks within MaxBytes: whole files or their first lines,
-// then path-only entries, then the modules and as many of their tests as fit.
-func (s *selector) fit(picked []pick, modules []string) *Pack {
+// fit encodes the picks and the module map within MaxBytes. The files come
+// first, within MaxBytes less the room the map needs (at most
+// mapReserveBytes): whole files or their first lines, then path-only entries.
+// The map then takes what is left, in this order: the modules' headers
+// (path, build file, source roots), each module's listing (the longest
+// prefix of its listing candidates that fits, the target first), the analog
+// pairs, then the layout of the other modules.
+func (s *selector) fit(picked []pick, modules []string, sibs []sibling, direction string) (*Pack, error) {
 	pack := &Pack{Version: Version, Files: []File{}}
+	if len(sibs) > 0 {
+		pack.Direction = direction
+	}
 	size := func() int { raw, _ := json.Marshal(pack); return len(raw) }
+
+	listings := make([]moduleListing, len(modules))
+	for i, dir := range modules {
+		listings[i] = s.listing(dir)
+	}
+	analogs := analogList(sibs, picked)
+	layout := s.layout(modules)
+	empty := size()
+	for _, l := range listings {
+		m := l.header
+		m.Dirs, _ = s.dirsOf(l.entries)
+		m.MoreFiles = l.total - len(l.entries)
+		pack.Modules = append(pack.Modules, m)
+	}
+	pack.Analogs, pack.Layout = analogs, layout
+	reserve := min(size()-empty, mapReserveBytes)
+	pack.Modules, pack.Analogs, pack.Layout = nil, nil, nil
+	filesLimit := MaxBytes - reserve
+
 	for _, p := range picked {
 		data := s.files[p.path]
 		limit := min(len(data), MaxExcerptBytes)
@@ -600,7 +700,7 @@ func (s *selector) fit(picked []pick, modules []string) *Pack {
 		for limit >= minExcerptBytes || limit == len(data) {
 			content := excerpt(data, limit)
 			pack.Files = append(pack.Files, File{Path: p.path, Reason: p.reason, Bytes: len(data), Content: content, Truncated: len(content) < len(data)})
-			if size() <= MaxBytes {
+			if size() <= filesLimit {
 				placed = true
 				break
 			}
@@ -612,55 +712,97 @@ func (s *selector) fit(picked []pick, modules []string) *Pack {
 		}
 		if !placed {
 			pack.Files = append(pack.Files, File{Path: p.path, Reason: p.reason, Bytes: len(data), Truncated: len(data) > 0})
-			if size() > MaxBytes {
+			if size() > filesLimit {
 				pack.Files = pack.Files[:len(pack.Files)-1]
 				break
 			}
 		}
 	}
-	for _, dir := range modules {
-		pack.Modules = append(pack.Modules, Module{Path: dir})
-		if size() > MaxBytes {
-			pack.Modules = pack.Modules[:len(pack.Modules)-1]
-			break
-		}
-		module := &pack.Modules[len(pack.Modules)-1]
-		tests := s.moduleTests(dir)
-		for _, t := range tests[:min(len(tests), MaxModuleTests)] {
-			module.Tests = append(module.Tests, t)
-			module.MoreTests = len(tests) - len(module.Tests)
-			if size() > MaxBytes {
-				module.Tests = module.Tests[:len(module.Tests)-1]
-				break
+
+	// longest is the largest n in [0, max] for which set(n) keeps the pack
+	// within MaxBytes (sizes grow with n), leaving set(n) applied.
+	longest := func(max int, set func(n int) bool) int {
+		lo, hi := 0, max
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if set(mid) && size() <= MaxBytes {
+				lo = mid
+			} else {
+				hi = mid - 1
 			}
 		}
-		module.MoreTests = len(tests) - len(module.Tests)
-		for size() > MaxBytes && len(module.Tests) > 0 {
-			module.Tests = module.Tests[:len(module.Tests)-1]
-			module.MoreTests = len(tests) - len(module.Tests)
-		}
+		set(lo)
+		return lo
+	}
+	for _, l := range listings {
+		header := l.header
+		header.MoreFiles = l.total
+		pack.Modules = append(pack.Modules, header)
 		if size() > MaxBytes {
 			pack.Modules = pack.Modules[:len(pack.Modules)-1]
+			listings = listings[:len(pack.Modules)]
 			break
 		}
 	}
-	if len(pack.Files)+len(pack.Modules) == 0 || pack.Valid() != nil {
-		return nil
+	for i, l := range listings {
+		module := &pack.Modules[i]
+		longest(len(l.entries), func(n int) bool {
+			dirs, ok := s.dirsOf(l.entries[:n])
+			module.Dirs, module.MoreFiles = dirs, l.total-n
+			return ok
+		})
+		if size() > MaxBytes { // only an empty listing was measured with the later headers
+			module.Dirs, module.MoreFiles = nil, l.total
+		}
 	}
-	return pack
+	longest(len(analogs), func(n int) bool {
+		pack.Analogs = analogs[:n:n]
+		if n == 0 {
+			pack.Analogs = nil
+		}
+		return true
+	})
+	longest(len(layout), func(n int) bool {
+		pack.Layout = layout[:n:n]
+		if n == 0 {
+			pack.Layout = nil
+		}
+		return true
+	})
+	if len(pack.Files)+len(pack.Modules) == 0 {
+		return nil, nil
+	}
+	return settle(pack)
 }
 
-func (s *selector) moduleTests(dir string) []string {
-	var tests []string
-	for _, p := range s.paths {
-		if s.ctx.Err() != nil {
-			return nil
+// settle returns the pack when it is valid; otherwise the largest valid
+// pack it degrades to, dropping first the layout and the analog pairs, then
+// the module listings (keeping the module paths), then the modules. A pack
+// that stays invalid with its files alone is an error, never a silent "no
+// pack": the selection broke an invariant, and preparation stops on it.
+func settle(p *Pack) (*Pack, error) {
+	if p.Valid() == nil {
+		return p, nil
+	}
+	steps := []func(){
+		func() { p.Layout, p.Analogs = nil, nil },
+		func() {
+			for i := range p.Modules {
+				p.Modules[i] = Module{Path: p.Modules[i].Path}
+			}
+		},
+		func() { p.Modules = nil },
+	}
+	for _, step := range steps {
+		step()
+		if len(p.Files)+len(p.Modules) == 0 {
+			return nil, ErrInvalid
 		}
-		if (dir == "." || strings.HasPrefix(p, dir+"/")) && s.isTest(p) && s.moduleOf(p) == dir {
-			tests = append(tests, p)
+		if p.Valid() == nil {
+			return p, nil
 		}
 	}
-	return tests
+	return nil, ErrInvalid
 }
 
 // excerpt is the whole file when it fits, else its leading complete lines

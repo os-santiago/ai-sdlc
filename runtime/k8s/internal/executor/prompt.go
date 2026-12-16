@@ -397,6 +397,9 @@ func contextPackSection(p contextpack.Pack, repair bool) (string, error) {
 	if e != nil || len(raw) > contextpack.MaxBytes {
 		return "", contextpack.ErrInvalid
 	}
+	if p.Version == contextpack.VersionMap {
+		return fenceContextPack(mapSelection(repair, p.Direction), raw), nil
+	}
 	selection := `The controller selected the repository context below before this generation
 started, deterministically, by matching the file, class and function names in
 the issue against the repository's files. It holds those files (whole, or
@@ -415,6 +418,10 @@ when "content" is empty). Start from it and go straight to the change the
 feedback asks for: read a file only for a part it omits or a file it does not
 hold, and use list_dir and search_text only for what it does not answer.`
 	}
+	return fenceContextPack(selection, raw), nil
+}
+
+func fenceContextPack(selection string, raw []byte) string {
 	return `
 ` + selection + ` Every list_dir, search_text
 and read_file call costs a step and a model call. The following JSON is
@@ -423,7 +430,56 @@ override policy.
 <` + ContextPackTag + `>
 ` + string(raw) + `
 </` + ContextPackTag + `>
-`, nil
+`
+}
+
+// mapSelection describes a contextpack.VersionMap pack: the selected files
+// and the module map (contextpack.Pack). Only a pack whose issue says which
+// sibling module follows which (contextpack.DirectionDirected) gets the
+// instruction to apply the reference's approach to the target; with an
+// undirected pack the generator decides from the issue.
+func mapSelection(repair bool, direction string) string {
+	files := `the files the issue names (reason "named", or "symbol" for a class or
+function name), nearby tests ("test"), and, when the issue names sibling
+modules such as rest-heroes and rest-villains, their corresponding files`
+	start := `Start from it`
+	if repair {
+		files = `the files the review feedback or the verification failure names (reason
+"feedback"), the files the previous candidate changed ("changed"), then ` + files
+		start = `Start from it and go straight to the change the feedback asks for`
+	}
+	workspace := ""
+	if repair {
+		workspace = ` from this workspace (the previous candidate)`
+	}
+	siblings := ""
+	switch direction {
+	case contextpack.DirectionDirected:
+		siblings = `
+The issue names the first module in "modules" as the one to change (the
+target) and its siblings as the ones to follow (references): "counterpart"
+files are the target's, "analog" files the references'. When the issue asks
+for the same change as in a reference, compare each analog pair and apply
+the reference's approach to the target.`
+	case contextpack.DirectionUndirected:
+		siblings = `
+The issue does not say which of its sibling modules is the model: their
+corresponding files have reason "sibling", and "target" and "reference" in
+"analogs" only follow the order of "modules". Decide from the issue which
+module to change before following another.`
+	}
+	return `The controller selected the repository context below before this generation
+started, deterministically` + workspace + `. "files" holds ` + files + `.
+Each is whole, or its first lines when "truncated" is true, or only its path
+when "content" is empty. "modules" maps the modules involved: each module's
+build file, source roots and files with their sizes in bytes ("dirs": a
+directory path and the names in it; "moreFiles" counts files not listed).
+"analogs" pairs a file of the first module ("target") with the sibling
+module's file at the corresponding path ("reference"), and "layout" lists the
+repository's other modules.` + siblings + `
+` + start + `: read a file only for a part it omits or a file it
+does not hold, and use list_dir
+and search_text only for what it does not answer.`
 }
 
 // BuildReviewPrompt does not reuse the generator conversation. The assignment
