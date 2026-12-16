@@ -52,8 +52,13 @@ const Recipe = "repository-tests/v1"
 // out-of-memory killer stops the verification as an infrastructure outcome
 // instead of deciding on its partial evidence (a repairable
 // "candidate-failed", a "no-failing-test", or a pass checked against a
-// partial baseline report).
-const RulesVersion = "decide/v9"
+// partial baseline report); v10 adds the baseline noise rule (issue #1317,
+// see Decide): a test that already fails in the baseline report, or an
+// existing test the candidate did not change whose result differs between
+// the baseline and the cross run, is never fail-to-pass evidence, and a
+// candidate whose only such evidence is a test it changed that already
+// fails in the baseline is refused as "baseline-failing".
+const RulesVersion = "decide/v10"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
@@ -414,6 +419,15 @@ type Summary struct {
 	// unchanged): no test fails on the base code, and the reviewer must
 	// judge whether the update is the one requested and safe.
 	DependencyMaintenance bool `json:"dependencyMaintenance,omitempty"`
+	// With the baseline noise rule only (omitted otherwise, so other
+	// summaries are unchanged): tests that pass on the candidate and fail in
+	// the cross run but are not counted in FailToPass, because they already
+	// fail in the baseline report (BaselineNoise), or because they are
+	// existing tests in a file the candidate did not change whose result
+	// differs between the baseline and the cross run, two runs of the same
+	// test on the same base code (CrossNoise).
+	BaselineNoise int `json:"baselineNoise,omitempty"`
+	CrossNoise    int `json:"crossNoise,omitempty"`
 }
 
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
@@ -438,7 +452,10 @@ type Summary struct {
 //	"no-cross-report": with a report, the candidate run produced none, or
 //	the cross run produced none and the compile-failure rule does not apply;
 //	"regression": a test passing on the baseline no longer passes;
-//	"baseline-failing": without a report, the baseline does not pass;
+//	"baseline-failing": without a report, the baseline does not pass; with
+//	a report, no test fails on the base code other than baseline noise, and
+//	a test the candidate changed is among that noise (the baseline noise
+//	rule below);
 //	"already-satisfied": no candidate test fails on the base code, the
 //	candidate changes only test files and its new tests pass on the base
 //	code (the already-satisfied rule below);
@@ -597,6 +614,51 @@ type Summary struct {
 // repository's own tools) never qualifies: only the runner's observation
 // does. The delta refusals above still apply first, since they do not
 // depend on the runs.
+//
+// The baseline noise rule (decide/v10, issue #1317) keeps a flaky or
+// already failing test from counting as fail-to-pass evidence. With a
+// report, a test that passes on the candidate and fails in the cross run is
+// not counted in FailToPass when:
+//
+//   - it already fails in the baseline report (Summary.BaselineNoise): the
+//     base code fails it without the candidate's tests, so its failure in
+//     the cross run says nothing about them. This covers a test that errors
+//     because the environment was slow (an integration test whose packaged
+//     application did not report its start in time) as well as one the base
+//     code genuinely fails;
+//   - it is in the baseline report but its class, as the candidate run
+//     recorded it (Run.Classes), maps to none of the test files the
+//     candidate adds or modifies (Summary.CrossNoise): the baseline and the
+//     cross run executed the same test on the same base code, so a
+//     different result is nondeterminism, not evidence. A test the candidate
+//     modified (its class maps to the changed file) still counts.
+//
+// New tests (not in the baseline report) are read as before. A test failing
+// in the baseline was already no regression (only a test passing there
+// counts), so the rule changes only what proves fail-to-pass. When nothing
+// else fails on the base code and a test excluded as baseline noise maps to
+// a test file the candidate changed, the refusal is "baseline-failing", not
+// "no-failing-test": the candidate's evidence rests on a test the base code
+// already fails, and a repair asked for a failing test cannot change that.
+// Any other candidate without evidence stays "no-failing-test", which the
+// noise did not cause: the cross run showed none of its tests failing.
+//
+// Before decide/v10 a test that passed on the candidate and failed in the
+// cross run counted whatever the baseline showed, so an integration test
+// that failed to start in the cross run (or in both base code runs), in a
+// module the candidate never touched, passed a candidate whose own tests
+// failed nowhere. The rule is fail-closed: it only removes evidence, so it
+// can turn a pass into a refusal but never a refusal into a pass. Its cost
+// is yield: a candidate that fixes a test the base code already fails
+// without changing it, or that modifies an existing test in a language
+// whose classes do not map to files (as for the compile-failure rule: Go,
+// TypeScript, a Kotlin file named otherwise), no longer counts that test
+// and needs a new failing test instead.
+//
+// Gaming: a candidate cannot produce baseline noise, since the baseline runs
+// the base code only. Its tests run in the cross run, but there a failure of
+// an existing test it did not change is exactly what the rule discards, and
+// a failure in a file it changed counts as before.
 //
 // Decide applies the default Policy; see DecideWith.
 func Decide(v project.Verification, e Evidence) Decision {
@@ -763,14 +825,28 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 				s.Regressions++
 			}
 		}
+		// changedClasses holds the keys a class of a changed test file may
+		// have (the baseline noise rule); noiseInDelta records baseline
+		// noise in one of those files.
+		changedClasses, noiseInDelta := map[string]bool{}, false
+		for file := range tests {
+			fileClassKeys(file, changedClasses)
+		}
 		for id, status := range first.Tests {
-			// An explicit failure on the base code counts; a test that is
-			// skipped there proves nothing, and one that is missing counts
-			// only by the compile-failure rule, when it is new.
+			// An explicit failure on the base code counts, unless it is
+			// baseline noise; a test that is skipped there proves nothing,
+			// and one that is missing counts only by the compile-failure
+			// rule, when it is new.
 			cross, inCross := e.Cross.Tests[id]
-			_, inBaseline := e.Baseline.Tests[id]
+			base, inBaseline := e.Baseline.Tests[id]
+			changed := changedClasses[first.Classes[id]]
 			switch {
 			case status != Pass:
+			case cross == Fail && inBaseline && base == Fail:
+				s.BaselineNoise++
+				noiseInDelta = noiseInDelta || changed
+			case cross == Fail && inBaseline && !changed:
+				s.CrossNoise++
 			case cross == Fail:
 				s.FailToPass++
 			case !inCross && !inBaseline && compiled != nil && compiledClasses[first.Classes[id]]:
@@ -793,6 +869,9 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 			}
 			if len(tests) == 0 {
 				return result(false, "no-test-change")
+			}
+			if noiseInDelta {
+				return result(false, "baseline-failing")
 			}
 			if !nonTest && alreadySatisfied(e) {
 				return result(false, AlreadySatisfied)

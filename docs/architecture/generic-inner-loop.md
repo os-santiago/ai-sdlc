@@ -830,6 +830,68 @@ without its decision, and the flow console then shows the generic
 `uncertain`. The verifier, migrator and flow console images must come from
 the same revision. No chart value or installer option changes.
 
+### Baseline noise rule (`decide/v10`, issue #1317)
+
+Before `decide/v10` a test that passed on the candidate and failed in the
+cross run counted as fail-to-pass whatever the baseline showed. Since
+verification runs Failsafe integration tests that start the packaged
+application, such a test can fail because the application did not report
+its start in time under load (quarkus-super-heroes#87: rest-villains
+`UIResourceIT` errored with "Unable to determine the status of the running
+process"). A test in a module the candidate never touched that failed that
+way in the cross run (or in both the baseline and the cross run) and passed
+on the candidate passed a candidate whose own tests failed nowhere.
+
+With a report, a test that passes on the candidate and fails in the cross
+run is no longer counted in `failToPass` when:
+
+1. it already fails in the baseline report (`baselineNoise`): the base code
+   fails it without the candidate's tests, so its cross failure says nothing
+   about them;
+2. it is in the baseline report and its class, as the candidate run recorded
+   it, maps to none of the test files the candidate adds or modifies
+   (`crossNoise`): the baseline and cross trees differ only in the
+   candidate's test files, so a different result for an untouched test is
+   nondeterminism. A modified test still counts through the same class
+   mapping the [compile-failure rule](#verification-with-the-repositorys-own-tests-repository-testsv1)
+   uses.
+
+New tests are read as before, and a test failing in the baseline was already
+no regression. When nothing else fails on the base code and a baseline-noise
+test maps to a test file the candidate changed, the refusal is
+`baseline-failing` (until now only a no-report decision) instead of the
+repairable `no-failing-test`: the candidate's evidence rests on a test the
+base code already fails. Any other candidate without evidence stays
+`no-failing-test`. The summary carries both counts (omitted when zero, so
+other summaries are unchanged), and the independent reviewer is told how
+many tests were discarded.
+
+A baseline that fails only in an untouched test never refuses a candidate by
+itself, before or after this rule: such a test is neither a regression nor
+evidence. A flake in the candidate run stays `candidate-failed`, since one run
+cannot tell it from a regression the candidate caused. Neither is an
+infrastructure stop: unlike the [infrastructure kill rule](#infrastructure-kill-rule-decidev9-issue-1303),
+the runner observes nothing, and the only signal is untrusted test output.
+Lower the flake rate in the manifest instead (for Quarkus integration tests,
+`quarkus.test.wait-time`; see
+[project manifest installation](../operations/project-manifest-installation.md#run-the-tests-of-the-required-ci-check-integration-tests)).
+
+*Fail-closed.* The rule only removes evidence: it can turn a pass into a
+refusal, never a refusal into a pass. A candidate cannot produce baseline
+noise, since the baseline runs the base code only; in the cross run, a
+failure of an existing test it did not change is what the rule discards.
+The cost is yield: a candidate that fixes an existing failing test without
+changing it, or that modifies an existing test in a language whose classes
+do not map to files (Go, TypeScript, a Kotlin file named otherwise), needs a
+new failing test.
+
+**Upgrade.** Commands signed under `decide/v9` no longer verify, so drain the
+inner loop (no verification queued or claimed) before upgrading. No result
+line field, migration, chart value or installer option changes:
+`baseline-failing` is already an admitted refusal decision. The verifier and
+reviewer images must come from the same revision, as they already must (the
+reviewer decodes the summary strictly).
+
 **Known limits, for the reviewer.** A test file can weaken assertions or define
 its own entry point (for example `TestMain`). Rules cannot detect this; the
 read-only reviewer receives the changed test files for that judgement.

@@ -37,6 +37,21 @@ func TestReviewerSeesCompileFailureEvidence(t *testing.T) {
 	}
 }
 
+// Tests the baseline noise rule did not count (decide/v10, issue #1317) are
+// named for the reviewer, and a summary without them reads as before.
+func TestReviewerSeesBaselineNoise(t *testing.T) {
+	d, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CrossExitCode: 1, CandidateRuns: 1, TestReport: true, FailToPass: 1,
+		BaselineNoise: 2, CrossNoise: 1, ChangedTestFiles: []string{"rest-heroes/src/test/java/HeroPictureTests.java"}}})
+	text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: d})
+	if !strings.Contains(text, "Not counted as failing-to-passing: 2 tests that also fail in the baseline (baseline noise) and 1 existing tests") {
+		t.Fatal(text)
+	}
+	plain, _ := json.Marshal(repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{TestReport: true, FailToPass: 1, ChangedTestFiles: []string{}}})
+	if text := verificationSummary(verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: plain}); strings.Contains(text, "noise") {
+		t.Fatal(text)
+	}
+}
+
 // A dependency version update lists every changed coordinate for the
 // reviewer (issue #1036), and a summary without one reads as before.
 func TestReviewerSeesDependencyVersionChanges(t *testing.T) {

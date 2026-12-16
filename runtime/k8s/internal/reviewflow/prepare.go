@@ -377,6 +377,10 @@ func verificationSummary(b verificationflow.BehaviorProof) string {
 		text += fmt.Sprintf(" %d of the failing-to-passing tests count only because the base code could not compile the candidate's test files %s: this shows they depend on the change, not that they check the requested behaviour. Judge whether they do.",
 			s.CompileFailToPass, compiled)
 	}
+	if s.BaselineNoise > 0 || s.CrossNoise > 0 {
+		text += fmt.Sprintf(" Not counted as failing-to-passing: %d tests that also fail in the baseline (baseline noise) and %d existing tests the candidate did not change whose result differed between two runs of the base code (unstable). They pass on the candidate but prove nothing about it; the count above excludes them.",
+			s.BaselineNoise, s.CrossNoise)
+	}
 	if d.Reason == repositorytests.DependencyMaintenance && s.DependencyMaintenance {
 		text += " This verification passed in dependency maintenance mode (an installation policy), not by a failing test: no test fails on the base code. It passed only because the candidate changes no test file, every other change upgrades a dependency to a strictly newer release resolved into a sealed overlay, and the repository's existing, unchanged test suite passes on the base code and on the candidate. That shows only that the existing tests still pass, not that behaviour is unchanged where they do not reach, nor that the update is the one requested or safe: judge whether the version changes match the issue, and request changes for anything else."
 	}
