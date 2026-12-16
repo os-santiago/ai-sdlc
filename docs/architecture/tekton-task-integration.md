@@ -477,20 +477,30 @@ work touches:
   or a bare name that is the last segment of exactly one module directory
   (`api-client` for `packages/api-client`).
 - **Direction.** The issue's cues choose the target, the module to change.
-  The word before a module name, within its sentence and at most three words
-  back (skipping articles and `existing`/`current`), is a target cue (`to`,
-  `in`, `into`, `for`, `on`, `inside`, `within`) or a reference cue (`like`,
-  `following`, `follow`, `mirror`, `as`, `from`, `matching`, `per`, and
-  `similar to`, `according to`, `as in`). Cues count twice in the title. The
-  target is the one module whose target cues outnumber its reference cues
-  the most. Failing that, it is the one named module without a reference cue,
-  when every other module has a reference cue or only holds a selected file
-  (`Validate rest-heroes pictures the way Villain does`). Otherwise the
-  direction is unknown: `direction` is `undirected`, the modules keep their
-  order, the sibling files have reason `sibling`, and the prompt asks the
-  generator to decide from the issue instead of telling it to follow a
-  module. A pack with siblings carries `direction` (`directed` or
-  `undirected`), and `Valid` checks that the reasons agree with it.
+  The words before a module name, within its sentence and at most three
+  words back (skipping articles and `existing`/`current`), may hold a cue:
+  - a strong target cue: `to` or `into` (`add it to payment-service`), or a
+    change verb right before the name (`change`, `update`, `modify`,
+    `extend`, `harden`, `patch`, `bring`, `fix`);
+  - a weak target cue: `in`, `on`, `for`, `inside`, `within`. These are as
+    often about the reference (`the fix in rest-villains`, `added in
+    rest-villains`), so they never pick a target alone; they only break a tie
+    between strong candidates;
+  - a reference cue: `like`, `following`, `follow`, `mirror`, `as`, `from`,
+    `matching`, `per`, and `similar to`, `according to`, `as in`, `in line
+    with`.
+
+  Cues count twice in the title. The target is the module whose strong
+  target cues outnumber its reference cues the most; a tie the weak cues do
+  not break gives no direction. Without such a module, the target is the one
+  named module without a reference cue, when every other module has a
+  reference cue or only holds a selected file (`Validate rest-heroes
+  pictures the way Villain does`). Otherwise the direction is unknown:
+  `direction` is `undirected`, the modules keep their order, the sibling
+  files have reason `sibling`, and the prompt asks the generator to decide
+  from the issue instead of telling it to follow a module. A pack with
+  siblings carries `direction` (`directed` or `undirected`), and `Valid`
+  checks that the reasons agree with it.
 - **Siblings.** A later module in the same parent directory as the target
   whose name differs in exactly one word of letters (`rest-villains` for
   `rest-heroes`; at most 2) is a reference. Its files correspond to the
@@ -525,8 +535,8 @@ build file is out of scope, as in v1). A listing groups each directory's
 files together (by directory, then path). A pack that fails `Valid` degrades
 to the largest valid pack (without the layout and analog pairs, then without
 the module listings, then without the modules); one that stays invalid with
-its files alone is an error, which stops preparation, never a silent pack
-omission. The prompt describes the reasons, the listing, the analogs and the
+its files alone is an error, which stops preparation at the named step
+`context-pack`, never a silent pack omission. The prompt describes the reasons, the listing, the analogs and the
 layout; only a `directed` pack's prompt asks the generator to compare each
 analog pair and apply the reference's approach to the target.
 

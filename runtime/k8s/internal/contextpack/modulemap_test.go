@@ -69,6 +69,8 @@ func superHeroesBundle() workspacebundle.Bundle {
 		villainTst + "rest/VillainResourceTests.java":        "class VillainResourceTests {\n  void shouldCreateVillain() {}\n}\n",
 		villainTst + "rest/VillainPictureValidationTests.java": "class VillainPictureValidationTests {\n  void rejectsJavascriptPicture() {}\n" +
 			"  void rejectsDataPicture() {}\n  void rejectsSchemeRelativePicture() {}\n  void acceptsHttpsPicture() {}\n}\n",
+		"ops/pom.xml":         "<project/>\n",
+		"ops/deploy.sh":       "#!/bin/sh\n",
 		"rest-fights/pom.xml": "<project/>\n",
 		"rest-fights/src/main/java/io/quarkus/fight/Fight.java": "class Fight {}\n",
 		"ui-super-heroes/pom.xml":                               "<project/>\n",
@@ -78,9 +80,10 @@ func superHeroesBundle() workspacebundle.Bundle {
 
 func superHeroesManifest() project.Manifest {
 	return project.Manifest{
-		Publication:  project.Publication{Allow: []string{"**"}, Deny: []string{"**/private/**"}},
+		// ops is a manifest module wholly outside the publication scope.
+		Publication:  project.Publication{Allow: []string{"**"}, Deny: []string{"**/private/**", "ops/**"}},
 		Verification: &project.Verification{TestGlobs: []string{"**/src/test/**"}},
-		Tekton:       &project.Tekton{Modules: map[string]project.TektonModule{"rest-heroes": {}, "rest-villains": {}}},
+		Tekton:       &project.Tekton{Modules: map[string]project.TektonModule{"rest-heroes": {}, "rest-villains": {}, "ops": {}}},
 	}
 }
 
@@ -267,7 +270,7 @@ func TestModuleMapPathSafety(t *testing.T) {
 		}
 	}
 	raw, _ := json.Marshal(everyName)
-	for _, secret := range []string{".env", "server.key", "credentials", "private/notes", "notes.txt", "logo.png", ".github"} {
+	for _, secret := range []string{".env", "server.key", "credentials", "private/notes", "notes.txt", "logo.png", ".github", `"ops`, "deploy.sh"} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("the map mentions %q: %s", secret, raw)
 		}

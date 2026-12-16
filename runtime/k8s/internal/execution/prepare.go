@@ -441,10 +441,21 @@ func addContextPack(ctx context.Context, a *executor.Assignment, bundle workspac
 	}
 	pack, err := contextpack.BuildFocused(ctx, contextpack.Issue{Title: a.Title, Body: a.Body, AcceptanceCriteria: a.AcceptanceCriteria}, focus, bundle, m)
 	if err != nil {
-		return ErrAuthority
+		return contextPackStop(err)
 	}
 	a.ContextPack = pack
 	return nil
+}
+
+// contextPackStop is the stop for a context pack that could not be built: a
+// pack the selection could not make valid (contextpack.ErrInvalid) stops at
+// the named step "context-pack", so the diagnostic says what refused; any
+// other error (the preparation context ending) stays a plain authority stop.
+func contextPackStop(err error) error {
+	if errors.Is(err, contextpack.ErrInvalid) {
+		return authorityStop("context-pack")
+	}
+	return ErrAuthority
 }
 
 // WorkspaceFor marks the assignment of a repository verified with its own

@@ -254,3 +254,17 @@ func TestRepairPackStartsFromItemsAndParentChanges(t *testing.T) {
 		t.Fatalf("plain focus %+v", f)
 	}
 }
+
+// A pack the selection cannot make valid stops at the named step
+// "context-pack"; a cancelled preparation stays a plain authority stop.
+func TestInvalidContextPackStopsAtANamedStep(t *testing.T) {
+	var named interface{ AuthorityStep() string }
+	err := contextPackStop(contextpack.ErrInvalid)
+	if !errors.Is(err, ErrAuthority) || !errors.As(err, &named) || named.AuthorityStep() != "context-pack" {
+		t.Fatal("invalid pack stop", err)
+	}
+	err = contextPackStop(context.Canceled)
+	if err != ErrAuthority || errors.As(err, &named) {
+		t.Fatal("cancelled preparation stop", err)
+	}
+}

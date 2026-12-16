@@ -99,8 +99,12 @@ func TestDirectionalCuesChooseTheTarget(t *testing.T) {
 		{"Validate rest-villains pictures the way Hero does", "", "rest-villains"},
 		{"Picture validation", "rest-villains has it. Add it to rest-heroes as well.", "rest-heroes"},
 		{"Picture validation for rest-villains", "Similar to rest-heroes.", "rest-villains"},
+		// D02: "similar to", "according to" and "as in" follow, not change.
+		{"Picture validation for rest-heroes", "Similar to rest-villains.", "rest-heroes"},
+		{"Picture validation for rest-heroes", "According to rest-villains.", "rest-heroes"},
+		{"Change rest-heroes", "Do what was done as in rest-villains.", "rest-heroes"},
 		{"Picture validation", "Do in rest-heroes what was done as in rest-villains", "rest-heroes"},
-		{"fix(security): validate hero picture URLs in the rest-heroes API", "rest-villains already rejects these.", "rest-heroes"},
+		{"fix(security): validate hero picture URLs in the rest-heroes API", "rest-villains already rejects these. Follow the same approach as the rest-villains fix.", "rest-heroes"},
 	} {
 		p := mustBuild(t, Issue{Title: c.title, Body: c.body}, b, m)
 		if target, direction := roles(p); target != c.target || direction != DirectionDirected || p.Valid() != nil {
@@ -113,7 +117,42 @@ func TestDirectionalCuesChooseTheTarget(t *testing.T) {
 			}
 		}
 	}
-	for _, title := range []string{"Align picture validation between rest-heroes and rest-villains", "rest-heroes and rest-villains disagree on pictures"} {
+	// Weak cues ("in", "for") never pick a target alone: "the fix in X" is
+	// as often about the reference (issue #1002 re-audit B2').
+	for _, c := range []struct{ title, body, target string }{
+		{"Picture validation", "Use the code in `rest-villains` as the model and change `rest-heroes`.", "rest-heroes"},
+		{"Bring rest-heroes in line with rest-villains", "", "rest-heroes"},
+		{"Bring rest-villains in line with rest-heroes", "", "rest-villains"},
+		// D01: the title's strong cue outweighs one in the body.
+		{"Add picture validation to rest-heroes", "Then port it to rest-villains too.", "rest-heroes"},
+		{"Add picture validation to rest-villains", "Then port it to rest-heroes too.", "rest-villains"},
+		// D04: a cue does not cross a sentence boundary.
+		{"Picture validation", "It works like this. rest-heroes must change, following rest-villains.", "rest-heroes"},
+		// D05: a cue more than three words back does not count.
+		{"Picture validation", "Move to Java records first, rest-villains style, then change rest-heroes.", "rest-heroes"},
+		// "in line with X" follows X.
+		{"Make rest-heroes in line with rest-villains", "", "rest-heroes"},
+		// A weak cue breaks a tie between strong candidates.
+		{"Picture validation", "Add it to rest-heroes and to rest-villains, starting in rest-villains.", "rest-villains"},
+		// D06: fillers do not use up the cue window.
+		{"Picture validation", "The check in rest-villains: add it to the existing current rest-heroes too.", "rest-heroes"},
+	} {
+		p := mustBuild(t, Issue{Title: c.title, Body: c.body}, b, m)
+		if target, direction := roles(p); target != c.target || direction != DirectionDirected {
+			t.Fatalf("%q %q: target %q (%s), want %q", c.title, c.body, target, direction, c.target)
+		}
+	}
+	for _, title := range []string{"Align picture validation between rest-heroes and rest-villains", "rest-heroes and rest-villains disagree on pictures",
+		"The approach used in rest-villains should be applied; rest-heroes lacks it.",
+		"rest-heroes lacks the check that was added in rest-villains.",
+		"rest-villains lacks the check that was added in rest-heroes.",
+		// Only a weak cue for rest-heroes: no confident direction.
+		"Validate hero picture URLs in the rest-heroes API; rest-villains already rejects these",
+		// D07: strong cues tie and no weak cue breaks it.
+		"Add picture validation to rest-heroes and to rest-villains",
+		// Weak cues on both sides never direct.
+		"The bug in rest-villains also happens in rest-heroes",
+		"The bug in rest-heroes also happens in rest-villains"} {
 		p := mustBuild(t, Issue{Title: title, Body: "x"}, b, m)
 		if _, direction := roles(p); direction != DirectionUndirected || p.Valid() != nil {
 			t.Fatalf("%q: direction %q", title, direction)
