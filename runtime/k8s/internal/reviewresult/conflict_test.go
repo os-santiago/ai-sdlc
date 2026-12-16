@@ -28,7 +28,8 @@ func TestCriterionConflictMarker(t *testing.T) {
 		"marker emphasized":     {Result{Verdict: "request_changes", FinalMessage: "Why.\n**CRITERION-CONFLICT**\nVERDICT: request_changes"}, false},
 		"marker with text":      {Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT: criterion 4\nVERDICT: request_changes"}, false},
 		"marker lower case":     {Result{Verdict: "request_changes", FinalMessage: "Why.\ncriterion-conflict\nVERDICT: request_changes"}, false},
-		"marker only":           {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nVERDICT: request_changes"}, true},
+		"marker only":           {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nVERDICT: request_changes"}, false},
+		"marker blank before":   {Result{Verdict: "request_changes", FinalMessage: "\n  \nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
 		"withheld":              {Result{Verdict: "request_changes", FinalMessage: WithheldFeedback, FinalSHA256: authority.Digest([]byte(conflictMessage))}, false},
 		"redacted text unbound": {Result{Verdict: "request_changes", FinalMessage: conflictMessage, FinalSHA256: authority.Digest([]byte("other"))}, false},
 	} {
@@ -38,15 +39,21 @@ func TestCriterionConflictMarker(t *testing.T) {
 	}
 }
 
-// Any marker line, in any casing or markdown dress, marks a message, so an
-// approval that carries one is refused.
+// Only the strict form marks an approval, so it is refused; a marker
+// mentioned any other way, such as a "## Criterion-conflict" heading
+// followed by "None.", leaves a sound approval alone.
 func TestMarksCriterionConflict(t *testing.T) {
 	for message, want := range map[string]bool{
-		"Fine.\nVERDICT: approve":                         false,
-		"Fine.\nCRITERION-CONFLICT\nVERDICT: approve":     true,
-		"Fine.\n**criterion-conflict**\nVERDICT: approve": true,
-		"Fine.\n> CRITERION-CONFLICT\nVERDICT: approve":   true,
-		"No CRITERION-CONFLICT here.\nVERDICT: approve":   false,
+		"Fine.\nVERDICT: approve":                                    false,
+		"Fine.\nCRITERION-CONFLICT\nVERDICT: approve":                true,
+		"Fine.\nCRITERION-CONFLICT\n\nVERDICT: approve":              true,
+		"CRITERION-CONFLICT\nVERDICT: approve":                       false,
+		"Fine.\n**criterion-conflict**\nVERDICT: approve":            false,
+		"Fine.\n> CRITERION-CONFLICT\nVERDICT: approve":              false,
+		"## Criterion-conflict\nNone.\nVERDICT: approve":             false,
+		"Checked.\n## Criterion-conflict\nNone.\n\nVERDICT: approve": false,
+		"No CRITERION-CONFLICT here.\nVERDICT: approve":              false,
+		"Fine.\nCRITERION-CONFLICT\nVERDICT: request_changes":        false,
 	} {
 		if MarksCriterionConflict(message) != want {
 			t.Fatal(message)

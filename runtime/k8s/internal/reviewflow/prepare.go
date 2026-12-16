@@ -349,45 +349,53 @@ func excludedFilesNote(body string, excluded []string) string {
 // executedTestsNote is the review data's list of the changed test files
 // that verification executed and passed (issue #1022): the level
 // substitution rule (executor.ReviewLevelSubstitutionRule) counts a test as
-// executed only if its file is listed here. It is derived from the bound
-// behavior proof's decision and the manifest's test exclusions only, never
-// from the candidate's content: the changed test files of a passed v2
-// decision with a per-test report whose candidate runs all exited 0, minus
-// the files verification's test selection excludes. A weak decision (no
-// per-test report) lists nothing, so no level is substituted on it. The
-// proof binds no per-test identities, so a file the repository's own runner
-// configuration skips (which, like the exclusions, is not read) is not told
-// apart; the reviewer still judges whether the test is disabled or skipped.
-// It is "" when there is nothing to list or it does not fit the body bound
-// after body, like excludedFilesNote.
+// executed only if its file is listed here. It reads only the bound
+// behavior proof's decision, never the candidate's content: the
+// ExecutedTestFiles of a passed v2 decision (decide/v11) with a per-test
+// report whose candidate runs all exited 0, the changed test files of which
+// the candidate report has a passing case, minus any file verification's
+// test selection excludes. It never falls back to the changed test files
+// matching the test globs, which may be tests the runner skips, helpers or
+// fixtures. When the decision has changed test files but confirms none of
+// them ran (a weak decision, a report without classes, or a decision from an
+// earlier rule version), the note says so instead, and no level is
+// substituted. It is "" when there are no changed test files, or the note
+// does not fit the body bound after body, like excludedFilesNote.
 func executedTestsNote(body string, b verificationflow.BehaviorProof, excluded []string) string {
 	if b.Version != verificationflow.BehaviorProofV2 {
 		return ""
 	}
 	var d repositorytests.Decision
-	if authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed || !d.Summary.TestReport || d.Summary.Weak || d.Summary.CandidateExitCode != 0 || d.Summary.CandidateRuns < 1 {
+	if authority.DecodeStrict(b.Decision, &d) != nil || !d.Passed || len(d.Summary.ChangedTestFiles) == 0 {
 		return ""
-	}
-	skip := map[string]bool{}
-	for _, path := range excluded {
-		skip[path] = true
 	}
 	executed := []string{}
-	for _, path := range d.Summary.ChangedTestFiles {
-		if !skip[path] {
-			executed = append(executed, path)
+	if d.Summary.TestReport && !d.Summary.Weak && d.Summary.CandidateExitCode == 0 && d.Summary.CandidateRuns >= 1 {
+		skip := map[string]bool{}
+		for _, path := range excluded {
+			skip[path] = true
+		}
+		for _, path := range d.Summary.ExecutedTestFiles {
+			if !skip[path] {
+				executed = append(executed, path)
+			}
 		}
 	}
-	if len(executed) == 0 {
-		return ""
+	note := "\n\n" + UnconfirmedExecutionNote
+	if len(executed) > 0 {
+		raw, _ := json.Marshal(executed)
+		note = "\n\nChanged test files that verification executed and passed (its candidate report has a passing test in each, every candidate run passed, and its test selection does not exclude them): " + string(raw) + "."
 	}
-	raw, _ := json.Marshal(executed)
-	note := "\n\nChanged test files that verification executed and passed (every candidate run passed with a per-test report, and its test selection does not exclude them): " + string(raw) + "."
 	if len(body)+len(note) > executor.MaxBodyBytes {
 		return ""
 	}
 	return note
 }
+
+// UnconfirmedExecutionNote is the review data's fixed statement when the
+// verification decision confirms that none of the changed test files ran
+// (executedTestsNote): no level substitution may rely on them.
+const UnconfirmedExecutionNote = "Verification could not confirm which changed test files ran (no candidate report shows a passing test in any of them), so none of them counts as executed for level substitution."
 
 // changesNote is the review data's deterministic list of the candidate's
 // changes (reviewview.Changes.Note: changed candidate lines per file and the

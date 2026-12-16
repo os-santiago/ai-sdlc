@@ -28,21 +28,41 @@ const CriterionConflict = "criterion-conflict"
 //     not WithheldFeedback, and equal to SCC's pre-redaction digest when SCC
 //     reports one (the controller withholds any other text first, see
 //     WithholdUnboundFeedback);
-//   - the last non-empty line before the verdict line is exactly
-//     CriterionConflictLine, apart from surrounding spaces (no emphasis,
-//     quote or other text);
-//   - no other line of the message is that line, after trimming spaces and
-//     markdown marks, so a quoted or repeated marker never decides.
+//   - the message is in the strict marker form (strictMarker): at least one
+//     non-empty explanation line, then exactly CriterionConflictLine as the
+//     last non-empty line before the verdict line, and no other marker line
+//     anywhere, after trimming spaces and markdown marks, so a quoted or
+//     repeated marker never decides.
 //
 // Anything else is an ordinary request for changes, which keeps the review
-// repair path: a malformed marker spends a repair, never skips one.
+// repair path: a malformed or unexplained marker spends a repair, never
+// skips one.
 func (r Result) CriterionConflict() bool {
 	digest := authority.Digest([]byte(r.FinalMessage))
 	if r.Verdict != "request_changes" || r.FinalMessage == WithheldFeedback || (r.FinalSHA256 != "" && r.FinalSHA256 != digest) || digest != r.BoundFinalSHA256() {
 		return false
 	}
-	lines := strings.Split(strings.TrimSpace(r.FinalMessage), "\n")
-	if lines[len(lines)-1] != "VERDICT: request_changes" {
+	return strictMarker(r.FinalMessage, "VERDICT: request_changes")
+}
+
+// MarksCriterionConflict reports whether an approval's message carries the
+// marker in the strict form (strictMarker before "VERDICT: approve"). The
+// controller refuses such an approval: a reviewer that judged a criterion
+// unsatisfiable cannot also approve the candidate. A marker mentioned any
+// other way, for example a "## Criterion-conflict" heading followed by
+// "None.", is ignored, so a sound approval is never lost to a heading.
+func MarksCriterionConflict(message string) bool {
+	return strictMarker(message, "VERDICT: approve")
+}
+
+// strictMarker reports whether message ends with verdict as its last line,
+// the last non-empty line before it is exactly CriterionConflictLine (apart
+// from surrounding spaces: no emphasis, quote or other text), at least one
+// non-empty line precedes the marker, and no line before the marker is a
+// marker line in any casing or markdown dress (markerLine).
+func strictMarker(message, verdict string) bool {
+	lines := strings.Split(strings.TrimSpace(message), "\n")
+	if lines[len(lines)-1] != verdict {
 		return false
 	}
 	marker := len(lines) - 2
@@ -52,25 +72,16 @@ func (r Result) CriterionConflict() bool {
 	if marker < 0 || strings.TrimSpace(lines[marker]) != CriterionConflictLine {
 		return false
 	}
+	explained := false
 	for _, line := range lines[:marker] {
 		if markerLine(line) {
 			return false
 		}
-	}
-	return true
-}
-
-// MarksCriterionConflict reports whether any line of message is the
-// criterion conflict marker, after trimming spaces and markdown marks. The
-// controller refuses an approval that carries one: a reviewer that judged a
-// criterion unsatisfiable cannot also approve the candidate.
-func MarksCriterionConflict(message string) bool {
-	for _, line := range strings.Split(message, "\n") {
-		if markerLine(line) {
-			return true
+		if strings.TrimSpace(line) != "" {
+			explained = true
 		}
 	}
-	return false
+	return explained
 }
 
 func markerLine(line string) bool {

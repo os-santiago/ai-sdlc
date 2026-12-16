@@ -285,10 +285,8 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 	if result.Verdict != "approve" {
 		return proof, reject(ctx, db, claim, result)
 	}
-	// An approval that also marks a criterion conflict contradicts itself:
-	// it stops uncertain, without a proof.
 	stage = "approval-criterion-conflict"
-	if reviewresult.MarksCriterionConflict(result.FinalMessage) {
+	if approvalConflicts(result) {
 		return proof, ControllerError{Stage: stage}
 	}
 	stage = "item-verdicts"
@@ -304,6 +302,15 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return Proof{}, ControllerError{Stage: stage}
 	}
 	return proof, nil
+}
+
+// approvalConflicts reports an approval that also marks a criterion
+// conflict in the strict form (reviewresult.MarksCriterionConflict): it
+// contradicts itself and stops uncertain, without a proof. A marker
+// mentioned any other way, such as a "## Criterion-conflict" heading
+// followed by "None.", does not stop a sound approval.
+func approvalConflicts(result reviewresult.Result) bool {
+	return result.Verdict == "approve" && reviewresult.MarksCriterionConflict(result.FinalMessage)
 }
 
 // rejecter records a bound request for changes (*store.DB).

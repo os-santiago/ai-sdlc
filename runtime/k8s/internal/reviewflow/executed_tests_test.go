@@ -10,10 +10,17 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/verificationflow"
 )
 
+const (
+	villainIT      = "rest-villains/src/test/java/VillainResourceIT.java"
+	villainTest    = "rest-villains/src/test/java/VillainResourceTest.java"
+	villainService = "rest-villains/src/test/java/VillainServiceTest.java"
+)
+
 func executedProof(t *testing.T, edit func(*repositorytests.Decision)) verificationflow.BehaviorProof {
 	t.Helper()
 	d := repositorytests.Decision{Passed: true, Summary: repositorytests.Summary{CandidateRuns: 2, TestReport: true, FailToPass: 1,
-		ChangedTestFiles: []string{"rest-villains/src/test/java/VillainResourceIT.java", "rest-villains/src/test/java/VillainResourceTest.java", "rest-villains/src/test/java/VillainServiceTest.java"}}}
+		ChangedTestFiles:  []string{villainIT, villainTest, villainService},
+		ExecutedTestFiles: []string{villainTest, villainService}}}
 	if edit != nil {
 		edit(&d)
 	}
@@ -24,29 +31,45 @@ func executedProof(t *testing.T, edit func(*repositorytests.Decision)) verificat
 	return verificationflow.BehaviorProof{Version: verificationflow.BehaviorProofV2, Decision: raw}
 }
 
-// The review data lists the changed test files verification executed and
-// passed, the only files the level substitution rule may count (issue
-// #1022): a passed decision with a per-test report, minus the files the test
-// selection excludes. Anything weaker lists nothing.
-func TestExecutedTestsNoteListsOnlyExecutedPassingFiles(t *testing.T) {
-	excluded := []string{"rest-villains/src/test/java/VillainResourceIT.java"}
-	note := executedTestsNote("body", executedProof(t, nil), excluded)
-	if !strings.Contains(note, `["rest-villains/src/test/java/VillainResourceTest.java","rest-villains/src/test/java/VillainServiceTest.java"]`) || strings.Contains(note, "VillainResourceIT") {
+// The review data lists only the changed test files the decision shows ran
+// and passed (Summary.ExecutedTestFiles, issue #1022), never the changed
+// test files matching the globs: an IT class verification skipped is not
+// listed even when the selection does not exclude it.
+func TestExecutedTestsNoteListsOnlyReportedPassingFiles(t *testing.T) {
+	note := executedTestsNote("body", executedProof(t, nil), nil)
+	if !strings.Contains(note, `["`+villainTest+`","`+villainService+`"]`) || strings.Contains(note, "VillainResourceIT") {
 		t.Fatal(note)
 	}
-	if !strings.Contains(note, "Changed test files that verification executed and passed") {
-		t.Fatal(note)
+	if note := executedTestsNote("body", executedProof(t, nil), []string{villainService}); !strings.Contains(note, `["`+villainTest+`"]`) {
+		t.Fatal("an excluded file listed", note)
 	}
+	// A decision that confirms none of its changed test files ran says so,
+	// and never falls back to the changed files.
 	for name, edit := range map[string]func(*repositorytests.Decision){
-		"refused":            func(d *repositorytests.Decision) { d.Passed = false },
+		"no executed files":  func(d *repositorytests.Decision) { d.Summary.ExecutedTestFiles = nil },
 		"weak":               func(d *repositorytests.Decision) { d.Summary.TestReport, d.Summary.Weak = false, true },
 		"weak with report":   func(d *repositorytests.Decision) { d.Summary.Weak = true },
 		"candidate failed":   func(d *repositorytests.Decision) { d.Summary.CandidateExitCode = 1 },
 		"no candidate runs":  func(d *repositorytests.Decision) { d.Summary.CandidateRuns = 0 },
-		"no changed tests":   func(d *repositorytests.Decision) { d.Summary.ChangedTestFiles = []string{} },
-		"all tests excluded": func(d *repositorytests.Decision) { d.Summary.ChangedTestFiles = excluded },
+		"all files excluded": func(d *repositorytests.Decision) { d.Summary.ExecutedTestFiles = []string{villainTest} },
 	} {
-		if note := executedTestsNote("body", executedProof(t, edit), excluded); note != "" {
+		excluded := []string(nil)
+		if name == "all files excluded" {
+			excluded = []string{villainTest}
+		}
+		note := executedTestsNote("body", executedProof(t, edit), excluded)
+		if note != "\n\n"+UnconfirmedExecutionNote || strings.Contains(note, "src/test") {
+			t.Fatal(name, note)
+		}
+	}
+	for name, edit := range map[string]func(*repositorytests.Decision){
+		"refused": func(d *repositorytests.Decision) { d.Passed = false },
+		"no changed tests": func(d *repositorytests.Decision) {
+			d.Summary.ChangedTestFiles = []string{}
+			d.Summary.ExecutedTestFiles = nil
+		},
+	} {
+		if note := executedTestsNote("body", executedProof(t, edit), nil); note != "" {
 			t.Fatal(name, note)
 		}
 	}

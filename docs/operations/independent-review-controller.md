@@ -119,24 +119,37 @@ verification did not execute, or a test that does not exercise the stated
 behaviour does not cover the criterion.
 ```
 
-The executed files are not the reviewer's or the generator's claim:
-preparation lists them deterministically in the review data
-(`reviewflow.executedTestsNote`), from the bound behavior proof's decision
-and the manifest's test exclusions only:
+The executed files are not the reviewer's or the generator's claim, and not
+the changed files that match the manifest's test globs either (those may be
+tests the runner skips, such as an `*IT` class outside Surefire or a
+disabled class, or helpers and fixtures). The verification decision records
+them (`decide/v11`, `Summary.ExecutedTestFiles`): the changed test files of
+which the first candidate run's report has at least one passing case whose
+class maps to the file (the run's recorded classes, matched as the baseline
+noise rule matches them). Preparation lists them in the review data
+(`reviewflow.executedTestsNote`), from the bound behavior proof only:
 
 ```text
-Changed test files that verification executed and passed (every candidate run passed with a per-test report, and its test selection does not exclude them): ["rest-villains/src/test/java/.../VillainResourceTest.java"].
+Changed test files that verification executed and passed (its candidate report has a passing test in each, every candidate run passed, and its test selection does not exclude them): ["rest-villains/src/test/java/.../VillainResourceTest.java"].
 ```
 
-The list holds the decision's changed test files minus the files the test
-selection excludes, and only for a passed v2 decision with a per-test report
-(`junitPath`) whose candidate runs all exited 0. A weak decision (no report)
-lists nothing, so no level is substituted on it, and a file in an excluded
-class never counts. The proof binds no per-test identities, so a test the
-repository's own runner configuration skips is not told apart (that
-configuration is not read, as for the exclusions); the reviewer still judges
-whether a listed test is disabled or skipped. The list is left out when it
-does not fit the body bound, like the other notes.
+Only a passed v2 decision with a per-test report (`junitPath`) whose
+candidate runs all exited 0 lists files, and a file the test selection
+excludes never counts. When the decision has changed test files but confirms
+none of them ran (a weak decision without a report, a report without
+classes, or a decision recorded under an earlier rule version), the list is
+never rebuilt from the changed files; the data says instead:
+
+```text
+Verification could not confirm which changed test files ran (no candidate report shows a passing test in any of them), so none of them counts as executed for level substitution.
+```
+
+A file whose classes cannot be matched to its path (a class in another
+file, or a language the class mapping does not cover) is therefore not
+listed, and no level is substituted on it. The note is left out when it does
+not fit the body bound, like the other notes. `decide/v11` changes the
+recipe revision, so a verification command signed under `decide/v10` no
+longer verifies after the upgrade, as on every rule version change.
 
 ## Criterion conflicts
 
@@ -165,12 +178,15 @@ travels inside a request for changes and the controller derives the
 `criterion-conflict` verdict from it (`reviewresult.Result.CriterionConflict`).
 It holds only for a request for changes whose final message is the exact,
 provider-bound text (not the withheld fixed text, not rewritten by SCC's
-redaction), whose last non-empty line before the verdict line is exactly
-`CRITERION-CONFLICT`, and that has no other marker line (in any casing or
-markdown dress). Anything else is an ordinary request for changes and keeps
-the repair path: a malformed marker spends a repair, it never skips one. An
-approval that carries a marker line contradicts itself and stops uncertain
-(`approval-criterion-conflict`), without a proof.
+redaction), with at least one non-empty explanation line, then exactly
+`CRITERION-CONFLICT` as the last non-empty line before the verdict line, and
+no other marker line (in any casing or markdown dress). Anything else,
+including a bare marker without an explanation, is an ordinary request for
+changes and keeps the repair path: a malformed marker spends a repair, it
+never skips one. An approval that carries the marker in that same strict
+form contradicts itself and stops uncertain (`approval-criterion-conflict`),
+without a proof; any other mention, such as a `## Criterion-conflict` heading
+followed by `None.`, leaves the approval alone.
 
 A criterion conflict is recorded like any rejection
 (`store.RejectReviewCriterionConflict`: the same bindings, claim checks and

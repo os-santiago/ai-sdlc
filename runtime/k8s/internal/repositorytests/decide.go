@@ -55,8 +55,12 @@ const Recipe = "repository-tests/v1"
 // partial baseline report); v10 adds the baseline noise rule (issue #1317,
 // see Decide): a test that already fails in the baseline report, or an
 // existing test the candidate did not change whose result differs between
-// the baseline and the cross run, is never fail-to-pass evidence.
-const RulesVersion = "decide/v10"
+// the baseline and the cross run, is never fail-to-pass evidence; v11 adds
+// Summary.ExecutedTestFiles (issue #1022): the changed test files the
+// candidate report shows at least one passing case of, which the independent
+// review's level substitution rule counts as executed. It changes no
+// outcome, only the summary the proof binds.
+const RulesVersion = "decide/v11"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
 // than a defect of the candidate: the candidate changes only test files, and
@@ -464,6 +468,16 @@ type Summary struct {
 	// test on the same base code (CrossNoise).
 	BaselineNoise int `json:"baselineNoise,omitempty"`
 	CrossNoise    int `json:"crossNoise,omitempty"`
+	// ExecutedTestFiles (decide/v11, issue #1022) are the changed test
+	// files, sorted, at most MaxSummaryPaths, of which the first candidate
+	// run's report has at least one passing case whose class maps to the
+	// file (Run.Classes, changedTestClassKeys). It is the only evidence that
+	// a changed test file ran: a file matching the test globs may be a test
+	// the runner skips (an *IT class outside Surefire, a disabled class), a
+	// helper or a fixture. Omitted when there is none, including every
+	// decision without a report or without classes, so earlier summaries
+	// are unchanged.
+	ExecutedTestFiles []string `json:"executedTestFiles,omitempty"`
 }
 
 // Decide applies the reviewed rules. A non-pass decision carries one reason,
@@ -879,6 +893,7 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 		for file := range tests {
 			changedTestClassKeys(file, changedClasses)
 		}
+		s.ExecutedTestFiles = executedTestFiles(tests, first)
 		for id, status := range first.Tests {
 			// An explicit failure on the base code counts, unless it is
 			// baseline noise; a test that is skipped there proves nothing,
@@ -935,6 +950,39 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	}
 	s.FailToPass = 1
 	return pass()
+}
+
+// executedTestFiles returns the changed test files of which run's report
+// has at least one passing case whose recorded class maps to the file
+// (changedTestClassKeys), sorted and bounded by MaxSummaryPaths, or nil.
+// A file without such a case, or a run without classes, contributes
+// nothing: nothing else shows that a file's tests ran.
+func executedTestFiles(tests map[string]bool, run Run) []string {
+	passing := map[string]bool{}
+	for id, status := range run.Tests {
+		if class := run.Classes[id]; status == Pass && class != "" {
+			passing[class] = true
+		}
+	}
+	if len(passing) == 0 {
+		return nil
+	}
+	var out []string
+	for file := range tests {
+		keys := map[string]bool{}
+		changedTestClassKeys(file, keys)
+		for key := range keys {
+			if passing[key] {
+				out = append(out, file)
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	if len(out) > MaxSummaryPaths {
+		out = out[:MaxSummaryPaths]
+	}
+	return out
 }
 
 // InfrastructureStop names the infrastructure kill rule's outcome (see

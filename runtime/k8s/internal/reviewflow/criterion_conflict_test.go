@@ -56,3 +56,27 @@ func TestRejectionNamesTheCriterionConflictVerdict(t *testing.T) {
 		t.Fatal("approval conflict stage unnamed")
 	}
 }
+
+// An approval stops as approval-criterion-conflict only when it carries the
+// marker in the strict form; an approval whose text has a
+// "## Criterion-conflict" heading followed by "None." still publishes
+// (issue #1022, audit F2). Both messages parse as approvals.
+func TestApprovalStopsOnlyOnTheStrictMarker(t *testing.T) {
+	for message, stops := range map[string]bool{
+		"Checked the change and its tests.\n## Criterion-conflict\nNone.\nVERDICT: approve": false,
+		"Checked the change.\n**Criterion conflict:** none found.\nVERDICT: approve":        false,
+		"Checked the change.\nVERDICT: approve":                                             false,
+		"Criterion 2 contradicts criterion 3.\nCRITERION-CONFLICT\nVERDICT: approve":        true,
+	} {
+		verdict, err := reviewresult.Verdict(message)
+		if err != nil || verdict != "approve" {
+			t.Fatal("not an approval", message, err)
+		}
+		if approvalConflicts(reviewresult.Result{Verdict: verdict, FinalMessage: message}) != stops {
+			t.Fatal(message)
+		}
+	}
+	if approvalConflicts(reviewresult.Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT\nVERDICT: request_changes"}) {
+		t.Fatal("a request for changes is no approval")
+	}
+}
