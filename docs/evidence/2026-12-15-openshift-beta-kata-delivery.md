@@ -53,9 +53,11 @@ Pull request #85 merged at 14:10Z.
 After the delivery, production answered 400 for `javascript:` and `data:`
 picture values.
 
-The merged commit title ends in `[skip release]`. That is the fixed title
-ai-sdlc gives every merge (see [merge transport](../operations/merge-transport.md)).
-It does not mean the change skipped release: the build, release and
+The merged commit title ends in `[skip release]`. ai-sdlc puts that marker
+in every merge commit title it writes (see
+[merge transport](../operations/merge-transport.md)) so that a target
+repository's own release workflow does not also release the change. It does
+not stop the factory's own production stage: the build, release and
 deployment in the table happened after the merge.
 
 ### #87: not delivered
@@ -93,7 +95,7 @@ rejected, so it created no data. `GET /api/heroes/random` and
 
 ## Observations
 
-- Each verification attempt took about 7.2 to 7.4 minutes in Kata, for
+- On 2026-12-15, each verification attempt took about 7.2 to 7.4 minutes in Kata, for
   this repository's suite only (two modules with their integration tests).
 - Across both days, six issues ran: four were delivered (#82, #83, #88,
   #89), #75 was refused for scope and split into #82 and #83, and #87 was not
