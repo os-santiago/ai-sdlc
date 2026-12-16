@@ -259,17 +259,25 @@ def ensure(cluster, config, planned, own):
     return report
 
 
-def plan_step(config, namespace, namespace_by):
-    """--plan (offline): what the preflight checks and step 2 creates."""
+def plan_step(config, namespace, namespace_by, admin_group=None):
+    """--plan (offline): what the preflight checks and step 2 creates. A
+    console group equal to admin_group is the admin-group step's (plan)."""
     options = settings(config, namespace)
     secret = 'Secret ' + namespace + '/' + options['secretName'] + ' (key ' + SECRET_DATA_KEY + ')'
-    group = 'Group ' + options['group']
+    delegated = admin_group is not None and options['group'] == admin_group
+    refusal = ('(console.route.prepare is false)' if not options['prepare'] else
+               'when kubectl auth can-i create denies the administrator identity')
+    if delegated:
+        checked = (secret + ' exists, by name only (kubectl\'s server-side table, never its data); an absent one is '
+                   'refused with ' + REASON + ': ' + COOKIE_SECRET + ' ' + refusal + '. Group ' + options['group']
+                   + ' is admins.group: the admin-group step creates or adopts it, with admins.users, so this step '
+                   'neither checks, creates nor refuses it')
+    else:
+        checked = (secret + ' exists, by name only (kubectl\'s server-side table, never its data), and whether Group '
+                   + options['group'] + ' exists; an absent one is refused with ' + REASON + ': ' + COOKIE_SECRET
+                   + ' or ' + REASON + ': ' + GROUP_PART + ' ' + refusal)
     step = {'step': 'console-route-prerequisites',
-            'preflight': 'read-only, before any change: whether ' + secret + ' exists, by name only (kubectl\'s '
-                         'server-side table, never its data), and whether ' + group + ' exists; an absent one is '
-                         'refused with ' + REASON + ': ' + COOKIE_SECRET + ' or ' + REASON + ': ' + GROUP_PART + ' '
-                         + ('(console.route.prepare is false)' if not options['prepare'] else
-                            'when kubectl auth can-i create denies the administrator identity'),
+            'preflight': 'read-only, before any change: whether ' + checked,
             'neverReplaced': 'an existing Secret or Group is left as it is and reported present (a new cookie secret '
                              'would sign every user out)'}
     if options['prepare']:
@@ -277,9 +285,10 @@ def plan_step(config, namespace, namespace_by):
             {'kind': 'Secret', 'namespace': namespace, 'name': options['secretName'], 'keys': [SECRET_DATA_KEY],
              'value': '%d random bytes, hex, generated in-process (Python secrets) and sent on kubectl create\'s '
                       'stdin; never printed, logged, stored or read back' % SECRET_BYTES,
-             'namespaceCreatedBy': namespace_by},
-            {'kind': 'Group', 'name': options['group'], 'users': options['members'] or '(none: add the console\'s '
-                                                                                         'users afterwards)'}]
+             'namespaceCreatedBy': namespace_by}]
+        if not delegated:
+            step['createIfAbsent'].append({'kind': 'Group', 'name': options['group'], 'users': options['members'] or (
+                '(none: add the console\'s users afterwards)')})
         step['report'] = 'each object with created or present only'
     return step
 

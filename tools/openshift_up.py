@@ -1565,7 +1565,8 @@ def plan_up(config):
     if 'route' in config.get('console', {}):
         steps.append(route_prerequisites.plan_step(
             config, RELEASE_NAMESPACE, 'installer-identity (the bootstrap tier prepares it)' if service_account_mode(config)
-            else 'this step, as installer-identity would prepare it (installerIdentity.mode kubeconfig)'))
+            else 'this step, as installer-identity would prepare it (installerIdentity.mode kubeconfig)',
+            admin_group(config)))
         steps.append(console_route_dns_plan_step(config))
     for step in steps:
         step['identity'] = 'admin'

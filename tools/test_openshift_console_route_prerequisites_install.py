@@ -321,6 +321,16 @@ class PrerequisiteTests(base.Base):
         self.assertIn('console.route.prepare is false', step['preflight'])
         self.assertNotIn('console-route-prerequisites', [s['step'] for s in self.plan(console=None)['steps']])
 
+    def test_plan_leaves_the_admin_group_as_console_group_to_the_admin_group_step(self):
+        for prepare in (True, False):
+            with self.subTest(prepare=prepare):
+                steps = self.plan(console=console(group='ai-sdlc-admins', prepare=prepare))['steps']
+                step = next(s for s in steps if s['step'] == 'console-route-prerequisites')
+                self.assertNotIn(MISSING + ': group', step['preflight'])
+                self.assertIn('admins.group: the admin-group step creates or adopts it', step['preflight'])
+                self.assertEqual([i['kind'] for i in step.get('createIfAbsent', [])], ['Secret'] if prepare else [])
+                self.assertIn('admin-group', [s['step'] for s in steps])
+
     def test_status_reports_both_prerequisites(self):
         fake = base.registry_cluster()
         code, out = self.main(['status', '--config', str(self.write(console=console()))], fake)
