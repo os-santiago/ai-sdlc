@@ -980,13 +980,18 @@ class DockerDependentTestTests(unittest.TestCase):
         self.assertEqual(self.plan(many)[0], {'.': ('skip-its', None)})
         self.assertEqual(self.plan(dict(many, **{self.TESTS + 'C0IT.java': 'class C0IT {}'}))[0]['.'][0], 'exclude')
 
-    def test_quarkus_container_image_and_failsafe_docker_configuration_skip_integration_tests(self):
+    def test_quarkus_container_image_builds_and_failsafe_docker_configuration(self):
         quarkus = self.base({
             'pom.xml': pom('orders', ['io.quarkus:quarkus-junit5', 'io.quarkus:quarkus-container-image-jib']),
             'src/main/resources/application.properties': 'quarkus.container-image.build=true\n',
             self.TESTS + 'OrdersResourceIT.java': 'package org.example;\n@QuarkusIntegrationTest\nclass OrdersResourceIT {}\n'})
-        self.assertEqual(self.plan(quarkus)[0], {'.': ('skip-its', None)})
-        self.assertIn('OrdersResourceIT', ' '.join(self.plan(quarkus)[1]['.']))
+        # The image is built in the package phase, before Failsafe: -DskipITs
+        # cannot avoid the engine, so the module gets the placeholder.
+        self.assertEqual(self.plan(quarkus)[0], {'.': ('placeholder', None)})
+        self.assertIn('-Dquarkus.container-image.build=false builds the jar instead', ' '.join(self.plan(quarkus)[1]['.']))
+        no_its = dict(quarkus)
+        del no_its[self.TESTS + 'OrdersResourceIT.java']
+        self.assertEqual(self.plan(no_its)[0], {'.': ('placeholder', None)})
         # Without the image build, @QuarkusIntegrationTest runs the jar: no Docker.
         jar = dict(quarkus, **{'src/main/resources/application.properties': 'quarkus.http.port=8080\n'})
         self.assertEqual(self.plan(jar)[0], {})
@@ -1181,7 +1186,79 @@ class DockerDependentTestTests(unittest.TestCase):
         in_pom = dict(files, **{'pom.xml': pom('orders', ['io.quarkus:quarkus-container-image-docker']).replace(
             '<packaging>', '<properties><quarkus.container-image.build>true</quarkus.container-image.build>'
             '</properties><packaging>'), 'src/main/resources/application.properties': ''})
-        self.assertEqual(self.plan(in_pom)[0], {'.': ('skip-its', None)})
+        self.assertEqual(self.plan(in_pom)[0], {'.': ('placeholder', None)})
+
+    def test_test_selection_in_a_profile_is_kept(self):
+        """Review: a profile (active by default or not) that selects
+        Failsafe's tests would be replaced by -Dit.test."""
+        container_it = {self.TESTS + 'PostgresIT.java': CONTAINER_IT % 'PostgresIT'}
+        for activation in ('<activation><activeByDefault>true</activeByDefault></activation>', ''):
+            profile = ('<profiles><profile><id>checks</id>%s<build><plugins>%s</plugins></build></profile></profiles>'
+                       % (activation, plugin('org.apache.maven.plugins', 'maven-failsafe-plugin',
+                                             '<configuration><includes><include>**/*Check.java</include></includes>'
+                                             '</configuration>')))
+            files = self.base(dict(container_it, **{'pom.xml': pom('orders').replace('</project>', profile + '</project>')}))
+            self.assertEqual(self.plan(files)[0], {'.': ('skip-its', None)}, activation)
+
+    def test_docker_plugins_count_only_with_a_goal_verify_runs(self):
+        idle = ['<executions/>', '<executions><execution><id>x</id></execution></executions>',
+                '<executions><execution><phase>install</phase><goals><goal>build</goal></goals></execution></executions>',
+                '<executions><execution><phase>none</phase><goals><goal>start</goal></goals></execution></executions>']
+        for body in idle:
+            files = self.base({'pom.xml': with_build(pom('orders'), [plugin('io.fabric8', 'docker-maven-plugin', body)])})
+            self.assertEqual(self.plan(files)[0], {}, body)
+        bound = ('<executions><execution><phase>pre-integration-test</phase><goals><goal>start</goal></goals>'
+                 '</execution></executions>')
+        files = self.base({'pom.xml': with_build(pom('orders'), [plugin('io.fabric8', 'docker-maven-plugin', bound)])})
+        plan, notes, _ = self.plan(files)
+        self.assertEqual(plan, {'.': ('placeholder', None)})
+        self.assertIn('has goals bound to the build (start)', ' '.join(notes['.']))
+
+    def test_a_truncated_test_source_makes_the_scan_incomplete(self):
+        files = self.base({self.TESTS + 'LongIT.java': 'class LongIT {\n' + '// x\n' * (init.MAX_READ // 5) +
+                           'org.testcontainers.containers.GenericContainer c;\n}\n'})
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(files, directory)
+            sources, complete = init._test_sources(root, [init.MAX_TEST_BYTES])
+            self.assertFalse(complete)
+            self.assertEqual(len(sources[self.TESTS + 'LongIT.java']), init.MAX_READ)
+            plan, notes, _ = init._docker_plan(root, ['.'])
+        self.assertEqual(plan, {})
+        self.assertTrue(notes['.'][0].startswith('WARNING: . has more test sources than init-manifest reads'))
+        self.assertIn('256 KiB per file', notes['.'][0])
+
+    def test_a_long_exclusion_list_falls_back_to_skipping_integration_tests(self):
+        """Review: one module's exclusion list must not overflow the
+        1,024-byte command argument."""
+        names = ['C%d' % i + 'X' * 62 + 'IT' for i in range(init.MAX_DOCKER_EXCLUSIONS)]
+        files = self.base({self.TESTS + n + '.java': CONTAINER_IT % n for n in names})
+        manifest, notes = self.propose(files)
+        script = manifest['verification']['command'][2]
+        self.assertLessEqual(len(script.encode()), init.MAX_COMMAND_ARG)
+        self.assertIn('case $m in .) x=-DskipITs;; esac', script)
+        self.assertTrue(any(n.startswith('WARNING: . runs with -DskipITs') and 'does not fit the 1024-byte command' in n
+                            for n in notes))
+        self.assertFalse(any(n.startswith('WARNING: . excludes') for n in notes))
+        # Short names still fit and keep the exclusion.
+        short = self.base({self.TESTS + 'C%dIT.java' % i: CONTAINER_IT % ('C%dIT' % i) for i in range(8)})
+        self.assertIn("x='-Dit.test=IT*,*IT,*ITCase,!C0IT", self.propose(short)[0]['verification']['command'][2])
+
+    def test_the_case_count_leaves_out_skipped_and_excluded_tests(self):
+        """Review: tests the plan does not run are not counted against the
+        report bound."""
+        many = ''.join('@Test void t%d() {}\n' % i for i in range(60))
+        its = {self.TESTS + 'Box%dIT.java' % i: (CONTAINER_IT % ('Box%dIT' % i)).replace('@Test void works() {}', many)
+               for i in range(9)}
+        skipped = self.base(its)
+        self.assertEqual(self.plan(skipped)[0], {'.': ('skip-its', None)})
+        _, notes = self.propose(skipped)
+        self.assertFalse(any('test cases' in n for n in notes), notes)
+        excluded = self.base({k: v for k, v in list(its.items())[:8]})
+        self.assertEqual(self.plan(excluded)[0]['.'][0], 'exclude')
+        _, notes = self.propose(excluded)
+        self.assertFalse(any('test cases' in n for n in notes), notes)
+        self.assertEqual(init._planned_cases({'a/T.java': '@Test @Test', 'a/XIT.java': '@Test', 'a/ITEMTest.java': '@Test'},
+                                             ('skip-its', None)), 3)
 
     def test_the_byte_budget_and_depth_cap_stop_the_scan(self):
         files = self.base({self.TESTS + 'A%d.java' % i: 'x' * 100 for i in range(4)})

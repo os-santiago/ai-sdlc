@@ -1140,17 +1140,40 @@ def _text(element, name):
 
 def _selects_tests(poms, artifact):
     """Whether any POM configures which classes the plugin artifact runs
-    (_SELECTION_TAGS), in its build plugins or plugin management,
-    executions included."""
+    (_SELECTION_TAGS), in its build plugins or plugin management, in the
+    main build or any profile, executions included."""
     for pom in poms:
-        build = pom.find('build') if pom is not None else None
-        plugins = _children(build, 'plugins') + _children(build.find('pluginManagement') if build is not None else None,
-                                                          'plugins')
+        builds = [pom.find('build') if pom is not None else None]
+        # Every profile counts, active by default or not: CI may activate one.
+        builds += [profile.find('build') for profile in _children(pom, 'profiles')]
+        plugins = []
+        for build in builds:
+            plugins += _children(build, 'plugins') + \
+                _children(build.find('pluginManagement') if build is not None else None, 'plugins')
         for plugin in plugins:
             if _text(plugin, 'artifactId') == artifact and \
                     any(e.tag in _SELECTION_TAGS[artifact] for e in plugin.iter() if isinstance(e.tag, str)):
                 return True
     return False
+
+
+# Phases a `mvn verify` does not reach: an execution bound there (or to
+# none) does not run.
+_PHASES_AFTER_VERIFY = {'install', 'deploy', 'none'}
+
+
+def _bound_goals(plugin):
+    """The goals of the plugin's executions that a `mvn verify` may run: an
+    execution with at least one goal, whose phase is not after verify. An
+    execution without a phase runs at its goal's default phase, which this
+    scan cannot know, so it counts."""
+    goals = []
+    for execution in _children(plugin, 'executions'):
+        phase = _text(execution, 'phase')
+        if phase in _PHASES_AFTER_VERIFY:
+            continue
+        goals += [g.text.strip() for g in _children(execution, 'goals') if g.text and g.text.strip()]
+    return goals
 
 
 def _pom_parts(pom):
@@ -1200,6 +1223,11 @@ def _test_sources(module_root, budget):
                 text = _read(Path(entry.path))
                 budget[0] -= len(text)
                 found[Path(entry.path).relative_to(module_root).as_posix()] = text
+                try:
+                    # _read keeps the first MAX_READ bytes: the rest is unread.
+                    complete = complete and entry.stat(follow_symlinks=False).st_size <= MAX_READ
+                except OSError:
+                    complete = False
     return found, complete
 
 
@@ -1232,8 +1260,9 @@ def _docker_evidence(root, module, sources):
                 'excludable': [], 'phase': [], 'unsafe': [], 'gated': []}
     for plugin in plugins:
         coordinates = (_text(plugin, 'groupId') or 'org.apache.maven.plugins', _text(plugin, 'artifactId'))
-        if coordinates in _DOCKER_PLUGINS and plugin.find('executions') is not None:
-            evidence['unsafe'].append('the build plugin %s:%s has goals bound to the build' % coordinates)
+        if coordinates in _DOCKER_PLUGINS and _bound_goals(plugin):
+            evidence['unsafe'].append('the build plugin %s:%s has goals bound to the build (%s)'
+                                      % (coordinates + (', '.join(_bound_goals(plugin)[:4]),)))
         if coordinates[1] == 'maven-failsafe-plugin' and \
                 re.search(r'docker|testcontainers', ElementTree.tostring(plugin, encoding='unicode'), re.I):
             evidence['phase'].append('the Failsafe plugin configuration names Docker or Testcontainers')
@@ -1253,11 +1282,13 @@ def _docker_evidence(root, module, sources):
     image_build = properties.get('quarkus.container-image.build', '').lower() == 'true' or \
         bool(re.search(r'<quarkus\.container-image\.build>\s*true\s*<', pom_text))
     if image_build and any(e in pom_text for e in _QUARKUS_IMAGE_EXTENSIONS):
-        launched = sorted(names[p] for p, t in sources.items()
-                          if _FAILSAFE_NAME.fullmatch(names[p]) and '@QuarkusIntegrationTest' in t)
-        if launched:
-            evidence['phase'].append('@QuarkusIntegrationTest runs the container image the build makes '
-                                     '(quarkus.container-image.build=true): %s' % ', '.join(launched[:4]))
+        # The image is built in the package phase, before Failsafe, and the
+        # Docker, Podman and Jib (without push) builders need an engine; a
+        # push needs the network. -DskipITs does not stop it.
+        evidence['unsafe'].append('the build makes a container image in the package phase '
+                                  '(quarkus.container-image.build=true), which needs a container engine; '
+                                  '-Dquarkus.container-image.build=false builds the jar instead, and '
+                                  '@QuarkusIntegrationTest then tests the jar, not the image')
 
     def surefire_runs(path):
         # A concrete class that Surefire's selection may pick: a default
@@ -1310,6 +1341,14 @@ def _exclusion(classes):
                                                                         ','.join('!' + c for c in classes))
 
 
+def _skip_its_note(shown, reasons):
+    return ('WARNING: %s runs with -DskipITs, so verification runs none of its integration tests and CI runs them '
+            'all: %s, and the offline verifier has no Docker. A candidate that breaks only an integration test then '
+            'passes verification and fails CI. Exclude only the tests that need Docker '
+            '(-Dit.test=IT*,*IT,*ITCase,!Name, if the POM selects no Failsafe includes), or give them a reviewed '
+            'verification.services entry, if you can.' % (shown, '; '.join(_visible(r) for r in reasons[:4])))
+
+
 def _docker_plan(root, modules):
     """(plan, notes, sources) of the Maven modules:
 
@@ -1329,8 +1368,9 @@ def _docker_plan(root, modules):
         shown = _visible(module)
         if not complete:
             notes.append('WARNING: %s has more test sources than init-manifest reads (%d files per module, %d MiB in '
-                         'all), so tests that need Docker may be missed. Check the integration tests the required CI '
-                         'check runs before installing.' % (shown, MAX_TEST_FILES, MAX_TEST_BYTES // (1024 * 1024)))
+                         'all, %d KiB per file, %d directory levels), so tests that need Docker may be missed. Check the integration tests the required CI '
+                         'check runs before installing.' % (shown, MAX_TEST_FILES, MAX_TEST_BYTES // (1024 * 1024), MAX_READ // 1024,
+                            MAX_TEST_DEPTH))
         if evidence['gated']:
             notes.append('%s has tests that skip themselves without Docker (%s): CI, which has Docker, runs them, and '
                          'verification skips them. Check the skipped tests in the first JUnit report; where a test '
@@ -1348,11 +1388,7 @@ def _docker_plan(root, modules):
                          % (shown, '; '.join(_visible(r) for r in evidence['unsafe'][:4]), DOCKER_PLACEHOLDER))
         elif evidence['phase']:
             plan[module] = ('skip-its', None)
-            notes.append('WARNING: %s runs with -DskipITs, so verification runs none of its integration tests and CI '
-                         'runs them all: %s, and the offline verifier has no Docker. A candidate that breaks only an '
-                         'integration test then passes verification and fails CI. Exclude only the tests that need '
-                         'Docker (-Dit.test=IT*,*IT,*ITCase,!Name, if the POM selects no Failsafe includes), or give them a reviewed verification.services entry, if you can.'
-                         % (shown, '; '.join(_visible(r) for r in evidence['phase'][:4])))
+            notes.append(_skip_its_note(shown, evidence['phase']))
         elif evidence['excludable']:
             plan[module] = ('exclude', evidence['excludable'])
             notes.append('WARNING: %s excludes the integration tests %s (-Dit.test), because they start containers and '
@@ -1397,12 +1433,27 @@ def _test_cases(sources):
     return total
 
 
+def _planned_cases(sources, planned):
+    """_test_cases of the sources a module's Docker plan entry still runs:
+    without the integration tests it skips (Failsafe names that are not also
+    Surefire names) or the classes it excludes."""
+    action, classes = planned or (None, None)
+    if action == 'skip-its':
+        sources = {p: t for p, t in sources.items()
+                   if not _FAILSAFE_NAME.fullmatch(_stem(p)) or _SUREFIRE_NAME.fullmatch(_stem(p))}
+    elif action == 'exclude':
+        sources = {p: t for p, t in sources.items() if _stem(p) not in classes}
+    return _test_cases(sources)
+
+
 def _case_notes(cases, modules, notes):
     """Review notes on the report's case bound for a lower bound of cases."""
     if cases > MAX_REPORT_CASES:
-        notes.append('WARNING: the verified modules have at least %d test cases (a static count), more than the %d '
-                     'cases the verifier reads from one JUnit report: it refuses the report, so no verification can '
-                     'decide. Verify fewer modules (--module), one installation per group.' % (cases, MAX_REPORT_CASES))
+        notes.append('WARNING: the verified modules have at least %d test cases by a static count of test annotations '
+                     '(integration tests the proposal skips or excludes are not counted), more than the %d cases the '
+                     'verifier reads from one JUnit report. A report over that bound is refused, and then no '
+                     'verification can decide: count the cases of a local run, and verify fewer modules (--module), '
+                     'one installation per group, if it is over.' % (cases, MAX_REPORT_CASES))
     elif cases > NEAR_REPORT_CASES:
         notes.append('The verified modules (%s) have at least %d test cases (a static count; parameterized and '
                      'dynamic tests add more), close to the %d cases the verifier reads from one JUnit report. Count '
@@ -1483,6 +1534,19 @@ def _jvm(ecosystem, root, modules, notes):
         budget = [MAX_TEST_BYTES]
         plan, docker_notes, sources = {}, {}, {m: _test_sources(root / _prefix(m), budget)[0] for m in modules}
     modules = _fit_modules(ecosystem, root, modules, notes, plan)
+    # One module can still overflow the command argument with a long
+    # exclusion list: skip those modules' integration tests instead, longest
+    # list first, each with its own WARNING.
+    while len(_jvm_script(ecosystem, root, modules, _reports(ecosystem), plan).encode()) > MAX_COMMAND_ARG:
+        excluding = [m for m in modules if plan.get(m, (None,))[0] == 'exclude']
+        if not excluding:
+            break
+        module = max(excluding, key=lambda m: len(_exclusion(plan[m][1])))
+        classes, shown = plan[module][1], _visible(module)
+        plan[module] = ('skip-its', None)
+        docker_notes[module] = [n for n in docker_notes[module] if not n.startswith('WARNING: %s excludes ' % shown)]
+        docker_notes[module].append(_skip_its_note(shown, ['excluding %s does not fit the %d-byte command'
+                                                           % (', '.join(classes), MAX_COMMAND_ARG)]))
     env, services, taken = {}, [], set()
     reports = _reports(ecosystem)
     harness = list(HARNESS[ecosystem])
@@ -1561,7 +1625,7 @@ def _jvm(ecosystem, root, modules, notes):
     modules = verified
     for module in modules:
         notes.extend(docker_notes.get(module, []))
-    _case_notes(sum(_test_cases(sources[m]) for m in modules), modules, notes)
+    _case_notes(sum(_planned_cases(sources[m], plan.get(m)) for m in modules), modules, notes)
     if quarkus:
         harness.append('**/src/main/resources/import.sql')
     script = _jvm_script(ecosystem, root, modules, reports, plan)
