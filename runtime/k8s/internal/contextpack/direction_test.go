@@ -226,3 +226,20 @@ func TestPairsNeverReachIneligibleCounterparts(t *testing.T) {
 		t.Fatal("fixture: the binary counterpart is in the bundle")
 	}
 }
+
+// A module whose own directory is src (a manifest module "src" with
+// src/pom.xml) has its source roots directly below it: src/main/java.
+func TestSourceRootsOfASrcModule(t *testing.T) {
+	files := map[string]string{"src/pom.xml": "<project/>\n", "src/main/java/Document.java": "class Document {}\n",
+		"src/test/java/DocumentTest.java": "class DocumentTest {}\n", "src/main/resources/application.properties": "x=1\n",
+		"src/main/resources/deep/a/b/c.txt": "x\n"}
+	p := mustBuild(t, Issue{Title: "Document", Body: "x"}, bundleOf(files), everything)
+	if p == nil || len(p.Modules) != 1 || p.Modules[0].Path != "src" ||
+		!slices.Equal(p.Modules[0].Roots, []string{"src/main/java", "src/main/resources", "src/test/java"}) || p.Modules[0].MoreFiles != 1 {
+		t.Fatalf("roots of the src module: %+v", p)
+	}
+	if got := listed(p.Modules[0]); !slices.Equal(got, []string{"src/pom.xml", "src/main/java/Document.java", "src/main/resources/application.properties",
+		"src/test/java/DocumentTest.java"}) {
+		t.Fatalf("listing %q", got)
+	}
+}

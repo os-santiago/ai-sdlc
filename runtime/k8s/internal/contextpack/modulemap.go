@@ -453,31 +453,42 @@ func (s *selector) tier(module, file string) int {
 	if module != "." {
 		rel = strings.TrimPrefix(file, module+"/")
 	}
-	segments := strings.Split(rel, "/")
-	if len(segments) == 1 {
+	if !strings.Contains(rel, "/") {
 		return 1
 	}
-	if segments[0] == "src" && len(segments) >= 4 && len(segments)-3 <= 2 {
+	if r, below := sourceRoot(module, file); r != "" && below <= 2 {
 		return 1
 	}
 	return 2
 }
 
-// root is a module file's source root (module/src/<set>/<kind>), or "".
+// root is a module file's source root, or "".
 func root(module, file string) string {
+	r, _ := sourceRoot(module, file)
+	return r
+}
+
+// sourceRoot is a module file's source root, src/<set>/<kind> below the
+// module (rest/src/main/java), or <set>/<kind> below a module whose own
+// directory is src (src/main/java for the module src), and the number of
+// path segments below it; "" when the file is under no source root.
+func sourceRoot(module, file string) (string, int) {
 	rel := file
 	if module != "." {
 		rel = strings.TrimPrefix(file, module+"/")
 	}
 	segments := strings.Split(rel, "/")
-	if len(segments) < 4 || segments[0] != "src" {
-		return ""
+	switch {
+	case len(segments) >= 4 && segments[0] == "src":
+		r := strings.Join(segments[:3], "/")
+		if module != "." {
+			r = module + "/" + r
+		}
+		return r, len(segments) - 3
+	case module != "." && path.Base(module) == "src" && len(segments) >= 3:
+		return module + "/" + strings.Join(segments[:2], "/"), len(segments) - 2
 	}
-	r := strings.Join(segments[:3], "/")
-	if module != "." {
-		r = module + "/" + r
-	}
-	return r
+	return "", 0
 }
 
 // buildFile is the module's first eligible build file (buildFiles order).
