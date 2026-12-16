@@ -1,10 +1,12 @@
 package repositorytests
 
 import (
+	"strings"
 	"testing"
 
 	delta "github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
 // Issue #1100 (quarkus-super-heroes #43): the requested endpoint already
@@ -46,7 +48,8 @@ func TestAlreadySatisfiedNeedsEveryCondition(t *testing.T) {
 		// A non-test change did something the tests do not show: the
 		// repair's fixed feedback asks for the missing failing test.
 		"non-test change": {v, Evidence{Baseline: baseline, Cross: passing, Candidate: runs(2, passing), Changes: changes}, "no-failing-test"},
-		// No new test: an existing test changed in place proves nothing new.
+		// No new test, and no class maps a test to the modified file
+		// (modifiedEvidence): nothing shows the change ran on the base.
 		"no new test": {v, Evidence{Baseline: Run{ExitCode: 0, Tests: passing.Tests}, Cross: passing, Candidate: runs(2, passing), Changes: testOnly}, "no-failing-test"},
 		// The new test was skipped on the base code.
 		"skipped on base": {v, Evidence{Baseline: baseline, Cross: Run{ExitCode: 0, Tests: map[string]string{id("a"): Pass, id("b"): Skip}}, Candidate: runs(2, passing),
@@ -204,5 +207,132 @@ func TestRemovesLines(t *testing.T) {
 		if got := removesLines([]byte(c.before), []byte(c.after)); got != c.want {
 			t.Fatal(name, got)
 		}
+	}
+}
+
+// javaTestOnlyTrees builds the trees of a candidate that changes only the
+// Java test file of the #94 shape, from before to after.
+func javaTestOnlyTrees(t *testing.T, v project.Verification, before, after string) Trees {
+	t.Helper()
+	file := func(data string) workspacebundle.Bundle {
+		return workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{
+			{Path: "rest-heroes/src/main/java/io/quarkus/sample/Hero.java", Mode: 0o644, Data: []byte("class Hero {}")},
+			{Path: issue94TestFile, Mode: 0o644, Data: []byte(data)},
+		}}
+	}
+	d, err := delta.Build(file(before), file(after))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trees, err := BuildTrees(file(before), d, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trees
+}
+
+const (
+	issue94TestFile  = "rest-heroes/src/test/java/io/quarkus/sample/HeroOtherNameValidationTests.java"
+	issue94TestClass = "io.quarkus.sample.HeroOtherNameValidationTests"
+	issue94Before    = "class HeroOtherNameValidationTests {\n  @Test\n  void rejectsLongOtherName() {\n    post(otherName(256)).then().statusCode(400);\n  }\n}\n"
+)
+
+func issue94Verification() project.Verification {
+	v := testPod().Verification
+	v.TestGlobs = []string{"**/src/test/**"}
+	v.Result.JUnitPath = "target/surefire-reports/report.xml"
+	return v
+}
+
+// issue94Runs are the runs of the #94 shape: the existing test (id a) of
+// the modified file, and an unrelated existing test (id u) in another
+// class, all passing on the base code and the candidate. No test is new.
+func issue94Evidence(changes []Change, crossStatus string) Evidence {
+	classes := map[string]string{id("a"): ClassKey(issue94TestClass), id("u"): ClassKey("io.quarkus.sample.VillainTests")}
+	base := Run{ExitCode: 0, Tests: map[string]string{id("a"): Pass, id("u"): Pass}}
+	cross := Run{ExitCode: 0, Tests: map[string]string{id("a"): crossStatus, id("u"): Pass}, Classes: classes}
+	candidate := Run{ExitCode: 0, Tests: map[string]string{id("a"): Pass, id("u"): Pass}, Classes: classes}
+	if crossStatus == Fail {
+		cross.ExitCode = 1
+	}
+	return Evidence{Baseline: base, Cross: cross, Candidate: runs(2, candidate), Changes: changes}
+}
+
+// Issue #1337, confirmed path of quarkus-super-heroes #94: the candidate
+// added an assertion inside an existing test method of an existing file, so
+// no test identity was new and decide/v7 refused it "no-failing-test", which
+// spent the repair. The file only gained lines and its test ran and passed
+// on the base code: the base already meets the added assertion.
+func TestIssue94AssertionAddedInsideAnExistingMethodIsAlreadySatisfied(t *testing.T) {
+	v := issue94Verification()
+	after := "class HeroOtherNameValidationTests {\n  @Test\n  void rejectsLongOtherName() {\n    post(otherName(256)).then().statusCode(400);\n    post(otherName(255)).then().statusCode(201);\n  }\n}\n"
+	trees := javaTestOnlyTrees(t, v, issue94Before, after)
+	if len(trees.Changes) != 1 || trees.Changes[0].Added || trees.Changes[0].RemovesLines {
+		t.Fatalf("changes %+v", trees.Changes)
+	}
+	d := Decide(v, issue94Evidence(trees.Changes, Pass))
+	if d.Passed || d.Reason != AlreadySatisfied || d.Summary.FailToPass != 0 {
+		t.Fatal("#94 shape", d)
+	}
+}
+
+// The modified-file evidence is fail-closed: a modified or removed line, a
+// file whose tests did not run or did not pass on the base code, a class
+// shared by two changed files, or a run without classes keeps the
+// repairable "no-failing-test".
+func TestModifiedFileEvidenceNeedsEveryCondition(t *testing.T) {
+	v := issue94Verification()
+	modifiedLine := "class HeroOtherNameValidationTests {\n  @Test\n  void rejectsLongOtherName() {\n    post(otherName(256)).then().statusCode(201);\n  }\n}\n"
+	removedAssertion := "class HeroOtherNameValidationTests {\n  @Test\n  void rejectsLongOtherName() {\n  }\n}\n"
+	for name, after := range map[string]string{"modified line": modifiedLine, "removed assertion": removedAssertion} {
+		trees := javaTestOnlyTrees(t, v, issue94Before, after)
+		if !trees.Changes[0].RemovesLines {
+			t.Fatal(name, "not marked")
+		}
+		if d := Decide(v, issue94Evidence(trees.Changes, Pass)); d.Reason != "no-failing-test" {
+			t.Fatal(name, d.Reason)
+		}
+	}
+	modified := []Change{{Path: issue94TestFile}}
+	// The added assertion is fine on the candidate but the test was skipped
+	// on the base code: nothing shows the base meets it.
+	if d := Decide(v, issue94Evidence(modified, Skip)); d.Reason != "no-failing-test" {
+		t.Fatal("skipped on base", d.Reason)
+	}
+	// No class recorded: nothing maps a test to the modified file.
+	e := issue94Evidence(modified, Pass)
+	for i := range e.Candidate {
+		e.Candidate[i].Classes = nil
+	}
+	if d := Decide(v, e); d.Reason != "no-failing-test" {
+		t.Fatal("no classes", d.Reason)
+	}
+	// A modified file whose class no test ran (a helper next to the test).
+	helper := []Change{{Path: "rest-heroes/src/test/java/io/quarkus/sample/TestData.java"}}
+	if d := Decide(v, issue94Evidence(helper, Pass)); d.Reason != "no-failing-test" {
+		t.Fatal("helper", d.Reason)
+	}
+	// Two modified files, one with tests that ran and one without.
+	both := []Change{{Path: issue94TestFile}, helper[0]}
+	if d := Decide(v, issue94Evidence(both, Pass)); d.Reason != "no-failing-test" {
+		t.Fatal("one file without tests", d.Reason)
+	}
+	// The same class in two modules: ambiguous, so neither file is shown.
+	twin := []Change{{Path: issue94TestFile}, {Path: "rest-villains/src/test/java/io/quarkus/sample/HeroOtherNameValidationTests.java"}}
+	if d := Decide(v, issue94Evidence(twin, Pass)); d.Reason != "no-failing-test" {
+		t.Fatal("ambiguous class", d.Reason)
+	}
+	// The flag alone also refuses, whatever the runs show.
+	if d := Decide(v, issue94Evidence([]Change{{Path: issue94TestFile, RemovesLines: true}}, Pass)); d.Reason != "no-failing-test" {
+		t.Fatal("flag", d.Reason)
+	}
+	// A non-test change keeps the repair.
+	withCode := []Change{{Path: issue94TestFile}, {Path: "rest-heroes/src/main/java/io/quarkus/sample/Hero.java"}}
+	if d := Decide(v, issue94Evidence(withCode, Pass)); d.Reason != "no-failing-test" {
+		t.Fatal("non-test change", d.Reason)
+	}
+	// The positive control.
+	if d := Decide(v, issue94Evidence(modified, Pass)); d.Reason != AlreadySatisfied {
+		t.Fatal("control", d.Reason)
 	}
 }

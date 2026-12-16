@@ -64,7 +64,10 @@ const Recipe = "repository-tests/v1"
 // #1337): a test-only candidate that deletes or disables a test of the
 // baseline report, or removes a line from a test file it modifies
 // (Change.RemovesLines), is never already satisfied, since a weakened test
-// is no evidence. It stays "no-failing-test", as before decide/v7.
+// is no evidence. It stays "no-failing-test", as before decide/v7. v12 also
+// accepts, as already-satisfied evidence, test files the candidate modified
+// only by adding lines whose tests all ran and passed on the base code and
+// on the candidate (modifiedEvidence), without a new test identity.
 const RulesVersion = "decide/v12"
 
 // AlreadySatisfied is the reason of a refusal that names an outcome rather
@@ -626,10 +629,13 @@ type Summary struct {
 //     file deleted, or a harness change, is refused earlier);
 //   - the baseline, the cross run and every candidate run exit zero, with no
 //     regression and no test failing on the base code (FailToPass is zero);
-//   - at least one test is new (in the candidate's report but not the
-//     baseline's) and passes on the candidate, and every such new passing
-//     test also passes on the base code: it is in the cross report with
-//     status pass (a test skipped or missing there proves nothing);
+//   - every new test (in the candidate's report but not the baseline's)
+//     that passes on the candidate also passes on the base code: it is in
+//     the cross report with status pass (a test skipped or missing there
+//     proves nothing); and there is evidence: at least one such new test,
+//     or (decide/v12, issue #1337) every test file the candidate modified,
+//     only by adding lines, has tests that ran and all passed on the
+//     candidate and on the base code (modifiedEvidence);
 //   - no test was weakened (decide/v12, issue #1337): every test of the
 //     baseline report is in the candidate's report, none that ran on the
 //     baseline is skipped on the candidate, and no modified test file lost
@@ -821,6 +827,9 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 	// refuses. weakened: a modified test file that lost a line of its base
 	// content, which the already-satisfied rule refuses too (decide/v12).
 	other, nonTest, weakened := false, false, false
+	// modified: the changed test files that exist at the base revision,
+	// which the already-satisfied rule's modified-file evidence reads.
+	modified := map[string]bool{}
 	for _, change := range e.Changes {
 		if project.CleanPath(change.Path) != nil || (change.Added && change.Deleted) {
 			return result(false, "invalid-delta")
@@ -847,6 +856,9 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 			} else {
 				tests[change.Path] = true
 				weakened = weakened || (change.RemovesLines && !change.Added)
+				if !change.Added {
+					modified[change.Path] = true
+				}
 			}
 		}
 	}
@@ -964,7 +976,7 @@ func DecideWith(v project.Verification, e Evidence, policy Policy) Decision {
 			if len(tests) == 0 {
 				return result(false, "no-test-change")
 			}
-			if !nonTest && !weakened && alreadySatisfied(e) {
+			if !nonTest && !weakened && alreadySatisfied(e, tests, modified) {
 				return result(false, AlreadySatisfied)
 			}
 			return result(false, "no-failing-test")
@@ -1074,11 +1086,13 @@ func stoppedRepeating(v project.Verification, runs []Run) bool {
 
 // alreadySatisfied is the part of the already-satisfied rule the runs decide
 // (see Decide), for a report-backed decision that found no regression and no
-// test failing on the base code: every run passed, no test of the baseline
-// report is missing from the candidate's or newly skipped there (decide/v12:
-// a deleted or disabled test is never evidence), and at least one new test
-// passes on the candidate and every such test on the base code.
-func alreadySatisfied(e Evidence) bool {
+// test failing on the base code, a test-only delta and no weakened test file:
+// every run passed, no test of the baseline report is missing from the
+// candidate's or newly skipped there (decide/v12: a deleted or disabled test
+// is never evidence), every new test that passes on the candidate also
+// passes on the base code, and there is evidence: at least one such new
+// test, or modifiedEvidence.
+func alreadySatisfied(e Evidence, tests, modified map[string]bool) bool {
 	if e.Baseline.ExitCode != 0 || e.Cross.ExitCode != 0 {
 		return false
 	}
@@ -1105,7 +1119,57 @@ func alreadySatisfied(e Evidence) bool {
 		}
 		newPassing++
 	}
-	return newPassing > 0
+	return newPassing > 0 || modifiedEvidence(e, tests, modified)
+}
+
+// modifiedEvidence is the already-satisfied rule's evidence from test files
+// the candidate modified only by adding lines (decide/v12, issue #1337;
+// quarkus-super-heroes #94 added an assertion inside an existing test
+// method, so no test identity was new). It holds when there is at least one
+// modified test file and, for every one of them, the candidate run recorded
+// at least one test whose class maps to that file and to no other changed
+// test file (changedTestClassKeys, as for ExecutedTestFiles), and every test
+// that maps to it passed on the candidate and in the cross run (the base
+// code with the candidate's test files). The caller has already refused a
+// modified file that lost a line (Change.RemovesLines), so each such file
+// holds everything it held at the base plus additions, and every addition
+// ran and passed on the base code: the base already meets what it asserts,
+// whichever test identity the addition is in. A modified file with no test
+// that ran (a helper, a fixture, an unmapped report shape such as a Go
+// package path), a class shared by two changed files, or a test there that
+// did not pass in both runs leaves the evidence unproven, so the refusal
+// stays "no-failing-test".
+func modifiedEvidence(e Evidence, tests, modified map[string]bool) bool {
+	if len(modified) == 0 {
+		return false
+	}
+	owners := map[string]int{}
+	fileKeys := map[string]map[string]bool{}
+	for file := range tests {
+		keys := map[string]bool{}
+		changedTestClassKeys(file, keys)
+		fileKeys[file] = keys
+		for key := range keys {
+			owners[key]++
+		}
+	}
+	for file := range modified {
+		ran := 0
+		for id, status := range e.Candidate[0].Tests {
+			class := e.Candidate[0].Classes[id]
+			if class == "" || !fileKeys[file][class] {
+				continue
+			}
+			if owners[class] != 1 || status != Pass || e.Cross.Tests[id] != Pass {
+				return false
+			}
+			ran++
+		}
+		if ran == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Kinds of a harness change (HarnessKind), for the operator's stop log.

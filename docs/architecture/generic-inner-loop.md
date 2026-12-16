@@ -610,9 +610,12 @@ The candidate is now named `already-satisfied`, instead of
    baseline's) and passes on the candidate, and every such new test also
    passes on the base code: it is in the cross report with status pass. A
    new test skipped or missing there proves nothing, so the refusal stays
-   `no-failing-test`;
+   `no-failing-test`. Since `decide/v12` a test file the candidate modified
+   only by adding lines, whose tests all ran and passed on the candidate and
+   on the base code, is evidence too, without a new test
+   ([added assertions](#weakened-tests-are-no-evidence-added-assertions-are-decidev12-issue-1337));
 5. no test was weakened (since `decide/v12`, issue #1337; see
-   [weakened tests are no evidence](#weakened-tests-are-no-evidence-decidev12-issue-1337)).
+   [weakened tests are no evidence](#weakened-tests-are-no-evidence-added-assertions-are-decidev12-issue-1337)).
 
 Condition 4 is not a safeguard. For a test-only candidate,
 `BuildTrees` makes the cross tree identical to the candidate tree (the base
@@ -761,7 +764,7 @@ then shows no decision for it. The verifier, migrator and flow console images
 must come from the same revision. No chart value or installer option
 changes.
 
-### Weakened tests are no evidence (`decide/v12`, issue #1337)
+### Weakened tests are no evidence, added assertions are (`decide/v12`, issue #1337)
 
 `already-satisfied` reads a test-only candidate whose new tests pass on the
 base code as evidence that the behaviour exists. A test-only candidate can
@@ -786,20 +789,46 @@ rule holds only when all of these hold:
   towards refusing the name, never towards granting it. An added file never
   removes a line.
 
-A candidate that only adds lines to an existing test file, for example new
-test methods next to the ones an earlier change added
-(quarkus-super-heroes #94 after #88), still qualifies: the new methods are
-new test identities that pass on the base code, and nothing it had was
-taken away.
+**Added assertions are evidence.** Before `decide/v12` condition 4 needed
+a new test identity. quarkus-super-heroes #94 (2026-12-16) asked for a
+limit the base already enforced after #88. The candidate added an assertion
+inside an existing test method of the existing test file, so no identity
+was new; `Decide` refused it `no-failing-test`, the reviewer gate never ran,
+and the repair regenerated the same shape (verifier log of the repaired
+attempt: `verification reconciliation stopped safely:
+refused-no-failing-test`, with no `review=` detail; generator trace: one
+edit of one test file, then one `build_test`). Since `decide/v12`
+condition 4 also holds, without a new test, when every modified test file
+qualifies (`modifiedEvidence`):
 
-The rule is fail-closed: it only removes the `already-satisfied` name, so it
-can turn an `already-satisfied` stop into the repairable `no-failing-test`,
-never the reverse, and it never makes a candidate pass. It involves no
-model: a comparison of test identities and statuses and a line count over
-the delta.
+- it only gained lines (`Change.RemovesLines` is false, see above), so it
+  holds everything it held at the base plus additions;
+- the candidate run recorded at least one test whose class maps to the file
+  (the same class-to-file mapping as `Summary.ExecutedTestFiles`) and to no
+  other changed test file;
+- every test that maps to it passed on the candidate and in the cross run
+  (the base code with the candidate's test files).
+
+Every addition then ran and passed on the base code, so the base already
+meets what it asserts, whichever test identity it sits in. A modified file
+with no test that ran (a helper, a fixture, a report shape whose class does
+not map to a path, such as a Go package or a pytest class), a class two
+changed files share, a test there that was skipped or missing in either
+run, or a run without classes leaves the evidence unproven, and the refusal
+stays `no-failing-test` as before. New tests in added files are read as in
+`decide/v7`; a candidate may have both kinds of evidence. The stop then
+goes through the [reviewer confirmation](#already-satisfied-rule-decidev7-issue-1100)
+like any `already-satisfied` decision.
+
+The weakening checks are fail-closed: they only remove the
+`already-satisfied` name and keep the repairable `no-failing-test`. The
+added-assertion evidence only names an outcome; neither makes a candidate
+pass. Nothing here involves a model: a comparison of test identities,
+statuses and classes, and a line count over the delta.
 
 What it cannot see: a test whose body was weakened by adding lines only (an
-early return before the assertions) keeps its identity and its pass. The
+early return before the assertions) keeps its identity and its pass, and an
+added line that asserts nothing (a comment) also counts as an addition. The
 reviewer confirmation reads the candidate's test files and is asked whether
 they would pass whatever the code does; the operator's confirmation stays
 the final safeguard.

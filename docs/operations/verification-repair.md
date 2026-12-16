@@ -1071,7 +1071,12 @@ Since `decide/v7` the verifier names such a candidate `already-satisfied`
 The rule requires a JUnit report, a candidate that changes only test files
 (no non-test file, no dependency version update), a passing baseline, cross
 run and candidate, and at least one new test that passes on the candidate,
-with every such test also passing on the base code. The stop:
+with every such test also passing on the base code. Since `decide/v12`
+(issue #1337) a test file modified only by adding lines, whose tests all ran
+and passed on the candidate and on the base code, also counts without a new
+test: quarkus-super-heroes #94 added an assertion inside an existing test
+method and was refused `no-failing-test`, then repaired to the same shape.
+The stop:
 
 - is recorded as a decision refusal (`comparison-failed`, decision
   `already-satisfied`), but with no failure record and no refusal fact, so
@@ -1086,7 +1091,7 @@ A candidate with any non-test change keeps the repairable `no-failing-test`.
 So does, since `decide/v12` (issue #1337), a test-only candidate that
 weakened a test: it removed or disabled a test of the baseline report, or
 removed a line from a test file it modifies
-([weakened tests are no evidence](../architecture/generic-inner-loop.md#weakened-tests-are-no-evidence-decidev12-issue-1337)).
+([weakened tests are no evidence](../architecture/generic-inner-loop.md#weakened-tests-are-no-evidence-added-assertions-are-decidev12-issue-1337)).
 
 The decision is evidence, not proof. For a test-only candidate the cross
 tree is identical to the candidate tree, so the condition that the new tests
