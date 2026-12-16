@@ -157,7 +157,7 @@ class FakeCluster:
         # The OAuth server metadata and what getent prints in the console
         # OAuth check's resolver pod (#1315): split-horizon DNS by default.
         self.oauth_discovery = {'token_endpoint': 'https://oauth-openshift.apps.example.net/oauth/token'}
-        self.resolver_output = '10.10.10.101    STREAM oauth-openshift.apps.example.net\n'
+        self.resolver_output = '198.51.100.101    STREAM oauth-openshift.apps.example.net\n'
         if pipelines_ready:
             self.add({'kind': 'CustomResourceDefinition', 'metadata': {'name': 'pipelines.tekton.dev'}}, resource=CRD)
         self.now = 0.0
@@ -1748,8 +1748,8 @@ class ConsoleOAuthReachTests(Base):
         oauth = report['consoleOAuth']
         self.assertEqual(oauth['warning'], up.route_dns.UNCOVERED)
         self.assertEqual(oauth['host'], 'oauth-openshift.apps.example.net')
-        self.assertEqual(oauth['resolvedInCluster'], ['10.10.10.101'])
-        self.assertIn('"10.10.10.101/32"', oauth['remedy'])
+        self.assertEqual(oauth['resolvedInCluster'], ['198.51.100.101'])
+        self.assertIn('"198.51.100.101/32"', oauth['remedy'])
         self.assertIn(up.route_dns.warning_line(oauth), report['warnings'])
         self.assertIn('WARNING: ' + up.route_dns.UNCOVERED, self.stderr)
         # The installer still runs with exactly the configured networks.
@@ -1772,7 +1772,7 @@ class ConsoleOAuthReachTests(Base):
 
     def test_a_covering_network_passes_and_no_route_means_no_check(self):
         fake = registry_cluster()
-        console = {'route': dict(CONSOLE['route'], oauthCIDRs=['203.0.113.10/32', '10.10.10.0/24'])}
+        console = {'route': dict(CONSOLE['route'], oauthCIDRs=['203.0.113.10/32', '198.51.100.0/24'])}
         code, out = self.main(['up', '--config', str(self.write(console=console))], fake, Installer())
         report = json.loads(out)
         self.assertEqual(code, 0)

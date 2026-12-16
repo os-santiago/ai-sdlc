@@ -57,19 +57,20 @@ lacks them. To use a reviewed lock instead, run
 `install.images` to the resulting `images.lock.json`. `console-images.json`
 and `delivery-images.json` must sit beside it.
 
-**State: unit-tested only.** `tools/test_openshift_up_install.py` covers it against a
-mocked cluster: a fresh up, an idempotent rerun, an operator timeout, down with
-and without `--remove-operators`, status, configuration validation and the
-offline plan, the console and production Routes. The derived installer flags,
-console Route and storage classes included, are checked against the real
+**State: unit-tested, with parts verified on the live beta.**
+`tools/test_openshift_up_install.py` covers it against a mocked cluster: a
+fresh up, an idempotent rerun, an operator timeout, down with and without
+`--remove-operators`, status, configuration validation and the offline plan,
+the console and production Routes. The derived installer flags, console Route
+and storage classes included, are checked against the real
 `./install.sh plan --platform openshift` (offline, with the chart render when
-the pinned helm is available). Nothing here has been run against a live
-OpenShift cluster yet. In particular, the OLM channels, Kata on the beta's
-nodes and the teardown of the operators are unverified. The console's OAuth
-flow is partly verified on the live beta
+the pinned helm is available). On 2026-12-15, two parts ran on a live
+OpenShift 4 beta cluster: the console Route and its OAuth flow, partly
 ([verification state](#verification-state)), and the operator credential's
-bootstrap, status and up paths have run live
-([operator credential](openshift-operator-credential.md)).
+bootstrap, status and up-as-operator paths
+([operator credential](openshift-operator-credential.md)). This page records
+no other live verification: treat the OLM channels, Kata on the beta's nodes
+and the teardown of the operators as unverified.
 
 Three optional blocks complete the file:
 
@@ -2121,7 +2122,7 @@ console:
     proxyImage: registry.redhat.io/openshift4/ose-oauth-proxy@sha256:<digest>
     # host: console.apps.beta.example.net   # empty: router-assigned
     # apiServerCIDRs: [10.0.0.10/32]         # API endpoint IPs; empty: candidate.apiServerCIDRs
-    oauthCIDRs: [10.10.10.101/32]            # addresses the OAuth host resolves to INSIDE the cluster
+    oauthCIDRs: [198.51.100.101/32]          # addresses the OAuth host resolves to INSIDE the cluster
     # cookieExpireHours: 8                   # 1 to 24
 ```
 
@@ -2197,8 +2198,8 @@ connection only when the address it gets is inside `oauthCIDRs`.
 
 Many clusters use **split-horizon DNS**: inside the cluster `*.apps.<domain>`
 resolves to an internal ingress VIP, and outside it resolves to a public load
-balancer. On the beta cluster the public address was outside the cluster and
-the internal VIP was `10.10.10.101`. With only the public address in
+balancer. On the beta cluster, the address the workstation resolved was not
+the internal VIP that pods resolved. With only the workstation's address in
 `oauthCIDRs`, the redemption timed out:
 
 ```
@@ -2212,16 +2213,21 @@ administrator in a namespace where you may create pods, such as
 `ai-sdlc-netcheck`, which up prepares for its installer service account:
 
 ```bash
-host=$(oc get --raw /.well-known/oauth-authorization-server   | python3 -c 'import json,sys,urllib.parse; print(urllib.parse.urlsplit(json.load(sys.stdin)["token_endpoint"]).hostname)')
-oc run oauth-resolve -n ai-sdlc-netcheck --rm -i --restart=Never   --annotations=openshift.io/required-scc=restricted-v2   --image=registry.access.redhat.com/ubi9/ubi-minimal -- getent ahostsv4 "$host"
+host=$(oc get --raw /.well-known/oauth-authorization-server \
+  | python3 -c 'import json,sys,urllib.parse; print(urllib.parse.urlsplit(json.load(sys.stdin)["token_endpoint"]).hostname)')
+oc run oauth-resolve -n ai-sdlc-netcheck --rm -i --restart=Never \
+  --annotations=openshift.io/required-scc=restricted-v2 \
+  --image=registry.access.redhat.com/ubi9/ubi-minimal@sha256:969c614c9128a36df6652a1b2a4e8cd20f3bb8ee0e95b4a2942389d374e82d74 \
+  -- getent ahostsv4 "$host"
 ```
 
 `getent ahostsv4` prints each address once per socket type, for example
-`10.10.10.101  STREAM oauth-openshift.apps.<domain>`. List every address it
+`198.51.100.101  STREAM oauth-openshift.apps.<domain>`. List every address it
 prints in `oauthCIDRs` as a `/32`, or as the smallest network that covers
 them. The `openshift.io/required-scc` annotation makes an administrator's pod
 run under `restricted-v2`, which the namespace's `restricted` Pod Security
-level admits (OpenShift 4.14 and later). With host-network routers, the
+level admits (OpenShift 4.14 and later). The image is the digest-pinned UBI
+minimal 9.9 that up's own check and the bridge egress probe use. With host-network routers, the
 addresses are usually the router nodes' addresses.
 
 **up checks this for you.** With `console.route`, `./install.sh openshift up`
@@ -2230,14 +2236,18 @@ runs the same check as the administrator before the installer runs (plan step
 `/.well-known/oauth-authorization-server`, then runs one short-lived
 `getent ahostsv4` pod: in `ai-sdlc-netcheck`, or, with
 `installerIdentity.mode: kubeconfig`, in a temporary
-`ai-sdlc-egress-probe-<id>` namespace that it deletes afterwards (the next up
-and down remove a leftover). The pod uses the bridge egress probe's pinned UBI
+`ai-sdlc-egress-probe-<id>` namespace that it deletes afterwards. If that
+deletion fails, the namespace is left behind, owned and labelled. A later up
+in kubeconfig mode, an up with `modelBridge`, and `down` remove it, but only
+once it is older than 6 hours (`STALE_SECONDS`), because a younger one may
+belong to a concurrent run. Before that, delete it by hand:
+`oc delete namespace ai-sdlc-egress-probe-<id>`. The pod uses the bridge egress probe's pinned UBI
 image, `restricted-v2`, no service account token and no credential. up
 compares the printed addresses with `oauthCIDRs` and reports the result under
 `consoleOAuth`:
 
 - `console-oauth-cidr-uncovered`: an in-cluster address is outside
-  `oauthCIDRs`. The warning names each address to add (`"10.10.10.101/32"`).
+  `oauthCIDRs`. The warning names each address to add (`"198.51.100.101/32"`).
 - `console-oauth-cidr-unchecked`: the check could not run, for example
   because the metadata was unreadable, the name has no IPv4 address in the
   cluster, or the pod did not finish within 120 s. The remedy is the manual

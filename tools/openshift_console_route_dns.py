@@ -18,8 +18,11 @@ cluster, as the administrator, before the installer runs:
    image that the bridge egress probe pins, admitted by restricted-v2) in
    the network probe namespace that up prepares for the installer service
    account (ai-sdlc-netcheck), or, with installerIdentity.mode kubeconfig,
-   in a temporary probe namespace of its own that the existing stale cleanup
-   and down remove if it is left behind;
+   in a temporary probe namespace of its own, deleted afterwards. A
+   namespace whose deletion failed is removed by the bridge probe's stale
+   cleanup (a later up in kubeconfig mode or with modelBridge, and down) only
+   once it is older than bridge_egress.STALE_SECONDS (6 hours), because a
+   younger one may belong to a concurrent run;
 3. it compares the IPv4 addresses the pod printed with oauthCIDRs.
 
 It only warns. up never adds the resolved address: every egress network
@@ -125,7 +128,7 @@ def resolver_namespace(cluster, config, cluster_uid, prepared):
         try:
             cluster.delete('namespace', name)
         except (OSError, ValueError, subprocess.SubprocessError):
-            pass  # owned and labelled: the next up's stale cleanup, or down, removes it
+            pass  # owned and labelled: stale cleanup and down remove it after STALE_SECONDS
 
 
 def resolve(cluster, namespace, host, image=bridge_egress.PROBE_IMAGE, seconds=RESOLVE_SECONDS):

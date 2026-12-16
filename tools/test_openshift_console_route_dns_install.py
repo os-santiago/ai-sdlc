@@ -1,6 +1,7 @@
 """openshift up's in-cluster check of console.route.oauthCIDRs (#1315) against a mocked cluster."""
 import copy
 import json
+import subprocess
 from types import SimpleNamespace
 import unittest
 
@@ -13,7 +14,7 @@ HOST = 'oauth-openshift.apps.beta.example.net'
 DISCOVERY = {'issuer': 'https://' + HOST, 'authorization_endpoint': 'https://' + HOST + '/oauth/authorize',
              'token_endpoint': 'https://' + HOST + '/oauth/token'}
 # getent ahostsv4 prints each address once per socket type.
-SPLIT_HORIZON = ('10.10.10.101    STREAM ' + HOST + '\n10.10.10.101    DGRAM  \n10.10.10.101    RAW    \n')
+SPLIT_HORIZON = ('198.51.100.101    STREAM ' + HOST + '\n198.51.100.101    DGRAM  \n198.51.100.101    RAW    \n')
 PUBLIC = '203.0.113.10/32'
 
 
@@ -74,6 +75,9 @@ class FakeKube:
                 self.pods[item['metadata']['name']] = item
             return completed()
         if verb == 'delete':
+            if rest[0] == 'namespace' and getattr(self, 'fail_namespace_delete', False):
+                # As install.run with check: Cluster.delete raises on failure.
+                raise subprocess.CalledProcessError(1, argv, stderr='Error from server (Forbidden): forbidden')
             self.deleted.append(tuple(rest[:2]))
             (self.namespaces if rest[0] == 'namespace' else self.pods).pop(rest[1], None)
             return completed()
@@ -110,12 +114,12 @@ class CheckTests(Base):
         report, kube = self.run_check()
         self.assertEqual(report['warning'], oauth.UNCOVERED)
         self.assertEqual(report['host'], HOST)
-        self.assertEqual(report['resolvedInCluster'], ['10.10.10.101'])
-        self.assertEqual(report['uncovered'], ['10.10.10.101'])
-        self.assertIn('"10.10.10.101/32"', report['remedy'])
+        self.assertEqual(report['resolvedInCluster'], ['198.51.100.101'])
+        self.assertEqual(report['uncovered'], ['198.51.100.101'])
+        self.assertIn('"198.51.100.101/32"', report['remedy'])
         self.assertIn('504', report['detail'])
         self.assertIn(oauth.DOCS, report['remedy'])
-        self.assertIn('10.10.10.101', oauth.warning_line(report))
+        self.assertIn('198.51.100.101', oauth.warning_line(report))
         # One pod in the prepared network probe namespace; no namespace created.
         pods = [i for i in kube.created if i['kind'] == 'Pod']
         self.assertEqual(len(pods), 1)
@@ -142,19 +146,19 @@ class CheckTests(Base):
         self.assertNotIn('volumes', spec)
 
     def test_covered_addresses_pass_without_a_warning(self):
-        for cidrs in ((PUBLIC, '10.10.10.101/32'), ('10.10.0.0/16',)):
+        for cidrs in ((PUBLIC, '198.51.100.101/32'), ('198.51.0.0/16',)):
             with self.subTest(cidrs=cidrs):
                 report, _ = self.run_check(cidrs=cidrs)
                 self.assertNotIn('warning', report)
                 self.assertTrue(report['checked'])
-                self.assertEqual(report['resolvedInCluster'], ['10.10.10.101'])
+                self.assertEqual(report['resolvedInCluster'], ['198.51.100.101'])
 
     def test_every_uncovered_address_of_several_is_named(self):
-        kube = FakeKube(output='203.0.113.10 STREAM h\n10.10.10.102 STREAM\n10.10.10.101 STREAM\n')
+        kube = FakeKube(output='203.0.113.10 STREAM h\n198.51.100.102 STREAM\n198.51.100.101 STREAM\n')
         report, _ = self.run_check(kube)
-        self.assertEqual(report['resolvedInCluster'], ['10.10.10.101', '10.10.10.102', '203.0.113.10'])
-        self.assertEqual(report['uncovered'], ['10.10.10.101', '10.10.10.102'])
-        self.assertIn('"10.10.10.101/32", "10.10.10.102/32"', report['remedy'])
+        self.assertEqual(report['resolvedInCluster'], ['198.51.100.101', '198.51.100.102', '203.0.113.10'])
+        self.assertEqual(report['uncovered'], ['198.51.100.101', '198.51.100.102'])
+        self.assertIn('"198.51.100.101/32", "198.51.100.102/32"', report['remedy'])
 
     def test_kubeconfig_mode_uses_a_temporary_owned_probe_namespace_and_deletes_it(self):
         report, kube = self.run_check(mode='kubeconfig')
@@ -180,6 +184,40 @@ class CheckTests(Base):
         self.assertEqual(kube.created, [])
 
 
+    def test_kubeconfig_mode_deletes_its_namespace_when_the_check_fails(self):
+        kube = FakeKube(phase='Failed')
+        report, _ = self.run_check(kube, mode='kubeconfig')
+        self.assertEqual(report['warning'], oauth.UNCHECKED)
+        name = next(i for i in kube.created if i['kind'] == 'Namespace')['metadata']['name']
+        self.assertIn(('namespace', name), kube.deleted)
+        self.assertNotIn(name, kube.namespaces)
+        # A failed namespace deletion never hides the check's own result.
+        kube = FakeKube(phase='Failed')
+        kube.fail_namespace_delete = True
+        report, _ = self.run_check(kube, mode='kubeconfig')
+        self.assertEqual(report['warning'], oauth.UNCHECKED)
+        self.assertRegex(report['detail'], 'found no IPv4 address')
+
+    def test_kubeconfig_mode_removes_stale_probe_namespaces_first(self):
+        now = bridge.datetime.datetime.now(bridge.datetime.timezone.utc)
+        kube = FakeKube()
+        for suffix, hours in (('stale', bridge.STALE_SECONDS / 3600 + 1), ('recent', 1)):
+            item = bridge.namespace_object(bridge.NAMESPACE + '-' + suffix, UID, 'ai-sdlc-beta')
+            item['metadata']['creationTimestamp'] = (now - bridge.datetime.timedelta(hours=hours)).strftime(
+                '%Y-%m-%dT%H:%M:%SZ')
+            kube.namespaces[item['metadata']['name']] = item
+        self.run_check(kube, mode='kubeconfig')
+        self.assertIn(('namespace', bridge.NAMESPACE + '-stale'), kube.deleted)
+        self.assertNotIn(('namespace', bridge.NAMESPACE + '-recent'), kube.deleted)
+        self.assertIn(bridge.NAMESPACE + '-recent', kube.namespaces)
+        # The prepared namespace (serviceaccount mode) never sweeps.
+        kube = FakeKube()
+        kube.namespaces[bridge.NAMESPACE + '-stale'] = dict(item, metadata=dict(
+            item['metadata'], name=bridge.NAMESPACE + '-stale', creationTimestamp='2000-01-01T00:00:00Z'))
+        self.run_check(kube)
+        self.assertNotIn(('namespace', bridge.NAMESPACE + '-stale'), kube.deleted)
+
+
 class UncheckedTests(Base):
     def assert_unchecked(self, kube, reason):
         report, _ = self.run_check(kube)
@@ -201,6 +239,22 @@ class UncheckedTests(Base):
             with self.subTest(document=document):
                 self.assert_unchecked(FakeKube(discovery=document), 'advertises no https token URL')
 
+    def test_the_host_is_bounded_to_253_characters(self):
+        def host(length):
+            labels, left = [], length - len('.example')
+            while left > 0:
+                size = min(63, left - (1 if labels else 0))
+                labels.append('a' * size)
+                left -= size + (1 if len(labels) > 1 else 0)
+            name = '.'.join(labels) + '.example'
+            self.assertEqual(len(name), length)
+            return name
+        report, _ = self.run_check(FakeKube(discovery={'token_endpoint': 'https://' + host(253) + '/oauth/token'}))
+        self.assertTrue(report['checked'])
+        self.assertEqual(report['host'], host(253))
+        self.assert_unchecked(FakeKube(discovery={'token_endpoint': 'https://' + host(254) + '/oauth/token'}),
+                              'advertises no https token URL')
+
     def test_a_name_without_an_ipv4_address_inside_the_cluster(self):
         report = self.assert_unchecked(FakeKube(phase='Failed'), 'found no IPv4 address for ' + HOST)
         self.assertEqual(report['host'], HOST)
@@ -213,6 +267,15 @@ class UncheckedTests(Base):
     def test_empty_or_unreadable_output(self):
         self.assert_unchecked(FakeKube(output='getent: nothing\n'), 'printed no IPv4 address')
         self.assert_unchecked(FakeKube(logs_error=True), 'cannot read the resolver pod log')
+
+
+class DocsTests(unittest.TestCase):
+    def test_the_documented_manual_command_uses_the_pinned_image(self):
+        text = (up.install.ROOT / 'docs/operations/openshift.md').read_text()
+        section = text[text.index('### OAuth host addresses'):text.index('### Verification state')]
+        self.assertIn('--image=' + bridge.PROBE_IMAGE, section)
+        self.assertNotRegex(section, r'ubi-minimal(?!@sha256:)')
+        self.assertIn('--image=' + bridge.PROBE_IMAGE, oauth.manual_check('h'))
 
 
 class ParseTests(unittest.TestCase):
