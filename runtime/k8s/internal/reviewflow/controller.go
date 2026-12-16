@@ -305,7 +305,8 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 }
 
 // approvalConflicts reports an approval that also marks a criterion
-// conflict in the strict form (reviewresult.MarksCriterionConflict): it
+// conflict, the exact marker right before its verdict line
+// (reviewresult.MarksCriterionConflict): it
 // contradicts itself and stops uncertain, without a proof. A marker
 // mentioned any other way, such as a "## Criterion-conflict" heading
 // followed by "None.", does not stop a sound approval.

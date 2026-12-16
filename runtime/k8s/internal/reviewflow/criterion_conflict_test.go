@@ -58,7 +58,7 @@ func TestRejectionNamesTheCriterionConflictVerdict(t *testing.T) {
 }
 
 // An approval stops as approval-criterion-conflict only when it carries the
-// marker in the strict form; an approval whose text has a
+// exact marker right before its verdict line; an approval whose text has a
 // "## Criterion-conflict" heading followed by "None." still publishes
 // (issue #1022, audit F2). Both messages parse as approvals.
 func TestApprovalStopsOnlyOnTheStrictMarker(t *testing.T) {
@@ -67,6 +67,7 @@ func TestApprovalStopsOnlyOnTheStrictMarker(t *testing.T) {
 		"Checked the change.\n**Criterion conflict:** none found.\nVERDICT: approve":        false,
 		"Checked the change.\nVERDICT: approve":                                             false,
 		"Criterion 2 contradicts criterion 3.\nCRITERION-CONFLICT\nVERDICT: approve":        true,
+		"Why.\n>\tCRITERION-CONFLICT\nCRITERION-CONFLICT\nVERDICT: approve":                 true,
 	} {
 		verdict, err := reviewresult.Verdict(message)
 		if err != nil || verdict != "approve" {

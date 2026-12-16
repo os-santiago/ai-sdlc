@@ -195,13 +195,16 @@ It holds only for a request for changes whose final message is the exact,
 provider-bound text (not the withheld fixed text, not rewritten by SCC's
 redaction), with at least one non-empty explanation line, then exactly
 `CRITERION-CONFLICT` as the last non-empty line before the verdict line, and
-no other marker line (in any casing or markdown dress). Anything else,
+no other marker line (in any casing or markdown dress, with spaces, tabs
+and marks such as `>`, `*` or `#` trimmed together). Anything else,
 including a bare marker without an explanation, is an ordinary request for
 changes and keeps the repair path: a malformed marker spends a repair, it
-never skips one. An approval that carries the marker in that same strict
-form contradicts itself and stops uncertain (`approval-criterion-conflict`),
-without a proof; any other mention, such as a `## Criterion-conflict` heading
-followed by `None.`, leaves the approval alone.
+never skips one. An approval whose last non-empty line before the verdict line is
+exactly `CRITERION-CONFLICT` contradicts itself and stops uncertain
+(`approval-criterion-conflict`), without a proof, with or without an
+explanation and whatever other marker lines precede it; any other mention,
+such as a `## Criterion-conflict` heading followed by `None.`, leaves the
+approval alone.
 
 A criterion conflict is recorded like any rejection
 (`store.RejectReviewCriterionConflict`: the same bindings, claim checks and

@@ -2,6 +2,7 @@ package reviewresult
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 )
@@ -46,30 +47,47 @@ func (r Result) CriterionConflict() bool {
 }
 
 // MarksCriterionConflict reports whether an approval's message carries the
-// marker in the strict form (strictMarker before "VERDICT: approve"). The
-// controller refuses such an approval: a reviewer that judged a criterion
-// unsatisfiable cannot also approve the candidate. A marker mentioned any
-// other way, for example a "## Criterion-conflict" heading followed by
-// "None.", is ignored, so a sound approval is never lost to a heading.
+// marker as its last non-empty line before "VERDICT: approve", exactly
+// CriterionConflictLine apart from surrounding whitespace. The controller
+// refuses such an approval: a reviewer that judged a criterion
+// unsatisfiable cannot also approve the candidate. Unlike CriterionConflict
+// it needs no explanation and tolerates other marker lines before it (a
+// quoted marker as well never lets the approval through). A marker
+// mentioned any other way, for example a "## Criterion-conflict" heading
+// followed by "None.", is ignored, so a sound approval is never lost to a
+// heading.
 func MarksCriterionConflict(message string) bool {
-	return strictMarker(message, "VERDICT: approve")
+	_, marker := markerBeforeVerdict(message, "VERDICT: approve")
+	return marker >= 0
 }
 
-// strictMarker reports whether message ends with verdict as its last line,
-// the last non-empty line before it is exactly CriterionConflictLine (apart
-// from surrounding spaces: no emphasis, quote or other text), at least one
-// non-empty line precedes the marker, and no line before the marker is a
-// marker line in any casing or markdown dress (markerLine).
-func strictMarker(message, verdict string) bool {
+// markerBeforeVerdict splits message into lines and returns them with the
+// index of the marker: the last non-empty line before the final verdict
+// line, when that line is exactly CriterionConflictLine apart from
+// surrounding whitespace. The index is -1 otherwise.
+func markerBeforeVerdict(message, verdict string) ([]string, int) {
 	lines := strings.Split(strings.TrimSpace(message), "\n")
 	if lines[len(lines)-1] != verdict {
-		return false
+		return lines, -1
 	}
 	marker := len(lines) - 2
 	for marker >= 0 && strings.TrimSpace(lines[marker]) == "" {
 		marker--
 	}
 	if marker < 0 || strings.TrimSpace(lines[marker]) != CriterionConflictLine {
+		return lines, -1
+	}
+	return lines, marker
+}
+
+// strictMarker reports whether message ends with verdict as its last line,
+// the last non-empty line before it is exactly CriterionConflictLine (apart
+// from surrounding whitespace: no emphasis, quote or other text), at least
+// one non-empty line precedes the marker, and no line before the marker is a
+// marker line in any casing or markdown dress (markerLine).
+func strictMarker(message, verdict string) bool {
+	lines, marker := markerBeforeVerdict(message, verdict)
+	if marker < 0 {
 		return false
 	}
 	explained := false
@@ -84,6 +102,12 @@ func strictMarker(message, verdict string) bool {
 	return explained
 }
 
+// markerLine reports whether line is CriterionConflictLine in any casing
+// once whitespace (tabs included) and markdown marks are trimmed together,
+// so "> CRITERION-CONFLICT", ">\tCRITERION-CONFLICT" and
+// "**criterion-conflict**" are all marker lines.
 func markerLine(line string) bool {
-	return strings.EqualFold(strings.Trim(strings.TrimSpace(line), "*`_#>- "), CriterionConflictLine)
+	return strings.EqualFold(strings.TrimFunc(line, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("*`_#>-", r)
+	}), CriterionConflictLine)
 }

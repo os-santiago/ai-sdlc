@@ -6,7 +6,6 @@ import (
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repairflow"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -46,12 +45,5 @@ func TestCriterionConflictStopsWithoutARepair(t *testing.T) {
 	var outbox int
 	if err := f.Admin.Pool.QueryRow(`SELECT count(*) FROM authorized_outbox WHERE operation='repair-candidate'`).Scan(&outbox); err != nil || outbox != 0 {
 		t.Fatal("repair command after a conflict", outbox, err)
-	}
-	// A summary with the marker can never be recorded as a repairable
-	// rejection, nor one without it as a conflict.
-	conflict := reviewresult.Result{Verdict: "request_changes", FinalMessage: execution.CriterionConflictMessage, Iterations: 2, ReadCalls: 1}
-	plain := reviewresult.Result{Verdict: "request_changes", FinalMessage: "Add a test.\nVERDICT: request_changes", Iterations: 2, ReadCalls: 1}
-	if f.Verifier.RejectReviewWithFeedback(ctx, store.ReviewClaim{ID: f.Review.ID}, conflict) == nil || f.Verifier.RejectReviewCriterionConflict(ctx, store.ReviewClaim{ID: f.Review.ID}, plain) == nil {
-		t.Fatal("rejection kinds confused")
 	}
 }

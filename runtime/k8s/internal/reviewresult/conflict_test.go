@@ -16,22 +16,23 @@ func TestCriterionConflictMarker(t *testing.T) {
 		result Result
 		want   bool
 	}{
-		"marker":                {Result{Verdict: "request_changes", FinalMessage: conflictMessage}, true},
-		"marker blank line":     {Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT\n\nVERDICT: request_changes"}, true},
-		"marker padded":         {Result{Verdict: "request_changes", FinalMessage: "Why.\n  CRITERION-CONFLICT \nVERDICT: request_changes"}, true},
-		"scc digest bound":      {Result{Verdict: "request_changes", FinalMessage: conflictMessage, FinalSHA256: authority.Digest([]byte(conflictMessage))}, true},
-		"approval":              {Result{Verdict: "approve", FinalMessage: "Why.\nCRITERION-CONFLICT\nVERDICT: approve"}, false},
-		"no marker":             {Result{Verdict: "request_changes", FinalMessage: "Add a test.\nVERDICT: request_changes"}, false},
-		"marker earlier":        {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nAdd a test.\nVERDICT: request_changes"}, false},
-		"marker twice":          {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nWhy.\nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
-		"marker quoted twice":   {Result{Verdict: "request_changes", FinalMessage: "> **CRITERION-CONFLICT**\nWhy.\nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
-		"marker emphasized":     {Result{Verdict: "request_changes", FinalMessage: "Why.\n**CRITERION-CONFLICT**\nVERDICT: request_changes"}, false},
-		"marker with text":      {Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT: criterion 4\nVERDICT: request_changes"}, false},
-		"marker lower case":     {Result{Verdict: "request_changes", FinalMessage: "Why.\ncriterion-conflict\nVERDICT: request_changes"}, false},
-		"marker only":           {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nVERDICT: request_changes"}, false},
-		"marker blank before":   {Result{Verdict: "request_changes", FinalMessage: "\n  \nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
-		"withheld":              {Result{Verdict: "request_changes", FinalMessage: WithheldFeedback, FinalSHA256: authority.Digest([]byte(conflictMessage))}, false},
-		"redacted text unbound": {Result{Verdict: "request_changes", FinalMessage: conflictMessage, FinalSHA256: authority.Digest([]byte("other"))}, false},
+		"marker":                 {Result{Verdict: "request_changes", FinalMessage: conflictMessage}, true},
+		"marker blank line":      {Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT\n\nVERDICT: request_changes"}, true},
+		"marker padded":          {Result{Verdict: "request_changes", FinalMessage: "Why.\n  CRITERION-CONFLICT \nVERDICT: request_changes"}, true},
+		"scc digest bound":       {Result{Verdict: "request_changes", FinalMessage: conflictMessage, FinalSHA256: authority.Digest([]byte(conflictMessage))}, true},
+		"approval":               {Result{Verdict: "approve", FinalMessage: "Why.\nCRITERION-CONFLICT\nVERDICT: approve"}, false},
+		"no marker":              {Result{Verdict: "request_changes", FinalMessage: "Add a test.\nVERDICT: request_changes"}, false},
+		"marker earlier":         {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nAdd a test.\nVERDICT: request_changes"}, false},
+		"marker twice":           {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nWhy.\nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
+		"marker quoted twice":    {Result{Verdict: "request_changes", FinalMessage: "> **CRITERION-CONFLICT**\nWhy.\nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
+		"marker emphasized":      {Result{Verdict: "request_changes", FinalMessage: "Why.\n**CRITERION-CONFLICT**\nVERDICT: request_changes"}, false},
+		"marker with text":       {Result{Verdict: "request_changes", FinalMessage: "Why.\nCRITERION-CONFLICT: criterion 4\nVERDICT: request_changes"}, false},
+		"marker lower case":      {Result{Verdict: "request_changes", FinalMessage: "Why.\ncriterion-conflict\nVERDICT: request_changes"}, false},
+		"marker only":            {Result{Verdict: "request_changes", FinalMessage: "CRITERION-CONFLICT\nVERDICT: request_changes"}, false},
+		"marker quoted with tab": {Result{Verdict: "request_changes", FinalMessage: "Why.\n>\tCRITERION-CONFLICT\nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
+		"marker blank before":    {Result{Verdict: "request_changes", FinalMessage: "\n  \nCRITERION-CONFLICT\nVERDICT: request_changes"}, false},
+		"withheld":               {Result{Verdict: "request_changes", FinalMessage: WithheldFeedback, FinalSHA256: authority.Digest([]byte(conflictMessage))}, false},
+		"redacted text unbound":  {Result{Verdict: "request_changes", FinalMessage: conflictMessage, FinalSHA256: authority.Digest([]byte("other"))}, false},
 	} {
 		if got := c.result.CriterionConflict(); got != c.want {
 			t.Fatal(name, got)
@@ -42,18 +43,28 @@ func TestCriterionConflictMarker(t *testing.T) {
 // Only the strict form marks an approval, so it is refused; a marker
 // mentioned any other way, such as a "## Criterion-conflict" heading
 // followed by "None.", leaves a sound approval alone.
+func TestMarkerLineTrimsWhitespaceAndMarksTogether(t *testing.T) {
+	for _, line := range []string{">\tCRITERION-CONFLICT", "> CRITERION-CONFLICT", "\t-\t**criterion-conflict**\t", "#\u00a0CRITERION-CONFLICT"} {
+		if !markerLine(line) {
+			t.Fatalf("%q is not a marker line", line)
+		}
+	}
+}
+
 func TestMarksCriterionConflict(t *testing.T) {
 	for message, want := range map[string]bool{
-		"Fine.\nVERDICT: approve":                                    false,
-		"Fine.\nCRITERION-CONFLICT\nVERDICT: approve":                true,
-		"Fine.\nCRITERION-CONFLICT\n\nVERDICT: approve":              true,
-		"CRITERION-CONFLICT\nVERDICT: approve":                       false,
-		"Fine.\n**criterion-conflict**\nVERDICT: approve":            false,
-		"Fine.\n> CRITERION-CONFLICT\nVERDICT: approve":              false,
-		"## Criterion-conflict\nNone.\nVERDICT: approve":             false,
-		"Checked.\n## Criterion-conflict\nNone.\n\nVERDICT: approve": false,
-		"No CRITERION-CONFLICT here.\nVERDICT: approve":              false,
-		"Fine.\nCRITERION-CONFLICT\nVERDICT: request_changes":        false,
+		"Fine.\nVERDICT: approve":                                           false,
+		"Fine.\nCRITERION-CONFLICT\nVERDICT: approve":                       true,
+		"Fine.\nCRITERION-CONFLICT\n\nVERDICT: approve":                     true,
+		"CRITERION-CONFLICT\nVERDICT: approve":                              true,
+		"Why.\n>\tCRITERION-CONFLICT\nCRITERION-CONFLICT\nVERDICT: approve": true,
+		"Fine.\n>\tCRITERION-CONFLICT\nVERDICT: approve":                    false,
+		"Fine.\n**criterion-conflict**\nVERDICT: approve":                   false,
+		"Fine.\n> CRITERION-CONFLICT\nVERDICT: approve":                     false,
+		"## Criterion-conflict\nNone.\nVERDICT: approve":                    false,
+		"Checked.\n## Criterion-conflict\nNone.\n\nVERDICT: approve":        false,
+		"No CRITERION-CONFLICT here.\nVERDICT: approve":                     false,
+		"Fine.\nCRITERION-CONFLICT\nVERDICT: request_changes":               false,
 	} {
 		if MarksCriterionConflict(message) != want {
 			t.Fatal(message)
