@@ -220,6 +220,14 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
   `unreadable`), and a zero from an unavailable gateway reads `unavailable`;
 - stop reasons per battery attempt (`stage/reason`) and per failed flow
   (`category/cause`);
+- the delivery funnel (`funnel`, and each row's `funnel`): the flow
+  console's stop classes, early against late, with their time cost, and the
+  rate (delivered + already satisfied) / triggered. A stopped row takes the
+  console's class when the console's flow decided this trial (it sees the
+  no-change diagnostic, the verification decision and the claim), else the
+  battery's stop mapped by `funnel.py` from `stage` and `reason` (its
+  execution stops count as late). The classes come from
+  `funnel_classes.json`, which the console's parity test checks;
 - the wall time, from the first attempt's start to the last attempt's end;
 - the cell: release, image lock digest, model alias and corpus. Batteries
   from different cells are refused.

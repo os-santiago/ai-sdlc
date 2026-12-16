@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
 	"strconv"
@@ -174,6 +175,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/snapshot", s.snapshot)
 	mux.HandleFunc("/api/work", s.work)
 	mux.HandleFunc("/api/factory", s.factory)
+	mux.HandleFunc("/api/funnel", s.funnel)
 	mux.HandleFunc("/api/contract", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(Contract())
@@ -323,6 +325,75 @@ func (s *Server) factory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
 	json.NewEncoder(w).Encode(doc)
+}
+
+// funnel serves the delivery funnel (FunnelDocument) of the retained flows,
+// optionally of one repository (?repository=owner/name) and dispatched in a
+// window (?from= inclusive, ?to= exclusive, RFC 3339). It shares the
+// snapshot concurrency bound.
+func (s *Server) funnel(w http.ResponseWriter, r *http.Request) {
+	filter, err := parseFunnelFilter(r.URL.Query())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	select {
+	case s.snapshots <- struct{}{}:
+		defer func() { <-s.snapshots }()
+	default:
+		http.Error(w, "too many snapshot requests", http.StatusServiceUnavailable)
+		return
+	}
+	status := s.Hub.Status()
+	now := status.ObservedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	doc := Funnel(s.Hub.Events(), status, now, filter)
+	w.Header().Set("Content-Type", "application/json")
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteTimeout))
+	json.NewEncoder(w).Encode(doc)
+}
+
+// repositoryPattern is a lane's repository (see lanePattern).
+var repositoryPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,99}/[a-z0-9][a-z0-9._-]{0,99}$`)
+
+// parseFunnelFilter reads /api/funnel's parameters: each at most once, a
+// repository of the lane grammar, and RFC 3339 times with from before to.
+func parseFunnelFilter(q url.Values) (FunnelFilter, error) {
+	var f FunnelFilter
+	for key, values := range q {
+		if len(values) != 1 {
+			return f, fmt.Errorf("invalid %s", key)
+		}
+		switch key {
+		case "repository":
+			if !repositoryPattern.MatchString(values[0]) {
+				return f, fmt.Errorf("invalid repository")
+			}
+			f.Repository = values[0]
+		case "from", "to":
+			if len(values[0]) > 64 {
+				return f, fmt.Errorf("invalid %s", key)
+			}
+			t, err := time.Parse(time.RFC3339Nano, values[0])
+			if err != nil {
+				return f, fmt.Errorf("invalid %s", key)
+			}
+			t = t.UTC()
+			if key == "from" {
+				f.From = &t
+			} else {
+				f.To = &t
+			}
+		default:
+			return f, fmt.Errorf("unknown parameter")
+		}
+	}
+	if f.From != nil && f.To != nil && !f.From.Before(*f.To) {
+		return f, fmt.Errorf("invalid window")
+	}
+	return f, nil
 }
 
 // lanePattern is a flow lane (flowevent.Event.Lane): repository#issue,

@@ -70,6 +70,59 @@ func TestUIKnowsEveryStageAndWorkClass(t *testing.T) {
 	}
 }
 
+// The factory view's delivery funnel knows the server's stages and stop
+// classes, in order, and names each class, stage and phase in both
+// languages.
+func TestUIFunnelKnowsEveryClass(t *testing.T) {
+	read := func(name string) string {
+		raw, err := uiFS.ReadFile("ui/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	js, i18n, page := read("factory.js"), read("i18n.js"), read("index.html")
+	list := func(name string) []string {
+		m := regexp.MustCompile(`const ` + name + ` = \[([^\]]*)\]`).FindStringSubmatch(js)
+		if m == nil {
+			t.Fatal("no", name, "in factory.js")
+		}
+		var out []string
+		for _, s := range strings.Split(m[1], ",") {
+			out = append(out, strings.Trim(strings.TrimSpace(s), "'"))
+		}
+		return out
+	}
+	var classes []string
+	for _, c := range FunnelClasses {
+		classes = append(classes, c.Class)
+	}
+	if got := list("FUNNEL_CLASSES"); !slices.Equal(got, classes) {
+		t.Fatal("factory.js funnel classes differ from the server", got)
+	}
+	if got := list("FUNNEL_STAGES"); !slices.Equal(got, FunnelStages) {
+		t.Fatal("factory.js funnel stages differ from the server", got)
+	}
+	es := strings.Index(i18n, "\n  es: {")
+	for _, table := range []string{i18n[:es], i18n[es:]} {
+		keys := []string{"fx.dfn", "fx.dfn.headline", "fx.def.funnel", "fx.dfn.p." + PhaseEarly, "fx.dfn.p." + PhaseLate, "fx.dfn.p." + PhaseEither}
+		for _, c := range classes {
+			keys = append(keys, "fx.dfn.c."+c)
+		}
+		for _, s := range FunnelStages {
+			keys = append(keys, "fx.dfn.s."+s)
+		}
+		for _, key := range keys {
+			if !strings.Contains(table, "'"+key+"':") {
+				t.Error("missing string", key)
+			}
+		}
+	}
+	if !strings.Contains(page, `id="fx-dfn-stops"`) || !strings.Contains(js, "renderFunnel(doc)") {
+		t.Fatal("funnel not wired")
+	}
+}
+
 // The factory view knows every station of the server, names each in both
 // languages, and stays CSP-safe: one more same-origin script file, no inline
 // script or handler and no HTML insertion.
