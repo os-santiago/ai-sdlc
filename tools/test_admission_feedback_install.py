@@ -80,6 +80,14 @@ class IssueWriteTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Admission feedback needs') as error:
                     client.verify_issue_write(TOKEN, REPO)
             self.assertNotIn(TOKEN, str(error.exception))
+            # The refusal names the scope it needs and every path's opt-out.
+            self.assertEqual(str(error.exception), client.ISSUE_WRITE_REFUSED)
+            self.assertEqual(client.ISSUE_WRITE_REFUSED, (
+                'Admission feedback needs a publication credential verified to comment on issues: a gh OAuth or '
+                'classic token with the repo scope (public_repo for a public repository) and write access to the '
+                'repository. Use such a credential, or turn admission feedback off: install.admissionFeedback false '
+                '(OpenShift up), --no-admission-feedback (quickstart), or omit --admission-feedback (local); '
+                'docs/operations/admission-feedback.md#turn-it-off'))
 
     def test_configure_verifies_only_when_enabled(self):
         stored = {'credential.json': json.dumps({'token': TOKEN})}

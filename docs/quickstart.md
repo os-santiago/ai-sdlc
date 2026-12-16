@@ -302,7 +302,11 @@ them with measured values.
    With `delivery`, `--admission-feedback` comments once on an issue that
    admission did not start, naming the fix
    ([admission feedback](operations/admission-feedback.md#openshift-beta-and-quickstart-defaults));
-   `--no-admission-feedback` leaves it off.
+   `--no-admission-feedback` leaves it off. Rerunning an existing
+   `delivery` `quickstart.json` that has no `admissionFeedback` field turns it
+   on ([upgrade impact](operations/admission-feedback.md#openshift-beta-and-quickstart-defaults)).
+   If your `gh` session uses a fine-grained token, set `admissionFeedback` to
+   `false`: the installer refuses such a token at its credential step.
 3. **Shows the plan** (`./install.sh plan`): profile, review, publication,
    merge, console and admission feedback switches, image revision, model
    upstream, host planning peak and configuration digest. It asks for confirmation unless `--yes`.
@@ -450,9 +454,11 @@ Filing alone does nothing; the `ai-sdlc:shadow` label, added by the account
 the installation authorized, starts the delivery. Watch it in the console:
 type the issue number in the Issue filter. For your own repository, write an
 issue in the same shape or pass it with `--title` and `--body FILE`: it
-**must have a `## Acceptance criteria` heading with a bullet list**
-([issue format](try-it.md#issue-format)); `## Expected` or any other heading
-leaves it `needs-clarification`. The `delivery` profile turns on
+**must have a `## Acceptance criteria` heading with a bullet list**, or
+one of the other accepted forms listed in the
+[issue format](try-it.md#issue-format). A heading such as `## Expected`,
+`## Requirements` or a bare `## Acceptance` leaves it `needs-clarification`.
+The `delivery` profile turns on
 [admission feedback](operations/admission-feedback.md), so such an issue gets
 one comment naming the fix (`--no-admission-feedback` turns it off). To prepare your own repository's manifest
 so that verification runs what its CI runs, follow

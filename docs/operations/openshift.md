@@ -41,14 +41,19 @@ token, run `up --refresh-model-credential`. The remote model bridge and
 
 **First issue.** Once `up` reports the console, create the `ai-sdlc:shadow`
 label in the repository, file an issue with a **`## Acceptance criteria`
-heading and a bullet list** ([issue format](../try-it.md#issue-format)) and
-add the label as the account the installation authorized. `## Expected` or
-any other heading leaves the issue `needs-clarification`. With
+heading and a bullet list** (or another accepted form, listed in the
+[issue format](../try-it.md#issue-format)) and add the label as the account
+the installation authorized. A heading such as `## Expected`,
+`## Requirements` or a bare `## Acceptance` leaves the issue
+`needs-clarification`. With
 `install.publication`, up turns on
 [admission feedback](admission-feedback.md#openshift-beta-and-quickstart-defaults)
 (`install.admissionFeedback`, the example sets it), so such an issue gets one
 comment, under the publication credential's account, that names the fix. Set
-`"admissionFeedback": false` to opt out.
+`"admissionFeedback": false` to opt out. An existing file without the field
+turns it on at its next up, and a fine-grained publication token then fails
+that up at the installer's credential step, after the bootstrap tier
+([upgrade impact](admission-feedback.md#openshift-beta-and-quickstart-defaults)).
 
 `down` also takes `--remove-operators` to remove the operators that up
 created, `--yes` to skip the typed confirmation, `--plan` to list what it

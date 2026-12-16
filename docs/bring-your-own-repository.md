@@ -220,9 +220,10 @@ Install with `--project-manifest REPO.project.json`
 and rerun, then file and label an issue ([your first issue](quickstart.md#your-first-issue)).
 
 **The issue must have a `## Acceptance criteria` heading with a bullet list
-under it** ([issue format](try-it.md#issue-format)). Any other heading, such
-as `## Expected`, leaves the issue `needs-clarification` and it never starts.
-For example:
+under it**, or one of the other accepted forms listed in the
+[issue format](try-it.md#issue-format). A heading such as `## Expected`,
+`## Requirements` or a bare `## Acceptance` leaves the issue
+`needs-clarification`, and it never starts. For example:
 
 ```markdown
 Add an is_odd helper to the numbers module so callers stop reimplementing

@@ -65,10 +65,11 @@ console. The [detailed guide](try-it-detailed.md) explains each step.
 
 ## Issue format
 
-> **Required: a `## Acceptance criteria` heading with a bullet list under
-> it.** Without it the issue is decided `needs-clarification` and never
-> starts. Other headings, such as `## Expected`, `## Requirements` or
-> `## Acceptance` alone, are not read as criteria. The smallest issue that
+> **Required: an acceptance criteria heading with a bullet list under it.**
+> Use `## Acceptance criteria`; the other accepted forms (such as `## AC`)
+> are listed below. Without one, the issue is decided `needs-clarification`
+> and never starts. A heading such as `## Expected`, `## Requirements` or a
+> bare `## Acceptance` is not read as criteria. The smallest issue that
 > starts:
 >
 > ```markdown

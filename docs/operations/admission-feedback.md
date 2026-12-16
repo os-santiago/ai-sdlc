@@ -176,9 +176,32 @@ Before you rely on the default, know what it writes:
   scope. A fine-grained token reports none and is refused with a message that
   names the opt-out.
 
-An existing OpenShift installation whose file has no `admissionFeedback`
-field gains the comment on its next `up`. Set the field to `false` first to
-keep it off.
+**Upgrade impact.** Existing installations pick up the new default on their
+next run:
+
+- an OpenShift configuration file without `admissionFeedback`, with
+  `install.publication`, turns the comment on at its next
+  `./install.sh openshift up`;
+- an existing quickstart `delivery` installation whose `quickstart.json` has
+  no `admissionFeedback` field turns the comment on when you rerun
+  `./install.sh quickstart --config quickstart.json` (the rerun records
+  `admissionFeedback: true` in the file).
+
+To keep it off, set `"admissionFeedback": false` in the file before the run.
+
+**A fine-grained publication token fails the next run.** If the existing
+installation's publication credential is a fine-grained token (for example
+`gh` authenticated with `GH_TOKEN` set to one), that run is refused at the
+installer's publication credential step. The refusal is not "before any
+change": `up` has already applied its bootstrap tier (operators, sandbox
+runtime, Group, namespaces, installer identity) and stops when
+`./install.sh local` imports the credential, and the quickstart has already
+created or reused the kind cluster. The refusal comes before the Helm
+upgrade, so the runtime keeps its previous release, but the idempotent
+preparation steps before it (including the credential import) have run.
+Rerunning is safe. Set `admissionFeedback` to
+`false`, or switch the `gh` session to an OAuth or classic token with the
+`repo` scope, then run again.
 
 ## Turn it off
 
