@@ -524,9 +524,10 @@ func TestRunnerYieldsToANewerBaseRevision(t *testing.T) {
 }
 
 // While the current base revision has no effective result and was first
-// requested within one attempt bound, a ready effective result of the most
-// recent earlier record with one is inherited (dispatch with a note); a
-// not-ready or infrastructure one never is, nor after the window. A revision
+// requested within one attempt bound, a ready result of the most recent
+// earlier record with an effective result, still ready and recorded within
+// the hold bound, is inherited (dispatch with a note); a not-ready or
+// infrastructure one never is, nor after either bound. A revision
 // with an effective result decides by itself: a not-ready one holds in every
 // state.
 func TestGateInheritsOnlyARecentReadyResult(t *testing.T) {
@@ -535,9 +536,12 @@ func TestGateInheritsOnlyARecentReadyResult(t *testing.T) {
 	if b.Inherit != AttemptBoundFor(2, RunBoundFor(600)) || b.Inherit >= b.HoldMax {
 		t.Fatal("inherit bound", b)
 	}
+	readyAt := now.Add(-b.Inherit)
 	previous := func(result string) *store.PreviousReadiness {
-		return &store.PreviousReadiness{BaseRevision: base, EffectiveResult: result}
+		return &store.PreviousReadiness{BaseRevision: base, EffectiveResult: result, ReadyAt: &readyAt}
 	}
+	longAgo := now.Add(-b.HoldMax - time.Second)
+	edge := now.Add(-b.HoldMax)
 	head := func(state string, first time.Duration, effective string, p *store.PreviousReadiness) store.Readiness {
 		return store.Readiness{State: state, RequestedAt: now, FirstRequestedAt: now.Add(-first), EffectiveResult: effective, Previous: p}
 	}
@@ -557,6 +561,12 @@ func TestGateInheritsOnlyARecentReadyResult(t *testing.T) {
 		{"pending inherits", head(store.ReadinessPending, time.Minute, "", previous(store.ReadinessReady)), inherited},
 		{"running inherits at the end of the window", head(store.ReadinessRunning, b.Inherit, "", previous(store.ReadinessReady)), inherited},
 		{"past the window from the head's first request", head(store.ReadinessPending, b.Inherit+time.Second, "", previous(store.ReadinessReady)), checking},
+		{"previous ready longer ago than one attempt, within the hold bound", head(store.ReadinessPending, time.Minute, "",
+			&store.PreviousReadiness{BaseRevision: base, EffectiveResult: store.ReadinessReady, ReadyAt: &edge}), inherited},
+		{"previous ready past the hold bound: the chain expired", head(store.ReadinessPending, time.Minute, "",
+			&store.PreviousReadiness{BaseRevision: base, EffectiveResult: store.ReadinessReady, ReadyAt: &longAgo}), checking},
+		{"previous ready without a recorded time (re-checked or superseded)", head(store.ReadinessPending, time.Minute, "",
+			&store.PreviousReadiness{BaseRevision: base, EffectiveResult: store.ReadinessReady}), checking},
 		{"previous not ready", head(store.ReadinessPending, time.Minute, "", previous(store.CauseBaselineRed)), checking},
 		{"previous error", head(store.ReadinessPending, time.Minute, "", previous(store.CauseInfrastructure)), checking},
 		{"no previous", head(store.ReadinessPending, time.Minute, "", nil), checking},

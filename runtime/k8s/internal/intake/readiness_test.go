@@ -528,3 +528,39 @@ func TestReadinessGateHoldsWhenARecheckOfARedBaseEndsInError(t *testing.T) {
 		t.Fatalf("a re-check of a red base that ended in error failed open %+v", held)
 	}
 }
+
+// A chain of base revisions that each moved on before their own result
+// (sixth audit, M-A) does not inherit an old ready result forever: each
+// revision's window is one attempt bound from its first request, and in
+// total inheritance ends the hold bound after the last recorded ready
+// result. The issue is then held as checking (and fails open as overdue
+// past the hold bound like any unfinished check).
+func TestReadinessGateInheritanceExpiresOnABaseThatMovesFasterThanAnAttempt(t *testing.T) {
+	f := readinessSetup(t, 90)
+	f.poller.ConcurrentLanes = true
+	m, _ := project.Bound(f.poller.Config.Repository, f.policy.ProjectSHA256)
+	holdMax := readiness.BoundsFor(m).HoldMax
+	ready := f.lanes.main
+	f.scan(t)
+	f.finish(t, ready, store.ReadinessReady, "")
+	if f.scan(t).Recorded != 1 {
+		t.Fatal("not recorded on the ready base")
+	}
+	f.exec(t, `UPDATE repository_readiness SET finished_at=clock_timestamp()-$1::bigint*interval '1 second' WHERE base_revision=$2`, int64((holdMax+time.Hour)/time.Second), ready)
+	// B, C, D and E are each requested and superseded before any result.
+	for _, c := range "bcde" {
+		f.lanes.main = strings.Repeat(string(c), 40)
+		if _, err := f.poller.RequestHeadReadiness(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.lanes.main = strings.Repeat("f", 40)
+	f.addIssue(91)
+	held := f.scan(t)
+	if held.Recorded != 0 || len(held.ReadinessInherited) != 0 || len(held.Holds) != 1 || held.Holds[0].Issue != 91 || held.Holds[0].Cause != store.HoldCauseChecking {
+		t.Fatalf("inherited a ready result older than the hold bound across a chain of unfinished revisions %+v", held)
+	}
+	if f.readinessState(t, strings.Repeat("e", 40)) != store.ReadinessSuperseded {
+		t.Fatal("the chain was not superseded")
+	}
+}

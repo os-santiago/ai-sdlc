@@ -554,7 +554,7 @@ func TestReadinessLapsedOlderRecordNeverRunsAfterANewerOne(t *testing.T) {
 		t.Fatal("not superseded, or a previous record for the head itself", state, head.Previous)
 	}
 	next := f.request(readinessBase('c'))
-	if next.Previous == nil || next.Previous.BaseRevision != readinessBase('b') || next.Previous.EffectiveResult != ReadinessReady {
+	if next.Previous == nil || next.Previous.BaseRevision != readinessBase('b') || next.Previous.EffectiveResult != ReadinessReady || next.Previous.ReadyAt == nil {
 		t.Fatal("previous finished record", next.Previous)
 	}
 }
@@ -921,7 +921,7 @@ func TestReadinessEffectiveResultSurvivesRechecksSupersedesAndErrors(t *testing.
 	}
 	next := f.request(readinessBase('9'))
 	if state, _, _ := f.record(base); state != ReadinessSuperseded || next.Previous == nil || next.Previous.BaseRevision != base ||
-		next.Previous.EffectiveResult != CauseBaselineRed {
+		next.Previous.EffectiveResult != CauseBaselineRed || next.Previous.ReadyAt != nil {
 		t.Fatal("previous across a superseded re-check", state, next.Previous)
 	}
 	// An error with no earlier not-ready result is infrastructure.
@@ -945,5 +945,31 @@ func TestReadinessEffectiveResultSurvivesRechecksSupersedesAndErrors(t *testing.
 	// The schema refuses an effective result that contradicts the state.
 	if _, err := g.admin.Pool.Exec(`UPDATE repository_readiness SET effective_result='ready' WHERE repository=$1`, g.repository); err == nil {
 		t.Fatal("an error record accepted a ready effective result")
+	}
+}
+
+// recheck-readiness without a revision never targets a superseded record
+// (sixth audit, L-a): after the base branch moves back to a revision, the
+// later revision it superseded is not the latest record.
+func TestReadinessLatestIsNeverASupersededRecord(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	x, n := readinessBase('a'), readinessBase('c')
+	f.request(x)
+	claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || claim.BaseRevision != x {
+		t.Fatal(claim, found, err)
+	}
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessReady}); err != nil {
+		t.Fatal(err)
+	}
+	f.request(n)
+	f.request(x)
+	if state, _, _ := f.record(n); state != ReadinessSuperseded {
+		t.Fatal("not superseded", state)
+	}
+	latest, found, err := LatestReadiness(ctx, f.intake, f.repository)
+	if err != nil || !found || latest.BaseRevision != x || latest.State != ReadinessReady {
+		t.Fatal("the latest record is a superseded one", latest.BaseRevision, latest.State, found, err)
 	}
 }

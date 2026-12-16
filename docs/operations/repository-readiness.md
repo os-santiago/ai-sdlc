@@ -141,7 +141,7 @@ longer current. The gate then decides:
 | `ready` | Record the issue (dispatch). An existing readiness hold is released. |
 | `not-ready` | Hold the issue: reason `repository-not-ready`, cause = the record's cause. |
 | Effective result is a not-ready cause, in any state (a re-check in flight, or one that ended in `error`) | Hold the issue under that cause until another result is recorded. A base known not to be ready never releases issues, for both the automatic `cache-incomplete` re-check and the operator re-check. |
-| `pending`, `running`, no effective result, first requested within one attempt bound | Record the issue with the note `readiness-inherited` when the most recent earlier record (by first request, any state, also `pending` or `superseded`) that has an effective result has the effective result `ready`. The current record is still checked; once it finishes, its own result gates later issues. A not-ready or `infrastructure` effective result is never inherited, and nothing is inherited once the current record is older than the bound. |
+| `pending`, `running`, no effective result, first requested within one attempt bound | Record the issue with the note `readiness-inherited` when the most recent earlier record (by first request, any state, also `pending` or `superseded`) that has an effective result is still `ready` and its ready result was recorded within one hold bound. The current record is still checked; once it finishes, its own result gates later issues. A not-ready or `infrastructure` effective result is never inherited, nor a `ready` one that was re-checked (no recorded time), and nothing is inherited once the current record is older than one attempt bound or the ready result older than one hold bound. |
 | `pending`, `running` | Hold the issue with cause `checking`, unless the record was never claimed 10 minutes after its request while no other attempt of the repository runs (warning `readiness-unclaimed`), or it is still unfinished one hold bound after its request, or the issue has been held as `checking` for longer than one hold bound across base revisions (warning `readiness-overdue`). |
 | `error` with effective result `infrastructure` | Record the issue with warning `readiness-error`. |
 
@@ -162,12 +162,17 @@ goes from ready to red in one merge, and when it does, the new record's own
 result gates every issue after it. The window (`readiness.Bounds.Inherit`)
 is one attempt bound for the plan, counted from the current base revision's
 own first request: 1 h 25 min for 2 modules at the 600-second timeout, at
-most 2 h 45 min. Worst case: a base revision that turns out not ready
-receives issues for at most one attempt bound after it was first requested,
-and only before its own first result (an attempt normally finishes within
-that bound, so the window rarely ends before the result). How long ago the
-earlier ready result was recorded does not matter, so a healthy repository
-whose deliveries take longer than one attempt has no serial delay. Only
+most 2 h 45 min. A second bound ends chains: the inherited ready result
+must have been recorded within one hold bound (`readiness.Bounds.HoldMax`,
+5 h 11 min for 2 modules at the 600-second timeout, at most 9 h 11 min).
+Worst case, exactly: each base revision receives inherited issues for at
+most one attempt bound after its first request, and only before its own
+first result; and, across a chain of revisions that each move on before
+finishing, issues are dispatched on inherited readiness for at most one
+hold bound after the last recorded ready result. After that, issues hold
+as `checking` and fail open as `readiness-overdue` past the hold bound, as
+for any unfinished check. Within those bounds, a healthy repository whose
+deliveries take longer than one attempt has no serial delay. Only
 revisions first requested before the current one count as
 previous, so a revert never inherits from the revision it reverted. A
 revision that is re-checked keeps its effective result, so it neither
@@ -266,9 +271,13 @@ re-check.
     /component recheck-readiness --actor <you> --note "<why the cause is fixed>" [--revision <40-hex base revision>]
   ```
 
-  Without `--revision`, it re-checks the newest record. The answer is JSON
-  (`ai-sdlc.repository-readiness-recheck/v1`) naming the base revision and
-  the state the record had. A running attempt is left to finish
+  Without `--revision`, it re-checks the newest requested record that is not
+  superseded. After the base branch moved back to a revision that had
+  already finished, that can be a later finished revision rather than the
+  current one: the answer is JSON (`ai-sdlc.repository-readiness-recheck/v1`)
+  naming the base revision it re-checked and the state the record had, so
+  check `baseRevision` and pass `--revision` with the current one when it
+  differs. A running attempt is left to finish
   (`"requested": false`).
 
 ## The author's comment
@@ -402,8 +411,12 @@ column) reports the journal as partial until the migration runs.
   `readiness-overdue` before its result.
 - An inherited issue (`readiness-inherited`) can start on a base revision
   that its own attempt later finds not ready, within one attempt bound of
-  that revision's first request. Verification still decides that issue, and
-  the new result holds every later one.
+  that revision's first request and within one hold bound of the last
+  recorded ready result. Verification still decides that issue, and the new
+  result holds every later one.
+- After a revert to a revision that already finished, `recheck-readiness`
+  without `--revision` can re-check a later finished revision; it names the
+  revision it re-checked.
 - When the gate cannot run (`gate-unavailable`, any error requesting the
   record), the intake records issues without it (fail open); each case is
   logged and counted in `ai_sdlc_intake_readiness_fail_open_total`.

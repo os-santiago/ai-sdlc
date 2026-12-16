@@ -131,6 +131,11 @@ type Readiness struct {
 type PreviousReadiness struct {
 	BaseRevision    string
 	EffectiveResult string
+	// ReadyAt is when its ready result was recorded, set only while the
+	// record is ready (a re-checked or superseded record has none): the
+	// gate inherits only within the hold bound of it, so inheritance
+	// expires on a base branch that moves faster than one attempt.
+	ReadyAt *time.Time
 }
 
 // effectiveResultOnError is the effective result an error records: an
@@ -305,8 +310,8 @@ func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) 
 		return Readiness{}, ErrReadiness
 	}
 	var previous PreviousReadiness
-	err = tx.QueryRowContext(ctx, `SELECT base_revision,effective_result FROM repository_readiness
- WHERE repository=$1 AND base_revision<>$2 AND effective_result<>'' AND first_requested_at<$3 ORDER BY first_requested_at DESC LIMIT 1`, repository, base, r.FirstRequestedAt).Scan(&previous.BaseRevision, &previous.EffectiveResult)
+	err = tx.QueryRowContext(ctx, `SELECT base_revision,effective_result,CASE WHEN state='ready' THEN finished_at END FROM repository_readiness
+ WHERE repository=$1 AND base_revision<>$2 AND effective_result<>'' AND first_requested_at<$3 ORDER BY first_requested_at DESC LIMIT 1`, repository, base, r.FirstRequestedAt).Scan(&previous.BaseRevision, &previous.EffectiveResult, &previous.ReadyAt)
 	switch {
 	case err == nil:
 		r.Previous = &previous
@@ -365,14 +370,18 @@ func RecheckReadiness(ctx context.Context, db *DB, repository, base, actor, note
 	return before, nil
 }
 
-// LatestReadiness returns the newest requested record of the repository
-// (any state), or false when it has none: the intake's proactive request
-// reads it to see whether the base-branch head already has one.
+// LatestReadiness returns the repository's newest requested record that is
+// not superseded (a superseded record is never the current base revision),
+// or false when it has none: recheck-readiness without a revision re-checks
+// it. After the base branch moved back to a revision that already finished
+// (the intake never changes a finished record), a later finished revision
+// can be newer; the subcommand names the revision it re-checked, and
+// --revision selects the current one.
 func LatestReadiness(ctx context.Context, db *DB, repository string) (Readiness, bool, error) {
 	if db == nil || !laneRepository.MatchString(repository) {
 		return Readiness{}, false, ErrReadiness
 	}
-	r, err := scanReadiness(db.Pool.QueryRowContext(ctx, `SELECT `+readinessColumns+` FROM repository_readiness WHERE repository=$1 ORDER BY requested_at DESC LIMIT 1`, repository))
+	r, err := scanReadiness(db.Pool.QueryRowContext(ctx, `SELECT `+readinessColumns+` FROM repository_readiness WHERE repository=$1 AND state<>'superseded' ORDER BY requested_at DESC LIMIT 1`, repository))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Readiness{}, false, nil
 	}

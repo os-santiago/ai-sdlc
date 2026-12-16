@@ -306,8 +306,10 @@ func HoldMaxFor(m project.Manifest) time.Duration {
 
 // Bounds are the gate's time bounds for one manifest (BoundsFor).
 type Bounds struct {
-	// HoldMax bounds a record pending or running since its request, and an
-	// issue held as checking across base revisions (HoldMaxFor).
+	// HoldMax bounds a record pending or running since its request, an
+	// issue held as checking across base revisions (HoldMaxFor), and the age
+	// of a ready result the gate inherits (so inheritance ends on a base
+	// branch that keeps moving before any attempt finishes).
 	HoldMax time.Duration
 	// Inherit bounds, from the current base revision's first request, how
 	// long the gate may inherit an earlier base revision's ready effective
@@ -347,13 +349,17 @@ type Decision struct {
 }
 
 // inherits reports whether the gate may inherit for r: r has no effective
-// result (it never finished), it was first requested within window (one
-// attempt bound: the exposure of a base revision that turns out not ready),
-// and the most recent earlier record with an effective result has the
-// effective result ready.
-func inherits(r store.Readiness, now time.Time, window time.Duration) bool {
+// result (it never finished), it was first requested within b.Inherit (one
+// attempt bound: the exposure of each base revision), and the most recent
+// earlier record with an effective result is still ready, recorded within
+// b.HoldMax. The second bound ends a chain of revisions that each moved on
+// before finishing: in total, issues are dispatched on inherited readiness
+// for at most the hold bound after the last recorded ready result; then they
+// hold as checking and fail open as overdue like any unfinished check.
+func inherits(r store.Readiness, now time.Time, b Bounds) bool {
 	p := r.Previous
-	return r.EffectiveResult == "" && p != nil && p.EffectiveResult == store.ReadinessReady && !r.FirstRequestedAt.IsZero() && now.Sub(r.FirstRequestedAt) <= window
+	return r.EffectiveResult == "" && p != nil && p.EffectiveResult == store.ReadinessReady && p.ReadyAt != nil && now.Sub(*p.ReadyAt) <= b.HoldMax &&
+		!r.FirstRequestedAt.IsZero() && now.Sub(r.FirstRequestedAt) <= b.Inherit
 }
 
 // Gate decides for one issue from the base revision's record, read at now,
@@ -373,9 +379,9 @@ func inherits(r store.Readiness, now time.Time, window time.Duration) bool {
 //     error, never releases issues onto a base known not to be ready;
 //   - error (state) otherwise: warn (fail open after bounded retries);
 //   - no effective result, first requested within b.Inherit, while the most
-//     recent earlier record with an effective result has the effective
-//     result ready: dispatch with NoteInherited (the current record is still
-//     checked; once it finishes, its own result gates later issues);
+//     recent earlier record with an effective result is ready, recorded
+//     within b.HoldMax: dispatch with NoteInherited (the current record is
+//     still checked; once it finishes, its own result gates later issues);
 //   - pending or running otherwise (also a re-check after a ready or
 //     infrastructure result): hold as checking, unless no attempt claimed it
 //     within ClaimHorizon of its request (warn: unclaimed), it is still
@@ -399,7 +405,7 @@ func Gate(r store.Readiness, now time.Time, b Bounds, checkingSince time.Time) D
 		return Decision{Action: Hold, Cause: r.EffectiveResult}
 	case r.State == store.ReadinessError:
 		return Decision{Action: Warn, Warning: WarnError}
-	case inherits(r, now, b.Inherit):
+	case inherits(r, now, b):
 		return Decision{Action: Dispatch, Note: NoteInherited, Inherited: r.Previous.BaseRevision}
 	}
 	switch r.State {
