@@ -15,6 +15,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
       - name: Install pinned fixture dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/console-fixture-venv"
@@ -36,6 +38,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
       - name: Acquire the pinned node image before the bounded startup test
         timeout-minutes: 4
         run: |
@@ -70,6 +74,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
       - uses: actions/setup-go@802e89cd7394b98352d79117a8b463bbfc2fdacf
         with:
           go-version-file: runtime/k8s/go.mod
@@ -106,19 +112,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4]
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: local-ci-only
-          POSTGRES_DB: ai_sdlc_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
+      # A step, not a services: container, so the pull uses the mirror, the
+      # Docker Hub fallback and a bounded retry (issue #1175).
+      - name: Start the disposable PostgreSQL
+        run: python3 tools/ci_postgres_service.py
       - uses: actions/setup-go@802e89cd7394b98352d79117a8b463bbfc2fdacf
         with:
           go-version-file: runtime/k8s/go.mod

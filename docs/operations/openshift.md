@@ -104,9 +104,12 @@ Three optional blocks complete the file:
   ([flow console route](#flow-console-route)) with the installer's
   `--console-route` flags. It requires `install.flowConsole`. The optional
   fields are `cookieSecret`, `host`, `apiServerCIDRs` and
-  `cookieExpireHours`. The administrator still creates the group and the
-  cookie Secret beforehand. up names the Secret and never creates or reads it.
-  Each value is checked against the chart's schema. `oauthCIDRs` must hold
+  `cookieExpireHours`, plus up's own `prepare` and `members`, which never
+  reach the installer. up's administrator tier creates the cookie Secret and
+  the group once when they are absent, and refuses in its preflight, before
+  any change, when it cannot
+  ([what up prepares](#what-up-prepares)). Each chart value is checked
+  against the chart's schema. `oauthCIDRs` must hold
   the addresses the OAuth host resolves to **inside** the cluster, which can
   differ from what your workstation resolves. up checks them and warns
   ([OAuth host addresses](#oauth-host-addresses)).
@@ -2111,7 +2114,7 @@ through a Route. The console has no login of its own, so it is exposed only
 behind the OpenShift `oauth-proxy` sidecar. There is no unauthenticated
 variant.
 
-The administrator prepares, once:
+Prepared once, before the chart's console pod starts:
 
 - an OpenShift group for the console's users, for example `oc adm groups
   new ai-sdlc-console alice bob`;
@@ -2124,6 +2127,12 @@ The administrator prepares, once:
 
 - the oauth-proxy image pinned by digest, for example the cluster's own:
   `oc get istag -n openshift oauth-proxy:v4.4 -o jsonpath='{.image.dockerImageReference}'`.
+
+With `./install.sh openshift up`, up prepares the group and the Secret
+([what up prepares](#what-up-prepares)), so only the image remains for you.
+With the chart alone, or with `./install.sh local --console-route`, the
+administrator creates both with the commands above: the installer and the
+chart only reference them by name.
 
 Chart values:
 
@@ -2203,6 +2212,79 @@ What the chart renders:
   without a cookie Secret name, without OAuth or API networks, with a `/0`
   network, or with a proxy port that collides with the console or a
   component.
+
+### What up prepares
+
+Without the cookie Secret, the console pod stays in `ContainerCreating`
+(`MountVolume.SetUp failed for volume "proxy-cookie": secret
+"ai-sdlc-flow-console-proxy" not found`), and Helm fails only after its whole
+`--timeout` (#1351). With `console.route`, up therefore handles both
+prerequisites as the administrator tier (the configured administrator, or
+the [operator credential](openshift-operator-credential.md)):
+
+1. **Preflight**, read-only, before any change and so before the operators
+   and the Helm wait. up checks whether the Secret
+   (`console.route.cookieSecret`, default `ai-sdlc-flow-console-proxy`)
+   exists in `ai-sdlc-runtime` by name only. It uses kubectl's server-side
+   table (`get secret NAME --no-headers`, without `-o`), whose rows hold the
+   name, type, key count and age, never the data. It also checks whether
+   `console.route.group` exists. For each absent one, up checks
+   `kubectl auth can-i create` for the administrator identity.
+2. **Creation**, after the bootstrap tier prepared `ai-sdlc-runtime` and
+   before the installer. With `installerIdentity.mode: kubeconfig`, this step
+   creates the namespace itself, exactly as the bootstrap tier does. The
+   absent Secret gets one key, `session_secret`: 16 random bytes as 32 hex
+   characters (as `openssl rand -hex 16`), generated in-process with
+   Python's `secrets` module. The manifest goes to
+   `kubectl create -f -` on stdin, so the value is never in a command line, a
+   file, a log or the report, and up never reads it back. The absent group is
+   created with no members, or with `console.route.members` (1 to 32 user
+   names). The report then says how to add users:
+   `oc adm groups add-users ai-sdlc-console alice`.
+
+An existing Secret or group is never replaced, changed or read: replacing
+the Secret would sign every user out. up uses `create`, never `apply`, so an
+object that appeared after the preflight is reported `present`. The report
+(`consoleRoutePrerequisites`) names each object with `created` or `present`
+only. An existing group that misses some `console.route.members` stays as
+it is, and the report lists those users. Both objects carry up's ownership
+markers: `down` removes the group up created (it is listed with up's owned
+Groups), never a group up did not create. `down` deletes the
+`ai-sdlc-runtime` namespace, and with it any cookie Secret in it, including
+one an administrator created by hand; the next up creates a new one, which
+signs every user out. The exception is an up that created the Secret and
+then failed before the installer wrote its ownership record: without that
+record `down` deletes no namespace, so `ai-sdlc-runtime` and the Secret
+stay. No manual step is needed. The namespace carries up's prepared
+markers, so the next up accepts it, finds the Secret and reuses it
+unchanged (`present`), and the installer then records the installation.
+
+A console group equal to `admins.group` (with `install.tektonCI`) is the
+administrator Group that the admin-group step creates or adopts; this step
+neither creates nor refuses it, even with `console.route.prepare: false`.
+
+When up cannot prepare one, it stops in the preflight with a named reason
+and the one-time command to run. On a fresh cluster, where
+`ai-sdlc-runtime` does not exist yet, the command first creates that
+namespace exactly as up's bootstrap tier would, with up's markers (a
+namespace created by hand without them is refused as a foreign
+installation), and then the Secret:
+
+- `console-route-prerequisite-missing: cookie-secret`: the Secret is absent
+  and `console.route.prepare` is `false`, the administrator identity may not
+  create Secrets in `ai-sdlc-runtime` (or, in kubeconfig mode, the
+  namespace), or the existence check itself failed;
+- `console-route-prerequisite-missing: group`: the group is absent and
+  `console.route.prepare` is `false`, or the identity may not create groups.
+
+`console.route.prepare: false` makes up check only: it never creates either
+object. `console.route.members` then is refused, and so is a
+`console.route.group` equal to `admins.group` with members (that group's
+members are `admins.users`, every one a Tekton CI administrator).
+`./install.sh openshift status` reports both prerequisites
+(`consoleRoutePrerequisites`, with `problems`), and an absent one makes the
+installation not ready. `--plan` lists the step as
+`console-route-prerequisites`.
 
 ### OAuth host addresses
 

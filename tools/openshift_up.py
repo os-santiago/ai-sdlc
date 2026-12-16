@@ -11,9 +11,11 @@ examples/openshift-beta.json) describes the whole stack:
   read-only preflight, and the opt-in disableRedirect patch; with
   production.bootstrap, the runtime base image seeded into the integrated
   registry and the project manifest variant that names it (#1210); with
-  console.route, the OAuth host resolved from inside the cluster and a
-  warning when console.route.oauthCIDRs misses an address (#1315,
-  openshift_console_route_dns); (3) the
+  console.route, its cookie Secret and Group created when absent, or a
+  refusal named console-route-prerequisite-missing in the preflight (#1351,
+  openshift_console_route_prerequisites), then the OAuth host resolved from
+  inside the cluster and a warning when console.route.oauthCIDRs misses an
+  address (#1315, openshift_console_route_dns); (3) the
   existing installer, ./install.sh local --platform openshift, with the flags
   the file derives (storage classes, the console Route and that variant
   included, and, once the production role has exposed it, --production-url
@@ -57,7 +59,9 @@ kubeconfig instead.
 --plan prints what up or down would do, and as which identity. For up it is
 offline: it reads no cluster and runs no tool. Every cluster call goes
 through kubectl or helm with the file's kubeconfig and context, or the
-installer identity's private kubeconfig; no Secret is ever read, and
+installer identity's private kubeconfig; no Secret is ever read (the
+console route's cookie Secret is checked by name only and, when absent,
+created with a value generated in-process and sent on stdin), and
 credential files are passed to the installer by path only.
 
 Unit-tested with a mocked cluster; not yet run against a live cluster
@@ -90,6 +94,7 @@ import install
 import install_console
 import openshift_bridge_egress as bridge_egress
 import openshift_console_route_dns as route_dns
+import openshift_console_route_prerequisites as route_prerequisites
 import openshift_install
 import openshift_installer_identity as installer_identity
 import openshift_operator_credential as operator_credential
@@ -232,7 +237,7 @@ CONSOLE_ROUTE_FIELDS = (('group', '--console-route-group', 'group'),
                         ('host', '--console-route-host', 'host'))
 CONSOLE_ROUTE_LISTS = (('oauthCIDRs', '--console-route-oauth-cidr'), ('apiServerCIDRs', '--console-route-api-cidr'))
 CONSOLE_ROUTE_REQUIRED = ('group', 'proxyImage', 'oauthCIDRs')
-CONSOLE_ROUTE_OPTIONAL = ('cookieSecret', 'host', 'apiServerCIDRs', 'cookieExpireHours')
+CONSOLE_ROUTE_OPTIONAL = ('cookieSecret', 'host', 'apiServerCIDRs', 'cookieExpireHours', 'prepare', 'members')
 STORAGE_FLAGS = (('storageClass', '--storage-class'), ('sharedStorageClass', '--shared-storage-class'))
 PRODUCTION_EXPOSURES = ('nodeport', 'route')
 _DNS_SUBDOMAIN = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
@@ -646,6 +651,17 @@ def validate_console(config):
     if 'cookieExpireHours' in route:
         rule = rules['cookieExpireHours']
         _integer(route['cookieExpireHours'], 'console.route.cookieExpireHours', rule['minimum'], rule['maximum'])
+    # up's own fields (#1351), never passed to the installer: whether up
+    # creates the cookie Secret and the Group when absent, and the Group's
+    # first members.
+    _bool(route.get('prepare', True), 'console.route.prepare')
+    if 'members' in route:
+        _string_list(route['members'], 'console.route.members', _USER, 1, MAX_ADMIN_USERS, 253)
+        if route.get('prepare') is False:
+            raise ValueError('console.route.members requires up to create the Group (console.route.prepare is false)')
+        if route['group'] == admin_group(config):
+            raise ValueError('console.route.members: console.route.group is admins.group, whose members are '
+                             'admins.users (every member is a Tekton CI administrator)')
     if not config['install'].get('flowConsole'):
         raise ValueError('console.route requires install.flowConsole')
 
@@ -1547,6 +1563,10 @@ def plan_up(config):
         steps.append(production_seed_plan_step(config))
         install_base = with_project_manifest(config, production_manifest_variant(config))
     if 'route' in config.get('console', {}):
+        steps.append(route_prerequisites.plan_step(
+            config, RELEASE_NAMESPACE, 'installer-identity (the bootstrap tier prepares it)' if service_account_mode(config)
+            else 'this step, as installer-identity would prepare it (installerIdentity.mode kubeconfig)',
+            admin_group(config)))
         steps.append(console_route_dns_plan_step(config))
     for step in steps:
         step['identity'] = 'admin'
@@ -1610,7 +1630,7 @@ def identities(config):
             'adminSteps': ['operators, KataConfig, RuntimeClass, image registry patch, administrator Group, the '
                            'installation\'s namespaces, the installer identity itself and its guard policies, the '
                            'TektonConfig patch (install.configureOpenShiftPipelines) and the verifier namespace\'s MCS '
-                           'level', 'the production base image seed before the installer (production-seed.yml, with '
+                           'level', 'with console.route, its cookie Secret and Group when absent (#1351)', 'the production base image seed before the installer (production-seed.yml, with '
                            'production.bootstrap), which pushes as baseImagePush', 'down: operators (--remove-operators), administrator Group, the installer '
                            'identity and its guard policies (last)']}
 
@@ -2057,6 +2077,13 @@ def prepared_namespace_objects(config, cluster_uid='CLUSTER_UID'):
                 OWNER_ANNOTATION: cluster_uid, installer_identity.PREPARED_ANNOTATION: installer_identity.PREPARED_BY,
                 UP_CLUSTER_ANNOTATION: config['cluster']})
     return objects
+
+
+def runtime_namespace_object(config, cluster_uid='CLUSTER_UID'):
+    """ai-sdlc-runtime as the bootstrap tier prepares it, for the console
+    route's cookie Secret with installerIdentity.mode kubeconfig (#1351)."""
+    return next(item for item in prepared_namespace_objects(config, cluster_uid)
+                if item['metadata']['name'] == RELEASE_NAMESPACE)
 
 
 def installation_namespace(item, cluster_uid, production):
@@ -3151,6 +3178,11 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     kata_plan = (plan_kata(cluster, config, cluster_uid)
                  if config.get('operators', {}).get('sandbox', {}).get('mode') == 'kata' else None)
     identity_plan = plan_installer_identity(cluster, config, cluster_uid) if service_account_mode(config) else None
+    # The console route's cookie Secret and Group (#1351): refused here,
+    # within seconds, rather than after the installer's Helm wait.
+    console_prerequisites = route_prerequisites.plan(cluster, config, cluster_uid, RELEASE_NAMESPACE,
+                                                     runtime_namespace_object(config, cluster_uid), admin_group(config),
+                                                     creates_namespace=not service_account_mode(config))
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
@@ -3181,6 +3213,11 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
             if key in report['productionSeed']:
                 report.setdefault('warnings', []).append(report['productionSeed'][key])
         install_base = with_project_manifest(config, report['productionSeed']['projectManifest'])
+    if console_prerequisites is not None:
+        # As the administrator, after the bootstrap tier prepared
+        # ai-sdlc-runtime: only what the preflight found absent.
+        report['consoleRoutePrerequisites'] = route_prerequisites.ensure(
+            cluster, config, console_prerequisites, lambda item: _owned(item, cluster_uid, config['cluster']))
     if 'route' in config.get('console', {}):
         # As the administrator, after the bootstrap tier prepared the probe
         # namespace (#1315): a warning, never a refusal or a changed network.
@@ -3699,11 +3736,15 @@ def status(config, cluster, installer=None):
                               'ready': observation['ready']}
     report['consoleRoutes'] = console_routes(cluster)[0]
     report['console'] = console_report(cluster, config)
+    prerequisites = route_prerequisites.status(cluster, config, RELEASE_NAMESPACE)
+    if prerequisites is not None:
+        report['consoleRoutePrerequisites'] = prerequisites
     if production_exposure(config) == 'route':
         report['production'] = dict({'exposure': 'route'}, **production_report(*production_routes(cluster, config)))
     report['ready'] = bool(report['installer'].get('installed') and report['runtimeClass']['present']
                            and (report.get('tektonCI', {}).get('ready', True))
-                           and not report.get('kata', {}).get('problems'))
+                           and not report.get('kata', {}).get('problems')
+                           and not report.get('consoleRoutePrerequisites', {}).get('problems'))
     bridge = bridge_egress.status(cluster, config, cluster_uid)
     if bridge is not None:
         report['modelBridge'] = bridge

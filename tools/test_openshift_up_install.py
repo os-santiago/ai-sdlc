@@ -27,7 +27,7 @@ KIND_RESOURCE = {'Subscription': up.SUBSCRIPTION, 'Namespace': 'namespaces', 'Op
                  'ServiceAccount': 'serviceaccounts', 'ClusterRole': 'clusterroles.rbac.authorization.k8s.io',
                  'ClusterRoleBinding': 'clusterrolebindings.rbac.authorization.k8s.io',
                  'Role': 'roles.rbac.authorization.k8s.io', 'RoleBinding': 'rolebindings.rbac.authorization.k8s.io',
-                 'Pod': 'pods'}
+                 'Pod': 'pods', 'Secret': 'secrets'}
 # What the fake TokenRequest API returns: never printed, logged or in an argv.
 FAKE_TOKEN = 'eyJhbGciOiJSUzI1NiJ9.installer-token-payload.signature_0123456789'
 FAKE_SERVER = 'https://api.beta.example:6443'
@@ -154,6 +154,8 @@ class FakeCluster:
         # whenever they exist).
         self.mcs, self.default_mcs, self.guard_effective = {}, 's0:c26,c10', None
         self.dry_runs = []
+        # Name-only checks of the console route's cookie Secret (#1351).
+        self.secret_checks, self.secret_check_error, self.create_errors = [], None, {}
         # The OAuth server metadata and what getent prints in the console
         # OAuth check's resolver pod (#1315): split-horizon DNS by default.
         self.oauth_discovery = {'token_endpoint': 'https://oauth-openshift.apps.example.net/oauth/token'}
@@ -305,6 +307,16 @@ class FakeCluster:
         if verb == 'logs':
             assert self.find('pods', args[3], args[2]), args
             return completed(self.resolver_output)
+        if verb == 'get' and args[1] == 'secret':
+            # The console route's cookie Secret (#1351): an existence check
+            # by name only, as kubectl's server-side table (no -o), never
+            # the object or its data.
+            assert args[3:] == ['-n', 'ai-sdlc-runtime', '--ignore-not-found', '--no-headers'], args
+            self.secret_checks.append(args[2])
+            if self.secret_check_error:
+                return completed('', 1, self.secret_check_error)
+            item = self.find('secrets', args[2], 'ai-sdlc-runtime')
+            return completed(args[2] + '   Opaque   1      5d\n' if item else '')
         if verb == 'get':
             assert 'secret' not in args[1] and 'secrets' not in args[1], 'never read a Secret'
             self.progress()
@@ -328,6 +340,8 @@ class FakeCluster:
             return self.dry_run(argv, args, kwargs)
         if verb == 'create':
             item = json.loads(kwargs['input'])
+            if item['kind'] in self.create_errors:
+                return completed('', 1, self.create_errors[item['kind']])
             self.mutations.append(('create', item['kind'], item['metadata']['name']))
             if item['kind'] == 'Group':
                 item['metadata'].update(uid='uid-' + item['metadata']['name'], resourceVersion='1')

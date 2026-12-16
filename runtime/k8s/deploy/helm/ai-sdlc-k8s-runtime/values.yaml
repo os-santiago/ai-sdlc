@@ -313,8 +313,8 @@ console:
     # oauth-proxy image pinned by digest (required), for example the
     # cluster's own: oc get istag -n openshift oauth-proxy:v4.4
     proxyImage: ""
-    # Operator-created Secret with key session_secret (16, 24 or 32 bytes);
-    # only its name is referenced.
+    # Operator-created Secret, or created once by openshift up, with key
+    # session_secret (16, 24 or 32 bytes); only its name is referenced.
     cookieSecret: ai-sdlc-flow-console-proxy
     # Session lifetime, 1 to 24 hours. The group check runs only at login, so
     # a user removed from the group keeps access until the cookie expires.

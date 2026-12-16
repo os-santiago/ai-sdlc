@@ -633,7 +633,7 @@
               "type": "string",
               "maxLength": 63,
               "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
-              "description": "Name of the administrator-created Secret (key session_secret) in ai-sdlc-runtime; referenced by name only, never created or read. Default ai-sdlc-flow-console-proxy"
+              "description": "Name of the cookie Secret (key session_secret) in ai-sdlc-runtime, which the chart references by name only. up creates it once when absent, with a random value it never prints or reads back, unless prepare is false; an existing one is never replaced. Default ai-sdlc-flow-console-proxy"
             },
             "host": {
               "type": "string",
@@ -669,6 +669,23 @@
               "minimum": 1,
               "maximum": 24,
               "description": "Session lifetime, default 8"
+            },
+            "prepare": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether up's administrator tier creates the cookie Secret and the group when absent (#1351). With false, up only checks them and refuses an absent one before any change with console-route-prerequisite-missing: cookie-secret or group (docs/operations/openshift.md#flow-console-route)."
+            },
+            "members": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^[A-Za-z0-9]([-A-Za-z0-9@._+]{0,251}[A-Za-z0-9])?$"
+              },
+              "description": "The users up puts in the group when it creates it; without members the group is created empty. An existing group is never changed. Requires prepare; not allowed when group is admins.group."
             }
           }
         }
