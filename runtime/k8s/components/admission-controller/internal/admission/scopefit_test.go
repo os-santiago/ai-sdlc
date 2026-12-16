@@ -104,15 +104,23 @@ func TestScopeFitSuggestsSplittingTheIssue75Shape(t *testing.T) {
 	}
 }
 
-// The #75 shape stated across three modules in its criteria is refused
-// before generation, with a reason that names the manifest's modules.
+// The #75 shape declared for three modules is refused before generation,
+// with a reason that names the manifest's modules. Declaring one module and
+// naming others in the criteria only suggests a split.
 func TestScopeFitRefusesAClearlyMultiModuleIssue(t *testing.T) {
 	issue := scopeFixture(t, "75")
+	issue.Body = strings.Replace(issue.Body, "- Module: `rest-villains`", "- Modules: `rest-villains`, `rest-heroes`, `rest-fights`", 1)
 	issue.Body = strings.Replace(issue.Body, "## Acceptance criteria\n", "## Acceptance criteria\n\n- `rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/Hero.java` validates `picture` the same way.\n- `rest-fights/src/main/java/io/quarkus/sample/superheroes/fight/Fighters.java` validates `picture` the same way.\n", 1)
 	issue.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(issue.Body)
 	got := EvaluateInScope(issue, signedPolicy(), scopeFrom(t, filepath.Join("..", "..", "..", "..", "internal", "project", "testdata", "initmanifest", "quarkus-super-heroes.project.json")))
 	if got.Decision != NeedsDecomposition || !slices.Equal(got.Codes, []string{string(admissionfeedback.NeedsSplit)}) ||
 		!slices.Equal(admissionfeedback.SplitSurfaces(got.Reasons), []string{"rest-fights", "rest-heroes", "rest-villains"}) {
+		t.Fatalf("%#v", got)
+	}
+	single := scopeFixture(t, "75")
+	single.Body = strings.Replace(issue.Body, "- Modules: `rest-villains`, `rest-heroes`, `rest-fights`", "- Module: `rest-villains`", 1)
+	single.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(single.Body)
+	if got := EvaluateInScope(single, signedPolicy(), scopeFrom(t, filepath.Join("..", "..", "..", "..", "internal", "project", "testdata", "initmanifest", "quarkus-super-heroes.project.json"))); got.Decision != Accepted || !slices.Contains(got.WarningCodes, string(admissionfeedback.SplitSuggested)) {
 		t.Fatalf("%#v", got)
 	}
 	body, err := admissionfeedback.BodyWithSurfaces(string(got.Decision), got.Codes, admissionfeedback.SplitSurfaces(got.Reasons))
@@ -161,5 +169,26 @@ func TestBoundScopeFollowsThePolicyBoundManifest(t *testing.T) {
 	}
 	if boundScope("example/project", strings.Repeat("0", 64)) != nil || boundScope("example/project", "") != nil || boundScope("other/project", m.Digest()) != nil {
 		t.Fatal("scope from a manifest the policy does not bind")
+	}
+}
+
+// The npm dependency issues (#6, #9, verbatim) target an npm directory under
+// src; #60 names the contract and the code of one module. All are accepted
+// with no scope code (#1349 F3, F4).
+func TestScopeFitAcceptsNestedModulesAndContractPlusCode(t *testing.T) {
+	for _, allow := range [][]string{
+		{"ui-super-heroes/src/main/webui/package.json", "ui-super-heroes/src/main/webui/package-lock.json"},
+		{"**/package-lock.json", "**/package.json"},
+	} {
+		s, _ := scopefit.FromManifest(project.Manifest{Publication: project.Publication{Allow: allow, MaxChangedFiles: 8},
+			Tekton: &project.Tekton{NpmDirectories: []string{"ui-super-heroes/src/main/webui"}}})
+		for _, n := range []string{"6", "9"} {
+			if got := EvaluateInScope(scopeFixture(t, n), signedPolicy(), &s); len(got.Codes) != 0 || len(got.WarningCodes) != 0 {
+				t.Fatalf("#%s %v: %#v", n, allow, got)
+			}
+		}
+	}
+	if got := EvaluateInScope(scopeFixture(t, "60"), signedPolicy(), betaScope(t)); got.Decision != Accepted || len(got.Codes) != 0 || len(got.WarningCodes) != 0 {
+		t.Fatalf("#60: %#v", got)
 	}
 }

@@ -11,15 +11,17 @@
 //
 // It is biased against false refusals. A surface counts only when the issue
 // names it explicitly and it maps to a module or path the manifest knows;
-// any other name never counts. Refusing needs strong evidence (declared
-// modules, or paths named in the title or the acceptance criteria); a path
-// named elsewhere in the description gives an advisory at most.
+// any other name never counts. Refusing needs unambiguous evidence
+// (declared modules, files named in the title or the acceptance criteria,
+// paths publication can never take); mentions, references and other paths
+// give an advisory at most.
 //
 // Names reported by an Estimate are the manifest's module directories and
 // allow-glob prefixes, never issue text.
 package scopefit
 
 import (
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -58,8 +60,6 @@ type Scope struct {
 	// roots are the directories found right after a module in an allow
 	// prefix ("src"): a path that starts with one is module-relative.
 	roots map[string]bool
-	// allowed reports modules with at least one allow glob.
-	allowed map[string]bool
 }
 
 type glob struct {
@@ -75,7 +75,7 @@ func FromManifest(m project.Manifest) (Scope, bool) {
 		return Scope{}, false
 	}
 	s := Scope{publication: m.Publication, tests: verificationOf(m), tops: map[string]bool{".github": true},
-		roots: map[string]bool{}, allowed: map[string]bool{}}
+		roots: map[string]bool{}}
 	seen := map[string]bool{}
 	addModule := func(dir string) {
 		if dir == "" || seen[dir] || documentation(dir) || testPath(dir) {
@@ -101,7 +101,6 @@ func FromManifest(m project.Manifest) (Scope, bool) {
 		}
 		if !g.test {
 			addModule(module)
-			s.allowed[module] = true
 		}
 	}
 	for _, pattern := range m.Publication.Deny {
@@ -187,6 +186,43 @@ func testPath(p string) bool {
 		}
 	}
 	return false
+}
+
+// moduleAllowed reports whether some non-test allow glob reaches a module:
+// its literal prefix is empty, or it and the module are one inside the
+// other, segment by segment with wildcards matched ("**/src/main/java/**",
+// "rest-*/src/main/java/**", an npm directory under "src").
+func (s Scope) moduleAllowed(module string) bool {
+	for _, g := range s.globs {
+		if !g.test && (module == "." || globCovers(g.pattern, module)) {
+			return true
+		}
+	}
+	return false
+}
+
+// globCovers reports whether a glob and a directory are one inside the
+// other: their common leading segments match, or the glob reaches "**".
+func globCovers(pattern, dir string) bool {
+	ps, ds := strings.Split(pattern, "/"), strings.Split(dir, "/")
+	for i := 0; i < len(ps) && i < len(ds); i++ {
+		if ps[i] == "**" {
+			return true
+		}
+		if ok, err := path.Match(ps[i], ds[i]); err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// denied reports a path publication always refuses: repository automation
+// and Git metadata, or a deny glob of the manifest.
+func (s Scope) denied(p string) bool {
+	if strings.HasPrefix(p, ".github/") || !(project.Publication{Allow: []string{"**"}}).Allows(p) {
+		return true
+	}
+	return len(s.publication.Deny) > 0 && (project.Publication{Allow: s.publication.Deny}).Allows(p)
 }
 
 // moduleFor is the closest known module containing a repository path, or "".

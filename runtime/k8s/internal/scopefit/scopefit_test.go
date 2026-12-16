@@ -46,8 +46,8 @@ func TestFromManifestDerivesModulesAndSurfaces(t *testing.T) {
 			t.Error("known", name)
 		}
 	}
-	if s.allowed["rest-fights"] || !s.allowed["rest-heroes"] {
-		t.Fatal(s.allowed)
+	if s.moduleAllowed("rest-fights") || !s.moduleAllowed("rest-heroes") {
+		t.Fatal("module allowed")
 	}
 	if _, ok := FromManifest(project.Manifest{}); ok {
 		t.Fatal("scope without an allow list")
@@ -158,9 +158,14 @@ func TestOutOfBoundsNeedsAStrongPathAndNothingInside(t *testing.T) {
 	if e := estimate(s, "ci: run verify", workflow); !e.OutOfBounds || !e.Outside {
 		t.Fatalf("%+v", e)
 	}
-	// Module-relative path under the declared module, outside the allow list.
+	// Module-relative path under the declared (in-scope) module, outside the
+	// allow list: publication may still find a way, so only an advisory.
 	props := "Tune it.\n\n- Module: `rest-heroes`\n\n## Acceptance criteria\n\n- `src/main/resources/application.properties` sets `quarkus.http.limits.max-body-size` to `1M`.\n"
-	if e := estimate(s, "fix: body size", props); !e.OutOfBounds {
+	if e := estimate(s, "fix: body size", props); e.OutOfBounds || !e.Outside {
+		t.Fatalf("%+v", e)
+	}
+	// A denied path with a declared in-scope module: advisory too.
+	if e := estimate(s, "fix(rest-heroes): ci", workflow); e.OutOfBounds || !e.Outside {
 		t.Fatalf("%+v", e)
 	}
 	// A path inside the scope anywhere keeps it admitted, with an advisory.
@@ -259,6 +264,94 @@ func TestTruncatedEvidenceNeverRefusesOutOfBounds(t *testing.T) {
 		t.Fatalf("%+v", e)
 	}
 	if e := estimate(s, "fix: x", "Do it.\n\n## Acceptance criteria\n\n- `.github/workflows/ci.yml` runs `x`.\n"+strings.Repeat(" ", maxBodyBytes)); e.OutOfBounds {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// The audit's realistic false refusals (#1349, F1 and F2) stay accepted:
+// at most advisories.
+func TestAuditShapesNeverRefuse(t *testing.T) {
+	beta := quarkus()
+	init, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{
+		"rest-villains/src/main/java/**", "rest-villains/src/test/java/**", "rest-heroes/src/main/java/**", "rest-heroes/src/test/java/**",
+		"rest-fights/src/main/java/**", "rest-fights/src/test/java/**"}, MaxChangedFiles: 8}})
+	shop, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{
+		"orders/src/main/java/**", "billing/src/main/java/**", "catalog/src/main/java/**"}, MaxChangedFiles: 8}})
+	ac := "\n\n## Acceptance criteria\n\n"
+	for name, c := range map[string]struct {
+		scope       Scope
+		title, body string
+	}{
+		"F1 module-relative properties": {beta, "feat(rest-villains): make the page size configurable", "Make it configurable." + ac + "- `src/main/resources/application.properties` sets `villains.page-size` to `20` by default.\n"},
+		"F1 test resource":              {beta, "fix(rest-heroes): seed data", "Fix the seed." + ac + "- `rest-heroes/src/test/resources/import-test.sql` seeds 3 heroes.\n"},
+		"F1 dockerfile":                 {beta, "fix: image", "Fix the image." + ac + "- `rest-heroes/src/main/docker/Dockerfile.jvm` uses Java `21`.\n"},
+		"F1 readme":                     {beta, "docs: heroes", "Document it." + ac + "- `rest-heroes/README.md` documents `GET /api/heroes`.\n"},
+		"F1 negated clause":             {beta, "fix: x", "Do it." + ac + "- `rest-heroes/src/main/java/a/Hero.java` validates `x`; `.github/workflows/ci.yml` does not change.\n"},
+		"F2 title words":                {init, "fix(rest-fights): fall back when rest-heroes or rest-villains time out", "Fall back." + ac + "- A timeout returns a fallback fighter with status `200`.\n"},
+		"F2 spanish title":              {init, "Manejar timeouts de rest-heroes y rest-villains en rest-fights", "Manejar timeouts." + ac + "- Un timeout devuelve `200` con un luchador de reserva.\n"},
+		"F2 parenthesized":              {init, "fix: timeouts", "Fall back.\n\n- Module: `rest-fights` (calls `rest-heroes` and `rest-villains`)" + ac + "- A timeout returns `200`.\n"},
+		"F2 behaves like":               {init, "fix(rest-heroes): validate names", "Validate." + ac + "- Hero names behave like `rest-villains/src/main/java/a/Villain.java` and `rest-fights/src/main/java/a/Fighter.java`.\n"},
+		"F2 orders":                     {shop, "fix: totals", "Fix totals.\n\n- Module: orders (calls billing and catalog)" + ac + "- An order total returns `200`.\n"},
+	} {
+		if e := estimate(c.scope, c.title, c.body); e.Split || e.OutOfBounds {
+			t.Errorf("%s: %+v", name, e)
+		}
+	}
+	// The negated clause keeps the in-scope path of the same line, which
+	// keeps a denied path elsewhere from refusing.
+	if e := estimate(beta, "fix: x", "Do it."+ac+"- `rest-heroes/src/main/java/a/Hero.java` validates `x`; `.github/workflows/ci.yml` does not change.\n"); e.Outside {
+		t.Fatalf("%+v", e)
+	}
+	kept := "Do it." + ac + "- `.github/workflows/ci.yml` runs the tests.\n- `rest-heroes/src/main/java/a/Hero.java` validates `x`, but `rest-heroes/pom.xml` must not change.\n"
+	if e := estimate(beta, "fix: x", kept); e.OutOfBounds || !e.Outside {
+		t.Fatalf("%+v", e)
+	}
+	// A manifest deny glob refuses like the always-denied automation; a
+	// plain outside path in an allowed module does not.
+	denyScope, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{"app/**"}, Deny: []string{"app/secrets/**"}, MaxChangedFiles: 8}})
+	if e := estimate(denyScope, "fix: x", "Do it."+ac+"- `app/secrets/keys.yml` holds `x`.\n"); !e.OutOfBounds {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// Modules reached by wildcard-first or nested allow globs are in scope
+// (#1349 F3), including npm directories under src (quarkus-super-heroes
+// #6 and #9).
+func TestWildcardAndNestedModulesAreInScope(t *testing.T) {
+	npm := &project.Tekton{NpmDirectories: []string{"ui-super-heroes/src/main/webui"}}
+	title := "fix(deps): update 2 vulnerable npm packages in ui-super-heroes/src/main/webui (medium)"
+	body := "Update them.\n\n- Module: `ui-super-heroes/src/main/webui`\n\n## Acceptance criteria\n\n- `ui-super-heroes/src/main/webui/package-lock.json` resolves `yaml` to `1.10.3` or later.\n"
+	for _, allow := range [][]string{
+		{"ui-super-heroes/src/main/webui/package.json", "ui-super-heroes/src/main/webui/package-lock.json"},
+		{"ui-super-heroes/**"},
+		{"**/package-lock.json", "**/package.json"},
+		{"ui-*/src/main/webui/*.json"},
+	} {
+		s, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: allow, MaxChangedFiles: 8}, Tekton: npm})
+		if !s.moduleAllowed("ui-super-heroes/src/main/webui") {
+			t.Fatal("module not allowed", allow)
+		}
+		if e := estimate(s, title, body); e.Split || e.OutOfBounds || e.Outside {
+			t.Fatalf("%v: %+v", allow, e)
+		}
+	}
+	// Declared but reached by no allow glob: still out of bounds.
+	s, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{"rest-heroes/src/main/java/**"}, MaxChangedFiles: 8}, Tekton: npm})
+	if e := estimate(s, title, strings.Replace(body, "package-lock.json` resolves", "package-lock.json` (untouched) resolves", 1)); !e.OutOfBounds {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// A contract and its implementation are one kind of surface; a UI template
+// and the API are two (#1349 F4, quarkus-super-heroes #60 versus #75).
+func TestSplitSuggestionNeedsDistinctKinds(t *testing.T) {
+	s := quarkus()
+	body := "Bound it.\n\n- Module: `rest-heroes`\n- `rest-heroes/src/main/java/a/HeroResource.java` and `rest-heroes/src/main/resources/openapi/openapi.yml`\n\n## Acceptance criteria\n\n- A long filter returns `400`.\n"
+	if e := estimate(s, "fix(rest-heroes): bound name_filter", body); !empty(e) {
+		t.Fatalf("%+v", e)
+	}
+	ui := strings.Replace(body, "and `rest-heroes", "and `rest-heroes/src/main/resources/templates/UIResource/index.html` and `rest-heroes", 1)
+	if e := estimate(s, "fix(rest-heroes): bound name_filter", ui); !e.SuggestSplit {
 		t.Fatalf("%+v", e)
 	}
 }

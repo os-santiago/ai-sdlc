@@ -68,8 +68,8 @@ The reason codes:
 | `issue-identity-missing` | Repository, number or revision missing (operator side) |
 | `criteria-not-observable` | Every criterion is vague and names nothing concrete ([readiness](../../spec/definition-of-ready.md#readiness-rd1-rd4) RD2) |
 | `criteria-contradictory` | Two criteria are the same statement with a different status code or limit (RD4) |
-| `needs-split` | `requires-decomposition`: the modules the issue declares or names in its title and criteria are more than 2, or the modules or surfaces named there need more files than `publication.maxChangedFiles` holds ([scope fit](../../spec/definition-of-ready.md#scope-fit-rd5) RD5). The comment lists those modules or surfaces |
-| `scope-out-of-bounds` | `needs-clarification`: the title or criteria name only repository files outside `publication.allow` (or always denied, such as `.github/`), or the issue declares only modules with no allow glob, and no file it names is inside the scope (RD5) |
+| `needs-split` | `requires-decomposition`, only when the issue does not declare exactly one module: 3 or more modules among the declared ones and those of in-scope files named in its title and criteria, or modules or surfaces named there that need more files than `publication.maxChangedFiles` holds ([scope fit](../../spec/definition-of-ready.md#scope-fit-rd5) RD5). The comment lists those modules or surfaces |
+| `scope-out-of-bounds` | `needs-clarification`: no file the issue names is inside the scope, and either every declared module is out of scope, or no declared module is in scope and the title or criteria name a file publication can never take (always denied such as `.github/`, a deny glob, or no allowed module) (RD5) |
 
 A comment lists every code the evaluation found, so a `rejected` comment can
 also list clarification codes.
@@ -89,7 +89,7 @@ everything in one edit. An accepted issue with advisories gets no comment.
 | `criterion-not-observable` | Some, not all, criteria are vague (RD2) |
 | `module-not-named` | No module, component, file or endpoint is named (RD3) |
 | `criteria-count-high` | More than 8 criteria and no `triggers.acceptance_criteria.max` (RD1) |
-| `split-suggested` | Two modules, or two non-test surfaces, named anywhere in the issue; for example an API contract and a UI template of one module, the shape of quarkus-super-heroes #75 (RD5) |
+| `split-suggested` | Two modules declared, mentioned or named by a file, or a UI surface and an API or code surface of one module, the shape of quarkus-super-heroes #75 (an API contract and its implementation are one kind) (RD5) |
 | `path-outside-scope` | Some file the issue names is outside `publication.allow`, but the evidence does not refuse (RD5) |
 
 A comment needs at least one blocking code: advisories alone never render
@@ -114,18 +114,25 @@ them in the decision's reason, and the release manager lists only names that
 are modules or allow-glob prefixes of the manifest it holds itself, at most 6,
 each a plain relative path. Past the comment's size bound the line is dropped.
 
+Refusals rest only on unambiguous evidence: declarations, files named in the
+title or criteria, and paths publication can never take. Mentions (module
+names among a title's words, parenthesized asides, prose), references to
+sibling modules and files outside the allow list in an in-scope module are
+advisories at most.
+
 Calibration (read-only, every quarkus-super-heroes issue and every ai-sdlc
-issue with criteria): with the manifest the OpenShift beta delivered with, no
-quarkus-super-heroes issue is refused and three get `split-suggested` (#60,
-#75, #76). quarkus-super-heroes #75 and #76 are the same text for two modules;
-#76 was delivered in 7 files and #75 needed about 9 against a limit of 8, so no
-text rule can refuse one without the other, and both get the advisory. With
-the narrower `init-manifest` proposal (Java sources only), five issues are
-refused: #2 and #3 (criteria name a UI template) and #31, #35 and #37
-(criteria name a `pom.xml`), all of which publication would refuse under that
-manifest. On the ai-sdlc issues, with a manifest that allows the code
-directories, one issue is refused (#91: its criteria name only a
-`.github/workflows/` file, which publication always denies).
+issue with criteria; every refusal checked by hand):
+
+| Issues | Manifest | Refusals | Advisories |
+|---|---|---|---|
+| quarkus-super-heroes (44) | the OpenShift beta delivery manifest | 0 | 2 `split-suggested` (#75, #76) |
+| quarkus-super-heroes (44) | `init-manifest` testdata (Java sources of three modules) | 0 | 22 `path-outside-scope` |
+| quarkus-super-heroes (44) | Java-only proposal (`examples/quarkus-super-heroes-rest-villains.project.json`) | 0 | 11 `path-outside-scope` |
+| ai-sdlc with criteria (298) | a manifest allowing the code directories | 1 (#91: criteria name only a `.github/workflows/` file, always denied) | 5 `split-suggested`, 17 `path-outside-scope` |
+
+quarkus-super-heroes #75 and #76 are the same text for two modules; #76 was
+delivered in 7 files and #75 needed about 9 against a limit of 8, so no text
+rule can refuse one without the other, and both get the advisory.
 
 ### Readiness upgrade impact (#1340)
 
@@ -150,9 +157,11 @@ directories, one issue is refused (#91: its criteria name only a
   field. The change is identified by the new fixed codes, as earlier
   admission rules were. The comment marker stays `v1`: the format only gains
   the advisory list.
-- **Scope fit (#1338).** The same applies to RD5: an open issue that names
-  more than 2 modules in its title and criteria, or only paths outside the
-  publication scope, is refused the next time it is evaluated. Running lanes
+- **Scope fit (#1338).** The same applies to RD5: an open issue that
+  declares 3 or more modules (or, declaring none, names in-scope files of 3
+  or more in its title and criteria), or names in its title and criteria only
+  files publication can never take, is refused the next time it is
+  evaluated. Running lanes
   keep their generation. Corpus v1's `fail-denied-path` is now refused at
   admission (`scope-out-of-bounds`); its definition accepts that stop.
 - **Upgrade admission-controller and release-manager together.** They ship

@@ -13,24 +13,23 @@ import (
 // Estimate is the change surface an issue names, as the scope knows it.
 // Every name is a module directory or an allow-glob prefix of the manifest.
 type Estimate struct {
-	// Split: strong evidence that the issue is more than one change. The
-	// modules declared or named in the title and criteria exceed
-	// MaxModulesPerChange, or the modules or surfaces named there need more
-	// files than maxChangedFiles holds (one per surface and one test).
+	// Split: strong evidence that the issue is more than one change, never
+	// when it declares exactly one module. The declared modules and those
+	// of in-scope files named in the title and criteria are more than
+	// MaxModulesPerChange, or they (or such surfaces) need more files than
+	// maxChangedFiles holds (one each and one test).
 	Split bool
 	// SplitNames are the modules or surfaces behind Split, sorted, at most
 	// MaxNames.
 	SplitNames []string
-	// SuggestSplit: weaker evidence of more than one surface (two modules,
-	// or two non-test surfaces, named anywhere in the description). An
-	// advisory: it never refuses.
+	// SuggestSplit: weaker evidence of more than one surface (two modules
+	// declared, mentioned or named by a file, or a user-interface surface
+	// and an API or code surface). An advisory: it never refuses.
 	SuggestSplit bool
 	SuggestNames []string
-	// OutOfBounds: strong evidence that the change is outside the
-	// publication scope. The title or a criterion names a repository path
-	// publication would refuse and no named path is inside the scope, or
-	// every declared module has no allow glob and no named path is inside
-	// the scope.
+	// OutOfBounds: no named file is inside the scope, and every declared
+	// module is out of scope, or no declared module is in scope and the
+	// title or a criterion names a file publication can never take.
 	OutOfBounds bool
 	// Outside: some named path is outside the scope (advisory).
 	Outside bool
@@ -59,6 +58,13 @@ var pathToken = regexp.MustCompile(`[A-Za-z0-9_.{}-]+(?:/[A-Za-z0-9_.{}-]+)+/?`)
 // fileName: the last segment has an extension, or is a well-known
 // extensionless build or tool file.
 var fileName = regexp.MustCompile(`^(?:[^./][^/]*\.[A-Za-z0-9]{1,10}|Dockerfile|Containerfile|Makefile|Jenkinsfile|mvnw|gradlew)$`)
+
+// clauseBreak separates the clauses a negation applies to.
+var clauseBreak = regexp.MustCompile(`;|[.!?](\s+|$)|,?\s+(but|while|whereas|pero|mientras|mas)\s+`)
+
+// parenthesized is a parenthesized aside in a module line: "(calls
+// rest-heroes)". Modules named there are mentions, never declarations.
+var parenthesized = regexp.MustCompile(`\([^()]*\)`)
 
 var (
 	heading = regexp.MustCompile(`^[ \t]{0,3}#{1,6}[ \t]+(.*?)[ \t#]*$`)
@@ -91,18 +97,22 @@ func (s Scope) Estimate(issue Issue) Estimate {
 			body = body[:len(body)-1]
 		}
 	}
-	declared := s.declared(issue.Title, body)
+	declared, mentioned := s.declared(issue.Title, body)
 	var paths []named
 	add := func(text string, strong bool) {
-		if negated.MatchString(text) {
-			return
-		}
-		for _, p := range tokens(text) {
-			if len(paths) >= maxPaths {
-				truncated = true
-				return
+		// A negated clause ("`pom.xml` must not change") is no evidence
+		// either way; the rest of the line still is.
+		for _, clause := range clauseBreak.Split(text, -1) {
+			if negated.MatchString(clause) {
+				continue
 			}
-			paths = append(paths, named{path: p, strong: strong})
+			for _, p := range tokens(clause) {
+				if len(paths) >= maxPaths {
+					truncated = true
+					return
+				}
+				paths = append(paths, named{path: p, strong: strong})
+			}
 		}
 	}
 	add(issue.Title, true)
@@ -124,7 +134,7 @@ func (s Scope) Estimate(issue Issue) Estimate {
 			add(line, false)
 		}
 	}
-	return s.judge(declared, paths, truncated)
+	return s.judge(declared, mentioned, paths, truncated)
 }
 
 // tokens are the relative paths a text names.
@@ -144,28 +154,40 @@ func tokens(text string) []string {
 }
 
 // declared are the known modules the issue declares as where the change
-// lives: a labeled module line, the issue form's module field, the title's
-// conventional scope, or a distinctive module name in the title.
-func (s Scope) declared(title, body string) []string {
-	var out []string
-	add := func(value string, distinctive bool) {
-		if m := s.moduleNamed(value, distinctive); m != "" && !slices.Contains(out, m) {
-			out = append(out, m)
+// lives: the title's conventional scope, a labeled module line, or the
+// issue form's module field. mentioned are the known modules it only
+// mentions there: a module name holding "-", "_" or "/" among the title's
+// words, or one in a parenthesized aside of a module line or field. A
+// mention is weak evidence: it never refuses.
+func (s Scope) declared(title, body string) (declared, mentioned []string) {
+	add := func(out *[]string, value string, distinctive bool) {
+		if m := s.moduleNamed(value, distinctive); m != "" && !slices.Contains(*out, m) {
+			*out = append(*out, m)
 		}
 	}
 	values := func(text string) {
-		for _, v := range valueSplit.Split(text, -1) {
-			add(strings.Trim(v, ".:/"), false)
+		for _, aside := range parenthesized.FindAllString(text, -1) {
+			for _, v := range valueSplit.Split(aside, -1) {
+				add(&mentioned, strings.Trim(v, ".:/"), false)
+			}
+		}
+		for _, v := range valueSplit.Split(parenthesized.ReplaceAllString(text, " "), -1) {
+			add(&declared, strings.Trim(v, ".:/"), false)
 		}
 	}
-	if m := titleScope.FindStringSubmatch(title); m != nil {
-		values(m[1])
+	scope := titleScope.FindStringSubmatch(title)
+	if scope != nil {
+		values(scope[1])
 	}
-	for _, m := range titleWord.FindAllStringSubmatch(title, -1) {
+	rest := title
+	if scope != nil {
+		rest = title[len(scope[0]):]
+	}
+	for _, m := range titleWord.FindAllStringSubmatch(rest, -1) {
 		if m[1] != "" {
-			add(strings.Trim(m[1], ".:/"), false)
+			add(&mentioned, strings.Trim(m[1], ".:/"), false)
 		} else {
-			add(strings.Trim(m[0], ".:/"), true)
+			add(&mentioned, strings.Trim(m[0], ".:/"), true)
 		}
 	}
 	lines := strings.Split(body, "\n")
@@ -185,7 +207,8 @@ func (s Scope) declared(title, body string) []string {
 			values(line)
 		}
 	}
-	return out
+	mentioned = slices.DeleteFunc(mentioned, func(m string) bool { return slices.Contains(declared, m) })
+	return declared, mentioned
 }
 
 // moduleNamed is the known module a value names exactly, or by its last
@@ -232,7 +255,7 @@ func (s Scope) resolve(p string, single string) (string, bool) {
 	return "", false
 }
 
-func (s Scope) judge(declared []string, paths []named, truncated bool) Estimate {
+func (s Scope) judge(declared, mentioned []string, paths []named, truncated bool) Estimate {
 	single := ""
 	if len(declared) == 1 {
 		single = declared[0]
@@ -248,83 +271,115 @@ func (s Scope) judge(declared []string, paths []named, truncated bool) Estimate 
 		}
 	}
 	var e Estimate
-	strongModules := slices.Clone(declared)
-	var weakModules, strongSurfaces, allSurfaces []string
-	inside, outsideStrong := false, false
+	// strongPathModules: modules of in-scope files named in the title or a
+	// criterion; pathModules: of in-scope files named anywhere.
+	var strongPathModules, pathModules, strongSurfaces, allSurfaces []string
+	inside, hardOutside := false, false
 	for _, n := range paths {
 		p, ok := s.resolve(n.path, single)
 		if !ok {
 			continue
 		}
-		isFile := fileName.MatchString(p[strings.LastIndex(p, "/")+1:])
-		if !isFile {
-			// A directory names a module when it is one, nothing else.
-			if slices.Contains(s.modules, p) {
-				addName(&weakModules, p)
-				if n.strong {
-					addName(&strongModules, p)
-				}
+		module := s.moduleFor(p)
+		if !fileName.MatchString(p[strings.LastIndex(p, "/")+1:]) {
+			// A directory names a module when it is one: a mention.
+			if slices.Contains(s.modules, p) && !slices.Contains(declared, p) {
+				addName(&mentioned, p)
 			}
 			continue
 		}
 		if !s.publication.Allows(p) {
 			e.Outside = true
-			outsideStrong = outsideStrong || n.strong
+			// Only a path publication can never take refuses: denied, or
+			// in no module the allow list reaches.
+			if n.strong && (s.denied(p) || module == "" || !s.moduleAllowed(module)) {
+				hardOutside = true
+			}
 			continue
 		}
 		inside = true
 		if s.accompanying(p) {
 			continue
 		}
-		module := s.moduleFor(p)
-		surface := s.surface(p)
+		// With one declared module, other modules' paths named only in the
+		// description are references (a sibling to follow).
+		if !n.strong && len(declared) == 1 && module != declared[0] {
+			continue
+		}
 		if module != "" {
-			addName(&weakModules, module)
+			addName(&pathModules, module)
 			if n.strong {
-				addName(&strongModules, module)
+				addName(&strongPathModules, module)
 			}
 		}
-		if surface != "" {
-			// With one declared module, a surface of another module named
-			// only in the description is a reference, like its module.
-			if n.strong || len(declared) != 1 || module == declared[0] {
-				addName(&allSurfaces, surface)
-			}
-			if n.strong {
+		if surface := s.surface(p); surface != "" {
+			addName(&allSurfaces, surface)
+			if n.strong && (len(declared) != 1 || module == declared[0]) {
 				addName(&strongSurfaces, surface)
 			}
 		}
 	}
+	// Refusing modules: exactly one declared module means the issue says
+	// where it lives, so other modules never refuse; otherwise the declared
+	// modules and those of in-scope files named in the title or criteria.
+	var refusing []string
+	if len(declared) != 1 {
+		refusing = slices.Clone(declared)
+		for _, m := range strongPathModules {
+			addName(&refusing, m)
+		}
+	}
 	limit := s.publication.MaxChangedFiles
 	switch {
-	case len(strongModules) > MaxModulesPerChange,
-		len(strongModules) > 1 && limit > 0 && len(strongModules)+1 > limit:
-		e.Split, e.SplitNames = true, bounded(strongModules)
+	case len(refusing) > MaxModulesPerChange,
+		len(refusing) > 1 && limit > 0 && len(refusing)+1 > limit:
+		e.Split, e.SplitNames = true, bounded(refusing)
 	case len(strongSurfaces) > 1 && limit > 0 && len(strongSurfaces)+1 > limit:
 		e.Split, e.SplitNames = true, bounded(strongSurfaces)
 	}
 	if !e.Split {
-		// With one declared module, paths in other modules are references
-		// (a sibling to follow), not surfaces of this change.
-		modules := strongModules
-		if len(declared) != 1 {
-			modules = weakModules
+		modules := slices.Clone(declared)
+		for _, m := range append(append(slices.Clone(mentioned), strongPathModules...), pathModules...) {
+			addName(&modules, m)
 		}
 		switch {
 		case len(modules) > 1:
 			e.SuggestSplit, e.SuggestNames = true, bounded(modules)
-		case len(allSurfaces) > 1:
+		case distinctKinds(allSurfaces):
 			e.SuggestSplit, e.SuggestNames = true, bounded(allSurfaces)
 		}
 	}
 	if !inside && !truncated {
-		unscoped := len(declared) > 0
+		declaredInScope, unscoped := false, len(declared) > 0
 		for _, m := range declared {
-			unscoped = unscoped && !s.allowed[m]
+			if s.moduleAllowed(m) {
+				declaredInScope, unscoped = true, false
+			}
 		}
-		e.OutOfBounds = outsideStrong || unscoped
+		e.OutOfBounds = unscoped || (hardOutside && !declaredInScope)
 	}
 	return e
+}
+
+// uiSegment marks a user-interface surface (templates, web UI, static
+// assets); any other surface is the API or code side.
+var uiSegment = regexp.MustCompile(`(?i)^(templates?|webui|web|ui|static|public|views?|frontend|pages|components|assets|resources/META-INF)$`)
+
+// distinctKinds reports surfaces of more than one kind: a user-interface
+// surface and an API or code surface. A contract and its implementation
+// (openapi and java) are one kind: one change.
+func distinctKinds(surfaces []string) bool {
+	ui, other := false, false
+	for _, surface := range surfaces {
+		isUI := false
+		for _, part := range strings.Split(surface, "/") {
+			if uiSegment.MatchString(part) {
+				isUI = true
+			}
+		}
+		ui, other = ui || isUI, other || !isUI
+	}
+	return ui && other
 }
 
 func addName(names *[]string, name string) {
