@@ -15,6 +15,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
       - name: Install pinned fixture dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/console-fixture-venv"
@@ -36,6 +38,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
       - name: Acquire the pinned node image before the bounded startup test
         timeout-minutes: 4
         run: |
@@ -70,6 +74,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
+        run: python3 tools/ci_docker_hub_mirror.py
       - uses: actions/setup-go@802e89cd7394b98352d79117a8b463bbfc2fdacf
         with:
           go-version-file: runtime/k8s/go.mod
@@ -108,7 +114,9 @@ jobs:
         shard: [0, 1, 2, 3, 4]
     services:
       postgres:
-        image: postgres:17-alpine
+        # Docker Hub's postgres:17-alpine through the public mirror (issue #1175),
+        # pinned to the digest the Helm chart ships for its local database.
+        image: mirror.gcr.io/library/postgres:17-alpine@sha256:005c5c37db96c1e6652a79ea31f9886402fba81ac95dc2db897739121dd7f8f2
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: local-ci-only

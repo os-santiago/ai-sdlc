@@ -1,0 +1,11 @@
+# Exceptions to tools/check_docker_hub_refs.py (issue #1175).
+#
+# CI pulls Docker Hub images only through the mirror.gcr.io pull-through mirror.
+# List an exception only when mirroring is impossible, one per line, with the
+# reason after '#':
+#
+#   <workflow file>:<job>              # job may use Docker without the daemon mirror
+#   <workflow file>:<image reference>  # reference may name Docker Hub directly
+#
+# Example: .github/workflows/example.yml:docker.io/example/tool@sha256:<digest>  # not cached by the mirror
+# Entries that no longer match anything fail the check.
