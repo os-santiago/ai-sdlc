@@ -964,7 +964,13 @@ class DockerDependentTestTests(unittest.TestCase):
                             self.TESTS + 'OrderIT.java': 'package org.example;\nclass OrderIT extends AbstractContainerIT {}\n'})
         namesake = self.base({self.TESTS + 'DbIT.java': CONTAINER_IT % 'DbIT',
                               'src/test/java/org/other/DbIT.java': 'package org.other;\nclass DbIT {}\n'})
-        for files in (shared, namesake):
+        # Test code that starts containers for integration tests only.
+        resource = self.base({self.TESTS + 'PostgresResource.java': 'import org.testcontainers.containers.*;\n'
+                                                                    'class PostgresResource {}\n',
+                              self.TESTS + 'OrdersIT.java': '@QuarkusTestResource(PostgresResource.class)\nclass OrdersIT {}\n'})
+        self.assertIn('PostgresResource starts containers and only integration tests use it (OrdersIT)',
+                      ' '.join(self.plan(resource)[1]['.']))
+        for files in (shared, namesake, resource):
             manifest, notes = self.propose(files)
             self.assertIn('case $m in .) x=-DskipITs;; esac', manifest['verification']['command'][2])
             self.assertTrue(any(n.startswith('WARNING: . runs with -DskipITs') and 'fails CI' in n for n in notes))
@@ -997,12 +1003,14 @@ class DockerDependentTestTests(unittest.TestCase):
                                                               'static GenericContainer<?> c; }\n'})
         helper = self.base({self.TESTS + 'PostgresResource.java': 'import org.testcontainers.containers.*;\n'
                                                                   'class PostgresResource {}\n',
-                            self.TESTS + 'OrdersIT.java': '@QuarkusTestResource(PostgresResource.class)\nclass OrdersIT {}\n'})
+                            self.TESTS + 'OrdersIT.java': '@QuarkusTestResource(PostgresResource.class)\nclass OrdersIT {}\n',
+                            self.TESTS + 'OrdersResourceTest.java':
+                                '@QuarkusTestResource(PostgresResource.class)\nclass OrdersResourceTest {}\n'})
         bound = self.base({'pom.xml': with_build(pom('orders'), [plugin(
             'io.fabric8', 'docker-maven-plugin', '<executions><execution><goals><goal>start</goal></goals>'
             '</execution></executions>')])})
         for files, reason in ((unit, 'RepositoryTest starts containers in a unit test (Surefire)'),
-                              (helper, 'PostgresResource starts containers and is used by OrdersIT'),
+                              (helper, 'PostgresResource starts containers and is used by OrdersIT, OrdersResourceTest'),
                               (bound, 'the build plugin io.fabric8:docker-maven-plugin has goals bound to the build')):
             manifest, notes = self.propose(files)
             script = manifest['verification']['command'][2]

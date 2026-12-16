@@ -1232,9 +1232,10 @@ def _docker_evidence(root, module, sources):
         integration = _FAILSAFE_NAME.fullmatch(name)
         if integration and not referrers and stems.count(name) == 1 and _CLASS_NAME.fullmatch(name):
             evidence['excludable'].append(name)
-        elif integration and all(_FAILSAFE_NAME.fullmatch(r) for r in referrers):
-            evidence['phase'].append('%s starts containers and is shared by integration tests or has a '
-                                     'namesake' % name)
+        elif (integration or referrers) and all(_FAILSAFE_NAME.fullmatch(r) for r in referrers):
+            evidence['phase'].append('%s starts containers%s' % (
+                name, ' and only integration tests use it (%s)' % ', '.join(referrers[:4]) if referrers
+                else ' and has a namesake in the module'))
         else:
             evidence['unsafe'].append('%s starts containers %s' % (
                 name, 'and is used by %s' % ', '.join(referrers[:4]) if referrers else 'in a unit test (Surefire)'))
