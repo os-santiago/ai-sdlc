@@ -118,6 +118,17 @@ frozen. A containment-preserving upgrade/reclamation procedure remains required.
 This first implementation supports one node and one bounded slot, with tmpfs loss
 on node reboot; it is a test-platform capability, not HA or production durability.
 
+The revision that upgrades the Kubernetes client libraries to 0.37 (#1382)
+changes the `ai-sdlc-build-pods` admission policy: it also refuses
+`schedulingGroup`, `workloadRef` and a non-empty `evictionResponders` on build
+Pods. The build transport compares the installed policy with its own exact
+definition, and reapply neither replaces it (a changed desired state is
+refused) nor recompiles it with the new image. An existing closed-build
+installation therefore fails closed (the build transport refuses) after this
+upgrade until the foundation is rebuilt from this revision, as every revision
+upgrade of a closed-build installation requires. Helm and `openshift up` do
+not install this policy; OpenShift installations are unaffected.
+
 ## Validation
 
 The isolated node test uses a published migrator inside an offline disposable
