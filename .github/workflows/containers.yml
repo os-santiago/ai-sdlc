@@ -62,7 +62,7 @@ jobs:
           password: ${{ secrets.QUAY_ROBOT_TOKEN }}
       - name: Build component
         id: build
-        uses: docker/build-push-action@562e51947939164e4fe808a6eab5101977e509e0
+        uses: docker/build-push-action@bbdb20e165688fafef04caec37fc397b827047ea
         with:
           context: runtime/k8s
           file: runtime/k8s/components/${{ matrix.component }}/Containerfile
@@ -81,7 +81,7 @@ jobs:
       # loaded locally (never pushed), launched as the verifier pod runs them.
       - name: Load the toolchain image for its smoke test
         if: matrix.component == 'playwright-java'
-        uses: docker/build-push-action@562e51947939164e4fe808a6eab5101977e509e0
+        uses: docker/build-push-action@bbdb20e165688fafef04caec37fc397b827047ea
         with:
           context: runtime/k8s
           file: runtime/k8s/components/playwright-java/Containerfile
@@ -95,7 +95,7 @@ jobs:
           cache-from: type=gha,scope=playwright-java
       - name: Load the toolchain smoke target
         if: matrix.component == 'playwright-java'
-        uses: docker/build-push-action@562e51947939164e4fe808a6eab5101977e509e0
+        uses: docker/build-push-action@bbdb20e165688fafef04caec37fc397b827047ea
         with:
           context: runtime/k8s
           file: runtime/k8s/components/playwright-java/Containerfile
