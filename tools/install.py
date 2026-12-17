@@ -1265,7 +1265,8 @@ def _main(argv, stack):
             # bounds it to a dependency version update
             # (docs/operations/delivery-controller.md#dependency-refresh).
             raise ValueError('A delivery dependency refresh requires a project manifest that protects its POMs '
-                             '(verification.dependencies keyGlobs or verification.harnessGlobs covering pom.xml at every depth)')
+                             'and root .mvn configuration (verification.dependencies keyGlobs or '
+                             'verification.harnessGlobs covering pom.xml at every depth and .mvn/** at the root)')
         if args.delivery_approval:
             # An installation setting, never the manifest's: a merged change
             # cannot turn off its own approval gate.

@@ -826,17 +826,23 @@ loads application classes), and annotation processors built in the reactor.
 It runs outside the sandbox (the sandbox runtime class has no network), with
 egress to the manager only, write access to the shared cache, and, for an
 external manager with a reader credential, that credential in its
-environment. The trust boundary is the POM itself, **when the manifest
+environment. The trust boundary is the build definition itself, **when the manifest
 protects it**: with `verification.dependencies` (whose `keyGlobs` cover the
-POMs) or POMs in `harnessGlobs`, the only change a candidate can make to a
-POM is a release version bump of a dependency the base already declares,
+POMs) or entries in `harnessGlobs`, the only change a candidate can make to
+a POM is a release version bump of a dependency the base already declares,
 after verification and review; any other build change is refused as
-`harness-changed`. A manifest that declares neither gives the verifier no
-such guard: a candidate could then change plugins in a POM, and the refresh
-would run them. The refresh's own default globs (below) only decide when to
-refresh; they add no protection to verification. The installer therefore
-refuses the refresh for a manifest that does not protect its POMs, and a
-controller the setting reaches anyway claims nothing
+`harness-changed`. Maven also reads `extensions.xml`, `maven.config` and
+`jvm.config` from the repository root's `.mvn` directory, so the same
+guard must cover `.mvn/**` at the root: the refresh pins `MAVEN_BASEDIR`
+and `-Dmaven.multiModuleProjectDirectory` to the checkout root, so a
+module's own `.mvn` is never read and only the root copy is load-bearing.
+A manifest that declares neither guard gives the verifier no such
+protection: a candidate could then change plugins in a POM or add `.mvn`
+hooks, and the refresh would run them. The refresh's own default globs
+(below) only decide when to refresh; they add no protection to
+verification. The installer therefore refuses the refresh for a manifest
+that does not protect its POMs and root `.mvn`, and a controller the
+setting reaches anyway claims nothing
 (`delivery-refresh-unprotected`, before the readiness check, so it reads
 nothing from the cluster): merges stay queued until the manifest or the
 setting is fixed. The
