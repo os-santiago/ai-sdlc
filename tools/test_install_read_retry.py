@@ -6,6 +6,7 @@ from unittest import mock
 
 import install
 
+REFUSED = 'The connection to the server api.example:6443 was refused - did you specify the right host or port?\n'
 DNS = 'Unable to connect to the server: dial tcp: lookup api.example on 127.0.0.53:53: server misbehaving\n'
 KUBECTL = ['/cache/kubectl-1.35.8', '--kubeconfig', '/k', '--context', 'c']
 
@@ -92,6 +93,24 @@ class RunRetryTests(unittest.TestCase):
                                                         capture_output=True, input='{}', retry_reads=False)
                 self.assertEqual((value.stdout, sub.call_count, sleeps), ('pod/x created\n', 2, [2]))
                 self.assertIn('retrying the unsent request', log)
+
+    def test_a_refused_api_connection_is_retried(self):
+        # kubectl prints a refused API connection without "dial tcp" or
+        # "connection refused" (#1402).
+        value, sub, sleeps, log = self.run_with([result(1, err=REFUSED), result(0, '{}')],
+                                                KUBECTL + ['get', 'clusterversion', 'version', '-o', 'json'],
+                                                capture_output=True)
+        self.assertEqual((value.stdout, sub.call_count, sleeps), ('{}', 2, [2]))
+        self.assertIn('retrying the read', log)
+        value, sub, sleeps, log = self.run_with([result(1, err=REFUSED), result(0, 'pod/x created\n')],
+                                                KUBECTL + ['create', '-f', '-'], capture_output=True, input='{}')
+        self.assertEqual((value.stdout, sub.call_count, sleeps), ('pod/x created\n', 2, [2]))
+        self.assertIn('retrying the unsent request', log)
+        # An object reported before the refusal may have changed: run once.
+        value, sub, sleeps, _ = self.run_with([result(1, out='namespace/a created\n', err=REFUSED)],
+                                              KUBECTL + ['apply', '-f', '-'], capture_output=True, input='{}')
+        self.assertIsInstance(value, subprocess.CalledProcessError)
+        self.assertEqual((sub.call_count, sleeps), (1, []))
 
     def test_a_change_that_may_have_reached_the_server_is_not_retried(self):
         webhook = ('Error from server (InternalError): Internal error occurred: failed calling webhook "w": '

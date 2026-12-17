@@ -11,8 +11,9 @@
 # "differences", which is not a failure and is never retried. A change (apply,
 # create, patch, delete, ...) without an output format is retried the same way
 # only while its request never reached the API server: kubectl could not open
-# a connection ("dial tcp", no "Error from server") and printed nothing on
-# stdout, where it reports each object it changed. Reads and changes run as a
+# a connection ("dial tcp" or "The connection to the server ... was
+# refused", no "Error from server") and printed nothing on stdout, where it
+# reports each object it changed. Reads and changes run as a
 # child that receives TERM/INT/HUP sent to the wrapper; every other command
 # (streaming, interactive, port-forward), and every command when /dev/shm is
 # missing, is exec'd unchanged. Exit codes are
@@ -109,9 +110,13 @@ attempt() {
   out=$(cat "$work/out") || { echo 'kubectl-read-retry: cannot read the command output' >&2; exit 1; }
   return "$rc"
 }
+# kubectl reports a refused connection to the API server as "The connection
+# to the server HOST was refused - did you specify the right host or port?",
+# without the "dial tcp ... connection refused" cause (#1402).
+unsent='dial tcp|the connection to the server .* was refused'
 # Some patterns (service unavailable, too many requests) can also describe a
 # lasting fault, such as a broken aggregated API; those fail after the budget.
-transient='server misbehaving|no such host|temporary failure in name resolution|connection refused|connection reset|i/o timeout|tls handshake timeout|the server is currently unable to handle the request|etcdserver: request timed out|http2: client connection lost|context deadline exceeded|unexpected eof|net/http: request canceled|no route to host|network is unreachable|unable to connect to the server: eof|etcdserver: leader changed|too many requests|service unavailable|the server was unable to return a response in the time allotted'
+transient='server misbehaving|no such host|temporary failure in name resolution|connection refused|the connection to the server .* was refused|connection reset|i/o timeout|tls handshake timeout|the server is currently unable to handle the request|etcdserver: request timed out|http2: client connection lost|context deadline exceeded|unexpected eof|net/http: request canceled|no route to host|network is unreachable|unable to connect to the server: eof|etcdserver: leader changed|too many requests|service unavailable|the server was unable to return a response in the time allotted'
 start=$SECONDS
 backoffs='2 5 10 20 30'
 [[ "${KUBECTL_READ_RETRY_BACKOFFS:-}" =~ ^[0-9]+( [0-9]+)*$ ]] && backoffs=$KUBECTL_READ_RETRY_BACKOFFS
@@ -123,7 +128,7 @@ for backoff in $backoffs ''; do
   if [ "$change" = 1 ]; then
     # Retried only when nothing was sent: no object reported, a client-side
     # connection error, no answer from the server.
-    if [ -z "${out%x}" ] && grep -qi 'dial tcp' "$work/err" && ! grep -qi 'error from server' "$work/err"; then
+    if [ -z "${out%x}" ] && grep -qiE "$unsent" "$work/err" && ! grep -qi 'error from server' "$work/err"; then
       retryable=1
     else
       retryable=0

@@ -716,7 +716,10 @@ class MultiConsumerTests(Base):
 
     def test_transient_api_errors_are_retried(self):
         for message in ('Internal error occurred: failed calling webhook "x"',
-                        'the server is currently unable to handle the request'):
+                        'the server is currently unable to handle the request',
+                        # kubectl's own wording for a refused API connection (#1402).
+                        'The connection to the server api.example:6443 was refused - '
+                        'did you specify the right host or port?'):
             self.assertTrue(any(t in message.lower() for t in bridge.TRANSIENT_ADMISSION), message)
 
 

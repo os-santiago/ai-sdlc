@@ -77,11 +77,15 @@ PRODUCTION_NAMESPACE_LABELS = {
 }
 
 
+# kubectl prints a refused API connection as "The connection to the server
+# HOST was refused - did you specify the right host or port?", without the
+# "dial tcp ... connection refused" cause (#1402).
+REFUSED = 'was refused - did you specify the right host or port'
 # Side-effect-free kubectl and helm reads retry these errors: a host resolver
 # or network blip, or an API server briefly unavailable (#1243, #1245). Any
 # other error, and every command that may change state, fails at once.
 TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failure in name resolution',
-                         'connection refused', 'connection reset', 'i/o timeout', 'tls handshake timeout',
+                         'connection refused', REFUSED, 'connection reset', 'i/o timeout', 'tls handshake timeout',
                          'the server is currently unable to handle the request', 'etcdserver: request timed out',
                          'http2: client connection lost', 'context deadline exceeded', 'unexpected eof',
                          'net/http: request canceled', 'no route to host', 'network is unreachable',
@@ -91,15 +95,16 @@ READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 READ_RETRY_SECONDS = 90
 # A kubectl change is retried only when its request never reached the API
 # server: kubectl could not open a TCP connection (a host resolver blip:
-# "dial tcp: lookup ...") and printed nothing on stdout, where it reports each
-# object it changed (#1245). A server's own error ("Error from server ...",
-# which can quote a webhook's dial error) is never retried. Only these verbs,
+# "dial tcp: lookup ...", or a refusal, REFUSED) and printed nothing on
+# stdout, where it reports each object it changed (#1245). A server's own
+# error ("Error from server ...", which can quote a webhook's dial error) is
+# never retried. Only these verbs,
 # without an output format (which defers stdout), are retried; streaming,
 # interactive and remote-command verbs never are. Residual case: client-go
 # itself re-sends a write after a 429/5xx with Retry-After; if that re-send's
 # dial fails, the first write may have landed, and a retry then meets
 # AlreadyExists (create) or NotFound (delete) and fails visibly.
-_UNSENT = 'dial tcp'
+_UNSENT = ('dial tcp', REFUSED)
 _SERVER_ANSWERED = 'error from server'
 _KUBECTL_UNSENT_RETRY = {'apply', 'create', 'patch', 'delete', 'label', 'annotate', 'replace', 'scale', 'set', 'taint'}
 _KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
@@ -190,7 +195,8 @@ def unsent(result):
     """Whether a failed kubectl result shows its request never reached the
     API server and that it changed nothing."""
     stderr = result.stderr.lower() if isinstance(result.stderr, str) else ''
-    return (isinstance(result.stdout, str) and not result.stdout.strip() and _UNSENT in stderr
+    return (isinstance(result.stdout, str) and not result.stdout.strip()
+            and any(marker in stderr for marker in _UNSENT)
             and _SERVER_ANSWERED not in stderr)
 
 

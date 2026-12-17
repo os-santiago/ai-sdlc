@@ -110,6 +110,25 @@ class KubectlReadRetryTests(unittest.TestCase):
                 result, calls = self.run_wrapper(args, 'm', FAILS='9', **env)
                 self.assertEqual((result.returncode, calls), (2, 1))
 
+    def test_a_refused_api_connection_is_retried(self):
+        # kubectl prints a refused API connection without "dial tcp" or
+        # "connection refused"; a read failed at once on it during an
+        # OpenShift upgrade (#1402).
+        refused = ('The connection to the server api.example:6443 was refused - '
+                   'did you specify the right host or port?')
+        for args, stdin, what in ((['--request-timeout=30s', 'get', 'clusterversion', 'version', '-o', 'json'], '', 'the read'),
+                                  (['apply', '--server-side', '-f', '-'], 'm', 'the unsent request')):
+            with self.subTest(args):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(args, stdin, FAILS='1', ERR=refused, KUBECTL_READ_RETRY_BACKOFFS='0 0')
+                self.assertEqual((result.returncode, calls), (0, 2))
+                self.assertIn('retrying ' + what + ': ' + refused, result.stderr)
+        # A change that reported an object may have changed it: run once.
+        (self.tmp / 'count').unlink(missing_ok=True)
+        result, calls = self.run_wrapper(['apply', '-f', '-'], 'm', FAILS='9', ERR=refused, PARTIAL='1',
+                                         KUBECTL_READ_RETRY_BACKOFFS='0 0')
+        self.assertEqual((result.returncode, calls), (2, 1))
+
     def test_a_signal_to_the_wrapper_stops_kubectl(self):
         slow = self.tmp / 'slow-kubectl'
         marker = self.tmp / 'finished'
