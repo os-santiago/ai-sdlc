@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 )
@@ -211,7 +213,9 @@ func (db *DB) StopVerificationWithDecision(ctx context.Context, c VerificationCl
 
 // StopVerificationReviews and StopVerificationEvidence are the closed sets
 // of the already-satisfied detail a stop record may carry
-// (verification_stops.review and evidence, migration 0079, issue #1371).
+// (verification_stops.review and evidence, migration 0079, issue #1371;
+// since migration 0082 the schema admits 'confirmed' only with an
+// already-satisfied decision, issue #1374).
 // verificationflow keeps the same values (ReviewConfirmed and the others,
 // repositorytests.EvidenceNewTests and EvidenceModifiedFiles) and a test
 // holds them equal.
@@ -277,13 +281,24 @@ func (db *DB) StopVerificationWithDetail(ctx context.Context, c VerificationClai
 	})
 }
 
+// verificationStopDetailDropped counts the stop records written without
+// their already-satisfied detail because the insert carrying it was refused
+// (issue #1374): a verifier role provisioned before the 0079 column grants
+// keeps writing stops that the stop feedback then renders as the generic
+// refusal. The decision label is bounded by VerificationStopDetail.recordable.
+var verificationStopDetailDropped = metrics.Default.NewCounter("ai_sdlc_verification_stop_detail_dropped_total",
+	"Verification stop records written without their already-satisfied review/evidence detail because the detail insert was refused.",
+	metrics.OneOf("decision", "no-failing-test", project.AlreadySatisfied))
+
 // recordVerificationStop inserts the stop record of a request the same
 // transaction just stopped. A failure (for example a verifier whose grants
 // predate 0050) rolls back only the record: readers then fall back to the
 // request's recorded times, as for every stop before 0050. A record with an
 // already-satisfied detail that is refused (a schema before 0079, or a
 // verifier whose grants predate it) is recorded again without the detail,
-// as before 0079: stop feedback then renders the generic refusal.
+// as before 0079: stop feedback then renders the generic refusal. The
+// fallback counts ai_sdlc_verification_stop_detail_dropped_total and warns,
+// so the missing detail is an operator signal, not silent (issue #1374).
 func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string, detail VerificationStopDetail) error {
 	detail = detail.recordable(decision)
 	attempt := func(query string, args ...any) (bool, error) {
@@ -303,6 +318,8 @@ func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string
 		if ok || err != nil {
 			return err
 		}
+		verificationStopDetailDropped.Inc(decision)
+		log.Printf("verification stop detail dropped verification_id=%s decision=%s review=%s evidence=%s: the detail insert was refused; the stop is recorded without it and stop feedback renders the generic refusal", id, decision, detail.Review, detail.Evidence)
 	}
 	_, err := attempt(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, id, decision)
 	return err

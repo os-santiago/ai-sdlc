@@ -45,11 +45,13 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"withdrawn authority":                {g(1, "authority-revoked", nil, ""), ""},
 		"verification comparison":            {v("comparison-failed"), VerificationRefused},
 		// Issue #1371: an unconfirmed already-satisfied decision, by its
-		// stop record's decision, review and evidence.
+		// stop record's decision, review and evidence. Issue #1374: the
+		// evidence kind selects the stop, so modified files get their own
+		// wording.
 		"already satisfied disagreed new tests (#103)": {vs("comparison-failed", "no-failing-test", "disagreed", "new-tests"), AlreadySatisfiedUnconfirmed},
-		"already satisfied disagreed modified files":   {vs("comparison-failed", "no-failing-test", "disagreed", "modified-files"), AlreadySatisfiedUnconfirmed},
+		"already satisfied disagreed modified files":   {vs("comparison-failed", "no-failing-test", "disagreed", "modified-files"), AlreadySatisfiedUnconfirmedModified},
 		"already satisfied uncertain review":           {vs("comparison-failed", "no-failing-test", "uncertain", "new-tests"), AlreadySatisfiedUnconfirmed},
-		"already satisfied not asked":                  {vs("comparison-failed", "no-failing-test", "not-asked", "modified-files"), AlreadySatisfiedUnconfirmed},
+		"already satisfied not asked":                  {vs("comparison-failed", "no-failing-test", "not-asked", "modified-files"), AlreadySatisfiedUnconfirmedModified},
 		"plain no-failing-test":                        {vs("comparison-failed", "no-failing-test", "", ""), VerificationRefused},
 		"no-failing-test without evidence":             {vs("comparison-failed", "no-failing-test", "disagreed", ""), VerificationRefused},
 		"no-failing-test unknown evidence":             {vs("comparison-failed", "no-failing-test", "disagreed", "made-up"), VerificationRefused},
@@ -85,7 +87,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 // The comment is a fixed template: the marker, the stop in plain words, what
 // the author can do and how to retry, nothing else (#1327).
 func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
-	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict, AlreadySatisfiedUnconfirmed, ModuleMismatch} {
+	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict, AlreadySatisfiedUnconfirmed, AlreadySatisfiedUnconfirmedModified, ModuleMismatch} {
 		body, err := Body(stop)
 		if err != nil || !strings.HasPrefix(body, Marker+"\n") || len(body) > admissionfeedback.MaxBody {
 			t.Fatal(stop, err)
@@ -120,6 +122,14 @@ func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
 		!strings.Contains(b, "already pass on the current code") || !strings.Contains(b, "The independent check did not confirm it") ||
 		!strings.Contains(b, "close the issue") || !strings.Contains(b, "add an acceptance criterion that fails today") || strings.Contains(b, "observable") {
 		t.Fatal("already-satisfied-unconfirmed wording", b)
+	}
+	// The modified-files stop says the existing tests were only updated,
+	// never written for the criteria (issue #1374); the rest of the comment
+	// is the already-satisfied-unconfirmed one.
+	if b, _ := Body(AlreadySatisfiedUnconfirmedModified); !strings.Contains(b, "at verification.**") || !strings.Contains(b, "Stop: `already-satisfied-unconfirmed-modified`.") ||
+		!strings.Contains(b, "Existing tests updated for these acceptance criteria already pass on the current code") || !strings.Contains(b, "The independent check did not confirm it") ||
+		!strings.Contains(b, "close the issue") || strings.Contains(b, "written for these acceptance criteria") {
+		t.Fatal("already-satisfied-unconfirmed-modified wording", b)
 	}
 	// The module-mismatch wording is fixed and names no module: the change
 	// missed the declared module, and the author checks the declaration
@@ -331,8 +341,8 @@ func TestSenderPostsTheAlreadySatisfiedTemplateOnce(t *testing.T) {
 		in         store.StopCandidate
 		stop, want string
 	}{
-		"#103":            {refused(103, "no-failing-test", "disagreed", "new-tests"), AlreadySatisfiedUnconfirmed, "already pass on the current code"},
-		"modified files":  {refused(104, "no-failing-test", "uncertain", "modified-files"), AlreadySatisfiedUnconfirmed, "already pass on the current code"},
+		"#103":            {refused(103, "no-failing-test", "disagreed", "new-tests"), AlreadySatisfiedUnconfirmed, "Tests written for these acceptance criteria already pass on the current code"},
+		"modified files":  {refused(104, "no-failing-test", "uncertain", "modified-files"), AlreadySatisfiedUnconfirmedModified, "Existing tests updated for these acceptance criteria already pass on the current code"},
 		"generic refusal": {refused(105, "regression", "", ""), VerificationRefused, "Make each acceptance criterion observable"},
 		"no stop record":  {refused(106, "", "", ""), VerificationRefused, "Make each acceptance criterion observable"},
 	} {
