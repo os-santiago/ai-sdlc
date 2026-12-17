@@ -1100,10 +1100,19 @@ def configure_openshift_pipelines(run, kubectl, lock=None, config=None, attempts
     if found is None:
         raise ValueError('The OpenShift Pipelines TektonConfig "' + TEKTON_CONFIG_NAME + '" does not exist or cannot be '
                          'read; nothing was changed')
-    run(kubectl + ['patch', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--type', 'merge', '-p',
-                   json.dumps(openshift_tekton_config_patch(config, current_addon_params(found)), sort_keys=True,
-                              separators=(',', ':'))],
-        capture_output=True)
+    # The addon list is computed from this read: the read's resourceVersion
+    # makes a concurrent edit fail with 409 Conflict instead of being lost.
+    body = openshift_tekton_config_patch(config, current_addon_params(found))
+    version = (found.get('metadata') or {}).get('resourceVersion')
+    if version:
+        body['metadata'] = {'resourceVersion': version}
+    result = run(kubectl + ['patch', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--type', 'merge', '-p',
+                            json.dumps(body, sort_keys=True, separators=(',', ':'))], capture_output=True, check=False)
+    if result.returncode != 0:
+        error = (getattr(result, 'stderr', '') or '').strip().splitlines()
+        raise ValueError('Cannot patch TektonConfig "' + TEKTON_CONFIG_NAME + '" (kubectl exit %d): %s; a concurrent change '
+                         'is refused (409 Conflict), rerun to patch the current object'
+                         % (result.returncode, error[-1][:300] if error else 'no detail'))
     for attempt in range(attempts):
         sleep(4)
         gaps = openshift_pipelines_gaps(run, kubectl, lock, config)

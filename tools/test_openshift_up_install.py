@@ -107,6 +107,14 @@ def completed(stdout='', returncode=0, stderr=''):
     return SimpleNamespace(stdout=stdout, returncode=returncode, stderr=stderr)
 
 
+def test_op_failed(path, missing=False):
+    """What kubectl prints when the kube-apiserver (evanphx/json-patch v4)
+    refuses a JSON patch whose test operation fails."""
+    if missing:
+        return completed('', 1, 'The request is invalid: test operation does not apply: is missing path: ' + path)
+    return completed('', 1, 'The request is invalid: testing value %s failed: test failed' % path)
+
+
 def route(name, namespace, host, service, admitted=True, part_of=False, admitted_host=None):
     """A Route as the router reports it: admitted for its current spec.host, or not."""
     item = {'kind': 'Route', 'metadata': {'name': name, 'namespace': namespace,
@@ -204,8 +212,13 @@ class FakeCluster:
         for (resource, namespace, name), item in list(self.objects.items()):
             if resource == up.SUBSCRIPTION and not (item.get('status') or {}).get('installedCSV'):
                 csv = (item.get('spec') or {}).get('startingCSV') or name + '.v1'
+                ref = (item.get('status') or {}).get('installPlanRef')
+                plan_item = self.objects.get((up.INSTALL_PLAN, namespace, ref['name'])) if ref else None
+                if plan_item is not None and not plan_item['spec']['approved']:
+                    # A plan generated as Manual stays unapproved, also after
+                    # the Subscription switches to Automatic.
+                    continue
                 if (item.get('spec') or {}).get('installPlanApproval') == 'Manual':
-                    ref = (item.get('status') or {}).get('installPlanRef')
                     if ref is None:
                         self.plan_counter += 1
                         plan = 'install-%05d' % self.plan_counter
@@ -215,8 +228,6 @@ class FakeCluster:
                                      'clusterServiceVersionNames': [csv] + list(self.extra_plan_csvs)}}
                         item['status'] = {'state': 'UpgradePending', 'currentCSV': csv,
                                           'installPlanRef': {'name': plan, 'namespace': namespace}}
-                        continue
-                    if not self.objects[(up.INSTALL_PLAN, namespace, ref['name'])]['spec']['approved']:
                         continue
                 item['status'] = {'state': 'AtLatestKnown', 'installedCSV': csv, 'currentCSV': csv}
                 self.objects[(up.CSV, namespace, csv)] = {'kind': 'ClusterServiceVersion', 'metadata': {
@@ -405,8 +416,10 @@ class FakeCluster:
                 assert args[args.index('--type') + 1] == 'json'
                 for op in patch_body:
                     key = op['path'].rsplit('/', 1)[1]
+                    if op['op'] == 'test' and key not in item['spec']:
+                        return test_op_failed(op['path'], missing=True)
                     if op['op'] == 'test' and item['spec'].get(key) != op['value']:
-                        return completed('', 1, 'the server rejected our request: test operation failed')
+                        return test_op_failed(op['path'])
                     if op['op'] == 'replace':
                         item['spec'][key] = op['value']
                 return completed()
@@ -415,7 +428,7 @@ class FakeCluster:
                 # guarded by the UID and the fresh resourceVersion.
                 if (patch_body[0]['value'] != item['metadata'].get('uid')
                         or patch_body[1]['value'] != item['metadata'].get('resourceVersion')):
-                    return completed('', 1, 'the server rejected our request: test operation failed')
+                    return test_op_failed(patch_body[0]['path'])
                 for op in patch_body[2:]:
                     assert op['op'] == 'add'
                     if op['path'] == '/metadata/labels':
@@ -431,13 +444,13 @@ class FakeCluster:
                 key = 'openshift.io/sa.scc.mcs'
                 assert test['path'] == change['path'] == '/metadata/annotations/' + key.replace('/', '~1')
                 if item['metadata']['annotations'].get(key) != test['value']:
-                    return completed('', 1, 'the server rejected our request: test operation failed')
+                    return test_op_failed(test['path'])
                 item['metadata']['annotations'][key] = change['value']
             elif args[1] == up.GROUP:
                 assert args[args.index('--type') + 1] == 'json'
                 test, change = patch_body
                 if test != {'op': 'test', 'path': '/metadata/resourceVersion', 'value': item['metadata'].get('resourceVersion')}:
-                    return completed('', 1, 'the server rejected our request: test operation failed')
+                    return test_op_failed(test['path'])
                 assert change['path'] == '/users'
                 item['users'] = change['value']
                 item['metadata']['resourceVersion'] = str(int(item['metadata']['resourceVersion']) + 1)
@@ -1439,13 +1452,14 @@ class OperatorApprovalTests(Base):
 
     def test_an_unresolved_csv_or_a_regenerated_plan_waits_and_reads_again(self):
         class Regenerating(FakeCluster):
-            failures = 1
+            # The real kube-apiserver refusals (evanphx/json-patch v4).
+            failures = [test_op_failed('/spec/approved'),
+                        test_op_failed('/spec/clusterServiceVersionNames', missing=True)]
 
             def __call__(self, command, **kwargs):
                 if 'patch' in command and up.INSTALL_PLAN in command and self.failures:
-                    self.failures -= 1
                     self.mutations.append(('patch-refused',))
-                    return completed('', 1, 'The request is invalid: the server rejected our request: test operation failed')
+                    return self.failures.pop(0)
                 return super().__call__(command, **kwargs)
 
         fake = Regenerating()
@@ -1459,10 +1473,18 @@ class OperatorApprovalTests(Base):
         # No currentCSV yet: nothing approved, no refusal.
         self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
         item['status']['currentCSV'] = up.PIPELINES_PACKAGE + '.v1'
-        # The plan changed under the approval (test failed): read again later.
+        # The plan changed under the approval (test failed, or the tested
+        # path is gone): read again later.
+        self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
         self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
         self.assertEqual(up.initial_install_plan(cluster, item, *owner)['action'], 'approved')
         self.assertTrue(fake.find(up.INSTALL_PLAN, 'p', 'openshift-operators')['spec']['approved'])
+        # Any other refusal is an error.
+        fake.failures = [completed('', 1, 'Error from server (Forbidden): installplans is forbidden')]
+        fake.find(up.INSTALL_PLAN, 'p', 'openshift-operators')['spec']['approved'] = False
+        with self.assertRaisesRegex(ValueError, 'Cannot approve InstallPlan openshift-operators/p .*Forbidden'):
+            up.initial_install_plan(cluster, item, *owner)
+        self.assertFalse(fake.find(up.INSTALL_PLAN, 'p', 'openshift-operators')['spec']['approved'])
 
     def test_a_later_upgrade_is_never_approved_and_is_reported(self):
         fake = FakeCluster(pipelines_ready=True)
@@ -1595,6 +1617,38 @@ class OperatorApprovalTests(Base):
         self.assertIn('Automatic unless operators.*.installPlanApproval is Manual', step['installPlanApproval'])
         self.assertIn('installerIdentity.mode serviceaccount', step['tektonConfigPatch'])
         self.assertIn('installerIdentity.mode kubeconfig up never patches early', step['tektonConfigPatch'])
+
+    def test_switching_to_automatic_approves_the_pending_owned_first_plan(self):
+        # L-C: OLM does not approve the Manual plan generated before the switch.
+        fake = FakeCluster()
+        item = owned_subscription(up.PIPELINES_PACKAGE, 'openshift-operators', 'Manual', installed=False)
+        fake.add(item)
+        operators = {'pipelines': {'install': True, 'installPlanApproval': 'Automatic'}, 'sandbox': {'mode': 'existing'}}
+        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+        fake.progress()  # OLM generates the Manual first plan.
+        self.assertFalse(fake.find(up.INSTALL_PLAN, 'install-00001', 'openshift-operators')['spec']['approved'])
+        code, out = self.main(['up', '--config', str(self.write(operators=operators,
+                                                              install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(code, 0)
+        report = json.loads(out)['openshiftPipelines']
+        self.assertEqual(report['installPlanApproval'], {'from': 'Manual', 'to': 'Automatic'})
+        self.assertEqual(report['installPlan']['name'], 'install-00001')
+        self.assertTrue(fake.find(up.INSTALL_PLAN, 'install-00001', 'openshift-operators')['spec']['approved'])
+
+    def test_a_preinstalled_sandbox_csv_must_succeed(self):
+        fake = FakeCluster()
+        installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
+        fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v1')]['status']['phase'] = 'Failed'
+        with self.assertRaisesRegex(ValueError, 'preinstalled ClusterServiceVersion openshift-sandboxed-containers-operator/'
+                                                'sandboxed-containers-operator.v1 failed to install'):
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertNotIn(up.KATA_CONFIG, [m[1] for m in fake.mutations])
+        fake = FakeCluster()
+        installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
+        fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v1')]['status']['phase'] = 'Installing'
+        with self.assertRaisesRegex(ValueError, r'Timed out after 900 s waiting for the preinstalled '
+                                                r'sandboxed-containers-operator operator .*phase Installing'):
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
 
     def blocked_tekton(self, fake, params=PARAMS_1_17, version='v0.68.2'):
         fake.add(tekton_config('False', params=params, message='Components not in ready state: TektonAddon: reconcile '

@@ -835,7 +835,7 @@ TEMPLATES_REFUSED = ('admission webhook "validation.webhook.pipeline.tekton.dev"
 def tekton_config_item(params, blocked):
     """TektonConfig config: not Ready while the templates addon is blocked."""
     templates_on = {'name': 'pipelineTemplates', 'value': 'false'} not in (params or [])
-    item = {'kind': 'TektonConfig', 'metadata': {'name': 'config'},
+    item = {'kind': 'TektonConfig', 'metadata': {'name': 'config', 'resourceVersion': '7'},
             'status': {'conditions': [{'type': 'Ready', 'status': 'False' if blocked and templates_on else 'True'}]}}
     if params is not None:
         item['spec'] = {'addon': {'params': params}}
@@ -976,6 +976,8 @@ class FakeCluster:
         if verb == 'patch':
             patch = json.loads(argv[argv.index('-p') + 1])
             self.patches.append(patch)
+            if (patch.get('metadata') or {}).get('resourceVersion', '7') != '7':
+                return completed('', 1)
             if self.reconcile:
                 for name, value in patch['spec']['pipeline']['options']['configMaps'].items():
                     self.data[name].update(value['data'])
@@ -1088,11 +1090,30 @@ class OpenShiftConfigurationTests(unittest.TestCase):
                                                else blocked(command, **kwargs))
         self.assertEqual(tekton.openshift_pipelines_gaps(forbidden, ['kubectl']), [])
 
+    def test_configure_patches_with_the_read_resource_version_so_a_concurrent_edit_conflicts(self):
+        # L-B: the addon list comes from the read; a change after it is refused.
+        cluster = FakeCluster(addon=PARAMS_1_17, blocked=True)
+
+        def stale(command, **kwargs):
+            result = cluster(command, **kwargs)
+            if command[1:3] == ['get', tekton.TEKTON_CONFIG] and command[-1] == 'json' and result.stdout:
+                item = json.loads(result.stdout)
+                item['metadata']['resourceVersion'] = '6'
+                return completed(json.dumps(item))
+            return result
+
+        with self.assertRaisesRegex(ValueError, r'Cannot patch TektonConfig "config" \(kubectl exit 1\).*409 Conflict'):
+            tekton.configure_openshift_pipelines(stale, ['kubectl'], sleep=Mock())
+        self.assertEqual(cluster.patches[0]['metadata'], {'resourceVersion': '6'})
+        self.assertEqual(cluster.addon, PARAMS_1_17, 'the refused patch changed nothing')
+        self.assertNotIn('resourceVersion', tekton.tekton_config_command(addon=PARAMS_1_17))
+
     def test_configure_closes_a_blocking_addon_with_the_current_list_once(self):
         cluster = FakeCluster(addon=PARAMS_1_17, blocked=True)
         self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=Mock()),
                          {'patched': True, 'reconcileChecks': 1})
-        self.assertEqual(cluster.patches, [tekton.openshift_tekton_config_patch(addon=PARAMS_1_17)])
+        self.assertEqual(cluster.patches, [dict(tekton.openshift_tekton_config_patch(addon=PARAMS_1_17),
+                                                metadata={'resourceVersion': '7'})])
         self.assertEqual(cluster.addon, tekton.openshift_addon_params(PARAMS_1_17))
         self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=Mock()), {'patched': False})
         self.assertEqual(len(cluster.patches), 1)
@@ -1109,7 +1130,7 @@ class OpenShiftConfigurationTests(unittest.TestCase):
                                      'resolvers-feature-flags': {'enable-hub-resolver': 'true'}})
         result = tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock())
         self.assertEqual(result, {'patched': True, 'reconcileChecks': 1})
-        self.assertEqual(drifted.patches, [tekton.openshift_tekton_config_patch()])
+        self.assertEqual(drifted.patches, [dict(tekton.openshift_tekton_config_patch(), metadata={'resourceVersion': '7'})])
         # Again: nothing left to patch.
         self.assertEqual(tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock()), {'patched': False})
         self.assertEqual(len(drifted.patches), 1)
@@ -1178,7 +1199,7 @@ class OpenShiftInstallTests(unittest.TestCase):
         with patch.object(tekton.time, 'sleep'):
             report = self.install(cluster, configure=True)
         self.assertEqual(report['openshiftPipelinesConfiguration'], {'patched': True, 'reconcileChecks': 1})
-        self.assertEqual(cluster.patches, [tekton.openshift_tekton_config_patch()])
+        self.assertEqual(cluster.patches, [dict(tekton.openshift_tekton_config_patch(), metadata={'resourceVersion': '7'})])
         self.assertTrue(report['ready'])
 
     def test_placement_operator_user_and_repository_manager_follow_the_options(self):

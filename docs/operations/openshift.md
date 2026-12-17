@@ -331,7 +331,10 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    - `kata`: the sandboxed containers Namespace, OperatorGroup, Subscription
      (`operators.sandbox.installPlanApproval`, `Automatic` by default) and a KataConfig. If a Subscription of the `sandboxed-containers-operator`
      package already exists under any name, up creates none of the first three
-     and only waits for that installation. Then up creates the KataConfig with
+     and only waits for that installation. A sandboxed containers CSV without
+     any Subscription counts as preinstalled: up creates none of the three,
+     waits for a CSV in phase `Succeeded`, and refuses one in phase `Failed`.
+     Then up creates the KataConfig with
      a `kataConfigPoolSelector` (`operators.sandbox.poolSelector`, a Kubernetes
      LabelSelector; by default `node-role.kubernetes.io/master` and
      `node-role.kubernetes.io/control-plane` `DoesNotExist`). Without a
@@ -590,13 +593,21 @@ With Manual:
   changes the Subscription with a merge patch of `spec.installPlanApproval`
   only, which installs and removes nothing, and reports the change. Without
   the key, an existing Subscription keeps its approval. A Subscription up
-  did not create is never changed.
+  did not create is never changed. When up switches an owned Subscription
+  from Manual to Automatic before its first install, OLM leaves the first
+  InstallPlan it generated as Manual unapproved. So up approves that one
+  plan with the same guards (owned, expected package, exactly the expected
+  CSV, tested JSON patch).
 
 With Tekton CI, `status` also reports `tektonConfig`: `ready`, the
 `pipelineTemplates` addon parameter and, when TektonConfig is not ready, the
-failing components and `templatesBlocking`. A TektonConfig that is not
-`Ready` blocks the next `up`, not running PipelineRuns, so it does not
-change `ready`.
+failing components and `templatesBlocking`. `tektonConfig` itself does not
+change `ready`: a TektonConfig that is not `Ready` blocks the next `up`, not
+running PipelineRuns. In the #1394 deadlock, though, `status` (read as the
+administrator) finds the
+`configuration TektonConfig config addon (pipelineTemplates)` gap. That gap
+makes `tektonCI.ready`, and so `ready`, `false`, and reports
+`hardenedConfiguration` `false` until the patch is applied.
 
 To review and approve an upgrade under Manual approval:
 
@@ -1260,6 +1271,19 @@ When the TektonConfig has no `addon.params`, or cannot be read (offline in
 `{"name":"pipelineTemplates","value":"false"}`, and the operator defaults
 the rest. The preflight's printed command, the configure step and up's
 early patch all compute the list from the live TektonConfig.
+
+- **The configure step and up's early patch** carry the read's
+  `metadata.resourceVersion` in the merge patch. If the TektonConfig changes
+  between the read and the patch, the API server refuses with 409 Conflict,
+  and the step fails without changing anything; rerun it.
+- **The printed administrator command** embeds the addon list as read when
+  it was printed, without a `resourceVersion`. Print it again if the
+  TektonConfig changed since.
+- **The offline `plan` command** (`tektonConfigCommand`) cannot read the
+  TektonConfig, so it writes the single `pipelineTemplates` entry. Applied
+  to a TektonConfig with customized addon values, this resets them to the
+  operator defaults. Prefer the preflight's printed command, or
+  `--configure-openshift-pipelines`.
 
 The printed command carries the installation's `--kubeconfig` and
 `--context` values (placeholders where they are unknown).
