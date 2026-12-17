@@ -81,6 +81,24 @@ class InstallationConfigurationTests(unittest.TestCase):
                                   '--' + option, value, '--github-auth', 'gh-cli'])
             tools.assert_not_called()
 
+    def test_maintenance_still_requires_a_repository_in_the_schema(self):
+        # #1369: the LocalInstallation schema requires an OWNER/REPO even for
+        # the repository-free maintenance profile, so quickstart fills it with
+        # its explicit internal placeholder.
+        import install_quickstart
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'install.json'
+            missing = dict(self.fixture, profile='maintenance')
+            del missing['repository']
+            path.write_text(json.dumps(missing))
+            with self.assertRaises(ValueError):
+                install_config.load(path)
+            path.write_text(json.dumps(dict(self.fixture, profile='maintenance',
+                                            repository=install_quickstart.NO_REPOSITORY)))
+            values, _ = install_config.load(path)
+            self.assertEqual((values['profile'], values['repository']),
+                             ('maintenance', install_quickstart.NO_REPOSITORY))
+
     def test_relative_lock_resolution_and_canonical_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'install.json'
