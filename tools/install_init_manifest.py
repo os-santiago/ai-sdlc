@@ -16,7 +16,10 @@ toolchain version) so verification can be made to match it. Maven tests that
 start containers, which the offline verifier cannot, are excluded by name,
 skipped with -DskipITs or replaced by a failing placeholder, each with a
 WARNING note (_docker_plan), and a static test count near or over the
-runner's 512-case report bound is noted (_test_cases).
+runner's 512-case report bound is noted (_test_cases). When those tests pull
+container images and the required CI job's workflow sets no image-name
+override and runs no registry login, a WARNING note advises on anonymous
+Docker Hub pulls (_anonymous_pull_note).
 
 The proposal never weakens the manifest defaults: network stays `none`, the
 exit code is always required, the merge section requires strict checks,
@@ -443,7 +446,9 @@ def _workflow_jobs(root):
 
         {'id', 'workflow', 'contexts': [...check contexts...], 'runs': [...run commands...],
          'versions': {'java': ..., 'node': ...}, 'filtered': None or why,
-         'matrix': 'none'|'expanded'|'unresolved', 'unresolved': None or why}
+         'matrix': 'none'|'expanded'|'unresolved', 'unresolved': None or why,
+         'anonymousPulls': whether neither the workflow's environment nor the
+         job names an image-name override or a registry login}
 
     A job reports one check per matrix combination: "<name> (<values>)", or
     its name with ${{ matrix.<axis> }} replaced when the name uses them. When
@@ -478,9 +483,11 @@ def _workflow_jobs(root):
         if not runs:
             # A push-only workflow never reports a check on a pull request.
             continue
+        environment = _child(text.splitlines(), 'env')
         for job_id, block in _job_blocks(text):
             job = _job(job_id, block)
             job.update(workflow=workflow.name, filtered=filtered)
+            job['anonymousPulls'] = _anonymous_pulls(environment + block)
             jobs.append(job)
     return jobs
 
@@ -758,6 +765,24 @@ def _job(job_id, block):
 
 def _visible(text):
     return ''.join(c for c in text if unicodedata.category(c) not in ('Cc', 'Cf')).replace('`', "'").strip()
+
+
+# What keeps a CI job's container image pulls off anonymous Docker Hub
+# (issue #1376): an image-name override in the workflow's or the job's
+# environment (Testcontainers' prefix, or a framework's per-service image
+# variable such as QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME), or a registry
+# login step in the job itself.
+_IMAGE_NAME_OVERRIDE = re.compile(r'\b[A-Z][A-Z0-9_]*_HUB_IMAGE_NAME_PREFIX\b'
+                                  r'|\b[A-Z][A-Z0-9_]*_DEVSERVICES_IMAGE_NAME\b')
+_REGISTRY_LOGIN = re.compile(r'\bdocker/login-action\b|\bdocker\s+login\b')
+
+
+def _anonymous_pulls(lines):
+    """Whether the lines (a job's block plus the workflow's own env) name no
+    image-name override and no registry login: the images the job pulls then
+    go to Docker Hub anonymously."""
+    text = '\n'.join(lines)
+    return not (_IMAGE_NAME_OVERRIDE.search(text) or _REGISTRY_LOGIN.search(text))
 
 
 def _runs_on_pull_requests(text):
@@ -1086,6 +1111,25 @@ def _required_checks(found, ecosystem, notes):
         notes.append('CI sets up %s %s; the proposed image provides %s. Use an image with the CI version when '
                      'they differ in a way the tests notice.' % (runtime[0], job['versions'][runtime[0]], runtime[1]))
     return job['contexts'], job
+
+
+def _anonymous_pull_note(job, containers, notes):
+    """A review note (issue #1376) when the required CI job's tests likely
+    pull container images from Docker Hub anonymously: a verified module's
+    tests start containers or use a framework's container services, and the
+    job's workflow names no image-name override and runs no registry login.
+    It is advice only: the manifest is still proposed, and the merge
+    controller's infrastructure retry still applies."""
+    if not containers or job is None or not job['anonymousPulls']:
+        return
+    notes.append('WARNING: the required CI job %s (%s) runs tests that pull container images (%s), and the workflow '
+                 'names no image-name override (TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX or a *_DEVSERVICES_IMAGE_NAME '
+                 'variable) and has no registry login step (docker/login-action or docker login), so it pulls from '
+                 'Docker Hub anonymously. On a shared GitHub-hosted runner anonymous pulls can hit Docker Hub\'s '
+                 'per-IP rate limit and fail the check with 429 Too Many Requests before the candidate\'s code '
+                 'runs. Point the job at a mirror or log in: '
+                 'docs/bring-your-own-repository.md#avoid-anonymous-docker-hub-pulls-in-required-ci'
+                 % (_visible(job['id']), _visible(job['workflow']), ', '.join(containers)))
 
 
 # ------------------------------------------------------------- ecosystems ---
@@ -1456,13 +1500,17 @@ def _skip_its_note(shown, reasons):
             'verification.services entry, if you can.' % (shown, '; '.join(_visible(r) for r in reasons[:4])))
 
 
-def _docker_plan(root, modules):
+def _docker_plan(root, modules, detected=None):
     """(plan, notes, sources) of the Maven modules:
 
         plan:    {module: ('exclude', [classes]) | ('skip-its', None) | ('placeholder', None)}
                  for the modules whose tests need Docker;
         notes:   {module: [review notes]}, one for each such module and for every gap;
         sources: {module: {path: text}}, the test sources read.
+
+    detected, when a dict, gets {module: what} for every module whose tests
+    use containers (any evidence: a Testcontainers dependency, tests that
+    start containers, a container image build).
 
     Nothing changes silently: each command change has a WARNING note that
     names it."""
@@ -1472,6 +1520,15 @@ def _docker_plan(root, modules):
         sources, complete = _test_sources(root / _prefix(module), budget)
         read[module] = sources
         evidence = _docker_evidence(root, module, sources)
+        if detected is not None:
+            what = []
+            if evidence['dependency']:
+                what.append('the Testcontainers dependencies ' +
+                            ', '.join(_visible(d) for d in evidence['dependency'][:3]))
+            if any(evidence[key] for key in ('excludable', 'phase', 'unsafe', 'gated')):
+                what.append('tests that start containers')
+            if what:
+                detected[module] = '; '.join(what)
         shown = _visible(module)
         if not complete:
             notes.append('WARNING: %s has more test sources than init-manifest reads (%d files per module, %d MiB in '
@@ -1633,10 +1690,15 @@ def _fit_modules(ecosystem, root, modules, notes, plan=None):
     return kept
 
 
-def _jvm(ecosystem, root, modules, notes):
-    """verification, publication and testGlobs of a Maven or Gradle repository."""
+def _jvm(ecosystem, root, modules, notes, containers=None):
+    """verification, publication and testGlobs of a Maven or Gradle
+    repository. containers, when a list, receives '<module> (<what>)' for
+    each verified module whose tests pull container images in CI: the Docker
+    scan's findings, a framework's container services (Quarkus Dev Services)
+    and the service backends the proposal declares no service for."""
+    detected = {}
     if ecosystem == 'maven':
-        plan, docker_notes, sources = _docker_plan(root, modules)
+        plan, docker_notes, sources = _docker_plan(root, modules, detected)
     else:
         budget = [MAX_TEST_BYTES]
         plan, docker_notes, sources = {}, {}, {m: _test_sources(root / _prefix(m), budget)[0] for m in modules}
@@ -1659,6 +1721,7 @@ def _jvm(ecosystem, root, modules, notes):
     harness = list(HARNESS[ecosystem])
     quarkus = False
     verified = []
+    marks = {}
     for module in modules:
         verified.append(module)
         build = 'pom.xml' if ecosystem == 'maven' else ('build.gradle.kts' if (root / _prefix(module) / 'build.gradle.kts').is_file() else 'build.gradle')
@@ -1673,6 +1736,7 @@ def _jvm(ecosystem, root, modules, notes):
                 notes.append('%s uses %s: the offline verifier has no container engine and the proposal declares no '
                              'service for it. Add a reviewed verification.services entry (pinned image, throwaway '
                              'credentials) or exclude those tests.' % (module, what))
+                marks.setdefault(module, []).append('a %s service' % what)
         # Maven modules get the detailed Docker plan (_docker_plan) instead.
         docker = [what for marker, what in (('testcontainers', 'Testcontainers'),
                                             ('spring-boot-docker-compose', 'Spring Boot Docker Compose'))
@@ -1684,7 +1748,10 @@ def _jvm(ecosystem, root, modules, notes):
                          'runs fewer tests than CI. Check the skipped tests in the first JUnit report; where a test '
                          'can use a reviewed verification.services entry instead, configure it, and accept the rest '
                          'as a known gap.' % (module, ' and '.join(docker)))
+            marks.setdefault(module, []).append(' and '.join(docker))
         source = _datasource(root / _prefix(module), text)
+        if source is not None and source[2] == 'quarkus':
+            marks.setdefault(module, []).append('Quarkus Dev Services')
         if source is None and 'io.quarkus' not in text and 'spring-boot' in text and 'postgresql' in text:
             embedded = [what for marker, what in (('h2database', 'H2'), ('hsqldb', 'HSQLDB')) if marker in text]
             notes.append('%s has a PostgreSQL driver, but its default profile sets no PostgreSQL datasource URL%s, so '
@@ -1730,6 +1797,11 @@ def _jvm(ecosystem, root, modules, notes):
                      'is created at startup.' % (module, name, port, database,
                                                  'Dev Services' if framework == 'quarkus' else 'the datasource'))
     modules = verified
+    if containers is not None:
+        for module in modules:
+            found = ([detected[module]] if module in detected else []) + marks.get(module, [])
+            if found:
+                containers.append('%s (%s)' % (_visible(module), '; '.join(found)))
     for module in modules:
         notes.extend(docker_notes.get(module, []))
     _case_notes(sum(_planned_cases(sources[m], plan.get(m)) for m in modules), modules, notes)
@@ -1970,6 +2042,7 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
     root = Path(root).resolve()
     found = inspect_repository(root)
     notes = []
+    containers = []
     if ecosystem is None:
         if not found['ecosystems']:
             raise ValueError('No supported build tool found (Maven, Gradle, Go, npm/pnpm/yarn, Python)')
@@ -1998,7 +2071,7 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
         # A root aggregator with modules is built per module; the root alone only when it has its own tests.
         if not modules and len(selected) > 1 and '.' in selected and ecosystem == 'maven':
             selected.remove('.')
-        verification, publication = _jvm(ecosystem, root, selected, notes)
+        verification, publication = _jvm(ecosystem, root, selected, notes, containers)
     else:
         verification, publication = {'go': _go, 'node': _node, 'python': _python}[ecosystem](root, notes)
     _compose_notes(found['compose'], verification.get('services'), notes)
@@ -2007,7 +2080,11 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
     if outside:
         publication['outOfScopeModules'] = outside
     outside_note = len(notes)
-    contexts = [check] if check else _required_checks(found, ecosystem, notes)[0]
+    if check:
+        contexts, job = [check], None
+    else:
+        contexts, job = _required_checks(found, ecosystem, notes)
+    _anonymous_pull_note(job, containers, notes)
     manifest = {'version': VERSION, 'repository': repository, 'baseBranch': 'main', 'verification': verification,
                 'publication': publication,
                 'merge': dict({'rulesetID': RULESET_PLACEHOLDER,

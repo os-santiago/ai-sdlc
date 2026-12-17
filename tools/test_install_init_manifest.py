@@ -1020,7 +1020,9 @@ class CiParityTests(unittest.TestCase):
         # The Testcontainers tests skip themselves without Docker: a gap, not a command change (#1303).
         self.assertTrue(any('skip themselves without Docker (MySqlIntegrationTests, PostgresIntegrationTests)' in n
                             for n in notes))
-        self.assertFalse(any('WARNING' in n and 'Docker' in n for n in notes))
+        # The anonymous-pulls advice aside (#1376), no Docker plan changes the
+        # command.
+        self.assertFalse(any('WARNING' in n and 'Docker' in n and 'anonymously' not in n for n in notes))
         self.assertNotIn('-Dit.test', v['command'][2])
         self.assertNotIn('skipITs', v['command'][2])
         # A default-profile PostgreSQL datasource in application.yml does get one.
@@ -1464,6 +1466,100 @@ class DockerDependentTestTests(unittest.TestCase):
             sources, complete = init._test_sources(root, [init.MAX_TEST_BYTES])
             self.assertTrue(complete)
             self.assertFalse(any('linked' in path for path in sources), sources)
+
+
+class AnonymousDockerHubPullTests(unittest.TestCase):
+    """#1376: a review note when the required CI job likely pulls container
+    images from Docker Hub anonymously: a verified module's tests start
+    containers, and the job's workflow names no image-name override and runs
+    no registry login. The warning is advice only."""
+
+    TESTS = 'src/test/java/org/example/'
+    CI = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+          '    steps:\n      - run: ./mvnw -B verify\n')
+
+    def base(self, workflow=None):
+        files = {'pom.xml': pom('orders', ['org.junit.jupiter:junit-jupiter', 'org.testcontainers:postgresql']),
+                 'src/main/java/org/example/Orders.java': 'package org.example;\nclass Orders {}\n',
+                 self.TESTS + 'OrdersTest.java': 'package org.example;\nclass OrdersTest { @Test void a() {} }\n',
+                 self.TESTS + 'OrdersIT.java': CONTAINER_IT % 'OrdersIT'}
+        workflow = self.CI if workflow is None else workflow
+        if workflow:
+            files['.github/workflows/ci.yml'] = workflow
+        return files
+
+    def propose(self, files, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            return init.propose_manifest('example/orders', materialize(files, directory), **options)
+
+    def warning(self, notes):
+        return next((n for n in notes if 'Docker Hub' in n and n.startswith('WARNING')), '')
+
+    def test_container_tests_without_a_mirror_or_login_get_the_warning(self):
+        manifest, notes = self.propose(self.base())
+        warning = self.warning(notes)
+        self.assertIn('build (ci.yml)', warning)
+        self.assertIn('. (the Testcontainers dependencies org.testcontainers:postgresql; '
+                      'tests that start containers)', warning)
+        self.assertIn('TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX', warning)
+        self.assertIn('docker/login-action', warning)
+        self.assertIn('docker login', warning)
+        self.assertIn('docs/bring-your-own-repository.md#avoid-anonymous-docker-hub-pulls-in-required-ci', warning)
+        # Advice only: the manifest is still proposed.
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
+
+    def test_an_image_name_override_or_a_login_step_silences_the_warning(self):
+        steps = '    steps:\n      - run: ./mvnw -B verify\n'
+        variants = [
+            # An image-name override on the job.
+            'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+            '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n' + steps,
+            # A framework's per-service image variable on the job.
+            'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+            '    env:\n      QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/postgres:18\n' + steps,
+            # An override in the workflow's own environment.
+            'name: ci\non: [pull_request]\nenv:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+            'jobs:\n  build:\n    runs-on: ubuntu-latest\n' + steps,
+            # A registry login step in the job.
+            'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - uses: docker/login-action@v3\n        with:\n          username: u\n'
+            '          password: p\n      - run: ./mvnw -B verify\n',
+            'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: docker login -u "$U" -p "$P"\n      - run: ./mvnw -B verify\n',
+        ]
+        for workflow in variants:
+            _, notes = self.propose(self.base(workflow))
+            self.assertFalse(self.warning(notes), workflow)
+
+    def test_an_override_in_another_job_does_not_silence_the_required_one(self):
+        # Jobs run on separate runners: the required job's pulls stay
+        # anonymous whatever another job logs into or prefixes.
+        workflow = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+                    '    steps:\n      - run: ./mvnw -B verify\n'
+                    '  login:\n    runs-on: ubuntu-latest\n'
+                    '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+                    '    steps:\n      - run: docker login\n')
+        _, notes = self.propose(self.base(workflow))
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
+    def test_no_container_pulls_means_no_warning(self):
+        files = {'pom.xml': pom('orders', ['org.junit.jupiter:junit-jupiter']),
+                 'src/main/java/org/example/Orders.java': 'package org.example;\nclass Orders {}\n',
+                 self.TESTS + 'OrdersTest.java': 'package org.example;\nclass OrdersTest { @Test void a() {} }\n',
+                 '.github/workflows/ci.yml': self.CI}
+        _, notes = self.propose(files)
+        self.assertFalse(self.warning(notes))
+        # And without a pull request job there is no workflow to check.
+        _, notes = self.propose(self.base(workflow=''))
+        self.assertFalse(self.warning(notes))
+
+    def test_a_frameworks_container_services_count_as_pulls(self):
+        _, notes = GoldenProposalTests().propose('quarkus-super-heroes')
+        warning = self.warning(notes)
+        self.assertIn('build-test (simple-build-test.yml)', warning)
+        self.assertIn('rest-villains (Quarkus Dev Services)', warning)
+        self.assertIn('rest-heroes (Quarkus Dev Services)', warning)
+        self.assertIn('rest-fights (a MongoDB service; a Kafka service)', warning)
 
 
 class ReportCaseBoundTests(unittest.TestCase):
