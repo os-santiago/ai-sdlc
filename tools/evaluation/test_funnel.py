@@ -18,6 +18,16 @@ class SharedTable(unittest.TestCase):
             got = funnel.class_of(x['category'], x['station'], x['cause'], x['noChange'], x['generationStarted'])
             self.assertEqual(got, (x['class'], x['phase']), x)
 
+    def test_author_decisions_are_early_admission_refusals(self):
+        # Issue #1356: a decision awaiting the author is an early, unresolved
+        # admission-refused stop, from the console's flow and from a battery.
+        self.assertEqual(funnel.AUTHOR_DECISIONS, ('needs-clarification', 'requires-decomposition'))
+        for decision in funnel.AUTHOR_DECISIONS:
+            for started in (True, False):
+                self.assertEqual(funnel.class_of('admission-refused', 'admission', decision, '', started), ('admission-refused', 'early'))
+            self.assertEqual(funnel.battery_class('admission', decision), ('admission-refused', 'early'))
+        self.assertNotIn('admission-refused', funnel.RESOLVED)
+
     def test_table_is_closed(self):
         self.assertEqual(len(set(funnel.CLASS_NAMES)), len(funnel.CLASS_NAMES))
         self.assertEqual(funnel.CLASS_NAMES[-1], 'other')
@@ -137,6 +147,20 @@ class ReportRows(unittest.TestCase):
         fresh = dict(held, decidedAt='2026-12-02T01:00:00Z')
         self.assertEqual(eval_report.funnel_row('in-progress', 'battery', battery, fresh)['state'], 'held')
         self.assertEqual(funnel.class_of('admission-refused', 'intake', 'repository-not-ready'), ('repository-not-ready', 'early'))
+
+    def test_an_admission_awaiting_the_author_is_a_decided_early_stop(self):
+        # Issue #1356, the hb6dw quarkus-super-heroes#93 shape: the console
+        # reads the needs-clarification decision as a failed admission-refused
+        # flow, so the report counts it as a decided, unresolved early stop.
+        flow = {'outcome': 'failed', 'category': 'admission-refused', 'station': 'admission', 'cause': 'needs-clarification',
+                'decidedAt': '2026-12-16T09:00:30Z', 'funnel': {'class': 'admission-refused', 'phase': 'early', 'costMs': 30000}}
+        observed, _, verdict = eval_report.observe(None, flow, None)
+        self.assertEqual((observed, verdict), ('stopped', 'console'))
+        row = eval_report.funnel_row(observed, verdict, None, flow)
+        self.assertEqual(row, {'state': 'stopped', 'class': 'admission-refused', 'phase': 'early', 'costMs': 30000, 'source': 'console'})
+        f = funnel.summarize([row, {'state': 'delivered'}])
+        self.assertEqual((f['decided'], f['stopped'], f['earlyStops'], f['lateStops'], f['inProgress'], f['rate'], f['decidedRate']),
+                         (2, 1, 1, 0, 0, 0.5, 0.5))
 
     def test_a_stopped_row_is_always_a_stop(self):
         # A console document without funnel views (an older console): the

@@ -402,6 +402,13 @@ func stopKind(kind string) bool {
 	return kind == flowevent.KindFailed || kind == flowevent.KindStoppedSafely
 }
 
+// awaitingAuthor reports an admission decision that waits for the issue's
+// author to edit it (FunnelAuthorDecisions, issue #1356): recorded blocked,
+// it ends a flow as a refusal (see classify), not as a block.
+func awaitingAuthor(e flowevent.Event) bool {
+	return e.Stage == "admission" && e.Step == "decision" && e.Kind == flowevent.KindBlocked && contains(FunnelAuthorDecisions, e.Diagnostic)
+}
+
 // start reports an event that starts or resumes work of a flow: a queued,
 // claimed or retried stage, an accepted admission, a planned work item, a
 // forwarded repair, or an external review round or child.
@@ -480,7 +487,9 @@ func andon(e flowevent.Event) bool {
 	}
 	switch e.Kind {
 	case flowevent.KindQuarantined, flowevent.KindBlocked:
-		return true
+		// A decision awaiting the author is a refusal the author was told
+		// about (admission feedback), not an incident (issue #1356).
+		return !awaitingAuthor(e)
 	case flowevent.KindStoppedSafely:
 		return strings.Contains(d, "uncertain") || (e.Stage == "execution" && andonCaptureStops[d])
 	case flowevent.KindWaiting:
@@ -692,7 +701,11 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		case e.Stage == "merge" && e.Step == "verdict" && e.Kind == flowevent.KindCompleted:
 			delivered, stop, trigger = e, nil, nil
 			delete(open, e.WorkItem)
-		case stopKind(e.Kind):
+		case stopKind(e.Kind) || (awaitingAuthor(*e) && delivered == nil && !interrupts(e.WorkItem)):
+			// A decision awaiting the author ends the flow like a refusal
+			// (issue #1356), unless work still runs (it then blocks the
+			// flow, below) or the flow was delivered (a merged issue's later
+			// revision, as before).
 			if delivered != nil && e.Stage == "admission" {
 				// A refused revision after a delivery (labels excepted
 				// above): the issue was reopened and its new work refused.
@@ -767,7 +780,9 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		switch {
 		case !terminalSteps[stop.Step]:
 			f.Category, f.Cause = CategoryUnclassified, CauseUnknown
-		case stop.Kind == flowevent.KindFailed:
+		case stop.Kind == flowevent.KindFailed || awaitingAuthor(*stop):
+			// A decision awaiting the author is an admission refusal
+			// (admission-refused, cause the decision; issue #1356).
 			f.Category = f.Station + "-refused"
 		default:
 			f.Category = f.Station + "-stopped"
@@ -1887,8 +1902,10 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 			if completes(e, s.Station, child) {
 				s.Completed++
 			}
-			if stopKind(e.Kind) {
-				if e.Kind == flowevent.KindFailed {
+			if stopKind(e.Kind) || awaitingAuthor(e) {
+				// A decision awaiting the author is an admission refusal
+				// (issue #1356).
+				if e.Kind == flowevent.KindFailed || awaitingAuthor(e) {
 					s.Refused++
 				} else {
 					s.Stopped++

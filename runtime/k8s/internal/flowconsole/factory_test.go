@@ -310,8 +310,11 @@ func TestFactoryClassifiesEveryCategory(t *testing.T) {
 			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", F, "rejected", "decision", "rejected", "risk", "critical")
 		}, OutcomeFailed, "admission-refused", "rejected", "admission", "", nil, false},
 		{"admission needs a person", func(b *fb) {
-			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-human", "decision", "needs-human")
 		}, OutcomeInProgress, CategoryInProgress, "", "admission", "blocked", nil, false},
+		{"admission awaits the author", func(b *fb) {
+			b.add(0, 0, "intake", "observed", C, "").add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+		}, OutcomeFailed, "admission-refused", "needs-clarification", "admission", "", nil, false},
 		{"execution stopped", func(b *fb) {
 			b.admitted().stage(1, "execution", S, "worker-exit-22", "reason", "uncertain", "exitCode", "22")
 		}, OutcomeFailed, "generation-stopped", "worker-exit-22", "generation", "", nil, false},
@@ -1093,7 +1096,7 @@ func TestFactoryBlocksBelongToTheirWorkItem(t *testing.T) {
 // A person needed at admission blocks the flow until work moves again.
 func TestFactoryLaneBlockEndsWithLaterWork(t *testing.T) {
 	b := newFB(t, 54).add(0, 0, "intake", "observed", flowevent.KindCompleted, "").
-		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification")
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-human", "decision", "needs-human")
 	if f := classifyOne(t, b); f.State != "blocked" || f.Station != "admission" {
 		t.Fatalf("%+v", f)
 	}
