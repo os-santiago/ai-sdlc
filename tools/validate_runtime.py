@@ -116,6 +116,33 @@ REQUIRED_TESTS = {
     ('internal/store', 'TestModelReservationConcurrentIdempotenceAndSingleClaim'),
 }
 
+# The disposable PostgreSQL lives on tmpfs and is deleted after the run, so
+# durability and crash recovery never matter (issue #1425). Size the tmpfs for
+# the peak live test-database footprint plus bounded WAL, and keep WAL volume
+# low: no full-page images, compressed records, minimal logging and no WAL
+# senders. max_wal_size is a soft limit, so it stays far below the
+# tmpfs instead of PostgreSQL's 1 GB default.
+DATABASE_TMPFS_MB = 2048
+DATABASE_WAL_MAX_MB = 128
+DATABASE_WAL_MIN_MB = 32
+DATABASE_CHECKPOINT_SECONDS = 30
+DATABASE_SETTINGS = (
+    ('listen_addresses', '127.0.0.1'),
+    ('max_wal_size', '%dMB' % DATABASE_WAL_MAX_MB),
+    ('min_wal_size', '%dMB' % DATABASE_WAL_MIN_MB),
+    ('checkpoint_timeout', '%ds' % DATABASE_CHECKPOINT_SECONDS),
+    ('fsync', 'off'),
+    ('synchronous_commit', 'off'),
+    ('full_page_writes', 'off'),
+    ('wal_compression', 'on'),
+    ('wal_level', 'minimal'),
+    ('max_wal_senders', '0'),
+)
+
+
+def database_server_args():
+    return [item for name, value in DATABASE_SETTINGS for item in ('-c', name + '=' + value)]
+
 
 class ValidationError(Exception):
     pass
@@ -203,7 +230,8 @@ class Run:
                 'oomKilled': bool(state.get('OOMKilled')),
                 'noSpaceReported': 'no space left on device' in diagnostic,
                 'outOfMemoryReported': 'out of memory' in diagnostic,
-                'walMaxMB': 128, 'walMinMB': 32, 'checkpointSeconds': 30,
+                'tmpfsMB': DATABASE_TMPFS_MB, 'walMaxMB': DATABASE_WAL_MAX_MB,
+                'walMinMB': DATABASE_WAL_MIN_MB, 'checkpointSeconds': DATABASE_CHECKPOINT_SECONDS,
             }
         except (subprocess.SubprocessError, OSError, ValueError, KeyError, IndexError):
             self.report['databaseDiagnostics'] = {'unavailable': True}
@@ -271,10 +299,8 @@ class Run:
             db, runner = self.names
             shared = ['--platform', self.lock['platform'], '--label', OWNER_LABEL + '=' + self.identity]
             self.stage('database-start', ['run', '-d', '--name', db, *shared, *fixture_env,
-                                         '--tmpfs', '/var/lib/postgresql/data:rw,size=512m',
-                                         self.lock['postgres'], 'postgres', '-c', 'listen_addresses=127.0.0.1',
-                                         '-c', 'max_wal_size=128MB', '-c', 'min_wal_size=32MB',
-                                         '-c', 'checkpoint_timeout=30s'], 180)
+                                         '--tmpfs', '/var/lib/postgresql/data:rw,size=%dm' % DATABASE_TMPFS_MB,
+                                         self.lock['postgres'], 'postgres', *database_server_args()], 180)
             inspected = self.call(['container', 'inspect', db])
             database = json.loads(inspected.stdout)[0]
             mounts = database['Mounts']
@@ -285,7 +311,7 @@ class Run:
             actual_fs = self.call(['exec', db, 'stat', '-f', '-c', '%T', '/var/lib/postgresql/data'])
             if actual_fs.stdout.strip() != 'tmpfs':
                 raise ValidationError('Database files are not on the expected memory filesystem')
-            self.report['databaseStorage'] = 'tmpfs-512MiB'
+            self.report['databaseStorage'] = 'tmpfs-%dMiB' % DATABASE_TMPFS_MB
             readiness_record = {'name': 'database-ready', 'status': 'failed', 'log': 'database-ready.log'}
             self.report['stages'].append(readiness_record)
             readiness_started = time.monotonic()

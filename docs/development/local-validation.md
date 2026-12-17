@@ -22,7 +22,10 @@ validation orchestration, not a hermetic build or signed supply-chain provenance
 A unique run owns two labeled containers. PostgreSQL listens only on loopback in
 its container network namespace; the Go runner joins that namespace. No host
 port is published and no existing database is used. Database files live in a
-512 MiB tmpfs mount; no anonymous data volume remains after removal. Readiness
+2 GiB tmpfs mount; no anonymous data volume remains after removal. Because the
+instance is discarded after the run, it disables durability (`fsync`,
+`synchronous_commit`, `full_page_writes`) and keeps WAL compressed, minimally
+logged and bounded at 128 MB, far below the tmpfs capacity. Readiness
 requires a real SQL query over TCP, after the image's initialization server exits. The entire checkout is
 mounted read-only at its original absolute path, including portable contract
 fixtures. Git worktrees also mount their common Git metadata read-only, so commit
