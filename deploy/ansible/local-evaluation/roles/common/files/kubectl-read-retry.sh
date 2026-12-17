@@ -122,8 +122,9 @@ unsent="dial tcp|$refused"
 # The lines of apply's multi-line "error when retrieving current
 # configuration of:" message that carry no error of their own; its last line,
 # "from server for: ...", holds the error (k8s.io/kubectl/pkg/cmd/apply/apply.go,
-# resource.Info.String in k8s.io/cli-runtime/pkg/resource/visitor.go).
-frame='^(error when retrieving current configuration of:|Resource: "[^"]*", GroupVersionKind: "[^"]*"|Name: "[^"]*", Namespace: "[^"]*")$'
+# resource.Info.String in k8s.io/cli-runtime/pkg/resource/visitor.go). As
+# kubectl's only error it starts with "error: " (helpers.go checkErr).
+frame='^((error: )?error when retrieving current configuration of:|Resource: "[^"]*", GroupVersionKind: "[^"]*"|Name: "[^"]*", Namespace: "[^"]*")$'
 # Some patterns (service unavailable, too many requests) can also describe a
 # lasting fault, such as a broken aggregated API; those fail after the budget.
 transient="server misbehaving|no such host|temporary failure in name resolution|connection refused|$refused|connection reset|i/o timeout|tls handshake timeout|the server is currently unable to handle the request|etcdserver: request timed out|http2: client connection lost|context deadline exceeded|unexpected eof|net/http: request canceled|no route to host|network is unreachable|unable to connect to the server: eof|etcdserver: leader changed|too many requests|service unavailable|the server was unable to return a response in the time allotted"

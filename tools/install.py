@@ -98,13 +98,14 @@ READ_RETRY_SECONDS = 90
 # changed (#1245), and every error line is a client-side connection error
 # (#1405): kubectl could not open a TCP connection (a host resolver blip:
 # "dial tcp: lookup ...", or a refusal: "dial tcp ...: connection refused",
-# or REFUSED, kubectl's rewrite of an unwrapped refusal). One unsent marker is
+# or _REFUSED_LINE, kubectl's rewrite of an unwrapped refusal). One unsent marker is
 # not enough: a multi-document apply or create that stored object 1 but lost
 # its response ("read: connection reset by peer") and then could not dial
 # for object 2 prints both errors, one per line
 # (k8s.io/kubectl/pkg/cmd/util/helpers.go, MultipleErrors). _UNSENT_FRAME
 # matches the lines of apply's multi-line "error when retrieving current
-# configuration of:" message that carry no error of their own; any other
+# configuration of:" message that carry no error of their own (prefixed with
+# "error: " when it is kubectl's only error, helpers.go checkErr); any other
 # unrecognised line (a warning, a log line) means the change runs once. A
 # server's own error ("Error from server ...", which can quote a webhook's
 # dial error) is never retried. Only these verbs, without an output format
@@ -123,13 +124,19 @@ READ_RETRY_SECONDS = 90
 # HTTP/1.1 transport is not a residual case: it re-sends a request that
 # failed on a reused keep-alive connection only when nothing was written, or
 # when the request is replayable, which a write is not (GET, HEAD, OPTIONS,
-# TRACE, or an Idempotency-Key header that client-go never sets; net/http
+# TRACE, or an Idempotency-Key or X-Idempotency-Key header, which client-go
+# never sets; net/http
 # transport.go shouldRetryRequest and request.go isReplayable, Go 1.25).
-_UNSENT = ('dial tcp', REFUSED)
+# Lines are split on "\n" alone and blank means ASCII whitespace only, as in
+# grep (kubectl-read-retry.sh applies the same rule); the refused pattern is
+# the wrapper's too: [^ ]+ keeps the match inside kubectl's one message.
+_DIAL_TCP = 'dial tcp'
+_REFUSED_LINE = re.compile(r'the connection to the server [^ ]+ was refused - did you specify')
+_BLANK_LINE = re.compile(r'[ \t\r\f\v]*')
 # The frame lines of "error when retrieving current configuration of:\n" +
 # resource.Info.String() + "\nfrom server for: ..."
 # (k8s.io/kubectl/pkg/cmd/apply/apply.go, k8s.io/cli-runtime/pkg/resource/visitor.go).
-_UNSENT_FRAME = re.compile(r'error when retrieving current configuration of:|resource: "[^"]*", groupversionkind: "[^"]*"|'
+_UNSENT_FRAME = re.compile(r'(error: )?error when retrieving current configuration of:|resource: "[^"]*", groupversionkind: "[^"]*"|'
                            r'name: "[^"]*", namespace: "[^"]*"', re.I)
 _SERVER_ANSWERED = 'error from server'
 _KUBECTL_UNSENT_RETRY = {'apply', 'create', 'patch', 'delete', 'label', 'annotate', 'replace', 'scale', 'set', 'taint'}
@@ -202,7 +209,7 @@ def read_command(args):
 
 def unsent_retry_command(args):
     """Whether args is a kubectl command that may change state and may be
-    retried when its request was not sent (see _UNSENT): not a read (reads
+    retried when its request was not sent (see unsent): not a read (reads
     have their own retry), not a streaming or interactive verb, not a wait."""
     if not args or not re.fullmatch(r'kubectl(-[0-9][0-9.]*)?|oc', os.path.basename(args[0])):
         return False
@@ -223,13 +230,14 @@ def unsent(result):
     every non-blank stderr line an unsent connection error or a frame line
     of one, at least one of them an error."""
     stderr = result.stderr.lower() if isinstance(result.stderr, str) else ''
-    if not isinstance(result.stdout, str) or result.stdout.strip() or _SERVER_ANSWERED in stderr:
+    # Any stdout, even whitespace, may report a changed object.
+    if not isinstance(result.stdout, str) or result.stdout or _SERVER_ANSWERED in stderr:
         return False
     errors = 0
-    for line in stderr.splitlines():
-        if any(marker in line for marker in _UNSENT):
+    for line in stderr.split('\n'):
+        if _DIAL_TCP in line or _REFUSED_LINE.search(line):
             errors += 1
-        elif line.strip() and not _UNSENT_FRAME.fullmatch(line):
+        elif not _BLANK_LINE.fullmatch(line) and not _UNSENT_FRAME.fullmatch(line):
             return False
     return errors > 0
 

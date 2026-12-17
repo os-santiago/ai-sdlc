@@ -50,6 +50,14 @@ def current_configuration(name):
 
 
 APPLY_ALL_UNSENT = current_configuration('a') + current_configuration('b')
+# Client-side apply of one object whose lookup was refused at dial: as the only
+# error, which is not a *url.Error, checkErr prefixes "error: "
+# (k8s.io/kubectl/pkg/cmd/util/helpers.go:210-217, v0.35.0). Real kubectl
+# 1.35.8 output for a cluster-scoped object, with the address replaced.
+APPLY_ONE_UNSENT = ('error: error when retrieving current configuration of:\n'
+                    'Resource: "/v1, Resource=namespaces", GroupVersionKind: "/v1, Kind=Namespace"\n'
+                    'Name: "a", Namespace: ""\n'
+                    'from server for: "ns.yaml": Get "https://api.example:6443/api/v1/namespaces/a": ' + DIAL_REFUSED + '\n')
 APPLY_MIXED = ('error when creating "STDIN": Post "' + CONFIGMAPS
                + '?fieldManager=kubectl-client-side-apply&fieldValidation=Strict": ' + RESET + '\n'
                + current_configuration('b'))
@@ -174,7 +182,8 @@ class RunRetryTests(unittest.TestCase):
         # Every object refused at dial: nothing was sent, so it is sent again.
         for args, err in ((KUBECTL + ['apply', '--server-side', '-f', '-'], SSA_ALL_UNSENT),
                           (KUBECTL + ['apply', '-f', '-'], APPLY_ALL_UNSENT),
-                          (KUBECTL + ['apply', '-f', '-'], '\n' + current_configuration('a') + '\n')):
+                          (KUBECTL + ['apply', '-f', '-'], APPLY_ONE_UNSENT),
+                          (KUBECTL + ['apply', '-f', '-'], '\n' + APPLY_ONE_UNSENT + '\n')):
             with self.subTest(err=err):
                 self.assertTrue(install.unsent(result(1, err=err)))
                 value, sub, sleeps, log = self.run_with([result(1, err=err), result(0, 'x created\n')], args,
@@ -186,6 +195,21 @@ class RunRetryTests(unittest.TestCase):
         invalid = ('The ConfigMap "notes" is invalid: data.text: Invalid value: "the connection to the server '
                    'and the backup was refused - did you specify a port": must be short\n')
         self.assertFalse(install.unsent(result(1, err=invalid)))
+        # A frame line must be the whole line: frame-like text inside another
+        # line (a warning) is an unrecognised line.
+        for err in ('Warning: annotation note: Name: "a", Namespace: "b"\n' + DNS,
+                    'Warning: quoted error when retrieving current configuration of:\n' + DNS,
+                    'Warning: Resource: "/v1, Resource=configmaps", GroupVersionKind: "/v1, Kind=ConfigMap"\n' + DNS):
+            with self.subTest(err=err):
+                self.assertFalse(install.unsent(result(1, err=err)))
+        # The refused pattern is the wrapper's: kubectl's whole message, not
+        # its tail; a CR-terminated frame line, as grep sees it, is not a frame
+        # line; stdout holding only whitespace still counts as output.
+        for out, err in (('', 'x was refused - did you specify the right host or port\n'),
+                         ('', APPLY_ONE_UNSENT.replace('Name: "a", Namespace: ""\n', 'Name: "a", Namespace: ""\r\n')),
+                         ('\n', DNS), (' ', REFUSED)):
+            with self.subTest(out=out, err=err):
+                self.assertFalse(install.unsent(result(1, out=out, err=err)))
         # Frame lines alone, or blank stderr, prove nothing.
         for err in ('', '\n', 'error when retrieving current configuration of:\nName: "a", Namespace: "ns"\n'):
             with self.subTest(err=err):

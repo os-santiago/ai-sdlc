@@ -37,6 +37,16 @@ def current_configuration(name):
             'from server for: "STDIN": Get "' + CONFIGMAPS + '/' + name + '": ' + DIAL_REFUSED)
 
 
+# One client-side apply object whose lookup was refused at dial: as the only
+# error, which is not a *url.Error, checkErr prefixes "error: "
+# (k8s.io/kubectl/pkg/cmd/util/helpers.go:210-217, v0.35.0). Real kubectl
+# 1.35.8 output for a cluster-scoped object, with the address replaced.
+APPLY_ONE_UNSENT = ('error: error when retrieving current configuration of:\n'
+                    'Resource: "/v1, Resource=namespaces", GroupVersionKind: "/v1, Kind=Namespace"\n'
+                    'Name: "a", Namespace: ""\n'
+                    'from server for: "ns.yaml": Get "https://api.example:6443/api/v1/namespaces/a": ' + DIAL_REFUSED)
+
+
 class KubectlReadRetryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -155,7 +165,12 @@ class KubectlReadRetryTests(unittest.TestCase):
         for args, err in ((['apply', '--server-side', '-f', '-'], 'Unable to connect to the server: ' + RESET + '\n' + REFUSED),
                           (['create', '-f', '-'], create + RESET + '\n' + create + DIAL_REFUSED),
                           (['apply', '-f', '-'], create + RESET + '\n' + current_configuration('b')),
-                          (['apply', '-f', '-'], 'Warning: resource is deprecated\n' + REFUSED)):
+                          (['apply', '-f', '-'], 'Warning: resource is deprecated\n' + REFUSED),
+                          # Frame-like text inside another line is not a frame line.
+                          (['apply', '-f', '-'], 'Warning: annotation note: Name: "a", Namespace: "b"\n' + REFUSED),
+                          (['apply', '-f', '-'], 'Warning: quoted error when retrieving current configuration of:\n' + REFUSED),
+                          (['apply', '-f', '-'], 'Warning: Resource: "/v1, Resource=configmaps", GroupVersionKind: '
+                                                 '"/v1, Kind=ConfigMap"\n' + REFUSED)):
             with self.subTest(err=err):
                 (self.tmp / 'count').unlink(missing_ok=True)
                 result, calls = self.run_wrapper(args, 'm', FAILS='9', ERR=err)
@@ -165,6 +180,7 @@ class KubectlReadRetryTests(unittest.TestCase):
         # Every object refused at dial: nothing was sent, so it is sent again.
         for args, err in ((['apply', '--server-side', '-f', '-'], REFUSED + '\n' + REFUSED),
                           (['apply', '-f', '-'], current_configuration('a') + '\n' + current_configuration('b')),
+                          (['apply', '-f', '-'], APPLY_ONE_UNSENT),
                           (['create', '-f', '-'], create + DIAL_REFUSED + '\n\n' + create + DIAL_REFUSED)):
             with self.subTest(err=err):
                 (self.tmp / 'count').unlink(missing_ok=True)
