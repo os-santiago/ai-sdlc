@@ -1030,6 +1030,13 @@ TEMPLATES_INSTALLER_SET = 'pipelinestemplate'
 TEMPLATES_REFUSAL_MARKERS = ('enable-api-fields', 'denied the request')
 
 
+def sanitized_line(text, limit=300):
+    """A kubectl message for an error: printable characters only, whitespace
+    collapsed, at most limit characters."""
+    text = ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in str(text or '')).split())
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
 def openshift_addon_params(current=None):
     """spec.addon.params for the reviewed patch, read-modify-write: the
     TektonConfig's current list (a JSON merge patch replaces a list
@@ -1109,10 +1116,14 @@ def configure_openshift_pipelines(run, kubectl, lock=None, config=None, attempts
     result = run(kubectl + ['patch', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--type', 'merge', '-p',
                             json.dumps(body, sort_keys=True, separators=(',', ':'))], capture_output=True, check=False)
     if result.returncode != 0:
-        error = (getattr(result, 'stderr', '') or '').strip().splitlines()
-        raise ValueError('Cannot patch TektonConfig "' + TEKTON_CONFIG_NAME + '" (kubectl exit %d): %s; a concurrent change '
-                         'is refused (409 Conflict), rerun to patch the current object'
-                         % (result.returncode, error[-1][:300] if error else 'no detail'))
+        error = (getattr(result, 'stderr', '') or '').strip()
+        lines = error.splitlines()
+        reason = sanitized_line(lines[-1] if lines else 'no detail')
+        if 'Conflict' in error or 'the object has been modified' in error:
+            raise ValueError('TektonConfig "' + TEKTON_CONFIG_NAME + '" changed after it was read (409 Conflict: '
+                             + reason + '); nothing was patched, rerun to patch the current object')
+        raise ValueError('Cannot patch TektonConfig "' + TEKTON_CONFIG_NAME + '" (kubectl exit %d): %s'
+                         % (result.returncode, reason))
     for attempt in range(attempts):
         sleep(4)
         gaps = openshift_pipelines_gaps(run, kubectl, lock, config)

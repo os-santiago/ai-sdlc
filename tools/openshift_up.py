@@ -136,11 +136,6 @@ INSTALL_PLAN = 'installplans.operators.coreos.com'
 # the first InstallPlan of a Subscription it created (initial_install_plan).
 INSTALL_PLAN_APPROVALS = ('Manual', 'Automatic')
 DEFAULT_INSTALL_PLAN_APPROVAL = 'Automatic'
-# The kube-apiserver's messages (evanphx/json-patch v4) when a JSON patch
-# test operation fails because the InstallPlan changed under the approval:
-# "testing value /spec/approved failed: test failed", and "test operation
-# does not apply: is missing path" when the tested field is gone.
-APPROVAL_CHANGED_MARKERS = ('testing value', 'test failed', 'test operation does not apply')
 SUBSCRIPTION_OPTIONS = ('installPlanApproval', 'startingCSV')
 TEKTON_ADDON = 'tektonaddons.operator.tekton.dev'
 TEKTON_INSTALLER_SET = 'tektoninstallersets.operator.tekton.dev'
@@ -2574,8 +2569,11 @@ def initial_install_plan(cluster, current, cluster_uid, cluster_name, package, s
     plan's CSV list and approved false first. An InstallPlan of an upgrade
     (an installed CSV exists) is never approved: it waits for an operator.
     Before OLM resolves currentCSV, or when the plan changed under the
-    approval (the test failed: OLM regenerated it), nothing is approved and
-    the caller's wait reads again (bounded by timeouts.operatorSeconds).
+    approval, nothing is approved and the caller's wait reads again
+    (bounded by timeouts.operatorSeconds). The kube-apiserver reports a
+    failed test operation only as a generic 422 ("the server rejected our
+    request due to an error in our request"), so a refused patch is judged
+    by re-reading the plan (plan_changed), never by its message.
     switched: this run changed the owned Subscription from Manual to
     Automatic (converge_approval); OLM does not approve the Manual first
     plan generated before, so up approves it with the same guards.
@@ -2606,13 +2604,23 @@ def initial_install_plan(cluster, current, cluster_uid, cluster_name, package, s
                                             '-p', json.dumps(operations, sort_keys=True)], capture_output=True, check=False)
     if result.returncode != 0:
         error = (result.stderr or '').strip().splitlines()
-        if any(marker in line for line in error for marker in APPROVAL_CHANGED_MARKERS):
+        if plan_changed(cluster, plan, expected):
             return None
         raise ValueError('Cannot approve InstallPlan ' + where + ' (kubectl exit %d): %s'
                          % (result.returncode, sanitized(error[-1]) if error else 'no detail'))
     print('Approved InstallPlan ' + where + ' of Subscription ' + subscription + ' (' + _names([expected]) + '); later '
           'upgrades wait for an operator to approve them', file=sys.stderr, flush=True)
     return {'name': plan['name'], 'namespace': plan['namespace'], 'csv': expected, 'action': 'approved'}
+
+
+def plan_changed(cluster, plan, expected):
+    """After a refused approval patch: whether the InstallPlan is gone, or
+    its approved value or CSV list is no longer what the patch tested
+    (approved false, exactly [expected])."""
+    fresh = cluster.get(INSTALL_PLAN, plan['name'], plan['namespace'])
+    spec = (fresh or {}).get('spec') or {}
+    return (fresh is None or spec.get('approved') is not False
+            or list(spec.get('clusterServiceVersionNames') or []) != [expected])
 
 
 def upgrade_pending(cluster, current):
@@ -2693,14 +2701,28 @@ def wait_csv(cluster, subscription, seconds, owner=None, report=None):
                 approval = initial_install_plan(cluster, current, *owner, switched=switched)
                 if approval is not None:
                     report['installPlan'] = approval
-            if current and (current.get('spec') or {}).get('installPlanApproval') == 'Manual' and 'installPlan' not in report:
+            if current and 'installPlan' not in report:
                 plan = pending_install_plan(cluster, current)
                 if plan is not None:
+                    manual = (current.get('spec') or {}).get('installPlanApproval') == 'Manual'
+                    if owner is None:
+                        hint = ('; up did not create this Subscription, so an administrator approves it ('
+                                + approve_command(plan['namespace'], plan['name']) + ')')
+                    elif manual:
+                        hint = ''
+                    else:
+                        # Automatic, but the plan was generated as Manual:
+                        # another Manual Subscription of the namespace, or an
+                        # interrupted switch from Manual (L-C).
+                        hint = ('; the Subscription is Automatic but this plan was generated as Manual (another '
+                                'Subscription of namespace ' + sanitized(plan['namespace'], 253) + ' is Manual, or an '
+                                'earlier switch from Manual was interrupted). up approves it only in the run that '
+                                'switches this Subscription from Manual; review it and approve it ('
+                                + approve_command(plan['namespace'], plan['name']) + '), or rerun up with '
+                                'installPlanApproval Manual so up approves exactly the expected CSV')
                     return False, ('subscription state ' + sanitized(status.get('state') or 'unknown', 64) + ': InstallPlan '
                                    + sanitized(plan['namespace'], 253) + '/' + sanitized(plan['name'], 253) + ' ('
-                                   + _names(plan['csvs']) + ') awaits approval'
-                                   + ('' if owner is not None else '; up did not create this Subscription, so an '
-                                      'administrator approves it (' + approve_command(plan['namespace'], plan['name']) + ')'))
+                                   + _names(plan['csvs']) + ') awaits approval' + hint)
             return False, 'subscription state ' + sanitized(status.get('state') or 'unknown', 64)
         phase = ((cluster.get(CSV, csv, namespace) or {}).get('status') or {}).get('phase') or 'unknown'
         if phase == 'Failed':
@@ -2716,6 +2738,19 @@ def wait_csv(cluster, subscription, seconds, owner=None, report=None):
         return phase == 'Succeeded', 'ClusterServiceVersion ' + sanitized(csv, 253) + ' phase ' + sanitized(phase, 32)
 
     return cluster.wait('the ' + name + ' operator', seconds, check)
+
+
+def refuse_failed_preinstalled_csv(cluster, config, cluster_uid):
+    """Read-only, before any change: with no Subscription of the sandboxed
+    containers package, a CSV of it whose only phase is Failed is refused
+    (ensure_sandbox would refuse it after the Pipelines step)."""
+    if package_subscriptions(cluster, OSC_PACKAGE):
+        return
+    phases = sorted(((c.get('status') or {}).get('phase') or 'unknown', _meta(c).get('name', ''))
+                    for c in package_csvs(cluster, OSC_PACKAGE, OSC_NAMESPACE))
+    if phases and all(phase == 'Failed' for phase, _ in phases):
+        raise ValueError('The preinstalled ClusterServiceVersion ' + OSC_NAMESPACE + '/' + sanitized(phases[0][1], 253)
+                         + ' failed to install; fix the operator, then rerun up. Nothing was changed')
 
 
 def wait_preinstalled_csv(cluster, package, namespace, seconds):
@@ -3603,6 +3638,10 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     # Planned (and refused) before any Subscription, so a refusal changes nothing.
     kata_plan = (plan_kata(cluster, config, cluster_uid)
                  if config.get('operators', {}).get('sandbox', {}).get('mode') == 'kata' else None)
+    if kata_plan is not None:
+        # A failed preinstalled sandboxed containers CSV is refused here,
+        # before the Pipelines Subscription or any other change.
+        refuse_failed_preinstalled_csv(cluster, config, cluster_uid)
     identity_plan = plan_installer_identity(cluster, config, cluster_uid) if service_account_mode(config) else None
     # The console route's cookie Secret and Group (#1351): refused here,
     # within seconds, rather than after the installer's Helm wait.

@@ -977,7 +977,9 @@ class FakeCluster:
             patch = json.loads(argv[argv.index('-p') + 1])
             self.patches.append(patch)
             if (patch.get('metadata') or {}).get('resourceVersion', '7') != '7':
-                return completed('', 1)
+                return SimpleNamespace(stdout='', returncode=1, stderr=(
+                    'Error from server (Conflict): Operation cannot be fulfilled on tektonconfigs.operator.tekton.dev '
+                    '"config": the object has been modified; please apply your changes to the latest version and try again'))
             if self.reconcile:
                 for name, value in patch['spec']['pipeline']['options']['configMaps'].items():
                     self.data[name].update(value['data'])
@@ -1102,11 +1104,35 @@ class OpenShiftConfigurationTests(unittest.TestCase):
                 return completed(json.dumps(item))
             return result
 
-        with self.assertRaisesRegex(ValueError, r'Cannot patch TektonConfig "config" \(kubectl exit 1\).*409 Conflict'):
+        with self.assertRaisesRegex(ValueError, r'changed after it was read \(409 Conflict: .*the object has been modified.*rerun'):
             tekton.configure_openshift_pipelines(stale, ['kubectl'], sleep=Mock())
         self.assertEqual(cluster.patches[0]['metadata'], {'resourceVersion': '6'})
         self.assertEqual(cluster.addon, PARAMS_1_17, 'the refused patch changed nothing')
         self.assertNotIn('resourceVersion', tekton.tekton_config_command(addon=PARAMS_1_17))
+
+    def test_a_refused_tekton_config_patch_names_a_conflict_only_for_a_conflict(self):
+        cases = (('Error from server (Conflict): Operation cannot be fulfilled on tektonconfigs.operator.tekton.dev '
+                  '"config": the object has been modified; please apply your changes to the latest version\x1b[31m',
+                  r'changed after it was read \(409 Conflict: Error from server \(Conflict\).*rerun'),
+                 ('Error from server (Forbidden): tektonconfigs.operator.tekton.dev "config" is forbidden\x07',
+                  r'Cannot patch TektonConfig "config" \(kubectl exit 1\): Error from server \(Forbidden\)'))
+        for stderr, expected in cases:
+            cluster = FakeCluster(addon=PARAMS_1_17, blocked=True)
+
+            def run(command, **kwargs):
+                if command[1] == 'patch':
+                    return SimpleNamespace(stdout='', returncode=1, stderr=stderr)
+                return cluster(command, **kwargs)
+
+            with self.subTest(stderr=stderr[:30]), self.assertRaises(ValueError) as raised:
+                tekton.configure_openshift_pipelines(run, ['kubectl'], sleep=Mock())
+            message = str(raised.exception)
+            self.assertRegex(message, expected)
+            self.assertNotIn('\x1b', message)
+            self.assertNotIn('\x07', message)
+            if 'Forbidden' in stderr:
+                self.assertNotIn('409', message)
+                self.assertNotIn('rerun', message)
 
     def test_configure_closes_a_blocking_addon_with_the_current_list_once(self):
         cluster = FakeCluster(addon=PARAMS_1_17, blocked=True)

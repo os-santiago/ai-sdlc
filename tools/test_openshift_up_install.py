@@ -107,12 +107,16 @@ def completed(stdout='', returncode=0, stderr=''):
     return SimpleNamespace(stdout=stdout, returncode=returncode, stderr=stderr)
 
 
-def test_op_failed(path, missing=False):
-    """What kubectl prints when the kube-apiserver (evanphx/json-patch v4)
-    refuses a JSON patch whose test operation fails."""
-    if missing:
-        return completed('', 1, 'The request is invalid: test operation does not apply: is missing path: ' + path)
-    return completed('', 1, 'The request is invalid: testing value %s failed: test failed' % path)
+# What kubectl prints when the kube-apiserver refuses a JSON patch whose
+# test operation fails: its patch handler wraps the json-patch error in a
+# generic 422 without the json-patch text.
+REJECTED = 'The request is invalid: the server rejected our request due to an error in our request'
+
+
+def test_op_failed(path=None, missing=False):
+    """A failed JSON patch test operation, as kubectl reports it (REJECTED,
+    whatever the path or reason)."""
+    return completed('', 1, REJECTED)
 
 
 def route(name, namespace, host, service, admitted=True, part_of=False, admitted_host=None):
@@ -1451,40 +1455,103 @@ class OperatorApprovalTests(Base):
         self.assertNotIn('patch', [m[0] for m in fake.mutations])
 
     def test_an_unresolved_csv_or_a_regenerated_plan_waits_and_reads_again(self):
-        class Regenerating(FakeCluster):
-            # The real kube-apiserver refusals (evanphx/json-patch v4).
-            failures = [test_op_failed('/spec/approved'),
-                        test_op_failed('/spec/clusterServiceVersionNames', missing=True)]
+        # M-A: the kube-apiserver answers a failed JSON patch test only with a
+        # generic 422 (REJECTED); up re-reads the plan to tell a change from a
+        # real refusal. Each step changes the plan between up's read and its
+        # patch, as OLM or another administrator would.
+        class Racing(FakeCluster):
+            races = []
 
             def __call__(self, command, **kwargs):
-                if 'patch' in command and up.INSTALL_PLAN in command and self.failures:
-                    self.mutations.append(('patch-refused',))
-                    return self.failures.pop(0)
+                if 'patch' in command and up.INSTALL_PLAN in command and self.races:
+                    race = self.races.pop(0)
+                    if race == 'forbidden':
+                        return completed('', 1, 'Error from server (Forbidden): installplans.operators.coreos.com "p" is '
+                                                'forbidden\x1b[31m')
+                    if race == 'rejected':
+                        return completed('', 1, REJECTED)
+                    race(self)
+                    if self.find(up.INSTALL_PLAN, 'p', 'openshift-operators') is None:
+                        return completed('', 1, REJECTED)
                 return super().__call__(command, **kwargs)
 
-        fake = Regenerating()
+        fake = Racing()
         cluster = self.cluster(fake)
+        plan = {'kind': 'InstallPlan', 'metadata': {'name': 'p', 'namespace': 'openshift-operators'},
+                'spec': {'approved': False, 'clusterServiceVersionNames': [up.PIPELINES_PACKAGE + '.v1']}}
+        key = (up.INSTALL_PLAN, 'openshift-operators', 'p')
+        fake.objects[key] = copy.deepcopy(plan)
         item = owned_subscription(up.PIPELINES_PACKAGE, 'openshift-operators', 'Manual', installed=False)
         item['status'] = {'installPlanRef': {'name': 'p', 'namespace': 'openshift-operators'}}
-        fake.objects[(up.INSTALL_PLAN, 'openshift-operators', 'p')] = {
-            'kind': 'InstallPlan', 'metadata': {'name': 'p', 'namespace': 'openshift-operators'},
-            'spec': {'approved': False, 'clusterServiceVersionNames': [up.PIPELINES_PACKAGE + '.v1']}}
         owner = (UID, 'ai-sdlc-beta', up.PIPELINES_PACKAGE)
         # No currentCSV yet: nothing approved, no refusal.
         self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
         item['status']['currentCSV'] = up.PIPELINES_PACKAGE + '.v1'
-        # The plan changed under the approval (test failed, or the tested
-        # path is gone): read again later.
-        self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
-        self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
+
+        def regenerate(fake_):  # OLM replaced the plan: gone.
+            del fake_.objects[key]
+
+        def approve_elsewhere(fake_):  # someone approved it meanwhile
+            fake_.objects[key]['spec']['approved'] = True
+
+        def new_csvs(fake_):  # the plan now carries another CSV
+            fake_.objects[key]['spec']['clusterServiceVersionNames'] = [up.PIPELINES_PACKAGE + '.v2']
+
+        for race in (regenerate, approve_elsewhere, new_csvs):
+            with self.subTest(race=race.__name__):
+                fake.objects[key] = copy.deepcopy(plan)
+                fake.races = [race]
+                self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
+                self.assertEqual(fake.races, [])
+        # Nothing changed, and the same generic 422 (or any other refusal): an error.
+        for race, message in (('rejected', 'the server rejected our request'), ('forbidden', 'Forbidden')):
+            with self.subTest(race=race):
+                fake.objects[key] = copy.deepcopy(plan)
+                fake.races = [race]
+                with self.assertRaises(ValueError) as raised:
+                    up.initial_install_plan(cluster, item, *owner)
+                self.assertIn('Cannot approve InstallPlan openshift-operators/p (kubectl exit 1): ', str(raised.exception))
+                self.assertIn(message, str(raised.exception))
+                self.assertNotIn('\x1b', str(raised.exception))
+                self.assertFalse(fake.objects[key]['spec']['approved'])
+        # Unchanged and accepted: approved.
+        fake.objects[key] = copy.deepcopy(plan)
         self.assertEqual(up.initial_install_plan(cluster, item, *owner)['action'], 'approved')
-        self.assertTrue(fake.find(up.INSTALL_PLAN, 'p', 'openshift-operators')['spec']['approved'])
-        # Any other refusal is an error.
-        fake.failures = [completed('', 1, 'Error from server (Forbidden): installplans is forbidden')]
-        fake.find(up.INSTALL_PLAN, 'p', 'openshift-operators')['spec']['approved'] = False
-        with self.assertRaisesRegex(ValueError, 'Cannot approve InstallPlan openshift-operators/p .*Forbidden'):
-            up.initial_install_plan(cluster, item, *owner)
+        self.assertTrue(fake.objects[key]['spec']['approved'])
+
+    def test_a_switch_never_approves_an_upgrade_and_no_switch_never_approves(self):
+        # L-C (a): switched, but a CSV is installed: the plan is an upgrade.
+        fake = FakeCluster()
+        cluster = self.cluster(fake)
+        item = owned_subscription(up.PIPELINES_PACKAGE, 'openshift-operators', 'Automatic')
+        item['status'].update(currentCSV=up.PIPELINES_PACKAGE + '.v2',
+                              installPlanRef={'name': 'p', 'namespace': 'openshift-operators'})
+        fake.objects[(up.INSTALL_PLAN, 'openshift-operators', 'p')] = {
+            'kind': 'InstallPlan', 'metadata': {'name': 'p', 'namespace': 'openshift-operators'},
+            'spec': {'approved': False, 'clusterServiceVersionNames': [up.PIPELINES_PACKAGE + '.v2']}}
+        self.assertIsNone(up.initial_install_plan(cluster, item, UID, 'ai-sdlc-beta', up.PIPELINES_PACKAGE, switched=True))
+        self.assertNotIn('patch', [m[0] for m in fake.mutations])
+        # L-C (b): an Automatic owned Subscription not switched in this run,
+        # whose first plan is Manual because another Subscription of
+        # openshift-operators is Manual: never approved, the timeout explains.
+        fake = FakeCluster()
+        item = owned_subscription(up.PIPELINES_PACKAGE, 'openshift-operators', 'Automatic', installed=False)
+        item['status'] = {'state': 'UpgradePending', 'currentCSV': up.PIPELINES_PACKAGE + '.v1',
+                          'installPlanRef': {'name': 'p', 'namespace': 'openshift-operators'}}
+        fake.add(item)
+        fake.add({'kind': 'Subscription', 'metadata': {'name': 'other', 'namespace': 'openshift-operators'},
+                  'spec': {'name': 'other-operator', 'installPlanApproval': 'Manual'}})
+        fake.objects[(up.INSTALL_PLAN, 'openshift-operators', 'p')] = {
+            'kind': 'InstallPlan', 'metadata': {'name': 'p', 'namespace': 'openshift-operators'},
+            'spec': {'approval': 'Manual', 'approved': False, 'clusterServiceVersionNames': [up.PIPELINES_PACKAGE + '.v1']}}
+        with self.assertRaises(ValueError) as raised:
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        message = str(raised.exception)
+        self.assertIn('InstallPlan openshift-operators/p (openshift-pipelines-operator-rh.v1) awaits approval; the '
+                      'Subscription is Automatic but this plan was generated as Manual', message)
+        self.assertIn('interrupted', message)
         self.assertFalse(fake.find(up.INSTALL_PLAN, 'p', 'openshift-operators')['spec']['approved'])
+        self.assertNotIn('patch', [m[0] for m in fake.mutations])
 
     def test_a_later_upgrade_is_never_approved_and_is_reported(self):
         fake = FakeCluster(pipelines_ready=True)
@@ -1640,9 +1707,9 @@ class OperatorApprovalTests(Base):
         installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
         fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v1')]['status']['phase'] = 'Failed'
         with self.assertRaisesRegex(ValueError, 'preinstalled ClusterServiceVersion openshift-sandboxed-containers-operator/'
-                                                'sandboxed-containers-operator.v1 failed to install'):
+                                                'sandboxed-containers-operator.v1 failed to install.*Nothing was changed'):
             self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
-        self.assertNotIn(up.KATA_CONFIG, [m[1] for m in fake.mutations])
+        self.assertEqual(fake.mutations, [], 'refused before the Pipelines Subscription or any other change')
         fake = FakeCluster()
         installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
         fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v1')]['status']['phase'] = 'Installing'
