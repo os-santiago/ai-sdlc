@@ -392,7 +392,21 @@ type Publication struct {
 	// without it keep their canonical form and digest. Absent means
 	// DefaultCommitIdentity.
 	CommitIdentity *CommitIdentity `json:"commitIdentity,omitempty"`
+	// OutOfScopeModules optionally lists the repository's other top-level
+	// modules: directories publication never takes (issue #1353). Admission
+	// scope fit refuses an issue whose declarations name only these modules
+	// (scope-out-of-bounds) instead of treating them as unknown names. It
+	// grants and denies no path: publication still reads Allow and Deny
+	// only. Omitted when absent, so manifests without it keep their
+	// canonical form and digest.
+	OutOfScopeModules []string `json:"outOfScopeModules,omitempty"`
 }
+
+// MaxOutOfScopeModules bounds publication.outOfScopeModules.
+const MaxOutOfScopeModules = 64
+
+// MaxOutOfScopeModuleBytes bounds each publication.outOfScopeModules entry.
+const MaxOutOfScopeModuleBytes = 256
 
 // CommitIdentity is the author and committer of every commit a publication
 // creates, and the identity of its Signed-off-by trailer.
@@ -707,13 +721,32 @@ func (p Publication) validate() error {
 		p.MaxChangedFiles < 1 || p.MaxChangedFiles > 200 ||
 		p.MaxChangedBytes < 1 || p.MaxChangedBytes > maxPublishedBytes ||
 		p.MaxFileBytes < 1 || p.MaxFileBytes > p.MaxChangedBytes ||
-		(p.CommitIdentity != nil && p.CommitIdentity.Validate() != nil) {
+		(p.CommitIdentity != nil && p.CommitIdentity.Validate() != nil) || validOutOfScopeModules(p.OutOfScopeModules) != nil {
 		return ErrManifest
 	}
 	for _, g := range append(append([]string{}, p.Allow...), p.Deny...) {
 		if validGlob(g) != nil {
 			return ErrManifest
 		}
+	}
+	return nil
+}
+
+// validOutOfScopeModules accepts at most MaxOutOfScopeModules distinct
+// module directories, each a clean relative path of at most
+// MaxOutOfScopeModuleBytes in the
+// manifest's path character set, without wildcards and not the repository
+// root.
+func validOutOfScopeModules(modules []string) error {
+	if len(modules) > MaxOutOfScopeModules {
+		return ErrManifest
+	}
+	seen := map[string]bool{}
+	for _, m := range modules {
+		if len(m) > MaxOutOfScopeModuleBytes || cleanPath(m) != nil || strings.ContainsAny(m, "*?") || seen[m] {
+			return ErrManifest
+		}
+		seen[m] = true
 	}
 	return nil
 }
@@ -762,6 +795,14 @@ const (
 // appears to exist already. It is named here, beside the other decisions the
 // store and the flow console must know, because they cannot import the rules.
 const AlreadySatisfied = "already-satisfied"
+
+// ModuleMismatch is the verification decision of a candidate that changes
+// only modules other than the one its issue explicitly declares (issue
+// #1353, scopefit.ModuleMismatch), decided before any verification pod
+// runs. Like the publication scope refusals it is repairable once with
+// fixed feedback, which names the declared module. It names the class only,
+// never a path.
+const ModuleMismatch = "module-mismatch"
 
 // CandidateDependenciesUnavailable is the repository-tests infrastructure
 // decision of a candidate whose runs failed only because the offline cache

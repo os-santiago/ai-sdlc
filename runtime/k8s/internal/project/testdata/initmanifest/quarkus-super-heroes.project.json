@@ -111,7 +111,10 @@
     ],
     "maxChangedFiles": 8,
     "maxChangedBytes": 65536,
-    "maxFileBytes": 32768
+    "maxFileBytes": 32768,
+    "outOfScopeModules": [
+      "ui-super-heroes"
+    ]
   },
   "merge": {
     "rulesetID": 1,

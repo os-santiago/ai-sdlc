@@ -285,18 +285,59 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
    name in any namespace, TektonConfig `config`, an operator CSV, or a ready
    Tekton. It then waits for that installation instead. Otherwise it creates
    the Subscription in `openshift-operators` (`operators.pipelines.channel`,
-   `latest` by default) and records on it that no TektonConfig existed
-   before. It then waits, within
+   `latest` by default) with `installPlanApproval: Automatic`, or `Manual`
+   when opted in (see
+   [Operator upgrades](#operator-upgrades-installplan-approval)), and records
+   on it that no TektonConfig existed before. It then waits, within
    `timeouts.operatorSeconds` (900 by default), for the CSV to reach
-   `Succeeded`, for TektonConfig `config` to be `Ready`, and for the Tekton
+   `Succeeded` (with Manual, approving the Subscription's first InstallPlan
+   as described there), for TektonConfig `config` to be `Ready`, and for the Tekton
    CRDs and deployments (`openshift_pipelines_gaps`). A Tekton older than the
    supported minimum is refused, with a hint to change the channel. With
    `operators.pipelines.install: false`, a missing operator is refused instead.
+
+   When TektonConfig `config` does not become `Ready`, the timeout error
+   names the failing components: the conditions of TektonConfig `config`
+   and TektonAddon `addon` that are not `True`, and up to four
+   TektonInstallerSets that are not ready, each with its condition message
+   (for example the admission webhook's refusal). Messages are reduced to
+   printable characters and cut at 300 characters.
+
+   The #1394 deadlock has a specific shape. TektonConfig is not `Ready`, its
+   `pipelineTemplates` addon is on, and a pipelines template
+   TektonInstallerSet (`addon-*-pipelinestemplate-*`) has `Ready` `False`
+   with a refusal (`enable-api-fields` or `denied the request`), not merely
+   "still installing". In that case the error also prints the reviewed
+   TektonConfig patch for a cluster administrator, computed from the
+   TektonConfig's own addon list
+   ([Tekton CI on OpenShift](#tekton-ci-on-openshift)).
+
+   With `install.configureOpenShiftPipelines` and `installerIdentity.mode`
+   `serviceaccount`, the administrator has already opted into that patch.
+   up therefore resolves exactly that deadlock itself, once, before this
+   wait:
+   1. It refuses a Tekton older than the supported minimum first.
+   2. It applies the patch with the bootstrap tier's function, which is
+      refused while the operator's CRDs or deployments are not ready and
+      waits for the reconcile. The bootstrap tier then finds nothing left to
+      patch.
+
+   up never patches early on a fresh installation whose templates are only
+   installing. With `installerIdentity.mode` `kubeconfig`, the installer
+   applies the patch after its own preflights (RuntimeClass, node selector,
+   registry), so up never patches early there. Apply the printed command,
+   then rerun.
 2. **Sandbox runtime** (`operators.sandbox.mode`):
    - `kata`: the sandboxed containers Namespace, OperatorGroup, Subscription
-     and a KataConfig. If a Subscription of the `sandboxed-containers-operator`
+     (`operators.sandbox.installPlanApproval`, `Automatic` by default) and a KataConfig. If a Subscription of the `sandboxed-containers-operator`
      package already exists under any name, up creates none of the first three
-     and only waits for that installation. Then up creates the KataConfig with
+     and only waits for that installation. A sandboxed containers CSV without
+     any Subscription counts as preinstalled: up creates none of the three
+     and waits for a CSV in phase `Succeeded`. A preinstalled CSV whose only
+     phase is `Failed` (every CSV of the package there has failed) is refused
+     read-only, before the Pipelines step or any other change. The wait
+     applies the same rule if that happens while up waits.
+     Then up creates the KataConfig with
      a `kataConfigPoolSelector` (`operators.sandbox.poolSelector`, a Kubernetes
      LabelSelector; by default `node-role.kubernetes.io/master` and
      `node-role.kubernetes.io/control-plane` `DoesNotExist`). Without a
@@ -483,6 +524,123 @@ kubectl and helm always run with the file's kubeconfig and context.
 with `helm list` only. Helm still reads its release-storage Secrets internally
 for `list` and `uninstall`; nothing from them is printed. The installer that up
 runs handles its own Secrets as before.
+
+### Operator upgrades (InstallPlan approval)
+
+In #1394, OLM upgraded OpenShift Pipelines from 1.24.4 to 1.25.0 on its own.
+The 1.25 console pipeline templates use resolver params, which the reviewed
+`enable-api-fields: stable` refuses. TektonConfig never became `Ready`, and
+every later `up` timed out. The reviewed TektonConfig patch now turns that
+addon off ([Tekton CI on OpenShift](#tekton-ci-on-openshift)), which fixes
+the main cause whatever the approval mode.
+
+The Subscriptions up creates (OpenShift Pipelines, and sandboxed containers
+with `operators.sandbox.mode: kata`) keep `installPlanApproval: Automatic` by
+default.
+
+- `operators.pipelines.installPlanApproval` and
+  `operators.sandbox.installPlanApproval` (kata only) select `Automatic` (the
+  default) or `Manual`.
+- `operators.pipelines.startingCSV` and `operators.sandbox.startingCSV`
+  (optional) set the Subscription's `spec.startingCSV`, the reviewed CSV
+  to install first, such as `openshift-pipelines-operator-rh.v1.24.4`.
+
+**Manual approval is namespace-wide.** OLM generates every InstallPlan of a
+namespace as Manual while any Subscription there is Manual. The Pipelines
+Subscription lives in `openshift-operators`, the namespace of every globally
+installed operator. Manual there means that every other operator in that
+namespace, and any added later, also waits for an administrator to approve
+its installs and upgrades, including operators ai-sdlc does not own. `plan`
+states this under `namespaceWideEffect` when Manual is chosen. `up` prints a
+`WARNING` and reports it as `warning` for the Pipelines Subscription, and for
+the sandboxed containers Subscription when other Subscriptions share its
+namespace.
+
+The recommended protection against unreviewed vendor upgrades on a shared
+namespace is:
+
+- a pinned channel (`operators.pipelines.channel`, such as
+  `pipelines-1.24`, instead of `latest`);
+- `startingCSV`;
+- monitoring with `./install.sh openshift status`, which reports
+  `installedCSV`, `installPlanApproval`, pending InstallPlans and
+  `tektonConfig`.
+
+Choose Manual only with the caveat above, for example on a cluster dedicated
+to ai-sdlc.
+
+With Manual:
+
+- **What up approves.** For a Subscription up created (owned, of the
+  expected package), with `Manual` approval and no installed CSV yet, up
+  approves exactly one InstallPlan: the one that the Subscription's
+  `status.installPlanRef` names. It approves it only if the plan's
+  `spec.clusterServiceVersionNames` is exactly the expected CSV. The
+  expected CSV is `startingCSV` when set, otherwise `status.currentCSV`, the
+  channel head that OLM resolved at install time.
+  - In a shared namespace, one InstallPlan can also carry other
+    Subscriptions' CSVs. up then refuses, approves no InstallPlan, and
+    prints the commands to review and approve the plan yourself.
+  - The approval is a JSON patch that first tests the plan's CSV list and
+    `approved: false`. If OLM has not resolved `currentCSV` yet, up reads
+    again on the next poll, within `timeouts.operatorSeconds`. The API server
+    reports a failed test only as a generic 422 ("the server rejected our
+    request due to an error in our request"), so after any refused approval
+    up re-reads the plan. If the plan is gone, already approved, or carries
+    another CSV list, up reads again on the next poll. Otherwise up stops
+    with the sanitized error.
+- **What up never approves.** Once a CSV is installed, a new InstallPlan is
+  an upgrade. up never approves it, and never approves anything for a
+  Subscription it did not create. `up` reports a waiting upgrade as
+  `upgradePending` (with a notice on standard error). `status` reports it
+  under `operators.*.upgradePending` (or `installPending` before the first
+  install), with `installPlanApproval` and `startingCSV`.
+- **Changing the mode.** An owned Subscription follows an explicitly
+  configured `installPlanApproval`, also with `operators.pipelines.install:
+  false`. When the configured value differs, up
+  changes the Subscription with a merge patch of `spec.installPlanApproval`
+  only, which installs and removes nothing, and reports the change. Without
+  the key, an existing Subscription keeps its approval. A Subscription up
+  did not create is never changed. When up switches an owned Subscription
+  from Manual to Automatic before its first install, OLM leaves the first
+  InstallPlan it generated as Manual unapproved. So up approves that one
+  plan with the same guards (owned, expected package, exactly the expected
+  CSV, tested JSON patch). If that run is interrupted before the approval,
+  the Subscription is already Automatic and a later up does not approve the
+  plan. The same applies when another Subscription of the namespace is
+  Manual, so that OLM generates the plan as Manual. In both cases, the
+  timeout of `up`'s operator wait names the plan, explains why, and gives
+  the approve command. Rerunning with `installPlanApproval: Manual` lets up
+  approve exactly the expected CSV.
+
+With Tekton CI, `status` also reports `tektonConfig`: `ready`, the
+`pipelineTemplates` addon parameter and, when TektonConfig is not ready, the
+failing components and `templatesBlocking`. `tektonConfig` itself does not
+change `ready`: a TektonConfig that is not `Ready` blocks the next `up`, not
+running PipelineRuns. In the #1394 deadlock, though, `status` (read as the
+administrator) finds the
+`configuration TektonConfig config addon (pipelineTemplates)` gap. That gap
+makes `tektonCI.ready`, and so `ready`, `false`, and reports
+`hardenedConfiguration` `false` until the patch is applied.
+
+To review and approve an upgrade under Manual approval:
+
+```bash
+oc get subscriptions.operators.coreos.com -A -o wide       # STATE UpgradePending
+oc -n openshift-operators get installplans.operators.coreos.com
+oc -n openshift-operators get installplan.operators.coreos.com INSTALL_PLAN -o yaml
+# Check spec.clusterServiceVersionNames (every CSV the plan installs, possibly
+# other operators' too), and read the release notes against the reviewed
+# configuration (runtime/k8s/deploy/tekton-ci/configuration.json).
+oc -n openshift-operators patch installplan.operators.coreos.com INSTALL_PLAN \
+  --type merge -p '{"spec":{"approved":true}}'
+```
+
+Then rerun `./install.sh openshift up --config FILE`. While the
+Subscription's `status.currentCSV` differs from `installedCSV` and the plan it
+refers to is approved, up keeps waiting until `installedCSV` is the new CSV
+and that CSV is `Succeeded`, and refuses an InstallPlan in phase `Failed`.
+It then waits for TektonConfig `config` to be `Ready`.
 
 ## What OpenShift changes
 
@@ -1085,7 +1243,21 @@ things in `openshift-pipelines`:
 
 - the `resolvers-feature-flags` ConfigMap sets `enable-bundles-resolver`,
   `enable-cluster-resolver`, `enable-git-resolver`, `enable-http-resolver` and
-  `enable-hub-resolver` to `false`.
+  `enable-hub-resolver` to `false`;
+- the console pipeline templates addon does not block TektonConfig
+  `config`. ai-sdlc does not use the OpenShift console pipeline templates.
+  From OpenShift Pipelines 1.25 they use resolver params, which
+  `enable-api-fields: stable` refuses. With the addon on, TektonConfig then
+  never becomes `Ready` (#1394). The gap
+  `configuration TektonConfig config addon (pipelineTemplates)` is named
+  only in that case: `pipelineTemplates` is not `false`, TektonConfig is not
+  `Ready`, and a pipelines template TektonInstallerSet is refused. An
+  installation whose templates install (1.24) keeps its readiness and its
+  preflight, and `openshift up status` reports the addon parameter for
+  information only. TektonInstallerSets are read on a best-effort basis: the
+  installer service account, which holds only `get` on TektonConfig, cannot
+  list them and so never sees the gap. `up` handles it as the
+  administrator (step 1).
 
 The administrator sets these through the operator's `TektonConfig`. The
 preflight names every gap it finds and changes nothing. When the gaps are in
@@ -1094,12 +1266,47 @@ them. `plan` prints the same command under
 `openshiftPrerequisites.pipelinesOperator.tektonConfigCommand`. It is a merge
 patch of `spec.pipeline.options.configMaps` (the field exists from OpenShift
 Pipelines 1.11; the version check above requires Tekton v0.65, about 1.17,
-as the supported minimum) that sets exactly the keys above:
+as the supported minimum) that sets exactly the keys above, and of
+`spec.addon.params`:
 
 ```bash
 oc --kubeconfig KUBECONFIG --context CONTEXT patch tektonconfig.operator.tekton.dev config --type merge \
-  -p '{"spec":{"pipeline":{"options":{"configMaps":{"feature-flags":{"data":{...}},"resolvers-feature-flags":{"data":{...}}}}}}}'
+  -p '{"spec":{"addon":{"params":[...,{"name":"pipelineTemplates","value":"false"}]},"pipeline":{"options":{"configMaps":{"feature-flags":{"data":{...}},"resolvers-feature-flags":{"data":{...}}}}}}}'
 ```
+
+The patch changes only `pipelineTemplates`. `spec.addon.params` is a list
+of name/value pairs, and a JSON merge patch replaces a list wholesale. So
+the list is computed by read-modify-write
+(`tekton_ci_install.openshift_addon_params`): the TektonConfig's current
+list, with `pipelineTemplates` set to `false` (or appended), and every other
+entry kept exactly as it is. A release's own parameters stay valid that way,
+such as `clusterTasks` on OpenShift Pipelines 1.17, whose webhook refuses
+unknown names.
+
+When the TektonConfig has no `addon.params`, or cannot be read (offline in
+`plan`, for example), the list is the single entry
+`{"name":"pipelineTemplates","value":"false"}`, and the operator defaults
+the rest. The preflight's printed command, the configure step and up's
+early patch all compute the list from the live TektonConfig.
+
+- **After an addon patch,** the configure step also waits, within its
+  reconcile checks, for TektonConfig to report `Ready`. The `pipelineTemplates`
+  gap clears as soon as `spec` holds `false`, while readiness is the
+  operator's observed status. The step reports the result as
+  `tektonConfigReady` rather than claiming it. `openshift up`'s readiness
+  wait and `status` verify it afterwards.
+- **The configure step and up's early patch** carry the read's
+  `metadata.resourceVersion` in the merge patch. If the TektonConfig changes
+  between the read and the patch, the API server refuses with 409 Conflict,
+  and the step fails without changing anything; rerun it.
+- **The printed administrator command** embeds the addon list as read when
+  it was printed, without a `resourceVersion`. Print it again if the
+  TektonConfig changed since.
+- **The offline `plan` command** (`tektonConfigCommand`) cannot read the
+  TektonConfig, so it writes the single `pipelineTemplates` entry. Applied
+  to a TektonConfig with customized addon values, this resets them to the
+  operator defaults. Prefer the preflight's printed command, or
+  `--configure-openshift-pipelines`.
 
 The printed command carries the installation's `--kubeconfig` and
 `--context` values (placeholders where they are unknown).
@@ -1112,7 +1319,9 @@ The printed command carries the installation's `--kubeconfig` and
 - credential initialization is disabled, so git and registry credentials
   from ServiceAccount-annotated Secrets are no longer mounted;
 - the root filesystem of every TaskRun container is read-only, which breaks
-  tasks that write outside their volumes.
+  tasks that write outside their volumes;
+- the OpenShift console pipeline templates addon is turned off
+  (`pipelineTemplates: false`); every other addon param is kept.
 
 Apply it only on a cluster dedicated to ai-sdlc, such as the disposable beta
 cluster. The printed patch, the `plan` output (`tektonConfigWarning`) and the

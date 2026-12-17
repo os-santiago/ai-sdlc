@@ -192,3 +192,148 @@ func TestScopeFitAcceptsNestedModulesAndContractPlusCode(t *testing.T) {
 		t.Fatalf("#60: %#v", got)
 	}
 }
+
+// quarkusOutOfScope are quarkus-super-heroes' other top-level modules (its
+// root pom's modules without rest-heroes, rest-villains and docs), as
+// init-manifest writes them into publication.outOfScopeModules (#1353).
+var quarkusOutOfScope = []string{"event-statistics", "grpc-locations", "rest-fights", "rest-narration", "scripts/jmeter", "ui-super-heroes"}
+
+// scopeWithOutside is the scope of a manifest file with
+// publication.outOfScopeModules set.
+func scopeWithOutside(t *testing.T, file string, outside []string) *scopefit.Scope {
+	t.Helper()
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Publication  project.Publication   `json:"publication"`
+		Verification *project.Verification `json:"verification"`
+		Tekton       *project.Tekton       `json:"tekton"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Publication.OutOfScopeModules = outside
+	if m.Publication.Validate() != nil {
+		t.Fatal("invalid publication")
+	}
+	s, ok := scopefit.FromManifest(project.Manifest{Publication: m.Publication, Verification: m.Verification, Tekton: m.Tekton})
+	if !ok {
+		t.Fatal("no scope")
+	}
+	return &s
+}
+
+// Issue #1353: quarkus-super-heroes#92 (verbatim) declares only
+// ui-super-heroes, which the beta manifest does not publish. Under that
+// manifest the name is unknown and the issue is admitted (it was then
+// delivered as a change to rest-villains); with the module listed in
+// publication.outOfScopeModules, as init-manifest proposes, scope fit
+// refuses it as scope-out-of-bounds before any generation. The delivered
+// beta issues keep their outcome under the same manifest.
+func TestScopeFitRefusesTheIssue92ShapeWithOutOfScopeModules(t *testing.T) {
+	issue := scopeFixture(t, "92")
+	if got := EvaluateInScope(issue, signedPolicy(), betaScope(t)); got.Decision != Accepted || len(got.Codes) != 0 || len(got.WarningCodes) != 0 {
+		t.Fatalf("beta manifest: %#v", got)
+	}
+	beta := filepath.Join("testdata", "scopefit", "quarkus-super-heroes.project.json")
+	scope := scopeWithOutside(t, beta, quarkusOutOfScope)
+	got := EvaluateInScope(issue, signedPolicy(), scope)
+	if got.Decision != NeedsClarification || !slices.Equal(got.Codes, []string{string(admissionfeedback.ScopeOutOfBounds)}) || len(got.WarningCodes) != 0 {
+		t.Fatalf("#92: %#v", got)
+	}
+	// The init-manifest proposal for the quarkus-super-heroes shape lists
+	// ui-super-heroes itself.
+	proposal := scopeFrom(t, filepath.Join("..", "..", "..", "..", "internal", "project", "testdata", "initmanifest", "quarkus-super-heroes.project.json"))
+	if got := EvaluateInScope(issue, signedPolicy(), proposal); got.Decision != NeedsClarification || !slices.Equal(got.Codes, []string{string(admissionfeedback.ScopeOutOfBounds)}) {
+		t.Fatalf("init-manifest proposal: %#v", got)
+	}
+	for _, n := range []string{"82", "83", "88", "89"} {
+		got := EvaluateInScope(scopeFixture(t, n), signedPolicy(), scope)
+		if got.Decision != Accepted || len(got.Codes) != 0 || len(got.WarningCodes) != 0 || len(got.Warnings) != 0 {
+			t.Fatalf("#%s: %#v", n, got)
+		}
+	}
+	// An issue that also names an in-scope module in a declaration context
+	// is never refused as out of bounds (#1353 audit L4).
+	for name, tc := range map[string]struct{ title, body string }{
+		"aside":        {"Show the villain count on the home page", "Module: ui-super-heroes (frontend) and rest-villains\n"},
+		"reason":       {"Show the villain count on the home page", "Module: ui-super-heroes, needs rest-villains endpoint\n"},
+		"service line": {"feat(ui-super-heroes): show the villain count on the home page", "Services: rest-villains\n"},
+	} {
+		alsoInScope := issue
+		alsoInScope.Title = tc.title
+		alsoInScope.Body = tc.body + "\n## Acceptance criteria\n- The home page shows the villain count.\n"
+		alsoInScope.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(alsoInScope.Body)
+		if got := EvaluateInScope(alsoInScope, signedPolicy(), scope); slices.Contains(got.Codes, string(admissionfeedback.ScopeOutOfBounds)) {
+			t.Errorf("%s: %#v", name, got)
+		}
+	}
+	for _, n := range []string{"6", "9", "60", "75", "87"} {
+		without := EvaluateInScope(scopeFixture(t, n), signedPolicy(), betaScope(t))
+		with := EvaluateInScope(scopeFixture(t, n), signedPolicy(), scope)
+		if with.Decision != without.Decision || !slices.Equal(with.Codes, without.Codes) || !slices.Equal(with.WarningCodes, without.WarningCodes) {
+			t.Fatalf("#%s changed: %#v -> %#v", n, without, with)
+		}
+	}
+}
+
+// No corpus v1 case declares a single module (title scope, Module line or
+// module field), so the declared-module check of verification (#1353)
+// never applies to the corpus and its outcomes stay as defined; the
+// delivered beta issues each declare the module they were delivered in.
+func TestDeclaredModuleKeepsCorpusAndBetaOutcomes(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "..", "..", "..", "tools", "evaluation", "corpus", "v1")
+	raw, err := os.ReadFile(filepath.Join(root, "corpus.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		Issues []struct{ ID, Title, Body string }
+	}
+	if err := json.Unmarshal(raw, &corpus); err != nil || len(corpus.Issues) == 0 {
+		t.Fatal(err)
+	}
+	for _, c := range corpus.Issues {
+		body, err := os.ReadFile(filepath.Join(root, c.Body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d, ok := scopefit.DeclaredModule("[eval-v1:"+c.ID+"] "+c.Title, string(body)); ok {
+			t.Errorf("%s declares %q", c.ID, d.Module)
+		}
+	}
+	// The files of the pull requests that delivered them (#86, #85, #90,
+	// #91) stay in the declared module; #92's PR #97 does not.
+	tree := []string{"pom.xml", "rest-villains/pom.xml", "rest-heroes/pom.xml", "ui-super-heroes/pom.xml",
+		"ui-super-heroes/src/main/webui/src/app/app.component.ts"}
+	for n, tc := range map[string]struct {
+		module   string
+		changed  []string
+		mismatch bool
+	}{
+		"82": {"rest-villains", []string{"rest-villains/src/main/resources/openapi/openapi.yml",
+			"rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/VillainPictureValidationTests.java"}, false},
+		"83": {"rest-villains", []string{"rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/Villain.java",
+			"rest-villains/src/main/resources/templates/UIResource/index.html",
+			"rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/UIResourcePictureTest.java"}, false},
+		"88": {"rest-heroes", []string{"rest-heroes/src/main/resources/openapi/openapi.yml",
+			"rest-heroes/src/test/java/io/quarkus/sample/superheroes/hero/rest/HeroOtherNameValidationTests.java"}, false},
+		"89": {"rest-villains", []string{"rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/Villain.java",
+			"rest-villains/src/main/resources/openapi/openapi.yml",
+			"rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/VillainOtherNameValidationTests.java"}, false},
+		"92": {"ui-super-heroes", []string{"rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/rest/UIResource.java",
+			"rest-villains/src/main/resources/templates/UIResource/index.html",
+			"rest-villains/src/test/java/io/quarkus/sample/superheroes/villain/rest/HomePageVillainCountTests.java"}, true},
+	} {
+		issue := scopeFixture(t, n)
+		d, ok := scopefit.DeclaredModule(issue.Title, issue.Body)
+		if !ok || d.Module != tc.module {
+			t.Errorf("#%s: %#v", n, d)
+		}
+		if got := scopefit.ModuleMismatch(d, append(slices.Clone(tree), tc.changed...), tc.changed, nil); got != tc.mismatch {
+			t.Errorf("#%s: module mismatch %v", n, got)
+		}
+	}
+}

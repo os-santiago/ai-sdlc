@@ -559,7 +559,9 @@ func TestPublicationScopeRefusalsStopWithTheirReason(t *testing.T) {
 			t.Fatal("pr-published milestone", reason, m, f.Progress, bar(f))
 		}
 	}
-	for _, decision := range []string{"out-of-publication-scope", "delta-too-large"} {
+	// The module-mismatch decision (issue #1353) is a failed verdict that
+	// names it too.
+	for _, decision := range []string{"out-of-publication-scope", "delta-too-large", "module-mismatch"} {
 		stopped := base.Add(6 * time.Minute)
 		j := store.FlowJournal{
 			ObservedAt:    base.Add(time.Hour),

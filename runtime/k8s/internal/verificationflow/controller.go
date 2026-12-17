@@ -389,6 +389,18 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 		candidateTree = inputs.Delta().CandidateTreeSHA256
 		return proof, *refused
 	}
+	// A candidate that changes only modules other than the one the issue
+	// explicitly declares is refused here too, before any pod runs (#1353):
+	// tests that pass in the wrong module never show the requested change.
+	if refused, e := moduleConformance(load, c, snapshot.Issue.Title, snapshot.Issue.Body, source, inputs.Delta()); e != nil {
+		return proof, e
+	} else if refused != nil {
+		if fence() != nil {
+			return proof, ControllerError{"authority"}
+		}
+		candidateTree = inputs.Delta().CandidateTreeSHA256
+		return proof, *refused
+	}
 	if c.Recipe == repositorytests.Recipe {
 		// The settings come from the manifest the current policy binds; the
 		// command's authority revision covers that digest, and every fence

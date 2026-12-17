@@ -1507,6 +1507,11 @@ class ValidationTests(unittest.TestCase):
             ('merge', 'humanApprovals', 1),
             ('merge', 'strictChecks', False),
             ('publication', 'maxFileBytes', 10 ** 6),
+            ('publication', 'outOfScopeModules', ['ui/**']),
+            ('publication', 'outOfScopeModules', ['../ui']),
+            ('publication', 'outOfScopeModules', ['ui', 'ui']),
+            ('publication', 'outOfScopeModules', 'ui'),
+            ('publication', 'outOfScopeModules', ['m%d' % i for i in range(65)]),
         ]
         for section, key, value in cases:
             with self.subTest(key=key):
@@ -1526,6 +1531,81 @@ class ValidationTests(unittest.TestCase):
         manifest['comment'] = 'REVIEW BEFORE USE'
         with self.assertRaisesRegex(ValueError, 'top-level'):
             init.validate_manifest(manifest)
+
+
+class OutOfScopeModuleTests(unittest.TestCase):
+    """publication.outOfScopeModules (issue #1353): the repository's other
+    modules, which admission's scope fit refuses as the only declared ones."""
+
+    def propose(self, fixture, files=None, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(dict(FIXTURES[fixture], **(files or {})), directory)
+            return init.propose_manifest('example/' + fixture, root, **options)
+
+    def test_lists_the_modules_publication_never_takes(self):
+        manifest, notes = self.propose('quarkus-super-heroes')
+        self.assertEqual(manifest['publication']['outOfScopeModules'], ['ui-super-heroes'])
+        self.assertTrue(any('publication.outOfScopeModules lists' in n and 'ui-super-heroes' in n for n in notes))
+        # Modules left out with --module are out of scope too.
+        manifest, _ = self.propose('quarkus-super-heroes', modules=['rest-villains'])
+        self.assertEqual(manifest['publication']['outOfScopeModules'], ['rest-fights', 'rest-heroes', 'ui-super-heroes'])
+
+    def test_never_lists_reached_documentation_or_test_directories(self):
+        extra = {'docs/pom.xml': pom('docs'), 'e2e/package.json': '{}', 'tools/cli/go.mod': 'module x\n',
+                 'deep/a/b/pom.xml': pom('deep')}
+        manifest, _ = self.propose('quarkus-super-heroes', extra)
+        self.assertEqual(manifest['publication']['outOfScopeModules'], ['tools/cli', 'ui-super-heroes'])
+        # A repository whose allow list reaches everything lists nothing.
+        manifest, _ = self.propose('go', {'tools/cli/go.mod': 'module x\n'})
+        self.assertNotIn('outOfScopeModules', manifest['publication'])
+        self.assertTrue(init._glob_covers('**/*.go', 'tools/cli'))
+        self.assertTrue(init._glob_covers('rest-*/src/main/java/**', 'rest-heroes'))
+        self.assertFalse(init._glob_covers('rest-villains/src/main/java/**', 'ui-super-heroes'))
+
+    def test_skips_module_paths_longer_than_the_manifest_holds(self):
+        long_module = 'a' * 200 + '/' + 'b' * 100
+        manifest, _ = self.propose('quarkus-super-heroes', {long_module + '/pom.xml': pom('long')})
+        self.assertEqual(manifest['publication']['outOfScopeModules'], ['ui-super-heroes'])
+        init.validate_manifest(manifest)
+        # The bound is the validator's: 256 bytes are listed, 257 skipped.
+        at_bound = 'c' * 128 + '/' + 'd' * 127
+        over_bound = 'e' * 128 + '/' + 'f' * 128
+        self.assertEqual((len(at_bound.encode()), len(over_bound.encode())), (init.MAX_OUT_OF_SCOPE_BYTES, 257))
+        manifest, _ = self.propose('quarkus-super-heroes', {at_bound + '/pom.xml': pom('at'),
+                                                            over_bound + '/pom.xml': pom('over')})
+        self.assertEqual(manifest['publication']['outOfScopeModules'], [at_bound, 'ui-super-heroes'])
+        init.validate_manifest(manifest)
+
+    def test_trims_the_list_to_the_manifest_byte_bound(self):
+        # 63 modules of 255 bytes (64 with ui-super-heroes) overflow the
+        # 16 KiB manifest: the sorted list keeps its longest leading part
+        # that fits, and the note names what was left out.
+        modules = ['m%02d%s/%s' % (i, 'x' * 124, 'y' * 127) for i in range(63)]
+        self.assertTrue(all(len(m.encode()) == 255 for m in modules))
+        manifest, notes = self.propose('quarkus-super-heroes', {m + '/pom.xml': pom('m') for m in modules})
+        kept = manifest['publication']['outOfScopeModules']
+        full = sorted(modules + ['ui-super-heroes'])
+        self.assertTrue(0 < len(kept) < len(full))
+        self.assertEqual(kept, full[:len(kept)])
+        # The written file, with room for a real ruleset ID, is within the
+        # bound the installer's loader enforces, and the loader accepts it.
+        written = init.serialize_manifest(manifest)
+        self.assertLessEqual(len(written) + init.RULESET_HEADROOM, init.project_install.MAX_BYTES)
+        init.validate_manifest(manifest)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'heroes.project.json')
+            init.write_manifest(output, manifest, notes)
+            self.assertEqual(output.read_bytes(), written)
+            manifest['merge']['rulesetID'] = 2 ** 31 - 1
+            output.write_bytes(init.serialize_manifest(manifest))
+            self.assertLessEqual(output.stat().st_size, init.project_install.MAX_BYTES)
+            init.project_install.load(output, 'example/quarkus-super-heroes')
+        note = next(n for n in notes if n.startswith('publication.outOfScopeModules lists'))
+        self.assertIn('left out to keep the manifest within its 16 KiB bound', note)
+        self.assertIn('ui-super-heroes', note.split('more modules')[1])
+        # The same repository proposes the same list.
+        again, _ = self.propose('quarkus-super-heroes', {m + '/pom.xml': pom('m') for m in modules})
+        self.assertEqual(again['publication']['outOfScopeModules'], kept)
 
 
 class OutputTests(unittest.TestCase):

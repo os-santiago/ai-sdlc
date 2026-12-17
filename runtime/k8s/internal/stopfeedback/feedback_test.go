@@ -58,16 +58,20 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"other decision with detail":                   {vs("comparison-failed", "no-test-change", "disagreed", "new-tests"), VerificationRefused},
 		"regression":                                   {vs("comparison-failed", "regression", "", ""), VerificationRefused},
 		"detail on an uncertain stop":                  {vs("uncertain", "no-failing-test", "disagreed", "new-tests"), VerificationStopped},
-		"verification rejected":                        {v("rejected"), VerificationStopped},
-		"verification uncertain":                       {v("uncertain"), VerificationStopped},
-		"verification expired":                         {v("expired"), VerificationStopped},
-		"verification revoked":                         {v("revoked"), ""},
-		"review criterion conflict":                    {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: store.ReviewCriterionConflict}, CriterionConflict},
-		"review request changes":                       {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "request-changes"}, ""},
-		"review uncertain":                             {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ""},
-		"review without reason":                        {store.StopCandidate{Stage: store.StopStageReview}, ""},
-		"conflict reason on verification":              {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: store.ReviewCriterionConflict}, ""},
-		"unknown stage":                                {store.StopCandidate{Stage: "publication", ReviewReason: store.ReviewCriterionConflict}, ""},
+		// Issue #1353: a module-mismatch refusal, by its stop record's
+		// decision.
+		"module mismatch":                 {vs("comparison-failed", "module-mismatch", "", ""), ModuleMismatch},
+		"module mismatch, uncertain":      {vs("uncertain", "module-mismatch", "", ""), VerificationStopped},
+		"verification rejected":           {v("rejected"), VerificationStopped},
+		"verification uncertain":          {v("uncertain"), VerificationStopped},
+		"verification expired":            {v("expired"), VerificationStopped},
+		"verification revoked":            {v("revoked"), ""},
+		"review criterion conflict":       {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: store.ReviewCriterionConflict}, CriterionConflict},
+		"review request changes":          {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "request-changes"}, ""},
+		"review uncertain":                {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ""},
+		"review without reason":           {store.StopCandidate{Stage: store.StopStageReview}, ""},
+		"conflict reason on verification": {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: store.ReviewCriterionConflict}, ""},
+		"unknown stage":                   {store.StopCandidate{Stage: "publication", ReviewReason: store.ReviewCriterionConflict}, ""},
 	} {
 		if got := Classify(c.in); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
@@ -81,7 +85,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 // The comment is a fixed template: the marker, the stop in plain words, what
 // the author can do and how to retry, nothing else (#1327).
 func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
-	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict, AlreadySatisfiedUnconfirmed} {
+	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict, AlreadySatisfiedUnconfirmed, ModuleMismatch} {
 		body, err := Body(stop)
 		if err != nil || !strings.HasPrefix(body, Marker+"\n") || len(body) > admissionfeedback.MaxBody {
 			t.Fatal(stop, err)
@@ -116,6 +120,13 @@ func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
 		!strings.Contains(b, "already pass on the current code") || !strings.Contains(b, "The independent check did not confirm it") ||
 		!strings.Contains(b, "close the issue") || !strings.Contains(b, "add an acceptance criterion that fails today") || strings.Contains(b, "observable") {
 		t.Fatal("already-satisfied-unconfirmed wording", b)
+	}
+	// The module-mismatch wording is fixed and names no module: the change
+	// missed the declared module, and the author checks the declaration
+	// (issue #1353).
+	if b, _ := Body(ModuleMismatch); !strings.Contains(b, "at verification.**") || !strings.Contains(b, "Stop: `module-mismatch`.") ||
+		!strings.Contains(b, "did not touch the module this issue declares") || !strings.Contains(b, "declare that module instead") {
+		t.Fatal("module-mismatch wording", b)
 	}
 	// Every other verification refusal keeps the generic wording.
 	if b, _ := Body(VerificationRefused); !strings.Contains(b, "Stop: `verification-refused`. Independent verification refused the proposed change: its tests did not demonstrate the acceptance criteria") ||

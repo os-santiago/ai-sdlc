@@ -7,9 +7,10 @@
 //     verified candidate (ParentReviewID, FeedbackSHA256, BehaviorSHA256);
 //   - verification repair: a "candidate-failed" verification refusal of the
 //     candidate, with its recorded failure summary, or a missing-tests
-//     refusal ("no-test-change" or "no-failing-test") or a publication scope
-//     refusal ("out-of-publication-scope" or "delta-too-large"), with fixed
-//     feedback (FailureSHA256; docs/operations/verification-repair.md).
+//     refusal ("no-test-change" or "no-failing-test"), a publication scope
+//     refusal ("out-of-publication-scope" or "delta-too-large") or a module
+//     mismatch refusal ("module-mismatch"), with fixed feedback
+//     (FailureSHA256; docs/operations/verification-repair.md).
 package repair
 
 import (
@@ -94,11 +95,22 @@ func PublicationScopeRefusal(reason string) bool {
 	return reason == PublicationScopeRefusals[0] || reason == PublicationScopeRefusals[1]
 }
 
+// ModuleMismatchRefusal reports whether reason is the verification refusal
+// of a candidate that changes only modules other than the one its issue
+// explicitly declares (project.ModuleMismatch, issue #1353), decided before
+// any verification pod runs. With verification repair enabled it is
+// repairable once like a publication scope refusal: its repair receives
+// fixed feedback naming the declared module, which the executor reads from
+// the issue's own declaration (scopefit.DeclaredModule), never anything
+// derived from the candidate.
+func ModuleMismatchRefusal(reason string) bool { return reason == project.ModuleMismatch }
+
 // FixedFeedbackRefusal reports whether reason is a repairable verification
 // refusal whose repair gets fixed feedback selected by the reason and an
-// empty failure summary: a missing-tests or a publication scope refusal.
+// empty failure summary: a missing-tests, a publication scope or a module
+// mismatch refusal.
 func FixedFeedbackRefusal(reason string) bool {
-	return MissingTestsRefusal(reason) || PublicationScopeRefusal(reason)
+	return MissingTestsRefusal(reason) || PublicationScopeRefusal(reason) || ModuleMismatchRefusal(reason)
 }
 
 // Assignment adds the private evidence as untrusted data and a previously

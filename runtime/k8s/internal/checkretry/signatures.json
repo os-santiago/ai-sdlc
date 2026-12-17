@@ -1,0 +1,87 @@
+{
+  "version": "ai-sdlc.check-infra-signatures/v1",
+  "description": "Infrastructure signatures of a failed required check's job log (issue #1358). Only the failed step's own section is matched: every line of the step up to its first ##[error] annotation, bounded by the bytes read (checkretry.MaxLogBytes), so an earlier step or a line after the failure never counts. A log line matches a signature when every allOf pattern of one of its alternatives matches that line and no noneOf pattern does; a killedStep signature matches only a log whose step never reported its process exit. A failed required check is an infrastructure failure only when its section matches one; any other failure keeps the required-check-failed refusal, and a re-run that fails again is refused as required-check-failed too. The job log also holds the candidate's own output (test logs, HTTP traces), so every alternative is anchored to the context of the platform's tools: a registry host or registry API path, a Docker daemon or BuildKit image resolution, a runner error annotation, or a Maven or Gradle repository transfer, and a loopback or private host (a service of the candidate's own build or compose file) never matches. A status line alone (429, 401, 5xx) never matches. Patterns are Go RE2 regular expressions. Changing this table changes the version.",
+  "signatures": [
+    {
+      "id": "registry-rate-limit",
+      "description": "A container registry refused an image pull with its rate limit, such as the anonymous Docker Hub limit on a shared runner IP: the registry's toomanyrequests error with its pull rate limit text or a registry reference, or a 429 status of a registry host or registry API path, or of the Docker daemon. A loopback or private host (localhost, 127.0.0.0/8, [::1], host.docker.internal, 10/8, 172.16/12, 192.168/16) never matches.",
+      "anyOf": [
+        {
+          "allOf": [
+            "(?i)\\btoomanyrequests\\b",
+            "(?i)(pull rate limit|increase-rate-limit|registry-1\\.docker\\.io|index\\.docker\\.io|auth\\.docker\\.io|ghcr\\.io/|quay\\.io/|gcr\\.io/|\\.pkg\\.dev/|mcr\\.microsoft\\.com/|\\.amazonaws\\.com/|/v2/[^\\s\"]+/(manifests|blobs)/)"
+          ],
+          "noneOf": [
+            "(?i)(\\blocalhost\\b|\\b127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\[::1\\]|\\bhost\\.docker\\.internal\\b|\\b10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}\\b)"
+          ]
+        },
+        {
+          "allOf": [
+            "(?i)\\b429 too many requests\\b",
+            "(?i)(registry-1\\.docker\\.io|index\\.docker\\.io|auth\\.docker\\.io|ghcr\\.io/|quay\\.io/|gcr\\.io/|\\.pkg\\.dev/|mcr\\.microsoft\\.com/|\\.amazonaws\\.com/|/v2/[^\\s\"]+/(manifests|blobs)/|error response from daemon:)"
+          ],
+          "noneOf": [
+            "(?i)(\\blocalhost\\b|\\b127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\[::1\\]|\\bhost\\.docker\\.internal\\b|\\b10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}\\b)"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "registry-auth-resolve",
+      "description": "An image reference could not be resolved because the registry's token or authorization service failed: a server error (5xx), a timeout or a connection error. A 401, 403 or 404 (a misspelled, private or missing image) is a defect of the candidate and does not match. A loopback or private host (localhost, 127.0.0.0/8, [::1], host.docker.internal, 10/8, 172.16/12, 192.168/16) never matches.",
+      "anyOf": [
+        {
+          "allOf": [
+            "(?i)\\bfailed to resolve reference\\b",
+            "(?i)(failed to authorize|failed to fetch (anonymous|oauth) token|failed to do request|unexpected status)",
+            "(?i)(\\b5[0-9][0-9] (internal server error|bad gateway|service unavailable|gateway time-?out)\\b|\\bstatus: 5[0-9][0-9]\\b|i/o timeout|tls handshake timeout|connection reset by peer|connection refused|context deadline exceeded)"
+          ],
+          "noneOf": [
+            "(?i)(\\blocalhost\\b|\\b127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\[::1\\]|\\bhost\\.docker\\.internal\\b|\\b10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}\\b)"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "runner-lost",
+      "description": "The hosted or self-hosted runner went away while the job ran, as the runner's own error annotation reports it. Only a step that never reported its process exit (##[error]Process completed with exit code N) matches: a candidate that prints this message and then fails reports one.",
+      "killedStep": true,
+      "anyOf": [
+        {
+          "allOf": [
+            "(?i)##\\[error\\]the (hosted|self-hosted) runner: .* lost communication with the server"
+          ]
+        },
+        {
+          "allOf": [
+            "(?i)##\\[error\\]the runner has received a shutdown signal\\b"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "artifact-transfer",
+      "description": "Maven or Gradle could not download an artifact from its repository because of a connection error or a server error (5xx) of the repository. A missing artifact (not found, 404) or a refused credential is a defect of the candidate and does not match. A loopback or private host (localhost, 127.0.0.0/8, [::1], host.docker.internal, 10/8, 172.16/12, 192.168/16) never matches.",
+      "anyOf": [
+        {
+          "allOf": [
+            "(?i)\\bcould not transfer artifact \\S+ from/to \\S+ \\(https?://[^)\\s]+\\)",
+            "(?i)(connection reset|connection refused|connect timed out|connection timed out|read timed out|remote host terminated the handshake|status code: 5[0-9][0-9]\\b|\\b5[0-9][0-9] (internal server error|bad gateway|service unavailable|gateway time-?out)\\b)"
+          ],
+          "noneOf": [
+            "(?i)(\\blocalhost\\b|\\b127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\[::1\\]|\\bhost\\.docker\\.internal\\b|\\b10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}\\b)"
+          ]
+        },
+        {
+          "allOf": [
+            "(?i)\\bcould not (get|head) 'https?://[^']+'",
+            "(?i)\\breceived status code 5[0-9][0-9] from server\\b"
+          ],
+          "noneOf": [
+            "(?i)(\\blocalhost\\b|\\b127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\[::1\\]|\\bhost\\.docker\\.internal\\b|\\b10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}\\b|\\b192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}\\b)"
+          ]
+        }
+      ]
+    }
+  ]
+}

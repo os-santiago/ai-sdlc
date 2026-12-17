@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/checkretry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergerecovery"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergewriter"
@@ -64,6 +65,104 @@ type Runtime struct {
 	// (cifailureflow). The journal still decides the outcome: RefuseMerge
 	// stops the publication unless a repair round of it is open.
 	RequiredCheckFailed func(context.Context, Wait)
+	// InfraRetry, when set, classifies a required check that failed for
+	// good before it is refused (issue #1358): when every failed required
+	// check failed on infrastructure (checkretry signatures), the failed
+	// jobs are re-run once per head instead. The re-run's own failure, and
+	// any other failure (or with InfraRetry unset), is refused as
+	// store.MergeRequiredCheckFailed as before, so CI-failure repair still
+	// decides on it.
+	InfraRetry InfraRetry
+	// Infra, when set, receives the bounded outcome of each infrastructure
+	// classification, for the log and the metric. It never carries forge
+	// or log text.
+	Infra func(InfraOutcome)
+	// Now, when set, replaces the wall clock of the infrastructure retry's
+	// backoff and register window (tests).
+	Now func() time.Time
+}
+
+// InfraRetry classifies the failed required checks of the expected head
+// and re-runs their failed jobs (checkretry.Client over
+// mergegate.Client.FailedRuns).
+type InfraRetry interface {
+	Classify(context.Context, mergegate.Expected) (checkretry.Classification, error)
+	Rerun(context.Context, checkretry.Classification) error
+}
+
+// Infrastructure retry bounds (issue #1358). The failed jobs of a head are
+// re-run at most store.MaxInfraRetriesPerHead times (once), no earlier than
+// InfraRetryBackoff after the failed run completed and only once every
+// workflow run of them has completed (GitHub refuses rerun-failed-jobs
+// before). Until the re-run is recorded, the controller waits for the
+// workflow runs, and out a transient forge error, for at most
+// InfraRunCompleteWindow after the failure completed: waiting spends
+// nothing, and the window fits long sibling jobs. Then it keeps today's
+// refusal. Once the re-run is recorded, a failure on a newer run attempt
+// than the recorded one is the re-run's own failure (GitHub's attempts, no
+// clock), refused as store.MergeRequiredCheckFailed. A failure still on the
+// recorded attempt is the run that was re-run: for at most
+// InfraRetryRegisterWindow after the record the controller waits for the
+// re-run to show, waits out transient forge errors, and sends the re-run
+// again while GitHub reports no newer attempt of the recorded runs (a
+// restart between the record and the call, or a transient refusal of it:
+// no re-run exists yet, so this is not a second one; GitHub refuses a re-run
+// of a run whose re-run is already queued or in progress). A re-run that
+// never showed by then is refused as store.MergeRequiredCheckFailed.
+// InfraClassifyTimeout bounds the forge reads of one classification.
+//
+// The windows compare the release manager's clock with GitHub's completion
+// time (InfraRunCompleteWindow) and with the database's record time
+// (InfraRetryRegisterWindow); skew between them only moves a window, never
+// the decision between a re-run's failure and the run that was re-run.
+const (
+	InfraRetryBackoff        = 60 * time.Second
+	InfraRunCompleteWindow   = 60 * time.Minute
+	InfraRetryRegisterWindow = 10 * time.Minute
+	InfraClassifyTimeout     = 15 * time.Second
+)
+
+// Infrastructure retry states of PollOnce. StateInfraRetry: the failed
+// jobs were re-run and the journal recorded it. StateInfraRetryWaiting: the
+// workflow run, the backoff, a transient forge error or the re-run has not
+// passed or shown yet.
+const (
+	StateInfraRetry        = "merge-required-check-infra-retry"
+	StateInfraRetryWaiting = "merge-waiting-for-infra-retry"
+)
+
+// InfraOutcome is the bounded result of one infrastructure classification:
+// a state of InfraStates, the matched signature ID (checkretry table) and a
+// cause of InfraCauses for a classification that kept today's refusal.
+type InfraOutcome struct {
+	PullRequest             int
+	State, Signature, Cause string
+}
+
+// InfraStates is the closed set of InfraOutcome states.
+//
+// infra-retry-exhausted is the re-run's own failure: refused as
+// required-check-failed, with the signature of the failure it re-ran, so
+// platform noise stays visible without hiding a candidate defect from
+// CI-failure repair.
+var InfraStates = []string{"not-infrastructure", "classification-unavailable", "backoff", "run-pending", "rerun-requested", "rerun-failed", "rerun-pending", "rerun-not-registered", "infra-retry-exhausted"}
+
+// InfraCauses is the closed set of InfraOutcome causes.
+var InfraCauses = []string{"", checkretry.CauseNoSignature, checkretry.CauseNotActions, checkretry.CauseTooMany, "permission-actions-read", "permission-actions-write", "rate-limited", "forge-refused", "run-not-completed", "unavailable"}
+
+// infraCause names a forge error of the infrastructure retry with a cause
+// of InfraCauses: permission for a missing Actions permission (read or
+// write), rate-limited and forge-refused for the forge's other refusals.
+func infraCause(e error, permission string) string {
+	switch {
+	case errors.Is(e, checkretry.ErrPermission):
+		return permission
+	case errors.Is(e, checkretry.ErrRateLimited):
+		return "rate-limited"
+	case errors.Is(e, checkretry.ErrRefused):
+		return "forge-refused"
+	}
+	return "unavailable"
 }
 
 // RequiredCheckFailedTimeout bounds the RequiredCheckFailed hook, so the
@@ -380,6 +479,29 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			// here. A refusal that cannot be recorded is retried next poll.
 			// While an external review round may still push a new head
 			// (store.ErrMergeRoundOpen) the publication waits instead.
+			if r.InfraRetry != nil {
+				// An infrastructure failure is re-run once per head
+				// instead (issue #1358); any other failure, or one that
+				// cannot be classified, is refused as before.
+				step := r.infraRetry(ctx, j, publicationID, c, fact, want, gp, observed)
+				if step.err != nil || step.state != "" || step.wait {
+					if step.wait {
+						wait := waitFor(step.observed)
+						if step.state != "" {
+							wait.State = step.state
+						}
+						wait.PublicationID, wait.CandidateID, wait.ProjectSHA256, wait.Expected = publicationID, c.CandidateID, p.ProjectSHA256, want
+						waited = &wait
+						if r.Waiting != nil {
+							r.Waiting(wait)
+						}
+						return wait.State, nil
+					}
+					return step.state, step.err
+				}
+				observed = step.observed
+			}
+			stopState := StateRequiredCheckFailed
 			if r.RequiredCheckFailed != nil {
 				failed := waitFor(observed)
 				failed.State, failed.PublicationID, failed.CandidateID, failed.ProjectSHA256, failed.Expected = StateRequiredCheckFailed, publicationID, c.CandidateID, p.ProjectSHA256, want
@@ -414,10 +536,10 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			default:
 				if r.Stopped != nil {
 					stop := waitFor(observed)
-					stop.State, stop.PublicationID, stop.CandidateID, stop.ProjectSHA256, stop.Expected = StateRequiredCheckFailed, publicationID, c.CandidateID, p.ProjectSHA256, want
+					stop.State, stop.PublicationID, stop.CandidateID, stop.ProjectSHA256, stop.Expected = stopState, publicationID, c.CandidateID, p.ProjectSHA256, want
 					r.Stopped(stop)
 				}
-				return StateRequiredCheckFailed, nil
+				return stopState, nil
 			}
 		}
 		if !observed.Ready {
@@ -449,6 +571,167 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		return "merge-stopped", e
 	}
 	return "merge-complete", nil
+}
+
+// infraStep is the result of the infrastructure retry step: a refusal
+// (store.MergeRequiredCheckFailed) with the fresh observation to sign it on,
+// or a state for this poll (a wait when wait is set; an empty state of a
+// wait is the observation's own wait state), or an error.
+type infraStep struct {
+	observed mergegate.Observation
+	state    string
+	wait     bool
+	err      error
+}
+
+func (r Runtime) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r Runtime) infraOutcome(pullRequest int, state, signature, cause string) {
+	if r.Infra != nil {
+		r.Infra(InfraOutcome{PullRequest: pullRequest, State: state, Signature: signature, Cause: cause})
+	}
+}
+
+// transient reports whether a forge error of the infrastructure retry may
+// pass by waiting: any error but a missing permission.
+func transient(e error) bool { return !errors.Is(e, checkretry.ErrPermission) }
+
+// infraRetry decides a required check that failed for good on the expected
+// head (issue #1358). It classifies the failed required checks' logs; when
+// every one failed on infrastructure it re-runs their failed jobs once per
+// head, recording the re-run in the merge journal first (so a restart never
+// spends a second one). Every refusal it returns is
+// store.MergeRequiredCheckFailed: for a failure without a signature, a
+// classification that cannot be read, a refused re-run, and the re-run's own
+// failure alike, so a candidate defect is never hidden from CI-failure
+// repair. An observation that went stale on the way is a wait.
+func (r Runtime) infraRetry(ctx context.Context, j *store.MergeJournal, publicationID string, c publication.Command, fact store.PublishedRecord, want mergegate.Expected, gp mergegate.Policy, observed mergegate.Observation) infraStep {
+	pr := want.PullRequest
+	retry, retried, e := j.InfraRetryOf(ctx, publicationID, want.HeadSHA)
+	if e != nil {
+		return infraStep{state: "merge-observation-unavailable", err: ErrMerge}
+	}
+	classifyCtx, cancel := context.WithTimeout(ctx, InfraClassifyTimeout)
+	cls, e := r.InfraRetry.Classify(classifyCtx, want)
+	cancel()
+	waiting := infraStep{observed: observed, state: StateInfraRetryWaiting, wait: true}
+	refuse := func() infraStep {
+		// The forge reads took time: the refusal binds a fresh terminal
+		// observation of the same head. A gate that turned ready or
+		// pending meanwhile is a wait, never a refusal.
+		fresh, e := r.Gates.Collect(ctx, want, gp)
+		if e != nil {
+			return infraStep{state: "merge-observation-unavailable", err: ErrMerge}
+		}
+		if fresh.Ready || !fresh.RequiredCheckFailed || fresh.Expected != want {
+			return infraStep{observed: fresh, wait: true}
+		}
+		return infraStep{observed: fresh}
+	}
+	registering := retried && r.now().Before(retry.RecordedAt.Add(InfraRetryRegisterWindow))
+	// Before the record, waiting spends nothing until the window after the
+	// failure ends.
+	early := !retried && !cls.CompletedAt.IsZero() && r.now().Before(cls.CompletedAt.Add(InfraRunCompleteWindow))
+	switch {
+	case e != nil:
+		cause := infraCause(e, "permission-actions-read")
+		r.infraOutcome(pr, "classification-unavailable", "", cause)
+		if transient(e) && (registering || early) {
+			// A transient forge or log host error (5xx, a rate limit, a
+			// log not yet available): wait for it within the window.
+			return waiting
+		}
+		return refuse()
+	case !cls.Infrastructure():
+		r.infraOutcome(pr, "not-infrastructure", "", cls.Cause)
+		return refuse()
+	case retried && cls.After(retry.Runs):
+		// Every failed job ran on a newer attempt than the recorded one:
+		// the re-run itself failed. One re-run per head is spent; the
+		// failure is refused like any other, with the signature in the
+		// outcome so platform noise stays visible.
+		r.infraOutcome(pr, "infra-retry-exhausted", cls.Signature, "")
+		return refuse()
+	case registering && cls.RunsCompleted && !cls.Advanced(retry.Runs):
+		// Recorded, but GitHub reports no newer attempt of the recorded
+		// runs: the re-run was not sent (a restart between the record and
+		// the call) or was refused transiently. Sending it now is the
+		// head's one re-run, not a second, and only of the recorded runs,
+		// never of a workflow run that failed since. If an earlier call was
+		// accepted but its response lost, its re-run is queued or in
+		// progress: GitHub refuses to re-run such a run (a transient
+		// refusal here), and its newer attempt shows on a later poll.
+		resend := cls
+		resend.Runs = retry.Runs
+		return r.rerun(ctx, pr, resend, observed, refuse)
+	case registering:
+		// The re-run has started or is about to show.
+		r.infraOutcome(pr, "rerun-pending", cls.Signature, "")
+		return waiting
+	case retried:
+		// The re-run never showed within the window. The check did not
+		// fail twice on infrastructure: today's refusal, with the
+		// diagnostic.
+		r.infraOutcome(pr, "rerun-not-registered", cls.Signature, "")
+		return refuse()
+	case !cls.RunsCompleted:
+		// GitHub re-runs the failed jobs of a completed workflow run only:
+		// wait for the run's other jobs before the head's one re-run.
+		if early {
+			r.infraOutcome(pr, "run-pending", cls.Signature, "")
+			return waiting
+		}
+		r.infraOutcome(pr, "classification-unavailable", cls.Signature, "run-not-completed")
+		return refuse()
+	case r.now().Before(cls.CompletedAt.Add(InfraRetryBackoff)):
+		r.infraOutcome(pr, "backoff", cls.Signature, "")
+		return waiting
+	}
+	step := refuse()
+	if step.err != nil || step.wait {
+		return step
+	}
+	// The record's signed gate names the run attempts that are re-run, so
+	// a later poll tells the re-run's own failure from them.
+	record := step.observed
+	record.InfraRetryRuns = cls.Runs
+	request, state, e := r.sign(ctx, publicationID, c, fact, want, record)
+	if e != nil {
+		return infraStep{state: state, err: e}
+	}
+	switch e = j.RecordInfraRetry(ctx, request); {
+	case errors.Is(e, store.ErrMergeRoundOpen):
+		return infraStep{observed: step.observed, wait: true}
+	case errors.Is(e, store.ErrInfraRetrySpent):
+		// Recorded meanwhile: the next poll decides on it.
+		return infraStep{observed: step.observed, state: StateInfraRetryWaiting, wait: true}
+	case e != nil:
+		return infraStep{state: "merge-infra-retry-denied", err: ErrMerge}
+	}
+	return r.rerun(ctx, pr, cls, observed, refuse)
+}
+
+// rerun sends the recorded re-run. A missing Actions write permission keeps
+// today's refusal, with the diagnostic; a transient refusal (rate limit,
+// 5xx, 409, a run that has not completed) waits, and a later poll sends it
+// again within the register window while GitHub reports no newer attempt.
+// The record stays either way: the head never gets a second re-run.
+func (r Runtime) rerun(ctx context.Context, pr int, cls checkretry.Classification, observed mergegate.Observation, refuse func() infraStep) infraStep {
+	e := r.InfraRetry.Rerun(ctx, cls)
+	if e == nil {
+		r.infraOutcome(pr, "rerun-requested", cls.Signature, "")
+		return infraStep{state: StateInfraRetry}
+	}
+	r.infraOutcome(pr, "rerun-failed", cls.Signature, infraCause(e, "permission-actions-write"))
+	if transient(e) {
+		return infraStep{observed: observed, state: StateInfraRetryWaiting, wait: true}
+	}
+	return refuse()
 }
 
 // sign re-checks the selected publication and the authority, then signs a

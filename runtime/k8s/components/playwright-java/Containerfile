@@ -43,6 +43,7 @@ ARG UBUNTU_SNAPSHOT=20261205T000000Z
 WORKDIR /build
 COPY components/playwright-java/mirror.js /opt/playwright-mirror.js
 RUN echo "APT::Snapshot \"$UBUNTU_SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot \
+    && printf 'Acquire::Retries "5";\nAcquire::http::Timeout "60";\nAcquire::https::Timeout "60";\n' > /etc/apt/apt.conf.d/80retries \
     && apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && fetch() { \
          out=$1 sum=$2; shift 2; mkdir -p "$(dirname "$out")"; \
@@ -104,13 +105,14 @@ COPY --from=driver /opt/maven /opt/maven
 # and the browser revisions match because the versions do.
 RUN --mount=type=bind,from=driver,source=/opt,target=/mnt/driver \
     echo "APT::Snapshot \"$UBUNTU_SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot \
+    && printf 'Acquire::Retries "5";\nAcquire::http::Timeout "60";\nAcquire::https::Timeout "60";\n' > /etc/apt/apt.conf.d/80retries \
     && { /mnt/driver/playwright-driver/node /mnt/driver/playwright-mirror.js /mnt/driver/playwright-mirror 8099 & } \
     && mirror=$! \
     && sleep 1 \
     && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD= PLAYWRIGHT_DOWNLOAD_HOST=http://127.0.0.1:8099 \
        /mnt/driver/playwright-driver/node /mnt/driver/playwright-driver/cli.js install --with-deps chromium \
     && kill "$mirror" \
-    && rm -f /etc/apt/apt.conf.d/50snapshot \
+    && rm -f /etc/apt/apt.conf.d/50snapshot /etc/apt/apt.conf.d/80retries \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/apt /var/log/dpkg.log /tmp/* /root/.cache \
     && [ -z "$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 \( -name 'firefox*' -o -name 'webkit*' \))" ] \
     && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" \

@@ -1,0 +1,2 @@
+2026-12-16T18:02:41.0000000Z [ERROR] Failed to execute goal on project rest-villains: Could not resolve dependencies for project io.quarkus.sample.superheroes:rest-villains:jar:1.0: Could not find artifact io.quarkus:quarkus-not-a-module:jar:3.30.1 in central (https://repo.maven.apache.org/maven2)
+2026-12-16T18:02:41.1000000Z ##[error]Process completed with exit code 1.

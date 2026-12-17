@@ -1,0 +1,3 @@
+2026-12-16T18:02:11.0000000Z #5 [internal] load metadata for docker.io/library/eclipse-temurin:21-jre
+2026-12-16T18:02:12.0000000Z #5 ERROR: failed to resolve reference "docker.io/library/eclipse-temurin:21-jre": failed to authorize: failed to fetch anonymous token: unexpected status from GET request to https://auth.docker.io/token?scope=repository%3Alibrary%2Feclipse-temurin%3Apull&service=registry.docker.io: 503 Service Unavailable
+2026-12-16T18:02:12.1000000Z ##[error]buildx failed with: ERROR: failed to solve

@@ -19,6 +19,9 @@ the unit tests only, and CI also ran the integration tests
   with the `repo` scope (`public_repo` is enough for a public repository).
   A fine-grained token reports no scopes, so the components that check
   scopes refuse it ([external review repair](operations/external-review-repair.md)).
+  The publication credential also needs GitHub Actions read and write, which
+  the `repo` scope includes, to re-run a required check that failed on
+  infrastructure ([infrastructure retry](operations/merge-controller.md#infrastructure-retry)).
 - **A GitHub Actions check that runs your tests on every pull request.**
   Verification is configured to match it, and the merge rule requires it.
   A repository without one gets a placeholder check named `test`; add the job
@@ -210,6 +213,55 @@ review notes name what was found; undo a change the notes show is wrong.
 Each file is tokenized once, so the scan stays linear: about 1.3 s for 2,000
 files and 16 MiB.
 
+### Avoid anonymous Docker Hub pulls in required CI
+
+Docker Hub limits anonymous image pulls per IP address, and GitHub-hosted
+runners share their IP addresses. A required check whose tests pull images
+anonymously (Testcontainers' Ryuk, Quarkus Dev Services, a database image)
+can then fail with `429 Too Many Requests` or `toomanyrequests` before any of
+the candidate's code runs. The merge controller recognizes such a failure,
+re-runs the failed jobs once; a re-run that fails again is refused as
+`required-check-failed`, like any failing check
+([infrastructure retry](operations/merge-controller.md#infrastructure-retry)).
+A finished, reviewed delivery is still lost when the re-run hits the limit
+too, so configure the required workflow not to pull from Docker Hub
+anonymously. Use one of these options:
+
+- **A public mirror.** Point Testcontainers and the framework's container
+  services at a registry mirror. os-santiago/quarkus-super-heroes#99 sets two
+  variables on the required job and uses Google's public Docker Hub mirror:
+
+  ```yaml
+  jobs:
+    build:
+      runs-on: ubuntu-latest
+      env:
+        # Prefixes Docker Hub images without an explicit registry
+        # (testcontainers/ryuk, for example) with the mirror.
+        TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/
+        # Quarkus' default PostgreSQL Dev Services image names docker.io
+        # explicitly, so the prefix does not rewrite it: point it at the
+        # same image on the mirror.
+        QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/postgres:18
+  ```
+
+  Each Dev Services image that names `docker.io` explicitly needs its own
+  variable (for example `QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME`). A mirror
+  caches only what it has been asked for, so run the workflow once and check
+  that every image resolves.
+- **Authenticated pulls.** Log in before the tests, for example with
+  `docker/login-action` and a read-only Docker Hub access token stored as a
+  repository secret. An authenticated account has its own limit, which does
+  not depend on the runner's IP.
+- **Your own registry or pull-through cache.** Use the same prefix variable
+  with your registry's host.
+
+To find the pulls, search the required workflow's last log for `Pulling docker
+image`, `Pulling from` or `docker.io/`. The review notes do not check this
+yet; follow-up issue
+[#1376](https://github.com/os-santiago/ai-sdlc/issues/1376) tracks an
+onboarding warning for it.
+
 ## 4. Check it locally before installing
 
 You can reproduce one verification run with podman before you install. Treat
@@ -329,9 +381,23 @@ A change to a key file is a harness change and is refused, except Maven
   test configuration) may not change.
 - `maxChangedFiles` (proposal: 8), `maxChangedBytes` (64 KiB, counting each
   changed file's whole new content) and `maxFileBytes` (32 KiB).
+- `outOfScopeModules` (optional): the repository's other modules, which
+  publication never takes. The proposal lists every module the checkout
+  declares (Maven and Gradle modules, directories with their own build file)
+  that no `allow` glob reaches, for example `ui-super-heroes` when only the
+  REST services are verified. Admission refuses an issue whose module
+  declaration names only these modules (`scope-out-of-bounds`, see
+  [scope fit](operations/admission-feedback.md#scope-fit-1338)) instead of
+  letting the generator change another module. The list grants and denies no
+  path. To deliver to one of these modules, add its source globs to `allow`
+  (and its tests to `verification`) and remove it from the list.
 
 A candidate outside them is refused as `out-of-publication-scope` or
 `delta-too-large` ([publication scope refusals](operations/verification-repair.md#publication-scope-refusals)).
+An issue that declares one module (a `type(module):` title, a `Module:` line
+or the issue form's module field) must be changed in that module: a
+candidate that changes only other modules is refused as `module-mismatch`
+([module mismatch refusals](operations/verification-repair.md#module-mismatch-refusals)).
 Raise a limit only when your typical change needs it; otherwise **split big
 issues**: one observable outcome per issue, each small enough to change a
 handful of files with its tests. Write each with an `## Acceptance criteria`

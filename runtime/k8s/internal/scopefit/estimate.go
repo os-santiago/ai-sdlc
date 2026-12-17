@@ -190,16 +190,35 @@ func (s Scope) declarations(title, body string) (declarations [][]string, mentio
 			}
 		}
 	}
-	declare := func(text string) {
-		list, rest := s.leadingList(text)
+	declare := func(text string, _ bool) {
+		list, rest, incomplete := s.leadingList(text)
+		// An incomplete list ("Modules: frontend, unknown-module") may name
+		// in-scope code the manifest does not know: its out-of-scope
+		// modules are then no declaration that could refuse.
+		if incomplete {
+			list = slices.DeleteFunc(list, func(m string) bool { return slices.Contains(s.outside, m) })
+		}
 		if len(list) > 0 {
 			declarations = append(declarations, list)
 		}
 		mention(rest, false)
 	}
+	scanDeclarations(title, body, declare, mention)
+	return declarations, mentioned
+}
+
+// scanDeclarations calls declare with the text of each explicit module
+// declaration of an issue (the title's conventional scope, each
+// "Module:"/"Modules:" line, the first non-empty line of the issue form's
+// module field) and mention with every other text that may name a module
+// (the title's other words, distinctive when bare, "Services:"/
+// "Components:" lines and the field's other lines). Fenced lines, excluded
+// sections and negated lines are skipped. declare's second argument reports
+// the title's scope.
+func scanDeclarations(title, body string, declare func(string, bool), mention func(string, bool)) {
 	rest := title
 	if scope := titleScope.FindStringSubmatch(title); scope != nil {
-		declare(scope[1])
+		declare(scope[1], true)
 		rest = title[len(scope[0]):]
 	}
 	for _, m := range titleWord.FindAllStringSubmatch(rest, -1) {
@@ -227,7 +246,7 @@ func (s Scope) declarations(title, body string) (declarations [][]string, mentio
 		}
 		switch m := moduleLine.FindStringSubmatch(line); {
 		case m != nil:
-			declare(m[1])
+			declare(m[1], false)
 		case labelLine.MatchString(line):
 			mention(labelLine.FindStringSubmatch(line)[1], false)
 		case inField && strings.TrimSpace(line) != "" && !noAnswer.MatchString(line):
@@ -235,41 +254,78 @@ func (s Scope) declarations(title, body string) (declarations [][]string, mentio
 				mention(line, false)
 			} else {
 				fieldAnswered = true
-				declare(line)
+				declare(line, false)
 			}
 		}
 	}
-	return declarations, mentioned
 }
 
 // noAnswer is an unanswered issue-form field.
 var noAnswer = regexp.MustCompile(`(?i)^\s*(_no response_|n/?a|none|-)\s*$`)
 
 // leadingList splits a declaration into the known modules its leading list
-// names and the rest of the text.
-func (s Scope) leadingList(text string) (list []string, rest string) {
+// names and the rest of the text. incomplete reports a list that goes on
+// past an unknown plain name: one right after a separator, or right before
+// one ("frontend, unknown-module, backend"), rather than prose ("frontend
+// (the UI)", "frontend needs it").
+func (s Scope) leadingList(text string) (list []string, rest string, incomplete bool) {
 	locs := listToken.FindAllStringIndex(text, -1)
+	afterSeparator := false
 	for i, loc := range locs {
 		raw := text[loc[0]:loc[1]]
-		switch strings.ToLower(raw) {
-		case ",", "and", "y", "e", "/", "&", "+":
+		if listSeparator(raw) {
+			afterSeparator = true
 			continue
 		}
-		token := strings.Trim(raw, "`*_'\"")
+		// As in plainList, a token ending in ".", ";" or ":" inside or
+		// outside its quotes ("`a`." and "`a.`") ends the list.
+		trimmed := strings.TrimRight(raw, ".;:")
+		token := strings.Trim(trimmed, "`*_'\"")
 		end := strings.TrimRight(token, ".;:")
+		stop := trimmed != raw || end != token
+		end = strings.TrimSuffix(end, "/")
 		m := s.moduleNamed(end, false)
 		if m == "" {
-			return list, text[locs[i][0]:]
+			m = s.outsideNamed(end)
+		}
+		if m == "" {
+			beforeSeparator := !stop && i+1 < len(locs) && listSeparator(text[locs[i+1][0]:locs[i+1][1]])
+			incomplete = len(list) > 0 && unknownPath(end) && (afterSeparator || beforeSeparator)
+			return list, text[locs[i][0]:], incomplete
 		}
 		addName(&list, m)
-		if end != token || strings.TrimRight(raw, ".;:") != raw {
+		afterSeparator = false
+		if stop {
 			if i+1 < len(locs) {
-				return list, text[locs[i+1][0]:]
+				return list, text[locs[i+1][0]:], false
 			}
-			return list, ""
+			return list, "", false
 		}
 	}
-	return list, ""
+	return list, "", false
+}
+
+// unknownPathName is a clean relative path of plain segments, of any depth.
+var unknownPathName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
+
+// unknownPath reports whether an unknown list token could be a module path
+// a manifest holds (a clean relative path of plain segments, any depth, at
+// most project.MaxOutOfScopeModuleBytes), so that it continues a list
+// ("frontend, packages/web/src/features/search"): wider than
+// ValidModuleName, which bounds the names verification and a repair note
+// use.
+func unknownPath(token string) bool {
+	return len(token) <= project.MaxOutOfScopeModuleBytes && unknownPathName.MatchString(token) && project.CleanPath(token) == nil
+}
+
+// listSeparator reports a token that separates the names of a declaration
+// list.
+func listSeparator(token string) bool {
+	switch strings.ToLower(token) {
+	case ",", "and", "y", "e", "/", "&", "+":
+		return true
+	}
+	return false
 }
 
 // moduleNamed is the known module a value names exactly, or by its last
@@ -277,7 +333,7 @@ func (s Scope) leadingList(text string) (list []string, rest string) {
 // bare title word) must hold "-", "_" or "/", so ordinary words never name
 // a module.
 func (s Scope) moduleNamed(value string, distinctive bool) string {
-	if value == "" || value == "." || len(value) > 200 {
+	if value == "" || value == "." || len(value) > project.MaxOutOfScopeModuleBytes {
 		return ""
 	}
 	if distinctive && !strings.ContainsAny(value, "-_/") {
@@ -289,6 +345,29 @@ func (s Scope) moduleNamed(value string, distinctive bool) string {
 	found := ""
 	for _, m := range s.modules {
 		if m != "." && strings.Contains(m, "/") && m[strings.LastIndex(m, "/")+1:] == value {
+			if found != "" {
+				return ""
+			}
+			found = m
+		}
+	}
+	return found
+}
+
+// outsideNamed is the out-of-scope module (publication.outOfScopeModules) a
+// value names exactly, or by its last segment when that is unique among
+// them, or "". Only an explicit declaration names one (leadingList): a
+// mention of an out-of-scope module is no evidence.
+func (s Scope) outsideNamed(value string) string {
+	if value == "" || value == "." || len(value) > project.MaxOutOfScopeModuleBytes {
+		return ""
+	}
+	if slices.Contains(s.outside, value) {
+		return value
+	}
+	found := ""
+	for _, m := range s.outside {
+		if strings.Contains(m, "/") && m[strings.LastIndex(m, "/")+1:] == value {
 			if found != "" {
 				return ""
 			}
@@ -397,10 +476,24 @@ func (s Scope) judge(declared, largest, mentioned []string, paths []named, trunc
 		}
 	}
 	if !inside && !truncated {
-		declaredInScope, unscoped := false, len(declared) > 0
+		declaredInScope, unscoped, declaredOutside := false, len(declared) > 0, false
 		for _, m := range declared {
 			if s.moduleAllowed(m) {
 				declaredInScope, unscoped = true, false
+			}
+			if slices.Contains(s.outside, m) {
+				declaredOutside = true
+			}
+		}
+		// A declaration of out-of-scope modules (#1353) refuses only when
+		// the issue names no in-scope module in a declaration context
+		// either: the rest of a declaration line ("Module: ui (frontend)
+		// and rest-villains"), a "Services:"/"Components:" line, the title.
+		if unscoped && declaredOutside {
+			for _, m := range mentioned {
+				if s.moduleAllowed(m) {
+					unscoped = false
+				}
 			}
 		}
 		e.OutOfBounds = unscoped || (hardOutside && !declaredInScope)

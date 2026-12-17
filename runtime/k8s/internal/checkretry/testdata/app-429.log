@@ -1,0 +1,7 @@
+2026-12-16T18:02:09.9001234Z [INFO] Running io.quarkus.sample.superheroes.fight.FightResourceTest
+2026-12-16T18:02:10.1000000Z 2026-12-16 18:02:10,100 WARN  [io.qua.sam.sup.fig.RateLimitFilter] (executor-thread-1) Rejected GET /api/fights/randomfighters with 429 Too Many Requests (toomanyrequests, limit 10/s, registry of clients: 1)
+2026-12-16T18:02:10.1100000Z 2026-12-16 18:02:10,110 ERROR [io.qua.sam.sup.fig.cli.HeroClient] (executor-thread-1) Hero service answered 429 Too Many Requests from http://localhost:8083/api/heroes/random
+2026-12-16T18:02:10.4000000Z [ERROR] Tests run: 8, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 3.1 s <<< FAILURE! -- in io.quarkus.sample.superheroes.fight.FightResourceTest
+2026-12-16T18:02:10.4300000Z org.opentest4j.AssertionFailedError: expected: <200> but was: <429>
+2026-12-16T18:02:20.0000000Z [INFO] BUILD FAILURE
+2026-12-16T18:02:20.0100000Z ##[error]Process completed with exit code 1.

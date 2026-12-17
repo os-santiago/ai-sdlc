@@ -106,9 +106,27 @@ Scope fit estimates, before any generation, whether the issue fits one change
 of the repository's publication scope. It reads only the issue and the
 reviewed project manifest the current policy binds (the digest-checked file
 every component already mounts, or a built-in reference): the
-`publication.allow` and `deny` globs, `maxChangedFiles`, the verification
-test globs and the Tekton module and npm directories. It makes no model call
-and no forge call, and it does not run when the policy binds no manifest.
+`publication.allow` and `deny` globs, `maxChangedFiles`, the optional
+`publication.outOfScopeModules`, the verification test globs and the Tekton
+module and npm directories. It makes no model call and no forge call, and it
+does not run when the policy binds no manifest.
+
+A module name the manifest does not know is no evidence. A manifest that
+lists the repository's other modules in `publication.outOfScopeModules`
+(init-manifest writes it; issue #1353) makes them known as out of scope: an
+issue whose explicit declarations (title scope, `Module:` line, module form
+field) name only such modules, that names no file inside the scope, and
+that names no in-scope module in a declaration context either (the rest of a
+declaration line, as in `Module: ui-super-heroes (frontend) and
+rest-villains` or `Module: ui-super-heroes, needs rest-villains endpoint`, a
+`Services:`/`Components:` line, or the title), is refused as
+`scope-out-of-bounds` before any generation. quarkus-super-heroes
+#92 declared `ui-super-heroes` while the beta manifest published only
+`rest-heroes` and `rest-villains`: it was admitted and delivered as a change
+to `rest-villains`; with `ui-super-heroes` listed it is refused. Only an
+explicit declaration names an out-of-scope module: a mention, or a file path
+in one, stays no evidence, and an entry the allow list reaches or that holds
+a Tekton module or npm directory is ignored.
 
 The comment never quotes the issue. A `needs-split` comment adds one line
 naming the modules or surfaces it counted, as the manifest calls them (for
@@ -397,7 +415,8 @@ The stops, all derived from enumerated journal values only:
 | `generation-no-change` | generation | An initial generation (attempt 1) ended with SCC's no-change exit 10 ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)) | Make the acceptance criteria concrete and observable, or close the issue if the change exists |
 | `repair-no-change` | generation | A verification repair exited 10, or a verification or review repair's net tree was unchanged ([a repair without a change](verification-repair.md#a-repair-without-a-change)); the comment says the change was sent back for repair, without naming the stage that sent it | Make the criteria demonstrable by a test that fails before and passes after the change, and unambiguous |
 | `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry, a review repair that exited 10) | Split a large request, or retry; ask the operator if it repeats |
-| `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow, for any refusal other than the next row's | Make each criterion observable by a test |
+| `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow, for any refusal other than the next two rows' | Make each criterion observable by a test |
+| `module-mismatch` | verification | A `verification-refused` stop whose stop record names the `module-mismatch` decision: every file the candidate changed is in a module other than the one the issue declares ([module mismatch refusals](verification-repair.md#module-mismatch-refusals)) | Check that the declared module is the one that must change; name the behavior it must show, or declare the right module |
 | `already-satisfied-unconfirmed` | verification | A `verification-refused` stop whose refusal is the `no-failing-test` of an [unconfirmed already-satisfied decision](#already-satisfied-but-unconfirmed): tests the candidate wrote or changed for the criteria already passed on the current code (`evidence=new-tests` or `evidence=modified-files`), and the independent check did not confirm it (`review=disagreed`, `uncertain` or `not-asked`) | Close the issue if the behavior already works; otherwise add a criterion that fails today (an input and the expected result that the current code gets wrong) |
 | `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
 | `criterion-conflict` | review | The independent review found that two acceptance criteria contradict each other, or that one cannot be met under the project's verification (for example it names a test level verification never runs, or one that cannot observe the behavior), and stopped without a repair ([criterion conflicts](independent-review-controller.md#criterion-conflicts)) | Reconcile the criteria: remove or reword the conflicting ones so that each can be shown by a test verification runs; ask for a behavior and its result rather than a test level |

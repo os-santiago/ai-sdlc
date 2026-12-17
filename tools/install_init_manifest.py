@@ -55,6 +55,7 @@ what is out of scope.
 """
 import argparse
 from contextlib import contextmanager
+import fnmatch
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -257,6 +258,101 @@ def _maven_modules(root, files):
                 and (root / _prefix(module) / 'src' / 'test').is_dir():
             modules.append(module)
     return modules
+
+
+# Build files that mark a module directory (_repository_modules).
+MODULE_BUILD_FILES = ('pom.xml', 'build.gradle', 'build.gradle.kts', 'package.json', 'go.mod', 'pyproject.toml',
+                      'setup.py', 'Cargo.toml')
+MAX_OUT_OF_SCOPE = 64
+# Bytes of one publication.outOfScopeModules entry (the Go manifest bound).
+MAX_OUT_OF_SCOPE_BYTES = 256
+
+
+def _repository_modules(root, files):
+    """Every module directory the checkout declares, tests or not: the Maven
+    root pom's modules, the Gradle settings' includes, and any directory up
+    to two levels deep with a build file of its own (MODULE_BUILD_FILES).
+    Sorted; never the root."""
+    found = set()
+    pom = _xml(_read(root / 'pom.xml'))
+    if pom is not None:
+        for module in list(dict.fromkeys(m.text for m in pom.iter('module') if m.text))[:4 * MAX_MODULES]:
+            module = _clean_module(module)
+            if module and module != '.' and (root / module).is_dir():
+                found.add(module)
+    text = _strip_block_comments(_read(root / 'settings.gradle') or _read(root / 'settings.gradle.kts'))
+    text = re.sub(r'(^|\s)//[^\n]*', r'\1', text)
+    for call in re.findall(r'include\s*\(?([^)\n]*)', text):
+        for name in re.findall(r'["\']([^"\']+)["\']', call):
+            module = _clean_module(name.lstrip(':').replace(':', '/'))
+            if module and module != '.' and (root / module).is_dir():
+                found.add(module)
+    for f in files:
+        directory, _, name = f.rpartition('/')
+        if directory and directory.count('/') <= 1 and name in MODULE_BUILD_FILES:
+            found.add(directory)
+    return sorted(found)
+
+
+def _glob_covers(pattern, directory):
+    """Whether a glob and a directory are one inside the other: their common
+    leading segments match, or the glob reaches '**' (the runtime's
+    scopefit.globCovers)."""
+    for glob_part, dir_part in zip(pattern.split('/'), directory.split('/')):
+        if glob_part == '**':
+            return True
+        if not fnmatch.fnmatchcase(dir_part, glob_part):
+            return False
+    return True
+
+
+def _out_of_scope_modules(root, files, allow):
+    """The repository's modules that no publication allow glob reaches
+    (publication.outOfScopeModules, issue #1353), without documentation or
+    test directories and modules nested in another listed one, at most
+    MAX_OUT_OF_SCOPE. A module path longer than MAX_OUT_OF_SCOPE_BYTES is
+    skipped."""
+    out = []
+    for module in _repository_modules(root, files):
+        parts = module.lower().split('/')
+        if parts[0] in ('docs', 'doc') or any(p in ('test', 'tests', '__tests__', 'testdata', 'e2e', 'spec', 'it')
+                                              for p in parts):
+            continue
+        # A path the manifest could not hold is skipped, never fatal.
+        if (not _path_ok(module) or len(module.encode()) > MAX_OUT_OF_SCOPE_BYTES or any(c in module for c in '*?')
+                or any(_glob_covers(g, module) for g in allow)):
+            continue
+        if any(module.startswith(o + '/') for o in out):
+            continue
+        out.append(module)
+    return out[:MAX_OUT_OF_SCOPE]
+
+
+# Bytes kept free in a proposed manifest for replacing the rulesetID
+# placeholder with a real ruleset ID (at most 10 digits) by hand.
+RULESET_HEADROOM = 32
+
+
+def serialize_manifest(manifest):
+    """The exact bytes write_manifest writes, which validate_manifest and the
+    installer's loaders (project_install.load, the Go loader) bound."""
+    return (json.dumps(manifest, indent=2) + '\n').encode()
+
+
+def _fit_out_of_scope(manifest, outside):
+    """Keep the longest leading part of the sorted out-of-scope modules that
+    fits the written manifest (serialize_manifest) within its byte bound
+    (project_install.MAX_BYTES) with RULESET_HEADROOM to spare, and drop the
+    field when none fits. Returns the modules kept."""
+    publication = manifest['publication']
+    kept = list(outside)
+    while kept:
+        publication['outOfScopeModules'] = kept
+        if len(serialize_manifest(manifest)) + RULESET_HEADROOM <= project_install.MAX_BYTES:
+            return kept
+        kept = kept[:-1]
+    publication.pop('outOfScopeModules', None)
+    return kept
 
 
 def _strip_block_comments(text):
@@ -1907,12 +2003,31 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
         verification, publication = {'go': _go, 'node': _node, 'python': _python}[ecosystem](root, notes)
     _compose_notes(found['compose'], verification.get('services'), notes)
     publication.update(PUBLICATION_LIMITS)
+    outside = _out_of_scope_modules(root, _walk(root), publication['allow'])
+    if outside:
+        publication['outOfScopeModules'] = outside
+    outside_note = len(notes)
     contexts = [check] if check else _required_checks(found, ecosystem, notes)[0]
     manifest = {'version': VERSION, 'repository': repository, 'baseBranch': 'main', 'verification': verification,
                 'publication': publication,
                 'merge': dict({'rulesetID': RULESET_PLACEHOLDER,
                                'required': [{'context': c, 'appID': GITHUB_ACTIONS_APP_ID} for c in contexts]},
                               **MERGE_FLOOR)}
+    if outside:
+        kept = _fit_out_of_scope(manifest, outside)
+        if kept:
+            dropped = len(outside) - len(kept)
+            notes.insert(outside_note, 'publication.outOfScopeModules lists the repository\'s other modules (%s): '
+                         'publication never takes them, and admission refuses an issue that declares only these '
+                         'modules instead of generating a change elsewhere. To deliver to one of them, add its source '
+                         'globs to publication.allow (and its tests to verification) and remove it from this list.%s'
+                         % (', '.join(_visible(m) for m in kept),
+                            (' %d more module%s (%s) %s left out to keep the manifest within its 16 KiB bound.'
+                             % (dropped, 's' if dropped > 1 else '', ', '.join(_visible(m) for m in outside[len(kept):]),
+                                'were' if dropped > 1 else 'was')) if dropped else ''))
+        else:
+            notes.insert(outside_note, 'publication.outOfScopeModules is left out: the repository\'s other modules '
+                         'do not fit within the manifest\'s 16 KiB bound.')
     notes.insert(0, 'merge.rulesetID is a placeholder (%d): the first installation creates the merge rule, prints its '
                  'ID and stops; set it and run the same command again.' % RULESET_PLACEHOLDER)
     notes.insert(1, 'merge.required names the check%s %s from the GitHub Actions app (%d): confirm %s the '
@@ -2038,7 +2153,11 @@ def validate_manifest(manifest):
             len(v['analysis']['commands']) * v['analysis']['timeoutSeconds'] if 'analysis' in v else 0)
         require(longest <= 1800, 'the 1800 s verification budget with services')
     p = manifest['publication']
-    require(isinstance(p, dict) and set(p) <= {'allow', 'deny', 'maxChangedFiles', 'maxChangedBytes', 'maxFileBytes'}
+    outside = p.get('outOfScopeModules', []) if isinstance(p, dict) else None
+    require(isinstance(p, dict) and set(p) <= {'allow', 'deny', 'maxChangedFiles', 'maxChangedBytes', 'maxFileBytes',
+                                               'outOfScopeModules'}
+            and isinstance(outside, list) and len(outside) <= MAX_OUT_OF_SCOPE and len(set(outside)) == len(outside)
+            and all(_path_ok(m) and len(m.encode()) <= MAX_OUT_OF_SCOPE_BYTES and '*' not in m and '?' not in m for m in outside)
             and 0 < len(p['allow']) <= 64 and len(p.get('deny', [])) <= 64
             and all(map(_glob_ok, p['allow'] + p.get('deny', [])))
             and 1 <= p['maxChangedFiles'] <= 200 and 1 <= p['maxChangedBytes'] <= 4 * 1024 * 1024
@@ -2052,7 +2171,8 @@ def validate_manifest(manifest):
     require(isinstance(m, dict) and set(m) == {'rulesetID', 'required', 'strictChecks', 'resolveThreads', 'humanApprovals'}
             and m['strictChecks'] is True and m['resolveThreads'] is True and m['humanApprovals'] == 0,
             'the merge floor (strict checks, resolved threads, zero human approvals)')
-    raw = json.dumps(manifest, separators=(',', ':')).encode()
+    # The written form (serialize_manifest) is what the loaders bound.
+    raw = serialize_manifest(manifest)
     require(len(raw) <= project_install.MAX_BYTES, 'the 16 KiB manifest bound')
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory, 'manifest.json')
@@ -2089,7 +2209,7 @@ def write_manifest(path, manifest, notes, force=False):
     # manifest last: a manifest on disk always has its notes beside it.
     staged = []
     try:
-        for target, text in ((review, render_notes(manifest, notes)), (path, json.dumps(manifest, indent=2) + '\n')):
+        for target, text in ((review, render_notes(manifest, notes)), (path, serialize_manifest(manifest).decode())):
             descriptor, name = tempfile.mkstemp(dir=path.parent, prefix='.' + target.name + '.')
             staged.append(Path(name))
             with os.fdopen(descriptor, 'w') as stream:

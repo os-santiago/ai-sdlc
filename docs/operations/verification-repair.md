@@ -9,7 +9,9 @@ data. A refusal for missing tests (`no-test-change` or `no-failing-test`) is
 repairable the same way, once, with fixed feedback instead of a summary
 ([below](#missing-tests-refusals), #975), and so is a refusal of a candidate
 outside the repository's publication scope (`out-of-publication-scope` or
-`delta-too-large`, [below](#publication-scope-refusals), #982). Its calls and bytes come only from the original work item budget's
+`delta-too-large`, [below](#publication-scope-refusals), #982) and of one that
+changes only modules other than the one its issue declares (`module-mismatch`,
+[below](#module-mismatch-refusals), #1353). Its calls and bytes come only from the original work item budget's
 remaining capacity, which always includes the
 [repair reserve](review-repair.md#repair-reserve) the first attempt could not
 use (the model mailbox ends it on its step budget at its call allocation, so
@@ -377,6 +379,107 @@ hide changes from the check, which fails safe: no continuation starts, and
 verification counts the export itself. There is no flag; the check needs only the worker
 image of this change. With an older worker image, generations behave as
 before.
+
+## Module mismatch refusals
+
+quarkus-super-heroes #92 (hb6dw battery, 2026-12-16) asked for the villain
+count on the UI home page and declared `Module: ui-super-heroes` and the
+title scope `feat(ui-super-heroes)`. The delivered pull request changed only
+`rest-villains` (a resource, its template and a test). Verification,
+independent review and merge all passed: nothing compared the modules of the
+changed files with the module the issue declared. Now, deterministically and
+without a model call:
+
+- **The declaration.** `scopefit.DeclaredModule` reads the issue's explicit
+  module declarations: each `Module:`/`Modules:` line and the first line of
+  the issue form's module field (never a fenced line, an excluded section such
+  as *Out of scope*, or a negated line). Together they must name exactly one
+  module. Without any such line, the title's conventional scope
+  (`feat(ui-super-heroes): ...`) must name exactly one; a line that names
+  no plain module (`Modules: (ui, api)`) is unreadable, not absent, so the
+  title never stands in for it and nothing is judged. A declaration's list
+  stops at anything but a plain name (`ui-super-heroes (the UI)` names one
+  module); several names, different names in different lines, or prose
+  (`Module: the UI home page`) are no single declaration, and nothing is
+  judged. A name is a clean relative path of one to four segments of
+  letters, digits, `.`, `_` and `-`.
+- **The module.** The verifier confirms the name against the pinned source
+  tree. The declaration must name a *module root*: a directory below the
+  repository root that holds its own build file (`pom.xml`,
+  `build.gradle(.kts)`, `package.json`, `go.mod`, `pyproject.toml`,
+  `setup.py`, `setup.cfg`, `Cargo.toml`, the files init-manifest reads
+  modules from). It matches the directory at exactly that path when that is
+  a module root, or a deeper module root whose path ends with it (a nested
+  module named by its last segments). A `Module:` line or form field that
+  names a directory inside a module root is anchored at the nearest one
+  (`Module: rest-villains/src/main/resources` is judged as
+  `rest-villains`). A title scope alone counts only when it names a module
+  root itself: scopes such as `fix(config)`, `fix(api)`, `fix(cli)` or
+  `feat(ui)` usually name a plain directory or a category, and are never
+  judged unless that directory has its own build file. A name in no module
+  root below the repository root (a category such as `security`, a plain
+  directory of a single-module repository) is not judged. When a `Module:`
+  line declares the module and the title's scope names something else that
+  is also a directory of the tree, the declaration is ambiguous and is not
+  judged either; a category title scope (`fix(security)`) is ignored.
+- **The rule.** After the publication scope check and before any pod
+  exists, the verifier refuses a candidate (`comparison-failed`, decision
+  `module-mismatch`) when no changed path is inside the declared module and
+  at least one changed file is code in some other directory. Tests (by
+  directory, by a conventional test file name, so tests beside the code
+  such as `api/count_test.go`, `CountTest.java`, `test_count.py` or
+  `count.spec.ts` count too, or matched by the manifest's
+  `verification.testGlobs`) and
+  documentation accompany a change wherever they live, and root files (a
+  root build file, a README) name no module, so neither refuses on its own.
+  A candidate that changes the declared module, also beside other modules,
+  is never refused. The decision names the class only, never a path or the
+  module. It applies only to a repository with a bound manifest and no
+  reference recipe, like the publication scope check.
+- **The repair.** With verification repair enabled the refusal is
+  repairable once exactly like a publication scope refusal: the failure
+  record with the canonical empty summary, the same decision, command,
+  reserve and budget (migration 0081 admits `module-mismatch` in the stop record,
+  the failure record, the child's feedback row and the stop feedback
+  journal). The child's prompt holds the fixed text
+  `executor.ModuleMismatchFeedback`, which names the declared module as the
+  executor reads it from the child's own issue title and body with the same
+  `scopefit.DeclaredModule`; nothing comes from the candidate:
+
+  ```text
+  Verification refused the candidate before running it because it changes no
+  file of the module the issue declares ("module-mismatch"): the issue declares
+  the module ui-super-heroes, but every changed file is in another module. Tests that pass
+  in another module never show the requested change. Make the change in ui-super-heroes:
+  implement the requested behaviour there and add tests in ui-super-heroes that
+  demonstrate it. Restore every file of another module that the change does not
+  need; change another module only when the change in ui-super-heroes needs it.
+  ```
+
+  The workload compiler admits such a repair only when the issue still
+  declares exactly one module. Without verification repair, the refusal is
+  terminal, and the issue gets the `module-mismatch`
+  [stop comment](admission-feedback.md#stop-feedback).
+- **Earlier, at admission.** A manifest that lists the module in
+  `publication.outOfScopeModules` refuses such an issue before generation
+  (`scope-out-of-bounds`, [scope fit](admission-feedback.md#scope-fit-1338)).
+  The verification rule covers a manifest that does not list it, and a
+  declared module that publication does take.
+
+**Known limitation.** The rule trusts the declaration. An issue that
+declares one module but whose correct fix belongs only in a shared or
+sibling module (a common library, the API the declared UI calls) is refused,
+even though the candidate is right. With verification repair enabled the
+refusal is repairable once: the fixed feedback asks for the change in the
+declared module and lets the repair keep the other module's change it needs
+there, so a repair that also touches the declared module passes this rule.
+With verification repair off (the default) the refusal is terminal and the
+stop comment asks the author to correct the declaration. Declare the module the
+change belongs in, or none.
+
+A verifier running against a schema without 0081 has the failure record and
+the stop decision refused and records a plain `comparison-failed` refusal,
+which is terminal.
 
 ## Access
 

@@ -198,8 +198,8 @@ var laneBlockerQuery = `WITH lv AS MATERIALIZED (
    WHERE h.repository=$1 AND h.issue_number=l.issue AND h.generation>0 AND convert_from(i.payload,'UTF8')::jsonb->>'eligible'='false')
   AND EXISTS(SELECT 1 FROM pub p JOIN rev r ON r.id=p.review_id
    WHERE p.work=l.uuid AND p.state='published' AND p.published_at IS NOT NULL AND p.authority_revision=$3 AND r.state='passed' AND r.cleanup_state='complete'
-    AND NOT EXISTS(SELECT 1 FROM mrg m WHERE m.publication_id=p.id AND (m.state='merged' OR (m.state='failed' AND m.reason<>'` + MergeNotSent + `')))
-    AND (SELECT count(*) FROM mrg m WHERE m.publication_id=p.id)<` + strconv.Itoa(MergeAttempts) + `) AS awaiting_merge,
+    AND NOT EXISTS(SELECT 1 FROM mrg m WHERE m.publication_id=p.id AND (m.state='merged' OR (m.state='failed' AND m.reason NOT IN (` + mergeOpenReasons + `))))
+    AND (SELECT count(*) FROM mrg m WHERE m.publication_id=p.id AND m.reason<>'` + MergeRequiredCheckInfraRetry + `')<` + strconv.Itoa(MergeAttempts) + `) AS awaiting_merge,
   GREATEST(l.updated_at,
    (SELECT max(x.updated_at) FROM ex x WHERE x.work=l.uuid),
    (SELECT max(GREATEST(v.created_at,v.claim_until)) FROM ver v WHERE v.work=l.uuid),

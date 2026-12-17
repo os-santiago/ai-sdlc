@@ -69,7 +69,7 @@ func (db *DB) ReadExternalRepublishTarget(ctx context.Context, roundID, candidat
 		var lineageDigest string
 		var mergeSent bool
 		if tx.QueryRowContext(ctx, `SELECT r.id,r.publication_id,r.round,r.lineage,r.lineage_sha256,r.deadline_at,x.start_candidate_id,
- EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=r.publication_id AND m.reason<>'not-sent')
+ EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=r.publication_id AND m.reason NOT IN (`+mergeOpenReasons+`))
  FROM external_review_rounds r JOIN external_repair_executions x ON x.round_id=r.id
  WHERE r.id=$1 AND x.child_request_id=$2 AND r.state='planned' AND r.handoff_id IS NOT NULL AND r.deadline_at>clock_timestamp()`, roundID, candidateID).Scan(
 			&t.RoundID, &t.PublicationID, &t.Round, &t.Lineage, &lineageDigest, &t.DeadlineAt, &t.StartCandidateID, &mergeSent) != nil {
@@ -307,7 +307,7 @@ const recoverableRepublication = `SELECT q.id,r.id,q.repository,q.payload,q.plan
  WHERE q.state='failed' AND q.claim_until+` + publicationSettle + `<clock_timestamp()
  AND r.state IN ('planned','expired') AND r.handoff_id IS NOT NULL AND r.republication_id IS NULL
  AND NOT EXISTS(SELECT 1 FROM external_review_rounds later WHERE later.publication_id=r.publication_id AND later.round>r.round)
- AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=r.publication_id AND m.reason<>'not-sent')
+ AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=r.publication_id AND m.reason NOT IN (` + mergeOpenReasons + `))
  AND (SELECT count(*) FROM publication_effects e WHERE e.request_id=q.id AND e.completed_at IS NOT NULL AND e.not_sent_at IS NULL AND e.kind IN ('tree','commit','republish'))=3`
 
 // externalRepublishRecovery re-derives one recovery from the journal: the
@@ -482,7 +482,7 @@ func (db *DB) ExpireDeadRepublications(ctx context.Context) error {
 	if _, e := db.Pool.ExecContext(ctx, `UPDATE publication_requests q SET state='failed',reason='expired' WHERE q.state='queued' AND EXISTS(
  SELECT 1 FROM external_repair_executions x JOIN external_review_rounds r ON r.id=x.round_id
  WHERE x.child_request_id=q.candidate_id AND (r.state<>'planned' OR r.deadline_at<=clock_timestamp()
- OR EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=r.publication_id AND m.reason<>'not-sent')))`); e != nil {
+ OR EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=r.publication_id AND m.reason NOT IN (`+mergeOpenReasons+`))))`); e != nil {
 		return ErrExternalReview
 	}
 	return nil

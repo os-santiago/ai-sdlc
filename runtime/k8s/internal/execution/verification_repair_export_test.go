@@ -37,6 +37,9 @@ type VerificationRepairOptionsForTest struct {
 	// "out-of-publication-scope", "delta-too-large") with the empty summary
 	// instead of "candidate-failed".
 	Reason string
+	// IssueBodyPrefix starts the issue body, for example the module
+	// declaration of a "module-mismatch" refusal.
+	IssueBodyPrefix string
 }
 
 // NewVerificationRepairFixtureForTest refuses a captured original candidate
@@ -67,6 +70,7 @@ func NewVerificationRepairFixtureForTest(t *testing.T, o VerificationRepairOptio
 		f.command.Repository = m.Repository
 		f.maxRepairs = 1
 		f.verificationRepair = !o.Disabled
+		f.issueBodyPrefix = o.IssueBodyPrefix
 		if o.Tools {
 			f.profileSeconds = 600
 			f.profileTools = &executor.ToolProfile{Calls: 1, Seconds: 120}

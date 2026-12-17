@@ -7,6 +7,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/buildflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/building"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/checkretry"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailure"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailureflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/delivery"
@@ -135,12 +136,19 @@ func main() {
 		if e != nil {
 			return mergeflow.Runtime{}, e
 		}
+		infra, e := checkretry.New(value)
+		if e != nil {
+			return mergeflow.Runtime{}, e
+		}
+		gatePolicy := func(projectSHA256 string) (mergegate.Policy, error) {
+			return mergegate.LoadInstalledForRepository("/etc/ai-sdlc/merge/policy.json", value.Repository, projectSHA256)
+		}
 		return mergeflow.Runtime{DB: c.DB, Policy: policy, Review: review, Reconciler: mergeReconciler, Observer: observer,
-			Identity: func() (authority.Identity, error) { _, key, e := c.Authority(); return key, e },
-			GatePolicy: func(projectSHA256 string) (mergegate.Policy, error) {
-				return mergegate.LoadInstalledForRepository("/etc/ai-sdlc/merge/policy.json", value.Repository, projectSHA256)
-			},
-			Gates: gates, Writer: writer}, nil
+			Identity:   func() (authority.Identity, error) { _, key, e := c.Authority(); return key, e },
+			GatePolicy: gatePolicy,
+			Gates:      gates, Writer: writer,
+			InfraRetry: gateInfraRetry{gates: gates, client: infra, policy: func() (mergegate.Policy, error) { return gatePolicy(authorizing.ProjectSHA256) }},
+			Infra:      func(o mergeflow.InfraOutcome) { log.Print(infraRetryLine(o)) }}, nil
 	}
 	// External review planning runs only when the installed policy enables
 	// it (the file is absent by default: disabled, nothing read or written).
@@ -632,6 +640,64 @@ func (g gateFailedChecks) FailedChecks(ctx context.Context, e mergegate.Expected
 	return g.client.FailedChecks(ctx, e, g.policy)
 }
 
+// gateInfraRetry classifies the failed required checks of a head for the
+// infrastructure retry (issue #1358): the gate's read-only listing of the
+// failed required runs under the installed merge policy, then their job
+// logs and the re-run through checkretry.
+type gateInfraRetry struct {
+	gates  *mergegate.Client
+	client *checkretry.Client
+	policy func() (mergegate.Policy, error)
+}
+
+func (g gateInfraRetry) Classify(ctx context.Context, e mergegate.Expected) (checkretry.Classification, error) {
+	p, err := g.policy()
+	if err != nil {
+		return checkretry.Classification{}, checkretry.ErrUnavailable
+	}
+	runs, err := g.gates.FailedRuns(ctx, e, p)
+	if err != nil {
+		return checkretry.Classification{}, checkretry.ErrUnavailable
+	}
+	return g.client.Classify(ctx, e, runs)
+}
+
+func (g gateInfraRetry) Rerun(ctx context.Context, c checkretry.Classification) error {
+	return g.client.Rerun(ctx, c)
+}
+
+// infraRetryLine is the bounded log line of one infrastructure
+// classification, for example "merge infrastructure retry: rerun-requested
+// pull_request=98 signature=registry-rate-limit". Every value is a fixed
+// constant (the state, a signature ID of the shipped table, a cause) or a
+// number; anything else is "unknown". It never carries log text.
+func infraRetryLine(o mergeflow.InfraOutcome) string {
+	state, signature, cause := "unknown", "unknown", "unknown"
+	for _, s := range mergeflow.InfraStates {
+		if s == o.State {
+			state = s
+		}
+	}
+	for _, s := range append([]string{""}, checkretry.DefaultTable().IDs()...) {
+		if s == o.Signature {
+			signature = s
+		}
+	}
+	for _, s := range mergeflow.InfraCauses {
+		if s == o.Cause {
+			cause = s
+		}
+	}
+	line := "merge infrastructure retry: " + state + " pull_request=" + strconv.Itoa(o.PullRequest)
+	if signature != "" {
+		line += " signature=" + signature
+	}
+	if cause != "" {
+		line += " cause=" + cause
+	}
+	return line
+}
+
 // ciFailureLine is the bounded log line of one CI-failure repair decision:
 // a fixed state and counts only, never check or annotation text.
 func ciFailureLine(pullRequest int, o cifailureflow.Outcome) string {
@@ -755,6 +821,8 @@ func deliveryOutcome(state string) string {
 		return "merge-stopped"
 	case mergeflow.StateRequiredCheckFailed:
 		return "required-check-failed"
+	case mergeflow.StateInfraRetry:
+		return "required-check-infra-retry"
 	}
 	return ""
 }
