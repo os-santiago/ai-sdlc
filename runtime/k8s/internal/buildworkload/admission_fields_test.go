@@ -139,3 +139,43 @@ func celExpressions(value any) []string {
 	}
 	return out
 }
+
+// The API server type-checks no ValidatingAdmissionPolicy whose match has a
+// wildcard group or version, or names only subresources: its typeChecking
+// stays empty and warnings never surface (the CI gate refuses such a policy
+// too). The build Pod policy matches concrete core/v1 pods (#1400).
+func TestBuildPodPolicyIsTypeCheckable(t *testing.T) {
+	cfg, p, _, _ := setup(t)
+	raw, _, e := Admission(p, cfg.Slots)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var policy struct {
+		Spec struct {
+			MatchConstraints struct {
+				ResourceRules []struct {
+					APIGroups   []string `json:"apiGroups"`
+					APIVersions []string `json:"apiVersions"`
+					Resources   []string `json:"resources"`
+				} `json:"resourceRules"`
+			} `json:"matchConstraints"`
+		} `json:"spec"`
+	}
+	if e = json.Unmarshal(raw, &policy); e != nil {
+		t.Fatal(e)
+	}
+	rules := policy.Spec.MatchConstraints.ResourceRules
+	if len(rules) == 0 {
+		t.Fatal("no resource rules")
+	}
+	for i, r := range rules {
+		concrete := false
+		for _, resource := range r.Resources {
+			concrete = concrete || (resource != "" && !strings.ContainsAny(resource, "*/"))
+		}
+		if len(r.APIGroups) == 0 || len(r.APIVersions) == 0 || strings.Contains(strings.Join(r.APIGroups, ","), "*") ||
+			strings.Contains(strings.Join(r.APIVersions, ","), "*") || !concrete {
+			t.Errorf("rule %d (%v %v %v) is not type-checked by the API server", i, r.APIGroups, r.APIVersions, r.Resources)
+		}
+	}
+}

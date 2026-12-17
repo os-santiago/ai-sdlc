@@ -72,6 +72,31 @@ class PolicyTest(unittest.TestCase):
             self.assertIn(gate.CANARY_FIELD, policy['spec']['validations'][0]['expression'])
 
 
+class TypeCheckabilityTest(unittest.TestCase):
+    @staticmethod
+    def policy(**rule):
+        base = {'apiGroups': [''], 'apiVersions': ['v1'], 'operations': ['CREATE'], 'resources': ['pods', 'pods/ephemeralcontainers']}
+        base.update(rule)
+        return {'metadata': {'name': 'p'}, 'spec': {'matchConstraints': {'resourceRules': [base]}}}
+
+    def test_concrete_rules_are_type_checkable(self):
+        self.assertEqual(gate.type_checkability_problems(self.policy()), [])
+        self.assertEqual(gate.type_checkability_problems(self.policy(apiGroups=['apps'], resources=['deployments'])), [])
+
+    def test_refuses_what_the_server_skips(self):
+        # The mutation of #1428's audit: the build policy on apiVersions ["*"].
+        for rule in ({'apiVersions': ['*']}, {'apiGroups': ['*']}, {'apiVersions': []},
+                     {'resources': ['*']}, {'resources': ['pods/ephemeralcontainers']}, {'resources': ['*/status']}):
+            self.assertTrue(gate.type_checkability_problems(self.policy(**rule)), rule)
+        self.assertTrue(gate.type_checkability_problems({'metadata': {'name': 'p'}, 'spec': {}}))
+
+    def test_the_delivery_policy_the_gate_installs_is_type_checkable(self):
+        text = gate.delivery_policy_yaml('x', 'n', gate.DELIVERY_VALIDATIONS.read_text())
+        header = text[:text.index('  matchConditions:')]
+        self.assertIn('- apiGroups: [apps]\n        apiVersions: [v1]\n', header)
+        self.assertIn('resources: [deployments]', header)
+
+
 class EvaluateTest(unittest.TestCase):
     canary = [{'fieldRef': 'spec.validations[0].expression', 'warning': "undefined field '%s'" % gate.CANARY_FIELD}]
 

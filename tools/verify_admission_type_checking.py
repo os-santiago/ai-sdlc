@@ -25,8 +25,11 @@ checking needs none, and nothing is enforced):
   field, which must be warned about, so a server that did not type-check a
   match cannot pass the gate.
 
-It fails when a real policy has a warning, a canary has none, or the server
-did not report type checking in time, and always deletes the cluster.
+It fails when a real policy has a warning, a real policy's match has a
+wildcard group or version or no concrete resource (the server would not
+type-check it, and its empty typeChecking would pass vacuously), a canary has
+no warning, or the server did not report type checking in time, and always
+deletes the cluster.
 
 Targets (``image --target`` prints the node image, for a pre-pull):
 
@@ -143,6 +146,26 @@ def canary_policy(name, nonce, match):
                      'validations': [{'expression': '!has(' + spec + '.' + CANARY_FIELD + ')'}]}}
 
 
+def type_checkability_problems(policy):
+    """Why the API server would not type-check this policy, or []: it skips
+    any policy whose match has a wildcard group or version, and a rule needs
+    a concrete resource (not only subresources) to resolve a kind."""
+    name = policy.get('metadata', {}).get('name', '?')
+    rules = (policy.get('spec', {}).get('matchConstraints') or {}).get('resourceRules') or []
+    if not rules:
+        return ['%s: no resource rules, so nothing is type-checked' % name]
+    problems = []
+    for index, rule in enumerate(rules):
+        groups, versions, resources = (rule.get(key) or [] for key in ('apiGroups', 'apiVersions', 'resources'))
+        if not groups or any('*' in g for g in groups):
+            problems.append('%s: rule %d has a wildcard or empty apiGroups %s' % (name, index, groups))
+        if not versions or any('*' in v for v in versions):
+            problems.append('%s: rule %d has a wildcard or empty apiVersions %s' % (name, index, versions))
+        if not any(r and '*' not in r and '/' not in r for r in resources):
+            problems.append('%s: rule %d names no concrete resource %s' % (name, index, resources))
+    return problems
+
+
 def type_checked(observed):
     """Whether the server has type-checked this generation of the policy."""
     status = observed.get('status', {})
@@ -218,7 +241,15 @@ def verify(args):
                                          ', '.join(sorted(set(names) - set(results))))
                     time.sleep(2)
             report['policies'] = results
-            problems = evaluate(results, canaries)
+            # A policy the server cannot type-check reports an empty
+            # typeChecking: refuse it rather than pass vacuously. Checked on
+            # the objects as the server stored them.
+            problems = []
+            for name in names:
+                if name not in canaries:
+                    observed = json.loads(run(kubectl + ['get', 'validatingadmissionpolicy', name, '-o', 'json']).stdout)
+                    problems += type_checkability_problems(observed)
+            problems += evaluate(results, canaries)
             report['problems'] = problems
             for name, warnings in sorted(results.items()):
                 for warning in warnings:

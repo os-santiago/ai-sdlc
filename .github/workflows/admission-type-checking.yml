@@ -11,7 +11,7 @@
 # supported server and refuses any warning (tools/verify_admission_type_checking.py).
 #
 # One job per server, in parallel: each is a single-node kind cluster, a few
-# policies and no workload, about 3 minutes, so covering the oldest supported
+# policies and no workload, about 1.5-2 minutes in CI, so covering the oldest supported
 # server, the local runtime's and the current CI server's costs no wall time.
 name: admission-type-checking
 on:
@@ -31,6 +31,8 @@ on:
       - 'tools/verify_admission_type_checking.py'
       - 'tools/test_verify_admission_type_checking.py'
       - 'tools/install-tools.lock.json'
+      - 'tools/install.py'
+      - 'install.sh'
       - 'tools/ci_docker_hub_mirror.py'
       - '.github/workflows/admission-type-checking.yml'
   push:
@@ -50,6 +52,8 @@ on:
       - 'tools/verify_admission_type_checking.py'
       - 'tools/test_verify_admission_type_checking.py'
       - 'tools/install-tools.lock.json'
+      - 'tools/install.py'
+      - 'install.sh'
       - 'tools/ci_docker_hub_mirror.py'
       - '.github/workflows/admission-type-checking.yml'
 permissions:
@@ -83,6 +87,10 @@ jobs:
         with:
           go-version-file: runtime/k8s/go.mod
           cache-dependency-path: runtime/k8s/go.sum
+      - name: Check floor.json is exactly k8s.io/api at its version (catches hand edits)
+        if: matrix.target == 'floor'
+        working-directory: runtime/k8s
+        run: AI_SDLC_VERIFY_API_FLOOR=1 go test -count=1 -run TestFloorFile ./internal/apifloor
       - name: Build production installation binary
         working-directory: runtime/k8s
         run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/migrator" ./components/migrator/cmd
