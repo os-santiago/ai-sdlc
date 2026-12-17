@@ -894,7 +894,19 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(checks['model-upstream']['reason'], 'model-upstream-reachable')
         self.assertEqual(checks['model-upstream']['detail']['containers'][0]['restarts'], 8)
         self.assertEqual(sent[0], ({'url': 'http://10.89.0.1:18090/v1/chat/completions', 'model': 'claude-sonnet',
-                                    'seconds': 300}, None))
+                                    'seconds': 300, 'directAnswers': False}, None))
+        # The gateway's directAnswers env reaches the probe target, so the
+        # streamed shape request keeps the chat_template_kwargs parity.
+        for item in self.cluster[install.NAMESPACE]:
+            if item['metadata']['name'] == 'ai-sdlc-worker':
+                for container in item['spec']['template']['spec']['containers']:
+                    if container.get('name') == 'model-gateway':
+                        container['env'].append({'name': 'AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS', 'value': 'true'})
+        sent.clear()
+        _, checks = self.diagnose(model_probe={'credential_file': None,
+                                               'probe': answer({'status': 'reachable', 'httpStatus': 200})})
+        self.assertEqual(checks['model-upstream']['reason'], 'model-upstream-reachable')
+        self.assertIs(sent[0][0]['directAnswers'], True)
         # A credential only in the cluster Secret is never read: the probe is skipped.
         self.cluster = healthy_cluster()
         self.with_gateways(credential=True, pods=healthy)
