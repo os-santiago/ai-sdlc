@@ -71,8 +71,8 @@ func upgradeProtocolFixture(t *testing.T, schema ...int) (*store.DB, string, str
 		t.Fatal("fixture catalog changed")
 	}
 	if count < 80 {
-		// Reverse 0080: the required-check-infra-retry and
-		// required-check-infra merge reasons and the narrowed merge request
+		// Reverse 0080: the required-check-infra-retry merge reason
+		// and the narrowed merge request
 		// uniqueness index.
 		if _, err = db.Pool.ExecContext(ctx, `DROP INDEX public.merge_requests_publication_attempt;
  CREATE UNIQUE INDEX merge_requests_publication_attempt ON public.merge_requests(publication_id) WHERE reason<>'not-sent';
@@ -1085,7 +1085,7 @@ func TestUpgradeFenceRepairProtocolDistinctAndTyped(t *testing.T) {
 }
 
 // The configuration protocol admits the current catalog (80), a source
-// missing only the required-check-infra relaxation (79), a source missing
+// missing only the required-check-infra-retry relaxation (79), a source missing
 // the verification stop record's already-satisfied detail too (78),
 // a source missing the repository readiness tables too (77), a source missing the
 // criterion-conflict relaxation too (76), a source missing the

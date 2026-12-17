@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -68,12 +69,45 @@ const (
 // workflow runs has completed (GitHub refuses rerun-failed-jobs of a run
 // with a job still in progress). CompletedAt is the newest completion time
 // of the failed runs.
+//
+// Current is the current attempt of each of those workflow runs as GitHub
+// reports it: once it is newer than the attempt the failed jobs ran on, a
+// re-run of the run has started (Advanced). A classification returned with
+// an error carries only CompletedAt (zero when the failed runs were not
+// listed).
 type Classification struct {
 	Signature     string
 	Cause         string
 	Runs          []mergegate.RunAttempt
+	Current       []mergegate.RunAttempt
 	RunsCompleted bool
 	CompletedAt   time.Time
+}
+
+// Advanced reports whether a re-run of a recorded workflow run has started:
+// GitHub's current attempt of any recorded run is newer than the recorded
+// one, or the current attempt of a recorded run is unknown. While it is
+// false, no re-run of the recorded runs was sent or accepted, so sending the
+// re-run is not a second one.
+func (c Classification) Advanced(recorded []mergegate.RunAttempt) bool {
+	if len(recorded) == 0 {
+		return true
+	}
+	for _, r := range recorded {
+		known := false
+		for _, current := range c.Current {
+			if current.RunID == r.RunID {
+				known = true
+				if current.Attempt != r.Attempt {
+					return true
+				}
+			}
+		}
+		if !known {
+			return true
+		}
+	}
+	return false
 }
 
 // Infrastructure reports whether every failed required run failed on
@@ -183,19 +217,16 @@ func (c *Client) Classify(ctx context.Context, e mergegate.Expected, runs []merg
 		out.Cause = CauseTooMany
 		return out, nil
 	}
+	failed := Classification{CompletedAt: out.CompletedAt}
 	signature := ""
 	for _, r := range runs {
 		if r.AppID != ActionsAppID || r.ID <= 0 {
 			out.Cause = CauseNotActions
 			return out, nil
 		}
-		j, e := c.job(ctx, e, r.ID)
+		j, id, e := c.classified(ctx, e, r.ID)
 		if e != nil {
-			return Classification{}, e
-		}
-		id, e := c.scanLog(ctx, r.ID)
-		if e != nil {
-			return Classification{}, e
+			return failed, e
 		}
 		if id == "" {
 			out.Cause = CauseNoSignature
@@ -209,12 +240,14 @@ func (c *Client) Classify(ctx context.Context, e mergegate.Expected, runs []merg
 		}
 	}
 	out.RunsCompleted = true
+	out.Current = []mergegate.RunAttempt{}
 	for _, id := range out.workflowRuns() {
-		completed, err := c.runCompleted(ctx, e, id)
+		completed, attempt, err := c.runCompleted(ctx, e, id)
 		if err != nil {
-			return Classification{}, err
+			return failed, err
 		}
 		out.RunsCompleted = out.RunsCompleted && completed
+		out.Current = append(out.Current, mergegate.RunAttempt{RunID: id, Attempt: attempt})
 	}
 	out.Signature = signature
 	return out, nil
@@ -229,16 +262,60 @@ type workflowRun struct {
 }
 
 // runCompleted reads one workflow run of the expected head and reports
-// whether it has completed.
-func (c *Client) runCompleted(ctx context.Context, e mergegate.Expected, id int64) (bool, error) {
+// whether it has completed, and its current attempt.
+func (c *Client) runCompleted(ctx context.Context, e mergegate.Expected, id int64) (bool, int64, error) {
 	var run workflowRun
 	if err := c.getJSON(ctx, "/actions/runs/"+strconv.FormatInt(id, 10), &run); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if run.ID != id || run.HeadSHA != e.HeadSHA || run.RunAttempt <= 0 || run.Status == "" {
-		return false, ErrUnavailable
+		return false, 0, ErrUnavailable
 	}
-	return run.Status == "completed", nil
+	return run.Status == "completed", run.RunAttempt, nil
+}
+
+// scanned is the cached classification of one completed failed job: its
+// job record and the signature its log matched. A completed job and its
+// log never change, so while the controller waits (a workflow run still in
+// progress, a re-run not shown yet) a poll reads only the workflow runs.
+type scanned struct {
+	job       job
+	signature string
+}
+
+// maxScanned bounds the cache; when full it is emptied.
+const maxScanned = 256
+
+var scans = struct {
+	sync.Mutex
+	byJob map[string]scanned
+}{byJob: map[string]scanned{}}
+
+// classified reads one failed job and matches its log, or returns the
+// cached result for the job on the expected head.
+func (c *Client) classified(ctx context.Context, e mergegate.Expected, id int64) (job, string, error) {
+	key := c.repository + "/" + e.HeadSHA + "/" + strconv.FormatInt(id, 10)
+	scans.Lock()
+	hit, ok := scans.byJob[key]
+	scans.Unlock()
+	if ok {
+		return hit.job, hit.signature, nil
+	}
+	j, err := c.job(ctx, e, id)
+	if err != nil {
+		return job{}, "", err
+	}
+	signature, err := c.scanLog(ctx, id)
+	if err != nil {
+		return job{}, "", err
+	}
+	scans.Lock()
+	if len(scans.byJob) >= maxScanned {
+		scans.byJob = map[string]scanned{}
+	}
+	scans.byJob[key] = scanned{job: j, signature: signature}
+	scans.Unlock()
+	return j, signature, nil
 }
 
 // getJSON reads one bounded JSON object of the repository's API.

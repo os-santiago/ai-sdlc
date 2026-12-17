@@ -674,19 +674,6 @@
           "causes": []
         },
         {
-          "class": "required-check-infra",
-          "phase": "late",
-          "resolved": false,
-          "held": 0,
-          "count": 0,
-          "early": 0,
-          "late": 0,
-          "costTotalMs": 0,
-          "costP50Ms": null,
-          "costP90Ms": null,
-          "causes": []
-        },
-        {
           "class": "quarantined",
           "phase": "either",
           "resolved": false,
@@ -933,19 +920,6 @@
           },
           {
             "class": "merge-refused",
-            "phase": "late",
-            "resolved": false,
-            "held": 0,
-            "count": 0,
-            "early": 0,
-            "late": 0,
-            "costTotalMs": 0,
-            "costP50Ms": null,
-            "costP90Ms": null,
-            "causes": []
-          },
-          {
-            "class": "required-check-infra",
             "phase": "late",
             "resolved": false,
             "held": 0,

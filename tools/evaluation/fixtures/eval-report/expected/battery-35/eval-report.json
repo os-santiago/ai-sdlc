@@ -180,16 +180,6 @@
         "costTotalMs": 0
       },
       {
-        "class": "required-check-infra",
-        "phase": "late",
-        "resolved": false,
-        "held": 0,
-        "count": 0,
-        "early": 0,
-        "late": 0,
-        "costTotalMs": 0
-      },
-      {
         "class": "quarantined",
         "phase": "either",
         "resolved": false,
@@ -755,7 +745,7 @@
     {
       "kind": "factory",
       "name": "battery-35-factory.json",
-      "sha256": "sha256:50abd290539b08bc54232250840f6b8a99d2602e1cf1762cf4b0314ebdbc62f2",
+      "sha256": "sha256:61ba95bdac360bb6733df7123a04a5edad914680236a156dacad0f218b56a6f5",
       "now": "2026-11-26T08:30:00Z",
       "events": 103,
       "truncated": false,

@@ -438,7 +438,7 @@ func main() {
 					metrics.MergeAttemptsExhausted()
 				}
 				log.Print(mergeStopLine(state, e))
-			} else if state == mergeflow.StateRequiredCheckFailed || state == mergeflow.StateRequiredCheckInfra {
+			} else if state == mergeflow.StateRequiredCheckFailed {
 				log.Print(mergeStateLine(state, stopped))
 			} else if state != "" {
 				log.Print(mergeStateLine(state, wait))
@@ -821,8 +821,6 @@ func deliveryOutcome(state string) string {
 		return "merge-stopped"
 	case mergeflow.StateRequiredCheckFailed:
 		return "required-check-failed"
-	case mergeflow.StateRequiredCheckInfra:
-		return "required-check-infra"
 	case mergeflow.StateInfraRetry:
 		return "required-check-infra-retry"
 	}

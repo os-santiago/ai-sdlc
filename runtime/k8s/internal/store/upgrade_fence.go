@@ -101,8 +101,7 @@ var repairUpgradeTables = []string{"execution_repairs", "repair_model_budgets", 
 // of the stop feedback journal, with a check pairing the two that every row
 // the replaced checks admitted satisfies. A source missing 0077 may also miss
 // 0075 and 0076: the migrator applies them, in order. 0080 admits the
-// required-check-infra-retry and required-check-infra merge reasons (issue
-// #1358), as 0054 admitted required-check-failed, and replaces the merge
+// required-check-infra-retry merge reason (issue #1358), as 0054 admitted required-check-failed, and replaces the merge
 // request uniqueness index of 0040 by one over fewer rows (a retry record is
 // left out), as 0040 replaced the full key. A source missing 0080 may also
 // miss 0078 and 0079: the migrator applies them, in order.

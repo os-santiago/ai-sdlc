@@ -220,8 +220,8 @@ runners share their IP addresses. A required check whose tests pull images
 anonymously (Testcontainers' Ryuk, Quarkus Dev Services, a database image)
 can then fail with `429 Too Many Requests` or `toomanyrequests` before any of
 the candidate's code runs. The merge controller recognizes such a failure,
-re-runs the failed jobs once and refuses only if the re-run fails on
-infrastructure again, as the platform stop `required-check-infra`
+re-runs the failed jobs once; a re-run that fails again is refused as
+`required-check-failed`, like any failing check
 ([infrastructure retry](operations/merge-controller.md#infrastructure-retry)).
 A finished, reviewed delivery is still lost when the re-run hits the limit
 too, so configure the required workflow not to pull from Docker Hub

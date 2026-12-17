@@ -41,14 +41,16 @@ concluded failed required check, inserted and failed with reason
 `required-check-failed` in one transaction under the same attempt rules
 (migration 0054, [merge controller](merge-controller.md#a-required-check-failed)).
 It has no effect, sends nothing and ends the publication's attempts.
-`RecordInfraRetry` and `RefuseMergeInfra` (migration 0080,
-[infrastructure retry](merge-controller.md#infrastructure-retry)) record the
+`RecordInfraRetry` (migration 0080,
+[infrastructure retry](merge-controller.md#infrastructure-retry)) records the
 same kind of request. A `required-check-infra-retry` record of the one re-run
 of a head's failed jobs is admitted once per publication and head, written
 before the forge call. Its signed gate names the re-run workflow run attempts
 (`infraRetryRuns`, one to four), a field the journal refuses on any other
-request. Like `not-sent` it does not end the publication and is no attempt. The `required-check-infra` refusal is admitted only for a head with
-that record, and it ends the publication's attempts. After the claim
+request; a record whose gate does not match its signed command's digest is
+never read. Like `not-sent` it does not end the publication and is no
+attempt. A re-run that fails again is refused with `RefuseMerge`
+(`required-check-failed`). After the claim
 has settled, [merge reconciliation](merge-reconciliation.md) may resolve the
 effect of a failed request through `ResolveMergeEffect`, from a read-only forge
 observation only; the request stays failed and no merged record is written.

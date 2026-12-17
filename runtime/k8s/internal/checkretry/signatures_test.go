@@ -44,6 +44,15 @@ func TestScanFixtureLogs(t *testing.T) {
 		"app-429.log":            "",
 		"ghcr-typo.log":          "",
 		"artifact-not-found.log": "",
+		// The re-audit's examples: a pom repository and a compose registry
+		// on localhost, a test printing the daemon's toomanyrequests and
+		// the runner's shutdown message before it fails, and Testcontainers
+		// recovering from a Docker Hub rate limit long before a real test
+		// failure.
+		"pom-localhost.log":              "",
+		"compose-localhost-registry.log": "",
+		"printed-infra-messages.log":     "",
+		"testcontainers-recovered.log":   "",
 	} {
 		f, err := os.Open("testdata/" + file)
 		if err != nil {
@@ -88,33 +97,71 @@ func TestMatchLineSignatures(t *testing.T) {
 		"Expected status code <200> but was <429>.": "",
 		"": "",
 	} {
-		if got := table.MatchLine(line); got != want {
+		if got := table.MatchLine(line, true); got != want {
 			t.Errorf("%q: %q, want %q", line, got, want)
 		}
 	}
 }
 
 // A log is read at most up to the limit, and a line is matched on its first
-// MaxLineBytes only.
+// MaxLineBytes only. A log without an error annotation never matches.
 func TestScanBounds(t *testing.T) {
 	table := DefaultTable()
-	late := strings.Repeat("x\n", 1000) + "Error response from daemon: 429 Too Many Requests\n"
-	if got, _ := table.Scan(strings.NewReader(late), 1000); got != "" {
+	const fail = "##[error]Process completed with exit code 1.\n"
+	const hit = "Error response from daemon: 429 Too Many Requests\n"
+	late := strings.Repeat("x\n", 300) + hit + fail
+	if got, _ := table.Scan(strings.NewReader(late), 600); got != "" {
 		t.Fatal("read past the limit")
 	}
 	if got, _ := table.Scan(strings.NewReader(late), int64(len(late))); got != "registry-rate-limit" {
 		t.Fatal("missed within the limit")
 	}
-	long := strings.Repeat("a", MaxLineBytes) + " Error response from daemon: 429 Too Many Requests\nok\n"
+	if got, _ := table.Scan(strings.NewReader(hit), MaxLogBytes); got != "" {
+		t.Fatal("matched a log without a failure")
+	}
+	long := strings.Repeat("a", MaxLineBytes) + " " + hit + "ok\n" + fail
 	if got, _ := table.Scan(strings.NewReader(long), MaxLogBytes); got != "" {
 		t.Fatal("matched beyond the line bound")
 	}
-	split := strings.Repeat("a", MaxLineBytes-60) + " Error response from daemon: 429 Too Many Requests\n"
+	split := strings.Repeat("a", MaxLineBytes-60) + " " + hit + fail
 	if got, _ := table.Scan(strings.NewReader(split), MaxLogBytes); got != "registry-rate-limit" {
 		t.Fatal("missed a line split by the reader")
 	}
-	if got, _ := table.Scan(strings.NewReader("no newline toomanyrequests: pull rate limit"), MaxLogBytes); got != "registry-rate-limit" {
-		t.Fatal("missed the last line")
+	if got, _ := table.Scan(strings.NewReader("##[error]toomanyrequests: pull rate limit"), MaxLogBytes); got != "registry-rate-limit" {
+		t.Fatal("missed the marker line without a newline")
+	}
+}
+
+// Only the failed step's section counts: an earlier step's lines, lines
+// more than MaxTailLines before the failure, and lines after it are never
+// matched.
+func TestScanFailedStepSection(t *testing.T) {
+	table := DefaultTable()
+	const fail = "##[error]Process completed with exit code 1.\n"
+	const hit = "Error response from daemon: 429 Too Many Requests\n"
+	earlier := "##[group]Run docker pull postgres:17\n" + hit + "17: Pulling from library/postgres\n##[group]Run ./mvnw verify\n[ERROR] Tests run: 3, Failures: 1\n" + fail
+	if got, _ := table.Scan(strings.NewReader(earlier), MaxLogBytes); got != "" {
+		t.Fatal("matched an earlier step")
+	}
+	near := "##[group]Run ./mvnw verify\n" + hit + strings.Repeat("[INFO] ok\n", MaxTailLines-1) + fail
+	if got, _ := table.Scan(strings.NewReader(near), MaxLogBytes); got != "registry-rate-limit" {
+		t.Fatal("missed within the tail")
+	}
+	far := "##[group]Run ./mvnw verify\n" + hit + strings.Repeat("[INFO] ok\n", MaxTailLines) + fail
+	if got, _ := table.Scan(strings.NewReader(far), MaxLogBytes); got != "" {
+		t.Fatal("matched before the tail")
+	}
+	after := "##[group]Run ./mvnw verify\n" + fail + "##[group]Run post\n" + hit
+	if got, _ := table.Scan(strings.NewReader(after), MaxLogBytes); got != "" {
+		t.Fatal("matched after the failure")
+	}
+	// A runner message counts only when the step never reported its exit.
+	lost := "##[group]Run ./mvnw verify\n##[error]The runner has received a shutdown signal.\n##[error]The operation was canceled.\n"
+	if got, _ := table.Scan(strings.NewReader(lost), MaxLogBytes); got != "runner-lost" {
+		t.Fatal("missed a killed step")
+	}
+	if got, _ := table.Scan(strings.NewReader(lost+fail), MaxLogBytes); got != "" {
+		t.Fatal("matched a runner message of a step that exited")
 	}
 }
 
@@ -125,15 +172,17 @@ func TestParseTableRefusesInvalid(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, raw := range map[string]string{
-		"version":   strings.Replace(valid, TableVersion, "v0", 1),
-		"no-sigs":   `{"version":"` + TableVersion + `","description":"d","signatures":[]}`,
-		"bad-id":    strings.Replace(valid, `"id":"a"`, `"id":"A b"`, 1),
-		"duplicate": strings.Replace(valid, `}]}`, `},{"id":"a","description":"d","anyOf":[{"allOf":["y"]}]}]}`, 1),
-		"regex":     strings.Replace(valid, `["x"]`, `["("]`, 1),
-		"empty":     strings.Replace(valid, `["x"]`, `["x*"]`, 1),
-		"no-alt":    strings.Replace(valid, `[{"allOf":["x"]}]`, `[]`, 1),
-		"unknown":   strings.Replace(valid, `"description":"d",`, `"description":"d","extra":1,`, 1),
-		"no-desc":   strings.Replace(valid, `"id":"a","description":"d"`, `"id":"a","description":" "`, 1),
+		"version":    strings.Replace(valid, TableVersion, "v0", 1),
+		"no-sigs":    `{"version":"` + TableVersion + `","description":"d","signatures":[]}`,
+		"bad-id":     strings.Replace(valid, `"id":"a"`, `"id":"A b"`, 1),
+		"duplicate":  strings.Replace(valid, `}]}`, `},{"id":"a","description":"d","anyOf":[{"allOf":["y"]}]}]}`, 1),
+		"regex":      strings.Replace(valid, `["x"]`, `["("]`, 1),
+		"empty":      strings.Replace(valid, `["x"]`, `["x*"]`, 1),
+		"no-alt":     strings.Replace(valid, `[{"allOf":["x"]}]`, `[]`, 1),
+		"unknown":    strings.Replace(valid, `"description":"d",`, `"description":"d","extra":1,`, 1),
+		"no-desc":    strings.Replace(valid, `"id":"a","description":"d"`, `"id":"a","description":" "`, 1),
+		"none-bad":   strings.Replace(valid, `["x"]}`, `["x"],"noneOf":["("]}`, 1),
+		"none-empty": strings.Replace(valid, `["x"]}`, `["x"],"noneOf":[".*"]}`, 1),
 	} {
 		if _, err := ParseTable([]byte(raw)); err == nil {
 			t.Errorf("%s accepted", name)

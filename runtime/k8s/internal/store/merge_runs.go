@@ -36,12 +36,6 @@ const MergeRequiredCheckFailed = "required-check-failed"
 // the merge controller observes the re-run.
 const MergeRequiredCheckInfraRetry = "required-check-infra-retry"
 
-// MergeRequiredCheckInfra is the failure reason of a merge request refused
-// after the head's infrastructure re-run (MergeRequiredCheckInfraRetry)
-// failed again on infrastructure (RefuseMergeInfra): a platform stop, not a
-// defect of the candidate. It is terminal like MergeRequiredCheckFailed.
-const MergeRequiredCheckInfra = "required-check-infra"
-
 // MaxInfraRetriesPerHead bounds the infrastructure re-runs the journal
 // admits for one pull request head (RecordInfraRetry).
 const MaxInfraRetriesPerHead = 1
@@ -143,14 +137,6 @@ func (j *MergeJournal) RefuseMerge(ctx context.Context, r MergeRequest) error {
 	return j.insertMerge(ctx, r, MergeRequiredCheckFailed)
 }
 
-// RefuseMergeInfra is RefuseMerge with reason MergeRequiredCheckInfra: the
-// failed required checks of the head failed on infrastructure again after
-// its re-run. The journal admits it only for a head with its infrastructure
-// re-run record (RecordInfraRetry); any other head is refused.
-func (j *MergeJournal) RefuseMergeInfra(ctx context.Context, r MergeRequest) error {
-	return j.insertMerge(ctx, r, MergeRequiredCheckInfra)
-}
-
 // RecordInfraRetry records, before the forge call, the one re-run of the
 // failed required jobs of the head the signed command binds (issue #1358).
 // The command binds the same terminal gate observation as a refusal and is
@@ -217,7 +203,9 @@ func infraRetries(ctx context.Context, q queryer, publicationID, headSHA string)
 		}
 		var c merging.Command
 		var observed mergegate.Observation
-		if authority.DecodeStrict(payload, &c) != nil || authority.DecodeStrict(gate, &observed) != nil {
+		// The run attempts are trusted only from the gate the record's
+		// signed command binds.
+		if authority.DecodeStrict(payload, &c) != nil || authority.Digest(gate) != c.GateSHA256 || authority.DecodeStrict(gate, &observed) != nil {
 			return nil, ErrExecution
 		}
 		if c.HeadSHA == headSHA {
@@ -325,17 +313,14 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, reason s
 			if e != nil || command.HeadSHA != current.head || command.TreeSHA != current.tree {
 				return ErrExecution
 			}
-			// One infrastructure re-run per head, and an infrastructure
-			// refusal only after it.
-			if reason == MergeRequiredCheckInfraRetry || reason == MergeRequiredCheckInfra {
+			// One infrastructure re-run per head.
+			if reason == MergeRequiredCheckInfraRetry {
 				retries, e := infraRetries(ctx, tx, r.PublicationID, command.HeadSHA)
 				switch {
 				case e != nil:
 					return ErrExecution
-				case reason == MergeRequiredCheckInfraRetry && len(retries) >= MaxInfraRetriesPerHead:
+				case len(retries) >= MaxInfraRetriesPerHead:
 					return ErrInfraRetrySpent
-				case reason == MergeRequiredCheckInfra && len(retries) == 0:
-					return ErrExecution
 				}
 			}
 		}

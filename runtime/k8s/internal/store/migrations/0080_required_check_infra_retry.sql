@@ -10,14 +10,12 @@
 -- transaction: never claimable, no merge effect, nothing sent. Unlike every
 -- other reason but 'not-sent' it does not end the publication: the merge
 -- controller observes the re-run and merges when it passes. The record is
--- written before the forge call, so a restart never re-runs the head again
--- (store.MergeJournal.RecordInfraRetry admits one per head).
+-- written before the forge call, so a restart never spends a second re-run
+-- (store.MergeJournal.RecordInfraRetry admits one per head). A re-run that
+-- fails again is refused as 'required-check-failed', like any failure of the
+-- candidate, so CI-failure repair still decides on it.
 --
--- 'required-check-infra' is the terminal refusal after the re-run failed
--- again on infrastructure: a platform stop, which the flow console and the
--- delivery funnel keep apart from a candidate defect (required-check-failed).
---
--- This only relaxes constraints: the reason check admits two more values,
+-- This only relaxes constraints: the reason check admits one more value,
 -- and the partial unique index of 0040 (one request per publication that may
 -- have sent) is replaced by one over fewer rows, which admits every row set
 -- the old index admitted, exactly as 0040 narrowed the full key. It adds no
@@ -31,4 +29,4 @@ CREATE UNIQUE INDEX merge_requests_publication_attempt ON merge_requests(publica
 ALTER TABLE merge_requests DROP CONSTRAINT merge_requests_reason_check;
 ALTER TABLE merge_requests ADD CONSTRAINT merge_requests_reason_check
     CHECK(reason IN ('','expired','revoked','uncertain','rejected','not-sent','required-check-failed',
-        'required-check-infra-retry','required-check-infra'));
+        'required-check-infra-retry'));

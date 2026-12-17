@@ -4,7 +4,7 @@
 //
 // It is deterministic: a versioned table of infrastructure signatures
 // (signatures.json, data reviewed like code) is matched line by line against
-// a bounded read of the failed job's log. No model is involved, and no log
+// the failed step's section of a bounded read of the failed job's log. No model is involved, and no log
 // text leaves the package: a classification names only a signature ID of
 // the table.
 package checkretry
@@ -27,9 +27,16 @@ const TableVersion = "ai-sdlc.check-infra-signatures/v1"
 // read (the head of the log: an image pull or an artifact download fails
 // before the tests run); MaxLineBytes is the longest line matched (a longer
 // line is matched on its first MaxLineBytes).
+//
+// MaxTailLines is how many lines before the step's failure marker are
+// matched: an infrastructure failure ends its step soon after it shows,
+// while a pull that recovered early in a long step (Testcontainers retrying
+// a rate-limited pull, then the whole test suite running) is followed by
+// the step's own output.
 const (
 	MaxLogBytes  = 8 << 20
 	MaxLineBytes = 4096
+	MaxTailLines = 400
 	maxTable     = 64 << 10
 	maxEntries   = 32
 	maxPatterns  = 8
@@ -42,10 +49,18 @@ var ErrTable = errors.New("infrastructure signature table invalid")
 var defaultTable []byte
 
 // Signature is one infrastructure signature: a line matches it when every
-// pattern of one alternative matches the line.
+// allOf pattern of one alternative matches the line and none of its noneOf
+// patterns does. A killedStep signature (a lost runner) matches only a log
+// whose step never reported its process exit: a candidate that prints the
+// runner's message and then fails reports one.
 type Signature struct {
 	ID           string
-	alternatives [][]*regexp.Regexp
+	KilledStep   bool
+	alternatives []alternative
+}
+
+type alternative struct {
+	all, none []*regexp.Regexp
 }
 
 // Table is a parsed signature table.
@@ -69,8 +84,10 @@ func ParseTable(raw []byte) (Table, error) {
 		Signatures  []struct {
 			ID          string `json:"id"`
 			Description string `json:"description"`
+			KilledStep  bool   `json:"killedStep"`
 			AnyOf       []struct {
-				AllOf []string `json:"allOf"`
+				AllOf  []string `json:"allOf"`
+				NoneOf []string `json:"noneOf"`
 			} `json:"anyOf"`
 		} `json:"signatures"`
 	}
@@ -84,27 +101,36 @@ func ParseTable(raw []byte) (Table, error) {
 			return Table{}, ErrTable
 		}
 		seen[s.ID] = true
-		sig := Signature{ID: s.ID}
-		for _, alternative := range s.AnyOf {
-			if len(alternative.AllOf) == 0 || len(alternative.AllOf) > maxPatterns {
+		sig := Signature{ID: s.ID, KilledStep: s.KilledStep}
+		for _, a := range s.AnyOf {
+			if len(a.AllOf) == 0 || len(a.AllOf) > maxPatterns || len(a.NoneOf) > maxPatterns {
 				return Table{}, ErrTable
 			}
-			compiled := []*regexp.Regexp{}
-			for _, pattern := range alternative.AllOf {
-				if pattern == "" || len(pattern) > maxPattern {
-					return Table{}, ErrTable
-				}
-				re, e := regexp.Compile(pattern)
-				if e != nil || re.MatchString("") {
-					return Table{}, ErrTable
-				}
-				compiled = append(compiled, re)
+			all, ok := compile(a.AllOf)
+			none, ok2 := compile(a.NoneOf)
+			if !ok || !ok2 {
+				return Table{}, ErrTable
 			}
-			sig.alternatives = append(sig.alternatives, compiled)
+			sig.alternatives = append(sig.alternatives, alternative{all: all, none: none})
 		}
 		t.Signatures = append(t.Signatures, sig)
 	}
 	return t, nil
+}
+
+func compile(patterns []string) ([]*regexp.Regexp, bool) {
+	out := []*regexp.Regexp{}
+	for _, pattern := range patterns {
+		if pattern == "" || len(pattern) > maxPattern {
+			return nil, false
+		}
+		re, e := regexp.Compile(pattern)
+		if e != nil || re.MatchString("") {
+			return nil, false
+		}
+		out = append(out, re)
+	}
+	return out, true
 }
 
 // DefaultTable is the table this release ships (signatures.json).
@@ -126,17 +152,15 @@ func (t Table) IDs() []string {
 }
 
 // MatchLine returns the ID of the first signature the line matches, or "".
-func (t Table) MatchLine(line string) string {
+// killed reports whether the step was killed (no process exit reported):
+// only then may a killedStep signature match.
+func (t Table) MatchLine(line string, killed bool) string {
 	for _, s := range t.Signatures {
-		for _, alternative := range s.alternatives {
-			all := true
-			for _, re := range alternative {
-				if !re.MatchString(line) {
-					all = false
-					break
-				}
-			}
-			if all {
+		if s.KilledStep && !killed {
+			continue
+		}
+		for _, a := range s.alternatives {
+			if matchAll(a.all, line) && !matchAny(a.none, line) {
 				return s.ID
 			}
 		}
@@ -144,13 +168,48 @@ func (t Table) MatchLine(line string) string {
 	return ""
 }
 
-// Scan matches a log line by line, reading at most limit bytes, and returns
-// the ID of the first signature a line matches, or "" for none. A line
-// longer than MaxLineBytes is matched on its first MaxLineBytes. Only the
-// error of the reader is returned; the log is never kept or returned.
+func matchAll(res []*regexp.Regexp, line string) bool {
+	for _, re := range res {
+		if !re.MatchString(line) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchAny(res []*regexp.Regexp, line string) bool {
+	for _, re := range res {
+		if re.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// Markers of a GitHub Actions job log: a step starts with a "##[group]Run "
+// line, an error annotation is a "##[error]" line, and a run step whose
+// process exited reports "##[error]Process completed with exit code N".
+var (
+	stepStart   = regexp.MustCompile(`##\[group\]Run `)
+	errorMarker = regexp.MustCompile(`##\[error\]`)
+	processExit = regexp.MustCompile(`##\[error\]Process completed with exit code [0-9]+`)
+)
+
+// Scan reads at most limit bytes of a job log and matches the failed step's
+// own section: the lines of the step (since its last "##[group]Run " line)
+// up to and including the first "##[error]" annotation, the failure, of
+// which only the last MaxTailLines before the marker. Lines of earlier
+// steps, and of a pull that recovered long before the failure, are never
+// matched, and neither is a log without an error annotation. A line longer
+// than MaxLineBytes is matched on its first MaxLineBytes. It returns the ID
+// of the first signature (table order) a line of the section matches, or
+// "" for none. Only the error of the reader is returned; the log is never
+// kept or returned.
 func (t Table) Scan(r io.Reader, limit int64) (string, error) {
 	reader := bufio.NewReaderSize(io.LimitReader(r, limit), MaxLineBytes)
 	line := make([]byte, 0, MaxLineBytes)
+	section := []string{}
+	failed, killed := false, true
 	for {
 		chunk, prefix, e := reader.ReadLine()
 		if len(line) < MaxLineBytes {
@@ -164,16 +223,44 @@ func (t Table) Scan(r io.Reader, limit int64) (string, error) {
 			continue
 		}
 		if len(line) > 0 {
-			if id := t.MatchLine(string(line)); id != "" {
-				return id, nil
+			text := string(line)
+			switch {
+			case failed:
+				// After the failure only whether a process exit was
+				// reported is read.
+			case stepStart.MatchString(text):
+				section = append(section[:0], text)
+			case errorMarker.MatchString(text):
+				failed = true
+				if len(section) > MaxTailLines {
+					section = section[len(section)-MaxTailLines:]
+				}
+				section = append(section, text)
+			default:
+				section = append(section, text)
+				if len(section) > 2*MaxTailLines {
+					section = append(section[:0], section[len(section)-MaxTailLines:]...)
+				}
+			}
+			if processExit.MatchString(text) {
+				killed = false
 			}
 		}
 		line = line[:0]
 		if e == io.EOF {
-			return "", nil
+			break
 		}
 		if e != nil {
 			return "", e
 		}
 	}
+	if !failed {
+		return "", nil
+	}
+	for _, text := range section {
+		if id := t.MatchLine(text, killed); id != "" {
+			return id, nil
+		}
+	}
+	return "", nil
 }

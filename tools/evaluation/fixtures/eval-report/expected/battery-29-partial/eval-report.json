@@ -180,16 +180,6 @@
         "costTotalMs": 0
       },
       {
-        "class": "required-check-infra",
-        "phase": "late",
-        "resolved": false,
-        "held": 0,
-        "count": 0,
-        "early": 0,
-        "late": 0,
-        "costTotalMs": 0
-      },
-      {
         "class": "quarantined",
         "phase": "either",
         "resolved": false,
@@ -1314,7 +1304,7 @@
     {
       "kind": "factory",
       "name": "battery-29-partial-factory.json",
-      "sha256": "sha256:782f521873ddc5dd51d15979ae363bf9d4d728e934eac40d6b05151029adc773",
+      "sha256": "sha256:463b548911fdddcc627f100559c5b551bc0c31ebe896ded11ada8db206658e54",
       "now": "2026-11-25T16:10:00Z",
       "events": 592,
       "truncated": false,

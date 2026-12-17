@@ -42,6 +42,8 @@ type forgeFixture struct {
 // host the client may reach.
 func (f *forgeFixture) serve(t *testing.T) *Client {
 	t.Helper()
+	resetScans()
+	t.Cleanup(resetScans)
 	logs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.auth = append(f.auth, r.Header.Get("Authorization"))
 		raw, err := os.ReadFile("testdata/" + strings.TrimPrefix(r.URL.Path, "/"))
@@ -123,6 +125,12 @@ func (f *forgeFixture) serve(t *testing.T) *Client {
 	return c
 }
 
+func resetScans() {
+	scans.Lock()
+	scans.byJob = map[string]scanned{}
+	scans.Unlock()
+}
+
 func (f *forgeFixture) runAttempt() int64 {
 	if f.attempt == 0 {
 		return 1
@@ -180,6 +188,7 @@ func TestClassifyNeedsEveryRun(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	f.logs[8] = "artifact-transfer.log"
+	resetScans() // a fixture job's log changed: not a GitHub job
 	got, err := c.Classify(context.Background(), fixtureExpected(), runs(7, 8))
 	if err != nil || got.Signature != "registry-rate-limit" || len(got.Runs) != 2 {
 		t.Fatal(got, err)
@@ -283,6 +292,7 @@ func TestRunNotCompletedAndRefusalCauses(t *testing.T) {
 	}
 	// The primary rate limit of a read: 403 with an exhausted remaining
 	// count is no permission diagnostic.
+	resetScans()
 	f.jobStatus, f.jobBody, f.jobHeaders = 403, `{"message":"API rate limit exceeded"}`, map[string]string{"X-RateLimit-Remaining": "0"}
 	if _, err := c.Classify(context.Background(), fixtureExpected(), runs(7)); !errors.Is(err, ErrRateLimited) {
 		t.Fatal(err)
@@ -325,5 +335,36 @@ func TestClassificationAfterRecordedAttempt(t *testing.T) {
 		if got := (Classification{Runs: c.runs}).After(recorded); got != c.want {
 			t.Errorf("%v: %v, want %v", c.runs, got, c.want)
 		}
+	}
+}
+
+// A completed failed job and its log are read once: while the controller
+// waits, a later classification reads only the workflow runs, whose current
+// attempt and status it reports.
+func TestClassifyCachesCompletedJobs(t *testing.T) {
+	f := &forgeFixture{logs: map[int64]string{7: "ryuk-429.log"}, runStatus: "in_progress"}
+	c := f.serve(t)
+	if _, err := c.Classify(context.Background(), fixtureExpected(), runs(7)); err != nil {
+		t.Fatal(err)
+	}
+	f.calls, f.runStatus, f.attempt = nil, "", 2
+	got, err := c.Classify(context.Background(), fixtureExpected(), runs(7))
+	if err != nil || !got.RunsCompleted || len(f.calls) != 1 || f.calls[0] != "GET /repos/"+fixtureRepository+"/actions/runs/901" {
+		t.Fatal(got, err, f.calls)
+	}
+	recorded := []mergegate.RunAttempt{{RunID: 901, Attempt: 1}}
+	if !got.Advanced(recorded) || got.Advanced([]mergegate.RunAttempt{{RunID: 901, Attempt: 2}}) || !got.Advanced([]mergegate.RunAttempt{{RunID: 5, Attempt: 1}}) {
+		t.Fatal("advanced", got.Current)
+	}
+}
+
+// A classification that fails still names when the failed runs completed,
+// so the controller can wait out a transient error within its window.
+func TestClassifyErrorKeepsCompletion(t *testing.T) {
+	f := &forgeFixture{logs: map[int64]string{7: "ryuk-429.log"}, jobStatus: 502}
+	c := f.serve(t)
+	got, err := c.Classify(context.Background(), fixtureExpected(), runs(7))
+	if !errors.Is(err, ErrUnavailable) || !got.CompletedAt.Equal(time.Date(2026, 12, 16, 18, 4, 0, 0, time.UTC)) || got.Infrastructure() {
+		t.Fatal(got, err)
 	}
 }
