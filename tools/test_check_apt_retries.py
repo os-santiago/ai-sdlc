@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Tests for the apt retry rules of image builds and CI (issue #1392)."""
+import io
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_apt_retries as lint  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+
+BASE = 'FROM ubuntu:noble\n'
+CONFIG = "RUN printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf.d/80retries\n"
+INSTALL = 'RUN apt-get update && apt-get install -y --no-install-recommends curl\n'
+JOB = 'build:\n  runs-on: ubuntu-latest\n  steps:\n'
+STEP_INSTALL = '    - run: sudo apt-get update && sudo apt-get install -y curl\n'
+STEP_CONFIG = "    - run: printf 'Acquire::Retries \"5\";' | sudo tee /etc/apt/apt.conf.d/80retries\n"
+
+
+def workflow(jobs):
+    return 'name: t\non: [pull_request]\njobs:\n' + textwrap.indent(textwrap.dedent(jobs), '  ')
+
+
+class Repository:
+    def __init__(self, files):
+        self.directory = tempfile.mkdtemp()
+        self.root = Path(self.directory)
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def __enter__(self):
+        return self.root
+
+    def __exit__(self, *_):
+        shutil.rmtree(self.directory)
+
+
+def findings(files):
+    with Repository(files) as root:
+        return lint.check(root)
+
+
+class RepositoryRules(unittest.TestCase):
+    def test_repository_files_pass(self):
+        self.assertEqual(lint.check(ROOT), [])
+
+
+class ContainerfileRules(unittest.TestCase):
+    def test_apt_get_without_retries_fails(self):
+        found = findings({'images/tool/Containerfile': BASE + INSTALL})
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][0], 'images/tool/Containerfile')
+        self.assertEqual(found[0][1], 2)
+        self.assertIn('Acquire::Retries', found[0][2])
+
+    def test_continued_run_instructions_are_checked(self):
+        found = findings({'Containerfile': BASE + 'RUN apt-get update \\\n    && apt-get install -y curl\n'})
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][1], 2)
+
+    def test_retries_configured_in_the_stage_pass(self):
+        snippet_first = BASE + CONFIG + INSTALL
+        same_instruction = (BASE + "RUN printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf.d/80retries "
+                            '\\\n    && apt-get update && apt-get install -y curl\n')
+        inline_option = ("RUN apt-get -o 'Acquire::Retries=5' update "
+                         "&& apt-get -o 'Acquire::Retries=5' install -y curl\n")
+        for text in (snippet_first, same_instruction, BASE + inline_option):
+            self.assertEqual(findings({'Containerfile': text}), [], text)
+
+    def test_inline_option_covers_only_its_own_command(self):
+        # apt-get -o is per-invocation: it does not configure the stage, and
+        # another command segment on the same line needs its own option.
+        second_bare = "RUN apt-get -o 'Acquire::Retries=5' update && apt-get install -y curl\n"
+        self.assertEqual(len(findings({'Containerfile': BASE + second_bare})), 1)
+        later_run = "RUN apt-get -o 'Acquire::Retries=5' install -y curl\nRUN apt-get install -y jq\n"
+        self.assertEqual(len(findings({'Containerfile': BASE + later_run})), 1)
+
+    def test_inline_option_does_not_cover_with_deps(self):
+        # install --with-deps runs apt inside the Playwright driver; only a
+        # persistent config write reaches it, not another command's -o.
+        body = "RUN apt-get -o 'Acquire::Retries=5' update && cli.js install --with-deps chromium\n"
+        self.assertEqual(len(findings({'Containerfile': BASE + body})), 1)
+
+    def test_echoing_the_setting_without_an_apt_conf_write_configures_nothing(self):
+        # Printing Acquire::Retries is not writing it into apt.conf(.d): later
+        # apt commands are still uncovered.
+        echoed = "RUN echo 'Acquire::Retries \"5\";'\n" + INSTALL
+        self.assertEqual(len(findings({'Containerfile': BASE + echoed})), 1)
+        same_line = "RUN echo 'Acquire::Retries \"5\";' && apt-get install -y curl\n"
+        self.assertEqual(len(findings({'Containerfile': BASE + same_line})), 1)
+
+    def test_a_real_apt_conf_d_write_configures_the_stage(self):
+        write = "RUN echo 'Acquire::Retries \"5\";' > /etc/apt/apt.conf.d/99retry\n" + INSTALL
+        self.assertEqual(findings({'Containerfile': BASE + write}), [])
+        tee = "RUN echo 'Acquire::Retries \"5\";' | tee /etc/apt/apt.conf\n" + INSTALL
+        self.assertEqual(findings({'Containerfile': BASE + tee}), [])
+
+    def test_config_after_the_install_does_not_cover_it(self):
+        self.assertEqual(len(findings({'Containerfile': BASE + INSTALL + CONFIG})), 1)
+        same_line = BASE + "RUN apt-get install -y curl && printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf.d/r\n"
+        self.assertEqual(len(findings({'Containerfile': same_line})), 1)
+
+    def test_every_stage_needs_its_own_config(self):
+        uncovered = BASE + CONFIG + INSTALL + 'FROM ubuntu:noble AS second\n' + INSTALL
+        found = findings({'Containerfile': uncovered})
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][1], 5)
+        covered = BASE + CONFIG + INSTALL + 'FROM ubuntu:noble AS second\n' + CONFIG + INSTALL
+        self.assertEqual(findings({'Containerfile': covered}), [])
+
+    def test_playwright_install_with_deps_counts_as_apt(self):
+        with_deps = 'RUN cli.js install --with-deps chromium\n'
+        self.assertEqual(len(findings({'Containerfile': BASE + with_deps})), 1)
+        self.assertEqual(findings({'Containerfile': BASE + CONFIG + with_deps}), [])
+
+    def test_dockerfile_and_template_names_are_checked(self):
+        for name in ('Dockerfile', 'sub/Dockerfile.dev', 'tpl/Containerfile.base.j2'):
+            self.assertEqual(len(findings({name: BASE + INSTALL})), 1, name)
+
+    def test_comments_and_other_files_are_ignored(self):
+        files = {'Containerfile': BASE + '# RUN apt-get install curl\n' + CONFIG + INSTALL,
+                 'tools/script.sh': 'apt-get install curl\n'}
+        self.assertEqual(findings(files), [])
+
+
+class WorkflowRules(unittest.TestCase):
+    def test_step_without_retries_fails(self):
+        found = findings({'.github/workflows/w.yml': workflow(JOB + STEP_INSTALL)})
+        self.assertEqual(len(found), 1)
+        self.assertIn('job build', found[0][2])
+
+    def test_config_in_an_earlier_step_or_line_covers_the_job(self):
+        same_step = ('    - run: |\n'
+                     "        printf 'Acquire::Retries \"5\";' | sudo tee /etc/apt/apt.conf.d/80retries\n"
+                     '        sudo apt-get install -y curl\n')
+        inline_option = "    - run: sudo apt-get -o 'Acquire::Retries=3' install -y curl\n"
+        for body in (STEP_CONFIG + STEP_INSTALL, same_step, inline_option):
+            self.assertEqual(findings({'.github/workflows/w.yml': workflow(JOB + body)}), [], body)
+
+    def test_inline_option_in_an_earlier_step_does_not_configure_the_job(self):
+        steps = ("    - run: sudo apt-get -o 'Acquire::Retries=5' install -y curl\n"
+                 '    - run: sudo apt-get install -y jq\n')
+        self.assertEqual(len(findings({'.github/workflows/w.yml': workflow(JOB + steps)})), 1)
+        same_step = ('    - run: |\n'
+                     "        sudo apt-get -o 'Acquire::Retries=5' update\n"
+                     '        sudo apt-get install -y jq\n')
+        self.assertEqual(len(findings({'.github/workflows/w.yml': workflow(JOB + same_step)})), 1)
+
+    def test_echoing_the_setting_in_a_step_configures_nothing(self):
+        steps = ("    - run: echo 'Acquire::Retries \"5\";'\n" + STEP_INSTALL)
+        self.assertEqual(len(findings({'.github/workflows/w.yml': workflow(JOB + steps)})), 1)
+
+    def test_other_jobs_are_not_covered(self):
+        second = 'test:\n  runs-on: ubuntu-latest\n  steps:\n' + STEP_INSTALL
+        found = findings({'.github/workflows/w.yml': workflow(JOB + STEP_CONFIG + STEP_INSTALL + second)})
+        self.assertEqual(len(found), 1)
+        self.assertIn('job test', found[0][2])
+
+    def test_composite_action_steps_are_checked(self):
+        action = ('name: a\nruns:\n  using: composite\n  steps:\n'
+                  '    - run: sudo apt-get install -y curl\n      shell: bash\n')
+        found = findings({'.github/actions/a/action.yml': action})
+        self.assertEqual(len(found), 1)
+        self.assertIn('composite', found[0][2])
+
+
+class Main(unittest.TestCase):
+    def test_exit_status_lists_every_finding(self):
+        with Repository({'a/Containerfile': BASE + INSTALL,
+                         '.github/workflows/w.yml': workflow(JOB + STEP_INSTALL)}) as root:
+            with mock.patch('sys.stdout', new_callable=io.StringIO) as out, \
+                    mock.patch('sys.stderr', new_callable=io.StringIO):
+                self.assertEqual(lint.main(['--root', str(root)]), 1)
+            self.assertEqual(len(out.getvalue().splitlines()), 2)
+
+    def test_exit_zero_when_clean(self):
+        with Repository({'Containerfile': BASE + CONFIG + INSTALL}) as root:
+            with mock.patch('sys.stdout', new_callable=io.StringIO):
+                self.assertEqual(lint.main(['--root', str(root)]), 0)
+
+
+if __name__ == '__main__':
+    unittest.main()
