@@ -1587,8 +1587,19 @@ class OutOfScopeModuleTests(unittest.TestCase):
         full = sorted(modules + ['ui-super-heroes'])
         self.assertTrue(0 < len(kept) < len(full))
         self.assertEqual(kept, full[:len(kept)])
-        self.assertLessEqual(len(json.dumps(manifest, separators=(',', ':')).encode()), init.project_install.MAX_BYTES)
+        # The written file, with room for a real ruleset ID, is within the
+        # bound the installer's loader enforces, and the loader accepts it.
+        written = init.serialize_manifest(manifest)
+        self.assertLessEqual(len(written) + init.RULESET_HEADROOM, init.project_install.MAX_BYTES)
         init.validate_manifest(manifest)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'heroes.project.json')
+            init.write_manifest(output, manifest, notes)
+            self.assertEqual(output.read_bytes(), written)
+            manifest['merge']['rulesetID'] = 2 ** 31 - 1
+            output.write_bytes(init.serialize_manifest(manifest))
+            self.assertLessEqual(output.stat().st_size, init.project_install.MAX_BYTES)
+            init.project_install.load(output, 'example/quarkus-super-heroes')
         note = next(n for n in notes if n.startswith('publication.outOfScopeModules lists'))
         self.assertIn('left out to keep the manifest within its 16 KiB bound', note)
         self.assertIn('ui-super-heroes', note.split('more modules')[1])

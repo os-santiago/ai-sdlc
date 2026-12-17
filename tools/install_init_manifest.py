@@ -328,16 +328,27 @@ def _out_of_scope_modules(root, files, allow):
     return out[:MAX_OUT_OF_SCOPE]
 
 
+# Bytes kept free in a proposed manifest for replacing the rulesetID
+# placeholder with a real ruleset ID (at most 10 digits) by hand.
+RULESET_HEADROOM = 32
+
+
+def serialize_manifest(manifest):
+    """The exact bytes write_manifest writes, which validate_manifest and the
+    installer's loaders (project_install.load, the Go loader) bound."""
+    return (json.dumps(manifest, indent=2) + '\n').encode()
+
+
 def _fit_out_of_scope(manifest, outside):
     """Keep the longest leading part of the sorted out-of-scope modules that
-    fits the manifest within its byte bound (project_install.MAX_BYTES, as
-    validate_manifest measures it), and drop the field when none fits.
-    Returns the modules kept."""
+    fits the written manifest (serialize_manifest) within its byte bound
+    (project_install.MAX_BYTES) with RULESET_HEADROOM to spare, and drop the
+    field when none fits. Returns the modules kept."""
     publication = manifest['publication']
     kept = list(outside)
     while kept:
         publication['outOfScopeModules'] = kept
-        if len(json.dumps(manifest, separators=(',', ':')).encode()) <= project_install.MAX_BYTES:
+        if len(serialize_manifest(manifest)) + RULESET_HEADROOM <= project_install.MAX_BYTES:
             return kept
         kept = kept[:-1]
     publication.pop('outOfScopeModules', None)
@@ -2160,7 +2171,8 @@ def validate_manifest(manifest):
     require(isinstance(m, dict) and set(m) == {'rulesetID', 'required', 'strictChecks', 'resolveThreads', 'humanApprovals'}
             and m['strictChecks'] is True and m['resolveThreads'] is True and m['humanApprovals'] == 0,
             'the merge floor (strict checks, resolved threads, zero human approvals)')
-    raw = json.dumps(manifest, separators=(',', ':')).encode()
+    # The written form (serialize_manifest) is what the loaders bound.
+    raw = serialize_manifest(manifest)
     require(len(raw) <= project_install.MAX_BYTES, 'the 16 KiB manifest bound')
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory, 'manifest.json')
@@ -2197,7 +2209,7 @@ def write_manifest(path, manifest, notes, force=False):
     # manifest last: a manifest on disk always has its notes beside it.
     staged = []
     try:
-        for target, text in ((review, render_notes(manifest, notes)), (path, json.dumps(manifest, indent=2) + '\n')):
+        for target, text in ((review, render_notes(manifest, notes)), (path, serialize_manifest(manifest).decode())):
             descriptor, name = tempfile.mkstemp(dir=path.parent, prefix='.' + target.name + '.')
             staged.append(Path(name))
             with os.fdopen(descriptor, 'w') as stream:
