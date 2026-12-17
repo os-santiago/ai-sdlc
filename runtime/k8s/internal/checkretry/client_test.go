@@ -25,7 +25,13 @@ func fixtureExpected() mergegate.Expected {
 type forgeFixture struct {
 	logs        map[int64]string // job ID -> fixture log file
 	jobStatus   int
+	jobBody     string // body of a refused job read
+	jobHeaders  map[string]string
 	rerunStatus int
+	rerunBody   string // body of a refused re-run
+	attempt     int64  // run_attempt of the jobs and runs (default 1)
+	runStatus   string // status of the workflow runs (default completed)
+	checkRun    int    // status of the check run probe (default 200)
 	redirect    string // overrides the log redirect target
 	calls       []string
 	reruns      []string
@@ -60,6 +66,10 @@ func (f *forgeFixture) serve(t *testing.T) *Client {
 				status = 201
 			}
 			w.WriteHeader(status)
+			if f.rerunBody != "" {
+				w.Write([]byte(f.rerunBody))
+				return
+			}
 			w.Write([]byte("{}"))
 		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/logs"):
 			id, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, prefix+"/actions/jobs/"), "/logs"), 10, 64)
@@ -71,12 +81,30 @@ func (f *forgeFixture) serve(t *testing.T) *Client {
 			w.WriteHeader(302)
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, prefix+"/actions/jobs/"):
 			if f.jobStatus != 0 {
+				for k, v := range f.jobHeaders {
+					w.Header().Set(k, v)
+				}
 				w.WriteHeader(f.jobStatus)
+				w.Write([]byte(f.jobBody))
 				return
 			}
 			id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, prefix+"/actions/jobs/"), 10, 64)
-			json.NewEncoder(w).Encode(map[string]any{"id": id, "run_id": 900 + id%2, "head_sha": strings.Repeat("a", 40), "status": "completed", "conclusion": "failure",
+			json.NewEncoder(w).Encode(map[string]any{"id": id, "run_id": 900 + id%2, "run_attempt": f.runAttempt(), "head_sha": strings.Repeat("a", 40), "status": "completed", "conclusion": "failure",
 				"check_run_url": "https://api.github.com/repos/" + fixtureRepository + "/check-runs/" + strconv.FormatInt(id, 10), "name": "build", "steps": []any{}})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, prefix+"/actions/runs/"):
+			id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, prefix+"/actions/runs/"), 10, 64)
+			status := f.runStatus
+			if status == "" {
+				status = "completed"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"id": id, "head_sha": strings.Repeat("a", 40), "status": status, "run_attempt": f.runAttempt()})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, prefix+"/check-runs/"):
+			if f.checkRun != 0 {
+				w.WriteHeader(f.checkRun)
+				return
+			}
+			id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, prefix+"/check-runs/"), 10, 64)
+			json.NewEncoder(w).Encode(map[string]any{"id": id, "app": map[string]any{"id": ActionsAppID}})
 		default:
 			t.Error("unexpected call", r.Method, r.URL.Path)
 			w.WriteHeader(404)
@@ -95,6 +123,13 @@ func (f *forgeFixture) serve(t *testing.T) *Client {
 	return c
 }
 
+func (f *forgeFixture) runAttempt() int64 {
+	if f.attempt == 0 {
+		return 1
+	}
+	return f.attempt
+}
+
 func runs(ids ...int64) []mergegate.FailedRun {
 	out := []mergegate.FailedRun{}
 	for i, id := range ids {
@@ -110,7 +145,7 @@ func TestClassifyRateLimitAndRerun(t *testing.T) {
 	f := &forgeFixture{logs: map[int64]string{7: "ryuk-429.log"}}
 	c := f.serve(t)
 	got, err := c.Classify(context.Background(), fixtureExpected(), runs(7))
-	if err != nil || got.Signature != "registry-rate-limit" || len(got.WorkflowRuns) != 1 || got.WorkflowRuns[0] != 901 || !got.CompletedAt.Equal(time.Date(2026, 12, 16, 18, 4, 0, 0, time.UTC)) {
+	if err != nil || got.Signature != "registry-rate-limit" || !got.RunsCompleted || len(got.Runs) != 1 || got.Runs[0] != (mergegate.RunAttempt{RunID: 901, Attempt: 1}) || !got.CompletedAt.Equal(time.Date(2026, 12, 16, 18, 4, 0, 0, time.UTC)) {
 		t.Fatal(got, err)
 	}
 	for _, a := range f.auth {
@@ -146,7 +181,7 @@ func TestClassifyNeedsEveryRun(t *testing.T) {
 	}
 	f.logs[8] = "artifact-transfer.log"
 	got, err := c.Classify(context.Background(), fixtureExpected(), runs(7, 8))
-	if err != nil || got.Signature != "registry-rate-limit" || len(got.WorkflowRuns) != 2 {
+	if err != nil || got.Signature != "registry-rate-limit" || len(got.Runs) != 2 {
 		t.Fatal(got, err)
 	}
 }
@@ -173,7 +208,7 @@ func TestClassifyRefusesOtherAppsAndTooMany(t *testing.T) {
 // refusal of today with a diagnostic); a redirect to an unknown host is
 // never followed.
 func TestPermissionAndRedirectRefusals(t *testing.T) {
-	f := &forgeFixture{logs: map[int64]string{7: "ryuk-429.log"}, jobStatus: 403}
+	f := &forgeFixture{logs: map[int64]string{7: "ryuk-429.log"}, jobStatus: 403, jobBody: `{"message":"Resource not accessible by integration"}`}
 	c := f.serve(t)
 	if _, err := c.Classify(context.Background(), fixtureExpected(), runs(7)); !errors.Is(err, ErrPermission) {
 		t.Fatal(err)
@@ -188,7 +223,7 @@ func TestPermissionAndRedirectRefusals(t *testing.T) {
 	if err != nil || !got.Infrastructure() {
 		t.Fatal(got, err)
 	}
-	f.rerunStatus = 403
+	f.rerunStatus, f.rerunBody = 403, `{"message":"Resource not accessible by integration"}`
 	if err := c.Rerun(context.Background(), got); !errors.Is(err, ErrPermission) {
 		t.Fatal(err)
 	}
@@ -206,5 +241,89 @@ func TestClassifyRefusesForeignJob(t *testing.T) {
 	moved.HeadSHA = strings.Repeat("e", 40)
 	if _, err := c.Classify(context.Background(), moved, runs(7)); !errors.Is(err, ErrUnavailable) {
 		t.Fatal(err)
+	}
+}
+
+// M2: a workflow run with a job still in progress is classified with
+// RunsCompleted false and is never re-run (GitHub refuses rerun-failed-jobs
+// of a run that has not completed); a 403 or 409 of the re-run that names no
+// permission or rate limit is ErrRefused, not a permission diagnostic, and a
+// rate-limited 403 or 429 is ErrRateLimited.
+func TestRunNotCompletedAndRefusalCauses(t *testing.T) {
+	f := &forgeFixture{logs: map[int64]string{7: "ryuk-429.log"}, runStatus: "in_progress"}
+	c := f.serve(t)
+	got, err := c.Classify(context.Background(), fixtureExpected(), runs(7))
+	if err != nil || !got.Infrastructure() || got.RunsCompleted {
+		t.Fatal(got, err)
+	}
+	if err := c.Rerun(context.Background(), got); !errors.Is(err, ErrUnavailable) || len(f.reruns) != 0 {
+		t.Fatal("re-ran a workflow run in progress", err)
+	}
+	f.runStatus = ""
+	if got, err = c.Classify(context.Background(), fixtureExpected(), runs(7)); err != nil || !got.RunsCompleted {
+		t.Fatal(got, err)
+	}
+	for _, refused := range []struct {
+		status int
+		body   string
+		want   error
+	}{
+		{403, `{"message":"This workflow run is not completed"}`, ErrRefused},
+		{409, `{"message":"conflict"}`, ErrRefused},
+		{403, `{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`, ErrRateLimited},
+		{429, `{}`, ErrRateLimited},
+		{403, `{"message":"Must have admin rights to Repository."}`, ErrPermission},
+		{401, `{"message":"Bad credentials"}`, ErrPermission},
+		{422, `{}`, ErrUnavailable},
+	} {
+		f.rerunStatus, f.rerunBody = refused.status, refused.body
+		if err := c.Rerun(context.Background(), got); !errors.Is(err, refused.want) {
+			t.Errorf("%d %s: %v, want %v", refused.status, refused.body, err, refused.want)
+		}
+	}
+	// The primary rate limit of a read: 403 with an exhausted remaining
+	// count is no permission diagnostic.
+	f.jobStatus, f.jobBody, f.jobHeaders = 403, `{"message":"API rate limit exceeded"}`, map[string]string{"X-RateLimit-Remaining": "0"}
+	if _, err := c.Classify(context.Background(), fixtureExpected(), runs(7)); !errors.Is(err, ErrRateLimited) {
+		t.Fatal(err)
+	}
+	f.jobBody, f.jobHeaders = `{}`, map[string]string{"Retry-After": "60"}
+	if _, err := c.Classify(context.Background(), fixtureExpected(), runs(7)); !errors.Is(err, ErrRateLimited) {
+		t.Fatal(err)
+	}
+}
+
+// L3: a 404 of the job read on a private repository is the missing Actions
+// read permission when the job's check run is readable and reported by
+// GitHub Actions; with no such check run the job is missing.
+func TestHiddenJobIsPermission(t *testing.T) {
+	f := &forgeFixture{logs: map[int64]string{7: "ryuk-429.log"}, jobStatus: 404, jobBody: `{"message":"Not Found"}`}
+	c := f.serve(t)
+	if _, err := c.Classify(context.Background(), fixtureExpected(), runs(7)); !errors.Is(err, ErrPermission) {
+		t.Fatal(err)
+	}
+	f.checkRun = 404
+	if _, err := c.Classify(context.Background(), fixtureExpected(), runs(7)); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+}
+
+// The re-run's own failure is told from the run that was re-run by GitHub's
+// run attempt, not by a clock.
+func TestClassificationAfterRecordedAttempt(t *testing.T) {
+	recorded := []mergegate.RunAttempt{{RunID: 901, Attempt: 1}}
+	for _, c := range []struct {
+		runs []mergegate.RunAttempt
+		want bool
+	}{
+		{[]mergegate.RunAttempt{{RunID: 901, Attempt: 1}}, false},
+		{[]mergegate.RunAttempt{{RunID: 901, Attempt: 2}}, true},
+		{[]mergegate.RunAttempt{{RunID: 901, Attempt: 2}, {RunID: 900, Attempt: 1}}, true},
+		{[]mergegate.RunAttempt{{RunID: 901, Attempt: 2}, {RunID: 901, Attempt: 1}}, false},
+		{[]mergegate.RunAttempt{}, false},
+	} {
+		if got := (Classification{Runs: c.runs}).After(recorded); got != c.want {
+			t.Errorf("%v: %v, want %v", c.runs, got, c.want)
+		}
 	}
 }

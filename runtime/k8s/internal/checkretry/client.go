@@ -30,10 +30,23 @@ const MaxRuns = 4
 
 var (
 	// ErrPermission: the forge refused a read or the re-run for the
-	// credential (HTTP 401 or 403). The installation's
-	// credential needs the Actions permission (read for logs, write for
-	// the re-run); without it the merge controller keeps today's refusal.
+	// credential: HTTP 401, a 403 whose message names a missing permission
+	// ("Resource not accessible by ...", "Must have admin rights"), or a
+	// 404 of a failed job whose check run the credential can read (a
+	// private repository hides the job from a credential without Actions
+	// read). The installation's credential needs the Actions permission
+	// (read for logs, write for the re-run); without it the merge
+	// controller keeps today's refusal.
 	ErrPermission = errors.New("forge credential lacks the actions permission")
+	// ErrRateLimited: the forge's primary or secondary rate limit refused
+	// the call (HTTP 429, or 403 with an exhausted X-RateLimit-Remaining, a
+	// Retry-After header or a rate limit message). Transient: never a
+	// permission diagnostic.
+	ErrRateLimited = errors.New("forge rate limit refused the infrastructure retry call")
+	// ErrRefused: the forge refused the call for another reason (HTTP 403
+	// or 409 without a permission or rate limit cause), such as a re-run
+	// of a workflow run that has not completed.
+	ErrRefused = errors.New("forge refused the infrastructure retry call")
 	// ErrUnavailable: any other failed or unexpected forge response.
 	ErrUnavailable = errors.New("infrastructure retry forge call unavailable")
 )
@@ -50,18 +63,52 @@ const (
 // runs' logs. Signature is the matched signature ID of the first run when
 // every failed required run matched one, otherwise "" and Cause names why
 // (CauseNoSignature, CauseNotActions or CauseTooMany). WorkflowRuns are the
-// distinct workflow runs of the failed jobs, for Rerun. CompletedAt is the
-// newest completion time of the failed runs.
+// distinct workflow run attempts the failed jobs ran on, for Rerun and for
+// the re-run record. RunsCompleted reports whether every one of those
+// workflow runs has completed (GitHub refuses rerun-failed-jobs of a run
+// with a job still in progress). CompletedAt is the newest completion time
+// of the failed runs.
 type Classification struct {
-	Signature    string
-	Cause        string
-	WorkflowRuns []int64
-	CompletedAt  time.Time
+	Signature     string
+	Cause         string
+	Runs          []mergegate.RunAttempt
+	RunsCompleted bool
+	CompletedAt   time.Time
 }
 
 // Infrastructure reports whether every failed required run failed on
 // infrastructure.
 func (c Classification) Infrastructure() bool { return c.Signature != "" }
+
+// After reports whether every failed job of the classification ran on a
+// newer attempt than the one recorded for its workflow run (or on a
+// workflow run the record does not name): the re-run's own failure, read
+// from GitHub's run attempts rather than from any clock. A failed job still
+// on a recorded attempt is the run that was re-run.
+func (c Classification) After(recorded []mergegate.RunAttempt) bool {
+	if len(c.Runs) == 0 {
+		return false
+	}
+	for _, run := range c.Runs {
+		for _, r := range recorded {
+			if r.RunID == run.RunID && run.Attempt <= r.Attempt {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// workflowRuns lists the distinct workflow run IDs of the classification.
+func (c Classification) workflowRuns() []int64 {
+	out := []int64{}
+	for _, r := range c.Runs {
+		if !slices.Contains(out, r.RunID) {
+			out = append(out, r.RunID)
+		}
+	}
+	return out
+}
 
 // Client reads job logs and requests re-runs with the publication
 // credential the merge gate uses. It exposes no caller-controlled URL.
@@ -107,6 +154,7 @@ func New(credential forge.Credential) (*Client, error) {
 type job struct {
 	ID          int64  `json:"id"`
 	RunID       int64  `json:"run_id"`
+	RunAttempt  int64  `json:"run_attempt"`
 	HeadSHA     string `json:"head_sha"`
 	Status      string `json:"status"`
 	Conclusion  string `json:"conclusion"`
@@ -116,14 +164,16 @@ type job struct {
 // Classify reads, for each failed required run (mergegate.Client.FailedRuns),
 // its job and the bounded head of its log, and matches the signature table.
 // A run of another app than GitHub Actions, more than MaxRuns runs, or a log
-// without a signature is no infrastructure failure. A refused read is
-// ErrPermission and any other failed read ErrUnavailable; the caller then
-// keeps today's refusal.
+// without a signature is no infrastructure failure. When every run has a
+// signature, the workflow run of each is read for its status
+// (RunsCompleted). A refused read is ErrPermission, ErrRateLimited or
+// ErrRefused and any other failed read ErrUnavailable; the caller then
+// keeps today's refusal or waits.
 func (c *Client) Classify(ctx context.Context, e mergegate.Expected, runs []mergegate.FailedRun) (Classification, error) {
 	if c == nil || e.Repository != c.repository || !workspacebundle.ValidSourceSHA(e.HeadSHA) || len(runs) == 0 {
 		return Classification{}, ErrUnavailable
 	}
-	out := Classification{WorkflowRuns: []int64{}}
+	out := Classification{Runs: []mergegate.RunAttempt{}}
 	for _, r := range runs {
 		if r.CompletedAt.After(out.CompletedAt) {
 			out.CompletedAt = r.CompletedAt
@@ -154,12 +204,62 @@ func (c *Client) Classify(ctx context.Context, e mergegate.Expected, runs []merg
 		if signature == "" {
 			signature = id
 		}
-		if !slices.Contains(out.WorkflowRuns, j.RunID) {
-			out.WorkflowRuns = append(out.WorkflowRuns, j.RunID)
+		if attempt := (mergegate.RunAttempt{RunID: j.RunID, Attempt: j.RunAttempt}); !slices.Contains(out.Runs, attempt) {
+			out.Runs = append(out.Runs, attempt)
 		}
+	}
+	out.RunsCompleted = true
+	for _, id := range out.workflowRuns() {
+		completed, err := c.runCompleted(ctx, e, id)
+		if err != nil {
+			return Classification{}, err
+		}
+		out.RunsCompleted = out.RunsCompleted && completed
 	}
 	out.Signature = signature
 	return out, nil
+}
+
+// workflowRun is the documented subset of GET /repos/{o}/{r}/actions/runs/{id}.
+type workflowRun struct {
+	ID         int64  `json:"id"`
+	HeadSHA    string `json:"head_sha"`
+	Status     string `json:"status"`
+	RunAttempt int64  `json:"run_attempt"`
+}
+
+// runCompleted reads one workflow run of the expected head and reports
+// whether it has completed.
+func (c *Client) runCompleted(ctx context.Context, e mergegate.Expected, id int64) (bool, error) {
+	var run workflowRun
+	if err := c.getJSON(ctx, "/actions/runs/"+strconv.FormatInt(id, 10), &run); err != nil {
+		return false, err
+	}
+	if run.ID != id || run.HeadSHA != e.HeadSHA || run.RunAttempt <= 0 || run.Status == "" {
+		return false, ErrUnavailable
+	}
+	return run.Status == "completed", nil
+}
+
+// getJSON reads one bounded JSON object of the repository's API.
+func (c *Client) getJSON(ctx context.Context, suffix string, v any) error {
+	req, err := c.request(ctx, http.MethodGet, suffix)
+	if err != nil {
+		return ErrUnavailable
+	}
+	response, err := c.http.Do(req)
+	if err != nil {
+		return ErrUnavailable
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return refusal(response)
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 256<<10+1))
+	if err != nil || len(raw) > 256<<10 || !utf8.Valid(raw) || json.Unmarshal(raw, v) != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // Rerun requests the re-run of the failed jobs of each classified workflow
@@ -167,10 +267,11 @@ func (c *Client) Classify(ctx context.Context, e mergegate.Expected, runs []merg
 // the Actions write permission). The caller records the re-run in the merge
 // journal before calling it, so it is requested at most once per head.
 func (c *Client) Rerun(ctx context.Context, cls Classification) error {
-	if c == nil || !cls.Infrastructure() || len(cls.WorkflowRuns) == 0 || len(cls.WorkflowRuns) > MaxRuns {
+	ids := cls.workflowRuns()
+	if c == nil || !cls.Infrastructure() || !cls.RunsCompleted || len(ids) == 0 || len(ids) > MaxRuns {
 		return ErrUnavailable
 	}
-	for _, id := range cls.WorkflowRuns {
+	for _, id := range ids {
 		if id <= 0 {
 			return ErrUnavailable
 		}
@@ -182,15 +283,13 @@ func (c *Client) Rerun(ctx context.Context, cls Classification) error {
 		if e != nil {
 			return ErrUnavailable
 		}
+		if response.StatusCode != http.StatusCreated {
+			e = refusal(response)
+			response.Body.Close()
+			return e
+		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		response.Body.Close()
-		switch {
-		case response.StatusCode == http.StatusCreated:
-		case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
-			return ErrPermission
-		default:
-			return ErrUnavailable
-		}
 	}
 	return nil
 }
@@ -207,12 +306,38 @@ func (c *Client) request(ctx context.Context, method, suffix string) (*http.Requ
 	return req, nil
 }
 
-func status(code int) error {
-	switch code {
-	case http.StatusUnauthorized, http.StatusForbidden:
+// refusal classifies a forge response that is not the expected success:
+// 401 and a 403 naming a missing permission are ErrPermission; 429, and a
+// 403 of the primary or secondary rate limit (an exhausted
+// X-RateLimit-Remaining, a Retry-After header or a rate limit message), are
+// ErrRateLimited; any other 403, and 409, are ErrRefused; the rest is
+// ErrUnavailable. It reads at most 4 KiB of the body for the message, which
+// is only matched, never returned or logged.
+func refusal(response *http.Response) error {
+	switch response.StatusCode {
+	case http.StatusUnauthorized:
+		return ErrPermission
+	case http.StatusTooManyRequests:
+		return ErrRateLimited
+	case http.StatusConflict:
+		return ErrRefused
+	case http.StatusForbidden:
+	default:
+		return ErrUnavailable
+	}
+	var body struct {
+		Message string `json:"message"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+	_ = json.Unmarshal(raw, &body)
+	message := strings.ToLower(body.Message)
+	switch {
+	case response.Header.Get("X-RateLimit-Remaining") == "0" || response.Header.Get("Retry-After") != "" || strings.Contains(message, "rate limit"):
+		return ErrRateLimited
+	case strings.Contains(message, "not accessible by") || strings.Contains(message, "must have admin rights") || strings.Contains(message, "permission"):
 		return ErrPermission
 	}
-	return ErrUnavailable
+	return ErrRefused
 }
 
 // job reads one failed job and checks it is the failed check run on the
@@ -227,19 +352,41 @@ func (c *Client) job(ctx context.Context, e mergegate.Expected, id int64) (job, 
 		return job{}, ErrUnavailable
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		return job{}, c.hiddenJob(ctx, id)
+	}
 	if response.StatusCode != http.StatusOK {
-		return job{}, status(response.StatusCode)
+		return job{}, refusal(response)
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 256<<10+1))
 	if err != nil || len(raw) > 256<<10 || !utf8.Valid(raw) {
 		return job{}, ErrUnavailable
 	}
 	var j job
-	if json.Unmarshal(raw, &j) != nil || j.ID != id || j.RunID <= 0 || j.HeadSHA != e.HeadSHA || j.Status != "completed" || j.Conclusion == "success" ||
+	if json.Unmarshal(raw, &j) != nil || j.ID != id || j.RunID <= 0 || j.RunAttempt <= 0 || j.HeadSHA != e.HeadSHA || j.Status != "completed" || j.Conclusion == "success" ||
 		!strings.HasSuffix(j.CheckRunURL, "/repos/"+c.repository+"/check-runs/"+strconv.FormatInt(id, 10)) {
 		return job{}, ErrUnavailable
 	}
 	return j, nil
+}
+
+// hiddenJob tells a job the credential may not read from a missing one,
+// after GET .../actions/jobs/{id} answered 404: on a private repository a
+// credential without Actions read gets 404, not 403. When the job's check
+// run (the same ID) is readable with the merge gate's checks permission and
+// reported by GitHub Actions, the job exists and is hidden: ErrPermission.
+// Otherwise it is missing: ErrUnavailable.
+func (c *Client) hiddenJob(ctx context.Context, id int64) error {
+	var run struct {
+		ID  int64 `json:"id"`
+		App struct {
+			ID int64 `json:"id"`
+		} `json:"app"`
+	}
+	if c.getJSON(ctx, "/check-runs/"+strconv.FormatInt(id, 10), &run) != nil || run.ID != id || run.App.ID != ActionsAppID {
+		return ErrUnavailable
+	}
+	return ErrPermission
 }
 
 // scanLog follows the job log's redirect to a documented log host, without
@@ -254,11 +401,13 @@ func (c *Client) scanLog(ctx context.Context, id int64) (string, error) {
 	if e != nil {
 		return "", ErrUnavailable
 	}
+	if response.StatusCode != http.StatusFound {
+		e = refusal(response)
+		response.Body.Close()
+		return "", e
+	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	response.Body.Close()
-	if response.StatusCode != http.StatusFound {
-		return "", status(response.StatusCode)
-	}
 	locations := response.Header.Values("Location")
 	if len(locations) != 1 {
 		return "", ErrUnavailable

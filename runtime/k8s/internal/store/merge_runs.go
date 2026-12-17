@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/merging"
 )
 
@@ -43,6 +45,10 @@ const MergeRequiredCheckInfra = "required-check-infra"
 // MaxInfraRetriesPerHead bounds the infrastructure re-runs the journal
 // admits for one pull request head (RecordInfraRetry).
 const MaxInfraRetriesPerHead = 1
+
+// MaxInfraRetryRuns bounds the workflow run attempts one infrastructure
+// re-run record names (checkretry.MaxRuns failed required runs).
+const MaxInfraRetryRuns = 4
 
 // mergeOpenReasons are the SQL literals of the failure reasons that leave a
 // publication selectable: nothing was sent (MergeNotSent), or the record is
@@ -162,6 +168,9 @@ type InfraRetry struct {
 	// RecordedAt is when the record was written, before the re-run was
 	// requested.
 	RecordedAt time.Time
+	// Runs are the workflow run attempts whose failed jobs were re-run
+	// (mergegate.Observation.InfraRetryRuns of the record's signed gate).
+	Runs []mergegate.RunAttempt
 }
 
 // InfraRetryOf reads the infrastructure re-run record of the publication's
@@ -194,30 +203,54 @@ type queryer interface {
 // infraRetries lists the infrastructure re-run records of a publication's
 // head, oldest first. The head is read from each signed payload.
 func infraRetries(ctx context.Context, q queryer, publicationID, headSHA string) ([]InfraRetry, error) {
-	rows, e := q.QueryContext(ctx, `SELECT payload,created_at FROM merge_requests WHERE publication_id=$1 AND reason='`+MergeRequiredCheckInfraRetry+`' ORDER BY created_at,id LIMIT 16`, publicationID)
+	rows, e := q.QueryContext(ctx, `SELECT payload,gate,created_at FROM merge_requests WHERE publication_id=$1 AND reason='`+MergeRequiredCheckInfraRetry+`' ORDER BY created_at,id LIMIT 16`, publicationID)
 	if e != nil {
 		return nil, observationError(e)
 	}
 	defer rows.Close()
 	out := []InfraRetry{}
 	for rows.Next() {
-		var payload []byte
+		var payload, gate []byte
 		var at time.Time
-		if rows.Scan(&payload, &at) != nil {
+		if rows.Scan(&payload, &gate, &at) != nil {
 			return nil, ErrExecution
 		}
 		var c merging.Command
-		if authority.DecodeStrict(payload, &c) != nil {
+		var observed mergegate.Observation
+		if authority.DecodeStrict(payload, &c) != nil || authority.DecodeStrict(gate, &observed) != nil {
 			return nil, ErrExecution
 		}
 		if c.HeadSHA == headSHA {
-			out = append(out, InfraRetry{RecordedAt: at})
+			out = append(out, InfraRetry{RecordedAt: at, Runs: observed.InfraRetryRuns})
 		}
 	}
 	if rows.Err() != nil {
 		return nil, observationError(rows.Err())
 	}
 	return out, nil
+}
+
+// validInfraRetryRuns checks the re-run attempts of a gate: the record of an
+// infrastructure re-run names one to MaxInfraRetryRuns distinct workflow run
+// attempts, positive IDs and attempts; every other request names none.
+func validInfraRetryRuns(gate []byte, retry bool) bool {
+	var observed mergegate.Observation
+	if authority.DecodeStrict(gate, &observed) != nil {
+		return false
+	}
+	runs := observed.InfraRetryRuns
+	if !retry {
+		return runs == nil
+	}
+	if len(runs) == 0 || len(runs) > MaxInfraRetryRuns {
+		return false
+	}
+	for i, run := range runs {
+		if run.RunID <= 0 || run.Attempt <= 0 || slices.Contains(runs[:i], run) {
+			return false
+		}
+	}
+	return true
 }
 
 func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, reason string) error {
@@ -235,7 +268,7 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, reason s
 		return ErrExecution
 	}
 	policy, e := j.currentGateAuthority(r.Payload, r.Receipt, r.Gate, time.Now(), refusal)
-	if e != nil {
+	if e != nil || !validInfraRetryRuns(r.Gate, reason == MergeRequiredCheckInfraRetry) {
 		return ErrExecution
 	}
 	archived, _ := json.Marshal(policy)

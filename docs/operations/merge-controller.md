@@ -199,23 +199,47 @@ once (issue #1358). The step is deterministic, with no model involved:
   documented GitHub Actions log host, without the API credential. The lines are
   matched against a versioned signature table,
   [`internal/checkretry/signatures.json`](../../runtime/k8s/internal/checkretry/signatures.json)
-  (`ai-sdlc.check-infra-signatures/v1`). It holds four signatures:
-  `registry-rate-limit` (`429 Too Many Requests`, `toomanyrequests`),
-  `registry-auth-resolve` (`failed to resolve reference` together with an
-  authorization or token error), `runner-lost` (a runner that lost
-  communication with the server or received a shutdown signal) and
-  `artifact-transfer` (`Could not transfer artifact` together with a
-  connection error or a 5xx response). The failure counts as infrastructure
+  (`ai-sdlc.check-infra-signatures/v1`). The job log also holds the
+  candidate's own output (test logs, HTTP traces), so every pattern is
+  anchored to the context of a platform tool, and a status line alone (429,
+  401, 5xx) never matches. It holds four signatures:
+  - `registry-rate-limit`: the registry's `toomanyrequests` error with its
+    pull rate limit text or a registry reference, or `429 Too Many Requests`
+    of a registry host, a registry API path (`/v2/.../manifests/`) or the
+    Docker daemon. An application's own 429 in a RestAssured trace or a test
+    log does not match.
+  - `registry-auth-resolve`: `failed to resolve reference` with a token or
+    authorization request that failed with a 5xx, a timeout or a connection
+    error. A 401, 403 or 404 (a misspelled, private or missing image) is a
+    candidate defect and does not match.
+  - `runner-lost`: the runner's own `##[error]` annotation of a runner that
+    lost communication with the server or received a shutdown signal.
+  - `artifact-transfer`: Maven's `Could not transfer artifact ... from/to
+    <repository> (<url>)` or Gradle's `Could not GET '<url>'` with a
+    connection error or a 5xx. A missing artifact (404) or a refused
+    credential does not match.
+
+  The table's tests hold hard negatives of each kind next to the real
+  Docker Hub 429 and repository 5xx logs. The failure counts as infrastructure
   only when every failed required check is a GitHub Actions job whose log
   matches a signature, and at most four of them failed. Anything else
   (a test failure, a compile error, a missing artifact, another app's check)
   keeps the [refusal above](#a-required-check-failed), unchanged. No log text
   is kept, logged or posted: only the signature ID.
-- **One re-run per head.** The re-run waits until 60 seconds after the failed
-  run completed (`mergeflow.InfraRetryBackoff`; the state is
-  `merge-waiting-for-infra-retry`). The release manager then signs a command
+- **One re-run per head.** GitHub re-runs the failed jobs of a completed
+  workflow run only, and a required job can fail while a sibling job of its
+  run is still running. The release manager therefore reads each workflow run
+  (`GET .../actions/runs/{id}`) and waits (`merge-waiting-for-infra-retry`,
+  outcome `run-pending`) until every one has completed, for at most 10
+  minutes after the failure (`mergeflow.InfraRunCompleteWindow`). A run that
+  is still not complete then keeps today's refusal
+  (`cause=run-not-completed`), with the head's re-run unspent. The re-run also
+  waits until 60 seconds after the failed run completed
+  (`mergeflow.InfraRetryBackoff`). The release manager then signs a command
   bound to a fresh terminal gate observation and records it with
-  `MergeJournal.RecordInfraRetry`, *before* the forge call. The journal admits
+  `MergeJournal.RecordInfraRetry`, *before* the forge call. The record's
+  signed gate names the workflow run attempts whose failed jobs are re-run
+  (`infraRetryRuns`); the journal admits that field on this record only. The journal admits
   `store.MaxInfraRetriesPerHead` (1) such record per publication and head. A
   second record, from a restart or a concurrent poll, is refused, so the head
   is never re-run twice. The record is inserted failed with reason
@@ -225,12 +249,18 @@ once (issue #1358). The step is deterministic, with no model involved:
   for each workflow run of the failed jobs. The poll returns
   `merge-required-check-infra-retry`, and the re-run's pending checks are an
   ordinary `merge-waiting-for-checks`. A re-run that passes merges as usual.
-- **Second failure.** While the newest failed run completed before the record,
-  it is still the run that was re-run, so the publication waits
-  (`merge-waiting-for-infra-retry`) for at most 10 minutes
-  (`mergeflow.InfraRetryRegisterWindow`). A failure after the record, or after
-  that window, is the second one. If it matches a signature again, the release
-  manager refuses with `MergeJournal.RefuseMergeInfra`, reason
+- **Second failure.** The re-run's own failure is told from the run that was
+  re-run by GitHub's run attempt, not by a clock: a failed job on a newer
+  attempt than the recorded one is the re-run's. While the newest failure is
+  still on the recorded attempt, the publication waits
+  (`merge-waiting-for-infra-retry`, outcome `rerun-pending`) for at most 10
+  minutes after the record (`mergeflow.InfraRetryRegisterWindow`). A transient
+  forge or log host error in that window (`cause=unavailable`,
+  `cause=rate-limited`) also waits instead of refusing. A re-run that never
+  showed within the window was not sent (a restart between the record and the
+  forge call) or not accepted. The check did not fail twice, so the refusal is
+  `required-check-failed` with outcome `rerun-not-registered`. If the
+  re-run's own failure matches a signature again, the release manager refuses with `MergeJournal.RefuseMergeInfra`, reason
   `required-check-infra`. The journal admits this reason only for a head that
   has its re-run record. The poll returns `merge-required-check-infra`, counted
   in `ai_sdlc_deliveries_total{outcome="required-check-infra"}`. The
@@ -254,14 +284,21 @@ and the re-run needs Actions **write** (fine-grained: *Actions: Read and
 write*; a classic token or the `gh` CLI credential needs the `repo` scope).
 These permissions are new for the publication credential: the merge gate
 itself reads only pull requests, check runs, commit statuses and rulesets.
-Without them the forge answers 401 or 403. The release manager then keeps
-today's behaviour, the `required-check-failed` refusal, and names the missing
+Without them the forge answers 401, 403 with a permission message (`Resource
+not accessible by ...`), or, on a private repository, 404 for a job whose
+check run the credential can read. The release manager then keeps today's
+behaviour, the `required-check-failed` refusal, and names the missing
 permission in the line above (`cause=permission-actions-read` or
-`cause=permission-actions-write`). A re-run that the forge refuses after the
-record was written also keeps today's refusal, and the head is not re-run
-again. Other unreadable forge responses (`cause=unavailable`) are handled the
-same way. If that refusal cannot be signed in the same poll, a later poll
-refuses with `required-check-infra` once the register window has passed.
+`cause=permission-actions-write`). A 429, or a 403 of the primary or secondary
+rate limit (`X-RateLimit-Remaining: 0`, `Retry-After`, or a rate limit
+message), is `cause=rate-limited`; any other 403 or 409 (such as a re-run of a
+run that has not completed) is `cause=forge-refused`; neither is reported as a
+missing permission. A re-run that the forge refuses after the record was
+written keeps today's refusal, and the head is not re-run again. Other
+unreadable forge responses (`cause=unavailable`) are handled the same way
+before the record. If that refusal cannot be signed in the same poll, a later
+poll refuses with `required-check-failed` (`rerun-not-registered`) once the
+register window has passed.
 
 Migration 0080 admits the two reasons. It also replaces the merge request
 uniqueness index of 0040 with one that leaves re-run records out. That index

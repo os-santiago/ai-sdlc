@@ -1,0 +1,5 @@
+2026-12-16T18:02:11.0000000Z [INFO] Downloading from central: https://repo.maven.apache.org/maven2/io/quarkus/quarkus-not-a-module/3.30.1/quarkus-not-a-module-3.30.1.pom
+2026-12-16T18:02:41.0000000Z [ERROR] Failed to execute goal on project rest-villains: Could not resolve dependencies for project io.quarkus.sample.superheroes:rest-villains:jar:1.0: Could not transfer artifact io.quarkus:quarkus-not-a-module:pom:3.30.1 from/to central (https://repo.maven.apache.org/maven2): status code: 404, reason phrase: Not Found (404)
+2026-12-16T18:02:41.0100000Z [ERROR] Could not transfer artifact com.acme:internal-lib:jar:1.0 from/to acme-releases (https://maven.acme.example/releases): status code: 401, reason phrase: Unauthorized (401)
+2026-12-16T18:02:41.0200000Z > Could not GET 'https://plugins.gradle.org/m2/com/acme/plugin/1.0/plugin-1.0.pom'. Received status code 404 from server: Not Found
+2026-12-16T18:02:41.1000000Z ##[error]Process completed with exit code 1.

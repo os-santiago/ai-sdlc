@@ -19,6 +19,9 @@ the unit tests only, and CI also ran the integration tests
   with the `repo` scope (`public_repo` is enough for a public repository).
   A fine-grained token reports no scopes, so the components that check
   scopes refuse it ([external review repair](operations/external-review-repair.md)).
+  The publication credential also needs GitHub Actions read and write, which
+  the `repo` scope includes, to re-run a required check that failed on
+  infrastructure ([infrastructure retry](operations/merge-controller.md#infrastructure-retry)).
 - **A GitHub Actions check that runs your tests on every pull request.**
   Verification is configured to match it, and the merge rule requires it.
   A repository without one gets a placeholder check named `test`; add the job
