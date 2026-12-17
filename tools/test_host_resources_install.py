@@ -405,6 +405,7 @@ class InstallerPreflightTests(unittest.TestCase):
              patch.object(install, 'run', side_effect=run), \
              patch.object(install, 'host_prerequisites', side_effect=host_prerequisites) as prerequisites, \
              patch.object(install.host_resources, 'observe', side_effect=observe) as observed, \
+             patch.object(host_resources, '_existing', side_effect=lambda path: Path(directory)), \
              patch.object(kind_nodes, 'validate_options', return_value=None), \
              contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
             error, reached = None, False
@@ -462,6 +463,7 @@ class InstallerPreflightTests(unittest.TestCase):
                                         disk_usage=disk(500))
             with patch.object(install, 'run', side_effect=run), \
                  patch.object(install.host_resources, 'observe', side_effect=observe), \
+                 patch.object(host_resources, '_existing', side_effect=lambda path: Path(directory)), \
                  contextlib.redirect_stderr(stderr):
                 report = install.resource_preflight('podman', 'kind', 'ai-sdlc', Path(directory), resources, 'warn', 5)
         self.assertTrue(report['newCluster'])
@@ -514,6 +516,7 @@ class InstallerPreflightTests(unittest.TestCase):
                  patch.object(install, 'tools', return_value={'helm': 'helm'}), \
                  patch.object(install, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')), \
                  patch.object(install.host_resources, 'observe', side_effect=observe), \
+                 patch.object(host_resources, '_existing', side_effect=lambda path: Path(directory)), \
                  patch.object(kind_nodes, 'validate_options', return_value=None), \
                  contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 self.assertEqual(install.main(['plan', *argv]), 0)
