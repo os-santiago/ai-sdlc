@@ -10,7 +10,10 @@ permissions:
 jobs:
   review-kind:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # About 13 min observed; the rest leaves room for slow namespace
+    # teardowns: each wait is bounded at 180 s plus 20 s for the read in
+    # flight, and a fixed-name successor waits up to 180 s for it (#1364).
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

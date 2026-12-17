@@ -237,8 +237,8 @@ sys.exit(2)
         if uid:
             # Cleanup has its own finite scope and the original namespace UID.
             deadline = time.monotonic()+75
-            cleanup_namespace(raw_call, namespace, uid)
-            report['cleanupComplete'] = True
+            # The wait ends 10 s before the 75 s cleanup scope, after any DELETE time (#1364).
+            report['cleanupComplete'] = cleanup_namespace(raw_call, namespace, uid, deadline=deadline-10)
     return report
 
 

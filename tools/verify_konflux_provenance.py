@@ -124,9 +124,10 @@ def main():
                 uid=fixture_cleanup.recover_namespace_uid(lambda a:call(a).stdout,namespace,'ai-sdlc.provenance-fixture',nonce)
                 report['recoveredNamespaceUIDForCleanup']=uid
                 checkpoint()
-            if uid:network_probe.cleanup_namespace(lambda a,v=None:call(a,v).stdout,namespace,uid)
-            report['temporaryNamespaceRemoved']=True
-            report['cleanupComplete']=True
+            # The wait ends 10 s before the 90 s cleanup deadline, after any DELETE time (#1364).
+            removed=network_probe.cleanup_namespace(lambda a,v=None:call(a,v).stdout,namespace,uid,deadline=deadline.end-10) if uid else True
+            report['temporaryNamespaceRemoved']=removed
+            report['cleanupComplete']=removed
         fixture_cleanup.finish_fixture(report,save,cleanup)
     return 0
 

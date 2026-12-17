@@ -104,11 +104,13 @@
   const FUNNEL_STAGES = ['admitted', 'probed', 'generated', 'verified', 'reviewed', 'merged', 'delivered'];
   function funnelClassLabel(c, t) { return t('fx.dfn.c.' + (FUNNEL_CLASSES.indexOf(c) >= 0 ? c : 'other')); }
   // The funnel's headline: resolved over dispatched, the rate over decided
-  // flows, and the share of refusals before generation.
+  // flows, and the share of refusals before generation; then the flows
+  // admitted and waiting for their repository's lane (issue #1355), if any.
   function funnelHeadline(f, t) {
     if (!f || !f.dispatched) return t('fx.dfn.none');
     return t('fx.dfn.headline', { r: pct(f.rate), n: f.delivered + f.alreadySatisfied, m: f.dispatched, d: pct(f.decidedRate), k: f.decided,
-      e: pct(f.earlyShare), a: f.earlyStops, b: f.earlyStops + f.lateStops, c: dur(f.lateCostMs) });
+      e: pct(f.earlyShare), a: f.earlyStops, b: f.earlyStops + f.lateStops, c: dur(f.lateCostMs) }) +
+      (f.waitingForLane ? ' ' + t('fx.dfn.waiting', { n: f.waitingForLane }) : '');
   }
   // The funnel's stop rows worth a line: classes with at least one stop.
   function funnelStops(f) { return ((f && f.stops) || []).filter((s) => s.count > 0 || s.held > 0); }

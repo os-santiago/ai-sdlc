@@ -134,7 +134,10 @@ jobs:
           ./install.sh sandbox --config "$RUNNER_TEMP/local-install.json"
   kind-conformance:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # About 15-18 min observed; the rest leaves room for slow namespace
+    # teardowns: each wait is bounded at 180 s plus 20 s for the read in
+    # flight, and a fixed-name successor waits up to 180 s for it (#1364).
+    timeout-minutes: 45
     # Independent kind scenarios run in parallel, each on its own disposable
     # cluster; the installer job above keeps the install/reconcile coverage.
     strategy:
@@ -281,8 +284,13 @@ jobs:
               scenarios = ('success', 'three-turns', 'provider-failure', 'cancel-provider', 'no-change', 'no-change-store-failure') if fixture == 'lifecycle_model' else ('success',)
               for scenario in scenarios:
                   scenario_args = ['--scenario', scenario] if fixture == 'lifecycle_model' else []
+                  # 180 s of fixture work plus 200 s for its namespace cleanup:
+                  # the 180 s wait bound and 20 s for the read in flight (#1364).
+                  # These fixtures use random namespace names, so no predecessor wait.
                   result = subprocess.run([sys.executable, f'tools/verify_{fixture}.py'] + selected + extra + scenario_args,
-                                          capture_output=True, text=True, timeout=180)
+                                          capture_output=True, text=True, timeout=380)
+                  # A slow-cleanup warning stays visible as an annotation.
+                  print(''.join(line for line in result.stderr.splitlines(True) if line.startswith('::warning ')), end='', file=sys.stderr)
                   if result.returncode:
                       # Fixture diagnostics are sanitized at their source; retain a
                       # bounded tail so integration failures are actually reviewable.
@@ -300,7 +308,11 @@ jobs:
           index = selected.index('--source-repository')
           del selected[index:index+2]
           for scenario in ('success', 'crash-after-model-start'):
-              result = subprocess.run([sys.executable, 'tools/verify_candidate_runtime.py'] + selected + ['--scenario', scenario], capture_output=True, text=True, timeout=240 if scenario == 'success' else 600)
+              # Each budget includes 200 s for the namespace cleanup; the second
+              # scenario reuses ai-sdlc-executors and adds 180 s for the first
+              # one's namespace to finish terminating (#1364).
+              result = subprocess.run([sys.executable, 'tools/verify_candidate_runtime.py'] + selected + ['--scenario', scenario], capture_output=True, text=True, timeout=440 if scenario == 'success' else 980)
+              print(''.join(line for line in result.stderr.splitlines(True) if line.startswith('::warning ')), end='', file=sys.stderr)
               if result.returncode:
                   print(result.stderr[-8000:], file=sys.stderr)
                   raise SystemExit(result.returncode)

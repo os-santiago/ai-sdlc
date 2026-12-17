@@ -320,15 +320,14 @@ def verify_once(kubectl, image, runtime_class):
     finally:
         cleanup = cleanup_call(call)
         try:
-            if uid:
-                network_probe.cleanup_namespace(cleanup, namespace, uid)
+            removed = network_probe.cleanup_namespace(cleanup, namespace, uid) if uid else False
         finally:
             if missing_uid:
                 cleanup(['delete', '--raw', '/apis/node.k8s.io/v1/runtimeclasses/' + missing_class, '-f', '-'],
                      {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': missing_uid}})
     return dict(local, nativePositiveControls=True, tcp4Blocked=True, udp4Blocked=True,
                 tcp6MappedBlocked=True, udp6MappedBlocked=True, sccVersion=scc,
-                observedPodUID=observed_uid, temporaryResourcesRemoved=True,
+                observedPodUID=observed_uid, temporaryResourcesRemoved=removed,
                 noNetworkPolicyRequired=True, missingHandlerFailsClosed=True)
 
 

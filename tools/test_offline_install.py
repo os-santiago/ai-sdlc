@@ -206,6 +206,8 @@ class OfflineProbeRetryTests(unittest.TestCase):
                 return outcome('namespace', args, json.dumps({'metadata': {'uid': 'ns-uid'}}))
             if args[:1] == ['create'] and body.get('kind') == 'RuntimeClass':
                 return outcome('runtimeclass', args, json.dumps({'metadata': {'uid': 'rc-uid'}}))
+            if args[:2] == ['get', 'namespace'] and '--ignore-not-found' in args:
+                return outcome('cleanup', args)  # Cleanup's poll: the namespace is gone.
             if args[:2] == ['get', 'namespace']:
                 return outcome('namespace-lookup', args, default=not_found)
             if args[:2] == ['get', 'runtimeclass']:

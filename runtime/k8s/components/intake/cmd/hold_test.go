@@ -36,3 +36,17 @@ func TestConcurrentLanesIsOffByDefault(t *testing.T) {
 		t.Fatal("the opt-out was ignored")
 	}
 }
+
+// A held issue recorded for admission only, and a hold admission's refusal
+// released, are each logged once with the issue number only (issue #1355).
+func TestHoldLinesNameAdmissionOnlyAndRefusedIssues(t *testing.T) {
+	lines := holdLines(intake.ScanResult{Holds: []intake.Hold{{Issue: 93, Blocker: 92, Reason: "repository-busy", Fresh: true}}, Queued: []int{93}, Refused: []int{94}})
+	want := []string{
+		"intake held issue #93: repository-busy (lane of issue #92 is not terminal)",
+		"intake recorded held issue #93 for admission only; it is dispatched once the hold ends and admission accepted it",
+		"intake released issue #94: admission refused it, so it does not wait for the lane",
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("hold lines %q", lines)
+	}
+}

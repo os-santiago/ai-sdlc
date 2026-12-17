@@ -10,7 +10,7 @@ import time
 
 from bootstrap_prepare import Preparation
 from install_upgrade import Source
-from network_probe import cleanup_namespace, pod
+from network_probe import await_terminating_predecessor, cleanup_namespace, pod
 from review_feedback_runtime_upgrade import no_browser_execution
 
 
@@ -77,6 +77,9 @@ def verify(kubectl, cluster_uid, image, runner=None):
             scope()
             # CREATE, never apply/adopt: an existing operational namespace is
             # an error. Unknown creation acknowledgement is not cleanup custody.
+            # The name is fixed: the previous case's namespace may still be
+            # terminating. The wait ends 30 s before the observation deadline (#1364).
+            await_terminating_predecessor(call, namespace, deadline=deadline - 30)
             try:
                 result['unresolvedNamespaceCreation'] = True
                 created = json.loads(call(['create', '-f', '-', '-o', 'json'], {
@@ -137,8 +140,11 @@ def verify(kubectl, cluster_uid, image, runner=None):
             finally:
                 if uid is not None:
                     scope(cleanup=True)
-                    cleanup_namespace(lambda args, value=None: call(args, value, cleanup=True), namespace, uid)
-                    result['cleanup'].append({'kind': kind, 'originalNamespaceRemoved': True})
+                    # The wait ends 10 s inside the shared cleanup budget and the overall
+                    # deadline, after any DELETE time (#1364).
+                    removed = cleanup_namespace(lambda args, value=None: call(args, value, cleanup=True), namespace, uid,
+                                                deadline=min(time.monotonic() + cleanup_remaining, overall_deadline) - 10)
+                    result['cleanup'].append({'kind': kind, 'originalNamespaceRemoved': removed})
         result['status'] = 'passed'
     except BaseException as error:
         result.update(status='failed', errorType=type(error).__name__)

@@ -103,7 +103,9 @@ var ErrLaneCheck = errors.New("repository lane check unavailable")
 //     delivery to admission or from admission to planning is exhausted
 //     (intake_plan_admission_exhausted) and its last attempt's lease ended
 //     (the relay marks a delivery exhausted when it reserves that attempt,
-//     before sending it);
+//     before sending it). An admission-only revision (recorded while the
+//     issue is held, issue #1355) is never planned into work, so it never
+//     holds the repository;
 //   - delivering: a delivery run of the issue is queued or claimed (building,
 //     releasing, deploying or verifying production) and changed within
 //     LaneDeliveryMax; a run awaiting an approval does not hold;
@@ -233,6 +235,7 @@ SELECT min(issue) FILTER (WHERE issue<>$2), COALESCE(bool_or(issue=$2),false) FR
    AND NOT EXISTS(SELECT 1 FROM authorized_outbox o WHERE o.producer='intake' AND o.event_id=h.event_id AND o.exhausted AND (o.lease_until IS NULL OR o.lease_until<=clock_timestamp()))
    AND NOT public.intake_plan_admission_exhausted('admission-'||h.event_id)
    AND convert_from(h.payload,'UTF8')::jsonb->>'eligible'='true'
+   AND COALESCE(convert_from(h.payload,'UTF8')::jsonb->>'admissionOnly','false')<>'true'
    AND convert_from(h.payload,'UTF8')::jsonb->>'authorityRevision'=$3
  UNION ALL
  SELECT d.issue_number FROM delivery_runs d WHERE d.repository=$1 AND d.finished_at IS NULL
@@ -327,13 +330,42 @@ func HoldIssue(ctx context.Context, tx *sql.Tx, repository string, issue, blocke
 // ReleaseIssueHold ends issue's hold, if any (it was recorded, or it is no
 // longer eligible).
 func ReleaseIssueHold(ctx context.Context, tx *sql.Tx, repository string, issue int) error {
+	_, err := ReleaseIssueHoldReport(ctx, tx, repository, issue)
+	return err
+}
+
+// ReleaseIssueHoldReport is ReleaseIssueHold that also reports whether a
+// hold was active and is now released, so the caller logs a release once.
+func ReleaseIssueHoldReport(ctx context.Context, tx *sql.Tx, repository string, issue int) (bool, error) {
 	if tx == nil || !laneRepository.MatchString(repository) || issue < 1 {
-		return ErrLaneCheck
+		return false, ErrLaneCheck
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND issue_number=$2 AND released_at IS NULL`, repository, issue); err != nil {
-		return ErrLaneCheck
+	result, err := tx.ExecContext(ctx, `UPDATE intake_lane_holds SET released_at=GREATEST(clock_timestamp(),held_since) WHERE repository=$1 AND issue_number=$2 AND released_at IS NULL`, repository, issue)
+	if err != nil {
+		return false, ErrLaneCheck
 	}
-	return nil
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, ErrLaneCheck
+	}
+	return n > 0, nil
+}
+
+// AdmissionRefused reports whether admission decided issue's revision
+// (the intake revision and generation, as admissions records them) and did
+// not accept it (issue #1355). An undecided revision is not refused. The
+// intake reads only the admission's decision column (intakeLanePrivileges);
+// it runs in the intake's recording transaction.
+func AdmissionRefused(ctx context.Context, tx *sql.Tx, repository string, issue int, revision string, generation int64) (bool, error) {
+	if tx == nil || !laneRepository.MatchString(repository) || issue < 1 || !modelDigest.MatchString(revision) || generation < 1 {
+		return false, ErrLaneCheck
+	}
+	var refused bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM admissions WHERE repository=$1 AND issue_number=$2 AND issue_revision=$3 AND decision<>'accepted')`,
+		repository, issue, revision+":"+strconv.FormatInt(generation, 10)).Scan(&refused); err != nil {
+		return false, ErrLaneCheck
+	}
+	return refused, nil
 }
 
 // ReleaseStaleHolds ends the holds of the repository that a complete scan

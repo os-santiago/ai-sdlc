@@ -175,9 +175,8 @@ console.log(cp.execFileSync('git',['-C','/workspaces/fixture','rev-parse','HEAD'
                       observedContainerImageIDs=observed_images,
                       mailboxImage=mailbox_image, workerImage=worker_image)
     finally:
-        if namespace_uid:
-            network_probe.cleanup_namespace(command, namespace, namespace_uid)
-    report['temporaryResourcesRemoved'] = True
+        removed = network_probe.cleanup_namespace(command, namespace, namespace_uid) if namespace_uid else False
+    report['temporaryResourcesRemoved'] = removed
     return report
 
 

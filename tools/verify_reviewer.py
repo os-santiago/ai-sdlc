@@ -78,9 +78,8 @@ def verify(kubectl, binary, worker, mailbox, scenario):
             if any(item['metadata']['name'] != 'kube-root-ca.crt' for item in objects):
                 raise ValueError('Reviewer resources were not retired')
     finally:
-        if uid:
-            cleanup_namespace(command, namespace, uid)
-    return dict(report, ownedNamespaceRemoved=True, resourcesConfirmedRemoved=True)
+        removed = cleanup_namespace(command, namespace, uid) if uid else False
+    return dict(report, ownedNamespaceRemoved=removed, resourcesConfirmedRemoved=True)
 
 
 def main():
