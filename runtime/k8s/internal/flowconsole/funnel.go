@@ -140,6 +140,21 @@ var (
 	FunnelSatisfiedStations = []string{"verification"}
 )
 
+// FunnelAuthorDecisions are the admission decisions that stop a flow until
+// its author edits the issue (issue #1356): needs-clarification (missing or
+// unobservable criteria, a readiness refusal, or a scope-fit refusal
+// scope-out-of-bounds) and requires-decomposition (too many criteria, or the
+// scope-fit refusal needs-split). The admission controller posts the
+// feedback comment and does nothing more until a new revision arrives, so
+// such a decision ends the flow as an early, unresolved admission-refused
+// stop (classify): it counts in earlyStops and in the rates' denominators.
+// The author can resume it: a new revision that admission accepts starts a
+// new cycle. needs-human is not one of them: it waits for a person the
+// installation names (an authorized actor or a security review), so the flow
+// stays in progress, blocked. The console reads only the decision, never the
+// reason codes (admission_feedback is not in its grants).
+var FunnelAuthorDecisions = []string{"needs-clarification", "requires-decomposition"}
+
 // FunnelUnconfirmedNoChange are the no-change diagnostics (event attribute
 // noChange, issue #1331) of a generation-no-change stop that fall in the
 // unresolved class baseline-passes-unconfirmed. nochange.BaselineTestsPass

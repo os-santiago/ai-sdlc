@@ -32,6 +32,7 @@ func TestFunnelClassTableParity(t *testing.T) {
 		SatisfiedCauses     []string      `json:"satisfiedCauses"`
 		SatisfiedStations   []string      `json:"satisfiedStations"`
 		UnconfirmedNoChange []string      `json:"unconfirmedNoChange"`
+		AuthorDecisions     []string      `json:"authorDecisions"`
 		Classes             []FunnelClass `json:"classes"`
 		Examples            []struct {
 			Category, Station, Cause, NoChange string
@@ -48,6 +49,7 @@ func TestFunnelClassTableParity(t *testing.T) {
 		"satisfiedCauses":     {table.SatisfiedCauses, FunnelSatisfiedCauses},
 		"satisfiedStations":   {table.SatisfiedStations, FunnelSatisfiedStations},
 		"unconfirmedNoChange": {table.UnconfirmedNoChange, FunnelUnconfirmedNoChange},
+		"authorDecisions":     {table.AuthorDecisions, FunnelAuthorDecisions},
 		"classes":             {table.Classes, FunnelClasses},
 	} {
 		if !reflect.DeepEqual(pair[0], pair[1]) {

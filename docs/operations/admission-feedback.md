@@ -4,7 +4,10 @@ Admission decides, for every new revision of a labeled issue, whether work may
 start. Before this feature, a decision other than `accepted` was visible only
 to an operator: in the `admissions` table and, with the
 [flow console](flow-console.md), as an `admission` step with the decision as
-its diagnostic (the reasons are not shown). Nothing was written on the issue.
+its diagnostic (the reasons are not shown). The console's factory view reads
+a `needs-clarification` or `requires-decomposition` decision as an early
+`admission-refused` stop awaiting the author, which a new admitted revision
+resumes ([delivery funnel](flow-console.md#delivery-funnel), issue #1356). Nothing was written on the issue.
 An issue written with `## Acceptance` instead of `## Acceptance criteria`
 therefore waited hours until an operator looked at the database. That heading
 is still refused, because it also heads sign-off notes, but its author now

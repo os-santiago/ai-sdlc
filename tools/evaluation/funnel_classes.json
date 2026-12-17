@@ -1,6 +1,6 @@
 {
   "version": "ai-sdlc.funnel-classes/v1",
-  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved (since issue #1337 the verifier records already-satisfied only on the independent reviewer's explicit confirmation; an unconfirmed one is the unresolved no-failing-test refusal); unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class. repository-not-ready (issue #1339) is an issue the intake holds because the repository is not ready at its base revision: early; a flow still held counts as held, not as a stop.",
+  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved (since issue #1337 the verifier records already-satisfied only on the independent reviewer's explicit confirmation; an unconfirmed one is the unresolved no-failing-test refusal); unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class. repository-not-ready (issue #1339) is an issue the intake holds because the repository is not ready at its base revision: early; a flow still held counts as held, not as a stop. authorDecisions (issue #1356) are the admission decisions that wait for the issue's author to edit it (readiness and scope-fit refusals included): the console ends such a flow as an early, unresolved admission-refused stop with the decision as its cause, and a new revision admission accepts starts a new cycle; needs-human waits for a person the installation names and stays in progress.",
   "stages": [
     "admitted",
     "probed",
@@ -23,6 +23,10 @@
   ],
   "unconfirmedNoChange": [
     "baseline-tests-pass"
+  ],
+  "authorDecisions": [
+    "needs-clarification",
+    "requires-decomposition"
   ],
   "classes": [
     {
@@ -120,6 +124,42 @@
       "category": "admission-refused",
       "station": "admission",
       "cause": "rejected",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "admission-refused",
+      "phase": "early"
+    },
+    {
+      "category": "admission-refused",
+      "station": "admission",
+      "cause": "needs-clarification",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "admission-refused",
+      "phase": "early"
+    },
+    {
+      "category": "admission-refused",
+      "station": "admission",
+      "cause": "needs-clarification",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "admission-refused",
+      "phase": "early"
+    },
+    {
+      "category": "admission-refused",
+      "station": "admission",
+      "cause": "requires-decomposition",
+      "noChange": "",
+      "generationStarted": false,
+      "class": "admission-refused",
+      "phase": "early"
+    },
+    {
+      "category": "admission-refused",
+      "station": "admission",
+      "cause": "requires-decomposition",
       "noChange": "",
       "generationStarted": true,
       "class": "admission-refused",

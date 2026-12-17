@@ -286,11 +286,30 @@ tooltips and the *Definitions* panel).
     does not end it. A work item whose first retained event is a stop or a
     quarantine (its start was evicted from the history) never replaces
     another, and while another work item was seen starting its stop only
-    interrupts the flow;
+    interrupts the flow. An admission decision that waits for the issue's
+    author to edit it (`needs-clarification` or `requires-decomposition`,
+    the readiness and scope-fit refusals included; issue #1356) is such a
+    stop although its event is `blocked`: the admission controller posts
+    its feedback comment and starts nothing until a new revision arrives.
+    It ends the flow only when no work of the flow is running (otherwise
+    it blocks the flow, as before), the flow was not delivered (a merged
+    issue's later revision changes nothing) and no work stop (generation or
+    later) already ended the cycle: like a rejection after stopped work
+    (`after-work-stopped`), it never replaces that late stop, which keeps
+    its class, cause and cost, so an edit after a late refusal never turns
+    it into an early one, whatever blocked decisions follow. A new revision that admission
+    accepts resumes the flow, like any accepted admission; a newer
+    revision's other blocked decision (`needs-human`) replaces the author
+    stop (only an author stop, never a work stop), and the flow is blocked
+    in progress on it. These stops are terminal, so they also lower the
+    factory's `successRate` and `firstPassYield`, which share the
+    `terminal` denominator;
   - **in progress**: anything else, with its current station and state
     (`queued`, `working` or `blocked`, the latter for a lapsed lease, a
-    passed deadline, a person needed at admission, or a work item planned
-    with `status=blocked` until its work is queued). In-progress flows are
+    passed deadline, a person the installation names needed at admission
+    (`needs-human`: an authorized actor or a security review), an admission
+    awaiting the author while work still runs, or a work item planned with
+    `status=blocked` until its work is queued). In-progress flows are
     never counted as failures; blocked ones are also counted apart
     (`yield.blocked`).
 
@@ -303,7 +322,15 @@ tooltips and the *Definitions* panel).
   example `verification-refused`, `review-refused` (shown as *Review
   requested changes*), `repair-stopped`, `external-review-stopped`,
   `admission-refused`, `generation-stopped`, `publication-refused` or
-  `merge-stopped`. A verification refused with decision `already-satisfied`
+  `merge-stopped`. An admission decision awaiting the author reads
+  `admission-refused` with the decision as its cause (`needs-clarification`
+  or `requires-decomposition`), its progress bar stops at *Admitted* with
+  that cause, and it counts as a refusal of the admission station
+  (`stations[].refused`). The derived event is unchanged (kind `blocked`,
+  diagnostic and attribute `decision` the decision); only the factory reads
+  it as a stop. The console reads the decision only, not the reason codes
+  the feedback comment names (for example `criteria-not-observable` or
+  `needs-split`). A verification refused with decision `already-satisfied`
   (the candidate only added tests that already pass on the base code, issue
   #1100) is the one decision refusal shown as stopped: its verdict is
   `stopped-safely`, so the flow reads `verification-stopped` with cause
@@ -496,7 +523,9 @@ tooltips and the *Definitions* panel).
   outer-loop event, no change ended, nothing failed, no failure restored
   yet, or no verified change whose merge is in the window).
 - **Incidents (andon).** Events of an abnormal situation: quarantines,
-  blocks (lapsed lease, passed deadline, a person needed), `stopped-safely`
+  blocks (lapsed lease, passed deadline, a person needed, an admission
+  awaiting the author: the console cannot see whether admission feedback
+  reached the author, so the operator keeps the alert), `stopped-safely`
   stops whose diagnostic is uncertain, the execution capture stops that point
   at a fault (`capture-internal`, `capture-store`, `capture-prepared-input`,
   `capture-proof-phase`, `capture-bundle`; see
@@ -594,7 +623,7 @@ column.
   | Class | Mapping | Phase |
   |---|---|---|
   | `already-satisfied` (resolved) | cause `already-satisfied` at a station of `satisfiedStations` (today only verification: the decision of issue #1100; the same string at review, admission, publication, repair or generation is no signal; a criteria probe, #1337, joins by adding its station to the table) | either |
-  | `admission-refused` | station intake or admission (admission and planning stops; readiness and scope refusals made there) | early |
+  | `admission-refused` | station intake or admission (admission and planning stops; readiness and scope refusals made there; an admission awaiting the author, cause `needs-clarification` or `requires-decomposition`, #1356) | early |
   | `probe-refused` | station `probe` (reserved for #1337) | early |
   | `not-started` | a generation stop with no generation started in the cycle (for example a queued execution that expired unclaimed): see *Early and late* | early |
   | `generation-no-change` | cause `generation-no-change`, any other or no diagnostic (kept as the cause's `detail`) | late |
@@ -648,7 +677,27 @@ column.
   active hold has `flows[].funnel.waitingForLane: true` (reached at least
   `admitted`) and is counted in the funnel's `waitingForLane` (omitted when
   zero), part of `inProgress`: never a stop and no class. A refused held
-  issue is released at once and counts as its admission refusal.
+  issue is released at once and counts as its admission refusal (an early
+  `admission-refused` stop costing the time to the decision, see *Awaiting
+  the author*). Once the lane ends, the accepted issue's dispatch revision
+  and its second admission decision continue the same cycle: a decision
+  preceded only by intake events, among them a hold, and an earlier
+  accepted decision does not open a new cycle, so the flow is dispatched
+  once, when it was first recorded, and its wait counts in its cost.
+- **Awaiting the author (issue #1356).** An admission decision in
+  `authorDecisions` (`needs-clarification`, `requires-decomposition`; the
+  readiness and scope-fit refusals, for example `criteria-not-observable`,
+  `needs-split` or `scope-out-of-bounds`, are recorded as one of them) is a
+  stop of class `admission-refused`, phase early, unresolved, with the
+  decision as its cause. It is decided: it counts in `stopped`,
+  `earlyStops` and `earlyCostMs` (from dispatch to the decision) and in the
+  denominators of `rate` and `decidedRate`. It can be resumed: once the
+  author edits the issue and admission accepts the new revision, a new
+  cycle starts at that revision's intake and the flow is in progress again,
+  so the stop no longer counts. `needs-human` is not in the list: it waits
+  for a person the installation names, and the flow stays in progress
+  (blocked). Only the verification decision `already-satisfied` is
+  resolved; an admission refusal never is.
 - **Future work.** An explicit operator confirmation could later promote a
   `baseline-passes-unconfirmed` stop to resolved; no such signal exists
   today, so none does.
@@ -661,8 +710,8 @@ column.
   `earlyShare` = `earlyStops` / (`earlyStops` + `lateStops`), over the stops
   that are not resolved. Rates are null when their denominator is zero.
 
-The stages, classes, early stations and already-satisfied signals are
-shared with the evaluation tooling in `tools/evaluation/funnel_classes.json`.
+The stages, classes, early stations, already-satisfied signals and author
+decisions are shared with the evaluation tooling in `tools/evaluation/funnel_classes.json`.
 The console's `TestFunnelClassTableParity` and the Python
 `test_funnel.py` both run its examples, so a battery report
 (`eval_report.py`, *Delivery funnel*) uses the same classes.
@@ -1257,8 +1306,9 @@ deterministically, and stops are named the way the journal collector names
 them (for example a log's `model-provider` stop appears as `uncertain` at phase
 `start-ready` with a `model-status-502` degradation). Lanes with the attribute
 `source=illustrative` (issues 223–228) add states the batteries did not reach:
-a quarantined publication, a stale queue wait with uncertain cleanup, a
-person-blocked admission and in-flight work.
+a quarantined publication, a stale queue wait with uncertain cleanup, an
+admission awaiting its author (`needs-clarification`, read as an
+`admission-refused` stop since issue #1356) and in-flight work.
 
 The fixture `components/flow-console/fixtures/factory-live-2026-12-01.jsonl`
 is the live console's snapshot of the evaluation cluster on 2026-12-01: 182
