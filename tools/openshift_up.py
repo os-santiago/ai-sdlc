@@ -2821,7 +2821,11 @@ def early_tekton_config_patch(cluster, config, report):
     print('TektonConfig config is not Ready because the pipelines templates addon is refused: applying the reviewed '
           'TektonConfig patch now (install.configureOpenShiftPipelines). ' + tekton_ci_install.TEKTON_CONFIG_WARNING,
           file=sys.stderr, flush=True)
-    result = tekton_ci_install.configure_openshift_pipelines(cluster.run, cluster.kubectl, sleep=cluster.sleep)
+    try:
+        result = tekton_ci_install.configure_openshift_pipelines(cluster.run, cluster.kubectl, sleep=cluster.sleep)
+    except ValueError as error:
+        # up may already have created or changed objects in this run (L3).
+        raise ValueError(str(error).replace('nothing was changed', 'the TektonConfig was not changed')) from None
     report['tektonConfigPatch'] = dict(result, when='before the readiness wait: the pipelines templates addon blocked '
                                                     'TektonConfig (#1394)')
 

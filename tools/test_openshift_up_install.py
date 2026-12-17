@@ -1770,8 +1770,11 @@ class OperatorApprovalTests(Base):
         with patch.object(up.tekton_ci_install, 'openshift_pipelines_gaps',
                           lambda *a, **k: ['deployment openshift-pipelines/tekton-pipelines-webhook',
                                            'configuration TektonConfig config addon (pipelineTemplates)']), \
-                redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'not installed or not ready'):
+                redirect_stderr(io.StringIO()), self.assertRaises(ValueError) as raised:
             up.wait_tekton_config(self.cluster(fake, config), config, 900, {})
+        self.assertIn('not installed or not ready', str(raised.exception))
+        self.assertIn('the TektonConfig was not changed', str(raised.exception))
+        self.assertNotIn('nothing was changed', str(raised.exception))
         self.assertNotIn('patch', [m[0] for m in fake.mutations])
 
 
