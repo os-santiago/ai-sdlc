@@ -29,3 +29,6 @@ __pycache__/
 *.project-manifest.openshift.json
 
 /runtime/k8s/internal/flowconsole/ui/pf/
+
+# go build ./components/<x>/cmd from runtime/k8s writes a binary named cmd
+/runtime/k8s/cmd
