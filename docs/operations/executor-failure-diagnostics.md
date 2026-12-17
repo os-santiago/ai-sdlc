@@ -297,7 +297,9 @@ generated tools can write:
   ([#957](https://github.com/os-santiago/ai-sdlc/issues/957),
   [repair reserve](review-repair.md#repair-reserve)). The mailbox log says
   `model call allocation ended calls=N`. A failed marker publication is
-  retried on the agent's next request beyond the allocation, at most three
+  retried inside the refused request first (a few bounded tries, pauses
+  apart, so an agent that ends on the first refusal still gets the marker),
+  then on the agent's next request beyond the allocation, at most three
   times, and that request is never published either. A controller stop
   after a failed model call keeps its exit 27, even when both markers appear
   together.

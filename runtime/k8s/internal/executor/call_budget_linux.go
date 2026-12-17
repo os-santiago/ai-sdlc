@@ -35,6 +35,19 @@ func (c CallBudget) valid() bool {
 	return c.Version == CallBudgetVersion && (modelmailbox.Identity{Attempt: "executor", PodUID: c.PodUID}).Validate() == nil && c.Calls >= 1 && c.Calls <= modelmailbox.MaxRequests
 }
 
+// callPublishAttempts bounds how often one PublishCallBudget tries to link
+// its marker inside the request the mailbox refuses: a transient filesystem
+// failure gets a few tries there, callPublishPause apart, so a generation
+// whose agent ends on the first refusal still gets its marker, and its
+// candidate, instead of ending without one (#1293). A marker already
+// present is refused on every try, as before; the mailbox also retries a
+// failed publication on later refused requests.
+const callPublishAttempts = 3
+
+// callPublishPause is how long PublishCallBudget waits between tries; a
+// variable only for tests.
+var callPublishPause = 250 * time.Millisecond
+
 // PublishCallBudget links the call budget marker exclusively, like
 // PublishStop: a second marker, or one already present, is refused.
 func PublishCallBudget(parent string, c CallBudget) error {
@@ -42,7 +55,24 @@ func PublishCallBudget(parent string, c CallBudget) error {
 		return ErrInvalid
 	}
 	raw, _ := json.Marshal(c)
-	return publishControl(parent, "call-budget", raw)
+	return publishRetried(callPublishAttempts, callPublishPause, func() error {
+		return publishControl(parent, "call-budget", raw)
+	})
+}
+
+// publishRetried calls publish at most attempts times, pausing between
+// tries: a marker publication that fails transiently inside a request gets
+// a few tries there rather than only on the agent's next request, which may
+// never come. The last error is returned, so a permanent failure is refused
+// after the same bound.
+func publishRetried(attempts int, pause time.Duration, publish func() error) error {
+	for n := 1; ; n++ {
+		err := publish()
+		if err == nil || n >= attempts {
+			return err
+		}
+		time.Sleep(pause)
+	}
 }
 
 // callBudgetPresent reports whether a call budget marker matching expected

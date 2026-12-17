@@ -159,11 +159,6 @@ func Compile(namespace, workerImage, mailboxImage, runtimeClass string, assignme
 	return result, nil
 }
 
-// RepairAllowed reports whether a repair assignment may run under a
-// generation profile: review repair's maxRepairs 1, plus the verificationRepair
-// opt-in and a fenceable failure summary for a verification repair. The
-// workload compiler and the launcher both apply it, so a verification repair
-// never starts without its prompt block.
 // CallLimit is the model call allocation the model mailbox enforces for a
 // generation (#957): a first attempt's Assignment.ModelCalls (a work item
 // budget that keeps a repair reserve, #955) or a repair child's signed
@@ -188,6 +183,11 @@ func CallLimit(a Assignment) int {
 	return a.ModelCalls
 }
 
+// RepairAllowed reports whether a repair assignment may run under a
+// generation profile: review repair's maxRepairs 1, plus the verificationRepair
+// opt-in and a fenceable failure summary for a verification repair. The
+// workload compiler and the launcher both apply it, so a verification repair
+// never starts without its prompt block.
 func RepairAllowed(a Assignment, p Profile) bool {
 	if a.Repair == nil || p.Version != ProfileVersion || p.MaxRepairs != 1 {
 		return false

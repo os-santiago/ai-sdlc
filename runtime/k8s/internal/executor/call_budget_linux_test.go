@@ -2,6 +2,9 @@ package executor
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -176,6 +179,107 @@ func TestWorkloadPassesTheCallLimitToTheMailbox(t *testing.T) {
 	})
 	if i := slices.Index(repairCommand, "--model-calls"); i < 0 || repairCommand[i+1] != "16" {
 		t.Fatal("repair mailbox", repairCommand)
+	}
+}
+
+// The mailbox publishes the marker inside the request it refuses, so a
+// failed link is retried there too (issue #1293): a transient failure, here
+// a control directory that appears during the pause, still ends the
+// generation on its call allocation even when the agent never sends another
+// request. A permanent failure is refused after the bounded tries.
+func TestPublishCallBudgetRetriesInsideTheRefusedRequest(t *testing.T) {
+	pause := callPublishPause
+	callPublishPause = 50 * time.Millisecond
+	t.Cleanup(func() { callPublishPause = pause })
+	parent := filepath.Join(t.TempDir(), "control")
+	expected := CallBudget{CallBudgetVersion, callBudgetPod, 10}
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		_ = os.Mkdir(parent, 0700)
+	}()
+	if err := PublishCallBudget(parent, expected); err != nil || !callBudgetPresent(parent, expected) {
+		t.Fatal("transient publication failure was not retried", err)
+	}
+	if err := PublishCallBudget(filepath.Join(t.TempDir(), "missing"), expected); err == nil {
+		t.Fatal("a permanent failure published")
+	}
+}
+
+// The retry itself is bounded: a publication that keeps failing is refused
+// after attempts tries, one that succeeds earlier is tried only until it
+// does.
+func TestPublishRetriedIsBounded(t *testing.T) {
+	tries := 0
+	if err := publishRetried(callPublishAttempts, time.Millisecond, func() error { tries++; return ErrInvalid }); err == nil || tries != callPublishAttempts {
+		t.Fatal("permanent failure", tries, err)
+	}
+	tries = 0
+	if err := publishRetried(callPublishAttempts, time.Millisecond, func() error {
+		tries++
+		if tries < 2 {
+			return ErrInvalid
+		}
+		return nil
+	}); err != nil || tries != 2 {
+		t.Fatal("transient failure", tries, err)
+	}
+}
+
+// Run starts no scope or build check continuation after the mailbox's call
+// budget end: a generation that spent its allocation is classified as the
+// budget end it is, never continued (the mutation audit of #1292 found
+// these gates untested; scope_check.go and build_check.go behave the same
+// way as for a clean end only because nothing runs the continuation there).
+func TestRunGatesContinuationsBehindTheCallBudgetEnd(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "launch_linux.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// gated reports an if statement that both refuses a call-budget end in
+	// its condition and calls name in its body.
+	gated := func(stmt *ast.IfStmt, name string) bool {
+		refuses, calls := false, false
+		ast.Inspect(stmt.Cond, func(n ast.Node) bool {
+			u, ok := n.(*ast.UnaryExpr)
+			if !ok || u.Op != token.NOT {
+				return true
+			}
+			sel, ok := u.X.(*ast.SelectorExpr)
+			if ok {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "end" && sel.Sel.Name == "byCallBudget" {
+					refuses = true
+				}
+			}
+			return true
+		})
+		ast.Inspect(stmt.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == name {
+					calls = true
+				}
+			}
+			return true
+		})
+		return refuses && calls
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "Run" || fn.Recv != nil {
+			continue
+		}
+		for _, name := range []string{"scopeChecked", "buildChecked"} {
+			found := false
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if stmt, ok := n.(*ast.IfStmt); ok && gated(stmt, name) {
+					found = true
+				}
+				return true
+			})
+			if !found {
+				t.Fatal(name, "runs after a call budget end")
+			}
+		}
 	}
 }
 

@@ -24,8 +24,9 @@ func TestModelPolicyBoundsAtTheCallCap(t *testing.T) {
 			t.Fatal("above the cap accepted:", name)
 		}
 	}
-	// 64 calls with a repair: the first attempt gets 48 calls (47 SCC steps)
-	// and the reserve 16, a quarter of the cap (unchanged formula).
+	// 64 calls with a repair: the first attempt gets 48 calls (the profile's
+	// 64 SCC steps) and the reserve 16, a quarter of the cap (unchanged
+	// formula).
 	first, reserve := store.FirstAttemptLimits(top.Limits, top.ResponseLimit, true), store.RepairReserve(top.Limits, top.ResponseLimit)
 	if first != (store.ModelLimits{Calls: 48, InputBytes: 6291456, OutputBytes: 12582912}) || reserve.Calls != 16 {
 		t.Fatal("reserve at 64", first, reserve)
