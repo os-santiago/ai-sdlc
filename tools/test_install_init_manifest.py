@@ -1567,6 +1567,14 @@ class OutOfScopeModuleTests(unittest.TestCase):
         manifest, _ = self.propose('quarkus-super-heroes', {long_module + '/pom.xml': pom('long')})
         self.assertEqual(manifest['publication']['outOfScopeModules'], ['ui-super-heroes'])
         init.validate_manifest(manifest)
+        # The bound is the validator's: 256 bytes are listed, 257 skipped.
+        at_bound = 'c' * 128 + '/' + 'd' * 127
+        over_bound = 'e' * 128 + '/' + 'f' * 128
+        self.assertEqual((len(at_bound.encode()), len(over_bound.encode())), (init.MAX_OUT_OF_SCOPE_BYTES, 257))
+        manifest, _ = self.propose('quarkus-super-heroes', {at_bound + '/pom.xml': pom('at'),
+                                                            over_bound + '/pom.xml': pom('over')})
+        self.assertEqual(manifest['publication']['outOfScopeModules'], [at_bound, 'ui-super-heroes'])
+        init.validate_manifest(manifest)
 
 
 class OutputTests(unittest.TestCase):

@@ -230,8 +230,10 @@ RD5  Modules are the manifest's module directories: an allow glob's prefix
      ("`pom.xml` must not change"; the rest of the line still counts) and
      sections headed Out of scope, Non-goals, References, Related, See also,
      Background or Prior art are no evidence either way, and an unknown
-     name never counts. Tests (by directory or by the manifest's test globs)
-     and documentation never add a module or surface.
+     name never counts. Tests (by directory, by a conventional test file
+     name such as `*_test.go`, `*Test.java`, `test_*.py` or `*.spec.ts`, or
+     by the manifest's test globs) and documentation never add a module or
+     surface.
      - needs-split (refused, requires-decomposition): one single
        declaration itself lists 3 or more known modules, or 2 or more that
        need more files than maxChangedFiles holds (one each plus one test).
@@ -243,7 +245,13 @@ RD5  Modules are the manifest's module directories: an allow glob's prefix
        inside the scope, and either every declared module is out of scope
        (a known module no allow glob reaches, or one the manifest lists in
        publication.outOfScopeModules; only an explicit declaration names
-       those, issue #1353),
+       those, issue #1353; an outOfScopeModules entry that a non-test allow
+       glob reaches, that is a test or documentation path, or that holds or
+       lies inside a known module is no out-of-scope module, and a
+       declaration list continued by an unknown name never names one;
+       the issue also names no in-scope module in a declaration context:
+       the rest of a declaration line, a Services or Components line, the
+       title),
        or no declared module is in scope and the title or a criterion names
        a file publication can never take (always denied such as .github/,
        a deny glob, or in no module the allow list reaches). Evidence cut by

@@ -424,8 +424,10 @@ without a model call:
   exists, the verifier refuses a candidate (`comparison-failed`, decision
   `module-mismatch`) when no changed path is inside the declared module and
   at least one changed file is code in some other directory. Tests (by
-  path, or matched by the manifest's `verification.testGlobs`, so tests
-  beside the code such as `api/count_test.go` count too) and
+  directory, by a conventional test file name, so tests beside the code
+  such as `api/count_test.go`, `CountTest.java`, `test_count.py` or
+  `count.spec.ts` count too, or matched by the manifest's
+  `verification.testGlobs`) and
   documentation accompany a change wherever they live, and root files (a
   root build file, a README) name no module, so neither refuses on its own.
   A candidate that changes the declared module, also beside other modules,

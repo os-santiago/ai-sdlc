@@ -147,11 +147,12 @@ func TestModuleMismatchAnchorsDeclarationsAndKnowsTestGlobs(t *testing.T) {
 	}
 	files := []string{"go.mod", "api/go.mod", "api/count.go", "server/go.mod", "server/count.go"}
 	d = Declaration{Module: "server"}
-	colocated := []string{"api/count_test.go"}
+	// A test only the manifest's globs know (no conventional test name).
+	colocated := []string{"api/count_check.go"}
 	if !ModuleMismatch(d, files, colocated, nil) {
-		t.Fatal("without the test globs a colocated test is code")
+		t.Fatal("without the test globs an unconventional colocated test is code")
 	}
-	isTest := (&project.Verification{TestGlobs: []string{"**/*_test.go"}}).MatchesTest
+	isTest := (&project.Verification{TestGlobs: []string{"**/*_check.go"}}).MatchesTest
 	if ModuleMismatch(d, files, colocated, isTest) {
 		t.Fatal("colocated test refused")
 	}
@@ -300,5 +301,77 @@ func TestScopeFitRefusesADeclarationOfOnlyOutOfScopeModules(t *testing.T) {
 	}
 	if e := estimate(root, "feat(frontend): x", "## Acceptance criteria\n- It shows.\n"); !e.OutOfBounds {
 		t.Fatalf("root layout: %#v", e)
+	}
+}
+
+// Tests beside the code ("api/count_test.go") accompany a change like tests
+// in a test directory: a candidate that changes only them never misses the
+// declared module, while code beside them still does.
+func TestModuleMismatchIgnoresTestsBesideTheCode(t *testing.T) {
+	tree := []string{"go.mod", "ui/package.json", "ui/src/app.ts", "api/go.mod", "api/count.go"}
+	ui := Declaration{Module: "ui"}
+	for _, changed := range [][]string{
+		{"api/count_test.go"},
+		{"api/CountTest.java"},
+		{"api/CountTests.java"},
+		{"api/CountIT.java"},
+		{"api/test_count.py"},
+		{"api/count_test.py"},
+		{"api/count.spec.ts"},
+		{"api/count.test.tsx"},
+		{"api/count_spec.rb"},
+	} {
+		if ModuleMismatch(ui, tree, changed, nil) {
+			t.Errorf("%v refused", changed)
+		}
+	}
+	if !ModuleMismatch(ui, tree, []string{"api/count.go", "api/count_test.go"}, nil) {
+		t.Fatal("code beside its test")
+	}
+	// Names that only contain "test" are code.
+	for _, p := range []string{"api/Latest.java", "api/contest.py", "api/testing.go", "api/attest.ts", "api/count_test.go.orig"} {
+		if testPath(p) {
+			t.Errorf("%s is a test", p)
+		}
+	}
+}
+
+// Issue #1353 review: a quoted, punctuated declaration names its module;
+// an incomplete list (an unknown plain name continues it) never refuses on
+// its out-of-scope member; names up to the manifest's 256-byte bound are
+// recognized.
+func TestScopeFitOutOfScopeDeclarationEdges(t *testing.T) {
+	scope := func(outside ...string) Scope {
+		s, ok := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{"backend/src/**"},
+			MaxChangedFiles: 4, OutOfScopeModules: outside}})
+		if !ok {
+			t.Fatal("no scope")
+		}
+		return s
+	}
+	s := scope("frontend")
+	for body, want := range map[string]bool{
+		"Module: `frontend`.":                        true,
+		"Module: \"frontend\";":                      true,
+		"Module: frontend (the UI)":                  true,
+		"Modules: frontend, unknown-module":          false,
+		"Modules: frontend and unknown-module":       false,
+		"Modules: frontend unknown-module, backend":  false,
+		"Modules: frontend, unknown-module, backend": false,
+		"Modules: frontend, backend":                 false,
+	} {
+		if e := estimate(s, "Do it", body+"\n\n## Acceptance criteria\n- It works.\n"); e.OutOfBounds != want {
+			t.Errorf("%q: OutOfBounds = %v", body, e.OutOfBounds)
+		}
+	}
+	for _, n := range []int{201, project.MaxOutOfScopeModuleBytes} {
+		long := strings.Repeat("f", n)
+		if e := estimate(scope(long), "Do it", "Module: "+long+"\n"); !e.OutOfBounds {
+			t.Errorf("%d bytes: %#v", n, e)
+		}
+		known, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{long + "/src/**"}, MaxChangedFiles: 4}})
+		if known.moduleNamed(long, false) != long {
+			t.Errorf("%d-byte known module", n)
+		}
 	}
 }

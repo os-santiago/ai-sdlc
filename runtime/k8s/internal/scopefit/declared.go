@@ -85,8 +85,7 @@ func plainList(text string) []string {
 	var list []string
 	for _, loc := range listToken.FindAllStringIndex(text, -1) {
 		raw := text[loc[0]:loc[1]]
-		switch strings.ToLower(raw) {
-		case ",", "and", "y", "e", "/", "&", "+":
+		if listSeparator(raw) {
 			continue
 		}
 		// A list ends after a token that ends in ".", ";" or ":", inside or
@@ -200,8 +199,9 @@ func namesDirectory(name string, files []string) bool {
 // every one of the declared module's directories (ModuleDirectories) and
 // change code elsewhere: no changed path lies inside a module directory,
 // and at least one is a file in some directory that is not a test (by
-// path, or by isTest: the manifest's verification test globs, so tests
-// beside the code count too), documentation or repository automation path.
+// directory or conventional file name, so "api/count_test.go" beside the
+// code is a test, or by isTest: the manifest's verification test globs),
+// documentation or repository automation path.
 // Tests and documentation accompany a change wherever they live, and a
 // change of root files only (a build file, a README) names no module, so
 // neither refuses.

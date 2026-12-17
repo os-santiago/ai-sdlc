@@ -191,7 +191,13 @@ func (s Scope) declarations(title, body string) (declarations [][]string, mentio
 		}
 	}
 	declare := func(text string, _ bool) {
-		list, rest := s.leadingList(text)
+		list, rest, incomplete := s.leadingList(text)
+		// An incomplete list ("Modules: frontend, unknown-module") may name
+		// in-scope code the manifest does not know: its out-of-scope
+		// modules are then no declaration that could refuse.
+		if incomplete {
+			list = slices.DeleteFunc(list, func(m string) bool { return slices.Contains(s.outside, m) })
+		}
 		if len(list) > 0 {
 			declarations = append(declarations, list)
 		}
@@ -258,13 +264,17 @@ func scanDeclarations(title, body string, declare func(string, bool), mention fu
 var noAnswer = regexp.MustCompile(`(?i)^\s*(_no response_|n/?a|none|-)\s*$`)
 
 // leadingList splits a declaration into the known modules its leading list
-// names and the rest of the text.
-func (s Scope) leadingList(text string) (list []string, rest string) {
+// names and the rest of the text. incomplete reports a list that goes on
+// past an unknown plain name: one right after a separator, or right before
+// one ("frontend, unknown-module, backend"), rather than prose ("frontend
+// (the UI)", "frontend needs it").
+func (s Scope) leadingList(text string) (list []string, rest string, incomplete bool) {
 	locs := listToken.FindAllStringIndex(text, -1)
+	afterSeparator := false
 	for i, loc := range locs {
 		raw := text[loc[0]:loc[1]]
-		switch strings.ToLower(raw) {
-		case ",", "and", "y", "e", "/", "&", "+":
+		if listSeparator(raw) {
+			afterSeparator = true
 			continue
 		}
 		// As in plainList, a token ending in ".", ";" or ":" inside or
@@ -279,17 +289,30 @@ func (s Scope) leadingList(text string) (list []string, rest string) {
 			m = s.outsideNamed(end)
 		}
 		if m == "" {
-			return list, text[locs[i][0]:]
+			beforeSeparator := !stop && i+1 < len(locs) && listSeparator(text[locs[i+1][0]:locs[i+1][1]])
+			incomplete = len(list) > 0 && ValidModuleName(end) && (afterSeparator || beforeSeparator)
+			return list, text[locs[i][0]:], incomplete
 		}
 		addName(&list, m)
+		afterSeparator = false
 		if stop {
 			if i+1 < len(locs) {
-				return list, text[locs[i+1][0]:]
+				return list, text[locs[i+1][0]:], false
 			}
-			return list, ""
+			return list, "", false
 		}
 	}
-	return list, ""
+	return list, "", false
+}
+
+// listSeparator reports a token that separates the names of a declaration
+// list.
+func listSeparator(token string) bool {
+	switch strings.ToLower(token) {
+	case ",", "and", "y", "e", "/", "&", "+":
+		return true
+	}
+	return false
 }
 
 // moduleNamed is the known module a value names exactly, or by its last
@@ -297,7 +320,7 @@ func (s Scope) leadingList(text string) (list []string, rest string) {
 // bare title word) must hold "-", "_" or "/", so ordinary words never name
 // a module.
 func (s Scope) moduleNamed(value string, distinctive bool) string {
-	if value == "" || value == "." || len(value) > 200 {
+	if value == "" || value == "." || len(value) > project.MaxOutOfScopeModuleBytes {
 		return ""
 	}
 	if distinctive && !strings.ContainsAny(value, "-_/") {

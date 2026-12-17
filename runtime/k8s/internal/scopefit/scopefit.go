@@ -194,9 +194,21 @@ func documentation(p string) bool {
 	return first == "docs" || first == "doc" || docExtension.MatchString(p)
 }
 
-// testPath reports a path in a test directory: tests accompany a change and
-// never count as a surface of their own.
+// testFileName is a conventional test file name, wherever the file lives
+// (tests beside the code): Go, Python, Ruby, Elixir and C/C++ "_test"
+// files, pytest "test_" files, RSpec "_spec" files, JavaScript/TypeScript
+// ".test"/".spec" files and JVM/.NET "Test", "Tests", "IT" and "TestCase"
+// classes. It is case-sensitive, so "Latest.java" or "contest.py" is code.
+var testFileName = regexp.MustCompile(`^(?:test_[^/]+\.py|[^/]+_test\.(?:go|py|rb|exs?|c|cc|cpp)|[^/]+_spec\.rb|` +
+	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|[^/]+(?:Test|Tests|IT|TestCase)\.(?:java|kt|kts|scala|groovy|cs))$`)
+
+// testPath reports a path in a test directory or a file named as a test
+// (testFileName): tests accompany a change and never count as a surface of
+// their own.
 func testPath(p string) bool {
+	if testFileName.MatchString(path.Base(p)) {
+		return true
+	}
 	for _, part := range strings.Split(strings.ToLower(p), "/") {
 		switch part {
 		case "test", "tests", "__tests__", "testdata", "e2e", "spec", "it":
