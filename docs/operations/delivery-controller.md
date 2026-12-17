@@ -1251,7 +1251,7 @@ handled separately), so a `k8s.io/api` update that adds a field fails CI
 until the list is extended. A field that leaves `k8s.io/api` but that a
 supported API server still serves stays compared as a retired field:
 `workloadRef`, an alpha 1.35 field that 1.36 replaced with `schedulingGroup`.
-The 1.37 fields `schedulingGroup` and `evictionResponders` are compared like
+The fields `schedulingGroup` (1.36) and `evictionResponders` (1.37) are compared like
 every other field, so the controller can neither set, change nor remove
 them (#1382).
 

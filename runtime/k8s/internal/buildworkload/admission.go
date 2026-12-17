@@ -89,8 +89,9 @@ func AdmissionForInstallation(c AdmissionConfiguration, slots []building.Slot) (
 	}
 	checks = append(checks, "has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds == (variables.phase == 'build' ? 600 : 300)")
 	checks = append(checks, "object.spec.terminationGracePeriodSeconds <= 30 && object.spec.terminationGracePeriodSeconds >= 0 && (request.operation == 'CREATE' ? (!has(object.spec.nodeName) || object.spec.nodeName == '') : ((!has(object.spec.nodeName) || object.spec.nodeName == '') ? (!has(oldObject.spec.nodeName) || oldObject.spec.nodeName == '') : (object.spec.nodeName == oldObject.spec.nodeName && object.spec.nodeName == object.spec.nodeSelector['kubernetes.io/hostname']))) && !has(object.spec.runtimeClassName) && object.spec.schedulerName == 'default-scheduler' && (!has(object.spec.priorityClassName) || object.spec.priorityClassName == '') && (!has(object.spec.priority) || object.spec.priority == 0) && !has(object.spec.affinity) && (!has(object.spec.hostAliases) || object.spec.hostAliases.size() == 0) && object.spec.nodeSelector.size() == 1 && object.spec.dnsPolicy == 'ClusterFirst' && !has(object.spec.dnsConfig)")
-	// schedulingGroup and evictionResponders (Kubernetes 1.37) and workloadRef
-	// (1.35, still served there) put the Pod in a scheduling group or hand its
+	// schedulingGroup (Kubernetes 1.36), evictionResponders (1.37) and
+	// workloadRef (alpha in 1.35 only, which 1.36 replaced with
+	// schedulingGroup) put the Pod in a scheduling group or hand its
 	// eviction to other responders; a build Pod has neither (#1382). They are
 	// read through dyn(object.spec), as dyn(v.emptyDir).sizeLimit is, so the
 	// expression type-checks without warnings on API servers whose PodSpec

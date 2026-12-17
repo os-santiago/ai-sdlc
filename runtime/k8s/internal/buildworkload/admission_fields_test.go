@@ -10,8 +10,8 @@ import (
 
 // The closed build Pod policy refuses the PodSpec fields that place a Pod in
 // a scheduling group or hand its eviction to other responders: schedulingGroup
-// and evictionResponders (Kubernetes 1.37) and workloadRef (1.35, still served
-// by such API servers). The validation is evaluated with CEL, as the API
+// (Kubernetes 1.36), evictionResponders (1.37) and workloadRef (alpha in 1.35
+// only, still served by such API servers). The validation is evaluated with CEL, as the API
 // server applies it, on an otherwise admissible spec (#1382).
 func TestBuildPodAdmissionRefusesSchedulingGroupsAndEvictionResponders(t *testing.T) {
 	cfg, p, _, _ := setup(t)
