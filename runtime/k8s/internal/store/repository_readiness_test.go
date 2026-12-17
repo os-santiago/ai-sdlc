@@ -556,6 +556,31 @@ func TestReadinessFeedbackJournalOncePerHold(t *testing.T) {
 	if c, _ = f.sender.ReadinessFeedbackCandidates(ctx, f.repository); len(c) != 1 || c[0].IssueNumber != 23 {
 		t.Fatal("a renewed hold is not a candidate again", c)
 	}
+	// The same cause coming back after the row was journaled (baseline-red,
+	// then checking, then baseline-red again) starts a new cause period: the
+	// row is superseded, and the hold is journaled again once the new period
+	// settles.
+	if ok, err := f.sender.RecordReadinessFeedback(ctx, c[0]); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE intake_lane_holds SET cause_since=clock_timestamp() WHERE repository=$1 AND issue_number=23`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := f.sender.BeginReadinessFeedback(ctx, f.repository); found {
+		t.Fatal("a row of an earlier cause period was begun")
+	}
+	if n, err := f.sender.SweepReadinessFeedback(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("sweep of an earlier cause period", n, err)
+	}
+	if c, _ = f.sender.ReadinessFeedbackCandidates(ctx, f.repository); len(c) != 0 {
+		t.Fatal("a new cause period is a candidate before it settled", c)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE intake_lane_holds SET cause_since=`+minutesAgo(3)+` WHERE repository=$1 AND issue_number=23`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ = f.sender.ReadinessFeedbackCandidates(ctx, f.repository); len(c) != 1 || c[0].IssueNumber != 23 {
+		t.Fatal("a settled new cause period is not a candidate", c)
+	}
 	// Neither the intake nor the worker can touch the journal.
 	if _, err := f.intake.Pool.Exec(`SELECT count(*) FROM readiness_feedback`); err == nil {
 		t.Fatal("the intake read the readiness feedback journal")

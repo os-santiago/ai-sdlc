@@ -66,15 +66,19 @@ func (h ReadinessHold) valid() bool {
 
 // readinessFeedbackCurrent holds for a journal row (alias f) while its hold
 // continues: the issue's hold row has the same start, is not released,
-// still holds it for readiness with the row's cause, and a scan renewed it
-// within ReadinessFeedbackRenewed. A row whose hold changed cause, or that no
-// scan renewed recently, is superseded before its send, so the comment never
-// names a cause the hold no longer has nor goes out while the intake is not
-// renewing the hold; the hold is journaled again once renewed.
+// still holds it for readiness with the row's cause in the same cause period
+// (cause_since no later than the row: a cause that changed and came back
+// after the row was journaled starts a new period), and a scan renewed it
+// within ReadinessFeedbackRenewed. Any other row is superseded before its
+// send, so the comment never names a cause the hold no longer has, never
+// goes out before the current cause period settled, and never while the
+// intake is not renewing the hold; the hold is journaled again once its
+// current cause settles and a scan renews it.
 var readinessFeedbackCurrent = `EXISTS(SELECT 1 FROM intake_lane_holds h WHERE h.repository=f.repository AND h.issue_number=f.issue_number
  AND h.held_since=f.held_since AND h.released_at IS NULL AND h.reason='` + LaneHoldNotReady + `' AND h.cause=f.cause
  AND h.cause IN ('` + CauseBaselineRed + `','` + CauseCacheIncomplete + `','` + CauseVerificationUnrunnable + `')
- AND h.observed_at>clock_timestamp()-interval '` + strconv.Itoa(int(ReadinessFeedbackRenewed/time.Second)) + ` seconds')`
+ AND h.observed_at>clock_timestamp()-interval '` + strconv.Itoa(int(ReadinessFeedbackRenewed/time.Second)) + ` seconds'
+ AND h.cause_since<=f.created_at)`
 
 // ReadinessFeedbackCandidates returns the active readiness holds of the
 // repository with a definitive cause that lasted ReadinessFeedbackSettle
@@ -139,7 +143,7 @@ func (db *DB) RecordReadinessFeedback(ctx context.Context, h ReadinessHold) (boo
 		return false, ErrReadinessFeedback
 	}
 	result, err := db.Pool.ExecContext(ctx, `INSERT INTO readiness_feedback(repository,issue_number,held_since,cause)
- SELECT f.repository,f.issue_number,f.held_since,f.cause FROM (SELECT $1::text AS repository,$2::integer AS issue_number,$3::timestamptz AS held_since,$4::text AS cause) f
+ SELECT f.repository,f.issue_number,f.held_since,f.cause FROM (SELECT $1::text AS repository,$2::integer AS issue_number,$3::timestamptz AS held_since,$4::text AS cause,clock_timestamp() AS created_at) f
  WHERE (SELECT count(*) FROM readiness_feedback c WHERE c.repository=f.repository AND c.issue_number=f.issue_number AND c.state<>'superseded')<$5::bigint
   AND `+readinessFeedbackCurrent+`
  ON CONFLICT (repository,issue_number,held_since) WHERE state<>'superseded' DO NOTHING`, h.Repository, h.IssueNumber, h.HeldSince, h.Cause, ReadinessFeedbackPerIssue)

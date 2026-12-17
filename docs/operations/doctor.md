@@ -300,7 +300,9 @@ reads the database. The detail gives the `repository`, `baseRevision`,
 - `repository-ready-flaky-tests` (warning): the base revision is ready, but
   some tests passed and failed on the same base code. The detail adds
   `flakyTests` and `flakyTestCount`; the remedy is to fix or quarantine
-  them. Issues are not held: verification already excludes them.
+  them. Issues are not held on them. Verification discards a flaky test that
+  fails on the base code in its own runs, but one that fails only in a
+  candidate's runs can still refuse that candidate.
 - `repository-not-ready` (failure): issues are held. The detail adds the
   `cause`, `failingTests` and, when the worker named them, `flakyTests` (the
   test names) and `flakyTestCount`. The remedy depends on the cause:

@@ -757,12 +757,12 @@ def repository_readiness_check(run, kubectl, deployments, kubeconfig, context):
     recheck = ', then re-check with: ' + recheck_command(kubeconfig, context) + READINESS_DOCS
     if result == 'ready':
         if flaky_count:
-            # Known-flaky tests are reported, never held on: verification's
-            # noise rule already discards them (issue #1339).
+            # Known-flaky tests are reported, never held on (issue #1339).
             detail.update(flakyTests=flaky.split(',') if flaky else [], flakyTestCount=int(flaky_count))
             return check('repository-readiness', 'warn', 'repository-ready-flaky-tests', detail,
-                         'the repository is ready; fix or quarantine the named flaky tests on the base branch (they '
-                         'are excluded from verification decisions, not held on)' + READINESS_DOCS)
+                         'the repository is ready; fix or quarantine the named flaky tests on the base branch (issues '
+                         'are not held on them, but a flaky failure in a candidate\'s runs can still refuse it)'
+                         + READINESS_DOCS)
         return check('repository-readiness', 'ok', 'repository-ready', detail)
     if result == 'repository-not-ready':
         detail.update(cause=cause, failingTests=int(failing or 0))

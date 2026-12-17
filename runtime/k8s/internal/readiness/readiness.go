@@ -150,13 +150,12 @@ type Result struct {
 //     (for example a verify-phase check after green test reports): the base
 //     fails build_test every time, so every candidate would fail
 //     verification for a reason that is not its own;
-//  5. otherwise ready, also when a module's two runs disagree (one passed,
-//     the other did not, or the failing tests differ): those tests are
-//     recorded as known-flaky on the ready record, a warning in the worker
-//     log and the doctor, never a hold. Verification already discards them
-//     (decide/v10's baseline and cross noise rules, repositorytests.Decide),
-//     so they cannot refuse a candidate by themselves (issue #1339: report
-//     and exclude flaky tests, do not hold on them).
+//  5. otherwise ready, also when a module's first run failed and its second
+//     passed: the tests that failed are recorded as known-flaky on the ready
+//     record, a warning in the worker log and the doctor, never a hold
+//     (issue #1339: report flaky tests, do not hold on them). Verification
+//     discards a flaky test that fails on the base code in its own runs
+//     (decide/v10's baseline and cross noise rules).
 //
 // A module failing in both runs with different failing tests is red, and
 // its differing tests are reported as known-flaky too. Known-flaky tests are
@@ -225,6 +224,9 @@ func Decide(runs []RunResult) Result {
 		names = names[:store.MaxReadinessFlakyTests]
 	}
 	out.Outcome.FlakyTests = names
+	// The count is diagnostic: it is capped at the journal's bound so a huge
+	// failure count never makes the result unrecordable.
+	out.Outcome.FailingTests = min(out.Outcome.FailingTests, store.MaxReadinessFailingTests)
 	if infrastructure {
 		out.Outcome.State, out.Outcome.Cause = store.ReadinessError, store.CauseInfrastructure
 		return out
@@ -241,18 +243,28 @@ func Decide(runs []RunResult) Result {
 // differing returns the tests whose result differs between two runs of the
 // same module: failing in one and not in the other. When one run passed, its
 // tests all passed, so every failing test of the other run differs. A run
-// whose failing test list was truncated by the catalog (at most 10 names)
-// can miss names; only listed names are compared.
+// whose failing test list may be cut (the catalog keeps at most
+// tektontasks.MaxFailingTests names, sorted, or trims the summary to fit) can
+// omit a test that failed in it too, so a name missing from it counts as
+// differing only when that list is complete: the run passed, or its list is
+// shorter than the bound and not trimmed.
 func differing(a, b tektontasks.MavenSummary) []string {
+	complete := func(s tektontasks.MavenSummary) bool {
+		return s.Passed() || (!s.Truncated && len(s.FailingTests) < tektontasks.MaxFailingTests)
+	}
 	var out []string
-	for _, name := range a.FailingTests {
-		if !slices.Contains(b.FailingTests, name) {
-			out = append(out, name)
+	if complete(b) {
+		for _, name := range a.FailingTests {
+			if !slices.Contains(b.FailingTests, name) {
+				out = append(out, name)
+			}
 		}
 	}
-	for _, name := range b.FailingTests {
-		if !slices.Contains(a.FailingTests, name) {
-			out = append(out, name)
+	if complete(a) {
+		for _, name := range b.FailingTests {
+			if !slices.Contains(a.FailingTests, name) {
+				out = append(out, name)
+			}
 		}
 	}
 	return out

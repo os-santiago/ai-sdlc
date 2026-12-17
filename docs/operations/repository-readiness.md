@@ -97,8 +97,11 @@ ahead of the current one, also when the current attempt's worker crashed
 
 A test whose result differs between the two runs of a module is reported as
 known-flaky (at most 10 names, `class.name` charset only, in `flaky_tests`).
-A module whose runs disagree is ready: the record is `ready` with its
-known-flaky tests, the worker line names them and the doctor warns. A module
+A module whose first run failed and whose second run passed is ready: the
+record is `ready` with its known-flaky tests, the worker line names them and
+the doctor warns. A module whose two runs both failed, also on different
+tests, follows the `baseline-red` rule above; the tests that differ are
+still reported as known-flaky. A module
 whose first run passed is not run again, so a test that fails only in a
 second run is left to verification's noise rule.
 
@@ -115,15 +118,18 @@ part of this change.
 
 ### Known-flaky tests and fail-to-pass
 
-Verification needs no second rule for flaky tests. The verification decision
-(decide/v10, kept by v11) already discards a test the candidate did not
-change when it fails in the baseline run (baseline noise) or differs between
-the baseline and the cross run (cross noise). A known-flaky test therefore
-never counts as fail-to-pass and never refuses a candidate by itself,
-whichever base-code run it fails in. `TestAKnownFlakyTestIsExcludedByTheBaselineNoiseRuleWhereverItFails`
-in `runtime/k8s/internal/repositorytests` pins that. Readiness only names
-these tests early, for the operator to fix or quarantine: a flaky
-repository is not held (issue #1339: report and exclude flaky tests).
+Readiness never holds on known-flaky tests: a flaky repository is not held
+(issue #1339). Verification does not read the readiness list. Its decision
+(decide/v10, kept by v11) discards a test the candidate did not change when
+it fails in the baseline run (baseline noise) or differs between the
+baseline and the cross run (cross noise), so a flaky test that fails on the
+base code in verification's own runs never counts as fail-to-pass
+(`TestAKnownFlakyTestIsExcludedByTheBaselineNoiseRuleWhereverItFails` in
+`runtime/k8s/internal/repositorytests` pins that). A flaky test that
+happens to pass in both base-code runs and fail only in the candidate's
+runs is indistinguishable from a regression there and can refuse the
+candidate. Readiness names these tests early so the operator can fix or
+quarantine them.
 
 ## The gate
 
@@ -263,8 +269,11 @@ re-check.
   the re-check then clears a stale cause without waiting for the next
   merge. While it runs, the issue stays held under `cache-incomplete`. A
   re-check that ends in `error` keeps `cache-incomplete` as the effective
-  result and is requested again the same way, within the same count, so the
-  hold never outlives the bound. An operator re-check resets the count.
+  result and is requested again the same way, within the same count. The
+  count bounds the automatic re-checks, not the hold: once they are spent,
+  the issue stays held under `cache-incomplete` (also when the last re-check
+  ended in `error`) until the base revision changes or an operator re-check
+  (which resets the count) records another result.
 - **Operator.** After fixing the cause (refilling the cache, fixing the
   sandbox), ask for a re-check. It returns the record to `pending` with no
   attempts and records who asked and why. Held issues stay held under the

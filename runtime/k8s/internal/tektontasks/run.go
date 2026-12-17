@@ -114,6 +114,10 @@ func validFailureMessage(m MavenFailureMessage) bool {
 	return true
 }
 
+// MaxFailingTests is the catalog's bound on a summary's failing test names
+// (the first ones, sorted).
+const MaxFailingTests = 10
+
 // Passed reports Maven's verdict; the task itself succeeds whenever it
 // published a summary, so callers gate on this.
 func (s MavenSummary) Passed() bool { return s.MavenExitCode == 0 }
@@ -165,7 +169,7 @@ func strict(raw string, value any) error {
 // a failure message must name a test failingTests keeps.
 func ParseMavenSummary(raw string) (MavenSummary, error) {
 	var s MavenSummary
-	if strict(raw, &s) != nil || s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > 10 ||
+	if strict(raw, &s) != nil || s.FailingTests == nil || s.CompilerErrors == nil || len(s.FailingTests) > MaxFailingTests ||
 		len(s.CompilerErrors) > 5 || s.MavenExitCode < 0 || s.MavenExitCode > 255 || s.Reports < 0 || s.Tests < 0 ||
 		s.Failures < 0 || s.Errors < 0 || s.Skipped < 0 || len(s.FailureMessages) > MaxFailureMessages {
 		return MavenSummary{}, ErrOutcome

@@ -77,6 +77,10 @@ const (
 // MaxReadinessFlakyTests bounds the known-flaky tests a record keeps.
 const MaxReadinessFlakyTests = 10
 
+// MaxReadinessFailingTests bounds the failing test count a record keeps
+// (the schema's bound); the decision caps the count, never the result.
+const MaxReadinessFailingTests = 100000
+
 // MaxReadinessRuns bounds the PipelineRuns a record lists.
 const MaxReadinessRuns = 32
 
@@ -198,7 +202,7 @@ func (o ReadinessOutcome) valid() bool {
 	default:
 		return false
 	}
-	if len(o.FlakyTests) > MaxReadinessFlakyTests || len(o.Runs) > MaxReadinessRuns || o.FailingTests < 0 || o.FailingTests > 100000 {
+	if len(o.FlakyTests) > MaxReadinessFlakyTests || len(o.Runs) > MaxReadinessRuns || o.FailingTests < 0 || o.FailingTests > MaxReadinessFailingTests {
 		return false
 	}
 	for _, name := range o.FlakyTests {

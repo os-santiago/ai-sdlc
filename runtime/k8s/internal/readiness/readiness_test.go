@@ -129,6 +129,53 @@ func TestDecideNamesEachResult(t *testing.T) {
 
 // Known-flaky names are kept only within the charset and the bound; others
 // are counted as dropped, never stored.
+// A red module with more failures than the journal keeps is still
+// recorded red: the count is capped, never the verdict.
+func TestDecideCapsTheFailingTestCount(t *testing.T) {
+	huge := func(run int) RunResult {
+		r := failing("rest-heroes", run, "a.B.c")
+		r.Summary.Failures = store.MaxReadinessFailingTests + 1
+		return r
+	}
+	got := Decide([]RunResult{huge(1), huge(2)})
+	if got.Outcome.State != store.ReadinessNotReady || got.Outcome.Cause != store.CauseBaselineRed || got.Outcome.FailingTests != store.MaxReadinessFailingTests {
+		t.Fatalf("%+v", got.Outcome)
+	}
+}
+
+// A test missing from a failing test list that was cut (the catalog keeps the
+// first tektontasks.MaxFailingTests names, or trims the summary) is not
+// known-flaky: it may have failed in that run too. A complete list, or a
+// passed run, still shows what differs.
+func TestDecideNeverCallsATestFlakyFromACutList(t *testing.T) {
+	names := func(from, to int) []string {
+		var out []string
+		for i := from; i <= to; i++ {
+			out = append(out, fmt.Sprintf("p.T.case%02d", i))
+		}
+		return out
+	}
+	// Both runs fail case01..case10; the second also fails case00, so its
+	// list (the first ten, sorted) drops case10.
+	first, second := failing("rest-heroes", 1, names(1, 10)...), failing("rest-heroes", 2, names(0, 9)...)
+	second.Summary.Failures = 11
+	if got := Decide([]RunResult{first, second}); got.Outcome.Cause != store.CauseBaselineRed || len(got.Outcome.FlakyTests) != 0 {
+		t.Fatalf("flaky from a cut list %+v", got.Outcome)
+	}
+	trimmed := failing("rest-heroes", 2, "a.B.c")
+	trimmed.Summary.Truncated = true
+	if got := Decide([]RunResult{failing("rest-heroes", 1, "a.B.c", "a.B.d"), trimmed}); len(got.Outcome.FlakyTests) != 0 {
+		t.Fatalf("flaky from a trimmed summary %+v", got.Outcome)
+	}
+	// Complete lists and a passed run still name what differs.
+	if got := Decide([]RunResult{failing("rest-heroes", 1, "a.B.c", "a.B.d"), failing("rest-heroes", 2, "a.B.c")}); !slices.Equal(got.Outcome.FlakyTests, []string{"a.B.d"}) {
+		t.Fatalf("%+v", got.Outcome)
+	}
+	if got := Decide([]RunResult{failing("rest-heroes", 1, names(1, 10)...), passed("rest-heroes", 2)}); len(got.Outcome.FlakyTests) != 10 || got.Outcome.State != store.ReadinessReady {
+		t.Fatalf("%+v", got.Outcome)
+	}
+}
+
 func TestDecideBoundsKnownFlakyNames(t *testing.T) {
 	var names []string
 	for i := 0; i < 12; i++ {
@@ -498,10 +545,28 @@ func TestRunnerBoundsAnAttemptByItsPlan(t *testing.T) {
 	r := runner(journal, cluster)
 	r.Manifest = m
 	r.runBound = 200 * time.Millisecond
+	// The deadline the attempt's runs see is the plan's attempt bound (a
+	// regression to a fixed bound fails here).
+	var deadline time.Time
+	var mu sync.Mutex
+	r.Authorized = func(ctx context.Context) error {
+		if d, ok := ctx.Deadline(); ok {
+			mu.Lock()
+			if deadline.IsZero() {
+				deadline = d
+			}
+			mu.Unlock()
+		}
+		return nil
+	}
 	started := time.Now()
 	report, ran, err := r.Step(context.Background())
 	if err != nil || !ran || len(journal.finished) != 1 {
 		t.Fatal(report, ran, err)
+	}
+	want := started.Add(AttemptBoundFor(4, r.runBound))
+	if deadline.IsZero() || deadline.Before(want.Add(-time.Second)) || deadline.After(want.Add(time.Second)) {
+		t.Fatalf("attempt deadline %v, want %v (AttemptBoundFor the four-module plan)", deadline.Sub(started), want.Sub(started))
 	}
 	if elapsed := time.Since(started); elapsed < 5*r.runBound/2 {
 		t.Fatalf("the runs were not slower than the former fixed share: %v", elapsed)
