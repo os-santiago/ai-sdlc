@@ -304,7 +304,7 @@ reads the database. The detail gives the `repository`, `baseRevision`,
 - `repository-not-ready` (failure): issues are held. The detail adds the
   `cause`, `failingTests` and, when the worker named them, `flakyTests` (the
   test names) and `flakyTestCount`. The remedy depends on the cause:
-  - `baseline-red`: fix the failing build or tests on the base branch;
+  - `baseline-red`: fix the failing build, build check or tests on the base branch;
   - `cache-incomplete`: refill the CI dependency cache (rerun the install or
     the fill, see [dependency cache](dependency-cache.md)); right after an
     install the intake re-checks it by itself every 30 minutes, at most 4

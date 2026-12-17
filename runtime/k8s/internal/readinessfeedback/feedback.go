@@ -30,7 +30,7 @@ const Marker = "<!-- ai-sdlc:readiness-feedback v1 -->"
 const DocsURL = "https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/repository-readiness.md"
 
 var templates = map[string]string{
-	store.CauseBaselineRed: "The repository's own build or tests fail on the base branch, before any change: work started now would fail " +
+	store.CauseBaselineRed: "The repository's own build, its build checks or its tests fail on the base branch, before any change: work started now would fail " +
 		"verification for that reason, not because of this issue.",
 	store.CauseCacheIncomplete: "The installation's offline dependency cache is missing artifacts the repository needs on the base branch: " +
 		"the build cannot resolve its dependencies, so nothing could be built or verified.",

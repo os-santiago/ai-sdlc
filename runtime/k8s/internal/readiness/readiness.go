@@ -144,8 +144,12 @@ type Result struct {
 //     fail for that reason (#1332);
 //  3. any module whose runs both failed without a test or compiler result
 //     (unrunnable): verification-unrunnable;
-//  4. any module whose runs both failed on the base code (red, or one red
-//     and one unrunnable): baseline-red;
+//  4. any module whose runs both failed on the base code: baseline-red.
+//     That is red (a compiler error or a failing test), one red and one
+//     unrunnable, or both runs failed in a build step with no failing test
+//     (for example a verify-phase check after green test reports): the base
+//     fails build_test every time, so every candidate would fail
+//     verification for a reason that is not its own;
 //  5. otherwise ready, also when a module's two runs disagree (one passed,
 //     the other did not, or the failing tests differ): those tests are
 //     recorded as known-flaky on the ready record, a warning in the worker
@@ -201,7 +205,9 @@ func Decide(runs []RunResult) Result {
 			causes[store.CauseCacheIncomplete] = true
 		case a.unrunnable() && b.unrunnable():
 			causes[store.CauseVerificationUnrunnable] = true
-		case (a.red() || a.unrunnable()) && (b.red() || b.unrunnable()):
+		case !a.Summary.Passed() && !b.Summary.Passed():
+			// Red, red and unrunnable, or a build step that failed in both
+			// runs without a failing test: the base fails every time.
 			causes[store.CauseBaselineRed] = true
 		}
 	}

@@ -57,7 +57,7 @@ list is reported:
 | --- | --- | --- |
 | `cache-incomplete` | A run stopped at dependency resolution (`missingDependencies`). The CI cache is filled from the base revision, so the base revision cannot resolve its own dependencies offline. | Usually none after an install: the CI cache fill runs in background, so the result is re-checked automatically 30 minutes after it was recorded, at most 4 times (also when a re-check ended in `error`: the cause stays the effective result). Otherwise refill the dependency cache ([dependency cache](dependency-cache.md)), then re-check. |
 | `verification-unrunnable` | Both runs of a module failed with no failing test, no compiler error, no test report and no missing dependency: the build cannot run in the offline sandbox at all (a plugin, toolchain or service). | Fix the module's build or the manifest's Tekton module (services, Maven arguments), then re-check. |
-| `baseline-red` | Both runs failed on the base code: compiler errors, or failing tests in both runs. | Fix the base branch. Merging the fix moves the base revision, and the new revision is checked automatically. |
+| `baseline-red` | Both runs failed on the base code: compiler errors, failing tests in both runs, or a build step that failed in both runs without a failing test (for example a verify-phase check after green test reports). | Fix the base branch. Merging the fix moves the base revision, and the new revision is checked automatically. |
 
 Each attempt runs every declared Tekton module (sorted, at most 4 modules)
 once, and a second time only when its first run did not pass, offline,

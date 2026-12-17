@@ -687,7 +687,7 @@ READINESS_LINE = re.compile(r'repository readiness ([A-Za-z0-9_.-]{1,100}/[A-Za-
                             + r'){0,99}))?)?$')
 READINESS_DOCS = ' (docs/operations/repository-readiness.md)'
 READINESS_REMEDIES = {
-    'baseline-red': 'fix the failing build or tests on the base branch',
+    'baseline-red': 'fix the failing build, build check or tests on the base branch',
     'cache-incomplete': 'refill the CI dependency cache (docs/operations/dependency-cache.md; rerun the install or '
                         'the fill)',
     'verification-unrunnable': 'make the build run offline in the sandbox',

@@ -458,7 +458,7 @@ class DoctorTests(unittest.TestCase):
         self.assertIsNone(result['remedy'])
 
     def test_repository_not_ready_fails_with_a_remedy_per_cause(self):
-        expected = {'baseline-red': 'fix the failing build or tests on the base branch',
+        expected = {'baseline-red': 'fix the failing build, build check or tests on the base branch',
                     'cache-incomplete': 'refill the CI dependency cache (docs/operations/dependency-cache.md',
                     'verification-unrunnable': 'make the build run offline in the sandbox'}
         for cause, remedy in expected.items():

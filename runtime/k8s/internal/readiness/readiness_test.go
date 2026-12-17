@@ -75,6 +75,13 @@ func TestDecideNamesEachResult(t *testing.T) {
 		r.Summary.MavenExitCode, r.Summary.Reports, r.Summary.Tests = 1, 0, 0
 		return r
 	}
+	// A verify-phase check fails after green test reports: Maven exits
+	// non-zero with reports, no failing test and no compiler error.
+	verifyFailed := func(run int) RunResult {
+		r := passed("rest-heroes", run)
+		r.Summary.MavenExitCode = 1
+		return r
+	}
 	compile := failing("rest-heroes", 1)
 	compile.Summary.CompilerErrors = []string{"src/main/java/A.java:3:1"}
 	for _, tc := range []struct {
@@ -96,6 +103,9 @@ func TestDecideNamesEachResult(t *testing.T) {
 		{"flaky failing tests that differ, both runs red: red", []RunResult{failing("rest-heroes", 1, "x.Y.a"), failing("rest-heroes", 2, "x.Y.b")}, store.ReadinessNotReady, store.CauseBaselineRed, []string{"x.Y.a", "x.Y.b"}},
 		{"cache incomplete", []RunResult{passed("rest-heroes", 1), missing}, store.ReadinessNotReady, store.CauseCacheIncomplete, nil},
 		{"verification unrunnable", []RunResult{unrunnable(1), unrunnable(2)}, store.ReadinessNotReady, store.CauseVerificationUnrunnable, nil},
+		{"a build step fails in both runs without a failing test: red", []RunResult{verifyFailed(1), verifyFailed(2)}, store.ReadinessNotReady, store.CauseBaselineRed, nil},
+		{"a build step fails once, a test fails once: red", []RunResult{verifyFailed(1), failing("rest-heroes", 2, "a.B.c")}, store.ReadinessNotReady, store.CauseBaselineRed, []string{"a.B.c"}},
+		{"a build step fails once, then passes: ready", []RunResult{verifyFailed(1), passed("rest-heroes", 2)}, store.ReadinessReady, "", nil},
 		{"unrunnable once, red once: red", []RunResult{unrunnable(1), failing("rest-heroes", 2, "a.B.c")}, store.ReadinessNotReady, store.CauseBaselineRed, []string{"a.B.c"}},
 		{"cache incomplete wins over red", []RunResult{failing("rest-villains", 1, "a.B.c"), failing("rest-villains", 2, "a.B.c"), passed("rest-heroes", 1), missing},
 			store.ReadinessNotReady, store.CauseCacheIncomplete, nil},
