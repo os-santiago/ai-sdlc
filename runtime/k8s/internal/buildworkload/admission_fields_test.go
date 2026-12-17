@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	celgo "github.com/google/cel-go/cel"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/apifloor"
 )
 
 // The closed build Pod policy refuses the PodSpec fields that place a Pod in
@@ -85,22 +87,55 @@ func TestBuildPodAdmissionRefusesSchedulingGroupsAndEvictionResponders(t *testin
 	}
 }
 
-// A typed reference to a PodSpec field newer than the API server's schema is a
-// CEL type-checking warning there, which the build admission verifier refuses.
-// The fields newer than the oldest supported server are read through
-// dyn(object.spec) only (#1382).
-func TestBuildPodAdmissionReadsNewerPodSpecFieldsDynamically(t *testing.T) {
+// A typed selector of a field newer than the API server's schema is a CEL
+// type-checking warning there, which the CI gate
+// (tools/verify_admission_type_checking.py) refuses. Every PodSpec selector of
+// the generated build Pod policies (validations, variables, match conditions
+// and the bounds mutation) names a field of the oldest supported API that its
+// CEL types keep; newer fields, such as schedulingGroup, and Quantity fields,
+// such as emptyDir.sizeLimit, are read through dyn() (#1382, #1400).
+func TestBuildPodPoliciesReadOnlyOldestAPIFieldsTyped(t *testing.T) {
 	cfg, p, _, _ := setup(t)
-	raw, _, e := Admission(p, cfg.Slots)
+	policy, binding, e := Admission(p, cfg.Slots)
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, field := range []string{"schedulingGroup", "workloadRef", "evictionResponders"} {
-		if strings.Contains(string(raw), "object.spec."+field) {
-			t.Errorf("the policy reads object.spec.%s with a typed reference; read it through dyn(object.spec)", field)
+	mutation, mutationBinding := BoundsMutation()
+	pod := map[string]string{"object": "PodSpec", "oldObject": "PodSpec"}
+	checked := 0
+	for _, raw := range [][]byte{policy, binding, mutation, mutationBinding} {
+		var value any
+		if e := json.Unmarshal(raw, &value); e != nil {
+			t.Fatal(e)
 		}
-		if !strings.Contains(string(raw), "dyn(object.spec)."+field) {
-			t.Errorf("the policy no longer refuses %s", field)
+		for _, expression := range celExpressions(value) {
+			checked++
+			for _, problem := range apifloor.Check(expression, pod) {
+				t.Errorf("%s; read it through dyn()", problem)
+			}
 		}
 	}
+	if checked < 10 {
+		t.Fatalf("only %d CEL expressions found", checked)
+	}
+}
+
+// celExpressions returns every expression and messageExpression of a policy.
+func celExpressions(value any) []string {
+	var out []string
+	switch v := value.(type) {
+	case map[string]any:
+		for key, child := range v {
+			if s, ok := child.(string); ok && (key == "expression" || key == "messageExpression") {
+				out = append(out, s)
+			} else {
+				out = append(out, celExpressions(child)...)
+			}
+		}
+	case []any:
+		for _, child := range v {
+			out = append(out, celExpressions(child)...)
+		}
+	}
+	return out
 }
