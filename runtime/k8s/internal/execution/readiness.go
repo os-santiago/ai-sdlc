@@ -174,7 +174,9 @@ func validateSnapshotEvidence(p authority.Policy, config intake.Config, c Comman
 	canonical, _ := json.Marshal(observed)
 	other, _ := json.Marshal(admitted)
 	planned, _ := json.Marshal(decision.Snapshot)
-	if !bytes.Equal(canonical, other) || !bytes.Equal(canonical, planned) || !observed.Eligible || observed.AuthorityRevision != p.Revision() ||
+	// An admission-only revision (issue #1355) is never dispatched: its
+	// content key differs too, so this only names the rule.
+	if !bytes.Equal(canonical, other) || !bytes.Equal(canonical, planned) || !observed.Eligible || observed.AdmissionOnly || observed.AuthorityRevision != p.Revision() ||
 		observed.Generation != c.Generation || observed.Issue.Number != c.IssueNumber || observed.Repository != c.Repository || observed.BaseSHA != c.SourceSHA ||
 		observed.ID() != e.IntakeEvent || observed.ID() != e.AdmissionEvent || observed.ID() != e.PlanCorrelation || observed.ID() != e.AdmissionCorrelation ||
 		observed.Revision != e.IntakeRevision || observed.ConfigDigest != e.ConfigDigest ||

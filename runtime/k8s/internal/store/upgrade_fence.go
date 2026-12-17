@@ -417,9 +417,10 @@ var IntakeBackoffMigrations = []string{"0068_intake_backoff_resets.sql"}
 // missing it by the same reviewed argument as the backoff resets:
 //   - the table is created empty and no migration fills it; only the intake
 //     writes a row, so no historical record gains or loses meaning;
-//   - a hold is not work: a held issue has no intake revision, so no stage
-//     can act on it, and the next scan after the upgrade decides again
-//     whether to hold or record it;
+//   - a hold is not work: a held issue has no intake revision a stage can
+//     generate for (since issue #1355 only an admission-only one, which
+//     planning never dispatches), and the next scan after the upgrade
+//     decides again whether to hold or record it;
 //   - the stage policies only admit reads, and grant nothing until role
 //     provisioning grants the intake its columns; every existing row keeps
 //     its meaning and no existing policy is replaced;
@@ -489,7 +490,7 @@ var NoChangeDiagnosticMigrations = []string{"0076_no_change_diagnostic.sql"}
 //     start, which the new shape checks admit), and no existing policy is
 //     replaced;
 //   - a readiness record is not work: no stage acts on it, a held issue has
-//     no intake revision, and the next scan after the upgrade decides again
+//     no dispatchable intake revision, and the next scan after the upgrade decides again
 //     whether to hold or record it; a readiness attempt that was running is
 //     claimed again once its lease lapses;
 //   - a source without 0078 has no such tables: the fence locks and

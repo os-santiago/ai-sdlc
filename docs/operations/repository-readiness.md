@@ -207,8 +207,9 @@ is still checked)`), counted in `ai_sdlc_intake_readiness_inherited_total`,
 and the doctor's `repository-readiness` check reports the count in the
 newest intake log lines (`inheritedIssues`).
 
-A held issue is recorded and observed nowhere, exactly like a
-[lane hold](repository-lanes.md). The hold row in `intake_lane_holds`
+A held issue is recorded only as an admission-only revision, exactly like a
+[lane hold](repository-lanes.md#admission-before-the-lane): admission decides
+it at once, but nothing is generated for it until the gate opens. The hold row in `intake_lane_holds`
 carries the reason, the cause and the base revision, and is renewed by every
 scan. A hold that continues keeps its start when its cause changes, so it is
 one hold episode. The issue is recorded automatically by the first scan

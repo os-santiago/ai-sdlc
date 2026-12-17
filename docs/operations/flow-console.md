@@ -668,6 +668,22 @@ column.
   its stopped and held flows. Its `flows[].funnel` has `held: true`, `class`,
   `phase` early and the cause as `detail`. It leaves `held` when the
   repository is ready and the issue is recorded.
+- **Admitted, waiting for the lane (issue #1355).** A held issue is decided
+  by admission while it waits ([admission before the
+  lane](repository-lanes.md#admission-before-the-lane)). A lane hold whose
+  issue admission accepted since the hold began reads as step `held` with
+  the diagnostic `admitted-waiting-for-lane` and attribute
+  `decision=accepted`. A flow in progress whose newest event is such an
+  active hold has `flows[].funnel.waitingForLane: true` (reached at least
+  `admitted`) and is counted in the funnel's `waitingForLane` (omitted when
+  zero), part of `inProgress`: never a stop and no class. A refused held
+  issue is released at once and counts as its admission refusal (an early
+  `admission-refused` stop costing the time to the decision, see *Awaiting
+  the author*). Once the lane ends, the accepted issue's dispatch revision
+  and its second admission decision continue the same cycle: a decision
+  preceded only by intake events, among them a hold, and an earlier
+  accepted decision does not open a new cycle, so the flow is dispatched
+  once, when it was first recorded, and its wait counts in its cost.
 - **Awaiting the author (issue #1356).** An admission decision in
   `authorDecisions` (`needs-clarification`, `requires-decomposition`; the
   readiness and scope-fit refusals, for example `criteria-not-observable`,
