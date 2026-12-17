@@ -1,7 +1,9 @@
 """Disposable network conformance probe; never touches runtime workflow state."""
 import json
+import os
 import secrets
 import subprocess
+import sys
 import time
 
 # A host resolver or network blip while the probe talks to the API (#1245).
@@ -43,12 +45,65 @@ def connection_result(result):
     return result.returncode == 0
 
 
-def cleanup_namespace(call, namespace, uid):
+# Namespace teardown in a busy cluster runs finalizers and pod termination
+# first and can outlast a minute (#1364). The wait is bounded in slices short
+# enough for every caller's subprocess timeout; past the total bound a
+# namespace that is still terminating is reported, not failed.
+CLEANUP_SECONDS = 180
+CLEANUP_SLICE_SECONDS = 20
+CLEANUP_PAUSE_SECONDS = 2
+
+
+def report_leftover(namespace, waited):
+    """Warn about a namespace whose accepted deletion is still in progress,
+    in the log and, under GitHub Actions, in the job summary."""
+    message = ('Namespace %s is still terminating after %ds; its deletion was accepted and '
+               'continues in the background' % (namespace, waited))
+    prefix = '::warning title=Slow namespace cleanup::' if os.environ.get('GITHUB_ACTIONS') == 'true' else 'warning: '
+    print(prefix + message, file=sys.stderr, flush=True)
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        try:
+            with open(summary, 'a', encoding='utf-8') as handle:
+                handle.write('- Leftover namespace `%s`: still terminating after %ds\n' % (namespace, waited))
+        except OSError as error:
+            print('warning: job summary not written: %s' % error.strerror, file=sys.stderr, flush=True)
+
+
+def cleanup_namespace(call, namespace, uid, timeout=CLEANUP_SECONDS, clock=time.monotonic, sleep=time.sleep):
+    """Delete the namespace with this UID and wait up to timeout seconds.
+
+    Returns True once it is gone, False when it is still terminating at the
+    bound (warned and reported, never an error). A failed delete, such as
+    forbidden or a different UID, and a namespace that cannot be read
+    afterwards still raise."""
     # The API evaluates the UID with the deletion atomically. A replacement
     # namespace must survive even if it appears between our reads and DELETE.
     call(['delete', '--raw', '/api/v1/namespaces/' + namespace, '-f', '-'],
          {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': uid}})
-    call(['wait', '--for=delete', 'namespace/' + namespace, '--timeout=60s'])
+    start = clock()
+    while True:
+        seconds = max(1, min(CLEANUP_SLICE_SECONDS, int(timeout - (clock() - start))))
+        began = clock()
+        try:
+            call(['wait', '--for=delete', 'namespace/' + namespace, '--timeout=%ds' % seconds])
+            return True
+        except (ValueError, subprocess.TimeoutExpired):
+            # Reading the namespace fails loudly on errors such as forbidden.
+            current = call(['get', 'namespace', namespace, '--ignore-not-found',
+                            '-o', 'jsonpath={.metadata.uid}']).strip()
+            if current != uid:
+                # Gone, or a replacement that the UID precondition protected.
+                return True
+            # Still ours: slowness only if the wait spent its slice. A wait
+            # that failed early (a forbidden watch, for example) is an error.
+            if clock() - began < seconds - 1:
+                raise
+        waited = clock() - start
+        if waited + CLEANUP_PAUSE_SECONDS >= timeout:
+            report_leftover(namespace, int(waited))
+            return False
+        sleep(CLEANUP_PAUSE_SECONDS)
 
 
 PODS = ('server-a', 'server-b', 'client')
@@ -208,6 +263,6 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
         if prepared:
             remove_own()
         elif uid:
-            cleanup_namespace(call, namespace, uid)
+            cleanup_namespace(call, namespace, uid, clock=clock, sleep=sleep)
     return {'egressDeny': True, 'selectiveEgress': True, 'ingressDeny': True,
             'positiveControls': True, 'temporaryResourcesRemoved': True}

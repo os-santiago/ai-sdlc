@@ -1,9 +1,53 @@
+import contextlib
+import io
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import network_probe
 from network_probe import cleanup_namespace, connection_result, pod, verify
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def slow_namespace(clock, uid='original-uid', gone_after=None, wait_error=None, get_error=None):
+    """A kubectl call() whose namespace deletion is accepted but takes long:
+    each wait slice spends its --timeout and then fails like kubectl or a
+    subprocess timeout, while the namespace still reads with its UID."""
+    calls = []
+
+    def call(args, value=None):
+        calls.append(args)
+        if args[0] == 'delete':
+            return ''
+        if args[0] == 'wait':
+            seconds = int(args[-1].removeprefix('--timeout=').removesuffix('s'))
+            if gone_after is not None and clock.now + seconds >= gone_after:
+                clock.now = gone_after
+                return ''
+            clock.now += seconds
+            raise wait_error or subprocess.TimeoutExpired(['kubectl', 'wait'], seconds + 10)
+        if args[0] == 'get':
+            if get_error:
+                raise get_error
+            return uid + '\n'
+        raise AssertionError('Unexpected cleanup command: %r' % args)
+    return call, calls
 
 
 class NetworkConformanceTests(unittest.TestCase):
@@ -14,6 +58,87 @@ class NetworkConformanceTests(unittest.TestCase):
         call.assert_called_once_with(
             ['delete', '--raw', '/api/v1/namespaces/owned-probe', '-f', '-'],
             {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': 'original-uid'}})
+
+    def test_a_slow_namespace_deletion_warns_and_reports_without_failing(self):
+        """#1364: a deletion that outlasts the bound is still in progress, not a failure."""
+        clock = FakeClock()
+        call, calls = slow_namespace(clock)
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory, 'summary.md')
+            stderr = io.StringIO()
+            with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'GITHUB_STEP_SUMMARY': str(summary)}), \
+                    contextlib.redirect_stderr(stderr):
+                self.assertFalse(cleanup_namespace(call, 'owned-probe', 'original-uid', clock=clock, sleep=clock.sleep))
+            self.assertIn('::warning title=Slow namespace cleanup::Namespace owned-probe is still terminating',
+                          stderr.getvalue())
+            self.assertIn('Leftover namespace `owned-probe`', summary.read_text())
+        waits = [c for c in calls if c[0] == 'wait']
+        # Bounded near CLEANUP_SECONDS in slices every caller's subprocess timeout outlasts.
+        self.assertGreater(len(waits), 1)
+        self.assertTrue(all(int(c[-1][10:-1]) <= network_probe.CLEANUP_SLICE_SECONDS for c in waits))
+        self.assertGreaterEqual(clock.now, network_probe.CLEANUP_SECONDS - network_probe.CLEANUP_SLICE_SECONDS)
+        self.assertLessEqual(clock.now, network_probe.CLEANUP_SECONDS)
+        # Each failed slice is classified by reading the namespace's current UID.
+        self.assertEqual(calls[2], ['get', 'namespace', 'owned-probe', '--ignore-not-found',
+                                    '-o', 'jsonpath={.metadata.uid}'])
+
+    def test_a_deletion_that_finishes_within_the_bound_or_is_replaced_is_done(self):
+        for name, kwargs in (('slow but within 180s', {'gone_after': 95}),
+                             ('replacement namespace', {'uid': 'replacement-uid'}),
+                             ('gone between wait and read', {'uid': ''})):
+            with self.subTest(name):
+                clock = FakeClock()
+                call, _ = slow_namespace(clock, **kwargs)
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertTrue(cleanup_namespace(call, 'owned-probe', 'original-uid', clock=clock,
+                                                      sleep=clock.sleep))
+                self.assertEqual(stderr.getvalue(), '')
+
+    def test_cleanup_errors_other_than_slowness_still_fail(self):
+        forbidden = ValueError('Mailbox fixture command failed: get namespace; stderr=Error from server (Forbidden)')
+        cases = (
+            ('forbidden delete', Mock(side_effect=forbidden)),
+            ('different namespace UID', Mock(side_effect=ValueError('Precondition failed: UID in precondition'))),
+            ('forbidden wait and read', slow_namespace(FakeClock(), wait_error=forbidden, get_error=forbidden)[0]),
+            ('wait fails early while the namespace remains',
+             Mock(side_effect=['', ValueError('Mailbox fixture command failed: wait; stderr=watch is forbidden'),
+                               'original-uid'])),
+        )
+        for name, call in cases:
+            with self.subTest(name), self.assertRaises(ValueError):
+                cleanup_namespace(call, 'owned-probe', 'original-uid', sleep=lambda s: None)
+
+    def test_a_passed_verification_exits_zero_despite_slow_cleanup_and_nonzero_on_forbidden(self):
+        """The job's exit status, through a verifier's try/finally cleanup."""
+        script = '''
+import json, subprocess, sys
+sys.path.insert(0, sys.argv[2])
+import network_probe
+from test_install_network import FakeClock, slow_namespace
+clock = FakeClock()
+if sys.argv[1] == 'slow':
+    call, _ = slow_namespace(clock)
+else:
+    call, _ = slow_namespace(clock, wait_error=ValueError('Forbidden'), get_error=ValueError('Error from server (Forbidden)'))
+try:
+    report = {'verified': True}
+finally:
+    network_probe.cleanup_namespace(call, 'ai-sdlc-mailboxcheck-x', 'original-uid', clock=clock, sleep=clock.sleep)
+print(json.dumps(report))
+'''
+        tools = str(Path(__file__).resolve().parent)
+        environment = {key: value for key, value in os.environ.items() if key != 'GITHUB_STEP_SUMMARY'}
+        slow = subprocess.run([sys.executable, '-c', script, 'slow', tools], capture_output=True, text=True,
+                              timeout=60, env=environment)
+        self.assertEqual(slow.returncode, 0, slow.stderr)
+        self.assertEqual(json.loads(slow.stdout), {'verified': True})
+        self.assertIn('ai-sdlc-mailboxcheck-x is still terminating', slow.stderr)
+        forbidden = subprocess.run([sys.executable, '-c', script, 'forbidden', tools], capture_output=True, text=True,
+                                   timeout=60, env=environment)
+        self.assertNotEqual(forbidden.returncode, 0)
+        self.assertIn('Forbidden', forbidden.stderr)
+        self.assertEqual(forbidden.stdout, '')
 
     def test_transport_or_exec_failure_is_never_a_successful_denial(self):
         for code, output in [(1, ''), (3, ''), (0, ''), (2, 'probe:allowed'), (0, 'probe:denied')]:
