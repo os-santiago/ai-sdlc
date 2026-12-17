@@ -23,6 +23,20 @@ import time
 from types import SimpleNamespace
 import urllib.request
 
+# The supported installer host is Linux amd64 (docs/quickstart.md#prerequisites).
+# This check precedes every installer import that relies on a Unix-only API
+# (fcntl locks, inotify), so an unsupported native host — Windows with Git Bash
+# included — gets the documented platform diagnostic and remedy instead of a
+# ModuleNotFoundError traceback (#1368). install_quickstart.prerequisites
+# reports the same platform-unsupported reason on the guided path.
+if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'amd64'):
+    print('[fail] platform: %s %s (platform-unsupported)' % (platform.system(), platform.machine()),
+          file=sys.stderr)
+    print('       remedy: use a Linux amd64 host; other platforms are not yet validated', file=sys.stderr)
+    print('       setup: https://github.com/os-santiago/ai-sdlc/blob/main/docs/quickstart.md#prerequisites',
+          file=sys.stderr)
+    sys.exit(1)
+
 import github_client
 import network_probe
 import install_config

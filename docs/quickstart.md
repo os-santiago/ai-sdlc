@@ -40,6 +40,15 @@ The `maintenance` profile needs only the first five rows: it installs the
 runtime from the committed image lock with no repository access, which is a
 quick way to check the host.
 
+**Windows and other hosts.** Native Windows is not a supported installer
+host: run under Git Bash or a Windows Python, the installer reports
+`platform-unsupported` with a link back here before it imports or changes
+anything. From Windows the clean entry paths are a WSL2 distribution or a
+Linux amd64 host. WSL2 is **not yet validated**: the Linux prerequisites
+above apply inside the distribution, including a working Podman or Docker
+installation. The validated fallback is a Linux amd64 host or VM; the
+[installation guide](installation.md) has the same steps.
+
 ## One-line bootstrap
 
 Pick the full commit SHA to install (a release tag's commit from the release
