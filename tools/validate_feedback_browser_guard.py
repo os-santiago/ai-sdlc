@@ -137,8 +137,10 @@ def verify(kubectl, cluster_uid, image, runner=None):
             finally:
                 if uid is not None:
                     scope(cleanup=True)
-                    cleanup_namespace(lambda args, value=None: call(args, value, cleanup=True), namespace, uid)
-                    result['cleanup'].append({'kind': kind, 'originalNamespaceRemoved': True})
+                    # The wait bound leaves room inside the shared cleanup budget (#1364).
+                    removed = cleanup_namespace(lambda args, value=None: call(args, value, cleanup=True), namespace, uid,
+                                                timeout=max(1, int(cleanup_remaining) - 10))
+                    result['cleanup'].append({'kind': kind, 'originalNamespaceRemoved': removed})
         result['status'] = 'passed'
     except BaseException as error:
         result.update(status='failed', errorType=type(error).__name__)

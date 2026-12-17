@@ -61,9 +61,8 @@ def verify(kubectl, worker, mailbox, candidate_binary, verifier_binary, source_s
         try:
             fixture_runtime_class.revoke(command, sandbox_grant)
         finally:
-            if uid:
-                cleanup_namespace(lambda *args, **kwargs: command(*args, **dict(kwargs, timeout=65)), namespace, uid)
-    return dict(result, verifierNamespaceRemoved=True, verifierResourcesConfirmedRemoved=scenario != "lost-config-reply", separateServiceAccounts=True)
+            removed = cleanup_namespace(lambda *args, **kwargs: command(*args, **dict(kwargs, timeout=65)), namespace, uid) if uid else False
+    return dict(result, verifierNamespaceRemoved=removed, verifierResourcesConfirmedRemoved=scenario != "lost-config-reply", separateServiceAccounts=True)
 
 
 def main():

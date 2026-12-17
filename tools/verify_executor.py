@@ -308,9 +308,8 @@ def verify(kubectl, provider, render_image, mailbox_image, worker_image, bundle,
                               originalSourceFilesPreserved=False, createdFixtureFile=None)
                 report.update(benchmark_report)
     finally:
-        if namespace_uid:
-            network_probe.cleanup_namespace(command, namespace, namespace_uid)
-    report.update(temporaryResourcesRemoved=True, durationSeconds=round(time.monotonic() - started, 3))
+        removed = network_probe.cleanup_namespace(command, namespace, namespace_uid) if namespace_uid else False
+    report.update(temporaryResourcesRemoved=removed, durationSeconds=round(time.monotonic() - started, 3))
     return report
 
 

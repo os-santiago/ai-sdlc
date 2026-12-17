@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import io
 import json
 import os
@@ -25,7 +26,12 @@ class FakeClock:
         self.now += seconds
 
 
-def slow_namespace(clock, uid='original-uid', gone_after=None, wait_error=None, get_error=None):
+# Callers' kubectl wrappers return text (text=True) or bytes (#1364 audit).
+OUTPUTS = (('str', lambda value: value), ('bytes', lambda value: value.encode()))
+
+
+def slow_namespace(clock, uid='original-uid', gone_after=None, wait_error=None, get_error=None,
+                   encode=lambda value: value, wait_spends=True, get_seconds=0):
     """A kubectl call() whose namespace deletion is accepted but takes long:
     each wait slice spends its --timeout and then fails like kubectl or a
     subprocess timeout, while the namespace still reads with its UID."""
@@ -34,20 +40,70 @@ def slow_namespace(clock, uid='original-uid', gone_after=None, wait_error=None, 
     def call(args, value=None):
         calls.append(args)
         if args[0] == 'delete':
-            return ''
+            return encode('')
         if args[0] == 'wait':
             seconds = int(args[-1].removeprefix('--timeout=').removesuffix('s'))
             if gone_after is not None and clock.now + seconds >= gone_after:
                 clock.now = gone_after
-                return ''
-            clock.now += seconds
+                return encode('')
+            if wait_spends:
+                clock.now += seconds
             raise wait_error or subprocess.TimeoutExpired(['kubectl', 'wait'], seconds + 10)
         if args[0] == 'get':
+            clock.now += get_seconds
             if get_error:
                 raise get_error
-            return uid + '\n'
+            return encode(uid + '\n')
         raise AssertionError('Unexpected cleanup command: %r' % args)
     return call, calls
+
+
+class PolicyCluster:
+    """A kubectl runner for network_probe.verify() that enforces the probe's
+    policies, so verification passes, then deletes the namespace slowly."""
+    SERVERS = {'server-a': '10.0.0.1', 'server-b': '10.0.0.2'}
+
+    def __init__(self, clock, wait_stderr='error: timed out waiting for the condition on namespaces/x'):
+        self.clock, self.wait_stderr = clock, wait_stderr
+        self.egress, self.ingress_deny, self.uid, self.deleted_at = None, False, None, None
+
+    def __call__(self, command, **kwargs):
+        args = [str(c) for c in command[1:]]
+        ok = lambda out='': SimpleNamespace(returncode=0, stdout=out, stderr='')
+        if args[:1] == ['create']:
+            self.uid = 'probe-uid'
+            return ok(json.dumps({'metadata': {'uid': self.uid}}))
+        if 'apply' in args:
+            value = json.loads(kwargs['input'])
+            if value['kind'] == 'NetworkPolicy':
+                if value['metadata']['name'] == 'client-egress':
+                    self.egress = value['spec']['egress']
+                else:
+                    self.ingress_deny = True
+            return ok()
+        if 'delete' in args and 'networkpolicy' in args:
+            self.ingress_deny = False
+            return ok()
+        if args[:2] == ['delete', '--raw']:
+            self.deleted_at = self.clock()
+            return ok()
+        if 'exec' in args:
+            target = args[-1]
+            name = next(n for n, ip in self.SERVERS.items() if ip == target)
+            allowed = (self.egress is None or self.egress == [{}]
+                       or (self.egress and name == 'server-a')) and not (name == 'server-b' and self.ingress_deny)
+            return SimpleNamespace(returncode=0 if allowed else 3, stdout='probe:allowed' if allowed else 'probe:denied',
+                                   stderr='')
+        if 'wait' in args and '--for=delete' in args:
+            self.clock.now += int(args[-1][len('--timeout='):-1])
+            return SimpleNamespace(returncode=1, stdout='', stderr=self.wait_stderr)
+        if 'wait' in args:
+            return ok()
+        if args[:2] == ['get', 'namespace']:
+            return ok(self.uid)
+        if 'get' in args and 'pod' in args:
+            return ok(self.SERVERS[args[args.index('pod') + 1]])
+        raise AssertionError('Unexpected probe command: %r' % args)
 
 
 class NetworkConformanceTests(unittest.TestCase):
@@ -61,53 +117,83 @@ class NetworkConformanceTests(unittest.TestCase):
 
     def test_a_slow_namespace_deletion_warns_and_reports_without_failing(self):
         """#1364: a deletion that outlasts the bound is still in progress, not a failure."""
+        for output, encode in OUTPUTS:
+            with self.subTest(output=output):
+                clock = FakeClock()
+                call, calls = slow_namespace(clock, encode=encode)
+                with tempfile.TemporaryDirectory() as directory:
+                    summary = Path(directory, 'summary.md')
+                    stderr = io.StringIO()
+                    with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'GITHUB_STEP_SUMMARY': str(summary)}), \
+                            contextlib.redirect_stderr(stderr):
+                        self.assertIs(cleanup_namespace(call, 'owned-probe', 'original-uid', clock=clock,
+                                                        sleep=clock.sleep), False)
+                    self.assertIn('::warning title=Slow namespace cleanup::Namespace owned-probe is still terminating',
+                                  stderr.getvalue())
+                    self.assertIn('Leftover namespace `owned-probe`', summary.read_text())
+                waits = [c for c in calls if c[0] == 'wait']
+                # Bounded by CLEANUP_SECONDS in slices every caller's subprocess timeout outlasts.
+                self.assertGreater(len(waits), 1)
+                self.assertTrue(all(int(c[-1][10:-1]) <= network_probe.CLEANUP_SLICE_SECONDS for c in waits))
+                self.assertGreaterEqual(clock.now, network_probe.CLEANUP_SECONDS - network_probe.CLEANUP_SLICE_SECONDS)
+                self.assertLessEqual(clock.now, network_probe.CLEANUP_SECONDS)
+                # Each failed slice is classified by reading the namespace's current UID.
+                self.assertEqual(calls[2], ['get', 'namespace', 'owned-probe', '--ignore-not-found',
+                                            '-o', 'jsonpath={.metadata.uid}'])
+
+    def test_the_cleanup_bound_is_a_parameter(self):
         clock = FakeClock()
-        call, calls = slow_namespace(clock)
-        with tempfile.TemporaryDirectory() as directory:
-            summary = Path(directory, 'summary.md')
-            stderr = io.StringIO()
-            with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'GITHUB_STEP_SUMMARY': str(summary)}), \
-                    contextlib.redirect_stderr(stderr):
-                self.assertFalse(cleanup_namespace(call, 'owned-probe', 'original-uid', clock=clock, sleep=clock.sleep))
-            self.assertIn('::warning title=Slow namespace cleanup::Namespace owned-probe is still terminating',
-                          stderr.getvalue())
-            self.assertIn('Leftover namespace `owned-probe`', summary.read_text())
-        waits = [c for c in calls if c[0] == 'wait']
-        # Bounded near CLEANUP_SECONDS in slices every caller's subprocess timeout outlasts.
-        self.assertGreater(len(waits), 1)
-        self.assertTrue(all(int(c[-1][10:-1]) <= network_probe.CLEANUP_SLICE_SECONDS for c in waits))
-        self.assertGreaterEqual(clock.now, network_probe.CLEANUP_SECONDS - network_probe.CLEANUP_SLICE_SECONDS)
-        self.assertLessEqual(clock.now, network_probe.CLEANUP_SECONDS)
-        # Each failed slice is classified by reading the namespace's current UID.
-        self.assertEqual(calls[2], ['get', 'namespace', 'owned-probe', '--ignore-not-found',
-                                    '-o', 'jsonpath={.metadata.uid}'])
+        call, _ = slow_namespace(clock)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIs(cleanup_namespace(call, 'owned-probe', 'original-uid', timeout=45, clock=clock,
+                                            sleep=clock.sleep), False)
+        self.assertLessEqual(clock.now, 45)
 
     def test_a_deletion_that_finishes_within_the_bound_or_is_replaced_is_done(self):
-        for name, kwargs in (('slow but within 180s', {'gone_after': 95}),
-                             ('replacement namespace', {'uid': 'replacement-uid'}),
-                             ('gone between wait and read', {'uid': ''})):
-            with self.subTest(name):
-                clock = FakeClock()
-                call, _ = slow_namespace(clock, **kwargs)
-                stderr = io.StringIO()
-                with contextlib.redirect_stderr(stderr):
-                    self.assertTrue(cleanup_namespace(call, 'owned-probe', 'original-uid', clock=clock,
-                                                      sleep=clock.sleep))
-                self.assertEqual(stderr.getvalue(), '')
+        for output, encode in OUTPUTS:
+            for name, kwargs in (('slow but within 180s', {'gone_after': 95}),
+                                 ('replacement namespace', {'uid': 'replacement-uid'}),
+                                 ('gone between wait and read', {'uid': ''})):
+                with self.subTest(name, output=output):
+                    clock = FakeClock()
+                    call, _ = slow_namespace(clock, encode=encode, **kwargs)
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        self.assertIs(cleanup_namespace(call, 'owned-probe', 'original-uid', clock=clock,
+                                                        sleep=clock.sleep), True)
+                    self.assertEqual(stderr.getvalue(), '')
 
     def test_cleanup_errors_other_than_slowness_still_fail(self):
         forbidden = ValueError('Mailbox fixture command failed: get namespace; stderr=Error from server (Forbidden)')
-        cases = (
-            ('forbidden delete', Mock(side_effect=forbidden)),
-            ('different namespace UID', Mock(side_effect=ValueError('Precondition failed: UID in precondition'))),
-            ('forbidden wait and read', slow_namespace(FakeClock(), wait_error=forbidden, get_error=forbidden)[0]),
-            ('wait fails early while the namespace remains',
-             Mock(side_effect=['', ValueError('Mailbox fixture command failed: wait; stderr=watch is forbidden'),
-                               'original-uid'])),
-        )
-        for name, call in cases:
+        for output, encode in OUTPUTS:
+            def scripted(**kwargs):
+                clock = FakeClock()
+                return slow_namespace(clock, encode=encode, **kwargs)[0], clock
+            cases = (
+                ('forbidden delete', Mock(side_effect=forbidden), FakeClock()),
+                ('different namespace UID', Mock(side_effect=ValueError('Precondition failed: UID in precondition')),
+                 FakeClock()),
+                ('forbidden wait and read', *scripted(wait_error=forbidden, get_error=forbidden)),
+                ('wait fails early while the namespace remains',
+                 *scripted(wait_error=ValueError('watch is forbidden'), wait_spends=False)),
+                ('kubectl exits early with check=True',
+                 *scripted(wait_error=subprocess.CalledProcessError(1, ['kubectl']), wait_spends=False)),
+                # The slice is measured before the read: a slow read after a
+                # fast-failing wait is not slowness of the deletion.
+                ('wait fails early, then a slow read',
+                 *scripted(wait_error=ValueError('watch is forbidden'), wait_spends=False, get_seconds=30)),
+            )
+            for name, call, clock in cases:
+                expected = subprocess.CalledProcessError if 'check=True' in name else ValueError
+                with self.subTest(name, output=output), self.assertRaises(expected):
+                    cleanup_namespace(call, 'owned-probe', 'original-uid', clock=clock, sleep=clock.sleep)
+
+    def test_an_invalid_namespace_name_is_refused_before_any_call(self):
+        call = Mock()
+        for name in ('Owned', 'a/b', 'x' * 64, '-x', 'x\n::error::y'):
             with self.subTest(name), self.assertRaises(ValueError):
-                cleanup_namespace(call, 'owned-probe', 'original-uid', sleep=lambda s: None)
+                cleanup_namespace(call, name, 'original-uid')
+        call.assert_not_called()
 
     def test_a_passed_verification_exits_zero_despite_slow_cleanup_and_nonzero_on_forbidden(self):
         """The job's exit status, through a verifier's try/finally cleanup."""
@@ -117,28 +203,66 @@ sys.path.insert(0, sys.argv[2])
 import network_probe
 from test_install_network import FakeClock, slow_namespace
 clock = FakeClock()
+encode = (lambda value: value.encode()) if sys.argv[3] == 'bytes' else (lambda value: value)
 if sys.argv[1] == 'slow':
-    call, _ = slow_namespace(clock)
+    call, _ = slow_namespace(clock, encode=encode)
 else:
-    call, _ = slow_namespace(clock, wait_error=ValueError('Forbidden'), get_error=ValueError('Error from server (Forbidden)'))
+    call, _ = slow_namespace(clock, wait_error=ValueError('Forbidden'), get_error=ValueError('Error from server (Forbidden)'),
+                             encode=encode)
+removed = False
 try:
     report = {'verified': True}
 finally:
-    network_probe.cleanup_namespace(call, 'ai-sdlc-mailboxcheck-x', 'original-uid', clock=clock, sleep=clock.sleep)
+    removed = network_probe.cleanup_namespace(call, 'ai-sdlc-mailboxcheck-x', 'original-uid', clock=clock, sleep=clock.sleep)
+report['temporaryResourcesRemoved'] = removed
 print(json.dumps(report))
 '''
         tools = str(Path(__file__).resolve().parent)
         environment = {key: value for key, value in os.environ.items() if key != 'GITHUB_STEP_SUMMARY'}
-        slow = subprocess.run([sys.executable, '-c', script, 'slow', tools], capture_output=True, text=True,
-                              timeout=60, env=environment)
-        self.assertEqual(slow.returncode, 0, slow.stderr)
-        self.assertEqual(json.loads(slow.stdout), {'verified': True})
-        self.assertIn('ai-sdlc-mailboxcheck-x is still terminating', slow.stderr)
-        forbidden = subprocess.run([sys.executable, '-c', script, 'forbidden', tools], capture_output=True, text=True,
-                                   timeout=60, env=environment)
-        self.assertNotEqual(forbidden.returncode, 0)
-        self.assertIn('Forbidden', forbidden.stderr)
-        self.assertEqual(forbidden.stdout, '')
+        for output in ('str', 'bytes'):
+            with self.subTest(output=output):
+                slow = subprocess.run([sys.executable, '-c', script, 'slow', tools, output], capture_output=True,
+                                      text=True, timeout=60, env=environment)
+                self.assertEqual(slow.returncode, 0, slow.stderr)
+                self.assertEqual(json.loads(slow.stdout), {'verified': True, 'temporaryResourcesRemoved': False})
+                self.assertIn('ai-sdlc-mailboxcheck-x is still terminating', slow.stderr)
+                forbidden = subprocess.run([sys.executable, '-c', script, 'forbidden', tools, output],
+                                           capture_output=True, text=True, timeout=60, env=environment)
+                self.assertNotEqual(forbidden.returncode, 0)
+                self.assertIn('Forbidden', forbidden.stderr)
+                self.assertEqual(forbidden.stdout, '')
+
+    def test_a_pending_namespace_reaches_the_probe_report_within_its_bound(self):
+        """The network probe passes, reports the namespace as not removed, and
+        its own retries of a transient wait error stay within the bound."""
+        for wait_stderr in ('error: timed out waiting for the condition on namespaces/x',
+                            'Unable to connect to the server: unexpected EOF'):
+            with self.subTest(wait_stderr=wait_stderr):
+                clock = FakeClock()
+                cluster = PolicyCluster(clock, wait_stderr)
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    report = verify(['kubectl'], 'pinned-image', runner=cluster, sleep=clock.sleep, clock=clock)
+                self.assertEqual(report, {'egressDeny': True, 'selectiveEgress': True, 'ingressDeny': True,
+                                          'positiveControls': True, 'temporaryResourcesRemoved': False})
+                self.assertIn('still terminating', stderr.getvalue())
+                self.assertLessEqual(clock.now - cluster.deleted_at,
+                                     network_probe.CLEANUP_SECONDS + network_probe.CLEANUP_SLICE_SECONDS)
+
+    def test_a_pending_namespace_reaches_fixture_reports(self):
+        import verify_konflux_runtime
+        clock = FakeClock()
+        slow, _ = slow_namespace(clock)
+
+        def call(args, value=None, check=True, limit=90):
+            return '' if args[0] == 'logs' else slow(args, value)
+        report, saved = {}, []
+        bounded = functools.partial(network_probe.cleanup_namespace, clock=clock, sleep=clock.sleep)
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()), \
+                patch.object(network_probe, 'cleanup_namespace', bounded):
+            verify_konflux_runtime.cleanup_runtime_namespace(call, 'ai-sdlc-runtime-x', 'original-uid', Path(directory),
+                                                             report, lambda: saved.append(dict(report)))
+        self.assertIs(report['cleanupComplete'], False)
+        self.assertIs(saved[-1]['cleanupComplete'], False)
 
     def test_transport_or_exec_failure_is_never_a_successful_denial(self):
         for code, output in [(1, ''), (3, ''), (0, ''), (2, 'probe:allowed'), (0, 'probe:denied')]:

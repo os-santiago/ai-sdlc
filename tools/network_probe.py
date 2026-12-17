@@ -1,6 +1,7 @@
 """Disposable network conformance probe; never touches runtime workflow state."""
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -48,15 +49,27 @@ def connection_result(result):
 # Namespace teardown in a busy cluster runs finalizers and pod termination
 # first and can outlast a minute (#1364). The wait is bounded in slices short
 # enough for every caller's subprocess timeout; past the total bound a
-# namespace that is still terminating is reported, not failed.
+# namespace that is still terminating is reported, not failed. A caller with
+# its own outer budget passes a smaller timeout that fits inside it.
 CLEANUP_SECONDS = 180
 CLEANUP_SLICE_SECONDS = 20
 CLEANUP_PAUSE_SECONDS = 2
+# RFC 1123 label, the Kubernetes namespace name format.
+NAMESPACE_NAME = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?')
+
+
+def output_text(output):
+    """A call's stdout as text: callers run kubectl with or without text=True."""
+    if isinstance(output, (bytes, bytearray)):
+        return bytes(output).decode('utf-8', 'replace')
+    return output or ''
 
 
 def report_leftover(namespace, waited):
     """Warn about a namespace whose accepted deletion is still in progress,
     in the log and, under GitHub Actions, in the job summary."""
+    if not NAMESPACE_NAME.fullmatch(namespace):
+        raise ValueError('Refusing to report an invalid namespace name')
     message = ('Namespace %s is still terminating after %ds; its deletion was accepted and '
                'continues in the background' % (namespace, waited))
     prefix = '::warning title=Slow namespace cleanup::' if os.environ.get('GITHUB_ACTIONS') == 'true' else 'warning: '
@@ -71,12 +84,16 @@ def report_leftover(namespace, waited):
 
 
 def cleanup_namespace(call, namespace, uid, timeout=CLEANUP_SECONDS, clock=time.monotonic, sleep=time.sleep):
-    """Delete the namespace with this UID and wait up to timeout seconds.
+    """Delete the namespace with this UID and wait up to timeout seconds
+    after the delete is accepted.
 
     Returns True once it is gone, False when it is still terminating at the
-    bound (warned and reported, never an error). A failed delete, such as
-    forbidden or a different UID, and a namespace that cannot be read
-    afterwards still raise."""
+    bound (warned and reported, never an error). Report the result, never
+    a hard-coded removal. A failed delete, such as forbidden or a different
+    UID, a namespace that cannot be read afterwards, and a wait that fails
+    before spending its slice while the namespace remains still raise."""
+    if not NAMESPACE_NAME.fullmatch(namespace):
+        raise ValueError('Refusing cleanup of an invalid namespace name')
     # The API evaluates the UID with the deletion atomically. A replacement
     # namespace must survive even if it appears between our reads and DELETE.
     call(['delete', '--raw', '/api/v1/namespaces/' + namespace, '-f', '-'],
@@ -88,16 +105,19 @@ def cleanup_namespace(call, namespace, uid, timeout=CLEANUP_SECONDS, clock=time.
         try:
             call(['wait', '--for=delete', 'namespace/' + namespace, '--timeout=%ds' % seconds])
             return True
-        except (ValueError, subprocess.TimeoutExpired):
+        except (ValueError, subprocess.SubprocessError) as error:
+            # Measured before the read below, which may itself be slow.
+            spent = clock() - began
             # Reading the namespace fails loudly on errors such as forbidden.
-            current = call(['get', 'namespace', namespace, '--ignore-not-found',
-                            '-o', 'jsonpath={.metadata.uid}']).strip()
+            current = output_text(call(['get', 'namespace', namespace, '--ignore-not-found',
+                                        '-o', 'jsonpath={.metadata.uid}'])).strip()
             if current != uid:
                 # Gone, or a replacement that the UID precondition protected.
                 return True
-            # Still ours: slowness only if the wait spent its slice. A wait
-            # that failed early (a forbidden watch, for example) is an error.
-            if clock() - began < seconds - 1:
+            # Still ours: slowness only if the wait spent its slice or its
+            # process timed out. A wait that failed early (a forbidden
+            # watch, for example) is an error.
+            if not isinstance(error, subprocess.TimeoutExpired) and spent < seconds - 1:
                 raise
         waited = clock() - start
         if waited + CLEANUP_PAUSE_SECONDS >= timeout:
@@ -158,9 +178,10 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
     prepared = namespace is not None
     namespace = namespace or 'ai-sdlc-netcheck-' + secrets.token_hex(6)
     uid = None
+    removed = False
 
-    def retried(command, retryable, gone_is_done=False, **options):
-        limit = clock() + RETRY_SECONDS
+    def retried(command, retryable, gone_is_done=False, until=None, **options):
+        limit = clock() + RETRY_SECONDS if until is None else min(clock() + RETRY_SECONDS, until)
         for attempt, backoff in enumerate(BACKOFF_SECONDS + (None,)):
             result = runner(command, **options)
             # A delete whose response was lost may have succeeded: NotFound
@@ -174,11 +195,12 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
             sleep(backoff)
         return result
 
-    def call(args, value=None):
+    def call(args, value=None, until=None):
         verb = next((a for a in args if not a.startswith('-') and a != namespace), '')
         retryable = (transient if verb in IDEMPOTENT
                      else unsent if verb == 'create' else (lambda result: False))
-        result = retried([str(v) for v in kubectl] + args, retryable, gone_is_done=verb == 'delete', text=True,
+        result = retried([str(v) for v in kubectl] + args, retryable, gone_is_done=verb == 'delete', until=until,
+                         text=True,
                          input=json.dumps(value) if value is not None else None,
                          capture_output=True, timeout=max(100, ready_seconds + 10))
         if result.returncode:
@@ -262,7 +284,12 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
     finally:
         if prepared:
             remove_own()
+            removed = True
         elif uid:
-            cleanup_namespace(call, namespace, uid, clock=clock, sleep=sleep)
+            # Retries inside cleanup stop at its bound: no retry starts after
+            # it, so the total stays within the bound plus one slice.
+            until = clock() + CLEANUP_SECONDS
+            removed = cleanup_namespace(lambda args, value=None: call(args, value, until=until),
+                                        namespace, uid, clock=clock, sleep=sleep)
     return {'egressDeny': True, 'selectiveEgress': True, 'ingressDeny': True,
-            'positiveControls': True, 'temporaryResourcesRemoved': True}
+            'positiveControls': True, 'temporaryResourcesRemoved': removed}

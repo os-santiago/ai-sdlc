@@ -23,7 +23,8 @@ from verify_workspace_bundle import source_bundle, wire
 
 
 @contextmanager
-def controller(kubectl, base, name, execute):
+def controller(kubectl, base, name, execute, removed=None):
+    """removed, when given, receives whether the namespace was removed."""
     namespace = 'ai-sdlc-' + name
     uid = None
     nonce = secrets.token_hex(16)
@@ -79,8 +80,9 @@ def controller(kubectl, base, name, execute):
         try:
             fixture_runtime_class.revoke(raw_command, sandbox_grant)
         finally:
-            if uid:
-                cleanup_namespace(raw_command, namespace, uid)
+            outcome = cleanup_namespace(raw_command, namespace, uid) if uid else False
+            if removed is not None:
+                removed[name] = outcome
 
 
 def verify(kubectl, worker, mailbox, binary, verifier_image, repository, source_sha, candidate_directory):
@@ -93,9 +95,10 @@ def verify(kubectl, worker, mailbox, binary, verifier_image, repository, source_
             raise ValueError('Bounded predecessor candidate required')
         changes[name] = raw.decode('utf-8')
     base = TransportFixture(kubectl, binary, False).config
+    removed = {}
     with ExitStack() as stack:
-        verifier = stack.enter_context(controller(kubectl, base, 'verifiers', False))
-        reviewer = stack.enter_context(controller(kubectl, base, 'reviewers', True))
+        verifier = stack.enter_context(controller(kubectl, base, 'verifiers', False, removed))
+        reviewer = stack.enter_context(controller(kubectl, base, 'reviewers', True, removed))
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='ai-sdlc-repair-source-')))
         source = directory / 'source.json'
         fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -107,7 +110,8 @@ def verify(kubectl, worker, mailbox, binary, verifier_image, repository, source_
     root = Path(__file__).resolve().parents[1]
     def git(*args):
         return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True).stdout
-    return dict(result, verifierNamespaceRemoved=True, reviewerNamespaceRemoved=True,
+    return dict(result, verifierNamespaceRemoved=removed.get('verifiers', False),
+                reviewerNamespaceRemoved=removed.get('reviewers', False),
                 separatedControllerIdentities=True, binarySHA256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                 sourceRevision=source_sha, runtimeRevision=git('rev-parse', 'HEAD').decode().strip(),
                 runtimeDirty=bool(git('status', '--porcelain')), runtimeDiffSHA256=hashlib.sha256(git('diff', 'HEAD')).hexdigest(),

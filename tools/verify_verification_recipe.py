@@ -82,9 +82,8 @@ def verify(kubectl, binary, repository, revision, candidate, image, project="os-
                 raise ValueError('Real verification transport fixture failed: ' + result.stdout.decode(errors='replace')[-2000:])
             report = json.loads((root / 'report.json').read_bytes())
     finally:
-        if uid:
-            cleanup_namespace(command, namespace, uid)
-    return dict(report, ownedNamespaceRemoved=True, restrictedServiceAccount=True)
+        removed = cleanup_namespace(command, namespace, uid) if uid else False
+    return dict(report, ownedNamespaceRemoved=removed, restrictedServiceAccount=True)
 
 
 def main():

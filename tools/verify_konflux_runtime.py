@@ -87,8 +87,9 @@ def cleanup_runtime_namespace(call, namespace, uid, output, report, save):
             (output/'application.log').write_text(logs[-32768:])
         except (ValueError, OSError, subprocess.SubprocessError):
             report['logCollectionFailed'] = True
-        network_probe.cleanup_namespace(call, namespace, uid)
-        report['cleanupComplete'] = True; save_during_cleanup()
+        # The wait bound fits the 90 s cleanup deadline after log collection (#1364).
+        report['cleanupComplete'] = network_probe.cleanup_namespace(call, namespace, uid, timeout=60)
+        save_during_cleanup()
     except BaseException as exc:
         report['cleanupFailure'] = str(exc)[:1500]; save_during_cleanup(); raise
     if report.get('reportWriteFailure'):

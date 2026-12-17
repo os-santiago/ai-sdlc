@@ -197,8 +197,9 @@ def main():
                 nonlocal uid
                 if uid is None and attempted:
                     uid=fixture_cleanup.recover_namespace_uid(call,namespace,'ai-sdlc.pull-fixture',nonce)
-                if uid:network_probe.cleanup_namespace(call,namespace,uid)
-                report['temporaryNamespaceRemoved']=True;report['cleanupComplete']=True
+                # The wait bound fits the 120 s cleanup deadline (#1364).
+                removed=network_probe.cleanup_namespace(call,namespace,uid,timeout=90) if uid else True
+                report['temporaryNamespaceRemoved']=removed;report['cleanupComplete']=removed
             fixture_cleanup.finish_fixture(report,save,cleanup)
     print(json.dumps(report,indent=2))
     return 0

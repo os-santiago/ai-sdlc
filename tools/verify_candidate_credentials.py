@@ -74,9 +74,8 @@ def verify(kubectl, image):
                   'modelCalls': 0, 'initialIdentityVerified': True, 'refreshedIdentityVerified': True,
                   'newPodUID': True, 'newModelHome': True, 'autonomousE2E': False}
     finally:
-        if namespace_uid:
-            network_probe.cleanup_namespace(command, namespace, namespace_uid)
-    report['ownedNamespaceRemoved'] = True
+        removed = network_probe.cleanup_namespace(command, namespace, namespace_uid) if namespace_uid else False
+    report['ownedNamespaceRemoved'] = removed
     return report
 
 

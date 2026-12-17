@@ -107,6 +107,7 @@ def main(argv=None):
         # Cleanup receives its own budget and recovers only the original nonce.
         deadline = time.monotonic()+120
         def cleanup(checkpoint):
+            complete = True
             fence()
             for kind in ('Namespace', 'PersistentVolume'):
                 for obj in desired:
@@ -123,12 +124,13 @@ def main(argv=None):
                     uid = cleanup_uid(actual, entry)
                     fence()
                     if kind == 'Namespace':
-                        cleanup_namespace(call, namespace, uid)
+                        # Bounded to leave the volume's cleanup room in the 120 s budget (#1364).
+                        complete = cleanup_namespace(call, namespace, uid, timeout=60) and complete
                     else:
                         call(['delete', '--raw', '/api/v1/persistentvolumes/'+pv_name, '-f', '-'],
                              {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': uid}})
                         call(['wait', '--for=delete', 'pv/'+pv_name, '--timeout=30s'])
-            report['cleanupComplete'] = True
+            report['cleanupComplete'] = complete
         finish_fixture(report, save, cleanup)
     print(json.dumps(report))
     return 0
