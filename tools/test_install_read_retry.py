@@ -210,4 +210,11 @@ class ClusterUnsentRetryTests(unittest.TestCase):
         self.assertEqual((sub.call_count, sleeps), (3, [2, 5]))
         other = cluster.bound({'kubeconfig': '/i', 'context': 'i'})
         self.assertEqual(other.run, other.bounded_run)
-        self.assertEqual(other.deadlines, [])
+        # The copy shares the deadlines of the waits in progress: an unsent
+        # change it makes is bounded by the same 108.
+        self.assertIs(other.deadlines, cluster.deadlines)
+        now[0], sleeps[:] = 104, []
+        with mock.patch.object(install.subprocess, 'run', side_effect=[result(1, err=DNS)] * 6) as sub, \
+                redirect_stderr(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+            other.create({'kind': 'Pod'})
+        self.assertEqual((sub.call_count, sleeps), (2, [2]))
