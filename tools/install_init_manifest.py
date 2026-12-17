@@ -328,6 +328,22 @@ def _out_of_scope_modules(root, files, allow):
     return out[:MAX_OUT_OF_SCOPE]
 
 
+def _fit_out_of_scope(manifest, outside):
+    """Keep the longest leading part of the sorted out-of-scope modules that
+    fits the manifest within its byte bound (project_install.MAX_BYTES, as
+    validate_manifest measures it), and drop the field when none fits.
+    Returns the modules kept."""
+    publication = manifest['publication']
+    kept = list(outside)
+    while kept:
+        publication['outOfScopeModules'] = kept
+        if len(json.dumps(manifest, separators=(',', ':')).encode()) <= project_install.MAX_BYTES:
+            return kept
+        kept = kept[:-1]
+    publication.pop('outOfScopeModules', None)
+    return kept
+
+
 def _strip_block_comments(text):
     """text without its closed /* ... */ comments (an unclosed /* is kept),
     by searching for the delimiters: linear on any input."""
@@ -1979,17 +1995,28 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
     outside = _out_of_scope_modules(root, _walk(root), publication['allow'])
     if outside:
         publication['outOfScopeModules'] = outside
-        notes.append('publication.outOfScopeModules lists the repository\'s other modules (%s): publication never '
-                     'takes them, and admission refuses an issue that declares only these modules instead of '
-                     'generating a change elsewhere. To deliver to one of them, add its source globs to '
-                     'publication.allow (and its tests to verification) and remove it from this list.'
-                     % ', '.join(_visible(m) for m in outside))
+    outside_note = len(notes)
     contexts = [check] if check else _required_checks(found, ecosystem, notes)[0]
     manifest = {'version': VERSION, 'repository': repository, 'baseBranch': 'main', 'verification': verification,
                 'publication': publication,
                 'merge': dict({'rulesetID': RULESET_PLACEHOLDER,
                                'required': [{'context': c, 'appID': GITHUB_ACTIONS_APP_ID} for c in contexts]},
                               **MERGE_FLOOR)}
+    if outside:
+        kept = _fit_out_of_scope(manifest, outside)
+        if kept:
+            dropped = len(outside) - len(kept)
+            notes.insert(outside_note, 'publication.outOfScopeModules lists the repository\'s other modules (%s): '
+                         'publication never takes them, and admission refuses an issue that declares only these '
+                         'modules instead of generating a change elsewhere. To deliver to one of them, add its source '
+                         'globs to publication.allow (and its tests to verification) and remove it from this list.%s'
+                         % (', '.join(_visible(m) for m in kept),
+                            (' %d more module%s (%s) %s left out to keep the manifest within its 16 KiB bound.'
+                             % (dropped, 's' if dropped > 1 else '', ', '.join(_visible(m) for m in outside[len(kept):]),
+                                'were' if dropped > 1 else 'was')) if dropped else ''))
+        else:
+            notes.insert(outside_note, 'publication.outOfScopeModules is left out: the repository\'s other modules '
+                         'do not fit within the manifest\'s 16 KiB bound.')
     notes.insert(0, 'merge.rulesetID is a placeholder (%d): the first installation creates the merge rule, prints its '
                  'ID and stops; set it and run the same command again.' % RULESET_PLACEHOLDER)
     notes.insert(1, 'merge.required names the check%s %s from the GitHub Actions app (%d): confirm %s the '

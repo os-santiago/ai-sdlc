@@ -395,7 +395,9 @@ without a model call:
   the issue form's module field (never a fenced line, an excluded section such
   as *Out of scope*, or a negated line). Together they must name exactly one
   module. Without any such line, the title's conventional scope
-  (`feat(ui-super-heroes): ...`) must name exactly one. A declaration's list
+  (`feat(ui-super-heroes): ...`) must name exactly one; a line that names
+  no plain module (`Modules: (ui, api)`) is unreadable, not absent, so the
+  title never stands in for it and nothing is judged. A declaration's list
   stops at anything but a plain name (`ui-super-heroes (the UI)` names one
   module); several names, different names in different lines, or prose
   (`Module: the UI home page`) are no single declaration, and nothing is

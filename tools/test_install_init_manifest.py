@@ -1576,6 +1576,26 @@ class OutOfScopeModuleTests(unittest.TestCase):
         self.assertEqual(manifest['publication']['outOfScopeModules'], [at_bound, 'ui-super-heroes'])
         init.validate_manifest(manifest)
 
+    def test_trims_the_list_to_the_manifest_byte_bound(self):
+        # 63 modules of 255 bytes (64 with ui-super-heroes) overflow the
+        # 16 KiB manifest: the sorted list keeps its longest leading part
+        # that fits, and the note names what was left out.
+        modules = ['m%02d%s/%s' % (i, 'x' * 124, 'y' * 127) for i in range(63)]
+        self.assertTrue(all(len(m.encode()) == 255 for m in modules))
+        manifest, notes = self.propose('quarkus-super-heroes', {m + '/pom.xml': pom('m') for m in modules})
+        kept = manifest['publication']['outOfScopeModules']
+        full = sorted(modules + ['ui-super-heroes'])
+        self.assertTrue(0 < len(kept) < len(full))
+        self.assertEqual(kept, full[:len(kept)])
+        self.assertLessEqual(len(json.dumps(manifest, separators=(',', ':')).encode()), init.project_install.MAX_BYTES)
+        init.validate_manifest(manifest)
+        note = next(n for n in notes if n.startswith('publication.outOfScopeModules lists'))
+        self.assertIn('left out to keep the manifest within its 16 KiB bound', note)
+        self.assertIn('ui-super-heroes', note.split('more modules')[1])
+        # The same repository proposes the same list.
+        again, _ = self.propose('quarkus-super-heroes', {m + '/pom.xml': pom('m') for m in modules})
+        self.assertEqual(again['publication']['outOfScopeModules'], kept)
+
 
 class OutputTests(unittest.TestCase):
     def test_writes_manifest_and_review_notes_without_overwriting(self):

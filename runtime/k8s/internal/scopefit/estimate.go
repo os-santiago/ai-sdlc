@@ -290,7 +290,7 @@ func (s Scope) leadingList(text string) (list []string, rest string, incomplete 
 		}
 		if m == "" {
 			beforeSeparator := !stop && i+1 < len(locs) && listSeparator(text[locs[i+1][0]:locs[i+1][1]])
-			incomplete = len(list) > 0 && ValidModuleName(end) && (afterSeparator || beforeSeparator)
+			incomplete = len(list) > 0 && unknownPath(end) && (afterSeparator || beforeSeparator)
 			return list, text[locs[i][0]:], incomplete
 		}
 		addName(&list, m)
@@ -303,6 +303,19 @@ func (s Scope) leadingList(text string) (list []string, rest string, incomplete 
 		}
 	}
 	return list, "", false
+}
+
+// unknownPathName is a clean relative path of plain segments, of any depth.
+var unknownPathName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
+
+// unknownPath reports whether an unknown list token could be a module path
+// a manifest holds (a clean relative path of plain segments, any depth, at
+// most project.MaxOutOfScopeModuleBytes), so that it continues a list
+// ("frontend, packages/web/src/features/search"): wider than
+// ValidModuleName, which bounds the names verification and a repair note
+// use.
+func unknownPath(token string) bool {
+	return len(token) <= project.MaxOutOfScopeModuleBytes && unknownPathName.MatchString(token) && project.CleanPath(token) == nil
 }
 
 // listSeparator reports a token that separates the names of a declaration

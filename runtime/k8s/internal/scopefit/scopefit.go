@@ -121,12 +121,13 @@ func FromManifest(m project.Manifest) (Scope, bool) {
 			addModule(dir)
 		}
 	}
-	// An out-of-scope module the allow list reaches, or one that holds or
+	// An out-of-scope module the allow list reaches, a test path (by
+	// directory, file name or the verification test globs), or one that holds or
 	// is inside a known module (a Tekton module, an npm directory), is no
 	// evidence: publication could take part of it. Only an explicit
 	// declaration names the others; a path in one stays an unknown path.
 	for _, dir := range m.Publication.OutOfScopeModules {
-		if dir == "" || slices.Contains(s.outside, dir) || documentation(dir) || testPath(dir) ||
+		if dir == "" || slices.Contains(s.outside, dir) || documentation(dir) || testPath(dir) || s.tests.MatchesTest(dir) ||
 			s.moduleAllowed(dir) || slices.ContainsFunc(s.modules, func(known string) bool {
 			return known == dir || strings.HasPrefix(known, dir+"/") || strings.HasPrefix(dir, known+"/")
 		}) {
@@ -197,10 +198,14 @@ func documentation(p string) bool {
 // testFileName is a conventional test file name, wherever the file lives
 // (tests beside the code): Go, Python, Ruby, Elixir and C/C++ "_test"
 // files, pytest "test_" files, RSpec "_spec" files, JavaScript/TypeScript
-// ".test"/".spec" files and JVM/.NET "Test", "Tests", "IT" and "TestCase"
-// classes. It is case-sensitive, so "Latest.java" or "contest.py" is code.
+// ".test"/".spec" files and JVM/.NET "Test", "Tests", "TestCase", "IT" and
+// "ITCase" classes. It is case-sensitive, and "IT"/"ITCase" must follow a
+// lowercase letter or digit, so "Latest.java", "contest.py" and "AUDIT.java"
+// are code. Prefix forms ("TestCount", "ITCount") are not matched: names
+// such as "TestDataLoader" or "TestUtils" are often production code, and
+// under a test source root the directory already marks the file a test.
 var testFileName = regexp.MustCompile(`^(?:test_[^/]+\.py|[^/]+_test\.(?:go|py|rb|exs?|c|cc|cpp)|[^/]+_spec\.rb|` +
-	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|[^/]+(?:Test|Tests|IT|TestCase)\.(?:java|kt|kts|scala|groovy|cs))$`)
+	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|(?:[^/]+(?:Test|Tests|TestCase)|[^/]*[a-z0-9](?:IT|ITCase))\.(?:java|kt|kts|scala|groovy|cs))$`)
 
 // testPath reports a path in a test directory or a file named as a test
 // (testFileName): tests accompany a change and never count as a surface of

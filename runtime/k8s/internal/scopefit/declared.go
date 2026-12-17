@@ -50,7 +50,9 @@ type Declaration struct {
 // field; never a fenced line, an excluded section or a negated line)
 // contribute the names of their leading lists, and together they must name
 // exactly one module. Without any body declaration the title's
-// conventional scope ("feat(ui-super-heroes): ...") must name exactly one.
+// conventional scope ("feat(ui-super-heroes): ...") must name exactly one;
+// a body declaration with no plain name ("Modules: (ui, api)") is no
+// declaration, and the title then names none either.
 // A leading list stops at anything but a plain name ("ui-super-heroes (the
 // UI)" names one module); several names, or different names in different
 // body declarations, are no single declaration, nor is an issue body longer
@@ -60,7 +62,11 @@ func DeclaredModule(title, body string) (Declaration, bool) {
 		return Declaration{}, false
 	}
 	var inBody, inTitle []string
+	bodyDeclared := false
 	scanDeclarations(title, body, func(text string, titleScope bool) {
+		if !titleScope {
+			bodyDeclared = true
+		}
 		for _, name := range plainList(text) {
 			if titleScope {
 				addName(&inTitle, name)
@@ -72,7 +78,9 @@ func DeclaredModule(title, body string) (Declaration, bool) {
 	switch {
 	case len(inBody) == 1:
 		return Declaration{Module: inBody[0], TitleScope: slices.DeleteFunc(inTitle, func(n string) bool { return n == inBody[0] })}, true
-	case len(inBody) == 0 && len(inTitle) == 1:
+	// A body declaration that names no plain module ("Modules: (ui, api)")
+	// is unreadable, not absent: the title never stands in for it.
+	case !bodyDeclared && len(inTitle) == 1:
 		return Declaration{Module: inTitle[0], FromTitle: true}, true
 	}
 	return Declaration{}, false

@@ -375,3 +375,64 @@ func TestScopeFitOutOfScopeDeclarationEdges(t *testing.T) {
 		}
 	}
 }
+
+// Second review round of #1391.
+func TestDeclarationReviewRoundTwo(t *testing.T) {
+	// An unreadable body declaration is no declaration: the title scope
+	// never stands in for it.
+	if d, ok := DeclaredModule("fix(ui): show it", "Modules: (ui, api)\n"); ok {
+		t.Fatalf("unreadable body declaration fell back to the title: %#v", d)
+	}
+	if d, ok := DeclaredModule("fix(ui): show it", "Show it.\n"); !ok || d.Module != "ui" || !d.FromTitle {
+		t.Fatalf("title fallback without a body declaration: %#v %v", d, ok)
+	}
+	tree := []string{"ui/pom.xml", "ui/src/App.java", "api/pom.xml", "api/src/App.java"}
+	if d, ok := DeclaredModule("fix(ui): show it", "Modules: (ui, api)\n"); ok && ModuleMismatch(d, tree, []string{"api/src/App.java"}, nil) {
+		t.Fatal("unreadable declaration refused")
+	}
+
+	// An unknown path of any depth continues a list.
+	s, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{"api/src/**"}, MaxChangedFiles: 4,
+		OutOfScopeModules: []string{"frontend"}}})
+	for body, want := range map[string]bool{
+		"Modules: frontend, packages/web/src/features/search": false,
+		"Modules: frontend, packages/web/search":              false,
+		"Module: frontend (the UI)":                           true,
+	} {
+		if e := estimate(s, "Do it", body+"\n"); e.OutOfBounds != want {
+			t.Errorf("%q: OutOfBounds = %v", body, e.OutOfBounds)
+		}
+	}
+	if unknownPath(strings.Repeat("a", project.MaxOutOfScopeModuleBytes+1)) || unknownPath("a/../b") || unknownPath("(ui") || !unknownPath("a/b/c/d/e/f") {
+		t.Fatal("unknownPath")
+	}
+
+	// An out-of-scope entry the verification test globs match is a test.
+	e2e, _ := FromManifest(project.Manifest{Publication: project.Publication{Allow: []string{"api/src/**"}, MaxChangedFiles: 4,
+		OutOfScopeModules: []string{"e2e-suite", "frontend"}}, Verification: &project.Verification{TestGlobs: []string{"e2e-suite/**"}}})
+	if !slices.Equal(e2e.outside, []string{"frontend"}) {
+		t.Fatal(e2e.outside)
+	}
+	if e := estimate(e2e, "Do it", "Module: e2e-suite\n"); e.OutOfBounds {
+		t.Fatalf("test-glob entry refused: %#v", e)
+	}
+
+	// JVM test names: ITCase, IT after a lowercase letter or digit; never
+	// all-caps names or prefix forms outside a test root.
+	for p, want := range map[string]bool{
+		"api/CountITCase.java":        true,
+		"api/CountIT.java":            true,
+		"api/Count2IT.java":           true,
+		"api/AUDIT.java":              false,
+		"api/AUDITCase.java":          false,
+		"api/TestDataLoader.java":     false,
+		"api/TestUtils.java":          false,
+		"api/ITService.java":          false,
+		"api/src/test/TestCount.java": true,
+		"api/src/main/TestCount.java": false,
+	} {
+		if testPath(p) != want {
+			t.Errorf("testPath(%s) = %v", p, !want)
+		}
+	}
+}

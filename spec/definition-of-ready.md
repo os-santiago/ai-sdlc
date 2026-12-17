@@ -246,12 +246,13 @@ RD5  Modules are the manifest's module directories: an allow glob's prefix
        (a known module no allow glob reaches, or one the manifest lists in
        publication.outOfScopeModules; only an explicit declaration names
        those, issue #1353; an outOfScopeModules entry that a non-test allow
-       glob reaches, that is a test or documentation path, or that holds or
-       lies inside a known module is no out-of-scope module, and a
-       declaration list continued by an unknown name never names one;
-       the issue also names no in-scope module in a declaration context:
-       the rest of a declaration line, a Services or Components line, the
-       title),
+       glob reaches, that is a test or documentation path (by directory,
+       file name or the verification test globs), or that holds or lies
+       inside a known module is no out-of-scope module, a declaration list
+       continued by an unknown name or path never names one, and a
+       declaration of outOfScopeModules entries refuses only when the issue
+       also names no in-scope module in a declaration context: the rest of
+       a declaration line, a Services or Components line, the title),
        or no declared module is in scope and the title or a criterion names
        a file publication can never take (always denied such as .github/,
        a deny glob, or in no module the allow list reaches). Evidence cut by
