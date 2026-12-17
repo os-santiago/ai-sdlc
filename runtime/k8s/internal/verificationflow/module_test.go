@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"strings"
 	"testing"
 
@@ -34,7 +35,7 @@ func moduleFixture(t *testing.T) (PolicyLoader, verification.Command) {
 	m := project.Manifest{Version: project.ManifestVersion, Repository: "example/heroes", BaseBranch: "main",
 		Publication: project.Publication{Allow: []string{"rest-villains/src/**", "rest-heroes/src/**", "ui-super-heroes/src/**"},
 			MaxChangedFiles: 8, MaxChangedBytes: 4096, MaxFileBytes: 1024},
-		Verification: &project.Verification{Command: []string{"mvn", "test"}, Result: project.Result{ExitCode: true, JUnitPath: "target/surefire-reports"}, Repeat: 1}}
+		Verification: &project.Verification{Command: []string{"mvn", "test"}, TestGlobs: []string{"**/src/test/**", "**/*Tests.java"}, Result: project.Result{ExitCode: true, JUnitPath: "target/surefire-reports"}, Repeat: 1}}
 	project.SetInstalled(&m)
 	t.Cleanup(func() { project.SetInstalled(nil) })
 	material, err := authority.Bootstrap("example/heroes", "ai-sdlc-test")
@@ -62,8 +63,12 @@ func moduleSource() workspacebundle.Bundle {
 	}}
 }
 
-func moduleCandidate(t *testing.T, changes map[string]string) (workspacebundle.Bundle, candidate.Delta) {
+// moduleCandidate changes the source files given by path (adding those it
+// lacks); it never modifies the caller's map, and every change is one of
+// the candidate's.
+func moduleCandidate(t *testing.T, given map[string]string) (workspacebundle.Bundle, candidate.Delta) {
 	t.Helper()
+	changes := maps.Clone(given)
 	source := moduleSource()
 	result := source
 	result.Files = append([]workspacebundle.File(nil), source.Files...)
@@ -77,8 +82,8 @@ func moduleCandidate(t *testing.T, changes map[string]string) (workspacebundle.B
 		result.Files = append(result.Files, workspacebundle.File{Path: path, Mode: 0644, Data: []byte(data)})
 	}
 	d, err := candidate.Build(source, result)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(d.Changes) != len(given) {
+		t.Fatal("candidate", len(d.Changes), err)
 	}
 	return source, d
 }
@@ -134,9 +139,29 @@ func TestModuleConformanceRefusesTheIssue92Shape(t *testing.T) {
 		"tests only elsewhere":    {issue92Title, issue92Body, map[string]string{"rest-villains/src/test/java/CountTest.java": "class CountTest {}\n"}},
 		"root build file only":    {issue92Title, issue92Body, map[string]string{"pom.xml": "<project><x/></project>\n"}},
 		"declared module matches": {"fix(security): validate villain pictures", "- Module: `rest-villains`\n", pr97},
+		// A title scope that names a plain directory, not a module root.
+		"title scope of a plain directory": {"fix(rest-villains/src): show the count", "Show it.\n", map[string]string{
+			"ui-super-heroes/src/main/webui/src/app/app.component.ts": "export class App { count = 0; }\n"}},
+		// A body declaration below a module root is judged by the root.
+		"declared path in the changed module": {"Show the count", "Module: rest-villains/src/main/resources\n", map[string]string{
+			"rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/rest/UIResource.java": "class UIResource { long count; }\n"}},
+		// A test the manifest's globs match counts as a test beside code.
+		"colocated test only": {issue92Title, issue92Body, map[string]string{
+			"rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/rest/CountTests.java": "class CountTests {}\n"}},
 	} {
 		source, d := moduleCandidate(t, tc.changes)
 		if refused, err := moduleConformance(load, c, tc.title, tc.body, source, d); refused != nil || err != nil {
+			t.Errorf("%s: %+v %v", name, refused, err)
+		}
+	}
+	// The shared candidate is intact: it is still refused, and so is a
+	// declared path whose module root it misses.
+	for name, tc := range map[string]struct{ title, body string }{
+		"#92 again":                   {issue92Title, issue92Body},
+		"declared path, other module": {"Show the count", "Module: ui-super-heroes/src/main/webui\n"},
+	} {
+		source, d := moduleCandidate(t, pr97)
+		if refused, err := moduleConformance(load, c, tc.title, tc.body, source, d); refused == nil || err != nil {
 			t.Errorf("%s: %+v %v", name, refused, err)
 		}
 	}

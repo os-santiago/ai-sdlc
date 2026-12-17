@@ -402,18 +402,30 @@ without a model call:
   judged. A name is a clean relative path of one to four segments of
   letters, digits, `.`, `_` and `-`.
 - **The module.** The verifier confirms the name against the pinned source
-  tree: the directory at exactly that path, or a deeper directory ending with
-  it that holds its own build file (`pom.xml`, `build.gradle(.kts)`,
-  `package.json`, `go.mod`, `pyproject.toml`, `setup.py`, `Cargo.toml`). A
-  name that is no such directory (a category such as `security`, a plain
-  directory deep inside another module) is not judged. When a `Module:` line
-  declares the module and the title's scope names something else that is
-  also a module of the tree, the declaration is ambiguous and is not judged
-  either; a category title scope (`fix(security)`) is ignored.
+  tree. The declaration must name a *module root*: a directory below the
+  repository root that holds its own build file (`pom.xml`,
+  `build.gradle(.kts)`, `package.json`, `go.mod`, `pyproject.toml`,
+  `setup.py`, `setup.cfg`, `Cargo.toml`, the files init-manifest reads
+  modules from). It matches the directory at exactly that path when that is
+  a module root, or a deeper module root whose path ends with it (a nested
+  module named by its last segments). A `Module:` line or form field that
+  names a directory inside a module root is anchored at the nearest one
+  (`Module: rest-villains/src/main/resources` is judged as
+  `rest-villains`). A title scope alone counts only when it names a module
+  root itself: scopes such as `fix(config)`, `fix(api)`, `fix(cli)` or
+  `feat(ui)` usually name a plain directory or a category, and are never
+  judged unless that directory has its own build file. A name in no module
+  root below the repository root (a category such as `security`, a plain
+  directory of a single-module repository) is not judged. When a `Module:`
+  line declares the module and the title's scope names something else that
+  is also a directory of the tree, the declaration is ambiguous and is not
+  judged either; a category title scope (`fix(security)`) is ignored.
 - **The rule.** After the publication scope check and before any pod
   exists, the verifier refuses a candidate (`comparison-failed`, decision
   `module-mismatch`) when no changed path is inside the declared module and
-  at least one changed file is code in some other directory. Tests and
+  at least one changed file is code in some other directory. Tests (by
+  path, or matched by the manifest's `verification.testGlobs`, so tests
+  beside the code such as `api/count_test.go` count too) and
   documentation accompany a change wherever they live, and root files (a
   root build file, a README) name no module, so neither refuses on its own.
   A candidate that changes the declared module, also beside other modules,
@@ -449,6 +461,17 @@ without a model call:
   (`scope-out-of-bounds`, [scope fit](admission-feedback.md#scope-fit-1338)).
   The verification rule covers a manifest that does not list it, and a
   declared module that publication does take.
+
+**Known limitation.** The rule trusts the declaration. An issue that
+declares one module but whose correct fix belongs only in a shared or
+sibling module (a common library, the API the declared UI calls) is refused,
+even though the candidate is right. With verification repair enabled the
+refusal is repairable once: the fixed feedback asks for the change in the
+declared module and lets the repair keep the other module's change it needs
+there, so a repair that also touches the declared module passes this rule.
+With verification repair off (the default) the refusal is terminal and the
+stop comment asks the author to correct the declaration. Declare the module the
+change belongs in, or none.
 
 A verifier running against a schema without 0080 has the failure record and
 the stop decision refused and records a plain `comparison-failed` refusal,

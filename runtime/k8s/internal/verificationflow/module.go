@@ -13,9 +13,11 @@ import (
 // than the one its issue explicitly declares (issue #1353), before any pod
 // runs: the issue's title and body give exactly one declared module
 // (scopefit.DeclaredModule), the module is a directory of the pinned source
-// tree, and no changed path is inside it while some changed code is in
-// another module (scopefit.ModuleMismatch). Tests, documentation and root
-// files never refuse, and an issue without such a declaration is never
+// tree (a directory with its own build file, or for a body declaration the
+// nearest one above the declared directory), and no changed path is inside
+// it while some changed code is in another module (scopefit.ModuleMismatch).
+// Tests (by path or by the manifest's verification test globs),
+// documentation and root files never refuse, and an issue without such a declaration is never
 // judged. The refusal's reason is project.ModuleMismatch with the empty
 // failure summary: with verification repair enabled it is repairable once
 // with fixed feedback naming the declared module (repair.FixedFeedbackRefusal),
@@ -46,7 +48,11 @@ func moduleConformance(load PolicyLoader, c verification.Command, title, body st
 	for i, change := range d.Changes {
 		changed[i] = change.Path
 	}
-	if !scopefit.ModuleMismatch(declared, files, changed) {
+	var isTest func(string) bool
+	if m.Verification != nil {
+		isTest = m.Verification.MatchesTest
+	}
+	if !scopefit.ModuleMismatch(declared, files, changed, isTest) {
 		return nil, nil
 	}
 	empty := failuresummary.Empty()

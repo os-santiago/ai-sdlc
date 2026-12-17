@@ -264,6 +264,8 @@ def _maven_modules(root, files):
 MODULE_BUILD_FILES = ('pom.xml', 'build.gradle', 'build.gradle.kts', 'package.json', 'go.mod', 'pyproject.toml',
                       'setup.py', 'Cargo.toml')
 MAX_OUT_OF_SCOPE = 64
+# Bytes of one publication.outOfScopeModules entry (the Go manifest bound).
+MAX_OUT_OF_SCOPE_BYTES = 256
 
 
 def _repository_modules(root, files):
@@ -308,14 +310,17 @@ def _out_of_scope_modules(root, files, allow):
     """The repository's modules that no publication allow glob reaches
     (publication.outOfScopeModules, issue #1353), without documentation or
     test directories and modules nested in another listed one, at most
-    MAX_OUT_OF_SCOPE."""
+    MAX_OUT_OF_SCOPE. A module path longer than MAX_OUT_OF_SCOPE_BYTES is
+    skipped."""
     out = []
     for module in _repository_modules(root, files):
         parts = module.lower().split('/')
         if parts[0] in ('docs', 'doc') or any(p in ('test', 'tests', '__tests__', 'testdata', 'e2e', 'spec', 'it')
                                               for p in parts):
             continue
-        if not _path_ok(module) or any(c in module for c in '*?') or any(_glob_covers(g, module) for g in allow):
+        # A path the manifest could not hold is skipped, never fatal.
+        if (not _path_ok(module) or len(module.encode()) > MAX_OUT_OF_SCOPE_BYTES or any(c in module for c in '*?')
+                or any(_glob_covers(g, module) for g in allow)):
             continue
         if any(module.startswith(o + '/') for o in out):
             continue
@@ -2113,8 +2118,8 @@ def validate_manifest(manifest):
     outside = p.get('outOfScopeModules', []) if isinstance(p, dict) else None
     require(isinstance(p, dict) and set(p) <= {'allow', 'deny', 'maxChangedFiles', 'maxChangedBytes', 'maxFileBytes',
                                                'outOfScopeModules'}
-            and isinstance(outside, list) and len(outside) <= 64 and len(set(outside)) == len(outside)
-            and all(_path_ok(m) and len(m) <= 256 and '*' not in m and '?' not in m for m in outside)
+            and isinstance(outside, list) and len(outside) <= MAX_OUT_OF_SCOPE and len(set(outside)) == len(outside)
+            and all(_path_ok(m) and len(m.encode()) <= MAX_OUT_OF_SCOPE_BYTES and '*' not in m and '?' not in m for m in outside)
             and 0 < len(p['allow']) <= 64 and len(p.get('deny', [])) <= 64
             and all(map(_glob_ok, p['allow'] + p.get('deny', [])))
             and 1 <= p['maxChangedFiles'] <= 200 and 1 <= p['maxChangedBytes'] <= 4 * 1024 * 1024

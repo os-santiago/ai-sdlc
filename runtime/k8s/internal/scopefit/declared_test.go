@@ -32,6 +32,7 @@ var quarkusTree = []string{
 	"ui-super-heroes/pom.xml", "ui-super-heroes/src/main/webui/src/app/app.component.ts",
 	"event-statistics/pom.xml", "services/rest-narration/pom.xml", "services/rest-narration/src/main/java/N.java",
 	"rest-villains/src/main/resources/templates/ui/index.html",
+	"config/application.properties", "src/main/java/App.java",
 }
 
 func TestDeclaredModuleReadsOneExplicitDeclaration(t *testing.T) {
@@ -41,6 +42,7 @@ func TestDeclaredModuleReadsOneExplicitDeclaration(t *testing.T) {
 		titleScope  []string
 	}{
 		"#92 title and module line": {issue92Title, issue92Body, "ui-super-heroes", nil},
+		"multi-segment module line": {"Add a field", "Module: rest-villains/src/main/resources\n", "rest-villains/src/main/resources", nil},
 		"category title scope":      {"fix(security): validate picture URLs", "## Context\n- Module: `rest-villains`\n", "rest-villains", []string{"security"}},
 		"title scope only":          {"feat(rest-heroes): add a field", "Body.\n", "rest-heroes", nil},
 		"form field":                {"Add a field", "### Module\n\nrest-heroes\n\n### Acceptance criteria\n\n- x\n", "rest-heroes", nil},
@@ -50,7 +52,7 @@ func TestDeclaredModuleReadsOneExplicitDeclaration(t *testing.T) {
 		"same name twice":           {"Add a field", "Module: rest-heroes\n\n### Module\n\nrest-heroes\n", "rest-heroes", nil},
 	} {
 		got, ok := DeclaredModule(tc.title, tc.body)
-		if !ok || got.Module != tc.want || !slices.Equal(got.TitleScope, tc.titleScope) {
+		if !ok || got.Module != tc.want || !slices.Equal(got.TitleScope, tc.titleScope) || got.FromTitle != (name == "title scope only") {
 			t.Errorf("%s: %#v %v", name, got, ok)
 		}
 	}
@@ -74,20 +76,87 @@ func TestDeclaredModuleReadsOneExplicitDeclaration(t *testing.T) {
 	}
 }
 
-func TestModuleDirectoriesNeedsAModuleOfTheTree(t *testing.T) {
+func TestModuleDirectoriesNeedsAModuleRoot(t *testing.T) {
 	for module, want := range map[string][]string{
 		"ui-super-heroes":         {"ui-super-heroes"},
 		"rest-narration":          {"services/rest-narration"},
 		"services/rest-narration": {"services/rest-narration"},
-		// A directory without a build file below the root is no module.
+		// A body declaration below a module root is anchored at it.
+		"rest-villains/src/main/resources": {"rest-villains"},
+		// A directory in no module root below the repository root is no
+		// module, exactly named or not.
+		"config":   nil,
 		"ui":       nil,
 		"security": nil,
 		"src":      nil,
 		"../x":     nil,
 	} {
-		if got := ModuleDirectories(module, quarkusTree); !slices.Equal(got, want) {
+		if got := ModuleDirectories(Declaration{Module: module}, quarkusTree); !slices.Equal(got, want) {
 			t.Errorf("%s: %v", module, got)
 		}
+	}
+	// A title scope alone names a module only as a module root itself.
+	if got := ModuleDirectories(Declaration{Module: "ui-super-heroes", FromTitle: true}, quarkusTree); !slices.Equal(got, []string{"ui-super-heroes"}) {
+		t.Errorf("title module root: %v", got)
+	}
+	if got := ModuleDirectories(Declaration{Module: "rest-villains/src/main/resources", FromTitle: true}, quarkusTree); got != nil {
+		t.Errorf("title below a module root: %v", got)
+	}
+}
+
+// Issue #1353 audit (M1): a title scope that names a plain directory, not
+// a module root, never refuses a correct candidate elsewhere.
+func TestModuleMismatchIgnoresTitleScopesOfPlainDirectories(t *testing.T) {
+	for name, tc := range map[string]struct {
+		title   string
+		files   []string
+		changed []string
+	}{
+		"root config directory": {"fix(config): read the timeout", []string{"pom.xml", "config/application.yaml", "src/main/java/App.java"},
+			[]string{"src/main/java/App.java"}},
+		"go api package": {"fix(api): reject empty names", []string{"go.mod", "api/types.go", "internal/server/h.go"},
+			[]string{"internal/server/h.go"}},
+		"cli directory": {"fix(cli): print the version", []string{"go.mod", "cli/main.go", "cmd/tool/main.go", "internal/version/v.go"},
+			[]string{"internal/version/v.go"}},
+		"ui assets": {"feat(ui): show the count", []string{"package.json", "ui/logo.svg", "web/package.json", "web/src/App.tsx"},
+			[]string{"web/src/App.tsx"}},
+	} {
+		d, ok := DeclaredModule(tc.title, "Body.\n")
+		if !ok || !d.FromTitle {
+			t.Fatalf("%s: %#v", name, d)
+		}
+		if ModuleMismatch(d, tc.files, tc.changed, nil) {
+			t.Errorf("%s refused", name)
+		}
+	}
+}
+
+// Issue #1353 audit (L1, L2): a multi-segment declaration is judged by its
+// module root, and tests the manifest's globs match count as tests
+// wherever they live.
+func TestModuleMismatchAnchorsDeclarationsAndKnowsTestGlobs(t *testing.T) {
+	d, ok := DeclaredModule("Add a field", "Module: rest-villains/src/main/resources\n")
+	if !ok {
+		t.Fatal("declaration")
+	}
+	if ModuleMismatch(d, quarkusTree, []string{"rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/Villain.java"}, nil) {
+		t.Fatal("change in the declared module root refused")
+	}
+	if !ModuleMismatch(d, quarkusTree, []string{"rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/Hero.java"}, nil) {
+		t.Fatal("change in another module accepted")
+	}
+	files := []string{"go.mod", "api/go.mod", "api/count.go", "server/go.mod", "server/count.go"}
+	d = Declaration{Module: "server"}
+	colocated := []string{"api/count_test.go"}
+	if !ModuleMismatch(d, files, colocated, nil) {
+		t.Fatal("without the test globs a colocated test is code")
+	}
+	isTest := (&project.Verification{TestGlobs: []string{"**/*_test.go"}}).MatchesTest
+	if ModuleMismatch(d, files, colocated, isTest) {
+		t.Fatal("colocated test refused")
+	}
+	if !ModuleMismatch(d, files, append(colocated, "api/count.go"), isTest) {
+		t.Fatal("code beside the test accepted")
 	}
 }
 
@@ -97,7 +166,7 @@ func TestModuleDirectoriesNeedsAModuleOfTheTree(t *testing.T) {
 // refuses without a declaration that names a module of the tree.
 func TestModuleMismatchRefusesOnlyChangesOutsideTheDeclaredModule(t *testing.T) {
 	d, ok := DeclaredModule(issue92Title, issue92Body)
-	if !ok || !ModuleMismatch(d, quarkusTree, pr97) {
+	if !ok || !ModuleMismatch(d, quarkusTree, pr97, nil) {
 		t.Fatalf("#92: %#v %v", d, ok)
 	}
 	for name, changed := range map[string][]string{
@@ -110,13 +179,15 @@ func TestModuleMismatchRefusesOnlyChangesOutsideTheDeclaredModule(t *testing.T) 
 		"automation only":             {".github/workflows/ci.yml"},
 		"nothing":                     nil,
 	} {
-		if ModuleMismatch(d, quarkusTree, changed) {
+		if ModuleMismatch(d, quarkusTree, changed, nil) {
 			t.Errorf("%s refused", name)
 		}
 	}
 	for name, decl := range map[string]Declaration{
 		"unknown module":         {Module: "security"},
 		"plain directory":        {Module: "ui"},
+		"directory, no module":   {Module: "config"},
+		"title directory":        {Module: "src", FromTitle: true},
 		"ambiguous title scope":  {Module: "ui-super-heroes", TitleScope: []string{"rest-villains"}},
 		"category title scope":   {Module: "rest-heroes", TitleScope: []string{"security"}},
 		"invalid name":           {Module: "../ui-super-heroes"},
@@ -127,16 +198,16 @@ func TestModuleMismatchRefusesOnlyChangesOutsideTheDeclaredModule(t *testing.T) 
 		if name == "category title scope" || name == "nested module, changed" {
 			changed = []string{"rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/Hero.java", "services/rest-narration/src/main/java/N.java"}
 		}
-		if ModuleMismatch(decl, quarkusTree, changed) {
+		if ModuleMismatch(decl, quarkusTree, changed, nil) {
 			t.Errorf("%s refused", name)
 		}
 	}
 	// A nested module is matched by its directory, not its name alone.
-	if !ModuleMismatch(Declaration{Module: "rest-narration"}, quarkusTree, pr97) {
+	if !ModuleMismatch(Declaration{Module: "rest-narration"}, quarkusTree, pr97, nil) {
 		t.Fatal("nested module")
 	}
 	// A category title scope that is no module leaves the declaration whole.
-	if !ModuleMismatch(Declaration{Module: "ui-super-heroes", TitleScope: []string{"security"}}, quarkusTree, pr97) {
+	if !ModuleMismatch(Declaration{Module: "ui-super-heroes", TitleScope: []string{"security"}}, quarkusTree, pr97, nil) {
 		t.Fatal("category title scope")
 	}
 }
@@ -172,6 +243,8 @@ func TestScopeFitRefusesADeclarationOfOnlyOutOfScopeModules(t *testing.T) {
 		"module line": "Show it.\n\n- Module: `ui-super-heroes`\n\n## Acceptance criteria\n- It shows.\n",
 		"form field":  "### Module\n\nui-super-heroes\n\n### Acceptance criteria\n\n- It shows.\n",
 		"nested":      "Module: rest-narration\n\n## Acceptance criteria\n- It shows.\n",
+		// Quotes and trailing punctuation are stripped as plainList does.
+		"quoted, punctuated": "**Module:** `ui-super-heroes`.\n\n## Acceptance criteria\n- It shows.\n",
 	} {
 		if e := estimate(s, "Show the villain count", body); !e.OutOfBounds {
 			t.Errorf("%s: %#v", name, e)
@@ -184,6 +257,11 @@ func TestScopeFitRefusesADeclarationOfOnlyOutOfScopeModules(t *testing.T) {
 		"with an in-scope file": {issue92Title, issue92Body + "- `rest-villains/src/main/java/io/quarkus/sample/superheroes/villain/rest/UIResource.java` serves it.\n"},
 		// A mention is no declaration.
 		"mentioned only": {"Show the villain count in ui-super-heroes", "Services: ui-super-heroes\n\n## Acceptance criteria\n- It shows.\n"},
+		// An in-scope module named in a declaration context (the rest of the
+		// declaration line, a Services line) is in scope (audit L4).
+		"in-scope module after an aside": {"Show the villain count", "Module: ui-super-heroes (frontend) and rest-villains\n\n## Acceptance criteria\n- It shows.\n"},
+		"in-scope module in the reason":  {"Show the villain count", "Module: ui-super-heroes, needs rest-villains endpoint\n\n## Acceptance criteria\n- It shows.\n"},
+		"in-scope service line":          {issue92Title, "Services: rest-villains\n\n## Acceptance criteria\n- It shows.\n"},
 		// An unknown module stays no evidence.
 		"unknown module": {"feat(ui-angular): show it", "## Acceptance criteria\n- It shows.\n"},
 	} {

@@ -405,6 +405,9 @@ type Publication struct {
 // MaxOutOfScopeModules bounds publication.outOfScopeModules.
 const MaxOutOfScopeModules = 64
 
+// MaxOutOfScopeModuleBytes bounds each publication.outOfScopeModules entry.
+const MaxOutOfScopeModuleBytes = 256
+
 // CommitIdentity is the author and committer of every commit a publication
 // creates, and the identity of its Signed-off-by trailer.
 type CommitIdentity struct {
@@ -730,7 +733,8 @@ func (p Publication) validate() error {
 }
 
 // validOutOfScopeModules accepts at most MaxOutOfScopeModules distinct
-// module directories, each a clean relative path of at most 256 bytes in the
+// module directories, each a clean relative path of at most
+// MaxOutOfScopeModuleBytes in the
 // manifest's path character set, without wildcards and not the repository
 // root.
 func validOutOfScopeModules(modules []string) error {
@@ -739,7 +743,7 @@ func validOutOfScopeModules(modules []string) error {
 	}
 	seen := map[string]bool{}
 	for _, m := range modules {
-		if len(m) > 256 || cleanPath(m) != nil || strings.ContainsAny(m, "*?") || seen[m] {
+		if len(m) > MaxOutOfScopeModuleBytes || cleanPath(m) != nil || strings.ContainsAny(m, "*?") || seen[m] {
 			return ErrManifest
 		}
 		seen[m] = true

@@ -1562,6 +1562,12 @@ class OutOfScopeModuleTests(unittest.TestCase):
         self.assertTrue(init._glob_covers('rest-*/src/main/java/**', 'rest-heroes'))
         self.assertFalse(init._glob_covers('rest-villains/src/main/java/**', 'ui-super-heroes'))
 
+    def test_skips_module_paths_longer_than_the_manifest_holds(self):
+        long_module = 'a' * 200 + '/' + 'b' * 100
+        manifest, _ = self.propose('quarkus-super-heroes', {long_module + '/pom.xml': pom('long')})
+        self.assertEqual(manifest['publication']['outOfScopeModules'], ['ui-super-heroes'])
+        init.validate_manifest(manifest)
+
 
 class OutputTests(unittest.TestCase):
     def test_writes_manifest_and_review_notes_without_overwriting(self):

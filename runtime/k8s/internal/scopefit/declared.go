@@ -38,6 +38,10 @@ type Declaration struct {
 	// rather than a module. A caller that can see the repository tree treats
 	// the declaration as ambiguous when one of them is a module too.
 	TitleScope []string
+	// FromTitle reports a declaration by the title's conventional scope
+	// alone (no body declaration): it names a module only as a module root
+	// itself (ModuleDirectories).
+	FromTitle bool
 }
 
 // DeclaredModule returns the single module an issue explicitly declares,
@@ -69,7 +73,7 @@ func DeclaredModule(title, body string) (Declaration, bool) {
 	case len(inBody) == 1:
 		return Declaration{Module: inBody[0], TitleScope: slices.DeleteFunc(inTitle, func(n string) bool { return n == inBody[0] })}, true
 	case len(inBody) == 0 && len(inTitle) == 1:
-		return Declaration{Module: inTitle[0]}, true
+		return Declaration{Module: inTitle[0], FromTitle: true}, true
 	}
 	return Declaration{}, false
 }
@@ -110,29 +114,61 @@ func ValidModuleName(name string) bool {
 	return moduleName.MatchString(name) && project.CleanPath(name) == nil
 }
 
-// buildFiles mark a module directory below the repository root.
+// buildFiles mark a module root: a directory below the repository root
+// that holds its own Maven, Gradle, npm, Go, Python or Cargo build file (the
+// files init-manifest reads modules from).
 var buildFiles = []string{"pom.xml", "build.gradle", "build.gradle.kts", "package.json", "go.mod", "pyproject.toml",
 	"setup.py", "setup.cfg", "Cargo.toml"}
 
-// ModuleDirectories returns the directories of a repository tree, given by
-// its file paths, that a declared module names: the directory at exactly
-// that path, or a deeper directory whose path ends with it and that holds a
-// build file of its own (a nested Maven, Gradle, npm, Go, Python or Cargo
-// module). A name that matches no directory is no module of the repository.
-func ModuleDirectories(module string, files []string) []string {
-	if !ValidModuleName(module) {
+// moduleRoots are the directories of a repository tree, given by its file
+// paths, that hold a build file of their own; the repository root is never
+// one.
+func moduleRoots(files []string) map[string]bool {
+	roots := map[string]bool{}
+	for _, f := range files {
+		dir, base := path.Split(f)
+		if dir = strings.TrimSuffix(dir, "/"); dir != "" && slices.Contains(buildFiles, base) {
+			roots[dir] = true
+		}
+	}
+	return roots
+}
+
+// ModuleDirectories returns the module roots (directories below the
+// repository root that hold their own build file) a declaration names in a
+// repository tree, given by its file paths:
+//   - the directory at exactly the declared path, when it is a module root;
+//   - for a body declaration, otherwise the nearest module root above that
+//     directory ("rest-villains/src/main/resources" is anchored at
+//     "rest-villains");
+//   - a deeper module root whose path ends with the declared path (a
+//     nested module named by its last segments).
+//
+// A title scope alone names a module only as a module root itself: a scope
+// such as "config", "api", "cli" or "ui" usually names a plain directory or
+// a category, never a module. A declaration whose directory lies in no
+// module root below the repository root (a single-module repository) names
+// no module, and nothing is judged.
+func ModuleDirectories(d Declaration, files []string) []string {
+	if !ValidModuleName(d.Module) {
 		return nil
 	}
+	roots := moduleRoots(files)
 	var dirs []string
-	suffix := "/" + module
-	for _, f := range files {
-		if strings.HasPrefix(f, module+"/") {
-			addName(&dirs, module)
-			continue
+	if namesDirectory(d.Module, files) {
+		for dir := d.Module; dir != "." && dir != ""; dir = path.Dir(dir) {
+			if roots[dir] {
+				addName(&dirs, dir)
+				break
+			}
+			if d.FromTitle {
+				break
+			}
 		}
-		dir, base := path.Split(f)
-		dir = strings.TrimSuffix(dir, "/")
-		if strings.HasSuffix(dir, suffix) && slices.Contains(buildFiles, base) {
+	}
+	suffix := "/" + d.Module
+	for dir := range roots {
+		if strings.HasSuffix(dir, suffix) {
 			addName(&dirs, dir)
 		}
 	}
@@ -140,14 +176,36 @@ func ModuleDirectories(module string, files []string) []string {
 	return dirs
 }
 
+// namesDirectory reports whether name is a directory of a repository tree,
+// or the last segments of a module root's path (a nested module): what a
+// title scope must not name for a body declaration to stay unambiguous.
+func namesDirectory(name string, files []string) bool {
+	if !ValidModuleName(name) {
+		return false
+	}
+	for _, f := range files {
+		if strings.HasPrefix(f, name+"/") {
+			return true
+		}
+	}
+	for dir := range moduleRoots(files) {
+		if strings.HasSuffix(dir, "/"+name) {
+			return true
+		}
+	}
+	return false
+}
+
 // ChangesOnlyOtherModules reports whether a candidate's changed paths miss
 // every one of the declared module's directories (ModuleDirectories) and
 // change code elsewhere: no changed path lies inside a module directory,
-// and at least one is a file in some directory that is not a test,
-// documentation or repository automation path. Tests and documentation
-// accompany a change wherever they live, and a change of root files only
-// (a build file, a README) names no module, so neither refuses.
-func ChangesOnlyOtherModules(dirs, changed []string) bool {
+// and at least one is a file in some directory that is not a test (by
+// path, or by isTest: the manifest's verification test globs, so tests
+// beside the code count too), documentation or repository automation path.
+// Tests and documentation accompany a change wherever they live, and a
+// change of root files only (a build file, a README) names no module, so
+// neither refuses.
+func ChangesOnlyOtherModules(dirs, changed []string, isTest func(string) bool) bool {
 	if len(dirs) == 0 {
 		return false
 	}
@@ -158,7 +216,8 @@ func ChangesOnlyOtherModules(dirs, changed []string) bool {
 				return false
 			}
 		}
-		if strings.Contains(p, "/") && !testPath(p) && !documentation(p) && !strings.HasPrefix(p, ".github/") {
+		if strings.Contains(p, "/") && !testPath(p) && (isTest == nil || !isTest(p)) && !documentation(p) &&
+			!strings.HasPrefix(p, ".github/") {
 			elsewhere = true
 		}
 	}
@@ -166,20 +225,20 @@ func ChangesOnlyOtherModules(dirs, changed []string) bool {
 }
 
 // ModuleMismatch reports whether a candidate misses an issue's declared
-// module (issue #1353): the declared module names a directory of the
+// module (issue #1353): the declaration names a module root of the
 // repository tree (ModuleDirectories over its file paths), no other name of
-// the title's scope does (the declaration would be ambiguous), and the
-// candidate's changed paths change only other modules
-// (ChangesOnlyOtherModules).
-func ModuleMismatch(d Declaration, files, changed []string) bool {
-	dirs := ModuleDirectories(d.Module, files)
+// the title's scope names a directory (the declaration would be
+// ambiguous), and the candidate's changed paths change only other modules
+// (ChangesOnlyOtherModules; isTest, when set, marks more test paths).
+func ModuleMismatch(d Declaration, files, changed []string, isTest func(string) bool) bool {
+	dirs := ModuleDirectories(d, files)
 	if len(dirs) == 0 {
 		return false
 	}
 	for _, other := range d.TitleScope {
-		if len(ModuleDirectories(other, files)) > 0 {
+		if namesDirectory(other, files) {
 			return false
 		}
 	}
-	return ChangesOnlyOtherModules(dirs, changed)
+	return ChangesOnlyOtherModules(dirs, changed, isTest)
 }

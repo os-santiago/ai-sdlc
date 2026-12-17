@@ -115,8 +115,12 @@ A module name the manifest does not know is no evidence. A manifest that
 lists the repository's other modules in `publication.outOfScopeModules`
 (init-manifest writes it; issue #1353) makes them known as out of scope: an
 issue whose explicit declarations (title scope, `Module:` line, module form
-field) name only such modules, and that names no file inside the scope, is
-refused as `scope-out-of-bounds` before any generation. quarkus-super-heroes
+field) name only such modules, that names no file inside the scope, and
+that names no in-scope module in a declaration context either (the rest of a
+declaration line, as in `Module: ui-super-heroes (frontend) and
+rest-villains` or `Module: ui-super-heroes, needs rest-villains endpoint`, a
+`Services:`/`Components:` line, or the title), is refused as
+`scope-out-of-bounds` before any generation. quarkus-super-heroes
 #92 declared `ui-super-heroes` while the beta manifest published only
 `rest-heroes` and `rest-villains`: it was admitted and delivered as a change
 to `rest-villains`; with `ui-super-heroes` listed it is refused. Only an

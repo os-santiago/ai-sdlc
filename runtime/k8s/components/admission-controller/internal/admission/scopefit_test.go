@@ -255,6 +255,21 @@ func TestScopeFitRefusesTheIssue92ShapeWithOutOfScopeModules(t *testing.T) {
 			t.Fatalf("#%s: %#v", n, got)
 		}
 	}
+	// An issue that also names an in-scope module in a declaration context
+	// is never refused as out of bounds (#1353 audit L4).
+	for name, tc := range map[string]struct{ title, body string }{
+		"aside":        {"Show the villain count on the home page", "Module: ui-super-heroes (frontend) and rest-villains\n"},
+		"reason":       {"Show the villain count on the home page", "Module: ui-super-heroes, needs rest-villains endpoint\n"},
+		"service line": {"feat(ui-super-heroes): show the villain count on the home page", "Services: rest-villains\n"},
+	} {
+		alsoInScope := issue
+		alsoInScope.Title = tc.title
+		alsoInScope.Body = tc.body + "\n## Acceptance criteria\n- The home page shows the villain count.\n"
+		alsoInScope.AcceptanceCriteria = normalizedevent.ExtractAcceptanceCriteria(alsoInScope.Body)
+		if got := EvaluateInScope(alsoInScope, signedPolicy(), scope); slices.Contains(got.Codes, string(admissionfeedback.ScopeOutOfBounds)) {
+			t.Errorf("%s: %#v", name, got)
+		}
+	}
 	for _, n := range []string{"6", "9", "60", "75", "87"} {
 		without := EvaluateInScope(scopeFixture(t, n), signedPolicy(), betaScope(t))
 		with := EvaluateInScope(scopeFixture(t, n), signedPolicy(), scope)
@@ -317,7 +332,7 @@ func TestDeclaredModuleKeepsCorpusAndBetaOutcomes(t *testing.T) {
 		if !ok || d.Module != tc.module {
 			t.Errorf("#%s: %#v", n, d)
 		}
-		if got := scopefit.ModuleMismatch(d, append(slices.Clone(tree), tc.changed...), tc.changed); got != tc.mismatch {
+		if got := scopefit.ModuleMismatch(d, append(slices.Clone(tree), tc.changed...), tc.changed, nil); got != tc.mismatch {
 			t.Errorf("#%s: module mismatch %v", n, got)
 		}
 	}

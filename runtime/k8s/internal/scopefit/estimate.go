@@ -267,8 +267,13 @@ func (s Scope) leadingList(text string) (list []string, rest string) {
 		case ",", "and", "y", "e", "/", "&", "+":
 			continue
 		}
-		token := strings.Trim(raw, "`*_'\"")
+		// As in plainList, a token ending in ".", ";" or ":" inside or
+		// outside its quotes ("`a`." and "`a.`") ends the list.
+		trimmed := strings.TrimRight(raw, ".;:")
+		token := strings.Trim(trimmed, "`*_'\"")
 		end := strings.TrimRight(token, ".;:")
+		stop := trimmed != raw || end != token
+		end = strings.TrimSuffix(end, "/")
 		m := s.moduleNamed(end, false)
 		if m == "" {
 			m = s.outsideNamed(end)
@@ -277,7 +282,7 @@ func (s Scope) leadingList(text string) (list []string, rest string) {
 			return list, text[locs[i][0]:]
 		}
 		addName(&list, m)
-		if end != token || strings.TrimRight(raw, ".;:") != raw {
+		if stop {
 			if i+1 < len(locs) {
 				return list, text[locs[i+1][0]:]
 			}
@@ -318,7 +323,7 @@ func (s Scope) moduleNamed(value string, distinctive bool) string {
 // them, or "". Only an explicit declaration names one (leadingList): a
 // mention of an out-of-scope module is no evidence.
 func (s Scope) outsideNamed(value string) string {
-	if value == "" || value == "." || len(value) > 200 {
+	if value == "" || value == "." || len(value) > project.MaxOutOfScopeModuleBytes {
 		return ""
 	}
 	if slices.Contains(s.outside, value) {
@@ -435,10 +440,24 @@ func (s Scope) judge(declared, largest, mentioned []string, paths []named, trunc
 		}
 	}
 	if !inside && !truncated {
-		declaredInScope, unscoped := false, len(declared) > 0
+		declaredInScope, unscoped, declaredOutside := false, len(declared) > 0, false
 		for _, m := range declared {
 			if s.moduleAllowed(m) {
 				declaredInScope, unscoped = true, false
+			}
+			if slices.Contains(s.outside, m) {
+				declaredOutside = true
+			}
+		}
+		// A declaration of out-of-scope modules (#1353) refuses only when
+		// the issue names no in-scope module in a declaration context
+		// either: the rest of a declaration line ("Module: ui (frontend)
+		// and rest-villains"), a "Services:"/"Components:" line, the title.
+		if unscoped && declaredOutside {
+			for _, m := range mentioned {
+				if s.moduleAllowed(m) {
+					unscoped = false
+				}
 			}
 		}
 		e.OutOfBounds = unscoped || (hardOutside && !declaredInScope)
