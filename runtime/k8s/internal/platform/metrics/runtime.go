@@ -58,7 +58,7 @@ var ModelOutcomes = []string{ModelSuccess, ModelTimeout, ModelCanceled, ModelTra
 // DeliveryOutcomes are the results of one claimed publication or merge
 // attempt of the release manager. Quarantine is a standing state, not an
 // attempt, and is not counted.
-var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "merge-stopped", "required-check-failed"}
+var DeliveryOutcomes = []string{"published", "publication-stopped", "merged", "merge-stopped", "required-check-failed", "required-check-infra-retry"}
 
 // ReconciliationEffects and ReconciliationOutcomes are the closed label sets of
 // one read-only reconciliation of an uncertain publication effect

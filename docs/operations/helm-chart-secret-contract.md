@@ -133,7 +133,11 @@ outside the release namespace.
   by `bootstrap-identities` and checked by `validate-bootstrap`.
 - `credential.json` (GitHub): `{"version", "mode", "host", "repository",
   "actorID", "actorLogin", "token"}`. The intake configuration's
-  `authorizedActorIDs` is derived from `actorID`.
+  `authorizedActorIDs` is derived from `actorID`. The token of
+  `ai-sdlc-publication-client` also needs GitHub Actions read and write
+  (`repo` scope for a classic or `gh` CLI token) for the merge controller's
+  [infrastructure retry](merge-controller.md#infrastructure-retry); without it
+  that retry degrades to today's refusal.
 - `token` (model clients): 32 to 128 characters of `[A-Za-z0-9_-]`.
 - `credential.json` (source reader): `{"version": 1, "host": "github.com",
   "repository": "<owner>/<name>", "access": "read", "token": "<token>"}`, at

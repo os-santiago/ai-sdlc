@@ -723,6 +723,13 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 		// queued interval. Emitting one would date it at the verdict's own
 		// time, and a queued event that sorts after the terminal verdict
 		// reopens the flow as in progress (issue #1299).
+		// The infrastructure re-run record of a head (issue #1358) is
+		// inserted failed the same way, but it ends nothing: the merge
+		// resumes with the re-run, so it is a retried step, not a verdict.
+		if stage == "merge" && r.State == "failed" && r.Reason == store.MergeRequiredCheckInfraRetry {
+			d.emit(l, stage, "infra-retry", flowevent.KindRetried, r.Reason, r.CreatedAt, 0, 0, attrs("reason", r.Reason), key)
+			continue
+		}
 		if stage != "merge" || r.State != "failed" || r.Reason != store.MergeRequiredCheckFailed {
 			d.wait(l, stage, r.CreatedAt, first, r.State == "queued", key)
 		}

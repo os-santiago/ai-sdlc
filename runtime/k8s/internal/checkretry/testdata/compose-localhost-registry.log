@@ -1,0 +1,4 @@
+2026-12-17T10:01:58.4410021Z ##[group]Run docker compose -f src/test/compose.yml up -d
+2026-12-17T10:02:11.0000000Z  villains-db Pulling
+2026-12-17T10:02:12.0000000Z Error response from daemon: failed to resolve reference "localhost:5000/acme/villains-db:dev": failed to do request: Head "http://localhost:5000/v2/acme/villains-db/manifests/dev": dial tcp 127.0.0.1:5000: connect: connection refused
+2026-12-17T10:02:12.1000000Z ##[error]Process completed with exit code 18.

@@ -52,6 +52,82 @@ func (c *Client) FailedChecks(ctx context.Context, e Expected, p Policy) ([]cifa
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	failed, err := c.failedRequired(ctx, e, p)
+	if err != nil {
+		return nil, ErrGate
+	}
+	out := []cifailure.RawCheck{}
+	for _, f := range failed {
+		if len(out) >= cifailure.MaxChecks {
+			// Beyond the detail bound: named with its conclusion only, so
+			// the evidence reports the drop (cifailure.Build truncates it)
+			// without another read.
+			out = append(out, cifailure.RawCheck{Name: f.required.Context, Conclusion: f.newest.Conclusion, Annotations: []cifailure.RawAnnotation{}})
+			continue
+		}
+		check, err := c.failedRun(ctx, e, f.required, f.newest)
+		if err != nil {
+			return nil, ErrGate
+		}
+		out = append(out, check)
+	}
+	if c.Current(ctx, e) != nil || ctx.Err() != nil {
+		return nil, ErrGate
+	}
+	return out, nil
+}
+
+// FailedRun names the newest run of one required check that failed for
+// good on the expected head: the check's context and app, the run's ID (for
+// GitHub Actions also the job's ID) and its completion time.
+type FailedRun struct {
+	Context     string
+	AppID       int64
+	ID          int64
+	CompletedAt time.Time
+}
+
+// FailedRuns lists, in policy order, the newest run of every required check
+// of the reviewed policy that failed for good on the expected head
+// (requiredFailed), for the infrastructure re-run classification
+// (internal/checkretry, issue #1358). Like FailedChecks it reads only the
+// pull request, the native policy and the head's check run list, with the
+// gate's read-only client; the pull request must be open at the expected
+// head before and after. No failed required check, or any other shape, is
+// refused.
+func (c *Client) FailedRuns(ctx context.Context, e Expected, p Policy) ([]FailedRun, error) {
+	if c == nil || c.http == nil || !project.Supported(c.repository) || p.Repository != c.repository || e.Repository != c.repository || !workspacebundle.ValidSourceSHA(e.HeadSHA) || !p.valid() {
+		return nil, ErrGate
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	failed, err := c.failedRequired(ctx, e, p)
+	if err != nil {
+		return nil, ErrGate
+	}
+	out := []FailedRun{}
+	for _, f := range failed {
+		at, err := time.Parse(time.RFC3339, f.newest.CompletedAt)
+		if err != nil {
+			return nil, ErrGate
+		}
+		out = append(out, FailedRun{Context: f.required.Context, AppID: f.required.AppID, ID: f.newest.ID, CompletedAt: at.UTC()})
+	}
+	if c.Current(ctx, e) != nil || ctx.Err() != nil {
+		return nil, ErrGate
+	}
+	return out, nil
+}
+
+type failedRequiredRun struct {
+	required RequiredCheck
+	newest   checkRun
+}
+
+// failedRequired reads the head's check runs and returns, in policy order,
+// each required check that failed for good with its newest run. The pull
+// request must be open at the expected head first; none failed is refused.
+func (c *Client) failedRequired(ctx context.Context, e Expected, p Policy) ([]failedRequiredRun, error) {
 	if c.Current(ctx, e) != nil {
 		return nil, ErrGate
 	}
@@ -80,27 +156,15 @@ func (c *Client) FailedChecks(ctx context.Context, e Expected, p Policy) ([]cifa
 		ids[r.ID] = true
 		names[r.Name] = append(names[r.Name], r)
 	}
-	out := []cifailure.RawCheck{}
+	out := []failedRequiredRun{}
 	for _, expected := range required {
 		group := names[expected.Context]
 		if len(group) == 0 || group[0].App.ID != expected.AppID || !requiredFailed(group) {
 			continue
 		}
-		newest := newestRun(group)
-		if len(out) >= cifailure.MaxChecks {
-			// Beyond the detail bound: named with its conclusion only, so
-			// the evidence reports the drop (cifailure.Build truncates it)
-			// without another read.
-			out = append(out, cifailure.RawCheck{Name: expected.Context, Conclusion: newest.Conclusion, Annotations: []cifailure.RawAnnotation{}})
-			continue
-		}
-		check, err := c.failedRun(ctx, e, expected, newest)
-		if err != nil {
-			return nil, ErrGate
-		}
-		out = append(out, check)
+		out = append(out, failedRequiredRun{required: expected, newest: newestRun(group)})
 	}
-	if len(out) == 0 || c.Current(ctx, e) != nil || ctx.Err() != nil {
+	if len(out) == 0 {
 		return nil, ErrGate
 	}
 	return out, nil
