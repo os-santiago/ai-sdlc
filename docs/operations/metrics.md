@@ -51,6 +51,7 @@ credentials or error text.
 | `ai_sdlc_merge_reconciliations_total` | counter | `outcome` | Each read-only reconciliation of an uncertain merge effect |
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
 | `ai_sdlc_already_satisfied_reviews_total` | counter | `outcome` | Each independent reviewer confirmation of an already-satisfied verification decision (verifier; see below) |
+| `ai_sdlc_verification_stop_detail_dropped_total` | counter | `decision` | Each verification stop record written without its already-satisfied review/evidence detail because the detail insert was refused (a verifier role provisioned before the 0079 grants; see below) |
 | `ai_sdlc_merge_waiting` | gauge | `reason` | Published pull requests whose latest gate observation (within 30 minutes) waits on each blocker |
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
 | `ai_sdlc_merge_parked` | gauge | `reason` | Published pull requests the merge loop has parked: observed `closed`, `merged-outside` the controller, or `refusal-denied` (a required-check-failed stop the journal refused to record) |
@@ -455,6 +456,7 @@ Expected series per component:
 | `ai_sdlc_merge_unresolved_review_threads` | 1 | 1 (release manager only) |
 | `ai_sdlc_merge_parked` | 3 | 3 (release manager only) |
 | `ai_sdlc_already_satisfied_reviews_total` | 3 | Fewer than 3 (verifier only) |
+| `ai_sdlc_verification_stop_detail_dropped_total` | 2 | 0: a verifier still on pre-0079 grants is a provisioning bug, not steady state (verifier only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
 | `ai_sdlc_intake_held` | 2 | 2 (intake only) |
 | `ai_sdlc_intake_readiness_fail_open_total` | 4 | 4 (intake only) |
