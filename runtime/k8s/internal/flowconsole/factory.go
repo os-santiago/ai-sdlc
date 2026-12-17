@@ -405,6 +405,12 @@ func stopKind(kind string) bool {
 // awaitingAuthor reports an admission decision that waits for the issue's
 // author to edit it (FunnelAuthorDecisions, issue #1356): recorded blocked,
 // it ends a flow as a refusal (see classify), not as a block.
+// workStop reports a stop of the flow's work (generation and later), not of
+// intake, admission or planning.
+func workStop(e *flowevent.Event) bool {
+	return e != nil && e.Stage != "intake" && e.Stage != "admission" && e.Stage != "planning"
+}
+
 func awaitingAuthor(e flowevent.Event) bool {
 	return e.Stage == "admission" && e.Step == "decision" && e.Kind == flowevent.KindBlocked && contains(FunnelAuthorDecisions, e.Diagnostic)
 }
@@ -703,11 +709,14 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		case e.Stage == "merge" && e.Step == "verdict" && e.Kind == flowevent.KindCompleted:
 			delivered, stop, trigger = e, nil, nil
 			delete(open, e.WorkItem)
-		case stopKind(e.Kind) || (awaitingAuthor(*e) && delivered == nil && !interrupts(e.WorkItem)):
+		case stopKind(e.Kind) || (awaitingAuthor(*e) && delivered == nil && !interrupts(e.WorkItem) && !workStop(stop)):
 			// A decision awaiting the author ends the flow like a refusal
 			// (issue #1356), unless work still runs (it then blocks the
-			// flow, below) or the flow was delivered (a merged issue's later
-			// revision, as before).
+			// flow, below), the flow was delivered (a merged issue's later
+			// revision, as before) or a work stop already ended the cycle:
+			// that late stop keeps the flow, its class and its cost, as a
+			// rejection after stopped work does (after-work-stopped in
+			// derive.go), so a later edit never turns it into an early stop.
 			if delivered != nil && e.Stage == "admission" {
 				// A refused revision after a delivery (labels excepted
 				// above): the issue was reopened and its new work refused.
@@ -737,7 +746,8 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 			if stop != nil && awaitingAuthor(*stop) && e.Stage == "admission" && e.Step == "decision" {
 				// A newer revision's decision replaces the author stop it
 				// answers (for example needs-human after an edit): the flow
-				// now waits on that decision (issue #1356).
+				// now waits on that decision (issue #1356). Only an author
+				// stop: a work stop is never replaced by a block.
 				stop, trigger = nil, nil
 			}
 			laneBlock = e

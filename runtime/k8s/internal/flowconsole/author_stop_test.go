@@ -140,6 +140,58 @@ func TestAdmissionAwaitingAuthorReplacedByALaterBlock(t *testing.T) {
 	}
 }
 
+// A work stop already ended the cycle: a later decision awaiting the author,
+// a later needs-human, or both in either order, never replace it. The flow
+// stays the late verification-refused stop with its own cost, so the edit
+// does not raise earlyShare.
+func TestAdmissionAwaitingAuthorNeverReplacesAWorkStop(t *testing.T) {
+	block := func(b *fb, decision string) {
+		b.add(time.Hour, 0, "intake", "observed", flowevent.KindCompleted, "").
+			add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, decision, "decision", decision)
+	}
+	for i, decisions := range [][]string{
+		{"needs-clarification"},
+		{"needs-clarification", "needs-human"},
+		{"needs-human"},
+		{"needs-human", "needs-clarification"},
+		{"requires-decomposition", "needs-clarification"},
+	} {
+		b := newFB(t, 200+i).admitted().stage(1, "execution", flowevent.KindCompleted, "").
+			stage(1, "verification", flowevent.KindFailed, "comparison-failed", "reason", "comparison-failed", "decision", "candidate-failed")
+		refused := b.events[len(b.events)-1]
+		for _, d := range decisions {
+			block(b, d)
+		}
+		doc := Factory(b.events, Status{}, b.at.Add(time.Minute))
+		f := doc.Flows[0]
+		if f.Outcome != OutcomeFailed || f.Category != "verification-refused" || f.Cause != "candidate-failed" || f.Decided.ID != refused.ID {
+			t.Fatalf("%v: %+v", decisions, f)
+		}
+		v := f.Funnel
+		if v.Class != StopVerificationRefused || v.Phase != PhaseLate || *v.CostMs != ms(refused.Time.Sub(v.Dispatched)) || *v.CostMs < 1000 {
+			t.Fatalf("%v: funnel %+v cost %d", decisions, v, *v.CostMs)
+		}
+		if total := doc.Funnel.Total; total.LateStops != 1 || total.EarlyStops != 0 || *total.EarlyShare != 0 {
+			t.Fatalf("%v: totals %+v", decisions, total)
+		}
+	}
+	// An edited revision admitted afterwards starts work in a new cycle as
+	// usual; a later author decision with no work stop in that cycle is
+	// then the flow's stop.
+	b := newFB(t, 210).admitted().stage(1, "execution", flowevent.KindCompleted, "").
+		stage(1, "verification", flowevent.KindFailed, "comparison-failed", "decision", "candidate-failed")
+	block(b, "needs-clarification")
+	b.add(time.Hour, 0, "admission", "decision", flowevent.KindCompleted, "", "decision", "accepted").
+		add(time.Second, 1, "planning", "work-item", flowevent.KindCompleted, "")
+	if f := classifyOne(t, b); f.Outcome != OutcomeInProgress {
+		t.Fatalf("resumed %+v", f)
+	}
+	block(b, "needs-clarification")
+	if f := classifyOne(t, b); f.Outcome != OutcomeFailed || f.Category != "admission-refused" || f.Funnel.Phase != PhaseEarly {
+		t.Fatalf("new cycle %+v %+v", f, f.Funnel)
+	}
+}
+
 // A decision awaiting the author does not end a flow whose work still runs
 // (it blocks it, as before) nor one already delivered (a merged issue's later
 // revision).

@@ -292,11 +292,18 @@ tooltips and the *Definitions* panel).
     stop although its event is `blocked`: the admission controller posts
     its feedback comment and starts nothing until a new revision arrives.
     It ends the flow only when no work of the flow is running (otherwise
-    it blocks the flow, as before) and the flow was not delivered (a merged
-    issue's later revision changes nothing). A new revision that admission
+    it blocks the flow, as before), the flow was not delivered (a merged
+    issue's later revision changes nothing) and no work stop (generation or
+    later) already ended the cycle: like a rejection after stopped work
+    (`after-work-stopped`), it never replaces that late stop, which keeps
+    its class, cause and cost, so an edit after a late refusal never turns
+    it into an early one, whatever blocked decisions follow. A new revision that admission
     accepts resumes the flow, like any accepted admission; a newer
     revision's other blocked decision (`needs-human`) replaces the author
-    stop, and the flow is blocked in progress on it;
+    stop (only an author stop, never a work stop), and the flow is blocked
+    in progress on it. These stops are terminal, so they also lower the
+    factory's `successRate` and `firstPassYield`, which share the
+    `terminal` denominator;
   - **in progress**: anything else, with its current station and state
     (`queued`, `working` or `blocked`, the latter for a lapsed lease, a
     passed deadline, a person the installation names needed at admission
