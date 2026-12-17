@@ -35,7 +35,7 @@ var floorRoots = []string{"PodSpec", "DeploymentSpec"}
 // Offline, it checks the canonical form, the node image minor, and that every
 // struct and field it names exists in the k8s.io/api of go.mod: that catches
 // a typo, but not a hand-added field newer than the floor. With network
-// access, AI_SDLC_VERIFY_API_FLOOR=1 also regenerates the file in memory and
+// access, AI_SDLC_FLOOR_REGENERATE_CHECK=1 also regenerates the file in memory and
 // requires it to be byte-identical, which catches any hand edit.
 func TestFloorFile(t *testing.T) {
 	f := Load()
@@ -75,7 +75,7 @@ func TestFloorFile(t *testing.T) {
 	if !bytes.Equal(canonical, floorJSON) {
 		t.Fatal("floor.json is not in canonical form; regenerate it with go test ./internal/apifloor -run TestFloorFile -update-api-floor")
 	}
-	if os.Getenv("AI_SDLC_VERIFY_API_FLOOR") == "1" && !*updateFloor {
+	if os.Getenv("AI_SDLC_FLOOR_REGENERATE_CHECK") == "1" && !*updateFloor {
 		generated, err := generate(f.Version, f.KindNodeImage)
 		if err != nil {
 			t.Fatal(err)

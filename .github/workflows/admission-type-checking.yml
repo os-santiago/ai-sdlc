@@ -90,7 +90,7 @@ jobs:
       - name: Check floor.json is exactly k8s.io/api at its version (catches hand edits)
         if: matrix.target == 'floor'
         working-directory: runtime/k8s
-        run: AI_SDLC_VERIFY_API_FLOOR=1 go test -count=1 -run TestFloorFile ./internal/apifloor
+        run: AI_SDLC_FLOOR_REGENERATE_CHECK=1 go test -count=1 -run TestFloorFile ./internal/apifloor
       - name: Build production installation binary
         working-directory: runtime/k8s
         run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/migrator" ./components/migrator/cmd
