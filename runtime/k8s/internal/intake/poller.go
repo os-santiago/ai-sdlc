@@ -76,6 +76,15 @@ type ScanResult struct {
 	// ReadinessInherited lists the issues recorded on an earlier base
 	// revision's recent ready result while their own is checked.
 	ReadinessInherited []ReadinessInherited
+	// Queued lists the held issues this scan recorded an admission-only
+	// revision of (issue #1355): admission decides them now, while they
+	// wait for the lane or readiness. They are not counted in Recorded,
+	// which counts the revisions planning may dispatch.
+	Queued []int
+	// Refused lists the issues whose hold this scan released because
+	// admission refused their admission-only revision: a refused issue
+	// does not wait for the lane.
+	Refused []int
 }
 type lease struct {
 	token    string
@@ -251,6 +260,12 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			if outcome.created {
 				result.Recorded++
 			}
+			if outcome.queued {
+				result.Queued = append(result.Queued, snapshot.Issue.Number)
+			}
+			if outcome.refused {
+				result.Refused = append(result.Refused, snapshot.Issue.Number)
+			}
 			if outcome.held != nil {
 				result.Holds = append(result.Holds, *outcome.held)
 			}
@@ -390,11 +405,30 @@ func (p Poller) snapshot(ctx context.Context, number int) (Snapshot, error) {
 
 // recordOutcome is what record did with one snapshot: recorded a new
 // revision, held the issue for another issue's lane, or neither (unchanged).
+// A held issue whose content admission has not decided yet is recorded as
+// an admission-only revision (queued); a held issue whose admission-only
+// revision admission refused is released (refused is true when a hold
+// ended in this scan).
 type recordOutcome struct {
 	created         bool
+	queued          bool
+	refused         bool
 	held            *Hold
 	laneUnavailable bool
 	readiness       readinessOutcome
+}
+
+// contentKey identifies what the intake recorded for an issue: the content
+// revision, eligibility, configuration and authority, and whether the
+// revision is admission-only (issue #1355). A dispatchable revision keeps
+// the key it had before admission-only revisions existed, so an upgrade
+// records nothing again.
+func contentKey(snapshot Snapshot, admissionOnly bool) string {
+	key := snapshot.Revision + "\x00" + strconv.FormatBool(snapshot.Eligible) + "\x00" + snapshot.ConfigDigest + "\x00" + snapshot.AuthorityRevision
+	if admissionOnly {
+		key += "\x00admission-only"
+	}
+	return authority.Digest([]byte(key))
 }
 
 func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string, observedAt time.Time) (recordOutcome, error) {
@@ -427,15 +461,15 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 		if err := tx.QueryRowContext(ctx, `SELECT content_key,generation FROM intake_heads WHERE repository=$1 AND issue_number=$2 FOR UPDATE`, snapshot.Repository, snapshot.Issue.Number).Scan(&previous, &generation); err != nil {
 			return err
 		}
-		contentKey := authority.Digest([]byte(snapshot.Revision + "\x00" + strconv.FormatBool(snapshot.Eligible) + "\x00" + snapshot.ConfigDigest + "\x00" + snapshot.AuthorityRevision))
-		observe := func(generation int64) error {
+		dispatchKey, queuedKey := contentKey(snapshot, false), contentKey(snapshot, true)
+		observe := func(generation int64, key string) error {
 			result, err := tx.ExecContext(ctx, `INSERT INTO intake_observations(repository,issue_number,generation,config_digest,authority_revision,content_key,observed_at)
 				SELECT $1,$2,$3,$4,$5,$6,$7 FROM intake_cursors
 				WHERE repository=$1 AND config_digest=$4 AND lease_token=$8 AND lease_until>clock_timestamp()
 				ON CONFLICT(repository,issue_number) DO UPDATE
 				SET (generation,config_digest,authority_revision,content_key,observed_at) =
 				(EXCLUDED.generation,EXCLUDED.config_digest,EXCLUDED.authority_revision,EXCLUDED.content_key,EXCLUDED.observed_at)`,
-				snapshot.Repository, snapshot.Issue.Number, generation, snapshot.ConfigDigest, snapshot.AuthorityRevision, contentKey, observedAt, leaseToken)
+				snapshot.Repository, snapshot.Issue.Number, generation, snapshot.ConfigDigest, snapshot.AuthorityRevision, key, observedAt, leaseToken)
 			if err != nil {
 				return errors.New("issue observation persistence failed")
 			}
@@ -445,8 +479,69 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 			}
 			return nil
 		}
-		if previous == contentKey {
-			return observe(generation)
+		if previous == dispatchKey {
+			return observe(generation, dispatchKey)
+		}
+		// The head is this content's admission-only revision (issue #1355):
+		// admission decides it independently of the lane. A refused one
+		// never waits for the lane and is never recorded again for the same
+		// content, so its author gets one decision and one comment, and its
+		// refusal never takes the lane.
+		queuedHead := snapshot.Eligible && previous == queuedKey
+		if queuedHead {
+			refused, err := p.admissionRefused(ctx, tx, snapshot, generation)
+			if err != nil {
+				return err
+			}
+			if refused {
+				released, err := store.ReleaseIssueHoldReport(ctx, tx, snapshot.Repository, snapshot.Issue.Number)
+				if err != nil {
+					return err
+				}
+				outcome.refused = released
+				return observe(generation, queuedKey)
+			}
+		}
+		// write records the snapshot as the issue's next generation: an
+		// admission-only revision while a dispatch-time gate holds it, or
+		// a revision planning may dispatch.
+		write := func(admissionOnly bool) error {
+			key := dispatchKey
+			if admissionOnly {
+				key = queuedKey
+			}
+			snapshot.AdmissionOnly = admissionOnly
+			snapshot.Generation = generation + 1
+			if err := snapshot.Validate(p.Config); err != nil {
+				return err
+			}
+			raw, err := json.Marshal(snapshot)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO intake_revisions(repository,issue_number,revision,generation,config_digest,event_id,payload) VALUES($1,$2,$3,$4,$5,$6,$7)`, snapshot.Repository, snapshot.Issue.Number, snapshot.Revision, snapshot.Generation, snapshot.ConfigDigest, snapshot.ID(), raw); err != nil {
+				return err
+			}
+			if err := delivery.Append(ctx, tx, policy, identity, snapshot.ID(), "admit-issue", raw); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE intake_heads SET content_key=$1,generation=$2 WHERE repository=$3 AND issue_number=$4`, key, snapshot.Generation, snapshot.Repository, snapshot.Issue.Number)
+			return err
+		}
+		// hold ends the transaction for a held issue: its content is
+		// recorded once, admission-only, so admission decides it now; a
+		// later scan only renews the hold (and observes the revision)
+		// until the gate opens.
+		hold := func(h *Hold) error {
+			outcome.held = h
+			if queuedHead {
+				return observe(generation, queuedKey)
+			}
+			if err := write(true); err != nil {
+				return err
+			}
+			outcome.queued = true
+			return observe(snapshot.Generation, queuedKey)
 		}
 		if snapshot.Eligible && !p.ConcurrentLanes {
 			blocker, available, err := p.laneBlocker(ctx, tx, snapshot)
@@ -455,46 +550,30 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 			}
 			outcome.laneUnavailable = !available
 			if blocker > 0 {
-				// Held: nothing is recorded or observed, so no stage can act
-				// on this content, and an earlier revision of the issue keeps
-				// aging out of its evidence window. A later scan reads the
-				// issue and main again and records it once the lane ends.
+				// Held: only an admission-only revision is recorded, so
+				// admission decides it now but no stage generates for it.
+				// A later scan reads the issue and main again and records
+				// the accepted issue once the lane ends.
 				fresh, err := store.HoldIssue(ctx, tx, snapshot.Repository, snapshot.Issue.Number, blocker)
 				if err != nil {
 					return err
 				}
-				outcome.held = &Hold{Issue: snapshot.Issue.Number, Blocker: blocker, Reason: store.LaneHoldReason, Fresh: fresh}
-				return nil
+				return hold(&Hold{Issue: snapshot.Issue.Number, Blocker: blocker, Reason: store.LaneHoldReason, Fresh: fresh})
 			}
 		}
 		if snapshot.Eligible && p.Readiness {
 			// The lane is free: the base revision must be ready too. A held
-			// issue is recorded or observed nowhere, exactly as a lane hold.
+			// issue is recorded admission-only, exactly as a lane hold.
 			gate, err := p.readinessGate(ctx, tx, snapshot, policy)
 			if err != nil {
 				return err
 			}
 			outcome.readiness = gate
 			if gate.hold != nil {
-				outcome.held = gate.hold
-				return nil
+				return hold(gate.hold)
 			}
 		}
-		snapshot.Generation = generation + 1
-		if err := snapshot.Validate(p.Config); err != nil {
-			return err
-		}
-		raw, err := json.Marshal(snapshot)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO intake_revisions(repository,issue_number,revision,generation,config_digest,event_id,payload) VALUES($1,$2,$3,$4,$5,$6,$7)`, snapshot.Repository, snapshot.Issue.Number, snapshot.Revision, snapshot.Generation, snapshot.ConfigDigest, snapshot.ID(), raw); err != nil {
-			return err
-		}
-		if err := delivery.Append(ctx, tx, policy, identity, snapshot.ID(), "admit-issue", raw); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE intake_heads SET content_key=$1,generation=$2 WHERE repository=$3 AND issue_number=$4`, contentKey, snapshot.Generation, snapshot.Repository, snapshot.Issue.Number); err != nil {
+		if err := write(false); err != nil {
 			return err
 		}
 		// A hold of this issue ends when its eligible revision is recorded.
@@ -508,12 +587,35 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 			}
 		}
 		outcome.created = true
-		return observe(snapshot.Generation)
+		return observe(snapshot.Generation, dispatchKey)
 	})
 	if err != nil {
 		return recordOutcome{}, errors.New("intake atomic persistence failed")
 	}
 	return outcome, nil
+}
+
+// admissionRefused reports whether admission refused the issue's
+// admission-only head revision (generation). The read runs under a
+// savepoint: when it cannot run (role provisioning has not granted the
+// admission decision column), the revision counts as not refused, so the
+// issue waits for the lane and is recorded again once it ends, as before
+// issue #1355.
+func (p Poller) admissionRefused(ctx context.Context, tx *sql.Tx, snapshot Snapshot, generation int64) (bool, error) {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT intake_admission_check`); err != nil {
+		return false, err
+	}
+	refused, err := store.AdmissionRefused(ctx, tx, snapshot.Repository, snapshot.Issue.Number, snapshot.Revision, generation)
+	if err != nil {
+		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT intake_admission_check`); rollbackErr != nil {
+			return false, rollbackErr
+		}
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT intake_admission_check`); err != nil {
+		return false, err
+	}
+	return refused, nil
 }
 
 // laneBlocker takes the repository's lane lock and returns another issue

@@ -80,7 +80,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 		d.issues[w.UUID] = w
 	}
 	d.intake(j.Intake)
-	d.intakeHolds(j.IntakeHolds)
+	d.intakeHolds(j.IntakeHolds, j.Admissions)
 	d.workItems(j.WorkItems)
 	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls), repairKinds(j.Repairs))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
@@ -229,9 +229,22 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 // so far (the start is its time minus waitedMs). A released hold is the same
 // event closed (completed), dated at its release. The collector revises
 // these events in place (intakeHold), so a page sees waitedMs grow and the
-// wait close without a second event. A held issue has no intake revision
-// yet; once its lane is free the intake records it and the hold ends.
-func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
+// wait close without a second event.
+//
+// A held issue is recorded admission-only (issue #1355), so admission
+// decides it while it waits: a hold whose issue admission accepted since the
+// hold began carries the attribute decision=accepted, and a lane hold (repository-busy)
+// is then shown as DiagnosticAdmittedWaitingForLane. A refused issue's hold
+// ends at once. Once the lane is free the intake records the accepted issue
+// for dispatch and the hold ends.
+func (d *deriver) intakeHolds(rows []store.FlowIntakeHold, admissions []store.FlowAdmission) {
+	latest := map[link]store.FlowAdmission{}
+	for _, a := range admissions {
+		l := link{repository: a.Repository, issue: a.Issue}
+		if prior, ok := latest[l]; !ok || a.UpdatedAt.After(prior.UpdatedAt) {
+			latest[l] = a
+		}
+	}
 	for _, h := range rows {
 		if !flowevent.IsName(h.Reason) || h.ObservedAt.Before(h.HeldSince) {
 			continue
@@ -244,13 +257,26 @@ func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
 			}
 			kind, at = flowevent.KindCompleted, *h.ReleasedAt
 		}
+		decision := ""
+		diagnostic := h.Reason
+		if a, ok := latest[l]; ok && a.Decision == "accepted" && !a.UpdatedAt.Before(h.HeldSince) {
+			decision = a.Decision
+			if h.Reason == store.LaneHoldReason {
+				diagnostic = DiagnosticAdmittedWaitingForLane
+			}
+		}
 		// A readiness hold (repository-not-ready, migration 0078) carries its
 		// cause (checking, or a definitive readiness cause) as reason.
-		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10), "reason", name(h.Cause))
-		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, h.Reason, at, 0, 0, attributes,
+		attributes := attrs("waitedMs", strconv.FormatInt(ms(at.Sub(h.HeldSince)), 10), "reason", name(h.Cause), "decision", decision)
+		d.emitWithID(flowevent.KindWaiting, "held", l, "intake", "held", kind, diagnostic, at, 0, 0, attributes,
 			h.Repository, strconv.Itoa(h.Issue), "held")
 	}
 }
+
+// DiagnosticAdmittedWaitingForLane is a lane hold (repository-busy) whose
+// issue admission already accepted (issue #1355): admitted, waiting for the
+// repository's lane before it is dispatched into generation.
+const DiagnosticAdmittedWaitingForLane = "admitted-waiting-for-lane"
 
 // intakeHold reports an intake hold event: the collector revises it in place
 // as the hold is renewed or released.

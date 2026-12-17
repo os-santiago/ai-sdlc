@@ -72,6 +72,15 @@ type Snapshot struct {
 	AuthorizedActor   forge.Actor `json:"authorizedActor"`
 	LabelEventID      int64       `json:"labelEventID"`
 	Eligible          bool        `json:"eligible"`
+	// AdmissionOnly marks an eligible revision recorded while a dispatch-time
+	// gate (another issue's repository lane, or the repository readiness
+	// gate) holds the issue (issue #1355): admission decides it at once, so
+	// a refusal reaches the author without waiting for the lane, but
+	// planning never dispatches it. Once the gate opens, the intake records
+	// the accepted issue again from the current base revision, without the
+	// mark, and only that revision is dispatched. A refused one is never
+	// recorded again until its content, labels or authority change.
+	AdmissionOnly bool `json:"admissionOnly,omitempty"`
 }
 
 func (s Snapshot) ContentRevision() string {
@@ -110,6 +119,9 @@ func (s Snapshot) validateContent(c Config) error {
 	}
 	if s.Eligible && (s.Issue.State != "open" || !s.Issue.HasLabel(c.TriggerLabel) || !c.AllowsActor(s.AuthorizedActor) || s.LabelEventID <= 0 || !regexp.MustCompile(`^[a-f0-9]{40}$`).MatchString(s.BaseSHA)) {
 		return errors.New("issue snapshot admission denied")
+	}
+	if s.AdmissionOnly && !s.Eligible {
+		return errors.New("admission-only snapshot must be eligible")
 	}
 	return nil
 }

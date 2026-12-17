@@ -28,8 +28,10 @@ func concurrentLanes() bool { return os.Getenv("AI_SDLC_INTAKE_CONCURRENT_LANES"
 func repositoryReadiness() bool { return os.Getenv("AI_SDLC_INTAKE_REPOSITORY_READINESS") != "off" }
 
 // holdLines are the bounded log lines of a scan's repository lane holds: one
-// line per hold that began in this scan (a renewed hold is not logged again)
-// and one line when the lane check could not run. They name issue numbers
+// line per hold that began in this scan (a renewed hold is not logged again),
+// one per held issue recorded for admission only and one per hold released
+// because admission refused the issue (issue #1355), and one line when the
+// lane check could not run. They name issue numbers
 // and the fixed reason only, never issue content.
 func holdLines(result intake.ScanResult) []string {
 	var lines []string
@@ -42,6 +44,12 @@ func holdLines(result intake.ScanResult) []string {
 			continue
 		}
 		lines = append(lines, fmt.Sprintf("intake held issue #%d: %s (lane of issue #%d is not terminal)", h.Issue, store.LaneHoldReason, h.Blocker))
+	}
+	for _, n := range result.Queued {
+		lines = append(lines, fmt.Sprintf("intake recorded held issue #%d for admission only; it is dispatched once the hold ends and admission accepted it", n))
+	}
+	for _, n := range result.Refused {
+		lines = append(lines, fmt.Sprintf("intake released issue #%d: admission refused it, so it does not wait for the lane", n))
 	}
 	for _, w := range result.ReadinessWarnings {
 		lines = append(lines, fmt.Sprintf("warning: intake recorded issue #%d without a ready repository: %s (base revision %s)", w.Issue, w.Warning, w.Base))

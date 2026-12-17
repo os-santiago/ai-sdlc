@@ -93,8 +93,11 @@ func TestReadinessGateHoldsUntilTheBaseRevisionIsReadyThenRecords(t *testing.T) 
 	if f.readinessState(t, base) != store.ReadinessPending {
 		t.Fatal("the base revision was not requested")
 	}
-	if records, events := f.counts(t); records != 0 || events != 0 {
+	if records, events := f.dispatchCounts(t); records != 0 || events != 0 {
 		t.Fatal("a held issue emitted work", records, events)
+	}
+	if _, queued := f.admissionOnly(t, 70); !queued || len(first.Queued) != 1 {
+		t.Fatalf("the held issue was not recorded for admission %+v", first)
 	}
 	for _, cause := range store.ReadinessCauses {
 		f.finish(t, base, store.ReadinessNotReady, cause)

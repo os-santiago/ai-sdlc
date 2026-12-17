@@ -13,8 +13,15 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # k8s.io modules are 0.x, so a Kubernetes minor release (0.35 -> 0.37)
+      # counts as "minor" and used to hide inside minor-patch (#1282). Such a
+      # bump changes API types the delivery policy must cover and transport
+      # error semantics, so keep it in its own reviewed pull request.
+      kubernetes:
+        patterns: ["k8s.io/*"]
       minor-patch:
         update-types: [minor, patch]
+        exclude-patterns: ["k8s.io/*"]
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"
