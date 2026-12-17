@@ -253,7 +253,9 @@ re-check.
   record without an issue (one forge call). After an install or restore, a
   result is then ready for the doctor before the first issue arrives. It
   then requests it every 30 minutes only while the previous scan recorded or
-  held an issue, so a quiet repository spends no CI on a moving base branch.
+  held an issue (or the previous request failed), so a quiet repository
+  spends no CI on a moving base branch. The request is bounded to 30
+  seconds, so it never delays the scan that follows.
 - **Cache fill.** A `cache-incomplete` record is requested again by the
   intake 30 minutes after it was recorded, at most 4 times (about two hours,
   longer than the installer's one-hour CI cache fill wait). The first

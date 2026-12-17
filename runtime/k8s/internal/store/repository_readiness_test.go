@@ -332,6 +332,44 @@ func TestReadinessCacheIncompleteIsRecheckedByTimeWithinABound(t *testing.T) {
 	if r := f.request(base); r.State != ReadinessNotReady || r.Cause != CauseBaselineRed {
 		t.Fatal("a red baseline was re-checked by time", r)
 	}
+	// A base branch that moves away and back keeps the count: a superseded
+	// automatic re-check requested again does not extend the bound.
+	g := newReadinessFixture(t)
+	f = g
+	other := readinessBase('d')
+	f.request(base)
+	for recheck := 1; recheck <= MaxCacheRechecks; recheck++ {
+		finish(base, CauseCacheIncomplete)
+		age(base, CacheRecheckAfter+time.Minute)
+		if r := f.request(base); r.State != ReadinessPending {
+			t.Fatal("not re-checked", recheck, r.State)
+		}
+	}
+	f.request(other)
+	if r := f.request(base); r.State != ReadinessPending {
+		t.Fatal("the superseded head was not requested again", r.State)
+	}
+	finish(base, CauseCacheIncomplete)
+	age(base, CacheRecheckAfter+time.Minute)
+	if r := f.request(base); r.State != ReadinessNotReady || r.Cause != CauseCacheIncomplete {
+		t.Fatal("moving away and back extended the automatic re-check bound", r.State)
+	}
+}
+
+// A module result is accepted for every path the manifest's Tekton contract
+// admits, also one longer than 200 bytes.
+func TestReadinessRunAcceptsEveryTektonModulePath(t *testing.T) {
+	long := strings.Repeat("a", 67) + "/" + strings.Repeat("b", 66) + "/" + strings.Repeat("c", 66)
+	for _, module := range []string{".", "rest-heroes", long} {
+		if !(ReadinessRun{Pipeline: "maven-build-test", Module: module, Run: 1, State: "passed"}).valid() {
+			t.Fatal("refused", module)
+		}
+	}
+	for _, module := range []string{"", "../x", "a/./b", "/abs", "a b"} {
+		if (ReadinessRun{Pipeline: "maven-build-test", Module: module, Run: 1, State: "passed"}).valid() {
+			t.Fatal("accepted", module)
+		}
+	}
 }
 
 // checking_since is the start of an issue's continuous checking hold: kept
@@ -425,7 +463,7 @@ func TestReadinessHoldShape(t *testing.T) {
 	if _, err := f.admin.Pool.Exec(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause) VALUES($1,10,NULL,'repository-busy','')`, f.repository); err == nil {
 		t.Fatal("a lane hold without a blocker was accepted")
 	}
-	if _, err := f.admin.Pool.Exec(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision) VALUES($1,11,3,'repository-not-ready','baseline-red',$2)`, f.repository, readinessBase('a')); err == nil {
+	if _, err := f.admin.Pool.Exec(`INSERT INTO intake_lane_holds(repository,issue_number,blocking_issue,reason,cause,base_revision,cause_since) VALUES($1,11,3,'repository-not-ready','baseline-red',$2,clock_timestamp())`, f.repository, readinessBase('a')); err == nil {
 		t.Fatal("a readiness hold with a blocker was accepted")
 	}
 }
@@ -491,6 +529,32 @@ func TestReadinessFeedbackJournalOncePerHold(t *testing.T) {
 	}
 	if _, found, _ := f.sender.BeginReadinessFeedback(ctx, f.repository); found {
 		t.Fatal("a superseded row was begun")
+	}
+	// A pending row whose hold no scan renewed within
+	// ReadinessFeedbackRenewed is never begun; it is superseded, and the
+	// hold is journaled again once a scan renews it.
+	seed(23, CauseBaselineRed, 15)
+	c, _ = f.sender.ReadinessFeedbackCandidates(ctx, f.repository)
+	if len(c) != 1 || c[0].IssueNumber != 23 {
+		t.Fatal(c)
+	}
+	if ok, err := f.sender.RecordReadinessFeedback(ctx, c[0]); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE intake_lane_holds SET observed_at=`+minutesAgo(11)+` WHERE repository=$1 AND issue_number=23`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := f.sender.BeginReadinessFeedback(ctx, f.repository); found {
+		t.Fatal("a row whose hold was not renewed was begun")
+	}
+	if n, err := f.sender.SweepReadinessFeedback(ctx, f.repository); err != nil || n != 1 {
+		t.Fatal("sweep of a hold not renewed", n, err)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE intake_lane_holds SET observed_at=clock_timestamp() WHERE repository=$1 AND issue_number=23`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ = f.sender.ReadinessFeedbackCandidates(ctx, f.repository); len(c) != 1 || c[0].IssueNumber != 23 {
+		t.Fatal("a renewed hold is not a candidate again", c)
 	}
 	// Neither the intake nor the worker can touch the journal.
 	if _, err := f.intake.Pool.Exec(`SELECT count(*) FROM readiness_feedback`); err == nil {

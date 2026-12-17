@@ -571,6 +571,18 @@ func TestJournalDerivesToolCallsAndExternalReview(t *testing.T) {
 	if j, err = store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000); err != nil || !j.Partial || len(j.ReviewReplies) != 0 || len(j.ReviewRounds) == 0 {
 		t.Fatal("journal read without the reply policy", err, j.Partial, len(j.ReviewReplies), len(j.ReviewRounds))
 	}
+	// A schema without one of an optional journal's columns (a console that
+	// connects before the migrator applied 0078's hold cause) skips that
+	// journal instead of failing the whole read.
+	if _, err := f.admin.Pool.ExecContext(ctx, `ALTER TABLE intake_lane_holds RENAME COLUMN cause TO cause_before_0078`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.admin.Pool.ExecContext(context.Background(), `ALTER TABLE intake_lane_holds RENAME COLUMN cause_before_0078 TO cause`)
+	})
+	if j, err = store.ReadFlowJournal(ctx, f.console, f.now.Add(-24*time.Hour), 5000); err != nil || !j.Partial || len(j.ReviewRounds) == 0 {
+		t.Fatal("journal read without a granted column", err, j.Partial, len(j.ReviewRounds))
+	}
 }
 
 // The console reads an initial generation's no-change diagnostic (0076)

@@ -140,7 +140,7 @@ func main() {
 		// held an issue (one forge call each): a quiet repository spends no
 		// CI on a base branch that moves.
 		var headRequested time.Time
-		active := false
+		active, headFailed := false, false
 		stop := bootstrap.Periodic(5*time.Second, func(ctx context.Context) {
 			current, _, err := component.Authority()
 			if err != nil || current.Freeze {
@@ -152,9 +152,16 @@ func main() {
 				return
 			}
 			poller := intake.Poller{DB: component.DB, Config: config, Source: client, Authority: component.Authority, ConcurrentLanes: concurrent, Readiness: gate}
-			if gate && intake.HeadReadinessDue(headRequested, time.Now(), active) {
+			// A failed request is retried at the next refresh even while
+			// the repository is quiet; the request is bounded so a blocked
+			// journal or forge never delays the scan.
+			if gate && intake.HeadReadinessDue(headRequested, time.Now(), active || headFailed) {
 				headRequested = time.Now()
-				if line := headReadinessLine(poller.RequestHeadReadiness(ctx)); line != "" {
+				headCtx, cancel := context.WithTimeout(ctx, headReadinessTimeout)
+				r, err := poller.RequestHeadReadiness(headCtx)
+				cancel()
+				headFailed = err != nil && !errors.Is(err, intake.ErrReadinessNotApplicable)
+				if line := headReadinessLine(r, err); line != "" {
 					log.Print(line)
 				}
 			}
@@ -210,6 +217,11 @@ func main() {
 		log.Fatal(err)
 	}
 }
+
+// headReadinessTimeout bounds the proactive request of the base-branch
+// head's readiness (one forge call and one journal transaction), so the scan
+// that follows it always runs.
+const headReadinessTimeout = 30 * time.Second
 
 // headReadinessLine is the log line of the proactive readiness request of
 // the base-branch head, or "" when readiness does not apply. It names the

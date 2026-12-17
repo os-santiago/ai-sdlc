@@ -316,9 +316,12 @@ def funnel_row(observed, verdict, battery, flow):
     if observed == 'delivered':
         return {'state': 'delivered', 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
     view = (flow or {}).get('funnel')
-    if observed == 'in-progress' and isinstance(view, dict) and view.get('held') is True:
+    if (observed == 'in-progress' and isinstance(view, dict) and view.get('held') is True
+            and (not battery or current(flow, battery))):
         # The intake holds the issue: the repository is not ready at its base
-        # revision (issue #1339). In progress, never a stop.
+        # revision (issue #1339). In progress, never a stop. With a battery
+        # trial, only a hold observed in its last attempt counts (an older
+        # snapshot's hold describes an earlier run).
         return {'state': 'held', 'class': funnel.REPOSITORY_NOT_READY, 'phase': funnel.EARLY, 'costMs': None, 'source': verdict}
     if observed in ('in-progress', 'incomplete'):
         return {'state': observed, 'class': None, 'phase': None, 'costMs': None, 'source': verdict}

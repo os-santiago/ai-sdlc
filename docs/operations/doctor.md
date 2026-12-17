@@ -117,7 +117,7 @@ installation report that is unreadable or names another cluster fails
 | `delivery` | workloads in the delivery namespace, when the delivery station is installed | `production-workloads-available`, `delivery-not-enabled` | `production-not-deployed` | `production-workloads-unavailable`, `delivery-namespace-unknown` |
 | `production-url` | the console's configured production link; otherwise the installer's derivation rule ([A6](project-manifest-installation.md#delivery)) | `production-url-configured`, `production-url-not-applicable` | `production-url-derivable`, `production-url-unset`, `production-url-no-node-port`, `production-url-not-kind` | |
 | `intake-cursor` | the newest 300 lines of the intake's log (`kubectl logs`), when the intake runs | `intake-scanning`, `intake-inactive` | `intake-backing-off`, `intake-log-unavailable`, `intake-not-installed` | |
-| `repository-readiness` | the newest 1000 lines of the worker's log (`kubectl logs`), when the worker runs | `repository-ready`, `repository-readiness-unknown`, `worker-inactive` | `repository-readiness-retrying`, `repository-readiness-error`, `worker-log-unavailable`, `worker-not-installed` | `repository-not-ready` |
+| `repository-readiness` | the newest 1000 lines of the worker's log (`kubectl logs`), when the worker runs | `repository-ready`, `repository-readiness-unknown`, `worker-inactive` | `repository-readiness-retrying`, `repository-readiness-error`, `worker-log-unavailable`, `worker-not-installed` | `repository-not-ready`, `repository-readiness-error-held` |
 
 Any check whose read-only command fails reports `fail` with reason
 `check-error`.
@@ -317,9 +317,18 @@ reads the database. The detail gives the `repository`, `baseRevision`,
   --actor <you> --note "<why the cause is fixed>"`.
 - `repository-readiness-retrying` (warning): an attempt hit an
   infrastructure error and is retried with backoff (`cause=infrastructure`).
+  When the line carries `effective=<cause>` (detail `heldUnder`), the base
+  revision's earlier not-ready cause still holds issues while it retries.
 - `repository-readiness-error` (warning): all three attempts failed for an
-  infrastructure reason. The intake then records issues with a warning (fail
-  open). Check Tekton CI (the `tekton-ci` check), then re-check.
+  infrastructure reason and the base revision had no earlier not-ready
+  cause. The intake then records issues with a warning (fail open). Check
+  Tekton CI (the `tekton-ci` check), then re-check.
+- `repository-readiness-error-held` (failure): all three attempts of a
+  re-check failed for an infrastructure reason, and the base revision's
+  earlier not-ready cause (`effective=<cause>`, detail `heldUnder`) still
+  holds issues; nothing proceeds. Fix that cause and Tekton CI (the
+  `tekton-ci` check), then re-check. A `cache-incomplete` cause is also
+  re-checked automatically by time, within its bound.
 - `repository-readiness-unknown`: no readiness attempt in the tail.
   Readiness does not apply to a manifest without a `maven-build-test` tool,
   or no attempt has run yet. A pod restart starts a new log, so this check

@@ -703,7 +703,11 @@ def readiness_inherited_count(run, kubectl):
     readiness (readiness-inherited), or None when the log cannot be read.
     The metric ai_sdlc_intake_readiness_inherited_total counts them over the
     intake's lifetime; this is the doctor's recent window."""
-    result = run(kubectl + list(INTAKE_LOG_READ), capture_output=True, check=False)
+    try:
+        result = run(kubectl + list(INTAKE_LOG_READ), capture_output=True, check=False)
+    except (OSError, subprocess.SubprocessError):
+        # An optional count never hides the worker's readiness result.
+        return None
     if result.returncode != 0:
         return None
     return sum(1 for line in result.stdout.splitlines() if READINESS_INHERITED_LINE.search(line.partition(' ')[2]))

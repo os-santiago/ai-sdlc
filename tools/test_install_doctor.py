@@ -497,6 +497,12 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(result['detail']['inheritedIssues'], 2)
         self.assertEqual(result['detail']['inheritedWindow'], 'last %d intake log lines' % install_doctor.INTAKE_LOG_TAIL)
 
+    def test_readiness_inherited_count_failure_never_hides_the_result(self):
+        for error in (OSError('kubectl missing'), subprocess.TimeoutExpired(['kubectl'], 60)):
+            def run(*args, **kwargs):
+                raise error
+            self.assertIsNone(install_doctor.readiness_inherited_count(run, ['kubectl']))
+
     def test_repository_readiness_retrying_and_error_warn(self):
         result = self.readiness(self.readiness_line(5, 'retrying attempt=2/3 cause=infrastructure'))
         self.assertEqual((result['status'], result['reason']), ('warn', 'repository-readiness-retrying'))

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"regexp"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 )
 
 // Repository readiness (migration 0078, docs/operations/repository-readiness.md,
@@ -93,7 +95,6 @@ var (
 	ReadinessTestName = regexp.MustCompile(`^[A-Za-z0-9_.$#-]{1,100}$`)
 	readinessActor    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$`)
 	readinessRunName  = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,252}$`)
-	readinessModule   = regexp.MustCompile(`^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$`)
 )
 
 // Readiness is one record as the intake and the console read it.
@@ -158,7 +159,10 @@ func (r ReadinessRun) valid() bool {
 	default:
 		return false
 	}
-	return (r.Pipeline == "maven-build-test") && (r.Module == "." || readinessModule.MatchString(r.Module)) && len(r.Module) <= 200 &&
+	// A module is any path the manifest's Tekton contract admits (bounded
+	// by project.MaxManifestBytes), so a valid module's result is never
+	// refused.
+	return (r.Pipeline == "maven-build-test") && project.TektonTargetPath(r.Module, true) &&
 		(r.Run == 1 || r.Run == 2) && (r.PipelineRun == "" || readinessRunName.MatchString(r.PipelineRun))
 }
 
@@ -275,7 +279,10 @@ func RequestReadiness(ctx context.Context, tx *sql.Tx, repository, base string) 
 		return Readiness{}, ErrReadiness
 	}
 	if inserted == 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',attempts=0,auto_rechecks=0,next_attempt_at=clock_timestamp(),requested_at=clock_timestamp(),started_at=NULL,finished_at=NULL
+		// A superseded head is requested again; it keeps its automatic
+		// re-check count (only an operator re-check resets it), so a base
+		// branch that moves back and forth never extends the bound.
+		if _, err := tx.ExecContext(ctx, `UPDATE repository_readiness SET state='pending',attempts=0,next_attempt_at=clock_timestamp(),requested_at=clock_timestamp(),started_at=NULL,finished_at=NULL
  WHERE repository=$1 AND base_revision=$2 AND state='superseded'`, repository, base); err != nil {
 			return Readiness{}, ErrReadiness
 		}
