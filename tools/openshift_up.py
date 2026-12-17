@@ -2623,6 +2623,25 @@ def plan_changed(cluster, plan, expected):
             or list(spec.get('clusterServiceVersionNames') or []) != [expected])
 
 
+def approved_upgrade(cluster, current):
+    """The CSV of an approved upgrade still being installed (status.currentCSV
+    differs from installedCSV and the referenced InstallPlan is approved), or
+    None. A Failed plan is refused."""
+    status = current.get('status') or {}
+    target, installed = status.get('currentCSV'), status.get('installedCSV')
+    ref = install_plan_ref(current)
+    if not target or not installed or target == installed or ref is None or ref[0] != _meta(current).get('namespace'):
+        return None
+    plan = cluster.get(INSTALL_PLAN, ref[1], ref[0])
+    if plan is None or ((plan.get('spec') or {}).get('approved') is not True):
+        return None
+    if ((plan.get('status') or {}).get('phase')) == 'Failed':
+        raise ValueError('InstallPlan ' + sanitized(ref[0], 253) + '/' + sanitized(ref[1], 253) + ' of the upgrade to '
+                         + sanitized(target, 253) + ' failed; inspect it (oc get ' + INSTALL_PLAN + ' -n '
+                         + shlex.quote(sanitized(ref[0], 253)) + ' ' + shlex.quote(sanitized(ref[1], 253)) + ' -o yaml)')
+    return target
+
+
 def upgrade_pending(cluster, current):
     """An installed operator's InstallPlan that waits for approval (a later
     upgrade under Manual approval), or None."""
@@ -2728,6 +2747,12 @@ def wait_csv(cluster, subscription, seconds, owner=None, report=None):
         if phase == 'Failed':
             raise ValueError('ClusterServiceVersion ' + namespace + '/' + sanitized(csv, 253) + ' failed to install')
         if phase == 'Succeeded':
+            upgrading = approved_upgrade(cluster, current)
+            if upgrading is not None:
+                # An approved upgrade (an administrator approved its plan):
+                # wait until installedCSV is the new CSV and it succeeds.
+                return False, ('ClusterServiceVersion ' + sanitized(csv, 253) + ' phase Succeeded; upgrade to '
+                               + sanitized(upgrading, 253) + ' approved, waiting for it to be installed')
             pending = upgrade_pending(cluster, current)
             if pending is not None:
                 report['upgradePending'] = pending
@@ -2763,7 +2788,8 @@ def wait_preinstalled_csv(cluster, package, namespace, seconds):
         if done:
             return True, 'ClusterServiceVersion ' + sanitized(done[0], 253) + ' phase Succeeded'
         failed = sorted(name for name, phase in phases.items() if phase == 'Failed')
-        if failed:
+        if failed and len(failed) == len(phases):
+            # Only Failed CSVs (as refuse_failed_preinstalled_csv): refused.
             raise ValueError('The preinstalled ClusterServiceVersion ' + namespace + '/' + sanitized(failed[0], 253)
                              + ' failed to install; fix the operator, then rerun up')
         return False, '; '.join('ClusterServiceVersion %s phase %s' % (sanitized(n, 253), sanitized(p, 32))
@@ -2939,7 +2965,9 @@ def ensure_pipelines(cluster, config, cluster_uid, objects):
         target = (ours or others)[0]
         report = record(as_subscription(target), 'present' if ours else 'present-not-owned')
         owned = bool(ours)
-        if ours and subscription is not None:
+        if ours:
+            # Owned: an explicitly configured approval applies also with
+            # operators.pipelines.install false (no creation manifest).
             change = converge_approval(cluster, target, configured)
             if change is not None:
                 report['installPlanApproval'] = change

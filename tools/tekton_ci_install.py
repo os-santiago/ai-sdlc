@@ -1124,11 +1124,24 @@ def configure_openshift_pipelines(run, kubectl, lock=None, config=None, attempts
                              + reason + '); nothing was patched, rerun to patch the current object')
         raise ValueError('Cannot patch TektonConfig "' + TEKTON_CONFIG_NAME + '" (kubectl exit %d): %s'
                          % (result.returncode, reason))
+    # The addon gap clears as soon as spec holds pipelineTemplates false; the
+    # operator's reconcile shows in TektonConfig status, so an addon patch
+    # also waits for Ready, within the same attempts, and reports it.
+    addon = any(g.startswith('configuration TektonConfig ') for g in gaps)
     for attempt in range(attempts):
         sleep(4)
         gaps = openshift_pipelines_gaps(run, kubectl, lock, config)
-        if not gaps:
+        if gaps:
+            continue
+        if not addon:
             return {'patched': True, 'reconcileChecks': attempt + 1}
+        if tekton_config_is_ready(read_tekton_config(run, kubectl)):
+            return {'patched': True, 'reconcileChecks': attempt + 1, 'tektonConfigReady': True}
+    if not gaps and addon:
+        # spec is reconciled into the ConfigMaps, but TektonConfig is not
+        # Ready yet: reported, not claimed. openshift up's readiness wait
+        # (wait_tekton_config) and status verify it.
+        return {'patched': True, 'reconcileChecks': attempts, 'tektonConfigReady': False}
     raise ValueError('The OpenShift Pipelines operator did not reconcile the reviewed configuration: ' + '; '.join(gaps))
 
 

@@ -917,8 +917,10 @@ class FakeCluster:
     is installed; records every command, apply and patch."""
 
     def __init__(self, ready=1, flags=None, tekton_config=True, reconcile=True, version='v0.68.2', nodes='node/worker-0',
-                 addon=None, blocked=False):
+                 addon=None, blocked=False, stuck=False):
         self.calls, self.applied, self.dry_runs, self.patches = [], [], 0, []
+        # stuck: TektonConfig stays Ready False after any patch.
+        self.stuck = stuck
         self.ready, self.tekton_config, self.reconcile, self.nodes = ready, tekton_config, reconcile, nodes
         self.runtime_classes = {'kata', 'ai-sdlc-offline'}
         self.version = version
@@ -960,7 +962,10 @@ class FakeCluster:
                 if not self.tekton_config:
                     return completed('')
                 if argv[-1] == 'json':
-                    return completed(json.dumps(tekton_config_item(self.addon, self.blocked)))
+                    item = tekton_config_item(self.addon, self.blocked)
+                    if self.stuck:
+                        item['status']['conditions'][0]['status'] = 'False'
+                    return completed(json.dumps(item))
                 return completed(tekton.TEKTON_CONFIG + '/config')
             if kind in ('pipeline.tekton.dev', 'task.tekton.dev'):
                 return completed(self.names(kind))
@@ -1110,6 +1115,18 @@ class OpenShiftConfigurationTests(unittest.TestCase):
         self.assertEqual(cluster.addon, PARAMS_1_17, 'the refused patch changed nothing')
         self.assertNotIn('resourceVersion', tekton.tekton_config_command(addon=PARAMS_1_17))
 
+    def test_an_addon_patch_reports_tekton_config_readiness_without_claiming_it(self):
+        # The addon gap clears with spec; Ready comes from the operator.
+        cluster = FakeCluster(addon=PARAMS_1_17, blocked=True, stuck=True)
+        sleep = Mock()
+        self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=sleep, attempts=3),
+                         {'patched': True, 'reconcileChecks': 3, 'tektonConfigReady': False})
+        self.assertEqual(sleep.call_count, 3, 'it kept checking the status within the attempts')
+        # A configuration-only patch does not wait for TektonConfig.
+        drifted = FakeCluster(flags={'feature-flags': {'coschedule': 'workspaces'}}, stuck=True)
+        self.assertEqual(tekton.configure_openshift_pipelines(drifted, ['kubectl'], sleep=Mock()),
+                         {'patched': True, 'reconcileChecks': 1})
+
     def test_a_refused_tekton_config_patch_names_a_conflict_only_for_a_conflict(self):
         cases = (('Error from server (Conflict): Operation cannot be fulfilled on tektonconfigs.operator.tekton.dev '
                   '"config": the object has been modified; please apply your changes to the latest version\x1b[31m',
@@ -1137,7 +1154,7 @@ class OpenShiftConfigurationTests(unittest.TestCase):
     def test_configure_closes_a_blocking_addon_with_the_current_list_once(self):
         cluster = FakeCluster(addon=PARAMS_1_17, blocked=True)
         self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=Mock()),
-                         {'patched': True, 'reconcileChecks': 1})
+                         {'patched': True, 'reconcileChecks': 1, 'tektonConfigReady': True})
         self.assertEqual(cluster.patches, [dict(tekton.openshift_tekton_config_patch(addon=PARAMS_1_17),
                                                 metadata={'resourceVersion': '7'})])
         self.assertEqual(cluster.addon, tekton.openshift_addon_params(PARAMS_1_17))

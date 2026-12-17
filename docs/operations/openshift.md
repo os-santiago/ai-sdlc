@@ -333,9 +333,10 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      package already exists under any name, up creates none of the first three
      and only waits for that installation. A sandboxed containers CSV without
      any Subscription counts as preinstalled: up creates none of the three
-     and waits for a CSV in phase `Succeeded`. A preinstalled CSV in phase
-     `Failed` is refused read-only, before the Pipelines step or any other
-     change. One that fails later, while up waits, is refused at that point.
+     and waits for a CSV in phase `Succeeded`. A preinstalled CSV whose only
+     phase is `Failed` (every CSV of the package there has failed) is refused
+     read-only, before the Pipelines step or any other change. The wait
+     applies the same rule if that happens while up waits.
      Then up creates the KataConfig with
      a `kataConfigPoolSelector` (`operators.sandbox.poolSelector`, a Kubernetes
      LabelSelector; by default `node-role.kubernetes.io/master` and
@@ -595,7 +596,8 @@ With Manual:
   under `operators.*.upgradePending` (or `installPending` before the first
   install), with `installPlanApproval` and `startingCSV`.
 - **Changing the mode.** An owned Subscription follows an explicitly
-  configured `installPlanApproval`. When the configured value differs, up
+  configured `installPlanApproval`, also with `operators.pipelines.install:
+  false`. When the configured value differs, up
   changes the Subscription with a merge patch of `spec.installPlanApproval`
   only, which installs and removes nothing, and reports the change. Without
   the key, an existing Subscription keeps its approval. A Subscription up
@@ -634,8 +636,11 @@ oc -n openshift-operators patch installplan.operators.coreos.com INSTALL_PLAN \
   --type merge -p '{"spec":{"approved":true}}'
 ```
 
-Then rerun `./install.sh openshift up --config FILE`. It waits for the new
-CSV and for TektonConfig `config` to be `Ready`.
+Then rerun `./install.sh openshift up --config FILE`. While the
+Subscription's `status.currentCSV` differs from `installedCSV` and the plan it
+refers to is approved, up keeps waiting until `installedCSV` is the new CSV
+and that CSV is `Succeeded`, and refuses an InstallPlan in phase `Failed`.
+It then waits for TektonConfig `config` to be `Ready`.
 
 ## What OpenShift changes
 
@@ -1284,6 +1289,12 @@ When the TektonConfig has no `addon.params`, or cannot be read (offline in
 the rest. The preflight's printed command, the configure step and up's
 early patch all compute the list from the live TektonConfig.
 
+- **After an addon patch,** the configure step also waits, within its
+  reconcile checks, for TektonConfig to report `Ready`. The `pipelineTemplates`
+  gap clears as soon as `spec` holds `false`, while readiness is the
+  operator's observed status. The step reports the result as
+  `tektonConfigReady` rather than claiming it. `openshift up`'s readiness
+  wait and `status` verify it afterwards.
 - **The configure step and up's early patch** carry the read's
   `metadata.resourceVersion` in the merge patch. If the TektonConfig changes
   between the read and the patch, the API server refuses with 409 Conflict,
