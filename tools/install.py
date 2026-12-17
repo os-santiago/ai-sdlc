@@ -94,17 +94,43 @@ TRANSIENT_READ_ERRORS = ('server misbehaving', 'no such host', 'temporary failur
 READ_BACKOFF_SECONDS = (2, 5, 10, 20, 30)
 READ_RETRY_SECONDS = 90
 # A kubectl change is retried only when its request never reached the API
-# server: kubectl could not open a TCP connection (a host resolver blip:
-# "dial tcp: lookup ...", or a refusal, REFUSED) and printed nothing on
-# stdout, where it reports each object it changed (#1245). A server's own
-# error ("Error from server ...", which can quote a webhook's dial error) is
-# never retried. Only these verbs,
-# without an output format (which defers stdout), are retried; streaming,
-# interactive and remote-command verbs never are. Residual case: client-go
-# itself re-sends a write after a 429/5xx with Retry-After; if that re-send's
-# dial fails, the first write may have landed, and a retry then meets
-# AlreadyExists (create) or NotFound (delete) and fails visibly.
+# server: kubectl printed nothing on stdout, where it reports each object it
+# changed (#1245), and every error line is a client-side connection error
+# (#1405): kubectl could not open a TCP connection (a host resolver blip:
+# "dial tcp: lookup ...", or a refusal: "dial tcp ...: connection refused",
+# or REFUSED, kubectl's rewrite of an unwrapped refusal). One unsent marker is
+# not enough: a multi-document apply or create that stored object 1 but lost
+# its response ("read: connection reset by peer") and then could not dial
+# for object 2 prints both errors, one per line
+# (k8s.io/kubectl/pkg/cmd/util/helpers.go, MultipleErrors). _UNSENT_FRAME
+# matches the lines of apply's multi-line "error when retrieving current
+# configuration of:" message that carry no error of their own; any other
+# unrecognised line (a warning, a log line) means the change runs once. A
+# server's own error ("Error from server ...", which can quote a webhook's
+# dial error) is never retried. Only these verbs, without an output format
+# (which defers stdout), are retried; streaming, interactive and
+# remote-command verbs never are.
+#
+# Residual cases, where a dial error follows a request the server may have
+# processed: client-go re-sends a write after a 429/5xx with Retry-After
+# (k8s.io/client-go/rest/request.go); Go's HTTP/2 transport, kubectl's
+# default over TLS, re-sends a request after a GOAWAY or REFUSED_STREAM
+# (both mean unprocessed) and after a peer's RST_STREAM PROTOCOL_ERROR,
+# which does not (golang.org/x/net/http2/transport.go, canRetryError). If
+# such a re-send's new dial is refused, kubectl prints "was refused" though
+# the first copy may have landed; a retry then re-applies the same state, or
+# meets AlreadyExists (create) or NotFound (delete) and fails visibly. Go's
+# HTTP/1.1 transport is not a residual case: it re-sends a request that
+# failed on a reused keep-alive connection only when nothing was written, or
+# when the request is replayable, which a write is not (GET, HEAD, OPTIONS,
+# TRACE, or an Idempotency-Key header that client-go never sets; net/http
+# transport.go shouldRetryRequest and request.go isReplayable, Go 1.25).
 _UNSENT = ('dial tcp', REFUSED)
+# The frame lines of "error when retrieving current configuration of:\n" +
+# resource.Info.String() + "\nfrom server for: ..."
+# (k8s.io/kubectl/pkg/cmd/apply/apply.go, k8s.io/cli-runtime/pkg/resource/visitor.go).
+_UNSENT_FRAME = re.compile(r'error when retrieving current configuration of:|resource: "[^"]*", groupversionkind: "[^"]*"|'
+                           r'name: "[^"]*", namespace: "[^"]*"', re.I)
 _SERVER_ANSWERED = 'error from server'
 _KUBECTL_UNSENT_RETRY = {'apply', 'create', 'patch', 'delete', 'label', 'annotate', 'replace', 'scale', 'set', 'taint'}
 _KUBECTL_READS = {'get', 'api-versions', 'api-resources', 'version', 'auth'}
@@ -193,11 +219,19 @@ def unsent_retry_command(args):
 
 def unsent(result):
     """Whether a failed kubectl result shows its request never reached the
-    API server and that it changed nothing."""
+    API server and that it changed nothing: no stdout, no server answer, and
+    every non-blank stderr line an unsent connection error or a frame line
+    of one, at least one of them an error."""
     stderr = result.stderr.lower() if isinstance(result.stderr, str) else ''
-    return (isinstance(result.stdout, str) and not result.stdout.strip()
-            and any(marker in stderr for marker in _UNSENT)
-            and _SERVER_ANSWERED not in stderr)
+    if not isinstance(result.stdout, str) or result.stdout.strip() or _SERVER_ANSWERED in stderr:
+        return False
+    errors = 0
+    for line in stderr.splitlines():
+        if any(marker in line for marker in _UNSENT):
+            errors += 1
+        elif line.strip() and not _UNSENT_FRAME.fullmatch(line):
+            return False
+    return errors > 0
 
 
 def run(args, sleep=time.sleep, clock=time.monotonic, **kwargs):
