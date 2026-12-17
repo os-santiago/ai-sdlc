@@ -370,8 +370,9 @@ tooltips and the *Definitions* panel).
   that is not a stage's terminal step is `unclassified`. The cause is taken
   only from the deciding event: for a verification refusal or stop its decide
   reason (attribute `decision`, for example `candidate-failed`,
-  `no-test-change`, `already-satisfied`, `candidate-dependencies-unavailable`,
-  `verification-timeout` or `verification-out-of-memory`), else
+  `no-test-change`, `already-satisfied`, `module-mismatch`,
+  `candidate-dependencies-unavailable`, `verification-timeout` or
+  `verification-out-of-memory`), else
   `reason-not-recorded` when the event carries only `reason=comparison-failed`; otherwise its diagnostic, `reason` or `status`
   attribute, else `unknown`. A failed repair names the refusal it was
   repairing (its trigger), for example *Repair refused ·
@@ -629,7 +630,7 @@ column.
   | `generation-no-change` | cause `generation-no-change`, any other or no diagnostic (kept as the cause's `detail`) | late |
   | `baseline-passes-unconfirmed` | a generation `generation-no-change` stop whose `noChange` attribute is `baseline-tests-pass` (#1331): the existing baseline tests pass at the source revision. That does not show the requirement is met (a new feature the tests do not exercise looks the same), so it is unresolved, kept apart for an operator to review | late |
   | `generation-stopped` | any other generation stop, `repair-no-change` included | late |
-  | `verification-refused` | station verification, refused or stopped; also a test-only candidate whose already-satisfied decision the independent reviewer did not explicitly confirm (disagreed, uncertain or not asked; cause `no-failing-test`, issue #1337): unconfirmed, so never resolved | late |
+  | `verification-refused` | station verification, refused or stopped; also a test-only candidate whose already-satisfied decision the independent reviewer did not explicitly confirm (disagreed, uncertain or not asked; cause `no-failing-test`, issue #1337): unconfirmed, so never resolved; and a candidate that changes only modules other than the one its issue declares (cause `module-mismatch`, issue #1353) | late |
   | `repair-stopped` | station repair (a verification repair that ended the flow) | late |
   | `review-rejected` | station review, any cause other than `criterion-conflict` | late |
   | `criterion-conflict` | review cause `criterion-conflict` (#1022) | late |

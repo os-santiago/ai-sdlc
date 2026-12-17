@@ -41,6 +41,9 @@ type fixture struct {
 	adevOverride      []byte
 	sourceOverride    *workspacebundle.Bundle
 	candidateChanges  map[string]string
+	// issueBodyPrefix, when set, starts the verification claim fixture's
+	// issue body (for example a module declaration).
+	issueBodyPrefix string
 	// reviewProofTamper, when set, rewrites the passed review proof before
 	// the publication fixture signs a command over it.
 	reviewProofTamper func([]byte) []byte

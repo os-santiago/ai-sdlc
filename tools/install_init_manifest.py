@@ -55,6 +55,7 @@ what is out of scope.
 """
 import argparse
 from contextlib import contextmanager
+import fnmatch
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -257,6 +258,69 @@ def _maven_modules(root, files):
                 and (root / _prefix(module) / 'src' / 'test').is_dir():
             modules.append(module)
     return modules
+
+
+# Build files that mark a module directory (_repository_modules).
+MODULE_BUILD_FILES = ('pom.xml', 'build.gradle', 'build.gradle.kts', 'package.json', 'go.mod', 'pyproject.toml',
+                      'setup.py', 'Cargo.toml')
+MAX_OUT_OF_SCOPE = 64
+
+
+def _repository_modules(root, files):
+    """Every module directory the checkout declares, tests or not: the Maven
+    root pom's modules, the Gradle settings' includes, and any directory up
+    to two levels deep with a build file of its own (MODULE_BUILD_FILES).
+    Sorted; never the root."""
+    found = set()
+    pom = _xml(_read(root / 'pom.xml'))
+    if pom is not None:
+        for module in list(dict.fromkeys(m.text for m in pom.iter('module') if m.text))[:4 * MAX_MODULES]:
+            module = _clean_module(module)
+            if module and module != '.' and (root / module).is_dir():
+                found.add(module)
+    text = _strip_block_comments(_read(root / 'settings.gradle') or _read(root / 'settings.gradle.kts'))
+    text = re.sub(r'(^|\s)//[^\n]*', r'\1', text)
+    for call in re.findall(r'include\s*\(?([^)\n]*)', text):
+        for name in re.findall(r'["\']([^"\']+)["\']', call):
+            module = _clean_module(name.lstrip(':').replace(':', '/'))
+            if module and module != '.' and (root / module).is_dir():
+                found.add(module)
+    for f in files:
+        directory, _, name = f.rpartition('/')
+        if directory and directory.count('/') <= 1 and name in MODULE_BUILD_FILES:
+            found.add(directory)
+    return sorted(found)
+
+
+def _glob_covers(pattern, directory):
+    """Whether a glob and a directory are one inside the other: their common
+    leading segments match, or the glob reaches '**' (the runtime's
+    scopefit.globCovers)."""
+    for glob_part, dir_part in zip(pattern.split('/'), directory.split('/')):
+        if glob_part == '**':
+            return True
+        if not fnmatch.fnmatchcase(dir_part, glob_part):
+            return False
+    return True
+
+
+def _out_of_scope_modules(root, files, allow):
+    """The repository's modules that no publication allow glob reaches
+    (publication.outOfScopeModules, issue #1353), without documentation or
+    test directories and modules nested in another listed one, at most
+    MAX_OUT_OF_SCOPE."""
+    out = []
+    for module in _repository_modules(root, files):
+        parts = module.lower().split('/')
+        if parts[0] in ('docs', 'doc') or any(p in ('test', 'tests', '__tests__', 'testdata', 'e2e', 'spec', 'it')
+                                              for p in parts):
+            continue
+        if not _path_ok(module) or any(c in module for c in '*?') or any(_glob_covers(g, module) for g in allow):
+            continue
+        if any(module.startswith(o + '/') for o in out):
+            continue
+        out.append(module)
+    return out[:MAX_OUT_OF_SCOPE]
 
 
 def _strip_block_comments(text):
@@ -1907,6 +1971,14 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
         verification, publication = {'go': _go, 'node': _node, 'python': _python}[ecosystem](root, notes)
     _compose_notes(found['compose'], verification.get('services'), notes)
     publication.update(PUBLICATION_LIMITS)
+    outside = _out_of_scope_modules(root, _walk(root), publication['allow'])
+    if outside:
+        publication['outOfScopeModules'] = outside
+        notes.append('publication.outOfScopeModules lists the repository\'s other modules (%s): publication never '
+                     'takes them, and admission refuses an issue that declares only these modules instead of '
+                     'generating a change elsewhere. To deliver to one of them, add its source globs to '
+                     'publication.allow (and its tests to verification) and remove it from this list.'
+                     % ', '.join(_visible(m) for m in outside))
     contexts = [check] if check else _required_checks(found, ecosystem, notes)[0]
     manifest = {'version': VERSION, 'repository': repository, 'baseBranch': 'main', 'verification': verification,
                 'publication': publication,
@@ -2038,7 +2110,11 @@ def validate_manifest(manifest):
             len(v['analysis']['commands']) * v['analysis']['timeoutSeconds'] if 'analysis' in v else 0)
         require(longest <= 1800, 'the 1800 s verification budget with services')
     p = manifest['publication']
-    require(isinstance(p, dict) and set(p) <= {'allow', 'deny', 'maxChangedFiles', 'maxChangedBytes', 'maxFileBytes'}
+    outside = p.get('outOfScopeModules', []) if isinstance(p, dict) else None
+    require(isinstance(p, dict) and set(p) <= {'allow', 'deny', 'maxChangedFiles', 'maxChangedBytes', 'maxFileBytes',
+                                               'outOfScopeModules'}
+            and isinstance(outside, list) and len(outside) <= 64 and len(set(outside)) == len(outside)
+            and all(_path_ok(m) and len(m) <= 256 and '*' not in m and '?' not in m for m in outside)
             and 0 < len(p['allow']) <= 64 and len(p.get('deny', [])) <= 64
             and all(map(_glob_ok, p['allow'] + p.get('deny', [])))
             and 1 <= p['maxChangedFiles'] <= 200 and 1 <= p['maxChangedBytes'] <= 4 * 1024 * 1024

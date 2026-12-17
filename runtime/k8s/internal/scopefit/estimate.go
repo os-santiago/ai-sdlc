@@ -190,16 +190,29 @@ func (s Scope) declarations(title, body string) (declarations [][]string, mentio
 			}
 		}
 	}
-	declare := func(text string) {
+	declare := func(text string, _ bool) {
 		list, rest := s.leadingList(text)
 		if len(list) > 0 {
 			declarations = append(declarations, list)
 		}
 		mention(rest, false)
 	}
+	scanDeclarations(title, body, declare, mention)
+	return declarations, mentioned
+}
+
+// scanDeclarations calls declare with the text of each explicit module
+// declaration of an issue (the title's conventional scope, each
+// "Module:"/"Modules:" line, the first non-empty line of the issue form's
+// module field) and mention with every other text that may name a module
+// (the title's other words, distinctive when bare, "Services:"/
+// "Components:" lines and the field's other lines). Fenced lines, excluded
+// sections and negated lines are skipped. declare's second argument reports
+// the title's scope.
+func scanDeclarations(title, body string, declare func(string, bool), mention func(string, bool)) {
 	rest := title
 	if scope := titleScope.FindStringSubmatch(title); scope != nil {
-		declare(scope[1])
+		declare(scope[1], true)
 		rest = title[len(scope[0]):]
 	}
 	for _, m := range titleWord.FindAllStringSubmatch(rest, -1) {
@@ -227,7 +240,7 @@ func (s Scope) declarations(title, body string) (declarations [][]string, mentio
 		}
 		switch m := moduleLine.FindStringSubmatch(line); {
 		case m != nil:
-			declare(m[1])
+			declare(m[1], false)
 		case labelLine.MatchString(line):
 			mention(labelLine.FindStringSubmatch(line)[1], false)
 		case inField && strings.TrimSpace(line) != "" && !noAnswer.MatchString(line):
@@ -235,11 +248,10 @@ func (s Scope) declarations(title, body string) (declarations [][]string, mentio
 				mention(line, false)
 			} else {
 				fieldAnswered = true
-				declare(line)
+				declare(line, false)
 			}
 		}
 	}
-	return declarations, mentioned
 }
 
 // noAnswer is an unanswered issue-form field.
@@ -258,6 +270,9 @@ func (s Scope) leadingList(text string) (list []string, rest string) {
 		token := strings.Trim(raw, "`*_'\"")
 		end := strings.TrimRight(token, ".;:")
 		m := s.moduleNamed(end, false)
+		if m == "" {
+			m = s.outsideNamed(end)
+		}
 		if m == "" {
 			return list, text[locs[i][0]:]
 		}
@@ -289,6 +304,29 @@ func (s Scope) moduleNamed(value string, distinctive bool) string {
 	found := ""
 	for _, m := range s.modules {
 		if m != "." && strings.Contains(m, "/") && m[strings.LastIndex(m, "/")+1:] == value {
+			if found != "" {
+				return ""
+			}
+			found = m
+		}
+	}
+	return found
+}
+
+// outsideNamed is the out-of-scope module (publication.outOfScopeModules) a
+// value names exactly, or by its last segment when that is unique among
+// them, or "". Only an explicit declaration names one (leadingList): a
+// mention of an out-of-scope module is no evidence.
+func (s Scope) outsideNamed(value string) string {
+	if value == "" || value == "." || len(value) > 200 {
+		return ""
+	}
+	if slices.Contains(s.outside, value) {
+		return value
+	}
+	found := ""
+	for _, m := range s.outside {
+		if strings.Contains(m, "/") && m[strings.LastIndex(m, "/")+1:] == value {
 			if found != "" {
 				return ""
 			}

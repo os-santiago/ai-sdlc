@@ -60,6 +60,11 @@ type Scope struct {
 	// roots are the directories found right after a module in an allow
 	// prefix ("src"): a path that starts with one is module-relative.
 	roots map[string]bool
+	// outside are the manifest's out-of-scope modules
+	// (publication.outOfScopeModules, issue #1353) that no allow glob
+	// reaches and that are no known module: only an explicit declaration
+	// names one, and a declaration of only these is out of bounds.
+	outside []string
 }
 
 type glob struct {
@@ -115,6 +120,19 @@ func FromManifest(m project.Manifest) (Scope, bool) {
 		for _, dir := range m.Tekton.NpmDirectories {
 			addModule(dir)
 		}
+	}
+	// An out-of-scope module the allow list reaches, or one that holds or
+	// is inside a known module (a Tekton module, an npm directory), is no
+	// evidence: publication could take part of it. Only an explicit
+	// declaration names the others; a path in one stays an unknown path.
+	for _, dir := range m.Publication.OutOfScopeModules {
+		if dir == "" || slices.Contains(s.outside, dir) || documentation(dir) || testPath(dir) ||
+			s.moduleAllowed(dir) || slices.ContainsFunc(s.modules, func(known string) bool {
+			return known == dir || strings.HasPrefix(known, dir+"/") || strings.HasPrefix(dir, known+"/")
+		}) {
+			continue
+		}
+		s.outside = append(s.outside, dir)
 	}
 	// Longest first (then by name), so moduleFor finds the closest module.
 	slices.SortFunc(s.modules, func(a, b string) int {
@@ -235,10 +253,11 @@ func (s Scope) moduleFor(p string) string {
 	return ""
 }
 
-// Known reports whether name is one of the scope's module directories or
-// allow-glob surfaces: the only names an Estimate reports.
+// Known reports whether name is one of the scope's module directories
+// (out-of-scope modules included) or allow-glob surfaces: the only names an
+// Estimate reports.
 func (s Scope) Known(name string) bool {
-	if slices.Contains(s.modules, name) {
+	if slices.Contains(s.modules, name) || slices.Contains(s.outside, name) {
 		return true
 	}
 	for _, g := range s.globs {

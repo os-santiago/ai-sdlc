@@ -329,9 +329,23 @@ A change to a key file is a harness change and is refused, except Maven
   test configuration) may not change.
 - `maxChangedFiles` (proposal: 8), `maxChangedBytes` (64 KiB, counting each
   changed file's whole new content) and `maxFileBytes` (32 KiB).
+- `outOfScopeModules` (optional): the repository's other modules, which
+  publication never takes. The proposal lists every module the checkout
+  declares (Maven and Gradle modules, directories with their own build file)
+  that no `allow` glob reaches, for example `ui-super-heroes` when only the
+  REST services are verified. Admission refuses an issue whose module
+  declaration names only these modules (`scope-out-of-bounds`, see
+  [scope fit](operations/admission-feedback.md#scope-fit-1338)) instead of
+  letting the generator change another module. The list grants and denies no
+  path. To deliver to one of these modules, add its source globs to `allow`
+  (and its tests to `verification`) and remove it from the list.
 
 A candidate outside them is refused as `out-of-publication-scope` or
 `delta-too-large` ([publication scope refusals](operations/verification-repair.md#publication-scope-refusals)).
+An issue that declares one module (a `type(module):` title, a `Module:` line
+or the issue form's module field) must be changed in that module: a
+candidate that changes only other modules is refused as `module-mismatch`
+([module mismatch refusals](operations/verification-repair.md#module-mismatch-refusals)).
 Raise a limit only when your typical change needs it; otherwise **split big
 issues**: one observable outcome per issue, each small enough to change a
 handful of files with its tests. Write each with an `## Acceptance criteria`

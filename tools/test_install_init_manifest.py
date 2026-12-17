@@ -1507,6 +1507,11 @@ class ValidationTests(unittest.TestCase):
             ('merge', 'humanApprovals', 1),
             ('merge', 'strictChecks', False),
             ('publication', 'maxFileBytes', 10 ** 6),
+            ('publication', 'outOfScopeModules', ['ui/**']),
+            ('publication', 'outOfScopeModules', ['../ui']),
+            ('publication', 'outOfScopeModules', ['ui', 'ui']),
+            ('publication', 'outOfScopeModules', 'ui'),
+            ('publication', 'outOfScopeModules', ['m%d' % i for i in range(65)]),
         ]
         for section, key, value in cases:
             with self.subTest(key=key):
@@ -1526,6 +1531,36 @@ class ValidationTests(unittest.TestCase):
         manifest['comment'] = 'REVIEW BEFORE USE'
         with self.assertRaisesRegex(ValueError, 'top-level'):
             init.validate_manifest(manifest)
+
+
+class OutOfScopeModuleTests(unittest.TestCase):
+    """publication.outOfScopeModules (issue #1353): the repository's other
+    modules, which admission's scope fit refuses as the only declared ones."""
+
+    def propose(self, fixture, files=None, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(dict(FIXTURES[fixture], **(files or {})), directory)
+            return init.propose_manifest('example/' + fixture, root, **options)
+
+    def test_lists_the_modules_publication_never_takes(self):
+        manifest, notes = self.propose('quarkus-super-heroes')
+        self.assertEqual(manifest['publication']['outOfScopeModules'], ['ui-super-heroes'])
+        self.assertTrue(any('publication.outOfScopeModules lists' in n and 'ui-super-heroes' in n for n in notes))
+        # Modules left out with --module are out of scope too.
+        manifest, _ = self.propose('quarkus-super-heroes', modules=['rest-villains'])
+        self.assertEqual(manifest['publication']['outOfScopeModules'], ['rest-fights', 'rest-heroes', 'ui-super-heroes'])
+
+    def test_never_lists_reached_documentation_or_test_directories(self):
+        extra = {'docs/pom.xml': pom('docs'), 'e2e/package.json': '{}', 'tools/cli/go.mod': 'module x\n',
+                 'deep/a/b/pom.xml': pom('deep')}
+        manifest, _ = self.propose('quarkus-super-heroes', extra)
+        self.assertEqual(manifest['publication']['outOfScopeModules'], ['tools/cli', 'ui-super-heroes'])
+        # A repository whose allow list reaches everything lists nothing.
+        manifest, _ = self.propose('go', {'tools/cli/go.mod': 'module x\n'})
+        self.assertNotIn('outOfScopeModules', manifest['publication'])
+        self.assertTrue(init._glob_covers('**/*.go', 'tools/cli'))
+        self.assertTrue(init._glob_covers('rest-*/src/main/java/**', 'rest-heroes'))
+        self.assertFalse(init._glob_covers('rest-villains/src/main/java/**', 'ui-super-heroes'))
 
 
 class OutputTests(unittest.TestCase):

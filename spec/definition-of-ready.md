@@ -240,7 +240,10 @@ RD5  Modules are the manifest's module directories: an allow glob's prefix
        and the comment list the declaration's modules by their manifest
        names.
      - scope-out-of-bounds (refused, needs-clarification): no named file is
-       inside the scope, and either every declared module is out of scope,
+       inside the scope, and either every declared module is out of scope
+       (a known module no allow glob reaches, or one the manifest lists in
+       publication.outOfScopeModules; only an explicit declaration names
+       those, issue #1353),
        or no declared module is in scope and the title or a criterion names
        a file publication can never take (always denied such as .github/,
        a deny glob, or in no module the allow list reaches). Evidence cut by

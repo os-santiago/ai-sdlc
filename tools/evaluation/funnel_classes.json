@@ -409,6 +409,15 @@
       "phase": "late"
     },
     {
+      "category": "verification-refused",
+      "station": "verification",
+      "cause": "module-mismatch",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "verification-refused",
+      "phase": "late"
+    },
+    {
       "category": "repair-refused",
       "station": "repair",
       "cause": "terminal-rejection",
