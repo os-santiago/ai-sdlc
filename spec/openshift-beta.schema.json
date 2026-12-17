@@ -58,6 +58,16 @@
               "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
               "maxLength": 63,
               "description": "Default redhat-operators"
+            },
+            "installPlanApproval": {
+              "enum": ["Manual", "Automatic"],
+              "description": "default Automatic. Manual: openshift up approves only the first InstallPlan of a Subscription it created, when it installs exactly the expected CSV (startingCSV, or the channel head at install time); later upgrades wait for an operator to approve them. Manual is namespace-wide in OLM: every InstallPlan of the Subscription's namespace (openshift-operators for Pipelines) becomes Manual, also for operators up does not own. When set, an owned Subscription with another value is patched to this one"
+            },
+            "startingCSV": {
+              "type": "string",
+              "pattern": "^openshift-pipelines-operator-rh\\.[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$",
+              "maxLength": 253,
+              "description": "optional: the reviewed ClusterServiceVersion to install first, such as openshift-pipelines-operator-rh.v1.2.3 (spec.startingCSV of a Subscription up creates)"
             }
           }
         },
@@ -87,6 +97,16 @@
               "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
               "maxLength": 63,
               "description": "kata only; default redhat-operators"
+            },
+            "installPlanApproval": {
+              "enum": ["Manual", "Automatic"],
+              "description": "kata only; default Automatic. Manual: openshift up approves only the first InstallPlan of a Subscription it created, when it installs exactly the expected CSV (startingCSV, or the channel head at install time); later upgrades wait for an operator to approve them. Manual is namespace-wide in OLM: every InstallPlan of the Subscription's namespace (openshift-operators for Pipelines) becomes Manual, also for operators up does not own. When set, an owned Subscription with another value is patched to this one"
+            },
+            "startingCSV": {
+              "type": "string",
+              "pattern": "^sandboxed-containers-operator\\.[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$",
+              "maxLength": 253,
+              "description": "kata only; optional: the reviewed ClusterServiceVersion to install first, such as sandboxed-containers-operator.v1.2.3 (spec.startingCSV of a Subscription up creates)"
             },
             "acknowledgeNoKernelSandbox": {
               "type": "boolean",
