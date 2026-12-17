@@ -129,12 +129,16 @@ PIPELINES_PACKAGE = 'openshift-pipelines-operator-rh'
 OSC_NAMESPACE = tekton_ci_install.SANDBOXED_CONTAINERS_NAMESPACE
 OSC_PACKAGE = 'sandboxed-containers-operator'
 INSTALL_PLAN = 'installplans.operators.coreos.com'
-# The owned Subscriptions' installPlanApproval (#1394): Manual by default, so
-# a vendor release never changes a reviewed installation without an
-# operator's decision; up approves only the first InstallPlan
-# (initial_install_plan).
+# The owned Subscriptions' installPlanApproval (#1394): Automatic by default.
+# Manual is an opt-in (operators.*.installPlanApproval): OLM then generates
+# every InstallPlan of the Subscription's namespace as Manual, also for
+# Subscriptions up does not own (manual_approval_scope), and up approves only
+# the first InstallPlan of a Subscription it created (initial_install_plan).
 INSTALL_PLAN_APPROVALS = ('Manual', 'Automatic')
-DEFAULT_INSTALL_PLAN_APPROVAL = 'Manual'
+DEFAULT_INSTALL_PLAN_APPROVAL = 'Automatic'
+# kubectl's message when a JSON patch test operation fails (the InstallPlan
+# changed under the approval).
+APPROVAL_CHANGED_MARKER = 'test operation failed'
 SUBSCRIPTION_OPTIONS = ('installPlanApproval', 'startingCSV')
 TEKTON_ADDON = 'tektonaddons.operator.tekton.dev'
 TEKTON_INSTALLER_SET = 'tektoninstallersets.operator.tekton.dev'
@@ -1540,14 +1544,34 @@ def kata_pool_selector(config):
 
 
 INSTALL_PLAN_APPROVAL_NOTE = (
-    'Manual unless operators.*.installPlanApproval is Automatic. On a Subscription up created, up approves only its '
-    'first InstallPlan, and only when it installs exactly the expected CSV (operators.*.startingCSV, or the channel '
-    'head OLM resolved at install time, status.currentCSV) and nothing else; later upgrades wait for an operator to '
-    'approve them (reported as upgradePending). An owned Subscription with another installPlanApproval (Automatic '
-    'before #1394) is patched to the configured value; a Subscription up did not create is never changed or approved')
+    'Automatic unless operators.*.installPlanApproval is Manual. With Manual, up approves only the first InstallPlan '
+    'of a Subscription it created, and only when it installs exactly the expected CSV (operators.*.startingCSV, or '
+    'the channel head OLM resolved at install time, status.currentCSV) and nothing else; later upgrades wait for an '
+    'operator to approve them (reported as upgradePending). An owned Subscription follows an explicitly configured '
+    'installPlanApproval (a patch, reported); without one it keeps its approval. A Subscription up did not create is '
+    'never changed or approved')
+MANUAL_SCOPE_NOTE = (
+    'Manual approval is namespace-wide in OLM: while any Subscription of a namespace is Manual, every InstallPlan '
+    'generated there is Manual, so the other Subscriptions of %s (and any added later) wait for an administrator to '
+    'approve their installs and upgrades too%s')
 EARLY_TEKTON_CONFIG_PATCH_NOTE = (
-    'install.configureOpenShiftPipelines: when TektonConfig config is not Ready and its pipelineTemplates addon is on, '
-    'the reviewed TektonConfig patch is applied before the readiness wait (once), instead of in the bootstrap tier')
+    'install.configureOpenShiftPipelines: with installerIdentity.mode serviceaccount, only when TektonConfig config '
+    'is not Ready because the pipelines templates installer set is refused (#1394), up checks the Tekton minimum '
+    'version and applies the reviewed patch (configure_openshift_pipelines, refused while the operator is not ready) '
+    'before the readiness wait instead of in the bootstrap tier. With installerIdentity.mode kubeconfig up never '
+    'patches early (the installer applies the patch after its own preflights); a readiness timeout then prints the '
+    'administrator command')
+
+
+def manual_scope_notes(config):
+    """plan: the namespace-wide effect of each opted-in Manual approval."""
+    operators = config.get('operators', {})
+    notes = {}
+    if operators.get('pipelines', {}).get('installPlanApproval') == 'Manual':
+        notes['pipelines'] = MANUAL_SCOPE_NOTE % (OPERATORS_NAMESPACE, ', which holds every globally installed operator')
+    if operators.get('sandbox', {}).get('installPlanApproval') == 'Manual':
+        notes['sandbox'] = MANUAL_SCOPE_NOTE % (OSC_NAMESPACE, ' when other Subscriptions share it (up warns then)')
+    return notes
 
 
 def plan_up(config):
@@ -1557,6 +1581,7 @@ def plan_up(config):
     registry = config['install'].get('deliveryRegistry') or {}
     steps = []
     objects = prerequisite_objects(config)
+    scope = manual_scope_notes(config)
     if 'pipelinesSubscription' in objects:
         steps.append({'step': 'openshift-pipelines', 'createIfAbsent': [objects['pipelinesSubscription']],
                       'skippedWhen': 'any Subscription of the package exists (any name or namespace), or TektonConfig config, '
@@ -1564,6 +1589,7 @@ def plan_up(config):
                       'waitFor': ['ClusterServiceVersion phase Succeeded', 'TektonConfig config Ready',
                                   'Tekton CRDs and deployments (openshift_pipelines_gaps)'],
                       'installPlanApproval': INSTALL_PLAN_APPROVAL_NOTE,
+                      **({'namespaceWideEffect': scope['pipelines']} if 'pipelines' in scope else {}),
                       **({'tektonConfigPatch': EARLY_TEKTON_CONFIG_PATCH_NOTE} if configures_pipelines(config) else {}),
                       'timeoutSeconds': limits['operatorSeconds']})
     elif config['install'].get('tektonCI'):
@@ -1572,6 +1598,7 @@ def plan_up(config):
         steps.append({'step': 'sandboxed-containers',
                       'createIfAbsent': [objects[k] for k in ('sandboxNamespace', 'sandboxOperatorGroup', 'sandboxSubscription')],
                       'waitFor': ['ClusterServiceVersion phase Succeeded'], 'installPlanApproval': INSTALL_PLAN_APPROVAL_NOTE,
+                      **({'namespaceWideEffect': scope['sandbox']} if 'sandbox' in scope else {}),
                       'timeoutSeconds': limits['operatorSeconds']})
         steps.append({'step': 'kataconfig', 'createIfAbsent': [objects['kataConfig']],
                       'poolSelectorCheck': 'read-only, before any change: the selector must match a worker; on a cluster '
@@ -2496,8 +2523,13 @@ def installer_identity_status(cluster, config, cluster_uid, recorded):
 
 def approve_command(namespace, name):
     """The command an administrator runs to approve a reviewed InstallPlan."""
-    return ('oc patch ' + INSTALL_PLAN + ' ' + shlex.quote(name) + ' -n ' + shlex.quote(namespace)
-            + ' --type merge -p \'{"spec":{"approved":true}}\'')
+    return ('oc patch ' + INSTALL_PLAN + ' ' + shlex.quote(sanitized(name, 253)) + ' -n '
+            + shlex.quote(sanitized(namespace, 253)) + ' --type merge -p \'{"spec":{"approved":true}}\'')
+
+
+def _names(items):
+    """CSV or plan names for a message, sanitized."""
+    return ', '.join(sanitized(item, 253) for item in items) or 'nothing'
 
 
 def install_plan_ref(current):
@@ -2530,30 +2562,38 @@ def expected_csv(current):
             or ((current.get('status') or {}).get('currentCSV')))
 
 
-def initial_install_plan(cluster, current):
-    """For a Subscription up created, with Manual approval and no installed
-    CSV yet: approve exactly its first InstallPlan, only when the plan
-    installs exactly the expected CSV (expected_csv) and nothing else (in a
-    shared namespace such as openshift-operators one InstallPlan can carry
-    other Subscriptions' upgrades). The approval is a JSON patch that tests
-    the plan's CSV list and approved false first. An InstallPlan of an
-    upgrade (an installed CSV exists) is never approved: it waits for an
-    operator. Returns the approval record, or None."""
+def initial_install_plan(cluster, current, cluster_uid, cluster_name, package):
+    """Only for a Subscription of package that up created (is_up_owned),
+    with Manual approval (an explicit opt-in) and no installed CSV yet:
+    approve exactly its first InstallPlan, only when the plan installs
+    exactly the expected CSV (expected_csv) and nothing else (in a shared
+    namespace such as openshift-operators one InstallPlan can carry other
+    Subscriptions' upgrades). The approval is a JSON patch that tests the
+    plan's CSV list and approved false first. An InstallPlan of an upgrade
+    (an installed CSV exists) is never approved: it waits for an operator.
+    Before OLM resolves currentCSV, or when the plan changed under the
+    approval (the test failed: OLM regenerated it), nothing is approved and
+    the caller's wait reads again (bounded by timeouts.operatorSeconds).
+    Returns the approval record, or None."""
     spec, status = current.get('spec') or {}, current.get('status') or {}
+    if not is_up_owned(current, cluster_uid, cluster_name) or spec.get('name') != package:
+        return None
     if spec.get('installPlanApproval') != 'Manual' or status.get('installedCSV'):
         return None
     plan = pending_install_plan(cluster, current)
-    if plan is None:
-        return None
     expected = expected_csv(current)
-    subscription = _meta(current)['namespace'] + '/' + _meta(current)['name']
-    if not expected or plan['csvs'] != [expected]:
-        raise ValueError('InstallPlan ' + plan['namespace'] + '/' + plan['name'] + ' of Subscription ' + subscription
-                         + ' installs ' + (', '.join(plan['csvs']) or 'nothing') + ', not exactly '
-                         + (expected or 'a resolved CSV') + '; up approves only that one CSV and changed nothing. '
-                         'Review the plan (oc get ' + INSTALL_PLAN + ' ' + plan['name'] + ' -n ' + plan['namespace']
-                         + ' -o yaml) and approve it yourself (' + approve_command(plan['namespace'], plan['name'])
-                         + '), or set operators.*.startingCSV, then rerun up')
+    if plan is None or not expected:
+        return None
+    subscription = sanitized(_meta(current)['namespace'], 253) + '/' + sanitized(_meta(current)['name'], 253)
+    where = sanitized(plan['namespace'], 253) + '/' + sanitized(plan['name'], 253)
+    if plan['csvs'] != [expected]:
+        raise ValueError('InstallPlan ' + where + ' of Subscription ' + subscription + ' installs ' + _names(plan['csvs'])
+                         + ', not exactly ' + _names([expected]) + '; up approves only that one CSV and approved no '
+                         'InstallPlan (what this run created or changed stays for a rerun). Review the plan (oc get '
+                         + INSTALL_PLAN + ' ' + shlex.quote(sanitized(plan['name'], 253)) + ' -n '
+                         + shlex.quote(sanitized(plan['namespace'], 253)) + ' -o yaml) and approve it yourself ('
+                         + approve_command(plan['namespace'], plan['name']) + '), or set operators.*.startingCSV, then '
+                         'rerun up')
     operations = [{'op': 'test', 'path': '/spec/clusterServiceVersionNames', 'value': [expected]},
                   {'op': 'test', 'path': '/spec/approved', 'value': False},
                   {'op': 'replace', 'path': '/spec/approved', 'value': True}]
@@ -2561,10 +2601,12 @@ def initial_install_plan(cluster, current):
                                             '-p', json.dumps(operations, sort_keys=True)], capture_output=True, check=False)
     if result.returncode != 0:
         error = (result.stderr or '').strip().splitlines()
-        raise ValueError('Cannot approve InstallPlan ' + plan['namespace'] + '/' + plan['name'] + ' (kubectl exit %d): %s'
-                         % (result.returncode, error[-1] if error else 'no detail'))
-    print('Approved InstallPlan ' + plan['namespace'] + '/' + plan['name'] + ' of Subscription ' + subscription
-          + ' (' + expected + '); later upgrades wait for an operator to approve them', file=sys.stderr, flush=True)
+        if any(APPROVAL_CHANGED_MARKER in line for line in error):
+            return None
+        raise ValueError('Cannot approve InstallPlan ' + where + ' (kubectl exit %d): %s'
+                         % (result.returncode, sanitized(error[-1]) if error else 'no detail'))
+    print('Approved InstallPlan ' + where + ' of Subscription ' + subscription + ' (' + _names([expected]) + '); later '
+          'upgrades wait for an operator to approve them', file=sys.stderr, flush=True)
     return {'name': plan['name'], 'namespace': plan['namespace'], 'csv': expected, 'action': 'approved'}
 
 
@@ -2579,31 +2621,54 @@ def upgrade_pending(cluster, current):
     return dict(plan, approve=approve_command(plan['namespace'], plan['name']))
 
 
-def converge_approval(cluster, current, desired):
-    """An owned Subscription keeps the configured installPlanApproval: one
-    created as Automatic before #1394 becomes Manual (a merge patch of
-    spec.installPlanApproval only; nothing is installed or removed). Never
+def converge_approval(cluster, current, configured):
+    """An owned Subscription follows an explicitly configured
+    operators.*.installPlanApproval (configured None: not set, nothing
+    changes; an earlier Subscription keeps its approval). A merge patch of
+    spec.installPlanApproval only; nothing is installed or removed. Never
     called for a Subscription up did not create. Returns the change, or None."""
-    want = desired['spec']['installPlanApproval']
     have = (current.get('spec') or {}).get('installPlanApproval') or 'Automatic'
-    if have == want:
+    if configured is None or have == configured:
         return None
     meta = _meta(current)
     cluster.run(cluster.kubectl + ['patch', SUBSCRIPTION, meta['name'], '-n', meta['namespace'], '--type', 'merge', '-p',
-                                   json.dumps({'spec': {'installPlanApproval': want}}, sort_keys=True)],
+                                   json.dumps({'spec': {'installPlanApproval': configured}}, sort_keys=True)],
                 capture_output=True)
-    current.setdefault('spec', {})['installPlanApproval'] = want
-    print('Changed installPlanApproval of Subscription ' + meta['namespace'] + '/' + meta['name'] + ' (created by up) from '
-          + have + ' to ' + want + (': later operator upgrades wait for an operator to approve their InstallPlan'
-                                    if want == 'Manual' else ''), file=sys.stderr, flush=True)
-    return {'from': have, 'to': want}
+    current.setdefault('spec', {})['installPlanApproval'] = configured
+    print('Changed installPlanApproval of Subscription ' + sanitized(meta['namespace'], 253) + '/'
+          + sanitized(meta['name'], 253) + ' (created by up) from ' + sanitized(have, 16) + ' to ' + configured
+          + ' (operators.*.installPlanApproval)', file=sys.stderr, flush=True)
+    return {'from': have, 'to': configured}
 
 
-def wait_csv(cluster, subscription, seconds, approve=False, report=None):
-    """Wait for the Subscription's CSV to succeed. With approve (a
-    Subscription up created), its first InstallPlan is approved when it
-    installs exactly the expected CSV (initial_install_plan); the approval
-    and any pending upgrade are recorded in report."""
+def manual_approval_scope(cluster, subscription, cluster_uid, cluster_name):
+    """For a Manual owned Subscription: OLM generates every InstallPlan of
+    its namespace as Manual while any Subscription there is Manual, so in a
+    namespace shared with other Subscriptions (openshift-operators always
+    is) their upgrades wait for approval too. Returns the warning (printed),
+    or None."""
+    if (subscription.get('spec') or {}).get('installPlanApproval') != 'Manual':
+        return None
+    namespace = _meta(subscription)['namespace']
+    others = [item for item in cluster.get(SUBSCRIPTION, namespace=namespace)
+              if not is_up_owned(item, cluster_uid, cluster_name)]
+    if namespace != OPERATORS_NAMESPACE and not others:
+        return None
+    warning = ('installPlanApproval Manual on Subscription ' + namespace + '/' + _meta(subscription)['name'] + ': OLM '
+               'generates every InstallPlan in namespace ' + namespace + ' as Manual while it is there, so the %d other '
+               'Subscription(s) of that namespace, and any added later, wait for an administrator to approve their '
+               'installs and upgrades too (docs/operations/openshift.md#operator-upgrades-installplan-approval)'
+               % len(others))
+    print('WARNING: ' + warning, file=sys.stderr, flush=True)
+    return warning
+
+
+def wait_csv(cluster, subscription, seconds, owner=None, report=None):
+    """Wait for the Subscription's CSV to succeed. owner (cluster UID,
+    cluster name, package) for a Subscription up created: its first
+    InstallPlan is approved when it installs exactly the expected CSV
+    (initial_install_plan). The approval and any pending upgrade are
+    recorded in report."""
     namespace, name = subscription['metadata']['namespace'], subscription['metadata']['name']
     report = {} if report is None else report
 
@@ -2614,34 +2679,35 @@ def wait_csv(cluster, subscription, seconds, approve=False, report=None):
                   if c.get('type') == 'ResolutionFailed' and c.get('status') == 'True']
         if failed:
             raise ValueError('OLM cannot resolve Subscription ' + namespace + '/' + name + ': '
-                             + (failed[0].get('message') or failed[0].get('reason') or 'ResolutionFailed')
+                             + sanitized(failed[0].get('message') or failed[0].get('reason') or 'ResolutionFailed')
                              + '. Check the channel and source with oc get packagemanifest ' + name)
         csv = status.get('installedCSV')
         if not csv:
-            if current and approve:
-                approval = initial_install_plan(cluster, current)
+            if current and owner is not None:
+                approval = initial_install_plan(cluster, current, *owner)
                 if approval is not None:
                     report['installPlan'] = approval
-            elif current and (current.get('spec') or {}).get('installPlanApproval') == 'Manual':
+            if current and (current.get('spec') or {}).get('installPlanApproval') == 'Manual' and 'installPlan' not in report:
                 plan = pending_install_plan(cluster, current)
                 if plan is not None:
-                    return False, ('subscription state ' + (status.get('state') or 'unknown') + ': InstallPlan '
-                                   + plan['namespace'] + '/' + plan['name'] + ' (' + ', '.join(plan['csvs']) + ') awaits '
-                                   'approval; up did not create this Subscription, so an administrator approves it ('
-                                   + approve_command(plan['namespace'], plan['name']) + ')')
-            return False, 'subscription state ' + (status.get('state') or 'unknown')
+                    return False, ('subscription state ' + sanitized(status.get('state') or 'unknown', 64) + ': InstallPlan '
+                                   + sanitized(plan['namespace'], 253) + '/' + sanitized(plan['name'], 253) + ' ('
+                                   + _names(plan['csvs']) + ') awaits approval'
+                                   + ('' if owner is not None else '; up did not create this Subscription, so an '
+                                      'administrator approves it (' + approve_command(plan['namespace'], plan['name']) + ')'))
+            return False, 'subscription state ' + sanitized(status.get('state') or 'unknown', 64)
         phase = ((cluster.get(CSV, csv, namespace) or {}).get('status') or {}).get('phase') or 'unknown'
         if phase == 'Failed':
-            raise ValueError('ClusterServiceVersion ' + namespace + '/' + csv + ' failed to install')
+            raise ValueError('ClusterServiceVersion ' + namespace + '/' + sanitized(csv, 253) + ' failed to install')
         if phase == 'Succeeded':
             pending = upgrade_pending(cluster, current)
             if pending is not None:
                 report['upgradePending'] = pending
                 print('NOTICE: Subscription ' + namespace + '/' + name + ' has an operator upgrade waiting for approval: '
-                      'InstallPlan ' + pending['namespace'] + '/' + pending['name'] + ' (' + ', '.join(pending['csvs'])
-                      + '). up never approves upgrades; review it and approve with: ' + pending['approve'],
-                      file=sys.stderr, flush=True)
-        return phase == 'Succeeded', 'ClusterServiceVersion ' + csv + ' phase ' + phase
+                      'InstallPlan ' + sanitized(pending['namespace'], 253) + '/' + sanitized(pending['name'], 253) + ' ('
+                      + _names(pending['csvs']) + '). up never approves upgrades; review it and approve with: '
+                      + pending['approve'], file=sys.stderr, flush=True)
+        return phase == 'Succeeded', 'ClusterServiceVersion ' + sanitized(csv, 253) + ' phase ' + sanitized(phase, 32)
 
     return cluster.wait('the ' + name + ' operator', seconds, check)
 
@@ -2652,7 +2718,8 @@ def tekton_config_ready(cluster, current=None):
     if current is None:
         return False, 'TektonConfig config absent'
     ready = [c for c in (current.get('status') or {}).get('conditions') or [] if c.get('type') == 'Ready']
-    return bool(ready and ready[0].get('status') == 'True'), 'TektonConfig Ready ' + (ready[0].get('status') if ready else 'unknown')
+    return (bool(ready and ready[0].get('status') == 'True'),
+            'TektonConfig Ready ' + (sanitized(ready[0].get('status'), 16) if ready else 'unknown'))
 
 
 def sanitized(text, limit=STATUS_MESSAGE_CHARS):
@@ -2706,28 +2773,45 @@ def configures_pipelines(config):
     return bool(config['install'].get('tektonCI') and config['install'].get('configureOpenShiftPipelines'))
 
 
+def templates_blocking(cluster, current):
+    """The #1394 deadlock: TektonConfig not Ready, the templates addon on,
+    and a refused pipelines template installer set."""
+    return (current is not None and tekton_ci_install.addon_params(current).get('pipelineTemplates') != 'false'
+            and tekton_ci_install.templates_addon_failing(cluster.run, cluster.kubectl, current))
+
+
+def early_tekton_config_patch(cluster, config, report):
+    """installerIdentity.mode serviceaccount with
+    install.configureOpenShiftPipelines, only in the #1394 deadlock
+    (templates_blocking): the Tekton minimum version is refused first, then
+    the reviewed patch is applied as the bootstrap tier would
+    (configure_openshift_pipelines: refused while the operator is not ready,
+    then waits for the reconcile), before the readiness wait. In kubeconfig
+    mode the installer applies the patch after its own preflights, so up
+    never patches early there."""
+    version = tekton_ci_install.pipelines_version_gap(cluster.run, cluster.kubectl)
+    if version:
+        raise ValueError('The installed OpenShift Pipelines is too old: ' + version
+                         + '; choose a newer operators.pipelines.channel')
+    print('TektonConfig config is not Ready because the pipelines templates addon is refused: applying the reviewed '
+          'TektonConfig patch now (install.configureOpenShiftPipelines). ' + tekton_ci_install.TEKTON_CONFIG_WARNING,
+          file=sys.stderr, flush=True)
+    result = tekton_ci_install.configure_openshift_pipelines(cluster.run, cluster.kubectl, sleep=cluster.sleep)
+    report['tektonConfigPatch'] = dict(result, when='before the readiness wait: the pipelines templates addon blocked '
+                                                    'TektonConfig (#1394)')
+
+
 def wait_tekton_config(cluster, config, seconds, report):
-    """Wait for TektonConfig config to be Ready. With
-    install.configureOpenShiftPipelines, a TektonConfig that is not Ready and
-    still has the console pipeline templates addon on (the reviewed patch
-    not yet applied; with enable-api-fields stable and OpenShift Pipelines
-    1.25 the addon can never install, #1394) gets the reviewed patch now,
-    once, instead of in the bootstrap tier (which then finds nothing left to
-    patch). On timeout the error names the failing components."""
+    """Wait for TektonConfig config to be Ready (early_tekton_config_patch
+    first in the #1394 deadlock, when allowed). On timeout the error names
+    the failing components and, in that deadlock, the administrator command."""
+    early = configures_pipelines(config) and service_account_mode(config)
+
     def check():
         current = cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
         ready, detail = tekton_config_ready(cluster, current)
-        if (not ready and current is not None and configures_pipelines(config) and 'tektonConfigPatch' not in report
-                and tekton_ci_install.addon_params(current).get('pipelineTemplates') != 'false'):
-            patch_body = tekton_ci_install.openshift_tekton_config_patch()
-            cluster.run(cluster.kubectl + ['patch', tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME,
-                                           '--type', 'merge', '-p', json.dumps(patch_body, sort_keys=True, separators=(',', ':'))],
-                        capture_output=True)
-            report['tektonConfigPatch'] = ('applied before the readiness wait (install.configureOpenShiftPipelines): '
-                                           'TektonConfig was not Ready with the pipelineTemplates addon on')
-            print('TektonConfig config is not Ready and its pipelineTemplates addon is on: applying the reviewed '
-                  'TektonConfig patch now (install.configureOpenShiftPipelines). ' + tekton_ci_install.TEKTON_CONFIG_WARNING,
-                  file=sys.stderr, flush=True)
+        if not ready and early and 'tektonConfigPatch' not in report and templates_blocking(cluster, current):
+            early_tekton_config_patch(cluster, config, report)
         return ready, detail
 
     try:
@@ -2736,17 +2820,20 @@ def wait_tekton_config(cluster, config, seconds, report):
         if not str(error).startswith('Timed out'):
             raise
         details = tekton_components_detail(cluster)
-        hint = ''
-        current = None
+        hint, current = '', None
         try:
             current = cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
         except ValueError:
             pass
-        if current is not None and tekton_ci_install.addon_params(current).get('pipelineTemplates') != 'false':
-            hint = ('. The pipelineTemplates addon is on: with the reviewed enable-api-fields stable it cannot install '
-                    'from OpenShift Pipelines 1.25. Apply the reviewed patch as a cluster administrator: '
-                    + tekton_ci_install.tekton_config_command(None, config.get('kubeconfig'), config.get('context'))
-                    + ' (or set install.configureOpenShiftPipelines). ' + tekton_ci_install.TEKTON_CONFIG_WARNING)
+        if templates_blocking(cluster, current):
+            hint = ('. The pipelines templates addon is refused (OpenShift Pipelines 1.25 templates need resolver params, '
+                    'which the reviewed enable-api-fields stable refuses). Apply the reviewed patch as a cluster '
+                    'administrator: ' + tekton_ci_install.tekton_config_command(
+                        None, config.get('kubeconfig'), config.get('context'),
+                        tekton_ci_install.current_addon_params(current))
+                    + ('' if early else ' (with installerIdentity.mode serviceaccount and '
+                       'install.configureOpenShiftPipelines, up applies it itself)')
+                    + '. ' + tekton_ci_install.TEKTON_CONFIG_WARNING)
         raise ValueError(str(error) + ('; failing components: ' + '; '.join(details) if details else '') + hint) from None
 
 
@@ -2781,15 +2868,17 @@ def ensure_pipelines(cluster, config, cluster_uid, objects):
     limits = timeouts(config)
     subscription = objects.get('pipelinesSubscription')
     ours, others = split_owned(package_subscriptions(cluster, PIPELINES_PACKAGE), cluster_uid, config['cluster'])
-    target, approve = None, False
+    configured = config.get('operators', {}).get('pipelines', {}).get('installPlanApproval')
+    owner = (cluster_uid, config['cluster'], PIPELINES_PACKAGE)
+    target, owned = None, False
     if ours or others:
         target = (ours or others)[0]
         report = record(as_subscription(target), 'present' if ours else 'present-not-owned')
+        owned = bool(ours)
         if ours and subscription is not None:
-            change = converge_approval(cluster, target, subscription)
+            change = converge_approval(cluster, target, configured)
             if change is not None:
                 report['installPlanApproval'] = change
-        approve = bool(ours)
     elif (cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME) is not None
           or package_csvs(cluster, PIPELINES_PACKAGE, OPERATORS_NAMESPACE)
           or cluster.get('customresourcedefinitions.apiextensions.k8s.io', 'pipelines.tekton.dev') is not None):
@@ -2803,10 +2892,17 @@ def ensure_pipelines(cluster, config, cluster_uid, objects):
         # TektonConfig is absent here (checked above): down may remove the
         # one the operator creates, but only because this records it.
         subscription['metadata']['annotations'][TEKTON_CONFIG_PREEXISTED] = 'false'
+        warning = manual_approval_scope(cluster, subscription, cluster_uid, config['cluster'])
         cluster.create(subscription)
-        target, report, approve = subscription, record(subscription, 'created'), True
+        target, report, owned = subscription, record(subscription, 'created'), True
+        if warning:
+            report['warning'] = warning
+    if owned and 'warning' not in report:
+        warning = manual_approval_scope(cluster, target, cluster_uid, config['cluster'])
+        if warning:
+            report['warning'] = warning
     if target is not None:
-        report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'], approve, report)
+        report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'], owner if owned else None, report)
         report['tektonConfig'] = wait_tekton_config(cluster, config, limits['operatorSeconds'], report)
 
     def ready():
@@ -2879,11 +2975,18 @@ def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
               'node kernel. Evaluation on a disposable cluster only.', file=sys.stderr)
         return {'mode': mode, 'runtimeClass': ensure(cluster, 'runtimeclass', objects['crunRuntimeClass'], cluster_uid)}
     ours, others = split_owned(package_subscriptions(cluster, OSC_PACKAGE), cluster_uid, config['cluster'])
+    configured = config.get('operators', {}).get('sandbox', {}).get('installPlanApproval')
+    target, owned = None, False
     if others and not ours:
         # Installed by someone else: use it, create none of its objects.
         target = others[0]
         report = {'mode': mode, 'subscription': record(as_subscription(target), 'present-not-owned')}
+    elif not ours and package_csvs(cluster, OSC_PACKAGE, OSC_NAMESPACE):
+        # An operator CSV without any Subscription (as ensure_pipelines):
+        # preinstalled, none of its objects is created. Strict read.
+        report = {'mode': mode, 'subscription': {'action': 'preinstalled'}}
     else:
+        owned = True
         report = {'mode': mode, 'namespace': ensure(cluster, 'namespace', objects['sandboxNamespace'], cluster_uid)}
         groups = cluster.get(OPERATOR_GROUP, namespace=OSC_NAMESPACE)
         report['operatorGroup'] = ensure(cluster, OPERATOR_GROUP, objects['sandboxOperatorGroup'], cluster_uid,
@@ -2892,11 +2995,15 @@ def ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan=None):
         report['subscription'] = (record(as_subscription(target), 'present') if ours
                                   else ensure(cluster, SUBSCRIPTION, objects['sandboxSubscription'], cluster_uid))
         if ours:
-            change = converge_approval(cluster, target, objects['sandboxSubscription'])
+            change = converge_approval(cluster, target, configured)
             if change is not None:
                 report['subscription']['installPlanApproval'] = change
-    report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'], approve=not (others and not ours),
-                             report=report['subscription'])
+        warning = manual_approval_scope(cluster, target, cluster_uid, config['cluster'])
+        if warning:
+            report['subscription']['warning'] = warning
+    if target is not None:
+        report['csv'] = wait_csv(cluster, target, limits['operatorSeconds'],
+                                 (cluster_uid, config['cluster'], OSC_PACKAGE) if owned else None, report['subscription'])
     if kata_plan is None:
         kata_plan = plan_kata(cluster, config, cluster_uid)
     selector, note, current = kata_plan['selector'], kata_plan['note'], kata_plan['current']
@@ -4034,10 +4141,14 @@ def status(config, cluster, installer=None):
                               'ready': observation['ready']}
         # Informational (#1394): a TektonConfig that is not Ready blocks the
         # next up, not running PipelineRuns, so it does not change ready.
-        ready, detail = tekton_config_ready(cluster)
-        report['tektonConfig'] = {'ready': ready, 'state': detail}
+        current = cluster.get(tekton_ci_install.TEKTON_CONFIG, tekton_ci_install.TEKTON_CONFIG_NAME)
+        ready, detail = tekton_config_ready(cluster, current)
+        templates = tekton_ci_install.addon_params(current).get('pipelineTemplates')
+        report['tektonConfig'] = {'ready': ready, 'state': detail,
+                                  'pipelineTemplates': sanitized(templates, 16) if templates else 'operator default (on)'}
         if not ready:
             report['tektonConfig']['failingComponents'] = tekton_components_detail(cluster)
+            report['tektonConfig']['templatesBlocking'] = templates_blocking(cluster, current)
     report['consoleRoutes'] = console_routes(cluster)[0]
     report['console'] = console_report(cluster, config)
     prerequisites = route_prerequisites.status(cluster, config, RELEASE_NAMESPACE)
