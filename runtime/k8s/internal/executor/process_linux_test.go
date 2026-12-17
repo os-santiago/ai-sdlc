@@ -84,17 +84,23 @@ func fmtProcStat(pid int) string { return "/proc/" + strconv.Itoa(pid) + "/stat"
 // launcher's own exit code can collapse (issue #1030), and copies only its
 // stderr to the observer.
 func TestProcessReportsOriginalTermination(t *testing.T) {
-	for _, tc := range []struct{ name, script, label string }{
-		{"success", "printf ok", "exit:0"},
-		{"unknown-code", "echo boom >&2; exit 7", "exit:7"},
-		{"signal", "kill -SEGV $$", "signal:SIGSEGV"},
-		{"killed", "kill -KILL $$", "signal:SIGKILL"},
-		{"output", "while :; do printf '%01000d' 0; done", SCCOutputLimit},
-		{"deadline", "sleep 10", "signal:SIGKILL"},
-		{"inherited-pipe", "sleep 10 & exit 0", SCCIOHeld},
+	// Cases the child ends by itself get a bound a loaded runner cannot hit,
+	// so the reported termination is the child's own; "deadline" is the only
+	// case the external bound must end.
+	for _, tc := range []struct {
+		name, script, label string
+		bound               time.Duration
+	}{
+		{"success", "printf ok", "exit:0", time.Minute},
+		{"unknown-code", "echo boom >&2; exit 7", "exit:7", time.Minute},
+		{"signal", "kill -SEGV $$", "signal:SIGSEGV", time.Minute},
+		{"killed", "kill -KILL $$", "signal:SIGKILL", time.Minute},
+		{"output", "while :; do printf '%01000d' 0; done", SCCOutputLimit, time.Minute},
+		{"deadline", "sleep 10", "signal:SIGKILL", 500 * time.Millisecond},
+		{"inherited-pipe", "sleep 10 & exit 0", SCCIOHeld, time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), tc.bound)
 			defer cancel()
 			tail := &stderrTail{}
 			label, _ := runObserved(ctx, "/bin/sh", t.TempDir(), []string{"PATH=/usr/bin:/bin"}, []string{"-c", tc.script}, tail)
