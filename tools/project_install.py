@@ -129,6 +129,12 @@ def delivery_scope(manifest, environment, registry=None):
 # project pomProbes: the paths a glob must match to cover pom.xml at every depth.
 POM_PROBES = ('pom.xml', 'mod/pom.xml', 'a/pom.xml', '_/pom.xml')
 
+# project mvnProbes: the paths a glob must match to cover .mvn/<anything> at
+# the repository root (see mvnProbes in
+# runtime/k8s/internal/project/dependency_refresh.go for why these probes
+# suffice; .mvn/* or rest-villains/.mvn/** match some probes but never all).
+MVN_PROBES = ('.mvn/a', '.mvn/_', '.mvn/mod', '.mvn/a/x', '.mvn/_/x', '.mvn/mod/x')
+
 # project validGlob's character set. fnmatch also understands [classes],
 # which the manifest dialect refuses and which could match every probe
 # without covering every directory ([amp_]*/** misses src/pom.xml).
@@ -137,14 +143,18 @@ _MANIFEST_GLOB = re.compile(r'[A-Za-z0-9._@+/*?-]+')
 
 def poms_protected(manifest):
     """project.Manifest.ProtectsPOMs: the manifest's verification guards every
-    pom.xml a merge can carry when one of its verification.harnessGlobs or
-    verification.dependencies.keyGlobs matches pom.xml at every depth: it
-    matches every one of POM_PROBES (see pomProbes in
+    pom.xml a merge can carry and every file the repository root's .mvn
+    directory can hold — Maven reads extensions.xml, maven.config and
+    jvm.config there, and the refresh pins MAVEN_BASEDIR and
+    maven.multiModuleProjectDirectory to the checkout root in
+    task-maven-dependencies.yaml, so a module's .mvn is never read. One glob
+    of verification.harnessGlobs or verification.dependencies.keyGlobs must
+    match every one of POM_PROBES (see pomProbes in
     runtime/k8s/internal/project/dependency_refresh.go for why these probes
-    suffice; *o*/** matches pom.xml and mod/pom.xml, not src/pom.xml). The
-    delivery dependency refresh compiles
-    and packages the merged POMs outside the sandbox (egress to the
-    repository manager only), so it is safe only then
+    suffice; *o*/** matches pom.xml and mod/pom.xml, not src/pom.xml), and
+    one — the same or another — every one of MVN_PROBES. The delivery
+    dependency refresh compiles and packages the merged build outside the
+    sandbox (egress to the repository manager only), so it is safe only then
     (docs/operations/delivery-controller.md#dependency-refresh)."""
     verification = manifest.get('verification') if isinstance(manifest, dict) else None
     if not isinstance(verification, dict):
@@ -153,9 +163,10 @@ def poms_protected(manifest):
     dependencies = verification.get('dependencies')
     if isinstance(dependencies, dict):
         globs += [g for g in (dependencies.get('keyGlobs') or []) if isinstance(g, str)]
-    return any(_MANIFEST_GLOB.fullmatch(g)
-               and all(dependency_cache_install.match_glob(g, probe) for probe in POM_PROBES)
-               for g in globs)
+    covers = lambda probes: any(_MANIFEST_GLOB.fullmatch(g)
+                                and all(dependency_cache_install.match_glob(g, probe) for probe in probes)
+                                for g in globs)
+    return covers(POM_PROBES) and covers(MVN_PROBES)
 
 
 # The Kubernetes default service node port range (project.MinDeliveryNodePort

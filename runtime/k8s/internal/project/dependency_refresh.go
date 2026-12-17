@@ -26,7 +26,9 @@ func (m Manifest) DependencyKeyGlobs() []string {
 // update. The delivery dependency refresh compiles and packages the merged
 // POMs outside the sandbox, so it is safe only then
 // (docs/operations/delivery-controller.md#dependency-refresh). The union
-// needs a member that covers pom.xml at every depth alone (coversEveryPOM).
+// needs a member that covers pom.xml at every depth alone (coversEveryPOM),
+// and the refresh is safe only together with ProtectsMavenConfig, which
+// Manifest.ProtectsPOMs requires too.
 func (v Verification) ProtectsPOMs() bool {
 	for _, g := range v.HarnessGlobs {
 		if coversEveryPOM(g) {
@@ -64,10 +66,57 @@ func coversEveryPOM(g string) bool {
 	return true
 }
 
+// ProtectsMavenConfig reports whether the manifest's verification guards
+// every file the repository root's .mvn directory can hold — the
+// extensions.xml, maven.config and jvm.config Maven reads there, and
+// anything below. The refresh's Maven sees the root .mvn alone:
+// task-maven-dependencies.yaml pins MAVEN_BASEDIR and
+// maven.multiModuleProjectDirectory to the checkout root, so a module's
+// .mvn is never read. As for the POMs the union needs a member that covers
+// .mvn/<anything> alone (coversEveryMavenConfig).
+func (v Verification) ProtectsMavenConfig() bool {
+	for _, g := range v.HarnessGlobs {
+		if coversEveryMavenConfig(g) {
+			return true
+		}
+	}
+	if v.Dependencies != nil {
+		for _, g := range v.Dependencies.KeyGlobs {
+			if coversEveryMavenConfig(g) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mvnProbes are the paths a glob must match to cover .mvn/<anything> at the
+// repository root — the pomProbes reasoning in both dimensions at once.
+// Matching .mvn/a leaves a glob at most two non-** segments; a, _ and mod
+// share no literal character and mix one- and three-character names, so a
+// segment matching all of them is made of * and ? alone and matches every
+// name; and the nested probes then force a ** (or another all-name segment)
+// for depth two, which reaches every deeper path. A glob such as .mvn/* or
+// rest-villains/.mvn/** matches some probes but never all.
+var mvnProbes = []string{".mvn/a", ".mvn/_", ".mvn/mod", ".mvn/a/x", ".mvn/_/x", ".mvn/mod/x"}
+
+// coversEveryMavenConfig reports whether a glob matches every path the
+// repository root's .mvn directory can hold.
+func coversEveryMavenConfig(g string) bool {
+	for _, probe := range mvnProbes {
+		if !matchGlob(g, probe) {
+			return false
+		}
+	}
+	return true
+}
+
 // ProtectsPOMs reports whether the manifest's verification section guards
-// the repository's POMs; a manifest without one protects nothing.
+// the repository's POMs and the root .mvn directory — every file the
+// dependency refresh's Maven can take from a merge; a manifest without one
+// protects nothing.
 func (m Manifest) ProtectsPOMs() bool {
-	return m.Verification != nil && m.Verification.ProtectsPOMs()
+	return m.Verification != nil && m.Verification.ProtectsPOMs() && m.Verification.ProtectsMavenConfig()
 }
 
 // MatchesAnyGlob reports whether a clean path in changed matches one of

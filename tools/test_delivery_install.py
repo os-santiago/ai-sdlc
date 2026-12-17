@@ -41,15 +41,22 @@ class DeliveryScopeTests(unittest.TestCase):
     def test_poms_protected_needs_a_glob_covering_every_depth(self):
         # project.Manifest.ProtectsPOMs: the delivery dependency refresh runs
         # merged build code, so a candidate's POM change must be a harness
-        # change (docs/operations/delivery-controller.md#dependency-refresh).
+        # change and the repository root's .mvn directory — where Maven reads
+        # extensions.xml, maven.config and jvm.config — must be covered
+        # (docs/operations/delivery-controller.md#dependency-refresh).
         manifest = json.loads(EXAMPLE.read_text())
         self.assertTrue(project_install.poms_protected(manifest))
         protected = [
             dict(manifest, verification=dict(manifest['verification'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['src/**'],
-                                             dependencies={'cachePath': '/deps', 'keyGlobs': ['**/pom.xml']})),
+                                             dependencies={'cachePath': '/deps', 'keyGlobs': ['**/pom.xml', '.mvn/**']})),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['**'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['*/**'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['**/pom.xml', '**/.mvn/**'],
+                                             dependencies=None)),
+            # The POM and .mvn covers may live in different lists.
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['**/pom.xml'],
+                                             dependencies={'cachePath': '/deps', 'keyGlobs': ['.mvn/**']})),
         ]
         for good in protected:
             with self.subTest(verification=good['verification']):
@@ -71,6 +78,15 @@ class DeliveryScopeTests(unittest.TestCase):
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['.mvn/**', 'mvnw'], dependencies=None)),
             dict(manifest, verification=dict(manifest['verification'], harnessGlobs=[],
                                              dependencies={'cachePath': '/deps', 'keyGlobs': ['package-lock.json']})),
+            # POMs covered, the root .mvn unguarded (issue #1273).
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['**/pom.xml'], dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['**/pom.xml', '.mvn/*'],
+                                             dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'], harnessGlobs=['**/pom.xml', 'rest-villains/.mvn/**'],
+                                             dependencies=None)),
+            dict(manifest, verification=dict(manifest['verification'],
+                                             harnessGlobs=['**/pom.xml', '.mvn/extensions.xml', '.mvn/maven.config',
+                                                           '.mvn/jvm.config'], dependencies=None)),
         ]
         for bad in unprotected:
             with self.subTest(verification=None if bad is None else bad.get('verification')):
@@ -217,6 +233,29 @@ class DeliveryOptionTests(unittest.TestCase):
             self.assertNotIn('dependencyRefresh', values['delivery'])
             values, _, _ = self.plan('--delivery', '--repository-manager-url', url, manifest=unprotected)
             self.assertNotIn('dependencyRefresh', values['delivery'])
+
+    def test_the_refresh_is_refused_for_a_manifest_that_protects_no_mvn_config(self):
+        # The refresh's Maven reads .mvn at the checkout root — the Task pins
+        # MAVEN_BASEDIR and maven.multiModuleProjectDirectory to it
+        # (task-maven-dependencies.yaml) — so without a glob covering
+        # .mvn/<anything> there a candidate could name a build extension the
+        # refresh loads outside the sandbox (issue #1273).
+        manifest = json.loads(EXAMPLE.read_text())
+        verification = manifest['verification']
+        del verification['dependencies']
+        verification['harnessGlobs'] = ['pom.xml', '**/pom.xml']
+        self.assertFalse(project_install.poms_protected(manifest))
+        with tempfile.TemporaryDirectory() as directory:
+            unprotected = Path(directory) / 'unprotected-mvn.json'
+            unprotected.write_text(json.dumps(manifest))
+            url = 'https://nexus.example.com/repository/maven-public/'
+            full = ['plan', *SCOPE, '--tekton-ci', '--project-manifest', str(unprotected), '--delivery',
+                    '--repository-manager-url', url, '--repository-manager-egress-cidr', '10.20.0.0/16']
+            with patch.object(install, 'tools') as tools, patch.object(install, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'protects its POMs'):
+                    install.main(full)
+                tools.assert_not_called()
+                run.assert_not_called()
 
     def test_approval_gate_is_set_only_with_its_option(self):
         values, stdout, plan = self.plan('--delivery', '--delivery-approval')
