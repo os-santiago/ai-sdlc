@@ -214,9 +214,17 @@ def read_meminfo(path=Path('/proc/meminfo')):
 
 
 def _existing(path):
+    """The nearest readable ancestor: walk up only while the path does not
+    exist (ENOENT). A path the user cannot stat, for example a storage root
+    under a directory they cannot traverse, raises so the caller reports it
+    instead of silently substituting a readable ancestor."""
     path = Path(path)
-    while not path.exists() and path != path.parent:
-        path = path.parent
+    while path != path.parent:
+        try:
+            os.stat(path)
+            return path
+        except FileNotFoundError:
+            path = path.parent
     return path
 
 
@@ -233,8 +241,8 @@ def observe(paths, meminfo=Path('/proc/meminfo'), cpu_count=None, disk_usage=shu
     for name, path in paths.items():
         if path is None:
             continue
-        existing = _existing(path)
         try:
+            existing = _existing(path)
             free = disk_usage(existing).free
             device = os.stat(existing).st_dev
         except OSError:

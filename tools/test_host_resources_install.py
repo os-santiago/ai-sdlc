@@ -295,6 +295,26 @@ class CheckTests(unittest.TestCase):
         report, _ = self.run_check(chosen, host, creating=False)
         self.assertNotIn('cannot be read', ' '.join(report.get('shortfalls', [])))
 
+    def test_an_untraversable_storage_root_is_unreadable_not_substituted(self):
+        # Path.exists() returns False on EACCES since Python 3.12, so the
+        # ancestor walk must stat each path and climb only while it does not
+        # exist: an unreadable root is reported, never silently replaced by
+        # its nearest readable ancestor.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'storage'
+            real_stat = os.stat
+
+            def denied(target, *args, **kwargs):
+                if Path(target) == path:
+                    raise PermissionError(13, 'Permission denied', str(target))
+                return real_stat(target, *args, **kwargs)
+
+            with patch.object(host_resources.os, 'stat', side_effect=denied):
+                host = host_resources.observe({'containerStorage': path}, meminfo=meminfo(directory, 64, 48),
+                                              cpu_count=16, disk_usage=disk(100))
+        self.assertNotIn('containerStorage', host['disk'])
+        self.assertEqual(host['diskUnreadable'], {'containerStorage': str(path)})
+
     def test_paths_on_one_filesystem_share_its_free_space(self):
         chosen = host_resources.selection(workers=1, tekton_quotas={'candidate': 1, 'fetch': 1}, tekton_repositories=1,
                                           shared_storage=True)
