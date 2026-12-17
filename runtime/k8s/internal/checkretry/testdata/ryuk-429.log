@@ -1,0 +1,12 @@
+2026-12-16T18:01:58.4410021Z ##[group]Run ./mvnw -B verify
+2026-12-16T18:01:58.4410914Z ./mvnw -B verify
+2026-12-16T18:02:09.9001234Z [INFO] Running io.quarkus.sample.superheroes.villain.VillainResourceTest
+2026-12-16T18:02:10.1203321Z 2026-12-16 18:02:10,120 INFO  [org.tes.DockerClientFactory] (build-7) Testcontainers version: 1.21.3
+2026-12-16T18:02:11.0123456Z 2026-12-16 18:02:11,012 INFO  [tc.testcontainers/ryuk:0.14.0] (build-7) Pulling docker image: testcontainers/ryuk:0.14.0. Please be patient; this may take some time but only needs to be done once.
+2026-12-16T18:02:11.6543210Z 2026-12-16 18:02:11,654 ERROR [com.git.doc.api.asy.ResultCallbackTemplate] (docker-java-stream--1446431279) Error during callback: com.github.dockerjava.api.exception.InternalServerErrorException: Status 500: {"message":"Head \"https://registry-1.docker.io/v2/testcontainers/ryuk/manifests/0.14.0\": unexpected status from HEAD request to https://registry-1.docker.io/v2/testcontainers/ryuk/manifests/0.14.0: 429 Too Many Requests"}
+2026-12-16T18:02:12.0000001Z 2026-12-16 18:02:12,000 WARN  [tc.testcontainers/ryuk:0.14.0] (build-7) Retrying pull for image: testcontainers/ryuk:0.14.0 (119s remaining)
+2026-12-16T18:04:12.3000000Z [ERROR] Tests run: 12, Failures: 0, Errors: 12, Skipped: 0, Time elapsed: 122.4 s <<< FAILURE! -- in io.quarkus.sample.superheroes.villain.VillainResourceTest
+2026-12-16T18:04:12.3100000Z [ERROR] io.quarkus.sample.superheroes.villain.VillainResourceTest.shouldGetRandomVillain -- Time elapsed: 0.001 s <<< ERROR!
+2026-12-16T18:04:12.3200000Z java.lang.RuntimeException: java.lang.IllegalStateException: Previous attempts to find a Docker environment failed. Will not retry. Please see logs and check configuration
+2026-12-16T18:04:20.0000000Z [INFO] BUILD FAILURE
+2026-12-16T18:04:20.0100000Z ##[error]Process completed with exit code 1.

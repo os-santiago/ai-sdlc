@@ -11,7 +11,7 @@ import (
 // the schema before refused; any other value is still refused.
 func TestDeliveryDependencyRefreshMigrationKeepsInstalledRows(t *testing.T) {
 	// Omit 0062 and the later 0063 to 0081.
-	db, _, source := upgradeFixture(t, 19)
+	db, _, source := upgradeFixture(t, 20)
 	if source[len(source)-1].Filename != "0061_publication_lookup_retry.sql" {
 		t.Fatal("fixture is not the schema before 0062")
 	}

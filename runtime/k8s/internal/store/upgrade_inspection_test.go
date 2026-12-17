@@ -248,6 +248,8 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND EXISTS(SELECT 1 FROM pg_constraint WHERE conname='verification_stops_review_decision_check')
  AND EXISTS(SELECT 1 FROM pg_policy WHERE polname='stop_feedback_reader' AND polrelid='public.verification_stops'::regclass)
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') LIKE '%already-satisfied-unconfirmed%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='merge_requests_reason_check') LIKE '%required-check-infra-retry%'
+ AND pg_get_indexdef('public.merge_requests_publication_attempt'::regclass) LIKE '%required-check-infra-retry%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') NOT LIKE '%module-mismatch%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') NOT LIKE '%module-mismatch%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') NOT LIKE '%module-mismatch%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {

@@ -47,11 +47,35 @@ func TestDeliveriesCountOnlyAttemptOutcomes(t *testing.T) {
 	}
 	for _, outcome := range metrics.DeliveryOutcomes {
 		found := false
-		for _, state := range []string{"pull-request-published", "publication-stopped", "merge-complete", "merge-stopped", mergeflow.StateRequiredCheckFailed} {
+		for _, state := range []string{"pull-request-published", "publication-stopped", "merge-complete", "merge-stopped", mergeflow.StateRequiredCheckFailed, mergeflow.StateInfraRetry} {
 			found = found || deliveryOutcome(state) == outcome
 		}
 		if !found {
 			t.Fatal("documented outcome never produced", outcome)
+		}
+	}
+}
+
+// The infrastructure retry line names only fixed values: an unknown state,
+// signature or cause is "unknown", never echoed.
+func TestInfraRetryLineIsBounded(t *testing.T) {
+	for _, c := range []struct {
+		o    mergeflow.InfraOutcome
+		want string
+	}{
+		{mergeflow.InfraOutcome{PullRequest: 98, State: "rerun-requested", Signature: "registry-rate-limit"}, "merge infrastructure retry: rerun-requested pull_request=98 signature=registry-rate-limit"},
+		{mergeflow.InfraOutcome{PullRequest: 98, State: "rerun-failed", Signature: "registry-rate-limit", Cause: "permission-actions-write"}, "merge infrastructure retry: rerun-failed pull_request=98 signature=registry-rate-limit cause=permission-actions-write"},
+		{mergeflow.InfraOutcome{PullRequest: 7, State: "not-infrastructure", Cause: "no-signature"}, "merge infrastructure retry: not-infrastructure pull_request=7 cause=no-signature"},
+		{mergeflow.InfraOutcome{PullRequest: 98, State: "infra-retry-exhausted", Signature: "registry-rate-limit"}, "merge infrastructure retry: infra-retry-exhausted pull_request=98 signature=registry-rate-limit"},
+		{mergeflow.InfraOutcome{PullRequest: 7, State: "toomanyrequests: log text", Signature: "log text", Cause: "token"}, "merge infrastructure retry: unknown pull_request=7 signature=unknown cause=unknown"},
+	} {
+		if got := infraRetryLine(c.o); got != c.want {
+			t.Errorf("infraRetryLine(%+v) = %q, want %q", c.o, got, c.want)
+		}
+	}
+	for _, state := range []string{mergeflow.StateInfraRetryWaiting} {
+		if deliveryOutcome(state) != "" {
+			t.Fatal("infrastructure wait counted as a delivery", state)
 		}
 	}
 }

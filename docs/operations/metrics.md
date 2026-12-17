@@ -46,7 +46,7 @@ credentials or error text.
 | `ai_sdlc_stops_total` | counter | `component`, `loop`, `stage` | Each "stopped safely" log line |
 | `ai_sdlc_model_calls_total` | counter | `role`, `outcome` | Each model gateway call made by the broker |
 | `ai_sdlc_model_call_duration_seconds` | histogram | `role`, `outcome` | Duration of those calls |
-| `ai_sdlc_deliveries_total` | counter | `outcome` | Each claimed publication or merge attempt, and each `required-check-failed` stop (recorded without a claim) |
+| `ai_sdlc_deliveries_total` | counter | `outcome` | Each claimed publication or merge attempt, each `required-check-failed` stop, and each `required-check-infra-retry` re-run (recorded without a claim) |
 | `ai_sdlc_publication_reconciliations_total` | counter | `effect`, `outcome` | Each read-only reconciliation of an uncertain publication effect |
 | `ai_sdlc_merge_reconciliations_total` | counter | `outcome` | Each read-only reconciliation of an uncertain merge effect |
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
@@ -218,7 +218,12 @@ attempts: `published` (a pull request was opened), `publication-stopped`,
 `merged` and `merge-stopped`. It also counts `required-check-failed`: a
 publication stopped because a required check failed for good, recorded as a
 failed merge request without a claim (see the
-[merge controller](merge-controller.md#a-required-check-failed)). Idle cycles and standing quarantine are polled states, not
+[merge controller](merge-controller.md#a-required-check-failed)). It counts
+`required-check-infra-retry` when the failed jobs of a required check that
+failed on infrastructure were re-run
+([infrastructure retry](merge-controller.md#infrastructure-retry)); a re-run
+that fails again counts as `required-check-failed`, and its log line names
+`infra-retry-exhausted` with the signature. Idle cycles and standing quarantine are polled states, not
 attempts, and are not counted.
 
 ### Publication reconciliations

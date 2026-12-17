@@ -276,7 +276,7 @@ func (db *DB) ExternalReviewPublicationLive(ctx context.Context, publicationID, 
 	if e := db.Pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM published_records f JOIN publication_requests p ON p.id=f.publication_id
  WHERE f.publication_id=$1 AND p.candidate_id=$2 AND p.state='published'
   AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=f.publication_id
-   AND (m.state IN ('queued','claimed','merged') OR (m.state='failed' AND m.reason<>'`+MergeNotSent+`'))))`, publicationID, candidateID).Scan(&live); e != nil {
+   AND (m.state IN ('queued','claimed','merged') OR (m.state='failed' AND m.reason NOT IN (`+mergeOpenReasons+`)))))`, publicationID, candidateID).Scan(&live); e != nil {
 		return false, observationError(e)
 	}
 	return live, nil

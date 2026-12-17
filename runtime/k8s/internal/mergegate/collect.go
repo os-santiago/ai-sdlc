@@ -106,6 +106,20 @@ type Observation struct {
 	// instead of waiting until its authority expires. A ready gate never
 	// carries it.
 	RequiredCheckFailed bool `json:"requiredCheckFailed,omitempty"`
+	// InfraRetryRuns is set only on the gate of an infrastructure re-run
+	// record (issue #1358, store.MergeJournal.RecordInfraRetry), never by
+	// Collect: the GitHub Actions workflow runs whose failed jobs the merge
+	// controller re-runs, each with the run attempt its jobs failed on. A
+	// later failure on a newer attempt is the re-run's own failure; one
+	// still on the recorded attempt is the run that was re-run. The journal
+	// admits it on that record only.
+	InfraRetryRuns []RunAttempt `json:"infraRetryRuns,omitempty"`
+}
+
+// RunAttempt names one attempt of a GitHub Actions workflow run.
+type RunAttempt struct {
+	RunID   int64 `json:"runID"`
+	Attempt int64 `json:"attempt"`
 }
 
 // The closed set of reasons an observation may carry. Each names one blocker.

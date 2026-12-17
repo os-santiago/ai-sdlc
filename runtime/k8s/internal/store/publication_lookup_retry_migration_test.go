@@ -13,7 +13,7 @@ import (
 // rows of a kind that are not known unsent.
 func TestPublicationLookupRetryMigrationKeepsInstalledRows(t *testing.T) {
 	// Omit 0061 and the later 0062 to 0081.
-	db, _, source := upgradeFixture(t, 20)
+	db, _, source := upgradeFixture(t, 21)
 	if source[len(source)-1].Filename != "0060_model_call_cap_64.sql" {
 		t.Fatal("fixture is not the schema before 0061")
 	}
