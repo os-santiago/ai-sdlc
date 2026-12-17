@@ -437,7 +437,7 @@ without a model call:
 - **The repair.** With verification repair enabled the refusal is
   repairable once exactly like a publication scope refusal: the failure
   record with the canonical empty summary, the same decision, command,
-  reserve and budget (schema 80 admits `module-mismatch` in the stop record,
+  reserve and budget (migration 0081 admits `module-mismatch` in the stop record,
   the failure record, the child's feedback row and the stop feedback
   journal). The child's prompt holds the fixed text
   `executor.ModuleMismatchFeedback`, which names the declared module as the
@@ -475,7 +475,7 @@ With verification repair off (the default) the refusal is terminal and the
 stop comment asks the author to correct the declaration. Declare the module the
 change belongs in, or none.
 
-A verifier running against a schema without 0080 has the failure record and
+A verifier running against a schema without 0081 has the failure record and
 the stop decision refused and records a plain `comparison-failed` refusal,
 which is terminal.
 

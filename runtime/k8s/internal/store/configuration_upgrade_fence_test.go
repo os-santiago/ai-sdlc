@@ -337,9 +337,9 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if !slices.Equal(StopFeedbackDetailMigrations, []string{catalog[len(catalog)-2].Filename}) || catalog[len(catalog)-2].Filename != "0079_verification_stop_review.sql" {
 		t.Fatal("stop feedback detail migration misclassified")
 	}
-	// 0080 admits the module-mismatch verification decision and stop
+	// 0081 admits the module-mismatch verification decision and stop
 	// feedback stop (issue #1353): a relaxation, as 0058 and 0077 were.
-	if !slices.Contains(RelaxationMigrations, "0080_module_mismatch_decision.sql") || catalog[len(catalog)-1].Filename != "0080_module_mismatch_decision.sql" {
+	if !slices.Contains(RelaxationMigrations, "0081_module_mismatch_decision.sql") || catalog[len(catalog)-1].Filename != "0081_module_mismatch_decision.sql" {
 		t.Fatal("module mismatch relaxation misclassified")
 	}
 	changed := slices.Clone(catalog)

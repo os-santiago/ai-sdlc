@@ -163,7 +163,7 @@ func (db *DB) StopVerification(ctx context.Context, c VerificationClaim, reason 
 
 // VerificationDecisions is the closed set of decide reasons a decision
 // refusal may record (verification_stops.decision, migrations 0050, 0058,
-// 0067 and 0080): the repository-tests rules, the candidate baseline, the
+// 0067 and 0081): the repository-tests rules, the candidate baseline, the
 // publication scope check (#982) and the declared-module check (#1353).
 // verificationflow keeps
 // the same set (refusalReason) and a test holds them equal.

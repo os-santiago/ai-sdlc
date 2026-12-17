@@ -38,7 +38,7 @@ func TestStopDecisionNamesOnlyAKnownRefusalReason(t *testing.T) {
 }
 
 // The store's closed decision set (and the CHECK of migrations 0050, 0058,
-// 0067 and 0080, tested in store) is exactly the set of reasons the verifier
+// 0067 and 0081, tested in store) is exactly the set of reasons the verifier
 // may name.
 func TestStoreDecisionsMatchRefusalReasons(t *testing.T) {
 	known := []string{"incomplete-evidence", "invalid-delta", "harness-changed", "test-deleted", "no-test-change", "uncertain",
