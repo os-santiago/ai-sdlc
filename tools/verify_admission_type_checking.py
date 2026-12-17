@@ -26,8 +26,8 @@ checking needs none, and nothing is enforced):
   match cannot pass the gate.
 
 It fails when a real policy has a warning, a real policy's match has a
-wildcard group or version or no concrete resource (the server would not
-type-check it, and its empty typeChecking would pass vacuously), a canary has
+wildcard group or version, no concrete resource, or a resource the server
+does not serve (the server would not type-check it, and its empty typeChecking would pass vacuously), a canary has
 no warning, or the server did not report type checking in time, and always
 deletes the cluster.
 
@@ -166,6 +166,26 @@ def type_checkability_problems(policy):
     return problems
 
 
+def discovery_path(group, version):
+    return '/api/' + version if group == '' else '/apis/%s/%s' % (group, version)
+
+
+def unserved_resources(policy, served):
+    """Rule resources the server does not serve: a misspelled resource
+    resolves no kind, so the policy is not type-checked either. served maps
+    (group, version) to the resource names of its discovery document."""
+    name = policy.get('metadata', {}).get('name', '?')
+    problems = []
+    for index, rule in enumerate((policy.get('spec', {}).get('matchConstraints') or {}).get('resourceRules') or []):
+        for group in rule.get('apiGroups') or []:
+            for version in rule.get('apiVersions') or []:
+                for resource in rule.get('resources') or []:
+                    if resource not in served.get((group, version), set()):
+                        problems.append('%s: rule %d resource %s is not served by %s' % (
+                            name, index, resource, (group + '/' + version).lstrip('/')))
+    return problems
+
+
 def type_checked(observed):
     """Whether the server has type-checked this generation of the policy."""
     status = observed.get('status', {})
@@ -248,7 +268,19 @@ def verify(args):
             for name in names:
                 if name not in canaries:
                     observed = json.loads(run(kubectl + ['get', 'validatingadmissionpolicy', name, '-o', 'json']).stdout)
-                    problems += type_checkability_problems(observed)
+                    checkable = type_checkability_problems(observed)
+                    problems += checkable
+                    if not checkable:
+                        served = {}
+                        for rule in observed['spec']['matchConstraints']['resourceRules']:
+                            for group in rule['apiGroups']:
+                                for version in rule['apiVersions']:
+                                    if (group, version) not in served:
+                                        result = subprocess.run(kubectl + ['get', '--raw', discovery_path(group, version)],
+                                                                capture_output=True, text=True, timeout=60, env=env)
+                                        served[(group, version)] = ({r['name'] for r in json.loads(result.stdout)['resources']}
+                                                                    if result.returncode == 0 else set())
+                        problems += unserved_resources(observed, served)
             problems += evaluate(results, canaries)
             report['problems'] = problems
             for name, warnings in sorted(results.items()):

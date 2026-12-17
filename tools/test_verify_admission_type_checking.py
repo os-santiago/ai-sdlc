@@ -90,6 +90,17 @@ class TypeCheckabilityTest(unittest.TestCase):
             self.assertTrue(gate.type_checkability_problems(self.policy(**rule)), rule)
         self.assertTrue(gate.type_checkability_problems({'metadata': {'name': 'p'}, 'spec': {}}))
 
+    def test_refuses_a_resource_the_server_does_not_serve(self):
+        served = {('', 'v1'): {'pods', 'pods/ephemeralcontainers'}, ('apps', 'v1'): {'deployments'}}
+        self.assertEqual(gate.unserved_resources(self.policy(), served), [])
+        self.assertEqual(gate.unserved_resources(self.policy(apiGroups=['apps'], resources=['deployments']), served), [])
+        # A misspelled resource resolves no kind (#1428 review).
+        self.assertEqual(gate.unserved_resources(self.policy(resources=['poods']), served),
+                         ['p: rule 0 resource poods is not served by v1'])
+        self.assertTrue(gate.unserved_resources(self.policy(apiVersions=['v2']), served))
+        self.assertEqual(gate.discovery_path('', 'v1'), '/api/v1')
+        self.assertEqual(gate.discovery_path('apps', 'v1'), '/apis/apps/v1')
+
     def test_the_delivery_policy_the_gate_installs_is_type_checkable(self):
         text = gate.delivery_policy_yaml('x', 'n', gate.DELIVERY_VALIDATIONS.read_text())
         header = text[:text.index('  matchConditions:')]

@@ -119,16 +119,43 @@ func (c *checker) closing(open int) int {
 // scan checks tokens [from, to) with comprehension variables scope.
 func (c *checker) scan(from, to int, scope map[string]string) {
 	for i := from; i < to; {
-		t := c.tokens[i]
-		if t.kind == 'i' && (i == 0 || c.tokens[i-1].kind != '.') {
-			if typ, path, ok := c.start(t.value, scope); ok && !c.at(i+1, '(') {
-				i = c.follow(i+1, to, typ, path, scope)
-				continue
-			}
+		if next, _, _, ok := c.chain(i, to, scope); ok {
+			i = next
+			continue
 		}
 		i++
 	}
 }
+
+// chain checks the chain starting at i, if one does: a root or
+// comprehension variable, or a grouping parenthesis, which keeps the type of
+// the chain it holds ((object.spec).x selects object.spec.x). It returns
+// where the chain ends and its type there ("" when no longer known).
+func (c *checker) chain(i, to int, scope map[string]string) (int, string, string, bool) {
+	t := c.tokens[i]
+	if t.kind == 'i' && (i == 0 || c.tokens[i-1].kind != '.') {
+		if typ, path, ok := c.start(t.value, scope); ok && !c.at(i+1, '(') {
+			next, typ, path := c.follow(i+1, to, typ, path, scope)
+			return next, typ, path, true
+		}
+	}
+	if t.kind == '(' && !c.isCall(i) {
+		end := c.closing(i)
+		if next, typ, path, ok := c.chain(i+1, end, scope); ok && next == end && typ != "" {
+			if end >= to {
+				return end, "", path, true
+			}
+			next, typ, path := c.follow(end+1, to, typ, "("+path+")", scope)
+			return next, typ, path, true
+		}
+		c.scan(i+1, end, scope)
+		return end + 1, "", "", true
+	}
+	return i, "", "", false
+}
+
+// isCall reports whether the parenthesis at i opens a call's arguments.
+func (c *checker) isCall(i int) bool { return i > 0 && c.tokens[i-1].kind == 'i' }
 
 // start resolves a chain's first identifier to its type.
 func (c *checker) start(name string, scope map[string]string) (string, string, bool) {
@@ -141,8 +168,10 @@ func (c *checker) start(name string, scope map[string]string) (string, string, b
 	return "", "", false
 }
 
-// follow walks the selectors after a chain start at i, of type typ.
-func (c *checker) follow(i, to int, typ, path string, scope map[string]string) int {
+// follow walks the selectors after a chain start at i, of type typ, and
+// returns where the chain ends with its type there ("" when it is no longer
+// known).
+func (c *checker) follow(i, to int, typ, path string, scope map[string]string) (int, string, string) {
 	for i < to {
 		switch {
 		case c.at(i, '[') && strings.HasPrefix(typ, "[]"):
@@ -159,30 +188,35 @@ func (c *checker) follow(i, to int, typ, path string, scope map[string]string) i
 				}
 				inner[c.tokens[open+1].value] = typ[2:]
 				c.scan(open+3, end, inner)
+				if name == "filter" {
+					// filter keeps the typed elements; the chain goes on.
+					path, i = path+".filter()", end+1
+					continue
+				}
 			} else {
 				c.scan(open+1, end, scope)
 			}
-			return end + 1
+			return end + 1, "", path
 		case c.at(i, '.') && c.at(i+1, 'i'):
 			field := c.tokens[i+1].value
 			next, known := c.field(typ, field)
 			if next == Untyped {
 				c.problems = append(c.problems, fmt.Sprintf("%s.%s: %s.%s is a resource.Quantity (or a list or map of one), which the API server's CEL types drop", path, field, strings.TrimPrefix(typ, "object:"), field))
-				return i + 2
+				return i + 2, "", path
 			}
 			if !known {
 				c.problems = append(c.problems, fmt.Sprintf("%s.%s: %s has no field %s in %s %s", path, field, strings.TrimPrefix(typ, "object:"), field, floor.Module, floor.Version))
-				return i + 2
+				return i + 2, "", path
 			}
 			if next == "" {
-				return i + 2
+				return i + 2, "", path
 			}
 			typ, path, i = next, path+"."+field, i+2
 		default:
-			return i
+			return i, typ, path
 		}
 	}
-	return i
+	return i, typ, path
 }
 
 // field returns the type of typ.field; known is false only for a struct of

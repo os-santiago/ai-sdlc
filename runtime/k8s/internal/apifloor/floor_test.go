@@ -26,6 +26,12 @@ func TestCheckRefusesTypedSelectorsOfNewerFields(t *testing.T) {
 		"has(object.spec.overhead)":                              "object.spec.overhead",
 		"object.spec.volumes[0].emptyDir.sizeLimit == '1Gi'":     "object.spec.volumes[].emptyDir.sizeLimit",
 		"object.spec.containers.all(c, has(c.resources.limits))": "c.resources.limits",
+		// filter keeps the element type (#1428 review).
+		"object.spec.volumes.filter(v, true).map(v, v.notAField)":      "v.notAField",
+		"object.spec.containers.filter(c, c.name == 'a')[0].notAField": "object.spec.containers.filter()[].notAField",
+		// A grouping keeps the type (#1428 review).
+		"has((object.spec).schedulingGroup)":           "(object.spec).schedulingGroup",
+		"((object.spec.containers)[0]).notAField == 1": "((object.spec.containers)[]).notAField",
 		// A nested comprehension keeps the outer variable.
 		"object.spec.containers.all(c, c.ports.all(p, p.nope && c.nope2))": "c.nope2",
 	} {
@@ -49,7 +55,8 @@ func TestCheckAdmitsFloorFieldsAndUntypedReads(t *testing.T) {
 		"object.spec.nodeSelector.notAField == 'x' && object.spec.nodeSelector['y'] == 'z'",          // map keys
 		"object.metadata.labels.anything && object.status.phase == 'Running' && variables.nope.nope", // not PodSpec
 		"'object.spec.schedulingGroup' == \"object.spec.nope\" && r'object.spec.x\\' == '''object.spec.y'''",
-		"object.spec.volumes.filter(v, has(v.emptyDir)).map(v, v.name).exists(n, n.nope)",                   // function results are untyped here
+		"object.spec.volumes.filter(v, has(v.emptyDir)).map(v, v.name).exists(n, n.nope)",                   // map results are untyped here
+		"(object.spec.hostNetwork || false) && (1 + 2) > 0 && (dyn(object.spec)).schedulingGroup == 1",      // function results are untyped here
 		"object.spec.hostnameOverride == oldObject.spec.hostnameOverride && object.spec.os.name == 'linux'", // 1.34 fields
 		"object.spec.terminationGracePeriodSeconds <= 1.5e3 && object.spec.priority == 0u",
 	} {
