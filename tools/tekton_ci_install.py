@@ -861,7 +861,8 @@ def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
     for the kinds the catalog uses), its controller, webhook and resolvers
     are ready, and its configuration carries the reviewed hardening (inline
     specifications refused, remote resolvers off, hardened injected
-    containers)."""
+    containers, and the TektonConfig's console pipeline templates addon
+    off)."""
     lock = lock or lockfile()[0]
     config = config or configuration()[0]
     gaps = []
@@ -898,7 +899,36 @@ def openshift_pipelines_gaps(run, kubectl, lock=None, config=None):
         wrong = sorted(k for k, v in expected.items() if data.get(k) != v)
         if wrong:
             gaps.append('configuration ' + name + ' (' + ', '.join(wrong) + ')')
+    gap = tekton_config_addon_gap(run, kubectl)
+    if gap:
+        gaps.append(gap)
     return gaps
+
+
+def addon_params(tekton_config):
+    """spec.addon.params of a TektonConfig as a name -> value mapping."""
+    params = ((((tekton_config or {}).get('spec') or {}).get('addon') or {}).get('params')) or []
+    return {p.get('name'): p.get('value') for p in params if isinstance(p, dict) and isinstance(p.get('name'), str)}
+
+
+def tekton_config_addon_gap(run, kubectl):
+    """Read-only: the TektonConfig addon parameters the reviewed patch
+    requires (REQUIRED_ADDON_PARAMS), named as a configuration gap; None
+    when they hold. An absent or unreadable TektonConfig is a gap too."""
+    result = run(kubectl + ['get', TEKTON_CONFIG, TEKTON_CONFIG_NAME, '--ignore-not-found', '-o', 'json'],
+                 capture_output=True, check=False)
+    if result.returncode != 0:
+        return 'configuration TektonConfig ' + TEKTON_CONFIG_NAME + ' (unreadable)'
+    if not (result.stdout or '').strip():
+        return 'configuration TektonConfig ' + TEKTON_CONFIG_NAME + ' (absent)'
+    try:
+        params = addon_params(json.loads(result.stdout))
+    except (ValueError, AttributeError):
+        return 'configuration TektonConfig ' + TEKTON_CONFIG_NAME + ' (unreadable)'
+    wrong = sorted(k for k, v in REQUIRED_ADDON_PARAMS.items() if params.get(k) != v)
+    if wrong:
+        return 'configuration TektonConfig ' + TEKTON_CONFIG_NAME + ' addon (' + ', '.join(wrong) + ')'
+    return None
 
 
 def openshift_pipelines_preflight(run, kubectl, lock=None, config=None, kubeconfig=None, context=None):
@@ -928,13 +958,30 @@ def openshift_pipelines_preflight(run, kubectl, lock=None, config=None, kubeconf
 TEKTON_CONFIG = 'tektonconfig.operator.tekton.dev'
 TEKTON_CONFIG_NAME = 'config'
 CONFIGURE_ATTEMPTS = 30
+# spec.addon.params of the reviewed patch (#1394). ai-sdlc does not use the
+# console pipeline templates, and from OpenShift Pipelines 1.25 they use
+# resolver params, which the reviewed enable-api-fields stable refuses: the
+# templates addon then never installs and TektonConfig is never Ready.
+REQUIRED_ADDON_PARAMS = {'pipelineTemplates': 'false'}
+# A JSON merge patch replaces a list wholesale, and addon.params is a list of
+# name/value pairs, so the patch writes the full list, deterministically:
+# REQUIRED_ADDON_PARAMS plus the operator's defaults for the other addon
+# parameters (OpenShift Pipelines 1.17 to 1.25), sorted by name.
+OPERATOR_ADDON_DEFAULTS = {'communityResolverTasks': 'true', 'resolverStepActions': 'true', 'resolverTasks': 'true'}
+
+
+def openshift_addon_params():
+    """The full spec.addon.params list the reviewed patch writes."""
+    return [{'name': name, 'value': value}
+            for name, value in sorted(dict(OPERATOR_ADDON_DEFAULTS, **REQUIRED_ADDON_PARAMS).items())]
 
 
 def openshift_tekton_config_patch(config=None):
     """The TektonConfig merge patch that sets exactly the reviewed Tekton
-    configuration (configuration.json) in the operator's ConfigMaps."""
+    configuration (configuration.json) in the operator's ConfigMaps, and the
+    addon parameters (openshift_addon_params: the templates addon off)."""
     config = config or configuration()[0]
-    return {'spec': {'pipeline': {'options': {'configMaps': {
+    return {'spec': {'addon': {'params': openshift_addon_params()}, 'pipeline': {'options': {'configMaps': {
         name.split('/', 1)[1]: {'data': dict(data)} for name, data in openshift_configuration(config).items()}}}}}
 
 
@@ -942,8 +989,9 @@ def openshift_tekton_config_patch(config=None):
 TEKTON_CONFIG_WARNING = (
     'The TektonConfig patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code and other inline '
     'PipelineRuns), disables the cluster, bundles, git, http and hub resolvers, disables credential initialization '
-    '(git and registry credentials from ServiceAccount-annotated Secrets) and makes the root filesystem of every '
-    'TaskRun container read-only. Apply it only on a cluster dedicated to ai-sdlc, such as a disposable beta cluster.')
+    '(git and registry credentials from ServiceAccount-annotated Secrets), makes the root filesystem of every '
+    'TaskRun container read-only and turns off the OpenShift console pipeline templates addon (addon.params '
+    'pipelineTemplates false; the other addon params are set to the operator defaults). Apply it only on a cluster dedicated to ai-sdlc, such as a disposable beta cluster.')
 
 
 def tekton_config_command(config=None, kubeconfig=None, context=None):

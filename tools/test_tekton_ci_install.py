@@ -824,7 +824,8 @@ class OpenShiftCatalogTests(unittest.TestCase):
 
 
 class OpenShiftPipelinesPreflightTests(unittest.TestCase):
-    def preflight(self, ready=1, established='True', flags=None, missing=(), unserved=(), version='v0.68.2'):
+    def preflight(self, ready=1, established='True', flags=None, missing=(), unserved=(), version='v0.68.2',
+                  addon=None):
         lock = {'customResourceDefinitions': ['pipelineruns.tekton.dev', 'tasks.tekton.dev']}
         config = tekton.configuration()[0]
 
@@ -841,6 +842,9 @@ class OpenShiftPipelinesPreflightTests(unittest.TestCase):
                 return completed(json.dumps({'spec': {'replicas': 1}, 'status': {'readyReplicas': ready}}))
             if name == 'pipelines-info':
                 return completed(json.dumps({'data': {'version': version}}))
+            if kind == tekton.TEKTON_CONFIG:
+                params = tekton.openshift_addon_params() if addon is None else addon
+                return completed(json.dumps({'spec': {'addon': {'params': params}}}))
             data = dict(tekton.openshift_configuration(config)['openshift-pipelines/' + name])
             data.update((flags or {}).get(name, {}))
             return completed(json.dumps({'data': data}))
@@ -856,11 +860,15 @@ class OpenShiftPipelinesPreflightTests(unittest.TestCase):
                  {'missing': ('feature-flags',)}, {'flags': {'feature-flags': {'disable-inline-spec': 'pipeline'}}},
                  {'flags': {'resolvers-feature-flags': {'enable-hub-resolver': 'true'}}},
                  {'unserved': ('tasks.tekton.dev',)}, {'version': 'v0.59.3'}, {'missing': ('pipelines-info',)},
-                 {'version': 'devel'})
+                 {'version': 'devel'}, {'addon': []}, {'missing': ('config',)},
+                 {'addon': [{'name': 'pipelineTemplates', 'value': 'true'}]})
         for case, expected in zip(cases, ('deployment', 'CRD', 'tekton-pipelines-webhook', 'feature-flags',
                                           'disable-inline-spec', 'enable-hub-resolver', 'tasks.tekton.dev does not serve v1',
                                           r'Tekton Pipelines version v0.59.3 \(needs v0.65 or later\)',
-                                          'Tekton Pipelines version unknown', 'Tekton Pipelines version devel')):
+                                          'Tekton Pipelines version unknown', 'Tekton Pipelines version devel',
+                                          r'configuration TektonConfig config addon \(pipelineTemplates\)',
+                                          r'configuration TektonConfig config \(absent\)',
+                                          r'configuration TektonConfig config addon \(pipelineTemplates\)')):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, expected):
                 self.preflight(**case)
 
@@ -875,7 +883,8 @@ class FakeCluster:
     """kubectl for an OpenShift cluster whose OpenShift Pipelines operator
     is installed; records every command, apply and patch."""
 
-    def __init__(self, ready=1, flags=None, tekton_config=True, reconcile=True, version='v0.68.2', nodes='node/worker-0'):
+    def __init__(self, ready=1, flags=None, tekton_config=True, reconcile=True, version='v0.68.2', nodes='node/worker-0',
+                 addon=None):
         self.calls, self.applied, self.dry_runs, self.patches = [], [], 0, []
         self.ready, self.tekton_config, self.reconcile, self.nodes = ready, tekton_config, reconcile, nodes
         self.runtime_classes = {'kata', 'ai-sdlc-offline'}
@@ -884,6 +893,8 @@ class FakeCluster:
                      for name, data in tekton.openshift_configuration(tekton.configuration()[0]).items()}
         for name, data in (flags or {}).items():
             self.data[name].update(data)
+        # TektonConfig spec.addon.params: the reviewed list by default.
+        self.addon = tekton.openshift_addon_params() if addon is None else addon
 
     def names(self, kind):
         return '\n'.join(kind.split('.')[0] + '.tekton.dev/' + i['metadata']['name']
@@ -909,7 +920,12 @@ class FakeCluster:
             if kind == 'nodes':
                 return completed(self.nodes)
             if kind == tekton.TEKTON_CONFIG:
-                return completed(tekton.TEKTON_CONFIG + '/config' if self.tekton_config else '')
+                if not self.tekton_config:
+                    return completed('')
+                if argv[-1] == 'json':
+                    return completed(json.dumps({'kind': 'TektonConfig', 'metadata': {'name': 'config'},
+                                                 'spec': {'addon': {'params': self.addon}}}))
+                return completed(tekton.TEKTON_CONFIG + '/config')
             if kind in ('pipeline.tekton.dev', 'task.tekton.dev'):
                 return completed(self.names(kind))
             return completed('')
@@ -927,6 +943,9 @@ class FakeCluster:
             if self.reconcile:
                 for name, value in patch['spec']['pipeline']['options']['configMaps'].items():
                     self.data[name].update(value['data'])
+            if 'addon' in patch['spec']:
+                # A merge patch replaces the list wholesale.
+                self.addon = patch['spec']['addon']['params']
             return completed()
         return completed('')
 
@@ -983,6 +1002,45 @@ class OpenShiftConfigurationTests(unittest.TestCase):
             tekton.openshift_pipelines_preflight(FakeCluster(ready=0), ['kubectl'])
         self.assertIn('deployment openshift-pipelines/tekton-pipelines-controller', str(raised.exception))
         self.assertNotIn('oc patch', str(raised.exception), 'an operator that is not ready is not fixed by a patch')
+
+    def test_patch_turns_off_the_templates_addon_with_a_deterministic_full_list(self):
+        # #1394: a merge patch replaces addon.params wholesale, so the patch
+        # writes the whole list: pipelineTemplates false, the operator
+        # defaults for the others, sorted by name.
+        params = tekton.openshift_tekton_config_patch()['spec']['addon']['params']
+        self.assertEqual(params, [{'name': 'communityResolverTasks', 'value': 'true'},
+                                  {'name': 'pipelineTemplates', 'value': 'false'},
+                                  {'name': 'resolverStepActions', 'value': 'true'},
+                                  {'name': 'resolverTasks', 'value': 'true'}])
+        self.assertEqual(tekton.openshift_tekton_config_patch(), tekton.openshift_tekton_config_patch())
+        self.assertIn('"addon":{"params":[{"name":"communityResolverTasks","value":"true"},'
+                      '{"name":"pipelineTemplates","value":"false"}', tekton.tekton_config_command())
+        self.assertIn('pipelineTemplates false', tekton.TEKTON_CONFIG_WARNING)
+
+    def test_the_templates_addon_is_a_named_configuration_gap_with_the_command(self):
+        cluster = FakeCluster(addon=[{'name': 'pipelineTemplates', 'value': 'true'},
+                                     {'name': 'resolverTasks', 'value': 'false'}])
+        self.assertEqual(tekton.openshift_pipelines_gaps(cluster, ['kubectl']),
+                         ['configuration TektonConfig config addon (pipelineTemplates)'])
+        with self.assertRaises(ValueError) as raised:
+            tekton.openshift_pipelines_preflight(cluster, ['kubectl'])
+        self.assertIn('configuration TektonConfig config addon (pipelineTemplates)', str(raised.exception))
+        self.assertIn(tekton.tekton_config_command(), str(raised.exception))
+        self.assertIn('{"name":"pipelineTemplates","value":"false"}', str(raised.exception))
+        # The operator's default (no pipelineTemplates entry) is on: a gap.
+        self.assertEqual(tekton.openshift_pipelines_gaps(FakeCluster(addon=[]), ['kubectl']),
+                         ['configuration TektonConfig config addon (pipelineTemplates)'])
+        self.assertEqual(tekton.openshift_pipelines_gaps(FakeCluster(), ['kubectl']), [])
+        self.assertFalse(tekton.observe_openshift(cluster, ['kubectl'])['hardenedConfiguration'])
+
+    def test_configure_closes_an_addon_only_gap_once(self):
+        cluster = FakeCluster(addon=[{'name': 'pipelineTemplates', 'value': 'true'}])
+        self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=Mock()),
+                         {'patched': True, 'reconcileChecks': 1})
+        self.assertEqual(cluster.patches, [tekton.openshift_tekton_config_patch()])
+        self.assertEqual(cluster.addon, tekton.openshift_addon_params())
+        self.assertEqual(tekton.configure_openshift_pipelines(cluster, ['kubectl'], sleep=Mock()), {'patched': False})
+        self.assertEqual(len(cluster.patches), 1)
 
     def test_configure_is_idempotent_and_only_patches_the_configuration(self):
         healthy = FakeCluster()
