@@ -49,7 +49,9 @@ func TestAdmittedLaneHoldIsWaitingForLaneInConsoleAndFunnel(t *testing.T) {
 	}
 	doc := Factory(events, Status{Source: "fixture"}, now.Add(time.Second))
 	total := doc.Funnel.Total
-	if total.WaitingForLane != 1 || total.Held != 0 || total.EarlyStops != 0 || total.LateStops != 0 {
+	// #94's refusal is an early admission-refused stop (issue #1356), even
+	// before the next scan releases its hold.
+	if total.WaitingForLane != 1 || total.Held != 0 || total.EarlyStops != 1 || total.LateStops != 0 {
 		t.Fatalf("funnel %+v", total)
 	}
 	for _, flow := range doc.Flows {

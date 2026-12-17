@@ -284,7 +284,7 @@ func funnelCycle(f FactoryFlow, lane []flowevent.Event) []flowevent.Event {
 		switch {
 		case e.ID != f.Decided.ID && verdictCompleted(e, "merge"):
 			from = i + 1
-		case e.Stage == "admission" && e.Step == "decision":
+		case e.Stage == "admission" && e.Step == "decision" && !heldDispatch(lane, from, i):
 			start := i
 			for start > from && lane[start-1].Stage == "intake" {
 				start--
@@ -305,6 +305,30 @@ func funnelCycle(f FactoryFlow, lane []flowevent.Event) []flowevent.Event {
 		out = append(out, e)
 	}
 	return out
+}
+
+// heldDispatch reports an admission decision (lane[i]) of the revision the
+// intake recorded for dispatch once a hold ended (issue #1355): only intake
+// events, among them a hold, lie between it and an earlier accepted
+// decision of the same cycle (the held issue's admission-only revision). It
+// continues that cycle, so the issue is dispatched once, when it was first
+// recorded, and its wait for the lane counts in its cost.
+func heldDispatch(lane []flowevent.Event, from, i int) bool {
+	held := false
+	for j := i - 1; j >= from; j-- {
+		e := lane[j]
+		switch {
+		case label(e):
+		case intakeHold(e):
+			held = true
+		case e.Stage == "intake":
+		case e.Stage == "admission" && e.Step == "decision":
+			return held && e.Kind == flowevent.KindCompleted
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // startedBy reports a deciding stop whose own event shows that generation
