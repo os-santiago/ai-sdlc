@@ -31,7 +31,7 @@ func TestBuildPodAdmissionRefusesSchedulingGroupsAndEvictionResponders(t *testin
 	}
 	var expression string
 	for _, v := range policy.Spec.Validations {
-		if strings.Contains(v.Expression, "object.spec.schedulingGroup") {
+		if strings.Contains(v.Expression, "dyn(object.spec).schedulingGroup") {
 			if expression != "" {
 				t.Fatal("more than one validation names schedulingGroup")
 			}
@@ -81,6 +81,26 @@ func TestBuildPodAdmissionRefusesSchedulingGroupsAndEvictionResponders(t *testin
 		spec[field] = value
 		if admits(spec) {
 			t.Errorf("a build Pod with %s is admitted", field)
+		}
+	}
+}
+
+// A typed reference to a PodSpec field newer than the API server's schema is a
+// CEL type-checking warning there, which the build admission verifier refuses.
+// The fields newer than the oldest supported server are read through
+// dyn(object.spec) only (#1382).
+func TestBuildPodAdmissionReadsNewerPodSpecFieldsDynamically(t *testing.T) {
+	cfg, p, _, _ := setup(t)
+	raw, _, e := Admission(p, cfg.Slots)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, field := range []string{"schedulingGroup", "workloadRef", "evictionResponders"} {
+		if strings.Contains(string(raw), "object.spec."+field) {
+			t.Errorf("the policy reads object.spec.%s with a typed reference; read it through dyn(object.spec)", field)
+		}
+		if !strings.Contains(string(raw), "dyn(object.spec)."+field) {
+			t.Errorf("the policy no longer refuses %s", field)
 		}
 	}
 }
