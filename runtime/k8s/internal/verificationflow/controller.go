@@ -293,11 +293,7 @@ func runWithMailbox(ctx context.Context, db *store.DB, load PolicyLoader, id str
 			// failing to record it never blocks the refusal itself.
 			if record, ok := failureToRecord(summarize, repairable, reason, refused, claim.ID, request.PayloadDigest, candidateTree); ok {
 				recordCtx, stopRecord := context.WithTimeout(context.Background(), 2*time.Second)
-				stopWith := db.StopVerificationWithFailure
-				if repairable {
-					stopWith = db.StopVerificationWithRepairableFailure
-				}
-				recorded := stopWith(recordCtx, claim, request.PayloadDigest, record) == nil
+				recorded := db.StopVerificationWithFailureDetail(recordCtx, claim, request.PayloadDigest, record, repairable, stopDetail(reason, refused)) == nil
 				stopRecord()
 				if recorded {
 					return

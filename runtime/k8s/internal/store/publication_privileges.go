@@ -49,7 +49,8 @@ var admissionFeedbackSenderPrivileges = []string{
 // Stop feedback (issue #1327; only an installation that enables admission
 // feedback): the release manager finds a terminal generation or verification
 // stop with the stage reads publication already grants, plus the observed
-// exit code of a stopped generation (migration 0075's SELECT-only policy) and
+// exit code of a stopped generation (migration 0075's SELECT-only policy),
+// a refused verification's decision and already-satisfied detail (0079) and
 // when each work item was planned, records one pending comment and moves it through intent to its outcome.
 // It cannot change a row's issue, work item, attempt or stop once recorded.
 var stopFeedbackSenderPrivileges = []string{
@@ -59,6 +60,10 @@ var stopFeedbackSenderPrivileges = []string{
 	`GRANT SELECT(request_id,exit_code) ON execution_failures TO aisdlc_release_manager`,
 	// A lane planned after the stop (a relabel) makes the stop stale.
 	`GRANT SELECT(created_at) ON work_items TO aisdlc_release_manager`,
+	// A refused verification's decide reason and already-satisfied detail
+	// select the comment's template (migration 0079's SELECT-only policy,
+	// issue #1371); never the stop time or any other column.
+	`GRANT SELECT(verification_id,decision,review,evidence) ON verification_stops TO aisdlc_release_manager`,
 }
 
 // Readiness feedback (issue #1339; only an installation that enables

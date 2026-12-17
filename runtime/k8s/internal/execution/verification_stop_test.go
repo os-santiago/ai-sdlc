@@ -286,3 +286,93 @@ func verificationInfrastructureStopRecords(t *testing.T, infrastructure string) 
 		t.Fatal("the lapsed-claim fallback did not record a plain uncertain stop", n, decision, state, err)
 	}
 }
+
+// Issue #1371 (0079): a no-failing-test refusal that an unconfirmed
+// already-satisfied decision led to records the reviewer's outcome and the
+// evidence kind in its stop record, on both stop paths. A detail outside the
+// closed sets, or on another decision, is dropped without blocking the stop,
+// and a verifier whose grant predates the columns records the stop without
+// it.
+func TestVerificationRefusalRecordsTheAlreadySatisfiedDetail(t *testing.T) {
+	ctx := context.Background()
+	record := func(t *testing.T, f *lifecycleFixture, id string) (decision, review, evidence string) {
+		t.Helper()
+		if err := f.Admin.Pool.QueryRow(`SELECT decision,review,evidence FROM verification_stops WHERE verification_id=$1`, id).Scan(&decision, &review, &evidence); err != nil {
+			t.Fatal("no stop record", err)
+		}
+		return decision, review, evidence
+	}
+	for name, c := range map[string]struct {
+		decision string
+		detail   store.VerificationStopDetail
+		want     [3]string
+	}{
+		"disagreed new tests (#103)": {"no-failing-test", store.VerificationStopDetail{Review: "disagreed", Evidence: "new-tests"}, [3]string{"no-failing-test", "disagreed", "new-tests"}},
+		"not asked modified files":   {"no-failing-test", store.VerificationStopDetail{Review: "not-asked", Evidence: "modified-files"}, [3]string{"no-failing-test", "not-asked", "modified-files"}},
+		"confirmed":                  {"already-satisfied", store.VerificationStopDetail{Review: "confirmed", Evidence: "new-tests"}, [3]string{"already-satisfied", "confirmed", "new-tests"}},
+		"review only":                {"no-failing-test", store.VerificationStopDetail{Review: "uncertain"}, [3]string{"no-failing-test", "uncertain", ""}},
+		"unknown evidence":           {"no-failing-test", store.VerificationStopDetail{Review: "disagreed", Evidence: "made-up"}, [3]string{"no-failing-test", "", ""}},
+		"evidence without review":    {"no-failing-test", store.VerificationStopDetail{Evidence: "new-tests"}, [3]string{"no-failing-test", "", ""}},
+		"other decision":             {"regression", store.VerificationStopDetail{Review: "disagreed", Evidence: "new-tests"}, [3]string{"regression", "", ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, db, r := verificationClaimFixture(t)
+			if _, err := f.Admin.Pool.Exec(store.VerificationStopGrant); err != nil {
+				t.Fatal(err)
+			}
+			claim, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = db.StopVerificationWithDetail(ctx, claim, "comparison-failed", c.decision, c.detail); err != nil {
+				t.Fatal(err)
+			}
+			if d, rv, e := record(t, f, r.ID); [3]string{d, rv, e} != c.want {
+				t.Fatal("stop record", d, rv, e)
+			}
+		})
+	}
+	// The failure-record path (modified-file evidence with verification
+	// repair) records the detail too.
+	f, db, r := verificationClaimFixture(t)
+	for _, grant := range []string{store.VerificationFailureGrant, store.VerificationStopGrant,
+		`GRANT INSERT(verification_id,payload_digest,failure_digest) ON verification_refusals TO aisdlc_verifier`} {
+		if _, err := f.Admin.Pool.Exec(grant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := []byte(`{"version":"ai-sdlc.verification-failure/v1","reason":"no-failing-test","summary":{}}`)
+	if err = db.StopVerificationWithFailureDetail(ctx, claim, r.PayloadDigest, failure, true, store.VerificationStopDetail{Review: "disagreed", Evidence: "modified-files"}); err != nil {
+		t.Fatal(err)
+	}
+	if d, rv, e := record(t, f, r.ID); d != "no-failing-test" || rv != "disagreed" || e != "modified-files" {
+		t.Fatal("failure-record stop record", d, rv, e)
+	}
+	// The schema refuses a detail outside the closed sets or on another
+	// decision, whoever writes it.
+	for _, bad := range []string{`UPDATE verification_stops SET review='maybe'`, `UPDATE verification_stops SET evidence='made-up'`,
+		`UPDATE verification_stops SET review='',evidence='new-tests'`, `UPDATE verification_stops SET decision='regression'`} {
+		if _, err = f.Admin.Pool.Exec(bad+` WHERE verification_id=$1`, r.ID); err == nil {
+			t.Fatal("the schema admitted", bad)
+		}
+	}
+	// A verifier provisioned before 0079 (decision only) still records the
+	// stop and its decision, without the detail.
+	f, db, r = verificationClaimFixture(t)
+	if _, err = f.Admin.Pool.Exec(`GRANT INSERT(verification_id,decision) ON verification_stops TO aisdlc_verifier`); err != nil {
+		t.Fatal(err)
+	}
+	if claim, err = db.ClaimVerification(ctx, r.ID, r.PayloadDigest); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.StopVerificationWithDetail(ctx, claim, "comparison-failed", "no-failing-test", store.VerificationStopDetail{Review: "disagreed", Evidence: "new-tests"}); err != nil {
+		t.Fatal(err)
+	}
+	if d, rv, e := record(t, f, r.ID); d != "no-failing-test" || rv != "" || e != "" {
+		t.Fatal("old-grant stop record", d, rv, e)
+	}
+}

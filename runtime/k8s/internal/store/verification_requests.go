@@ -205,6 +205,45 @@ func verificationStopDecision(reason, decision string) bool {
 // decision) commit together; recording the stop record is best effort inside
 // the transaction (a savepoint), so it can never block the stop itself.
 func (db *DB) StopVerificationWithDecision(ctx context.Context, c VerificationClaim, reason, decision string) error {
+	return db.StopVerificationWithDetail(ctx, c, reason, decision, VerificationStopDetail{})
+}
+
+// StopVerificationReviews and StopVerificationEvidence are the closed sets
+// of the already-satisfied detail a stop record may carry
+// (verification_stops.review and evidence, migration 0079, issue #1371).
+// verificationflow keeps the same values (ReviewConfirmed and the others,
+// repositorytests.EvidenceNewTests and EvidenceModifiedFiles) and a test
+// holds them equal.
+var (
+	StopVerificationReviews  = []string{"confirmed", "disagreed", "uncertain", "not-asked"}
+	StopVerificationEvidence = []string{"new-tests", "modified-files"}
+)
+
+// VerificationStopDetail is the already-satisfied detail of a stop record:
+// the independent reviewer's outcome and the decision's evidence kind, the
+// same values the verifier's stop log prints ("review=disagreed
+// evidence=new-tests"). The release manager's stop feedback reads it to
+// select its fixed template (internal/stopfeedback). The zero value records
+// none.
+type VerificationStopDetail struct{ Review, Evidence string }
+
+// recordable returns the detail a stop record with decision keeps: the
+// detail itself when it is from the closed sets and decision is a
+// no-failing-test or already-satisfied refusal, otherwise none. A detail is
+// never a reason to refuse the stop.
+func (d VerificationStopDetail) recordable(decision string) VerificationStopDetail {
+	if (decision != "no-failing-test" && decision != project.AlreadySatisfied) || !slices.Contains(StopVerificationReviews, d.Review) ||
+		(d.Evidence != "" && !slices.Contains(StopVerificationEvidence, d.Evidence)) {
+		return VerificationStopDetail{}
+	}
+	return d
+}
+
+// StopVerificationWithDetail is StopVerificationWithDecision that also
+// records the already-satisfied detail of a no-failing-test or
+// already-satisfied refusal in its stop record (VerificationStopDetail.
+// recordable drops any other detail).
+func (db *DB) StopVerificationWithDetail(ctx context.Context, c VerificationClaim, reason, decision string, detail VerificationStopDetail) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if !verificationStopReason(reason) || !verificationStopDecision(reason, decision) {
@@ -233,24 +272,39 @@ func (db *DB) StopVerificationWithDecision(ctx context.Context, c VerificationCl
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return ErrExecution
 		}
-		return recordVerificationStop(ctx, tx, c.ID, decision)
+		return recordVerificationStop(ctx, tx, c.ID, decision, detail)
 	})
 }
 
 // recordVerificationStop inserts the stop record of a request the same
 // transaction just stopped. A failure (for example a verifier whose grants
 // predate 0050) rolls back only the record: readers then fall back to the
-// request's recorded times, as for every stop before 0050.
-func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string) error {
-	if _, err := tx.ExecContext(ctx, `SAVEPOINT verification_stop`); err != nil {
-		return ErrExecution
+// request's recorded times, as for every stop before 0050. A record with an
+// already-satisfied detail that is refused (a schema before 0079, or a
+// verifier whose grants predate it) is recorded again without the detail,
+// as before 0079: stop feedback then renders the generic refusal.
+func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string, detail VerificationStopDetail) error {
+	detail = detail.recordable(decision)
+	attempt := func(query string, args ...any) (bool, error) {
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT verification_stop`); err != nil {
+			return false, ErrExecution
+		}
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT verification_stop`); err != nil {
+				return false, ErrExecution
+			}
+			return false, nil
+		}
+		return true, nil
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, id, decision); err != nil {
-		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT verification_stop`); err != nil {
-			return ErrExecution
+	if detail.Review != "" {
+		ok, err := attempt(`INSERT INTO verification_stops(verification_id,decision,review,evidence) VALUES($1,$2,$3,$4)`, id, decision, detail.Review, detail.Evidence)
+		if ok || err != nil {
+			return err
 		}
 	}
-	return nil
+	_, err := attempt(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, id, decision)
+	return err
 }
 func verificationStopReason(reason string) bool {
 	switch reason {
@@ -290,7 +344,15 @@ func failureRecordReason(record []byte, repairable bool) (string, bool) {
 // the request whose signed payload digest is payloadDigest. The caller falls
 // back to StopVerification when it fails: a summary never blocks a refusal.
 func (db *DB) StopVerificationWithFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte) error {
-	return db.stopVerificationWithFailure(ctx, c, payloadDigest, record, false)
+	return db.stopVerificationWithFailure(ctx, c, payloadDigest, record, false, VerificationStopDetail{})
+}
+
+// StopVerificationWithFailureDetail is StopVerificationWithFailure, or with
+// repairable StopVerificationWithRepairableFailure, that also records the
+// already-satisfied detail of a no-failing-test refusal in its stop record
+// (StopVerificationWithDetail).
+func (db *DB) StopVerificationWithFailureDetail(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte, repairable bool, detail VerificationStopDetail) error {
+	return db.stopVerificationWithFailure(ctx, c, payloadDigest, record, repairable, detail)
 }
 
 // StopVerificationWithRepairableFailure is StopVerificationWithFailure for an
@@ -301,10 +363,10 @@ func (db *DB) StopVerificationWithFailure(ctx context.Context, c VerificationCla
 // also admits a record of a missing-tests refusal ("no-test-change",
 // "no-failing-test"; schema 55).
 func (db *DB) StopVerificationWithRepairableFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte) error {
-	return db.stopVerificationWithFailure(ctx, c, payloadDigest, record, true)
+	return db.stopVerificationWithFailure(ctx, c, payloadDigest, record, true, VerificationStopDetail{})
 }
 
-func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte, repairable bool) error {
+func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationClaim, payloadDigest string, record []byte, repairable bool, detail VerificationStopDetail) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if !modelDigest.MatchString(payloadDigest) || len(record) < 1 || len(record) > MaxVerificationFailureBytes || !json.Valid(record) {
@@ -342,7 +404,7 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 			return ErrExecution
 		}
 		// The failure record exists only for these decide reasons.
-		return recordVerificationStop(ctx, tx, c.ID, reason)
+		return recordVerificationStop(ctx, tx, c.ID, reason, detail)
 	})
 }
 

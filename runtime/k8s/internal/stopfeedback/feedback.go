@@ -10,6 +10,7 @@ package stopfeedback
 
 import (
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
@@ -30,6 +31,14 @@ const (
 	// review judged the acceptance criteria contradictory or unsatisfiable
 	// under the project's verification (store.ReviewCriterionConflict).
 	CriterionConflict = store.ReviewCriterionConflict
+	// AlreadySatisfiedUnconfirmed is the verification-refused stop of issue
+	// #1371: a "no-failing-test" refusal whose stop record names new-test or
+	// modified-file evidence and a review that did not confirm it
+	// (disagreed, uncertain or not asked). The candidate's tests for the
+	// criteria already passed on the base code; since issue #1337 such a
+	// decision is never recorded as resolved without the reviewer's
+	// confirmation.
+	AlreadySatisfiedUnconfirmed = "already-satisfied-unconfirmed"
 )
 
 // ErrFeedback is the single error of rendering.
@@ -57,6 +66,9 @@ var templates = map[string]template{
 	VerificationRefused: {store.StopStageVerification,
 		"Independent verification refused the proposed change: its tests did not demonstrate the acceptance criteria, or the change failed the repository's tests, and no repair is left.",
 		"Make each acceptance criterion observable by a test (an input and the expected result), and keep the request within what one change can demonstrate."},
+	AlreadySatisfiedUnconfirmed: {store.StopStageVerification,
+		"Tests written for these acceptance criteria already pass on the current code, so the requirement may already be met. The independent check did not confirm it, so the issue was not treated as done, and no repair is left.",
+		"If the behavior already works, close the issue. If something is still missing, add an acceptance criterion that fails today: an input and the expected result that the current code gets wrong."},
 	VerificationStopped: {store.StopStageVerification,
 		"Verification could not finish, for an infrastructure reason (for example a time-out, memory, a dependency that was not available, or an authority that changed before it started).",
 		"No change to the issue is needed. Retry later; if it stops again, ask the installation's operator to look at the flow console."},
@@ -75,7 +87,11 @@ func Stage(stop string) string { return templates[stop].stage }
 // verification repair, as is a repair whose net tree was unchanged; every
 // other generation stop is generation-stopped (including a review repair
 // that exited 10). A verification refused on its comparison is
-// verification-refused; any other failed verification is
+// already-satisfied-unconfirmed when its stop record names the
+// "no-failing-test" decision with new-test or modified-file evidence and a
+// review outcome other than confirmed (unconfirmedAlreadySatisfied in
+// verificationflow), and verification-refused otherwise, also when it has no
+// stop record or one without that detail; any other failed verification is
 // verification-stopped: uncertain, expired, and rejected, which only a
 // queued verification whose authority proof no longer holds records
 // (verificationflow's RejectQueuedVerification), never failing tests. A
@@ -100,6 +116,9 @@ func Classify(c store.StopCandidate) string {
 	case store.StopStageVerification:
 		switch c.VerificationReason {
 		case "comparison-failed":
+			if alreadySatisfiedUnconfirmed(c) {
+				return AlreadySatisfiedUnconfirmed
+			}
 			return VerificationRefused
 		case "uncertain", "expired", "rejected":
 			return VerificationStopped
@@ -110,6 +129,15 @@ func Classify(c store.StopCandidate) string {
 		}
 	}
 	return ""
+}
+
+// alreadySatisfiedUnconfirmed reports whether a refused verification's stop
+// record names an already-satisfied decision the reviewer did not confirm:
+// the "no-failing-test" decision, an evidence kind and a review outcome
+// from the store's closed sets, other than confirmed.
+func alreadySatisfiedUnconfirmed(c store.StopCandidate) bool {
+	return c.VerificationDecision == "no-failing-test" && c.Review != "confirmed" &&
+		slices.Contains(store.StopVerificationReviews, c.Review) && slices.Contains(store.StopVerificationEvidence, c.Evidence)
 }
 
 // Body renders the comment for a stop. The output is a pure function of the

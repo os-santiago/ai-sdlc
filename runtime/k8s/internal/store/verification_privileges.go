@@ -26,7 +26,7 @@ var verificationPrivileges = []string{
 // VerificationStopGrant lets the verifier record a stop's decide reason and
 // nothing else (0050): insert-only, and never the time, which the database
 // clock sets.
-const VerificationStopGrant = `GRANT INSERT(verification_id,decision) ON verification_stops TO aisdlc_verifier`
+const VerificationStopGrant = `GRANT INSERT(verification_id,decision,review,evidence) ON verification_stops TO aisdlc_verifier`
 
 // VerificationFailureGrant lets the verifier record a failure summary and
 // nothing else: insert-only (a recorded summary is immutable), and no read

@@ -723,6 +723,15 @@ confirmed it; every unconfirmed decision is an unresolved
 installation without verification repair recorded the resolved
 `already-satisfied` stop on the rules' evidence alone.
 
+The stop record keeps the reviewer's outcome and the evidence kind
+(`verification_stops.review` and `evidence`, migration 0079, issue #1371),
+the values the stop log prints. With admission feedback enabled, an
+unconfirmed decision that ends the lane gets the fixed
+[`already-satisfied-unconfirmed`](../operations/admission-feedback.md#already-satisfied-but-unconfirmed)
+stop comment instead of the generic `verification-refused` one: the tests
+already pass on the current code, so the author either closes the issue or
+adds a criterion that fails today.
+
 `uncertain` covers a missing reviewer configuration, an unavailable gateway,
 a failed or timed-out call, an answer with no answer line or with both, and
 a command too close to its expiry (30 seconds are kept for recording the

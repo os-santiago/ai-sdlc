@@ -112,13 +112,40 @@ func stopDecision(reason string, refused DecisionError) string {
 	return ""
 }
 
+// stopDetail is the already-satisfied detail recorded with a refusal's stop
+// record (store.VerificationStopDetail, schema 79, issue #1371): the
+// independent reviewer's outcome and the evidence kind of a
+// "no-failing-test" refusal that an unconfirmed already-satisfied decision
+// led to (unconfirmedAlreadySatisfied), or of a confirmed already-satisfied
+// refusal; the same values reviewDetail prints in the stop log. Any other
+// stop records none. Stop feedback reads it to tell the author that tests
+// for the criteria already pass on the current code.
+func stopDetail(reason string, refused DecisionError) store.VerificationStopDetail {
+	if reason != "comparison-failed" || (refused.Reason != "no-failing-test" && refused.Reason != repositorytests.AlreadySatisfied) {
+		return store.VerificationStopDetail{}
+	}
+	detail := store.VerificationStopDetail{}
+	switch refused.Review {
+	case ReviewConfirmed, ReviewDisagreed, ReviewUncertain, ReviewNotAsked:
+		detail.Review = refused.Review
+	default:
+		return store.VerificationStopDetail{}
+	}
+	switch refused.Evidence {
+	case repositorytests.EvidenceNewTests, repositorytests.EvidenceModifiedFiles:
+		detail.Evidence = refused.Evidence
+	}
+	return detail
+}
+
 // verificationStopper records a plain stop (store.DB).
 type verificationStopper interface {
-	StopVerificationWithDecision(ctx context.Context, c store.VerificationClaim, reason, decision string) error
+	StopVerificationWithDetail(ctx context.Context, c store.VerificationClaim, reason, decision string, detail store.VerificationStopDetail) error
 }
 
 // stopVerification records a stop without a failure record: a decision
-// refusal with its decide reason, an infrastructure stop with its reason, or
+// refusal with its decide reason (and its already-satisfied detail,
+// stopDetail), an infrastructure stop with its reason, or
 // any other stop. A refusal or infrastructure stop that can no longer be
 // recorded with its decision (the claim lapsed between the check and the
 // update) is recorded again as a plain uncertain stop, without a decision.
@@ -129,8 +156,8 @@ type verificationStopper interface {
 // times.
 func stopVerification(ctx context.Context, db verificationStopper, claim store.VerificationClaim, reason string, refused DecisionError) {
 	decision := stopDecision(reason, refused)
-	if db.StopVerificationWithDecision(ctx, claim, reason, decision) != nil && (reason != "uncertain" || decision != "") {
-		_ = db.StopVerificationWithDecision(ctx, claim, "uncertain", "")
+	if db.StopVerificationWithDetail(ctx, claim, reason, decision, stopDetail(reason, refused)) != nil && (reason != "uncertain" || decision != "") {
+		_ = db.StopVerificationWithDetail(ctx, claim, "uncertain", "", store.VerificationStopDetail{})
 	}
 }
 

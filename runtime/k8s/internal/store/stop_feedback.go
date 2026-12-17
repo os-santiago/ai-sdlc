@@ -14,7 +14,8 @@ import (
 var ErrStopFeedback = errors.New("stop feedback journal denied")
 
 // Stop feedback stages and stops (migration 0075; 0077 adds the review stage
-// and its criterion-conflict stop). The stops are the closed set
+// and its criterion-conflict stop, 0079 the already-satisfied-unconfirmed
+// verification stop). The stops are the closed set
 // internal/stopfeedback renders; the store only checks membership.
 const (
 	StopStageGeneration   = "generation"
@@ -24,7 +25,7 @@ const (
 
 var stopFeedbackStops = map[string]string{
 	"generation-no-change": StopStageGeneration, "repair-no-change": StopStageGeneration, "generation-stopped": StopStageGeneration,
-	"verification-refused": StopStageVerification, "verification-stopped": StopStageVerification,
+	"verification-refused": StopStageVerification, "verification-stopped": StopStageVerification, "already-satisfied-unconfirmed": StopStageVerification,
 	ReviewCriterionConflict: StopStageReview,
 }
 
@@ -45,8 +46,14 @@ type StopCandidate struct {
 	StopReason string
 	ExitCode   *int
 	RepairKind string
-	// Verification: the verification request's failure reason.
-	VerificationReason string
+	// Verification: the verification request's failure reason, and from
+	// its stop record (verification_stops, "" when there is none) the decide
+	// reason and the already-satisfied detail (migration 0079): the
+	// independent reviewer's outcome and the evidence kind.
+	VerificationReason   string
+	VerificationDecision string
+	Review               string
+	Evidence             string
 	// Review: the review run's failure reason (only ReviewCriterionConflict
 	// is a candidate).
 	ReviewReason string
@@ -152,7 +159,9 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     for any reason except a withdrawn authority (authority-revoked), and
 //     its last change is older than StopFeedbackGenerationSettle ($2); or
 //   - a verification stop: the candidate was captured and its verification
-//     failed, for any reason except a withdrawn authority (revoked), it has
+//     failed, for any reason except a withdrawn authority (revoked), with
+//     its stop record's decision and already-satisfied detail when it has
+//     one (verification_stops, migration 0079), it has
 //     no repair derived from it and none can be derived any more (the
 //     candidate is itself a repair child, and a work item has one repair at
 //     most, or the original attempt's request expired: a verification repair
@@ -173,7 +182,7 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  SELECT r.repository, i.value::int AS issue, r.work_item_uuid AS work, r.id, r.attempt, r.created_at AS requested_at,
   'generation' AS stage, r.stop_reason, f.exit_code,
   CASE WHEN x.parent_verification_id IS NOT NULL THEN 'verification' WHEN x.parent_review_id IS NOT NULL THEN 'review' ELSE '' END AS repair_kind,
-  '' AS verification_reason, '' AS review_reason, r.updated_at AS stopped_at
+  '' AS verification_reason, '' AS verification_decision, '' AS verification_review, '' AS verification_evidence, '' AS review_reason, r.updated_at AS stopped_at
  FROM execution_requests r JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  LEFT JOIN execution_failures f ON f.request_id=r.id
@@ -183,9 +192,10 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
   AND r.updated_at<=clock_timestamp()-$2::bigint*interval '1 second' AND r.updated_at>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
  SELECT r.repository, i.value::int, r.work_item_uuid, r.id, r.attempt, r.created_at,
-  'verification', '', NULL, '', v.reason, '', GREATEST(v.created_at,v.claim_until)
+  'verification', '', NULL, '', v.reason, COALESCE(vs.decision,''), COALESCE(vs.review,''), COALESCE(vs.evidence,''), '', GREATEST(v.created_at,v.claim_until)
  FROM verification_requests v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
+ LEFT JOIN verification_stops vs ON vs.verification_id=v.id
  WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason='candidate-captured' AND v.state='failed' AND v.reason<>'revoked'
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_verification_id=v.id)
@@ -194,14 +204,14 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
   AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$3::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
  SELECT r.repository, i.value::int, r.work_item_uuid, r.id, r.attempt, r.created_at,
-  'review', '', NULL, '', '', v.reason, GREATEST(v.created_at,v.claim_until)
+  'review', '', NULL, '', '', '', '', '', v.reason, GREATEST(v.created_at,v.claim_until)
  FROM review_runs v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
  WHERE r.repository=$1 AND p.repository=$1 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed' AND v.reason='` + ReviewCriterionConflict + `' AND v.cleanup_state='complete'
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$2::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
 )
-SELECT s.repository, s.issue, s.work::text, s.attempt, h.generation, s.stage, s.stop_reason, s.exit_code, s.repair_kind, s.verification_reason, s.review_reason, s.stopped_at
+SELECT s.repository, s.issue, s.work::text, s.attempt, h.generation, s.stage, s.stop_reason, s.exit_code, s.repair_kind, s.verification_reason, s.verification_decision, s.verification_review, s.verification_evidence, s.review_reason, s.stopped_at
 FROM stops s JOIN intake_heads h ON h.repository=s.repository AND h.issue_number=s.issue
 WHERE s.issue>0 AND NOT EXISTS(SELECT 1 FROM stop_feedback e WHERE e.repository=s.repository AND e.issue_number=s.issue AND e.work_item_uuid=s.work)
  AND (SELECT count(*) FROM stop_feedback c WHERE c.repository=s.repository AND c.issue_number=s.issue AND c.state<>'superseded')<` + strconv.Itoa(StopFeedbackPerIssue) + `
@@ -232,7 +242,7 @@ func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]
 		for rows.Next() {
 			var c StopCandidate
 			var code sql.NullInt64
-			if rows.Scan(&c.Repository, &c.IssueNumber, &c.WorkItem, &c.Attempt, &c.IntakeGeneration, &c.Stage, &c.StopReason, &code, &c.RepairKind, &c.VerificationReason, &c.ReviewReason, &c.StoppedAt) != nil {
+			if rows.Scan(&c.Repository, &c.IssueNumber, &c.WorkItem, &c.Attempt, &c.IntakeGeneration, &c.Stage, &c.StopReason, &code, &c.RepairKind, &c.VerificationReason, &c.VerificationDecision, &c.Review, &c.Evidence, &c.ReviewReason, &c.StoppedAt) != nil {
 				return ErrStopFeedback
 			}
 			if code.Valid {
