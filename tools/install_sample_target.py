@@ -194,7 +194,10 @@ def check_body(body):
     if not match:
         problems.append('there is no "## Acceptance criteria" heading')
     else:
-        section = re.split(r'^#{1,6}[ \t]', body[match.end():], maxsplit=1, flags=re.MULTILINE)[0]
+        # The section ends at a heading of the same or a higher level: a
+        # deeper sub-heading (### groups) belongs to it (#1347).
+        level = len(match.group()) - len(match.group().lstrip('#'))
+        section = re.split(r'^#{1,%d}[ \t]' % level, body[match.end():], maxsplit=1, flags=re.MULTILINE)[0]
         # Nested bullets and label lines are read as context (#1345).
         items = admission_readiness.section_items(section)
         if not any(item[2] != 'label' for item in items):
