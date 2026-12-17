@@ -40,7 +40,7 @@ base-branch head. Variables are in `roles/production/defaults/main.yml`.
 | `ai-sdlc-registry-push` Secret | `ai-sdlc-ci` | Docker config for `10.96.200.50:5000`, mounted only into the push step of `oci-image-append` |
 | `/etc/containerd/certs.d/registry.ai-sdlc-delivery.svc.cluster.local:5000/hosts.toml` | production node | nodes cannot resolve cluster DNS; containerd 2.3 reads `certs.d` by default and pulls the name from `http://10.96.200.50:5000` |
 | `superheroes-jvm-base` | registry | `src/main/docker/Dockerfile.jvm` of both modules without its COPY lines (and EXPOSE), from the pinned `ubi10/openjdk-25-runtime:1.24`, built once with podman and pushed through a loopback `kubectl port-forward` |
-| `rest-villains`, `rest-heroes` + `villains-db`, `heroes-db` | `ai-sdlc-production` | restricted Pod Security, `nodeSelector` on the control plane (the workers are tainted for CI), images by digest, NodePorts 30084 and 30083 |
+| `rest-villains`, `rest-heroes` + `villains-db`, `heroes-db` (each with a `<db>-data` claim) | `ai-sdlc-production` | restricted Pod Security, `nodeSelector` on the control plane (the workers are tainted for CI), images by digest, NodePorts 30084 and 30083 |
 
 The push credential is generated once into
 `$XDG_STATE_HOME/ai-sdlc/<cluster>/production/registry-push.json` (0600, next
@@ -58,7 +58,11 @@ Adapted from each module's `deploy/k8s/java25-kubernetes.yml`:
 
 - **No `get-data` init container.** The `%prod` profile drops and recreates
   the schema and loads `import.sql`, so **every rollout resets the demo
-  data**; the databases use `emptyDir`.
+  data**; each database keeps its data on a PersistentVolumeClaim
+  (`<database Service>-data`, `ai_sdlc_production_database_storage`, the
+  local-path class on kind and the cluster's default StorageClass on
+  OpenShift), so a recreated database pod — a node reboot — keeps its
+  schema (#1258).
 - **The application waits for its database.** An init container,
   `wait-for-database`, runs `pg_isready -h <database Service> -p 5432 -d
   <database> -U <user>` every 2 seconds until the database accepts TCP
@@ -76,20 +80,19 @@ Adapted from each module's `deploy/k8s/java25-kubernetes.yml`:
   (`relation "hero" does not exist`) until it restarted (#1208). The
   delivery controller patches only the application container's image, by
   name, so its rollouts are unchanged.
-- **A replaced database pod loses the schema.** The data lives in an
-  `emptyDir`, which survives a container restart but not a new pod
-  (deletion, eviction, a node restart). The applications create their schema
-  only at startup, so after a new database pod they answer 500 on their API
-  (`/api/heroes/random`, `/api/villains/random`) while `/q/health/ready`
-  stays `UP` (it tests only the connection). Restart the applications once
-  the database is ready: `kubectl -n ai-sdlc-production rollout restart
-  deploy/rest-heroes deploy/rest-villains`. The delivery controller's smoke
-  checks and soak use the same API paths, so a delivery in progress fails and
-  rolls back instead of certifying such a state. No liveness probe on an
-  API path restarts them automatically: it would restart the application on
-  every database interruption, count as a soak restart unrelated to the
-  delivered change, and tie the platform template to an application endpoint
-  that a delivered change may move.
+- **An emptied database leaves the application without its schema.** The
+  applications create their schema only at startup. The claim keeps it
+  across a recreated database pod, so this is now the rare case — a lost or
+  manually emptied volume, not a node reboot (#1256, #1258). While the
+  schema is gone the API (`/api/heroes/random`, `/api/villains/random`)
+  answers 500 and `/q/health/ready` stays `UP` (it tests only the
+  connection). Each application's liveness probe therefore goes through its
+  API smoke path, so the kubelet restarts an application left without its
+  schema and the restart recreates it (#1257); the probe's
+  `failureThreshold` keeps a short database interruption from restarting it.
+  The delivery controller's smoke checks and soak use the same API paths,
+  so a delivery in progress fails and rolls back instead of certifying
+  such a state.
 - **`QUARKUS_OTEL_SDK_DISABLED=true`**: no collector runs in the namespace.
 - **Datasources** as environment variables: rest-villains uses JDBC
   (`QUARKUS_DATASOURCE_JDBC_URL`), rest-heroes the reactive client

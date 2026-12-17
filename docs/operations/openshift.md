@@ -2167,8 +2167,8 @@ production namespace, and its token Secret. The role checks, in order:
     by digest. Its entrypoint runs `initdb` as an arbitrary UID through
     `nss_wrapper`, with the temporary passwd file in the `/tmp` emptyDir, so
     no custom SCC is needed. The kind image (Alpine) has no `nss_wrapper`
-    and needs UID 70. The Debian image keeps the same environment, probes
-    and emptyDir mounts. `registry.redhat.io/rhel9/postgresql-16` would also
+    and needs UID 70. The Debian image keeps the same environment, probes,
+    data claim and emptyDir mounts. `registry.redhat.io/rhel9/postgresql-16` would also
     support arbitrary UIDs. It was not chosen because it needs a pull secret
     and different variable names and data paths, and its read-only
     root-filesystem behaviour is unverified.

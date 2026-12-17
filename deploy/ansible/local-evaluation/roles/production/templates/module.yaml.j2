@@ -5,8 +5,10 @@
    pinned by digest, restricted Pod Security, the production node, a NodePort
    (or, with ai_sdlc_production_exposure route, a ClusterIP Service behind an
    OpenShift Route with edge TLS), and a database reachable only from its
-   application. With ai_sdlc_production_platform openshift: no production
-   node, no fixed UID, GID or fsGroup (restricted-v2 assigns the
+   application whose data lives on a PersistentVolumeClaim (kind: the
+   local-path class; OpenShift: the cluster's default), so the schema and
+   data survive a recreated pod. With ai_sdlc_production_platform openshift:
+   no production node, no fixed UID, GID or fsGroup (restricted-v2 assigns the
    namespace's) and a database image that runs as an arbitrary UID. The
    application waits for its database in an init container (see the
    Deployment), so the schema generation at startup finds it. #}
@@ -20,6 +22,32 @@
 {% set database_wait_seconds = 240 %}
 {% set db = m.database_service %}
 {% set ns = ai_sdlc_production_namespace %}
+# The database's schema and data survive a recreated pod (a node reboot):
+# the %prod profile drops and recreates them on every application start
+# anyway, so the demo reset is unchanged and the liveness restart (#1257)
+# stays a rare fallback (#1256, #1258). kind names the local-path
+# provisioner's class; OpenShift names none and the cluster's default
+# StorageClass binds. The Deployment's Recreate strategy keeps the
+# ReadWriteOnce claim singly attached.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ db }}-data
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/name: {{ db }}
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: ai-sdlc
+    system: quarkus-super-heroes
+spec:
+  accessModes: [ReadWriteOnce]
+{% if kind %}
+  storageClassName: {{ ai_sdlc_production_database_storage_class }}
+{% endif %}
+  resources:
+    requests:
+      storage: {{ ai_sdlc_production_database_storage }}
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -119,8 +147,8 @@ spec:
               mountPath: /tmp
       volumes:
         - name: data
-          emptyDir:
-            sizeLimit: 1Gi
+          persistentVolumeClaim:
+            claimName: {{ db }}-data
         - name: run
           emptyDir:
             sizeLimit: 16Mi
@@ -296,13 +324,14 @@ spec:
               port: http
             periodSeconds: 10
             timeoutSeconds: 5
-          # Liveness through the module's API (its smoke path): the database
-          # keeps no volume and the schema is created only at startup, so a
-          # database pod recreated alone (a node reboot) leaves the running
-          # application without tables. The API then fails and the kubelet
-          # restarts the application, which recreates them (#1256). The path is
-          # the role's smoke path: changing a module's API smoke path requires
-          # re-running the role.
+          # Liveness through the module's API (its smoke path): the schema
+          # is created only at startup, so an application left without
+          # tables — the database's claim lost or emptied underneath it —
+          # answers 500 until restarted; the kubelet restarts it and it
+          # recreates the schema (#1256). With the claim this is the rare
+          # fallback, not the node-reboot path. The path is the role's smoke
+          # path: changing a module's API smoke path requires re-running the
+          # role.
           livenessProbe:
             httpGet:
               path: {{ m.smoke }}

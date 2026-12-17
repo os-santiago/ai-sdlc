@@ -1191,6 +1191,15 @@ class PlaybookGuards(unittest.TestCase):
         # kind keeps the fixed identities and the production node (the OpenShift mode drops them).
         for module, db in (('rest-villains', 'villains-db'), ('rest-heroes', 'heroes-db')):
             database = objects[('Deployment', 'ai-sdlc-production', db)]['spec']['template']['spec']
+            # #1258: the database's data lives on a claim, so the schema and
+            # data survive a recreated pod; kind binds the local-path class.
+            claim = objects[('PersistentVolumeClaim', 'ai-sdlc-production', db + '-data')]
+            self.assertEqual(claim['spec'], {'accessModes': ['ReadWriteOnce'], 'storageClassName': 'standard',
+                                             'resources': {'requests': {'storage': '1Gi'}}})
+            volumes = {v['name']: v for v in database['volumes']}
+            self.assertEqual(volumes['data'], {'name': 'data', 'persistentVolumeClaim': {'claimName': db + '-data'}})
+            self.assertEqual(volumes['run']['emptyDir'], {'sizeLimit': '16Mi'})
+            self.assertEqual(volumes['tmp']['emptyDir'], {'sizeLimit': '64Mi'})
             self.assertEqual(database['securityContext'], {'runAsNonRoot': True, 'runAsUser': 70, 'runAsGroup': 70, 'fsGroup': 70,
                                                            'seccompProfile': {'type': 'RuntimeDefault'}})
             self.assertRegex(database['containers'][0]['image'], r'^docker\.io/library/postgres:18-alpine@sha256:')
@@ -1433,6 +1442,13 @@ class PlaybookGuards(unittest.TestCase):
                                        r'^docker\.io/library/postgres:18-trixie@sha256:[0-9a-f]{64}$')
         for word in ('runAsUser', 'runAsGroup', 'fsGroup', 'nodeSelector', 'NodePort', 'nodePort'):
             self.assertNotIn(word, applied)
+        # #1258: the database's claim names no class, so the cluster's
+        # default StorageClass binds it.
+        claim = objects[('PersistentVolumeClaim', 'ai-sdlc-production', 'villains-db-data')]
+        self.assertEqual(claim['spec'], {'accessModes': ['ReadWriteOnce'],
+                                         'resources': {'requests': {'storage': '1Gi'}}})
+        volumes = {v['name']: v for v in objects[('Deployment', 'ai-sdlc-production', 'villains-db')]['spec']['template']['spec']['volumes']}
+        self.assertEqual(volumes['data'], {'name': 'data', 'persistentVolumeClaim': {'claimName': 'villains-db-data'}})
         database = objects[('Deployment', 'ai-sdlc-production', 'villains-db')]['spec']['template']['spec']['containers'][0]
         self.assertRegex(database['image'], r'^docker\.io/library/postgres:18-trixie@sha256:[0-9a-f]{64}$')
         application = objects[('Deployment', 'ai-sdlc-production', 'rest-villains')]['spec']['template']['spec']['containers'][0]
@@ -1730,6 +1746,20 @@ class PlaybookGuards(unittest.TestCase):
         self.assertNotEqual(self.run_production(values), 0)
         self.assertIn('Pull the base image on the production node', self.output)
         self.assertEqual(self.scenario.get('imageBuilds', []), [])
+
+class ProductionDeliveryManifestTests(unittest.TestCase):
+    def test_example_smoke_lists_cover_the_production_role(self):
+        # The role's liveness probe and host smoke check use each module's
+        # smoke path; the delivery manifest must smoke the same path, or a
+        # delivery would certify an application left without its schema
+        # (#1256, #1258).
+        import yaml
+        role = {m['name']: m['smoke'] for m in yaml.safe_load(
+            (ROOT / 'roles/production/defaults/main.yml').read_text())['ai_sdlc_production_modules']}
+        example = REPO / 'examples/quarkus-super-heroes-rest-villains.project.json'
+        for module in json.loads(example.read_text())['delivery']['modules']:
+            self.assertIn(role[module['deployment']], module['smoke'], module['name'])
+
 
 if __name__ == '__main__':
     unittest.main()
