@@ -1519,7 +1519,7 @@ class OperatorApprovalTests(Base):
         self.assertEqual(up.initial_install_plan(cluster, item, *owner)['action'], 'approved')
         self.assertTrue(fake.objects[key]['spec']['approved'])
 
-    def test_a_switch_never_approves_an_upgrade_and_no_switch_never_approves(self):
+    def test_a_switch_never_approves_an_upgrade(self):
         # L-C (a): switched, but a CSV is installed: the plan is an upgrade.
         fake = FakeCluster()
         cluster = self.cluster(fake)
@@ -1531,6 +1531,8 @@ class OperatorApprovalTests(Base):
             'spec': {'approved': False, 'clusterServiceVersionNames': [up.PIPELINES_PACKAGE + '.v2']}}
         self.assertIsNone(up.initial_install_plan(cluster, item, UID, 'ai-sdlc-beta', up.PIPELINES_PACKAGE, switched=True))
         self.assertNotIn('patch', [m[0] for m in fake.mutations])
+
+    def test_an_automatic_subscription_not_switched_never_approves_a_manual_plan(self):
         # L-C (b): an Automatic owned Subscription not switched in this run,
         # whose first plan is Manual because another Subscription of
         # openshift-operators is Manual: never approved, the timeout explains.

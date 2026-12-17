@@ -332,8 +332,10 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      (`operators.sandbox.installPlanApproval`, `Automatic` by default) and a KataConfig. If a Subscription of the `sandboxed-containers-operator`
      package already exists under any name, up creates none of the first three
      and only waits for that installation. A sandboxed containers CSV without
-     any Subscription counts as preinstalled: up creates none of the three,
-     waits for a CSV in phase `Succeeded`, and refuses one in phase `Failed`.
+     any Subscription counts as preinstalled: up creates none of the three
+     and waits for a CSV in phase `Succeeded`. A preinstalled CSV in phase
+     `Failed` is refused read-only, before the Pipelines step or any other
+     change. One that fails later, while up waits, is refused at that point.
      Then up creates the KataConfig with
      a `kataConfigPoolSelector` (`operators.sandbox.poolSelector`, a Kubernetes
      LabelSelector; by default `node-role.kubernetes.io/master` and
@@ -579,9 +581,13 @@ With Manual:
     Subscriptions' CSVs. up then refuses, approves no InstallPlan, and
     prints the commands to review and approve the plan yourself.
   - The approval is a JSON patch that first tests the plan's CSV list and
-    `approved: false`. If OLM has not resolved `currentCSV` yet, or the
-    test fails because OLM regenerated the plan, up reads again on the next
-    poll, within `timeouts.operatorSeconds`.
+    `approved: false`. If OLM has not resolved `currentCSV` yet, up reads
+    again on the next poll, within `timeouts.operatorSeconds`. The API server
+    reports a failed test only as a generic 422 ("the server rejected our
+    request due to an error in our request"), so after any refused approval
+    up re-reads the plan. If the plan is gone, already approved, or carries
+    another CSV list, up reads again on the next poll. Otherwise up stops
+    with the sanitized error.
 - **What up never approves.** Once a CSV is installed, a new InstallPlan is
   an upgrade. up never approves it, and never approves anything for a
   Subscription it did not create. `up` reports a waiting upgrade as
@@ -597,7 +603,13 @@ With Manual:
   from Manual to Automatic before its first install, OLM leaves the first
   InstallPlan it generated as Manual unapproved. So up approves that one
   plan with the same guards (owned, expected package, exactly the expected
-  CSV, tested JSON patch).
+  CSV, tested JSON patch). If that run is interrupted before the approval,
+  the Subscription is already Automatic and a later up does not approve the
+  plan. The same applies when another Subscription of the namespace is
+  Manual, so that OLM generates the plan as Manual. In both cases, the
+  timeout of `up`'s operator wait names the plan, explains why, and gives
+  the approve command. Rerunning with `installPlanApproval: Manual` lets up
+  approve exactly the expected CSV.
 
 With Tekton CI, `status` also reports `tektonConfig`: `ready`, the
 `pipelineTemplates` addon parameter and, when TektonConfig is not ready, the
