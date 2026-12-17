@@ -463,6 +463,17 @@ func TestSPDYFallbackHappensOnlyOnceAndOnlyForARefusedUpgrade(t *testing.T) {
 		}}, ws: 1, spdy: 1, refusedRecorded: true},
 		"spdy-refused":   {server: &fallbackServer{}, ws: 1, spdy: 1, upgradeRefusal: true},
 		"spdy-forbidden": {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) { unavailableExec(w, 403, "Forbidden") }}, ws: 1, spdy: 1, permission: true},
+		// k8s.io/streaming (1.36+) no longer decodes a refused upgrade's
+		// Status; the exchange does (#1382). A Status other than Forbidden is
+		// not a permission refusal, and a 403 without a Status is a refused
+		// upgrade, as before.
+		"spdy-not-found-status": {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) { unavailableExec(w, 404, "NotFound") }}, ws: 1, spdy: 1},
+		"spdy-unavailable":      {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) { unavailableExec(w, 503, "ServiceUnavailable") }}, ws: 1, spdy: 1},
+		"spdy-forbidden-plain": {server: &fallbackServer{spdyStatus: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte("forbidden"))
+		}}, ws: 1, spdy: 1, upgradeRefusal: true},
 	}
 	for kind, c := range cases {
 		t.Run(kind, func(t *testing.T) {

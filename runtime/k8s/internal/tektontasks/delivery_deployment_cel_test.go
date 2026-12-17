@@ -34,13 +34,22 @@ const maxDeliveryContainers = 4
 var (
 	deploymentSpecFields = []string{"replicas", "selector", "strategy", "minReadySeconds", "revisionHistoryLimit", "progressDeadlineSeconds", "paused"}
 	metadataFields       = []string{"labels", "annotations", "finalizers", "ownerReferences"}
-	podSpecFields        = []string{"activeDeadlineSeconds", "affinity", "automountServiceAccountToken", "dnsConfig", "dnsPolicy", "enableServiceLinks",
-		"ephemeralContainers", "hostAliases", "hostIPC", "hostNetwork", "hostPID", "hostUsers", "hostname", "hostnameOverride", "imagePullSecrets", "initContainers",
-		"nodeName", "nodeSelector", "os", "overhead", "preemptionPolicy", "priority", "priorityClassName", "readinessGates", "resourceClaims",
-		"resources", "restartPolicy", "runtimeClassName", "schedulerName", "schedulingGates", "securityContext", "serviceAccount",
-		"serviceAccountName", "setHostnameAsFQDN", "shareProcessNamespace", "subdomain", "terminationGracePeriodSeconds", "tolerations",
-		"topologySpreadConstraints", "volumes", "workloadRef"}
-	containerFields = []string{"args", "command", "env", "envFrom", "imagePullPolicy", "lifecycle", "livenessProbe", "name", "ports",
+	// podSpecFields are compared exactly, like every other field the delivery
+	// controller may not change: setting, changing or removing one is refused,
+	// and an unchanged value (set by whoever owns the Deployment) is admitted.
+	podSpecFields = []string{"activeDeadlineSeconds", "affinity", "automountServiceAccountToken", "dnsConfig", "dnsPolicy", "enableServiceLinks",
+		"ephemeralContainers", "evictionResponders", "hostAliases", "hostIPC", "hostNetwork", "hostPID", "hostUsers", "hostname", "hostnameOverride",
+		"imagePullSecrets", "initContainers", "nodeName", "nodeSelector", "os", "overhead", "preemptionPolicy", "priority", "priorityClassName",
+		"readinessGates", "resourceClaims", "resources", "restartPolicy", "runtimeClassName", "schedulerName", "schedulingGates", "schedulingGroup",
+		"securityContext", "serviceAccount", "serviceAccountName", "setHostnameAsFQDN", "shareProcessNamespace", "subdomain",
+		"terminationGracePeriodSeconds", "tolerations", "topologySpreadConstraints", "volumes"}
+	// retiredPodSpecFields left k8s.io/api but are still served by supported
+	// API servers, which evaluate the policy: workloadRef (alpha, feature gate
+	// GenericWorkload) is a 1.35 PodSpec field that 1.36 replaced with
+	// schedulingGroup. The policy keeps comparing it so a 1.35 cluster with the
+	// gate enabled cannot have it changed by the delivery controller (#1382).
+	retiredPodSpecFields = []string{"workloadRef"}
+	containerFields      = []string{"args", "command", "env", "envFrom", "imagePullPolicy", "lifecycle", "livenessProbe", "name", "ports",
 		"readinessProbe", "resizePolicy", "resources", "restartPolicy", "restartPolicyRules", "securityContext", "startupProbe", "stdin", "stdinOnce",
 		"terminationMessagePath", "terminationMessagePolicy", "tty", "volumeDevices", "volumeMounts", "workingDir"}
 )
@@ -68,7 +77,7 @@ func deliveryValidations() []validation {
 		{all(metadataFields, "metadata."), "the delivery controller changes no Deployment metadata"},
 		{all(deploymentSpecFields, "spec."), "the delivery controller changes only container images"},
 		{same("spec.template.metadata"), "the delivery controller changes only container images"},
-		{all(podSpecFields, "spec.template.spec."), "the delivery controller changes only container images"},
+		{all(append(slices.Clone(podSpecFields), retiredPodSpecFields...), "spec.template.spec."), "the delivery controller changes only container images"},
 		{fmt.Sprintf("size(object.spec.template.spec.containers) == size(oldObject.spec.template.spec.containers) && size(object.spec.template.spec.containers) <= %d", maxDeliveryContainers),
 			"the delivery controller neither adds nor removes containers"},
 	}
@@ -188,6 +197,16 @@ func TestDeliveryDeploymentPolicyAdmitsOnlyAnImageChange(t *testing.T) {
 		"host network": func(o map[string]any) { pod(o)["hostNetwork"] = true },
 		"hostname":     func(o map[string]any) { pod(o)["hostnameOverride"] = "delivery-override" },
 		"workload":     func(o map[string]any) { pod(o)["workloadRef"] = map[string]any{"name": "x"} },
+		// Kubernetes 1.37 PodSpec fields (#1382): a PodGroup changes how the
+		// Pod is scheduled and preempted, and eviction responders who handles
+		// its eviction; neither is the delivery controller's to set.
+		"scheduling group": func(o map[string]any) {
+			pod(o)["schedulingGroup"] = map[string]any{"podGroupName": "x"}
+		},
+		"eviction responders": func(o map[string]any) {
+			pod(o)["evictionResponders"] = []any{map[string]any{"name": "example.com/responder", "priority": 200}}
+		},
+		"empty eviction responders": func(o map[string]any) { pod(o)["evictionResponders"] = []any{} },
 		"restart rules": func(o map[string]any) {
 			container(o)["restartPolicyRules"] = []any{map[string]any{"action": "Restart", "exitCodes": map[string]any{"operator": "In", "values": []any{43}}}}
 		},
@@ -227,6 +246,43 @@ func TestDeliveryDeploymentPolicyAdmitsOnlyAnImageChange(t *testing.T) {
 	}
 }
 
+// The Kubernetes 1.37 PodSpec fields, and the retired workloadRef, are
+// compared with the stored Deployment, not only refused when added: a
+// Deployment whose owner set one keeps receiving image deliveries, and the
+// delivery controller can neither change nor remove it (#1382).
+func TestDeliveryPolicyComparesNewAndRetiredPodSpecFields(t *testing.T) {
+	p := deliveryPolicy(t)
+	registry := "registry.ai-sdlc-delivery.svc.cluster.local:5000"
+	oldImage := registry + "/rest-villains@sha256:" + strings.Repeat("1", 64)
+	newImage := registry + "/rest-villains@sha256:" + strings.Repeat("2", 64)
+	pod := func(o map[string]any) map[string]any {
+		return o["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	}
+	for field, values := range map[string][2]any{
+		"schedulingGroup":    {map[string]any{"podGroupName": "a"}, map[string]any{"podGroupName": "b"}},
+		"evictionResponders": {[]any{map[string]any{"name": "example.com/a", "priority": 200}}, []any{map[string]any{"name": "example.com/b", "priority": 200}}},
+		"workloadRef":        {map[string]any{"name": "a"}, map[string]any{"name": "b"}},
+	} {
+		update := func(next func(map[string]any)) string {
+			old := plain(t, deliveryDeployment(oldImage))
+			pod(old)[field] = values[0]
+			object := plain(t, deliveryDeployment(newImage))
+			pod(object)[field] = values[0]
+			next(object)
+			return verdict(t, p, admission{operation: "UPDATE", resource: "deployments", object: plain(t, object), oldObject: plain(t, old)})
+		}
+		if got := update(func(map[string]any) {}); got != "admit" {
+			t.Errorf("%s: an image change of a Deployment that keeps it is refused: %s", field, got)
+		}
+		if got := update(func(o map[string]any) { pod(o)[field] = values[1] }); got != "deny" {
+			t.Errorf("%s: a changed value is admitted: %s", field, got)
+		}
+		if got := update(func(o map[string]any) { delete(pod(o), field) }); got != "deny" {
+			t.Errorf("%s: a removed value is admitted: %s", field, got)
+		}
+	}
+}
+
 // The compared field lists are exactly the API types' fields, minus the
 // fields the policy treats on purpose: containers (compared by index), a
 // container's image (the one field it may change) and the pod template
@@ -248,6 +304,13 @@ func TestDeliveryPolicyComparesEveryAPIField(t *testing.T) {
 	sorted := func(v []string) []string { v = slices.Clone(v); sort.Strings(v); return v }
 	if got, want := sorted(podSpecFields), tags(corev1.PodSpec{}, "containers"); !slices.Equal(got, want) {
 		t.Fatalf("pod spec fields\n got %v\nwant %v", got, want)
+	}
+	// A retired field is absent from the API type; if it returns, it moves
+	// back to podSpecFields.
+	for _, retired := range retiredPodSpecFields {
+		if slices.Contains(tags(corev1.PodSpec{}), retired) || slices.Contains(podSpecFields, retired) {
+			t.Fatalf("retired pod spec field %s is in the API type or the compared list", retired)
+		}
 	}
 	if got, want := sorted(containerFields), tags(corev1.Container{}, "image"); !slices.Equal(got, want) {
 		t.Fatalf("container fields\n got %v\nwant %v", got, want)

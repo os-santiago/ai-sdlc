@@ -21,6 +21,10 @@ import (
 // decodes as a Status; the WebSocket path reads at most the same.
 const refusalBodyLimit = 64 * 1024
 
+// errSPDYUpgradeRefused is the cause of a refused SPDY upgrade whose body
+// is not a Kubernetes Status.
+var errSPDYUpgradeRefused = errors.New("spdy upgrade refused")
+
 // exchangeSPDY runs one helper over SPDY with the V4 channel protocol: the
 // path kubectl falls back to when the API server cannot translate a
 // WebSocket exec, as on OpenShift 4.21 (#1168). It keeps every guarantee of
@@ -52,8 +56,18 @@ func (s *Session) exchangeSPDY(ctx context.Context, operation helperOperation, t
 		io.Reader
 		io.Closer
 	}{io.LimitReader(response.Body, refusalBodyLimit), response.Body}
-	conn, err := upgrader.NewConnection(response)
-	response.Body.Close()
+	var conn httpstream.Connection
+	if response.StatusCode == http.StatusSwitchingProtocols {
+		conn, err = upgrader.NewConnection(response)
+		response.Body.Close()
+	} else {
+		// A refused upgrade (no 101) is decoded here, as client-go did before
+		// 1.36: its SPDY code moved to k8s.io/streaming, which flattens the
+		// answer's Status into a plain error, so an RBAC 403 would read as a
+		// transport fault instead of a permission refusal (#1382).
+		// refusalCause reads at most refusalBodyLimit and closes the body.
+		err = refusalCause(errSPDYUpgradeRefused, response)
+	}
 	if err != nil {
 		var status apierrors.APIStatus
 		if errors.As(err, &status) {
