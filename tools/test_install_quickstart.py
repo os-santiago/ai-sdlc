@@ -223,6 +223,24 @@ class AnswerTests(Fixture):
         quickstart.validate(self.base(profile='shadow', githubAuth='gh-cli'))
         quickstart.validate(self.base(profile='shadow'))
 
+    def test_the_maintenance_placeholder_is_refused_for_other_profiles(self):
+        # A persisted maintenance config edited to delivery or shadow must not
+        # turn the internal placeholder into a live GitHub target.
+        for profile in ('delivery', 'shadow'):
+            answers = self.base(profile=profile, repository=quickstart.NO_REPOSITORY)
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, 'maintenance placeholder'):
+                quickstart.validate(answers, allow_missing=True)
+        config = self.root / 'quickstart.json'
+        config.write_text(json.dumps(self.base(profile='delivery', repository=quickstart.NO_REPOSITORY)))
+        args = quickstart.parser().parse_args(['--config', str(config), '--yes'])
+        with self.assertRaisesRegex(ValueError, 'maintenance placeholder'):
+            quickstart.collect(args, False)
+        # Maintenance keeps the placeholder; a missing profile is still a
+        # missing input rather than a placeholder refusal.
+        quickstart.validate(self.base(repository=quickstart.NO_REPOSITORY))
+        missing = quickstart.missing_inputs({'cluster': 'qs-eval', 'repository': quickstart.NO_REPOSITORY})
+        self.assertEqual([c['id'] for c in missing], ['profile'])
+
     def test_the_repository_question_is_skipped_for_maintenance(self):
         replies = iter(['qs-eval', 'maintenance'])
         questions = []

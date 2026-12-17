@@ -238,6 +238,9 @@ def validate(answers, allow_missing=False):
                                  or any(key in recorded and (type(recorded[key]) is not str or not recorded[key])
                                         for key in ('recordedAt', 'receipt'))):
         raise ValueError('Invalid recorded quickstart result')
+    if answers.get('repository') == NO_REPOSITORY and answers.get('profile') not in (None, 'maintenance'):
+        raise ValueError('repository ' + NO_REPOSITORY + ' is the maintenance placeholder; '
+                         'choose a real OWNER/REPO or the maintenance profile')
     if answers.get('profile') == 'delivery':
         if answers.get('repository') and not project_install.REPOSITORY.fullmatch(answers['repository']):
             raise ValueError('The delivery profile needs a lowercase OWNER/REPO that you administer')
