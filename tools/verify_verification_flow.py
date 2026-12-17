@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 import fixture_runtime_class
-from network_probe import cleanup_namespace
+from network_probe import await_terminating_predecessor, cleanup_namespace
 from verify_candidate_runtime import verify as candidate_verify
 from verify_pod_transport import TransportFixture
 from verify_workspace_bundle import wire
@@ -30,6 +30,8 @@ def verify(kubectl, worker, mailbox, candidate_binary, verifier_binary, source_s
             raise ValueError('Verifier fixture Kubernetes operation failed')
         return result.stdout
     try:
+        # The name is fixed: a previous scenario's namespace may still be terminating (#1364).
+        await_terminating_predecessor(command, namespace)
         created = json.loads(command(['create', '-f', '-', '-o', 'json'], {
             'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
             'labels': {'pod-security.kubernetes.io/enforce': 'restricted'}}}))

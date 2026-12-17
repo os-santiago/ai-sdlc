@@ -47,13 +47,13 @@ def connection_result(result):
 
 
 # Namespace teardown in a busy cluster runs finalizers and pod termination
-# first and can outlast a minute (#1364). The wait is bounded in slices short
-# enough for every caller's subprocess timeout; past the total bound a
-# namespace that is still terminating is reported, not failed. A caller with
-# its own outer budget passes a smaller timeout that fits inside it.
+# first and can outlast a minute (#1364). After the DELETE, cleanup polls the
+# namespace's UID: only successful reads that still show it count as
+# slowness, and any failed call raises. Past the bound a namespace that is
+# still terminating is reported, not failed. A caller with its own outer
+# budget passes a smaller timeout or an absolute deadline inside it.
 CLEANUP_SECONDS = 180
-CLEANUP_SLICE_SECONDS = 20
-CLEANUP_PAUSE_SECONDS = 2
+CLEANUP_POLL_SECONDS = 3
 # RFC 1123 label, the Kubernetes namespace name format.
 NAMESPACE_NAME = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?')
 
@@ -65,11 +65,15 @@ def output_text(output):
     return output or ''
 
 
+def valid_namespace(namespace):
+    if not isinstance(namespace, str) or not NAMESPACE_NAME.fullmatch(namespace):
+        raise ValueError('Refusing an invalid namespace name')
+
+
 def report_leftover(namespace, waited):
     """Warn about a namespace whose accepted deletion is still in progress,
     in the log and, under GitHub Actions, in the job summary."""
-    if not NAMESPACE_NAME.fullmatch(namespace):
-        raise ValueError('Refusing to report an invalid namespace name')
+    valid_namespace(namespace)
     message = ('Namespace %s is still terminating after %ds; its deletion was accepted and '
                'continues in the background' % (namespace, waited))
     prefix = '::warning title=Slow namespace cleanup::' if os.environ.get('GITHUB_ACTIONS') == 'true' else 'warning: '
@@ -83,47 +87,67 @@ def report_leftover(namespace, waited):
             print('warning: job summary not written: %s' % error.strerror, file=sys.stderr, flush=True)
 
 
-def cleanup_namespace(call, namespace, uid, timeout=CLEANUP_SECONDS, clock=time.monotonic, sleep=time.sleep):
-    """Delete the namespace with this UID and wait up to timeout seconds
-    after the delete is accepted.
+def namespace_gone(call, namespace, uid, end, clock, sleep):
+    """Poll until the namespace with this UID is gone (True) or end (False).
+    A replacement with another UID counts as gone. Every call that fails
+    raises: no error is mistaken for slowness."""
+    while True:
+        current = output_text(call(['get', 'namespace', namespace, '--ignore-not-found',
+                                    '-o', 'jsonpath={.metadata.uid}'])).strip()
+        if current != uid:
+            return True
+        if clock() + CLEANUP_POLL_SECONDS > end:
+            return False
+        sleep(CLEANUP_POLL_SECONDS)
+
+
+def cleanup_end(start, timeout, deadline):
+    return start + timeout if deadline is None else min(start + timeout, deadline)
+
+
+def cleanup_namespace(call, namespace, uid, timeout=CLEANUP_SECONDS, deadline=None, clock=None, sleep=None):
+    """Delete the namespace with this UID and wait until it is gone, for at
+    most timeout seconds after the DELETE returns and never past deadline
+    (an absolute clock() value: a caller's outer budget minus what it needs
+    afterwards, so a slow DELETE shortens the wait).
 
     Returns True once it is gone, False when it is still terminating at the
     bound (warned and reported, never an error). Report the result, never
     a hard-coded removal. A failed delete, such as forbidden or a different
-    UID, a namespace that cannot be read afterwards, and a wait that fails
-    before spending its slice while the namespace remains still raise."""
-    if not NAMESPACE_NAME.fullmatch(namespace):
-        raise ValueError('Refusing cleanup of an invalid namespace name')
+    UID, and any failed read still raise."""
+    valid_namespace(namespace)
+    clock, sleep = clock or time.monotonic, sleep or time.sleep
     # The API evaluates the UID with the deletion atomically. A replacement
     # namespace must survive even if it appears between our reads and DELETE.
     call(['delete', '--raw', '/api/v1/namespaces/' + namespace, '-f', '-'],
          {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': uid}})
     start = clock()
-    while True:
-        seconds = max(1, min(CLEANUP_SLICE_SECONDS, int(timeout - (clock() - start))))
-        began = clock()
-        try:
-            call(['wait', '--for=delete', 'namespace/' + namespace, '--timeout=%ds' % seconds])
-            return True
-        except (ValueError, subprocess.SubprocessError) as error:
-            # Measured before the read below, which may itself be slow.
-            spent = clock() - began
-            # Reading the namespace fails loudly on errors such as forbidden.
-            current = output_text(call(['get', 'namespace', namespace, '--ignore-not-found',
-                                        '-o', 'jsonpath={.metadata.uid}'])).strip()
-            if current != uid:
-                # Gone, or a replacement that the UID precondition protected.
-                return True
-            # Still ours: slowness only if the wait spent its slice or its
-            # process timed out. A wait that failed early (a forbidden
-            # watch, for example) is an error.
-            if not isinstance(error, subprocess.TimeoutExpired) and spent < seconds - 1:
-                raise
-        waited = clock() - start
-        if waited + CLEANUP_PAUSE_SECONDS >= timeout:
-            report_leftover(namespace, int(waited))
-            return False
-        sleep(CLEANUP_PAUSE_SECONDS)
+    if namespace_gone(call, namespace, uid, cleanup_end(start, timeout, deadline), clock, sleep):
+        return True
+    report_leftover(namespace, int(clock() - start))
+    return False
+
+
+def await_terminating_predecessor(call, namespace, timeout=CLEANUP_SECONDS, deadline=None, clock=None, sleep=None):
+    """Before creating a namespace with a fixed name: wait, within the bound,
+    for an earlier namespace of that name that is still terminating, such as
+    a previous scenario's whose cleanup returned False. A namespace that is
+    not terminating is left alone: the caller's CREATE refuses to adopt it."""
+    valid_namespace(namespace)
+    clock, sleep = clock or time.monotonic, sleep or time.sleep
+    raw = output_text(call(['get', 'namespace', namespace, '--ignore-not-found', '-o', 'json'])).strip()
+    if not raw:
+        return
+    metadata = json.loads(raw).get('metadata', {})
+    if not metadata.get('deletionTimestamp'):
+        return
+    uid = metadata.get('uid')
+    if not isinstance(uid, str) or not uid:
+        raise ValueError('Terminating namespace has no UID')
+    start = clock()
+    if not namespace_gone(call, namespace, uid, cleanup_end(start, timeout, deadline), clock, sleep):
+        raise ValueError('Namespace %s from a previous scenario is still terminating after %ds'
+                         % (namespace, int(clock() - start)))
 
 
 PODS = ('server-a', 'server-b', 'client')
@@ -286,9 +310,10 @@ def verify(kubectl, image, runner=None, placement=None, ready_seconds=90, namesp
             remove_own()
             removed = True
         elif uid:
-            # Retries inside cleanup stop at its bound: no retry starts after
-            # it, so the total stays within the bound plus one slice.
-            until = clock() + CLEANUP_SECONDS
+            # Retries of transient errors inside cleanup stop at its bound
+            # plus one backoff, so a blip on the last read is still retried
+            # and the total stays bounded.
+            until = clock() + CLEANUP_SECONDS + max(BACKOFF_SECONDS)
             removed = cleanup_namespace(lambda args, value=None: call(args, value, until=until),
                                         namespace, uid, clock=clock, sleep=sleep)
     return {'egressDeny': True, 'selectiveEgress': True, 'ingressDeny': True,

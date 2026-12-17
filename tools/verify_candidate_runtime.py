@@ -31,6 +31,8 @@ def verify(kubectl, worker, mailbox, binary, source_sha, scenario="success", ver
         return result.stdout
     # Refuse adoption: this namespace must not exist, including in a live installation.
     try:
+        # The name is fixed: a previous scenario's namespace may still be terminating (#1364).
+        network_probe.await_terminating_predecessor(command, namespace)
         created = json.loads(command(['create', '-f', '-', '-o', 'json'], {
             'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
             'labels': {'app.kubernetes.io/part-of': 'ai-sdlc-candidate-conformance',

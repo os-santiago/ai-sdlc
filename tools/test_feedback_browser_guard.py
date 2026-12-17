@@ -25,7 +25,8 @@ class API:
     def __call__(self, args, *, input, timeout, **kwargs):
         value = json.loads(input) if input else None
         command = args[1:]
-        if self.cleanup or command[0] in ('delete', 'wait'):
+        polled = 'jsonpath={.metadata.uid}' in command
+        if self.cleanup or command[0] == 'delete' or polled:
             self.timeouts.append(timeout)
             if self.cleanup_cost > timeout:
                 self.now += timeout
@@ -43,6 +44,13 @@ class API:
                 self.residue = False
             elif value['kind'] != 'NetworkPolicy':
                 self.residue = True
+        elif command[:3] == ['get', 'namespace', 'ai-sdlc-browser'] and '--ignore-not-found' in command:
+            # Cleanup's UID poll, or the check for a terminating predecessor.
+            if self.namespace is None:
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            if polled:
+                return SimpleNamespace(returncode=0, stdout=self.namespace['metadata']['uid'], stderr='')
+            answer = copy.deepcopy(self.namespace)
         elif command[:3] == ['get', 'namespace', 'ai-sdlc-browser']:
             answer = copy.deepcopy(self.namespace)
             if (self.replace_before == 'network' and self.creates == ['Namespace']
@@ -58,8 +66,7 @@ class API:
             self.deletes.append(value['preconditions']['uid'])
             if self.deletes[-1] != self.namespace['metadata']['uid']:
                 return SimpleNamespace(returncode=1, stdout='', stderr='conflict')
-            answer = {}
-        elif command[0] == 'wait':
+            # The fixture namespace has no finalizers: it is gone by the next read.
             self.cleanup = False
             self.namespace = None
             answer = {}

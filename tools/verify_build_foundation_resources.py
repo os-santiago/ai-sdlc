@@ -124,8 +124,9 @@ def main(argv=None):
                     uid = cleanup_uid(actual, entry)
                     fence()
                     if kind == 'Namespace':
-                        # Bounded to leave the volume's cleanup room in the 120 s budget (#1364).
-                        complete = cleanup_namespace(call, namespace, uid, timeout=60) and complete
+                        # The wait ends 45 s before the 120 s budget, leaving room for the
+                        # volume's DELETE and 30 s wait however long this DELETE took (#1364).
+                        complete = cleanup_namespace(call, namespace, uid, deadline=deadline-45) and complete
                     else:
                         call(['delete', '--raw', '/api/v1/persistentvolumes/'+pv_name, '-f', '-'],
                              {'apiVersion': 'v1', 'kind': 'DeleteOptions', 'preconditions': {'uid': uid}})

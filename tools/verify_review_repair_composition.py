@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 
 import fixture_runtime_class
-from network_probe import cleanup_namespace
+from network_probe import await_terminating_predecessor, cleanup_namespace
 from verify_candidate_runtime import verify as verify_candidate
 from verify_pod_transport import TransportFixture
 from verify_workspace_bundle import source_bundle, wire
@@ -49,6 +49,9 @@ def controller(kubectl, base, name, execute, removed=None):
             guard()
         return result
     try:
+        # The name is fixed and shared with the review and verification flows,
+        # whose last namespace may still be terminating (#1364).
+        await_terminating_predecessor(raw_command, namespace)
         created = json.loads(command(['create', '-f', '-', '-o', 'json'], {
             'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': namespace,
                 'labels': {'pod-security.kubernetes.io/enforce': 'restricted', 'ai-sdlc.io/repair-fixture': nonce}}}))
