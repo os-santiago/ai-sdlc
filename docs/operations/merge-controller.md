@@ -180,6 +180,99 @@ the stop above is still the outcome; running the round is stage 2 of
 issue #966. With the feature off, nothing is read and the stop is recorded
 exactly as before.
 
+### Infrastructure retry
+
+A required check can fail without the candidate's code ever running: the
+runner could not pull an image (the anonymous Docker Hub rate limit on a
+shared GitHub-hosted runner IP), the runner was lost, or a build tool could
+not download an artifact. Refusing such a pull request would throw away a
+finished, reviewed delivery at the last station. Before it refuses, the
+release manager therefore classifies the failure and re-runs the failed jobs
+once (issue #1358). The step is deterministic, with no model involved:
+
+- **Classification.** For each required check that failed for good
+  (`mergegate.Client.FailedRuns`, the same read-only listing as the gate),
+  the release manager reads the GitHub Actions job
+  (`GET /repos/{owner}/{repo}/actions/jobs/{id}`) and the head of its log
+  (`GET .../actions/jobs/{id}/logs`; at most 8 MiB, lines cut at 4096
+  bytes). The log is downloaded from the redirect target only when it is a
+  documented GitHub Actions log host, without the API credential. The lines are
+  matched against a versioned signature table,
+  [`internal/checkretry/signatures.json`](../../runtime/k8s/internal/checkretry/signatures.json)
+  (`ai-sdlc.check-infra-signatures/v1`). It holds four signatures:
+  `registry-rate-limit` (`429 Too Many Requests`, `toomanyrequests`),
+  `registry-auth-resolve` (`failed to resolve reference` together with an
+  authorization or token error), `runner-lost` (a runner that lost
+  communication with the server or received a shutdown signal) and
+  `artifact-transfer` (`Could not transfer artifact` together with a
+  connection error or a 5xx response). The failure counts as infrastructure
+  only when every failed required check is a GitHub Actions job whose log
+  matches a signature, and at most four of them failed. Anything else
+  (a test failure, a compile error, a missing artifact, another app's check)
+  keeps the [refusal above](#a-required-check-failed), unchanged. No log text
+  is kept, logged or posted: only the signature ID.
+- **One re-run per head.** The re-run waits until 60 seconds after the failed
+  run completed (`mergeflow.InfraRetryBackoff`; the state is
+  `merge-waiting-for-infra-retry`). The release manager then signs a command
+  bound to a fresh terminal gate observation and records it with
+  `MergeJournal.RecordInfraRetry`, *before* the forge call. The journal admits
+  `store.MaxInfraRetriesPerHead` (1) such record per publication and head. A
+  second record, from a restart or a concurrent poll, is refused, so the head
+  is never re-run twice. The record is inserted failed with reason
+  `required-check-infra-retry`. It is never claimable, sends nothing and is no
+  merge attempt, so the publication stays selectable. Only then does the release
+  manager call `POST /repos/{owner}/{repo}/actions/runs/{id}/rerun-failed-jobs`
+  for each workflow run of the failed jobs. The poll returns
+  `merge-required-check-infra-retry`, and the re-run's pending checks are an
+  ordinary `merge-waiting-for-checks`. A re-run that passes merges as usual.
+- **Second failure.** While the newest failed run completed before the record,
+  it is still the run that was re-run, so the publication waits
+  (`merge-waiting-for-infra-retry`) for at most 10 minutes
+  (`mergeflow.InfraRetryRegisterWindow`). A failure after the record, or after
+  that window, is the second one. If it matches a signature again, the release
+  manager refuses with `MergeJournal.RefuseMergeInfra`, reason
+  `required-check-infra`. The journal admits this reason only for a head that
+  has its re-run record. The poll returns `merge-required-check-infra`, counted
+  in `ai_sdlc_deliveries_total{outcome="required-check-infra"}`. The
+  [flow console](flow-console.md) shows a safe stop (a platform stop, not a
+  verdict on the work), and the delivery funnel classes it as
+  `required-check-infra`, apart from `merge-refused`. A second failure without
+  a signature is refused as `required-check-failed`. CI-failure repair is never
+  asked for an infrastructure stop.
+
+Each classification logs one bounded line made only of fixed values, for
+example:
+
+```text
+merge infrastructure retry: rerun-requested pull_request=98 signature=registry-rate-limit
+merge infrastructure retry: not-infrastructure pull_request=22 cause=no-signature
+merge infrastructure retry: rerun-failed pull_request=98 signature=registry-rate-limit cause=permission-actions-write
+```
+
+**Permission.** Reading job logs needs the GitHub Actions **read** permission,
+and the re-run needs Actions **write** (fine-grained: *Actions: Read and
+write*; a classic token or the `gh` CLI credential needs the `repo` scope).
+These permissions are new for the publication credential: the merge gate
+itself reads only pull requests, check runs, commit statuses and rulesets.
+Without them the forge answers 401 or 403. The release manager then keeps
+today's behaviour, the `required-check-failed` refusal, and names the missing
+permission in the line above (`cause=permission-actions-read` or
+`cause=permission-actions-write`). A re-run that the forge refuses after the
+record was written also keeps today's refusal, and the head is not re-run
+again. Other unreadable forge responses (`cause=unavailable`) are handled the
+same way. If that refusal cannot be signed in the same poll, a later poll
+refuses with `required-check-infra` once the register window has passed.
+
+Migration 0080 admits the two reasons. It also replaces the merge request
+uniqueness index of 0040 with one that leaves re-run records out. That index
+covers fewer rows, so it admits every row set the old one admitted. The
+migration is a relaxation, listed in `store.RelaxationMigrations`, and a
+configuration upgrade applies it. A release older than this one reads a re-run
+record as a stop of its publication, the safe direction. To avoid the
+infrastructure failure itself, configure the repository's required CI as
+described in
+[avoiding anonymous Docker Hub pulls](../bring-your-own-repository.md#avoid-anonymous-docker-hub-pulls-in-required-ci).
+
 ## Stopping before the send
 
 A claimed run can stop before any merge request leaves: the request or claim is

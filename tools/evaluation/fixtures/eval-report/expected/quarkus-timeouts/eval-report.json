@@ -180,6 +180,16 @@
         "costTotalMs": 0
       },
       {
+        "class": "required-check-infra",
+        "phase": "late",
+        "resolved": false,
+        "held": 0,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "quarantined",
         "phase": "either",
         "resolved": false,
@@ -499,7 +509,7 @@
     {
       "kind": "factory",
       "name": "quarkus-live-factory.json",
-      "sha256": "sha256:dc39aa47c7d6a6d33896be766bfbac8ea4497c1c2a8b3e050795fb7bb83186b8",
+      "sha256": "sha256:0d4b6d0ee62d20ac52bc43868597232396e88c0bcf6175697fd3efe4b78bc38b",
       "now": "2026-12-01T09:07:24Z",
       "events": 182,
       "truncated": false,

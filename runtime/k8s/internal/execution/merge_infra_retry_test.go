@@ -1,0 +1,265 @@
+package execution_test
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/checkretry"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// fixtureInfraRetry classifies the expected head's failed required check by
+// scanning a fixture job log with the shipped signature table, as
+// checkretry.Client does with the forge's log, and counts re-runs.
+type fixtureInfraRetry struct {
+	t           *testing.T
+	log         string    // checkretry fixture log of the failed run
+	completedAt time.Time // the failed run's completion
+	classifyErr error
+	rerunErr    error
+	reruns      int
+	during      func() // runs once inside Classify
+}
+
+func (f *fixtureInfraRetry) Classify(_ context.Context, _ mergegate.Expected) (checkretry.Classification, error) {
+	if f.classifyErr != nil {
+		return checkretry.Classification{}, f.classifyErr
+	}
+	if during := f.during; during != nil {
+		f.during = nil
+		during()
+	}
+	file, err := os.Open("../checkretry/testdata/" + f.log)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer file.Close()
+	signature, err := checkretry.DefaultTable().Scan(file, checkretry.MaxLogBytes)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	out := checkretry.Classification{Signature: signature, CompletedAt: f.completedAt, WorkflowRuns: []int64{}}
+	if signature == "" {
+		out.Cause = checkretry.CauseNoSignature
+	} else {
+		out.WorkflowRuns = []int64{901}
+	}
+	return out, nil
+}
+
+func (f *fixtureInfraRetry) Rerun(_ context.Context, c checkretry.Classification) error {
+	if !c.Infrastructure() {
+		f.t.Fatal("re-run of a failure without a signature")
+	}
+	f.reruns++
+	return f.rerunErr
+}
+
+func infraHarness(t *testing.T, log string) (*retryHarness, *fixtureInfraRetry, *[]mergeflow.InfraOutcome) {
+	h := newRetryHarness(t)
+	infra := &fixtureInfraRetry{t: t, log: log, completedAt: time.Now().Add(-2 * time.Minute)}
+	outcomes := &[]mergeflow.InfraOutcome{}
+	h.r.InfraRetry = infra
+	h.r.Infra = func(o mergeflow.InfraOutcome) { *outcomes = append(*outcomes, o) }
+	return h, infra, outcomes
+}
+
+func failedGate(h *retryHarness) {
+	h.gateObserving(false, true, []string{mergegate.ReasonChecksNotPassed, mergegate.ReasonNativeMergeNotReady}, nil)
+}
+
+// Issue #1358: a required check that failed with the registry rate limit
+// (the 429 fixture) is re-run once, recorded in the merge journal, and not
+// refused. The re-run's own failure, again on infrastructure, is refused
+// with cause required-check-infra; the head is never re-run twice.
+func TestMergeInfraFailureIsRerunOnceThenRefused(t *testing.T) {
+	h, infra, outcomes := infraHarness(t, "ryuk-429.log")
+	ctx := context.Background()
+	failedGate(h)
+	var stopped *mergeflow.Wait
+	h.r.Stopped = func(w mergeflow.Wait) { stopped = &w }
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetry || infra.reruns != 1 || stopped != nil {
+		t.Fatal("infrastructure failure not re-run", state, e, infra.reruns)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests`) != 1 ||
+		h.count(t, `SELECT count(*) FROM merge_requests WHERE state='failed' AND reason='`+store.MergeRequiredCheckInfraRetry+`' AND claim_token IS NULL AND proof IS NULL`) != 1 ||
+		h.count(t, `SELECT count(*) FROM merge_effects`) != 0 {
+		t.Fatal("re-run not journaled as a never claimed record")
+	}
+	if blocked, e := h.journal().MergeBlocked(ctx); e != nil || blocked {
+		t.Fatal("a re-run record quarantined merges", blocked, e)
+	}
+	if last := (*outcomes)[len(*outcomes)-1]; last.State != "rerun-requested" || last.Signature != "registry-rate-limit" {
+		t.Fatal("outcome", *outcomes)
+	}
+	// The publication stays selectable at once: the record is no attempt.
+	if id, e := h.f.DB.NextMergePublication(ctx, mergeSelection(h.f)); e != nil || id != h.f.PublicationID {
+		t.Fatal("re-run publication not selectable", id, e)
+	}
+	// The re-run is pending: an ordinary wait.
+	h.gateObserving(false, false, []string{mergegate.ReasonChecksNotPassed}, nil)
+	if state, e := h.r.PollOnce(ctx); e != nil || state != "merge-waiting-for-checks" {
+		t.Fatal("pending re-run", state, e)
+	}
+	// Still the old failed run (completed before the record): wait for the
+	// re-run to show, without a second re-run or a refusal.
+	failedGate(h)
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetryWaiting || infra.reruns != 1 {
+		t.Fatal("old run taken as the second failure", state, e, infra.reruns)
+	}
+	// The re-run failed again on infrastructure: refused as a platform stop.
+	infra.completedAt = time.Now().Add(time.Second)
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateRequiredCheckInfra || infra.reruns != 1 {
+		t.Fatal("second infrastructure failure not refused", state, e, infra.reruns)
+	}
+	if stopped == nil || stopped.State != mergeflow.StateRequiredCheckInfra {
+		t.Fatal("stop description", stopped)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests WHERE state='failed' AND reason='`+store.MergeRequiredCheckInfra+`'`) != 1 ||
+		h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='`+store.MergeRequiredCheckFailed+`'`) != 0 {
+		t.Fatal("refusal cause")
+	}
+	h.age(t)
+	if id, e := h.f.DB.NextMergePublication(ctx, mergeSelection(h.f)); e != nil || id != "" {
+		t.Fatal("refused publication selected", id, e)
+	}
+}
+
+// A test failure has no infrastructure signature: refused as before, with
+// no re-run and no re-run record.
+func TestMergeTestFailureIsRefusedUnchanged(t *testing.T) {
+	h, infra, outcomes := infraHarness(t, "test-failure.log")
+	ctx := context.Background()
+	failedGate(h)
+	hooked := false
+	h.r.RequiredCheckFailed = func(context.Context, mergeflow.Wait) { hooked = true }
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateRequiredCheckFailed || infra.reruns != 0 || !hooked {
+		t.Fatal("test failure not refused as before", state, e, infra.reruns, hooked)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests`) != 1 || h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='`+store.MergeRequiredCheckFailed+`'`) != 1 {
+		t.Fatal("refusal record")
+	}
+	if len(*outcomes) != 1 || (*outcomes)[0].State != "not-infrastructure" || (*outcomes)[0].Cause != checkretry.CauseNoSignature {
+		t.Fatal("outcome", *outcomes)
+	}
+}
+
+// At most one re-run per head, durably: a restarted controller (a new
+// runtime with a fresh forge client) never re-runs the recorded head again,
+// and the journal itself refuses a second record. A late failure after the
+// register window counts as the second.
+func TestMergeInfraRetryOncePerHeadAcrossRestarts(t *testing.T) {
+	h, infra, _ := infraHarness(t, "ryuk-429.log")
+	ctx := context.Background()
+	failedGate(h)
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetry || infra.reruns != 1 {
+		t.Fatal("first re-run", state, e)
+	}
+	restarted := &fixtureInfraRetry{t: t, log: "ryuk-429.log", completedAt: infra.completedAt}
+	h.r.InfraRetry = restarted
+	// The re-run never showed (the old run is still the newest) and the
+	// register window passed: the head is refused, never re-run again.
+	h.r.Now = func() time.Time { return time.Now().Add(mergeflow.InfraRetryRegisterWindow + time.Minute) }
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateRequiredCheckInfra || restarted.reruns != 0 {
+		t.Fatal("restart re-ran the head", state, e, restarted.reruns)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='`+store.MergeRequiredCheckInfraRetry+`'`) != store.MaxInfraRetriesPerHead {
+		t.Fatal("re-run records")
+	}
+	// The schema keeps one request per publication besides re-run and
+	// not-sent records.
+	if _, e := h.f.Admin.Pool.Exec(`INSERT INTO merge_requests(id,publication_id,record_digest,gate_digest,authority_revision,payload_digest,payload,receipt,gate,policy,expires_at)
+ SELECT 'merge-'||repeat('e',64),publication_id,record_digest,gate_digest,authority_revision,payload_digest,payload,receipt,gate,policy,expires_at FROM merge_requests WHERE reason='required-check-infra'`); e == nil {
+		t.Fatal("a second request beside an infrastructure stop was admitted")
+	}
+}
+
+// Two pollers that both found no record: the journal admits the first
+// re-run record of the head and refuses the second (ErrInfraRetrySpent), so
+// the second poller waits and never re-runs.
+func TestMergeJournalAdmitsOneInfraRecordPerHead(t *testing.T) {
+	h, infra, _ := infraHarness(t, "ryuk-429.log")
+	ctx := context.Background()
+	failedGate(h)
+	first := &fixtureInfraRetry{t: t, log: "ryuk-429.log", completedAt: infra.completedAt}
+	infra.during = func() {
+		// The other poller records and re-runs between this poller's
+		// journal read and its own record.
+		other := h.r
+		other.InfraRetry = first
+		if state, e := other.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetry {
+			t.Fatal("first poller", state, e)
+		}
+	}
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetryWaiting || infra.reruns != 0 || first.reruns != 1 {
+		t.Fatal("second poller", state, e, infra.reruns, first.reruns)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='`+store.MergeRequiredCheckInfraRetry+`'`) != 1 {
+		t.Fatal("re-run records")
+	}
+	var head string
+	if e := h.f.Admin.Pool.QueryRow(`SELECT convert_from(payload,'UTF8')::jsonb->>'headSHA' FROM merge_requests`).Scan(&head); e != nil {
+		t.Fatal(e)
+	}
+	if _, ok, e := h.journal().InfraRetryOf(ctx, h.f.PublicationID, head); e != nil || !ok {
+		t.Fatal("record of the head", ok, e)
+	}
+	if _, ok, e := h.journal().InfraRetryOf(ctx, h.f.PublicationID, strings.Repeat("e", 40)); e != nil || ok {
+		t.Fatal("record of another head", ok, e)
+	}
+}
+
+// Before the backoff passed nothing is recorded or re-run; a re-run that
+// passes merges as usual.
+func TestMergeInfraRetryBackoffThenMerges(t *testing.T) {
+	h, infra, _ := infraHarness(t, "ryuk-429.log")
+	ctx := context.Background()
+	infra.completedAt = time.Now()
+	failedGate(h)
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetryWaiting || infra.reruns != 0 || h.count(t, `SELECT count(*) FROM merge_requests`) != 0 {
+		t.Fatal("re-run before the backoff", state, e, infra.reruns)
+	}
+	h.r.Now = func() time.Time { return time.Now().Add(mergeflow.InfraRetryBackoff + time.Second) }
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetry || infra.reruns != 1 {
+		t.Fatal("re-run after the backoff", state, e, infra.reruns)
+	}
+	h.gateObserving(true, false, []string{}, nil)
+	if state, e := h.r.PollOnce(ctx); e != nil || state != "merge-complete" || h.writes != 1 {
+		t.Fatal("passing re-run did not merge", state, e, h.writes)
+	}
+}
+
+// Without the Actions permission the classification or the re-run is
+// refused by the forge: the controller keeps today's refusal and names the
+// missing permission.
+func TestMergeInfraRetryDegradesWithoutPermission(t *testing.T) {
+	h, infra, outcomes := infraHarness(t, "ryuk-429.log")
+	ctx := context.Background()
+	failedGate(h)
+	infra.rerunErr = checkretry.ErrPermission
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateRequiredCheckFailed || infra.reruns != 1 {
+		t.Fatal("denied re-run not refused as before", state, e)
+	}
+	last := (*outcomes)[len(*outcomes)-1]
+	if last.State != "rerun-failed" || last.Cause != "permission-actions-write" {
+		t.Fatal("diagnostic", *outcomes)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='`+store.MergeRequiredCheckFailed+`'`) != 1 {
+		t.Fatal("refusal record")
+	}
+
+	h2, infra2, outcomes2 := infraHarness(t, "ryuk-429.log")
+	failedGate(h2)
+	infra2.classifyErr = checkretry.ErrPermission
+	if state, e := h2.r.PollOnce(ctx); e != nil || state != mergeflow.StateRequiredCheckFailed || infra2.reruns != 0 {
+		t.Fatal("unreadable log not refused as before", state, e)
+	}
+	if (*outcomes2)[0].State != "classification-unavailable" || (*outcomes2)[0].Cause != "permission-actions-read" {
+		t.Fatal("diagnostic", *outcomes2)
+	}
+}

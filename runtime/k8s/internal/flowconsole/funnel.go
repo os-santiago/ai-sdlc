@@ -78,7 +78,12 @@ const (
 	StopCriterionConflict   = "criterion-conflict"
 	StopPublicationRefused  = "publication-refused"
 	StopMergeRefused        = "merge-refused"
-	StopQuarantined         = "quarantined"
+	// StopRequiredCheckInfra is a merge refused because the required
+	// checks failed on infrastructure again after their one re-run (issue
+	// #1358): a platform stop, kept apart from merge-refused (a required
+	// check the candidate failed).
+	StopRequiredCheckInfra = "required-check-infra"
+	StopQuarantined        = "quarantined"
 	// StopRepositoryNotReady is an issue the intake holds because the
 	// repository is not ready at its base revision (issue #1339): early,
 	// before admission. A flow still held is counted as held, not stopped
@@ -111,6 +116,7 @@ var FunnelClasses = []FunnelClass{
 	{StopCriterionConflict, PhaseLate, false},
 	{StopPublicationRefused, PhaseLate, false},
 	{StopMergeRefused, PhaseLate, false},
+	{StopRequiredCheckInfra, PhaseLate, false},
 	{StopQuarantined, PhaseEither, false},
 	{StopRepositoryNotReady, PhaseEarly, false},
 	{StopOther, PhaseEither, false},
@@ -212,6 +218,9 @@ func funnelClassOf(category, station, cause, noChange string, generationStarted 
 	case "publication":
 		return StopPublicationRefused, phase
 	case "external-review", "merge":
+		if station == "merge" && cause == StopRequiredCheckInfra {
+			return StopRequiredCheckInfra, phase
+		}
 		return StopMergeRefused, phase
 	}
 	return StopOther, phase

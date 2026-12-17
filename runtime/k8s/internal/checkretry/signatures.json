@@ -1,0 +1,36 @@
+{
+  "version": "ai-sdlc.check-infra-signatures/v1",
+  "description": "Infrastructure signatures of a failed required check's job log (issue #1358). A log line matches a signature when every pattern of one of its alternatives matches that line. A failed required check is an infrastructure failure only when its log matches one; any other failure keeps the required-check-failed refusal. Patterns are Go RE2 regular expressions. Changing this table changes the version.",
+  "signatures": [
+    {
+      "id": "registry-rate-limit",
+      "description": "A container registry refused the pull with its rate limit, such as the anonymous Docker Hub limit on a shared runner IP.",
+      "anyOf": [
+        {"allOf": ["(?i)\\b429 too many requests\\b"]},
+        {"allOf": ["(?i)\\btoomanyrequests\\b"]}
+      ]
+    },
+    {
+      "id": "registry-auth-resolve",
+      "description": "An image reference could not be resolved because the registry's token or authorization request failed.",
+      "anyOf": [
+        {"allOf": ["(?i)\\bfailed to resolve reference\\b", "(?i)(\\bunauthorized\\b|authentication required|failed to authorize|failed to fetch (anonymous|oauth) token|\\b401\\b)"]}
+      ]
+    },
+    {
+      "id": "runner-lost",
+      "description": "The hosted or self-hosted runner went away while the job ran.",
+      "anyOf": [
+        {"allOf": ["(?i)runner: .* lost communication with the server"]},
+        {"allOf": ["(?i)\\bthe runner has received a shutdown signal\\b"]}
+      ]
+    },
+    {
+      "id": "artifact-transfer",
+      "description": "A build tool could not download an artifact because of a connection error or a server error (5xx) of the repository.",
+      "anyOf": [
+        {"allOf": ["(?i)\\bcould not transfer artifact\\b", "(?i)(connection reset|connection refused|connect timed out|connection timed out|read timed out|remote host terminated the handshake|status code: 5[0-9][0-9]\\b|\\b5[0-9][0-9] (internal server error|bad gateway|service unavailable|gateway time-?out)\\b|\\bbad gateway\\b|\\bservice unavailable\\b|\\bgateway time-?out\\b)"]}
+      ]
+    }
+  ]
+}

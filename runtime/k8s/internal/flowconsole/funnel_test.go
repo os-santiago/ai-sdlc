@@ -128,6 +128,9 @@ func TestFunnelClassOfMapping(t *testing.T) {
 		{"publication-refused", "publication", "delta-too-large", "", true, StopPublicationRefused, PhaseLate},
 		{"external-review-stopped", "external-review", "expired", "", true, StopMergeRefused, PhaseLate},
 		{"merge-refused", "merge", "required-check-failed", "", true, StopMergeRefused, PhaseLate},
+		// Issue #1358: a platform stop after the infrastructure re-run.
+		{"merge-stopped", "merge", "required-check-infra", "", true, StopRequiredCheckInfra, PhaseLate},
+		{"external-review-stopped", "external-review", "required-check-infra", "", true, StopMergeRefused, PhaseLate},
 		{CategoryQuarantined, "publication", "unresolved-effect", "", true, StopQuarantined, PhaseLate},
 		{CategoryQuarantined, "admission", "unresolved-effect", "", false, StopQuarantined, PhaseEarly},
 		{CategoryUnclassified, "verification", "unknown", "", true, StopOther, PhaseLate},
@@ -297,7 +300,7 @@ func TestFunnelClassifiesEveryStopFromEvents(t *testing.T) {
 	for _, s := range total.Stops {
 		n := 1
 		switch s.Class {
-		case StopProbeRefused, StopRepositoryNotReady:
+		case StopProbeRefused, StopRepositoryNotReady, StopRequiredCheckInfra:
 			n = 0
 		}
 		if s.Count != n || s.Early+s.Late != n {

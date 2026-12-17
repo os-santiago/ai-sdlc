@@ -41,6 +41,9 @@ GENERATION_NO_CHANGE = 'generation-no-change'
 # An issue the intake holds because the repository is not ready at its base
 # revision (issue #1339): early, before admission.
 REPOSITORY_NOT_READY = 'repository-not-ready'
+# A merge refused because the required checks failed on infrastructure again
+# after their one re-run (issue #1358): a platform stop, not merge-refused.
+REQUIRED_CHECK_INFRA = 'required-check-infra'
 # Stations that act on a generated candidate: generation started there.
 AFTER_GENERATION = frozenset(('verification', 'repair', 'review', 'publication', 'external-review', 'merge'))
 # A battery stage as the console's station.
@@ -84,6 +87,8 @@ def class_of(category, station, cause, no_change='', generation_started=True):
     if station == 'publication':
         return 'publication-refused', phase
     if station in ('external-review', 'merge'):
+        if station == 'merge' and cause == REQUIRED_CHECK_INFRA:
+            return REQUIRED_CHECK_INFRA, phase
         return 'merge-refused', phase
     return OTHER, phase
 

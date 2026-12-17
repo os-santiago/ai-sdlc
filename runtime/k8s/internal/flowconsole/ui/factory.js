@@ -100,7 +100,7 @@
   // are the server's closed set (funnel.go); the page only labels them.
   const FUNNEL_CLASSES = ['already-satisfied', 'admission-refused', 'probe-refused', 'not-started', 'generation-no-change',
     'baseline-passes-unconfirmed', 'generation-stopped', 'verification-refused', 'repair-stopped', 'review-rejected', 'criterion-conflict',
-    'publication-refused', 'merge-refused', 'quarantined', 'repository-not-ready', 'other'];
+    'publication-refused', 'merge-refused', 'required-check-infra', 'quarantined', 'repository-not-ready', 'other'];
   const FUNNEL_STAGES = ['admitted', 'probed', 'generated', 'verified', 'reviewed', 'merged', 'delivered'];
   function funnelClassLabel(c, t) { return t('fx.dfn.c.' + (FUNNEL_CLASSES.indexOf(c) >= 0 ? c : 'other')); }
   // The funnel's headline: resolved over dispatched, the rate over decided

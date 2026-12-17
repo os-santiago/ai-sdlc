@@ -183,6 +183,16 @@
         "costTotalMs": 0
       },
       {
+        "class": "required-check-infra",
+        "phase": "late",
+        "resolved": false,
+        "held": 0,
+        "count": 0,
+        "early": 0,
+        "late": 0,
+        "costTotalMs": 0
+      },
+      {
         "class": "quarantined",
         "phase": "either",
         "resolved": false,

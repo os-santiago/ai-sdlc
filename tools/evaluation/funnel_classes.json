@@ -1,6 +1,6 @@
 {
   "version": "ai-sdlc.funnel-classes/v1",
-  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved (since issue #1337 the verifier records already-satisfied only on the independent reviewer's explicit confirmation; an unconfirmed one is the unresolved no-failing-test refusal); unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class. repository-not-ready (issue #1339) is an issue the intake holds because the repository is not ready at its base revision: early; a flow still held counts as held, not as a stop.",
+  "description": "Delivery funnel stages and stop classes (issue #1341). The flow console (runtime/k8s/internal/flowconsole/funnel.go) and tools/evaluation/funnel.py use these tables; TestFunnelClassTableParity keeps them equal. Only satisfiedCauses at satisfiedStations is resolved (since issue #1337 the verifier records already-satisfied only on the independent reviewer's explicit confirmation; an unconfirmed one is the unresolved no-failing-test refusal); unconfirmedNoChange (baseline tests pass, requirement not shown to be met) is an unresolved late class. repository-not-ready (issue #1339) is an issue the intake holds because the repository is not ready at its base revision: early; a flow still held counts as held, not as a stop. required-check-infra (issue #1358) is a merge refused because the required checks failed on infrastructure again after their one re-run: a platform stop, kept apart from merge-refused.",
   "stages": [
     "admitted",
     "probed",
@@ -87,6 +87,11 @@
     },
     {
       "class": "merge-refused",
+      "phase": "late",
+      "resolved": false
+    },
+    {
+      "class": "required-check-infra",
       "phase": "late",
       "resolved": false
     },
@@ -249,6 +254,15 @@
       "noChange": "",
       "generationStarted": true,
       "class": "merge-refused",
+      "phase": "late"
+    },
+    {
+      "category": "merge-stopped",
+      "station": "merge",
+      "cause": "required-check-infra",
+      "noChange": "",
+      "generationStarted": true,
+      "class": "required-check-infra",
       "phase": "late"
     },
     {

@@ -55,6 +55,8 @@ class BatteryClasses(unittest.TestCase):
             (('review', 'criterion-conflict'), ('criterion-conflict', 'late')),
             (('publication', 'denied-path'), ('publication-refused', 'late')),
             (('merge', 'required-check-failed'), ('merge-refused', 'late')),
+            # Issue #1358: an infrastructure refusal is a platform stop.
+            (('merge', 'required-check-infra'), ('required-check-infra', 'late')),
             (('timeout', None), ('other', 'late')),
             ((None, None), ('other', 'late')),
         ]

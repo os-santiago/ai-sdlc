@@ -51,7 +51,10 @@ const DefaultStaleWait = 10 * time.Minute
 // other or cannot be satisfied under the project's verification
 // (criterion-conflict, issue #1022) is a verdict too: on the issue as
 // written, which needs its author, so the factory reads it as review-refused
-// with that cause, and no repair follows it.
+// with that cause, and no repair follows it. A merge refused because the
+// required checks failed on infrastructure again after their one re-run
+// (required-check-infra, issue #1358) is a platform stop, not a verdict on
+// the work: stopped-safely, and the funnel's required-check-infra class.
 //
 // closureWindow bounds how long after a merge's issue-closed step a refusal
 // at the same risk still counts as the closed issue's own revision.
@@ -697,7 +700,14 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 		// queued interval. Emitting one would date it at the verdict's own
 		// time, and a queued event that sorts after the terminal verdict
 		// reopens the flow as in progress (issue #1299).
-		if stage != "merge" || r.State != "failed" || r.Reason != store.MergeRequiredCheckFailed {
+		// The infrastructure re-run record of a head (issue #1358) is
+		// inserted failed the same way, but it ends nothing: the merge
+		// resumes with the re-run, so it is a retried step, not a verdict.
+		if stage == "merge" && r.State == "failed" && r.Reason == store.MergeRequiredCheckInfraRetry {
+			d.emit(l, stage, "infra-retry", flowevent.KindRetried, r.Reason, r.CreatedAt, 0, 0, attrs("reason", r.Reason), key)
+			continue
+		}
+		if stage != "merge" || r.State != "failed" || (r.Reason != store.MergeRequiredCheckFailed && r.Reason != store.MergeRequiredCheckInfra) {
 			d.wait(l, stage, r.CreatedAt, first, r.State == "queued", key)
 		}
 		start := r.CreatedAt
