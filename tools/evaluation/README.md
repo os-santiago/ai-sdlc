@@ -229,7 +229,11 @@ documents. It writes `eval-report.json` and `eval-report.md` to `--output`:
   no-change diagnostic, the verification decision and the claim), else the
   battery's stop mapped by `funnel.py` from `stage` and `reason` (its
   execution stops count as late), else the console flow's station and cause,
-  else `other` (late, cost unknown). The classes come from
+  else `other` (late, cost unknown). An issue refused at admission pending
+  its author's edit (`needs-clarification` or `requires-decomposition`,
+  `authorDecisions`, issue #1356) is an early, unresolved
+  `admission-refused` stop on both paths: the console reads it as a failed
+  flow and a battery stops at stage `admission`. The classes come from
   `funnel_classes.json`, which the console's parity test checks;
 - the wall time, from the first attempt's start to the last attempt's end;
 - the cell: release, image lock digest, model alias and corpus. Batteries

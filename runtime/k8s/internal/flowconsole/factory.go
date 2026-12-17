@@ -402,6 +402,19 @@ func stopKind(kind string) bool {
 	return kind == flowevent.KindFailed || kind == flowevent.KindStoppedSafely
 }
 
+// awaitingAuthor reports an admission decision that waits for the issue's
+// author to edit it (FunnelAuthorDecisions, issue #1356): recorded blocked,
+// it ends a flow as a refusal (see classify), not as a block.
+func awaitingAuthor(e flowevent.Event) bool {
+	return e.Stage == "admission" && e.Step == "decision" && e.Kind == flowevent.KindBlocked && contains(FunnelAuthorDecisions, e.Diagnostic)
+}
+
+// workStop reports a stop of the flow's work (generation and later), not of
+// intake, admission or planning.
+func workStop(e *flowevent.Event) bool {
+	return e != nil && e.Stage != "intake" && e.Stage != "admission" && e.Stage != "planning"
+}
+
 // start reports an event that starts or resumes work of a flow: a queued,
 // claimed or retried stage, an accepted admission, a planned work item, a
 // forwarded repair, or an external review round or child.
@@ -480,6 +493,10 @@ func andon(e flowevent.Event) bool {
 	}
 	switch e.Kind {
 	case flowevent.KindQuarantined, flowevent.KindBlocked:
+		// A decision awaiting the author stays an incident too (issue
+		// #1356): the console cannot see whether admission feedback reached
+		// the author (it may be off, or its send uncertain), so the operator
+		// keeps the alert until work moves again.
 		return true
 	case flowevent.KindStoppedSafely:
 		return strings.Contains(d, "uncertain") || (e.Stage == "execution" && andonCaptureStops[d])
@@ -692,7 +709,14 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		case e.Stage == "merge" && e.Step == "verdict" && e.Kind == flowevent.KindCompleted:
 			delivered, stop, trigger = e, nil, nil
 			delete(open, e.WorkItem)
-		case stopKind(e.Kind):
+		case stopKind(e.Kind) || (awaitingAuthor(*e) && delivered == nil && !interrupts(e.WorkItem) && !workStop(stop)):
+			// A decision awaiting the author ends the flow like a refusal
+			// (issue #1356), unless work still runs (it then blocks the
+			// flow, below), the flow was delivered (a merged issue's later
+			// revision, as before) or a work stop already ended the cycle:
+			// that late stop keeps the flow, its class and its cost, as a
+			// rejection after stopped work does (after-work-stopped in
+			// derive.go), so a later edit never turns it into an early stop.
 			if delivered != nil && e.Stage == "admission" {
 				// A refused revision after a delivery (labels excepted
 				// above): the issue was reopened and its new work refused.
@@ -719,6 +743,13 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				quarantine = e
 			}
 		case e.Kind == flowevent.KindBlocked:
+			if stop != nil && awaitingAuthor(*stop) && e.Stage == "admission" && e.Step == "decision" {
+				// A newer revision's decision replaces the author stop it
+				// answers (for example needs-human after an edit): the flow
+				// now waits on that decision (issue #1356). Only an author
+				// stop: a work stop is never replaced by a block.
+				stop, trigger = nil, nil
+			}
 			laneBlock = e
 		}
 		// Where the work item is now.
@@ -767,7 +798,9 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 		switch {
 		case !terminalSteps[stop.Step]:
 			f.Category, f.Cause = CategoryUnclassified, CauseUnknown
-		case stop.Kind == flowevent.KindFailed:
+		case stop.Kind == flowevent.KindFailed || awaitingAuthor(*stop):
+			// A decision awaiting the author is an admission refusal
+			// (admission-refused, cause the decision; issue #1356).
 			f.Category = f.Station + "-refused"
 		default:
 			f.Category = f.Station + "-stopped"
@@ -1887,8 +1920,10 @@ func stations(byLane map[string][]flowevent.Event, lanes []string, wip map[strin
 			if completes(e, s.Station, child) {
 				s.Completed++
 			}
-			if stopKind(e.Kind) {
-				if e.Kind == flowevent.KindFailed {
+			if stopKind(e.Kind) || awaitingAuthor(e) {
+				// A decision awaiting the author is an admission refusal
+				// (issue #1356).
+				if e.Kind == flowevent.KindFailed || awaitingAuthor(e) {
 					s.Refused++
 				} else {
 					s.Stopped++

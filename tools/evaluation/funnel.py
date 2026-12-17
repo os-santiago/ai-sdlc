@@ -18,6 +18,15 @@ report uses the same classes:
     current, `eval_report.py` prefers the console's class;
   * `summarize` totals classed rows like the console's funnel.
 
+`AUTHOR_DECISIONS` (issue #1356) are the admission decisions that wait for
+the issue's author to edit it (readiness and scope-fit refusals included).
+The console ends such a flow as an early, unresolved `admission-refused`
+stop with the decision as its cause (`failed` in `/api/factory`), and a
+battery stops at stage `admission` with the decision as its reason, so both
+land in the same class. A new revision that admission accepts starts a new
+cycle. `needs-human` waits for a person the installation names and stays in
+progress in the console.
+
 Pure standard library.
 """
 import json
@@ -30,6 +39,7 @@ EARLY_STATIONS = frozenset(TABLE['earlyStations'])
 SATISFIED_CAUSES = frozenset(TABLE['satisfiedCauses'])
 SATISFIED_STATIONS = frozenset(TABLE['satisfiedStations'])
 UNCONFIRMED_NO_CHANGE = frozenset(TABLE['unconfirmedNoChange'])
+AUTHOR_DECISIONS = tuple(TABLE['authorDecisions'])
 CLASSES = tuple(TABLE['classes'])
 CLASS_NAMES = tuple(c['class'] for c in CLASSES)
 RESOLVED = frozenset(c['class'] for c in CLASSES if c['resolved'])
