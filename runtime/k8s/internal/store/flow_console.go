@@ -142,8 +142,9 @@ type FlowIntake struct {
 	ObservedAt time.Time
 }
 
-// FlowIntakeHold is an issue the intake holds without recording it, because
-// another issue's lane of the repository is not terminal (0072).
+// FlowIntakeHold is an issue the intake holds without recording it for
+// dispatch, because another issue's lane of the repository is not terminal
+// (0072); since issue #1355 it is recorded admission-only meanwhile.
 type FlowIntakeHold struct {
 	Repository string
 	Issue      int

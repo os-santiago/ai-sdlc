@@ -246,6 +246,11 @@ type FactoryFlowFunnel struct {
 	Resolved bool   `json:"resolved,omitempty"`
 	Detail   string `json:"detail,omitempty"`
 	CostMs   *int64 `json:"costMs,omitempty"`
+
+	// WaitingForLane is set on a flow in progress that admission accepted
+	// while the intake holds it for another issue's repository lane (issue
+	// #1355): admitted, waiting for the lane. It is no stop and no class.
+	WaitingForLane bool `json:"waitingForLane,omitempty"`
 }
 
 // funnelCycle is the flow's current dispatch up to the event that decided
@@ -401,6 +406,8 @@ func flowFunnel(f FactoryFlow, lane []flowevent.Event) FactoryFlowFunnel {
 	if f.Outcome == OutcomeInProgress {
 		if cause, ok := readinessHeld(cycle); ok {
 			out.Held, out.Class, out.Phase, out.Detail = true, StopRepositoryNotReady, PhaseEarly, cause
+		} else if waitingForLane(cycle) {
+			out.WaitingForLane, out.Reached = true, maxReached(out.Reached, FunnelAdmitted)
 		}
 		return out
 	}
@@ -439,6 +446,27 @@ func readinessHeld(cycle []flowevent.Event) (string, bool) {
 	return e.Attributes["reason"], true
 }
 
+// waitingForLane reports a cycle whose newest event is an active lane hold
+// at intake of an issue admission accepted (DiagnosticAdmittedWaitingForLane,
+// issue #1355).
+func waitingForLane(cycle []flowevent.Event) bool {
+	if len(cycle) == 0 {
+		return false
+	}
+	e := cycle[len(cycle)-1]
+	return intakeHold(e) && e.Kind == flowevent.KindWaiting && e.Diagnostic == DiagnosticAdmittedWaitingForLane
+}
+
+// maxReached is the further of two funnel stages ("" is before every one).
+func maxReached(a, b string) string {
+	for i := len(FunnelStages) - 1; i >= 0; i-- {
+		if FunnelStages[i] == a || FunnelStages[i] == b {
+			return FunnelStages[i]
+		}
+	}
+	return ""
+}
+
 // FactoryFunnel is the funnel over a set of flows: the flows dispatched in
 // the window and how they ended. Rate = (Delivered + AlreadySatisfied) /
 // Dispatched and DecidedRate the same over Decided (Dispatched minus
@@ -468,6 +496,12 @@ type FactoryFunnel struct {
 	LateCostMs  int64               `json:"lateCostMs"`
 	Stages      []FunnelStageCount  `json:"stages"`
 	Stops       []FunnelStopSummary `json:"stops"`
+
+	// WaitingForLane counts the flows in progress admission accepted while
+	// the intake holds them for another issue's lane (issue #1355):
+	// admitted, waiting for the lane. They are part of InProgress. It is
+	// omitted when zero, so documents without such flows are unchanged.
+	WaitingForLane int `json:"waitingForLane,omitempty"`
 }
 
 // FunnelStageCount is how many flows reached one stage.
@@ -574,6 +608,9 @@ func funnelOf(repository string, flows []FactoryFlow) FactoryFunnel {
 		switch f.Outcome {
 		case OutcomeInProgress:
 			out.InProgress++
+			if v.WaitingForLane {
+				out.WaitingForLane++
+			}
 			if i, ok := classIndex[v.Class]; ok && v.Held {
 				out.Held++
 				out.Stops[i].Held++

@@ -184,6 +184,9 @@ test('the delivery funnel headline, rows and repository choice', () => {
   const repo = Object.assign({}, total, { repository: 'example/app', dispatched: 1 });
   assert.strictEqual(factory.funnelHeadline(total, t),
     'Delivered (merged) or already satisfied: 50% (2 of 4 dispatched; 67% of the 3 decided). Stops before generation: 100% (1 of 1); late stops cost 0 ms.');
+  // Flows admitted and waiting for their repository's lane (issue #1355).
+  assert.strictEqual(factory.funnelHeadline(Object.assign({}, total, { waitingForLane: 2 }), t),
+    'Delivered (merged) or already satisfied: 50% (2 of 4 dispatched; 67% of the 3 decided). Stops before generation: 100% (1 of 1); late stops cost 0 ms. Admitted, waiting for the repository lane: 2.');
   assert.strictEqual(factory.funnelHeadline({ dispatched: 0 }, t), t('fx.dfn.none'));
   assert.strictEqual(factory.funnelHeadline(undefined, t), t('fx.dfn.none'));
   assert.deepStrictEqual(factory.funnelStops(total).map((s) => s.class), ['already-satisfied', 'admission-refused']);

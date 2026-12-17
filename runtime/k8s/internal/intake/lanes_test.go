@@ -245,7 +245,10 @@ func (f laneFixture) scan(t *testing.T) ScanResult {
 	return result
 }
 
-// recorded returns the base SHA of issue's newest intake revision, or "".
+// recorded returns the base SHA of issue's newest intake revision, or ""
+// when there is none or it is admission-only (issue #1355): planning never
+// dispatches an admission-only revision, so the issue is not recorded for
+// work.
 func (f laneFixture) recorded(t *testing.T, issue int) string {
 	t.Helper()
 	var raw []byte
@@ -260,7 +263,41 @@ func (f laneFixture) recorded(t *testing.T, issue int) string {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		t.Fatal(err)
 	}
+	if s.AdmissionOnly {
+		return ""
+	}
 	return s.BaseSHA
+}
+
+// admissionOnly returns issue's newest intake revision when it is
+// admission-only (issue #1355), and whether it is.
+func (f laneFixture) admissionOnly(t *testing.T, issue int) (Snapshot, bool) {
+	t.Helper()
+	var raw []byte
+	err := f.admin.Pool.QueryRow(`SELECT r.payload FROM intake_heads h JOIN intake_revisions r ON r.repository=h.repository AND r.issue_number=h.issue_number AND r.generation=h.generation WHERE h.repository=$1 AND h.issue_number=$2`, f.poller.Config.Repository, issue).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return Snapshot{}, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s Snapshot
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	return s, s.AdmissionOnly
+}
+
+// dispatchCounts counts the intake revisions and admission hand-offs that
+// planning may dispatch: every one but the admission-only ones.
+func (f laneFixture) dispatchCounts(t *testing.T) (int, int) {
+	t.Helper()
+	var records, events int
+	if err := f.admin.Pool.QueryRow(`SELECT (SELECT count(*) FROM intake_revisions WHERE convert_from(payload,'UTF8')::jsonb->>'admissionOnly' IS DISTINCT FROM 'true'),
+ (SELECT count(*) FROM authorized_outbox WHERE producer='intake' AND convert_from(payload,'UTF8')::jsonb->>'admissionOnly' IS DISTINCT FROM 'true')`).Scan(&records, &events); err != nil {
+		t.Fatal(err)
+	}
+	return records, events
 }
 
 // hold returns issue's active hold blocker, or 0.
@@ -287,8 +324,12 @@ func TestSecondIssueHeldUntilFirstLaneIsTerminalThenRecordedFromCurrentMain(t *t
 	if f.recorded(t, 64) != strings.Repeat("a", 40) || f.recorded(t, 65) != "" || f.hold(t, 65) != 64 {
 		t.Fatal("the second issue was recorded while the first lane was in admission")
 	}
-	if records, events := f.counts(t); records != 1 || events != 1 {
+	if records, events := f.dispatchCounts(t); records != 1 || events != 1 {
 		t.Fatal("a held issue emitted work", records, events)
+	}
+	// The held issue is recorded for admission only (issue #1355), once.
+	if _, queued := f.admissionOnly(t, 65); !queued || len(first.Queued) != 1 || first.Queued[0] != 65 {
+		t.Fatalf("the held issue was not recorded for admission %+v", first)
 	}
 	// Planned and generating: still held, and the hold is not new.
 	item := f.workItem(t, repo, 64, "running", 0)

@@ -68,6 +68,13 @@ func signedEffect(component *bootstrap.Component, config intake.Config) delivery
 		if admission.Decision != "accepted" {
 			return []byte(`{"recorded":true,"planCreated":false}`), nil
 		}
+		// An admission-only revision (issue #1355) was decided while the
+		// intake holds the issue for another issue's lane or for readiness:
+		// it is never dispatched. The intake records the accepted issue
+		// again, from the current base revision, once the gate opens.
+		if snapshot.AdmissionOnly {
+			return []byte(`{"recorded":true,"planCreated":false,"waitingForLane":true}`), nil
+		}
 		state := Blocked
 		var profile []byte
 		var installed execution.RuntimeConfig
