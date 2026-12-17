@@ -22,6 +22,11 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 	v := func(reason string) store.StopCandidate {
 		return store.StopCandidate{Stage: store.StopStageVerification, Attempt: 1, StopReason: "candidate-captured", VerificationReason: reason}
 	}
+	vs := func(reason, decision, review, evidence string) store.StopCandidate {
+		c := v(reason)
+		c.VerificationDecision, c.Review, c.Evidence = decision, review, evidence
+		return c
+	}
 	for name, c := range map[string]struct {
 		in   store.StopCandidate
 		want string
@@ -39,16 +44,30 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"captured is no stop":                {g(1, "candidate-captured", nil, ""), ""},
 		"withdrawn authority":                {g(1, "authority-revoked", nil, ""), ""},
 		"verification comparison":            {v("comparison-failed"), VerificationRefused},
-		"verification rejected":              {v("rejected"), VerificationStopped},
-		"verification uncertain":             {v("uncertain"), VerificationStopped},
-		"verification expired":               {v("expired"), VerificationStopped},
-		"verification revoked":               {v("revoked"), ""},
-		"review criterion conflict":          {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: store.ReviewCriterionConflict}, CriterionConflict},
-		"review request changes":             {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "request-changes"}, ""},
-		"review uncertain":                   {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ""},
-		"review without reason":              {store.StopCandidate{Stage: store.StopStageReview}, ""},
-		"conflict reason on verification":    {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: store.ReviewCriterionConflict}, ""},
-		"unknown stage":                      {store.StopCandidate{Stage: "publication", ReviewReason: store.ReviewCriterionConflict}, ""},
+		// Issue #1371: an unconfirmed already-satisfied decision, by its
+		// stop record's decision, review and evidence.
+		"already satisfied disagreed new tests (#103)": {vs("comparison-failed", "no-failing-test", "disagreed", "new-tests"), AlreadySatisfiedUnconfirmed},
+		"already satisfied disagreed modified files":   {vs("comparison-failed", "no-failing-test", "disagreed", "modified-files"), AlreadySatisfiedUnconfirmed},
+		"already satisfied uncertain review":           {vs("comparison-failed", "no-failing-test", "uncertain", "new-tests"), AlreadySatisfiedUnconfirmed},
+		"already satisfied not asked":                  {vs("comparison-failed", "no-failing-test", "not-asked", "modified-files"), AlreadySatisfiedUnconfirmed},
+		"plain no-failing-test":                        {vs("comparison-failed", "no-failing-test", "", ""), VerificationRefused},
+		"no-failing-test without evidence":             {vs("comparison-failed", "no-failing-test", "disagreed", ""), VerificationRefused},
+		"no-failing-test unknown evidence":             {vs("comparison-failed", "no-failing-test", "disagreed", "made-up"), VerificationRefused},
+		"no-failing-test unknown review":               {vs("comparison-failed", "no-failing-test", "maybe", "new-tests"), VerificationRefused},
+		"confirmed review":                             {vs("comparison-failed", "no-failing-test", "confirmed", "new-tests"), VerificationRefused},
+		"other decision with detail":                   {vs("comparison-failed", "no-test-change", "disagreed", "new-tests"), VerificationRefused},
+		"regression":                                   {vs("comparison-failed", "regression", "", ""), VerificationRefused},
+		"detail on an uncertain stop":                  {vs("uncertain", "no-failing-test", "disagreed", "new-tests"), VerificationStopped},
+		"verification rejected":                        {v("rejected"), VerificationStopped},
+		"verification uncertain":                       {v("uncertain"), VerificationStopped},
+		"verification expired":                         {v("expired"), VerificationStopped},
+		"verification revoked":                         {v("revoked"), ""},
+		"review criterion conflict":                    {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: store.ReviewCriterionConflict}, CriterionConflict},
+		"review request changes":                       {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "request-changes"}, ""},
+		"review uncertain":                             {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ""},
+		"review without reason":                        {store.StopCandidate{Stage: store.StopStageReview}, ""},
+		"conflict reason on verification":              {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: store.ReviewCriterionConflict}, ""},
+		"unknown stage":                                {store.StopCandidate{Stage: "publication", ReviewReason: store.ReviewCriterionConflict}, ""},
 	} {
 		if got := Classify(c.in); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
@@ -62,7 +81,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 // The comment is a fixed template: the marker, the stop in plain words, what
 // the author can do and how to retry, nothing else (#1327).
 func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
-	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict} {
+	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict, AlreadySatisfiedUnconfirmed} {
 		body, err := Body(stop)
 		if err != nil || !strings.HasPrefix(body, Marker+"\n") || len(body) > admissionfeedback.MaxBody {
 			t.Fatal(stop, err)
@@ -88,6 +107,20 @@ func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
 	if b, _ := Body(CriterionConflict); !strings.Contains(b, "at review.**") || !strings.Contains(b, "Stop: `criterion-conflict`.") ||
 		!strings.Contains(b, "Reconcile the acceptance criteria") || !strings.Contains(b, "No repair was attempted") {
 		t.Fatal("criterion-conflict wording", b)
+	}
+	// The already-satisfied-unconfirmed wording is fixed: the tests already
+	// pass on the current code, the independent check did not confirm it,
+	// and the author closes the issue or adds a criterion that fails today;
+	// it never asks to make the criteria observable (issue #1371).
+	if b, _ := Body(AlreadySatisfiedUnconfirmed); !strings.Contains(b, "at verification.**") || !strings.Contains(b, "Stop: `already-satisfied-unconfirmed`.") ||
+		!strings.Contains(b, "already pass on the current code") || !strings.Contains(b, "The independent check did not confirm it") ||
+		!strings.Contains(b, "close the issue") || !strings.Contains(b, "add an acceptance criterion that fails today") || strings.Contains(b, "observable") {
+		t.Fatal("already-satisfied-unconfirmed wording", b)
+	}
+	// Every other verification refusal keeps the generic wording.
+	if b, _ := Body(VerificationRefused); !strings.Contains(b, "Stop: `verification-refused`. Independent verification refused the proposed change: its tests did not demonstrate the acceptance criteria") ||
+		!strings.Contains(b, "Make each acceptance criterion observable by a test") {
+		t.Fatal("verification-refused wording", b)
 	}
 	for _, bad := range []string{"", "worker-exit-10", "request-changes", "generation-no-change ", "<script>"} {
 		if _, err := Body(bad); err == nil {
@@ -269,5 +302,41 @@ func TestSenderFenceReadFailureRetriesInsteadOfSuperseding(t *testing.T) {
 	writer = &fakeCommenter{id: 8}
 	if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err == nil || outcome != "" || writer.calls != 0 || len(journal.finished) != 0 {
 		t.Fatal("failed release", outcome, err, writer.calls, journal.finished)
+	}
+}
+
+// Issue #1371: the #103 shape (a no-failing-test refusal recorded with
+// review=disagreed evidence=new-tests) is recorded as
+// already-satisfied-unconfirmed and posted once with its fixed template; a
+// refusal without that detail keeps the generic verification-refused
+// comment.
+func TestSenderPostsTheAlreadySatisfiedTemplateOnce(t *testing.T) {
+	refused := func(issue int, decision, review, evidence string) store.StopCandidate {
+		return store.StopCandidate{Repository: "o/r", IssueNumber: issue, WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, IntakeGeneration: 2,
+			Stage: store.StopStageVerification, StopReason: "candidate-captured", VerificationReason: "comparison-failed",
+			VerificationDecision: decision, Review: review, Evidence: evidence, StoppedAt: time.Unix(1_800_000_000, 0)}
+	}
+	for name, c := range map[string]struct {
+		in         store.StopCandidate
+		stop, want string
+	}{
+		"#103":            {refused(103, "no-failing-test", "disagreed", "new-tests"), AlreadySatisfiedUnconfirmed, "already pass on the current code"},
+		"modified files":  {refused(104, "no-failing-test", "uncertain", "modified-files"), AlreadySatisfiedUnconfirmed, "already pass on the current code"},
+		"generic refusal": {refused(105, "regression", "", ""), VerificationRefused, "Make each acceptance criterion observable"},
+		"no stop record":  {refused(106, "", "", ""), VerificationRefused, "Make each acceptance criterion observable"},
+	} {
+		journal := &fakeJournal{candidates: []store.StopCandidate{c.in}, live: true}
+		writer := &fakeCommenter{id: 7}
+		sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+		outcome, err := sender.Step(context.Background())
+		if err != nil || outcome != "sent" || writer.calls != 1 || len(journal.recorded) != 1 || journal.recorded[0].Stop != c.stop ||
+			journal.recorded[0].Stage != store.StopStageVerification || writer.number != c.in.IssueNumber || !strings.Contains(writer.body, c.want) {
+			t.Fatal(name, outcome, err, writer.calls, journal.recorded, writer.body)
+		}
+		// Posted once for the attempt: the next step finds nothing to send.
+		journal.candidates = nil
+		if outcome, err := sender.Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
+			t.Fatal(name, "second post", outcome, err, writer.calls)
+		}
 	}
 }

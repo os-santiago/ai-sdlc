@@ -371,7 +371,8 @@ The comment names the stop with a fixed name, says in plain words what
 happened and what the author can do, and how to retry. It is built only from
 fixed templates (`runtime/k8s/internal/stopfeedback`) selected by the stop
 name: it **never contains issue text, model or generator output, SCC output
-or test reports**. Example:
+or test reports**. The stop name itself is chosen by fixed rules from
+enumerated journal values, never by a model. Example:
 
 ```markdown
 <!-- ai-sdlc:stop-feedback v1 -->
@@ -393,9 +394,57 @@ The stops, all derived from enumerated journal values only:
 | `generation-no-change` | generation | An initial generation (attempt 1) ended with SCC's no-change exit 10 ([no-change exit 10](executor-failure-diagnostics.md#no-change-exit-10)) | Make the acceptance criteria concrete and observable, or close the issue if the change exists |
 | `repair-no-change` | generation | A verification repair exited 10, or a verification or review repair's net tree was unchanged ([a repair without a change](verification-repair.md#a-repair-without-a-change)); the comment says the change was sent back for repair, without naming the stage that sent it | Make the criteria demonstrable by a test that fails before and passes after the change, and unambiguous |
 | `generation-stopped` | generation | Any other generation stop without a candidate (budget, crash, capture refusal, expiry, a review repair that exited 10) | Split a large request, or retry; ask the operator if it repeats |
-| `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow | Make each criterion observable by a test |
+| `verification-refused` | verification | Verification refused the candidate on its comparison (`comparison-failed`) and no repair can follow, for any refusal other than the next row's | Make each criterion observable by a test |
+| `already-satisfied-unconfirmed` | verification | A `verification-refused` stop whose refusal is the `no-failing-test` of an [unconfirmed already-satisfied decision](#already-satisfied-but-unconfirmed): tests the candidate wrote or changed for the criteria already passed on the current code (`evidence=new-tests` or `evidence=modified-files`), and the independent check did not confirm it (`review=disagreed`, `uncertain` or `not-asked`) | Close the issue if the behavior already works; otherwise add a criterion that fails today (an input and the expected result that the current code gets wrong) |
 | `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
 | `criterion-conflict` | review | The independent review found that two acceptance criteria contradict each other, or that one cannot be met under the project's verification (for example it names a test level verification never runs, or one that cannot observe the behavior), and stopped without a repair ([criterion conflicts](independent-review-controller.md#criterion-conflicts)) | Reconcile the criteria: remove or reword the conflicting ones so that each can be shown by a test verification runs; ask for a behavior and its result rather than a test level |
+
+### Already satisfied, but unconfirmed
+
+Since issue #1337, a candidate whose only change is tests that already pass
+on the base code (the repository-tests `already-satisfied` decision) is
+recorded as resolved only when the independent reviewer confirms that the
+tests show the acceptance criteria hold. Otherwise the verifier refuses it as
+`no-failing-test`, and its stop log names the reviewer's outcome and the
+evidence kind, for example
+`refused-no-failing-test review=disagreed evidence=new-tests`. Before issue
+#1371 the author then received the generic `verification-refused` comment,
+which asks to make each criterion observable. That advice is misleading here:
+the criteria were observable, and the tests that show them already pass on
+the current code. The likely truth is that the work is already done.
+
+The verifier therefore keeps the same two enumerated values in the
+refusal's stop record (`verification_stops.review` and `evidence`,
+migration 0079): `review` is `confirmed`, `disagreed`, `uncertain` or
+`not-asked`, and `evidence` is `new-tests` or `modified-files`. They are
+recorded only with a `no-failing-test` or `already-satisfied` decision, never
+with reviewer text, and are empty for every other stop. The release manager
+names the stop `already-satisfied-unconfirmed`, with the stage
+`verification`, when a refused verification's stop record has the decision
+`no-failing-test`, one of the two evidence kinds and a review outcome other
+than `confirmed`. Every other refusal, including a `no-failing-test` without
+that detail (a plain missing failing test, or a stop record written before
+migration 0079), keeps the `verification-refused` comment. The comment is
+still one fixed template, posted once for the attempt:
+
+```markdown
+<!-- ai-sdlc:stop-feedback v1 -->
+**ai-sdlc stopped work on this issue at verification.**
+
+Stop: `already-satisfied-unconfirmed`. Tests written for these acceptance criteria already pass on the current code, so the requirement may already be met. The independent check did not confirm it, so the issue was not treated as done, and no repair is left.
+
+What you can do: If the behavior already works, close the issue. If something is still missing, add an acceptance criterion that fails today: an input and the expected result that the current code gets wrong.
+
+To try again, edit the issue if needed, then remove the trigger label, wait about 30 seconds and add it again (a maintainer the installation authorizes must apply it). The stops are described in https://github.com/os-santiago/ai-sdlc/blob/main/docs/operations/admission-feedback.md#stop-feedback.
+
+<sub>Posted once for this attempt by ai-sdlc stop feedback. It contains no generated content.</sub>
+```
+
+A `modified-files` refusal is repairable: with verification repair enabled,
+the repair is asked once for a test that fails on the base code, and only
+the repair's own stop is commented (with this template if it ends the same
+way). A `new-tests` refusal has no repair, so it is commented once it
+settles.
 
 The comment never includes the operator-only
 [no-change diagnostic](executor-failure-diagnostics.md#no-change-diagnostic)
@@ -445,7 +494,8 @@ while its other work items continue.
 
 **At most once.** The release manager records a row in the `stop_feedback`
 journal (migration 0075; migration 0077 admits the `review` stage and its
-`criterion-conflict` stop, and only together) and sends it through the same states as admission
+`criterion-conflict` stop, and only together; migration 0079 admits the
+`already-satisfied-unconfirmed` stop, at the `verification` stage only) and sends it through the same states as admission
 feedback: `pending`, `intent` before the forge call, then `sent`,
 `uncertain` (final, never retried) or `superseded`. There is at most one row
 per issue and work item, so repeated scans never add a second comment for the
@@ -469,11 +519,23 @@ generation, stage, stop and stop time (`pending` only, by row security) and
 `SELECT` of `request_id` and `exit_code` on `execution_failures` (admitted by
 migration 0075's read-only policy) to name a no-change generation, and
 `SELECT` of `created_at` on `work_items` to tell a lane planned after the
-stop. Every other stage table it reads is already granted for publication. It cannot
+stop, and `SELECT` of `verification_id`, `decision`, `review` and
+`evidence` on `verification_stops` (admitted by migration 0079's read-only
+policy) to tell an unconfirmed already-satisfied refusal. Every other stage
+table it reads is already granted for publication. It cannot
 change a recorded row's issue, work item, attempt or stop. Disabling the
 option revokes the grants. A configuration upgrade refuses a journal with a
 send in `intent` that started within the last 10 minutes
 (`store.StopFeedbackMigrations`), as for admission feedback.
+
+**Upgrade.** Migration 0079 adds the two stop record columns (empty for
+every existing record), the release manager's read policy on stop records
+and the new stop; it adds no table or role, and a configuration upgrade
+admits a source without it (`store.StopFeedbackDetailMigrations`). The
+verifier's role provisioning extends its insert grant to the two columns. A
+verifier whose grant predates them records the stop and its decision without
+the detail, so the author gets the generic `verification-refused` comment, as
+before.
 
 The comment is posted by the same writer, with the same publication
 credential and the same single effect (create one comment), as admission
