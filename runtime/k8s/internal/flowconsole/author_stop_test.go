@@ -41,9 +41,9 @@ func authorStopJournal(resumed bool) store.FlowJournal {
 
 // An admission decision awaiting the author ends the flow as an early,
 // unresolved admission-refused stop with the decision as its cause: decided,
-// in earlyStops, in both rates' denominators, a refusal of the admission
-// station and no andon incident. needs-human stays a blocked flow in
-// progress.
+// in earlyStops, in both rates' denominators and a refusal of the admission
+// station, still listed as an andon incident. needs-human stays a blocked
+// flow in progress.
 func TestAdmissionAwaitingAuthorIsAnEarlyStop(t *testing.T) {
 	j := authorStopJournal(false)
 	doc := Factory(Derive(j, DeriveOptions{}), Status{}, j.ObservedAt)
@@ -89,7 +89,9 @@ func TestAdmissionAwaitingAuthorIsAnEarlyStop(t *testing.T) {
 			t.Fatalf("station %+v", s)
 		}
 	}
-	if doc.Incidents.Total != 1 || doc.Incidents.Items[0].Issue != 95 {
+	// The console cannot see whether admission feedback reached the author,
+	// so every block stays an incident for the operator.
+	if doc.Incidents.Total != 3 || doc.Incidents.Open != 3 {
 		t.Fatalf("incidents %+v", doc.Incidents)
 	}
 	// /api/funnel reads the same.
@@ -111,6 +113,30 @@ func TestAdmissionAwaitingAuthorResumesInANewCycle(t *testing.T) {
 	total := doc.Funnel.Total
 	if total.Stopped != 1 || total.EarlyStops != 1 || total.InProgress != 2 || total.Decided != 1 {
 		t.Fatalf("funnel %+v", total)
+	}
+}
+
+// A newer revision's needs-human decision replaces the author stop it
+// answers: the flow is in progress, blocked on that decision, and the stop
+// no longer counts.
+func TestAdmissionAwaitingAuthorReplacedByALaterBlock(t *testing.T) {
+	b := newFB(t, 98).add(0, 0, "intake", "observed", flowevent.KindCompleted, "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-clarification", "decision", "needs-clarification").
+		add(time.Hour, 0, "intake", "observed", flowevent.KindCompleted, "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "needs-human", "decision", "needs-human")
+	doc := Factory(b.events, Status{}, b.at.Add(time.Minute))
+	f := doc.Flows[0]
+	if f.Outcome != OutcomeInProgress || f.State != "blocked" || f.Station != "admission" || f.Cause != "" || f.Funnel.Class != "" {
+		t.Fatalf("%+v", f)
+	}
+	if total := doc.Funnel.Total; total.EarlyStops != 0 || total.Stopped != 0 || total.InProgress != 1 {
+		t.Fatalf("funnel %+v", total)
+	}
+	// A further edit awaiting the author again stops it again.
+	b.add(time.Hour, 0, "intake", "observed", flowevent.KindCompleted, "").
+		add(time.Second, 0, "admission", "decision", flowevent.KindBlocked, "requires-decomposition", "decision", "requires-decomposition")
+	if f := classifyOne(t, b); f.Outcome != OutcomeFailed || f.Cause != "requires-decomposition" {
+		t.Fatalf("%+v", f)
 	}
 }
 

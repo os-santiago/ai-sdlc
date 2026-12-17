@@ -294,7 +294,9 @@ tooltips and the *Definitions* panel).
     It ends the flow only when no work of the flow is running (otherwise
     it blocks the flow, as before) and the flow was not delivered (a merged
     issue's later revision changes nothing). A new revision that admission
-    accepts resumes the flow, like any accepted admission;
+    accepts resumes the flow, like any accepted admission; a newer
+    revision's other blocked decision (`needs-human`) replaces the author
+    stop, and the flow is blocked in progress on it;
   - **in progress**: anything else, with its current station and state
     (`queued`, `working` or `blocked`, the latter for a lapsed lease, a
     passed deadline, a person the installation names needed at admission
@@ -514,8 +516,9 @@ tooltips and the *Definitions* panel).
   outer-loop event, no change ended, nothing failed, no failure restored
   yet, or no verified change whose merge is in the window).
 - **Incidents (andon).** Events of an abnormal situation: quarantines,
-  blocks (lapsed lease, passed deadline, a person needed; not an admission
-  awaiting the author, a refusal the author was told about), `stopped-safely`
+  blocks (lapsed lease, passed deadline, a person needed, an admission
+  awaiting the author: the console cannot see whether admission feedback
+  reached the author, so the operator keeps the alert), `stopped-safely`
   stops whose diagnostic is uncertain, the execution capture stops that point
   at a fault (`capture-internal`, `capture-store`, `capture-prepared-input`,
   `capture-proof-phase`, `capture-bundle`; see

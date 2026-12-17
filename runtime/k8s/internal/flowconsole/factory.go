@@ -487,9 +487,11 @@ func andon(e flowevent.Event) bool {
 	}
 	switch e.Kind {
 	case flowevent.KindQuarantined, flowevent.KindBlocked:
-		// A decision awaiting the author is a refusal the author was told
-		// about (admission feedback), not an incident (issue #1356).
-		return !awaitingAuthor(e)
+		// A decision awaiting the author stays an incident too (issue
+		// #1356): the console cannot see whether admission feedback reached
+		// the author (it may be off, or its send uncertain), so the operator
+		// keeps the alert until work moves again.
+		return true
 	case flowevent.KindStoppedSafely:
 		return strings.Contains(d, "uncertain") || (e.Stage == "execution" && andonCaptureStops[d])
 	case flowevent.KindWaiting:
@@ -732,6 +734,12 @@ func classify(lane string, events []flowevent.Event) FactoryFlow {
 				quarantine = e
 			}
 		case e.Kind == flowevent.KindBlocked:
+			if stop != nil && awaitingAuthor(*stop) && e.Stage == "admission" && e.Step == "decision" {
+				// A newer revision's decision replaces the author stop it
+				// answers (for example needs-human after an edit): the flow
+				// now waits on that decision (issue #1356).
+				stop, trigger = nil, nil
+			}
 			laneBlock = e
 		}
 		// Where the work item is now.
