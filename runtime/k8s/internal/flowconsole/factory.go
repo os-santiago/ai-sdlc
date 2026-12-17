@@ -405,14 +405,14 @@ func stopKind(kind string) bool {
 // awaitingAuthor reports an admission decision that waits for the issue's
 // author to edit it (FunnelAuthorDecisions, issue #1356): recorded blocked,
 // it ends a flow as a refusal (see classify), not as a block.
+func awaitingAuthor(e flowevent.Event) bool {
+	return e.Stage == "admission" && e.Step == "decision" && e.Kind == flowevent.KindBlocked && contains(FunnelAuthorDecisions, e.Diagnostic)
+}
+
 // workStop reports a stop of the flow's work (generation and later), not of
 // intake, admission or planning.
 func workStop(e *flowevent.Event) bool {
 	return e != nil && e.Stage != "intake" && e.Stage != "admission" && e.Stage != "planning"
-}
-
-func awaitingAuthor(e flowevent.Event) bool {
-	return e.Stage == "admission" && e.Step == "decision" && e.Kind == flowevent.KindBlocked && contains(FunnelAuthorDecisions, e.Diagnostic)
 }
 
 // start reports an event that starts or resumes work of a flow: a queued,
