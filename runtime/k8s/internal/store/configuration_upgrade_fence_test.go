@@ -337,9 +337,9 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if !slices.Equal(StopFeedbackDetailMigrations, []string{catalog[len(catalog)-2].Filename}) || catalog[len(catalog)-2].Filename != "0079_verification_stop_review.sql" {
 		t.Fatal("stop feedback detail migration misclassified")
 	}
-	// 0080 admits the required-check-infra-retry and required-check-infra
-	// merge reasons and narrows the merge request uniqueness index (issue
-	// #1358): a relaxation, as 0054 and 0040 were.
+	// 0080 admits the required-check-infra-retry merge reason and narrows
+	// the merge request uniqueness index (issue #1358): a relaxation, as
+	// 0054 and 0040 were.
 	if !slices.Contains(RelaxationMigrations, "0080_required_check_infra_retry.sql") || catalog[len(catalog)-1].Filename != "0080_required_check_infra_retry.sql" {
 		t.Fatal("required check infrastructure relaxation misclassified")
 	}

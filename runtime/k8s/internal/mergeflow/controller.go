@@ -661,8 +661,14 @@ func (r Runtime) infraRetry(ctx context.Context, j *store.MergeJournal, publicat
 		// Recorded, but GitHub reports no newer attempt of the recorded
 		// runs: the re-run was not sent (a restart between the record and
 		// the call) or was refused transiently. Sending it now is the
-		// head's one re-run, not a second.
-		return r.rerun(ctx, pr, cls, observed, refuse)
+		// head's one re-run, not a second, and only of the recorded runs,
+		// never of a workflow run that failed since. If an earlier call was
+		// accepted but its response lost, its re-run is queued or in
+		// progress: GitHub refuses to re-run such a run (a transient
+		// refusal here), and its newer attempt shows on a later poll.
+		resend := cls
+		resend.Runs = retry.Runs
+		return r.rerun(ctx, pr, resend, observed, refuse)
 	case registering:
 		// The re-run has started or is about to show.
 		r.infraOutcome(pr, "rerun-pending", cls.Signature, "")

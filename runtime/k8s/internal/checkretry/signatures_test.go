@@ -24,12 +24,18 @@ func TestDefaultTableIsVersionedData(t *testing.T) {
 func TestScanFixtureLogs(t *testing.T) {
 	table := DefaultTable()
 	for file, want := range map[string]string{
-		"ryuk-429.log":          "registry-rate-limit",
-		"docker-pull-429.log":   "registry-rate-limit",
-		"auth-resolve.log":      "registry-auth-resolve",
-		"runner-lost.log":       "runner-lost",
-		"artifact-transfer.log": "artifact-transfer",
-		"gradle-503.log":        "artifact-transfer",
+		"ryuk-429.log": "registry-rate-limit",
+		// The motivating case, quarkus-super-heroes#98: the real job
+		// log's failed step (Testcontainers' Ryuk pull refused with 429 by
+		// auth.docker.io), with the Surefire stack traces of more failing
+		// @QuarkusTest classes, 3439 lines between the last 429 and the
+		// step's ##[error].
+		"quarkus-98-ryuk-429-long.log": "registry-rate-limit",
+		"docker-pull-429.log":          "registry-rate-limit",
+		"auth-resolve.log":             "registry-auth-resolve",
+		"runner-lost.log":              "runner-lost",
+		"artifact-transfer.log":        "artifact-transfer",
+		"gradle-503.log":               "artifact-transfer",
 		// Candidate defects: a failed assertion mentioning 429, a missing
 		// artifact, a compile error.
 		"test-failure.log":     "",
@@ -47,12 +53,17 @@ func TestScanFixtureLogs(t *testing.T) {
 		// The re-audit's examples: a pom repository and a compose registry
 		// on localhost, a test printing the daemon's toomanyrequests and
 		// the runner's shutdown message before it fails, and Testcontainers
-		// recovering from a Docker Hub rate limit long before a real test
-		// failure.
+		// recovering from a Docker Hub rate limit in an earlier step (the
+		// same-step case is below).
 		"pom-localhost.log":              "",
 		"compose-localhost-registry.log": "",
 		"printed-infra-messages.log":     "",
-		"testcontainers-recovered.log":   "",
+		"recovered-earlier-step.log":     "",
+		// A pull that recovered in the same step as a later real test
+		// failure still matches (one re-run, then the re-run's own
+		// failure is refused as required-check-failed): the section is
+		// not cut by lines, so the motivating long Quarkus log matches.
+		"testcontainers-recovered.log": "registry-rate-limit",
 	} {
 		f, err := os.Open("testdata/" + file)
 		if err != nil {
@@ -132,9 +143,8 @@ func TestScanBounds(t *testing.T) {
 	}
 }
 
-// Only the failed step's section counts: an earlier step's lines, lines
-// more than MaxTailLines before the failure, and lines after it are never
-// matched.
+// Only the failed step's section counts: an earlier step's lines and lines
+// after the failure are never matched.
 func TestScanFailedStepSection(t *testing.T) {
 	table := DefaultTable()
 	const fail = "##[error]Process completed with exit code 1.\n"
@@ -143,13 +153,11 @@ func TestScanFailedStepSection(t *testing.T) {
 	if got, _ := table.Scan(strings.NewReader(earlier), MaxLogBytes); got != "" {
 		t.Fatal("matched an earlier step")
 	}
-	near := "##[group]Run ./mvnw verify\n" + hit + strings.Repeat("[INFO] ok\n", MaxTailLines-1) + fail
-	if got, _ := table.Scan(strings.NewReader(near), MaxLogBytes); got != "registry-rate-limit" {
-		t.Fatal("missed within the tail")
-	}
-	far := "##[group]Run ./mvnw verify\n" + hit + strings.Repeat("[INFO] ok\n", MaxTailLines) + fail
-	if got, _ := table.Scan(strings.NewReader(far), MaxLogBytes); got != "" {
-		t.Fatal("matched before the tail")
+	// The whole section counts, however long: thousands of stack trace
+	// lines may follow the pull that failed.
+	far := "##[group]Run ./mvnw verify\n" + hit + strings.Repeat("\tat io.quarkus.test.junit.QuarkusTestExtension.throwBootFailureException(QuarkusTestExtension.java:670)\n", 20000) + fail
+	if got, _ := table.Scan(strings.NewReader(far), MaxLogBytes); got != "registry-rate-limit" {
+		t.Fatal("missed early in a long section")
 	}
 	after := "##[group]Run ./mvnw verify\n" + fail + "##[group]Run post\n" + hit
 	if got, _ := table.Scan(strings.NewReader(after), MaxLogBytes); got != "" {

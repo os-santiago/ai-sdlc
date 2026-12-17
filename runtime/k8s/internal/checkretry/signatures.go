@@ -24,19 +24,14 @@ import (
 const TableVersion = "ai-sdlc.check-infra-signatures/v1"
 
 // Bounds of one classification. MaxLogBytes is how much of one job log is
-// read (the head of the log: an image pull or an artifact download fails
-// before the tests run); MaxLineBytes is the longest line matched (a longer
-// line is matched on its first MaxLineBytes).
-//
-// MaxTailLines is how many lines before the step's failure marker are
-// matched: an infrastructure failure ends its step soon after it shows,
-// while a pull that recovered early in a long step (Testcontainers retrying
-// a rate-limited pull, then the whole test suite running) is followed by
-// the step's own output.
+// read, and so bounds the failed step's section that is matched: a failed
+// Quarkus step prints thousands of lines of Surefire stack traces after the
+// pull that failed, so the section is bounded by bytes, not by lines.
+// MaxLineBytes is the longest line matched (a longer line is matched on its
+// first MaxLineBytes).
 const (
 	MaxLogBytes  = 8 << 20
 	MaxLineBytes = 4096
-	MaxTailLines = 400
 	maxTable     = 64 << 10
 	maxEntries   = 32
 	maxPatterns  = 8
@@ -196,19 +191,23 @@ var (
 )
 
 // Scan reads at most limit bytes of a job log and matches the failed step's
-// own section: the lines of the step (since its last "##[group]Run " line)
-// up to and including the first "##[error]" annotation, the failure, of
-// which only the last MaxTailLines before the marker. Lines of earlier
-// steps, and of a pull that recovered long before the failure, are never
-// matched, and neither is a log without an error annotation. A line longer
-// than MaxLineBytes is matched on its first MaxLineBytes. It returns the ID
-// of the first signature (table order) a line of the section matches, or
-// "" for none. Only the error of the reader is returned; the log is never
-// kept or returned.
+// own section: every line of the step (since its last "##[group]Run " line)
+// up to and including the first "##[error]" annotation, the failure. Lines
+// of earlier steps and lines after the failure are never matched, and
+// neither is a log without an error annotation. Within the section a pull
+// that recovered before a real failure of the same step still matches: the
+// match buys only the head's one re-run, and the re-run's own failure is
+// refused like any other. A line longer than MaxLineBytes is matched on its
+// first MaxLineBytes. It returns the ID of the first signature (table order)
+// a line of the section matches, or "" for none. Lines are matched as they
+// are read and only the matched signatures are kept; the log is never kept
+// or returned, and only the error of the reader is returned.
 func (t Table) Scan(r io.Reader, limit int64) (string, error) {
 	reader := bufio.NewReaderSize(io.LimitReader(r, limit), MaxLineBytes)
 	line := make([]byte, 0, MaxLineBytes)
-	section := []string{}
+	// matched[i] is set when a line of the current section matched
+	// signature i; killedStep is decided once the whole log is read.
+	matched := make([]bool, len(t.Signatures))
 	failed, killed := false, true
 	for {
 		chunk, prefix, e := reader.ReadLine()
@@ -224,23 +223,12 @@ func (t Table) Scan(r io.Reader, limit int64) (string, error) {
 		}
 		if len(line) > 0 {
 			text := string(line)
-			switch {
-			case failed:
-				// After the failure only whether a process exit was
-				// reported is read.
-			case stepStart.MatchString(text):
-				section = append(section[:0], text)
-			case errorMarker.MatchString(text):
-				failed = true
-				if len(section) > MaxTailLines {
-					section = section[len(section)-MaxTailLines:]
+			if !failed {
+				if stepStart.MatchString(text) {
+					clear(matched)
 				}
-				section = append(section, text)
-			default:
-				section = append(section, text)
-				if len(section) > 2*MaxTailLines {
-					section = append(section[:0], section[len(section)-MaxTailLines:]...)
-				}
+				t.matchInto(matched, text)
+				failed = errorMarker.MatchString(text)
 			}
 			if processExit.MatchString(text) {
 				killed = false
@@ -257,10 +245,25 @@ func (t Table) Scan(r io.Reader, limit int64) (string, error) {
 	if !failed {
 		return "", nil
 	}
-	for _, text := range section {
-		if id := t.MatchLine(text, killed); id != "" {
-			return id, nil
+	for i, s := range t.Signatures {
+		if matched[i] && (!s.KilledStep || killed) {
+			return s.ID, nil
 		}
 	}
 	return "", nil
+}
+
+// matchInto marks every signature the line matches, killedStep included.
+func (t Table) matchInto(matched []bool, line string) {
+	for i, s := range t.Signatures {
+		if matched[i] {
+			continue
+		}
+		for _, a := range s.alternatives {
+			if matchAll(a.all, line) && !matchAny(a.none, line) {
+				matched[i] = true
+				break
+			}
+		}
+	}
 }

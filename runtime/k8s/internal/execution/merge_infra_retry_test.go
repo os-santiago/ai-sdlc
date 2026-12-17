@@ -18,11 +18,13 @@ import (
 // checkretry.Client does with the forge's log, and counts re-runs.
 type fixtureInfraRetry struct {
 	t           *testing.T
-	log         string    // checkretry fixture log of the failed run
-	completedAt time.Time // the failed run's completion
-	attempt     int64     // run attempt of the failed job (0: the first)
-	current     int64     // GitHub's current attempt of the run (0: attempt)
-	runsPending bool      // a job of the workflow run is still in progress
+	log         string                   // checkretry fixture log of the failed run
+	completedAt time.Time                // the failed run's completion
+	attempt     int64                    // run attempt of the failed job (0: the first)
+	current     int64                    // GitHub's current attempt of the run (0: attempt)
+	extraRun    bool                     // another workflow run (902) failed too
+	sent        [][]mergegate.RunAttempt // the runs of each Rerun call
+	runsPending bool                     // a job of the workflow run is still in progress
 	classifyErr error
 	rerunErr    error
 	reruns      int
@@ -52,6 +54,10 @@ func (f *fixtureInfraRetry) Classify(_ context.Context, _ mergegate.Expected) (c
 	} else {
 		out.Runs = []mergegate.RunAttempt{{RunID: 901, Attempt: max(f.attempt, 1)}}
 		out.Current = []mergegate.RunAttempt{{RunID: 901, Attempt: max(f.current, f.attempt, 1)}}
+		if f.extraRun {
+			out.Runs = append(out.Runs, mergegate.RunAttempt{RunID: 902, Attempt: 1})
+			out.Current = append(out.Current, mergegate.RunAttempt{RunID: 902, Attempt: 1})
+		}
 		out.RunsCompleted = !f.runsPending
 	}
 	return out, nil
@@ -62,6 +68,7 @@ func (f *fixtureInfraRetry) Rerun(_ context.Context, c checkretry.Classification
 		f.t.Fatal("re-run of a failure without a signature")
 	}
 	f.reruns++
+	f.sent = append(f.sent, c.Runs)
 	if f.rerunErr == nil {
 		// GitHub starts the next attempt of the run.
 		f.current = max(f.current, f.attempt, 1) + 1
@@ -466,5 +473,24 @@ func TestMergeInfraRetryWaitsOutTransientErrors(t *testing.T) {
 	h.r.Now = func() time.Time { return time.Now().Add(mergeflow.InfraRetryRegisterWindow + time.Minute) }
 	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateRequiredCheckFailed {
 		t.Fatal("transient error after the window", state, e)
+	}
+}
+
+// A resend after the record re-runs only the recorded runs: a workflow run
+// that failed since the record is never re-run.
+func TestMergeInfraRetryResendsOnlyTheRecordedRuns(t *testing.T) {
+	h, infra, _ := infraHarness(t, "ryuk-429.log")
+	ctx := context.Background()
+	failedGate(h)
+	infra.rerunErr = checkretry.ErrRefused
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetryWaiting || infra.reruns != 1 {
+		t.Fatal("first call", state, e)
+	}
+	infra.rerunErr, infra.extraRun = nil, true
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateInfraRetry || infra.reruns != 2 {
+		t.Fatal("resend", state, e, infra.reruns)
+	}
+	if got := infra.sent[1]; len(got) != 1 || got[0] != (mergegate.RunAttempt{RunID: 901, Attempt: 1}) {
+		t.Fatal("resent runs", got)
 	}
 }

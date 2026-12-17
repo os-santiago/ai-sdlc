@@ -199,12 +199,15 @@ once (issue #1358). The step is deterministic, with no model involved:
   documented GitHub Actions log host, without the API credential. A completed
   job and its log never change, so each is read once and cached by job ID;
   while the controller waits, a poll reads only the workflow runs. Only the
-  failed step's own section is matched: the lines of the step (since its
-  `##[group]Run ` line) up to its first `##[error]` annotation, and of those
-  only the last 400 (`checkretry.MaxTailLines`). An earlier step's lines, or
-  a pull that recovered long before a real test failure (Testcontainers
-  retrying a rate-limited pull, then the whole suite running), never count;
-  neither does a log without an error annotation. The section is matched
+  failed step's own section is matched: every line of the step (since its
+  `##[group]Run ` line) up to its first `##[error]` annotation, bounded only
+  by the 8 MiB read, since a failed Quarkus step prints thousands of lines of
+  Surefire stack traces after the pull that failed. An earlier step's lines
+  (such as a pull step that retried and recovered) and lines after the
+  failure never count; neither does a log without an error annotation. A
+  pull that recovered within the same step as a later real test failure
+  still matches: it costs one re-run, whose own failure is refused as
+  `required-check-failed`. The section is matched
   against a versioned signature table,
   [`internal/checkretry/signatures.json`](../../runtime/k8s/internal/checkretry/signatures.json)
   (`ai-sdlc.check-infra-signatures/v1`). The job log also holds the
@@ -274,11 +277,14 @@ once (issue #1358). The step is deterministic, with no model involved:
   If the call fails transiently (a 429, a 5xx, a 409 or another refusal
   without a permission cause, or a restart between the record and the call),
   the poll waits, and a later poll within 10 minutes of the record
-  (`mergeflow.InfraRetryRegisterWindow`) sends it again, but only while
-  GitHub's current attempt of every recorded run is still the recorded one:
-  no re-run exists yet, so it is the head's one re-run, not a second. Once a
-  newer attempt shows it is never sent again (GitHub also refuses a re-run
-  of a run whose re-run is queued or in progress). A missing Actions write
+  (`mergeflow.InfraRetryRegisterWindow`) sends it again, for the recorded
+  workflow runs only, and only while GitHub's current attempt of every
+  recorded run is still the recorded one: no re-run exists yet, so it is the
+  head's one re-run, not a second. Once a newer attempt shows it is never
+  sent again. If an earlier call was accepted but its response was lost, the
+  resend relies on GitHub refusing a re-run of a run whose re-run is queued
+  or in progress (a transient refusal, so the poll waits for the newer
+  attempt to show). A missing Actions write
   permission keeps today's refusal at once.
 - **The re-run's failure.** The re-run's own failure is told from the run
   that was re-run by GitHub's run attempt, not by a clock: a failed job on a
