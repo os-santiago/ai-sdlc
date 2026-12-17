@@ -41,6 +41,42 @@ func TestRunDiagnosticsKeepOnlyFailedRunsSanitizedAgain(t *testing.T) {
 	}
 }
 
+// The cross run never carries an excerpt (its result line stays free of
+// candidate-written text): its failed test digests are logged instead, so
+// an operator can confirm which tests failed on the base code with the
+// candidate's test files — the evidence a "no-failing-test" refusal
+// discarded as baseline or cross noise (issues #1317, #1321).
+func TestTheCrossRunsFailedTestDigestsAreLogged(t *testing.T) {
+	v := project.Verification{}
+	failed, other := strings.Repeat("f", 64), strings.Repeat("a", 64)
+	results := map[string][]repositorytests.Run{
+		repositorytests.RunBaseline: {{ExitCode: 0, Tests: map[string]string{other: repositorytests.Pass}}},
+		repositorytests.RunCross: {{ExitCode: 1,
+			Tests:      map[string]string{other: repositorytests.Pass, failed: repositorytests.Fail},
+			Diagnostic: "candidate-written cross output"}},
+		repositorytests.RunCandidate: {{ExitCode: 1, Diagnostic: "[ERROR] boom"}},
+	}
+	got := runDiagnostics(v, results)
+	want := []RunDiagnostic{
+		{Run: "cross", Repetition: 1, ExitCode: 1, Failed: []string{failed}},
+		{Run: "candidate", Repetition: 1, ExitCode: 1, Text: "[ERROR] boom"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %+v", got)
+	}
+	lines := OperatorDiagnostics(decisionRefusal("no-failing-test", v, results))
+	if len(lines) != 2 || lines[0] != `run=cross repetition=1 exitCode=1 failed="`+failed+`"` ||
+		lines[1] != `run=candidate repetition=1 exitCode=1 output="[ERROR] boom"` {
+		t.Fatalf("lines = %q", lines)
+	}
+	// A cross run without failed tests — whatever an excerpt it carries —
+	// adds no line.
+	results[repositorytests.RunCross] = []repositorytests.Run{{ExitCode: 1, Diagnostic: "candidate-written cross output"}}
+	if got := runDiagnostics(v, results); len(got) != 1 || got[0].Run != "candidate" {
+		t.Fatalf("a cross run without failed tests: %+v", got)
+	}
+}
+
 // The excerpt goes to the operator log line only: quoted on one line, never
 // in the refusal's error text or its bounded stage, which reach the database
 // and metrics.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -279,22 +280,29 @@ func StopDetail(err error) string {
 	return detail
 }
 
-// RunDiagnostic is one failed repository-tests run's output excerpt, for
-// operators only: untrusted repository text, sanitized by the runner and
-// again by runDiagnostics.
+// RunDiagnostic is one failed repository-tests run's operator-only detail:
+// Text is its output excerpt, untrusted repository text sanitized by the
+// runner and again by runDiagnostics. Failed is set instead for the cross
+// run, which never carries an excerpt (repositorytests.Diagnoses): the
+// sorted digests of the tests its report shows failed — digests, never
+// names, and bounded by MaxTests — so an operator can confirm a
+// "no-failing-test" refusal (issues #1317, #1321): which tests failed on
+// the base code with the candidate's test files and the summary discarded
+// as noise.
 type RunDiagnostic struct {
-	Run        string // baseline or candidate
+	Run        string // baseline, cross or candidate
 	Repetition int    // 1-based, for the candidate's repeated runs
 	ExitCode   int
-	Text       string
+	Text       string   // the output excerpt
+	Failed     []string // the cross run's failed test digests, sorted
 }
 
 // stopMarker is the phrase stop lines carry, in any case and spacing.
 var stopMarker = regexp.MustCompile(`(?i)stopped\s+safely`)
 
-// maxRunDiagnostics bounds the excerpts of one refusal: the baseline and
-// every candidate repetition.
-const maxRunDiagnostics = 1 + 3
+// maxRunDiagnostics bounds the excerpts of one refusal: the baseline, the
+// cross run and every candidate repetition.
+const maxRunDiagnostics = 1 + 1 + 3
 
 // compareRuns is the repository-tests controller's results and comparison
 // stages: it collects every run's result lines in run order (collect also
@@ -378,15 +386,24 @@ func decisionRefusal(reason string, v project.Verification, results map[string][
 	return DecisionError{Reason: reason, Diagnostics: runDiagnostics(v, results)}
 }
 
-// runDiagnostics collects the excerpts of the runs that failed, in run order,
-// sanitized again with the manifest's secret-named env values. Only the runs
-// the runner diagnoses count: the cross run never carries an excerpt, and
-// one there is ignored.
+// runDiagnostics collects the failed runs' operator-only detail, in run
+// order: the output excerpts of the runs the runner diagnoses, sanitized
+// again with the manifest's secret-named env values, and the cross run's
+// failed test digests. Only the runs the runner diagnoses carry an
+// excerpt: the cross run never has one, and one there is ignored.
 func runDiagnostics(v project.Verification, results map[string][]repositorytests.Run) []RunDiagnostic {
 	literals := repositorytests.SecretLiterals(v.Env)
 	var out []RunDiagnostic
 	for _, name := range repositorytests.RunNames() {
 		if !repositorytests.Diagnoses(name) {
+			// The cross run reports no excerpt; its failed test digests
+			// name a "no-failing-test" refusal's discarded evidence
+			// (issue #1321).
+			for i, run := range results[name] {
+				if failed := failedTests(run.Tests); len(failed) > 0 && len(out) < maxRunDiagnostics {
+					out = append(out, RunDiagnostic{Run: name, Repetition: i + 1, ExitCode: run.ExitCode, Failed: failed})
+				}
+			}
 			continue
 		}
 		for i, run := range results[name] {
@@ -401,15 +418,29 @@ func runDiagnostics(v project.Verification, results map[string][]repositorytests
 	return out
 }
 
-// OperatorDiagnostics renders a refusal's run excerpts as log lines, one per
+// failedTests returns, sorted, the digests of a run's failed tests.
+func failedTests(tests map[string]string) []string {
+	var out []string
+	for id, status := range tests {
+		if status == repositorytests.Fail {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// OperatorDiagnostics renders a refusal's run details as log lines, one per
 // failed run, for example
 //
 //	run=baseline repetition=1 exitCode=1 output="[ERROR] ...\n..."
+//	run=cross repetition=1 exitCode=1 failed="<digest> <digest>"
 //
-// The excerpt is Go-quoted, so it stays on one line and cannot forge another
-// log record. Any other error has none. The lines never say "stopped safely",
-// not even inside the excerpt, so tools that collect stop lines into reports
-// (tools/evaluation/run_battery.py) never pick up repository output.
+// The excerpt and the digest list are Go-quoted, so each stays on one line
+// and cannot forge another log record. Any other error has none. The lines
+// never say "stopped safely", not even inside the excerpt, so tools that
+// collect stop lines into reports (tools/evaluation/run_battery.py) never
+// pick up repository output.
 func OperatorDiagnostics(err error) []string {
 	var refused DecisionError
 	if !errors.As(err, &refused) {
@@ -417,6 +448,11 @@ func OperatorDiagnostics(err error) []string {
 	}
 	lines := make([]string, 0, len(refused.Diagnostics))
 	for _, d := range refused.Diagnostics {
+		if len(d.Failed) > 0 {
+			lines = append(lines, "run="+d.Run+" repetition="+strconv.Itoa(d.Repetition)+" exitCode="+strconv.Itoa(d.ExitCode)+
+				" failed="+strconv.Quote(strings.Join(d.Failed, " ")))
+			continue
+		}
 		lines = append(lines, "run="+d.Run+" repetition="+strconv.Itoa(d.Repetition)+" exitCode="+strconv.Itoa(d.ExitCode)+
 			" output="+strconv.Quote(stopMarker.ReplaceAllString(d.Text, "stopped-safely")))
 	}

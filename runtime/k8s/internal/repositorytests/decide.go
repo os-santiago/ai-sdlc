@@ -269,13 +269,16 @@ func fileClassKeys(file string, keys map[string]bool) {
 
 // Test source extensions the baseline noise rule maps to classes
 // (changedTestClassKeys): class-per-file languages, whose classes map
-// through fileClassKeys, and languages whose JUnit classname is the test
-// file's own path (Vitest and Jest reporters write "src/foo.test.ts") or a
-// dotted module path (pytest writes "tests.test_foo" for a module function).
+// through fileClassKeys (a pytest module too, whose classname is the
+// dotted module path: "tests.test_foo" for a module function), and
+// languages whose JUnit classname is the test file's own path (Vitest and
+// Jest reporters write "src/foo.test.ts"). Go and pytest reporters never
+// write a file path as the classname, so ".go" and ".py" are no path
+// extensions (issue #1321).
 var (
 	classFileExtensions = map[string]bool{".java": true, ".kt": true, ".scala": true, ".groovy": true, ".py": true}
 	pathFileExtensions  = map[string]bool{".js": true, ".jsx": true, ".mjs": true, ".cjs": true, ".ts": true, ".tsx": true,
-		".mts": true, ".cts": true, ".go": true, ".py": true}
+		".mts": true, ".cts": true}
 )
 
 // changedTestClassKeys adds the keys a test class of the changed test file
@@ -283,11 +286,24 @@ var (
 // source, and, for a source whose classname is a path, the key of every
 // trailing part of the path with its extension (the classname
 // "src/foo.test.ts" has ClassKey("src/foo.test.ts"); a trailing part covers
-// a reporter rooted in a subdirectory). Any other file, a test resource or
-// helper data, adds nothing: a resource named after a class must not bring
-// that class's test back as evidence. Unlike fileClassKeys for the
-// compile-failure rule, which reads the compiler's own files, the noise rule
-// reads the delta, whose test globs also match resources.
+// a reporter rooted in a subdirectory). The match is on whole path
+// components, so a classname that is only a byte suffix of the file
+// ("oo.test.ts" of "src/foo.test.ts") never maps. Any other file, a test
+// resource or helper data, adds nothing: a resource named after a class
+// must not bring that class's test back as evidence. Unlike fileClassKeys
+// for the compile-failure rule, which reads the compiler's own files, the
+// noise rule reads the delta, whose test globs also match resources.
+//
+// Residual over-matching remains (issue #1321): a classname equal to a
+// trailing part maps to any file that ends with it, not only to the test's
+// own file. A basename-only JS reporter classname ("foo.test.ts") matches
+// a changed "*/foo.test.ts" of any directory; a Python dotted suffix
+// ("x.test_a") matches a changed "*/x/test_a.py"; and the '.' of a
+// classname folds to '/', so a dotted classname also maps to a changed
+// file of another language ("tests.test_x" to "*/tests/test_x.java"). Each
+// case needs the candidate to change a test source whose trailing
+// components equal the classname, and the reviewer sees that change in
+// Summary.ChangedTestFiles.
 func changedTestClassKeys(file string, keys map[string]bool) {
 	slash, dot := strings.LastIndexByte(file, '/'), strings.LastIndexByte(file, '.')
 	if dot <= slash {
@@ -790,7 +806,12 @@ const (
 // Gaming: a candidate cannot produce baseline noise, since the baseline runs
 // the base code only. Its tests run in the cross run, but there a failure of
 // an existing test it did not change is exactly what the rule discards, and
-// a failure in a file it changed counts as before.
+// a failure in a file it changed counts as before. The residual
+// over-matching changedTestClassKeys documents can attribute an unchanged
+// test's cross-run failure to a changed file that merely ends with the
+// classname, but only when the candidate changed a test source with those
+// trailing components — a change the reviewer sees in
+// Summary.ChangedTestFiles.
 //
 // Decide applies the default Policy; see DecideWith.
 func Decide(v project.Verification, e Evidence) Decision {
