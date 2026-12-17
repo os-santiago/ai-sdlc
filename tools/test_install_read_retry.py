@@ -10,6 +10,58 @@ REFUSED = 'The connection to the server api.example:6443 was refused - did you s
 DNS = 'Unable to connect to the server: dial tcp: lookup api.example on 127.0.0.53:53: server misbehaving\n'
 KUBECTL = ['/cache/kubectl-1.35.8', '--kubeconfig', '/k', '--context', 'c']
 
+# kubectl's printed errors for a multi-document change (#1405), built from
+# kubectl v0.35.0 sources. Several errors print one message per line
+# (k8s.io/kubectl/pkg/cmd/util/helpers.go: checkErr -> MultipleErrors ->
+# messageForError -> StandardErrorMessage). client-go returns http.Client.Do's
+# *url.Error unwrapped (k8s.io/client-go/rest/request.go, Request.Do), which
+# StandardErrorMessage prints as "The connection to the server HOST was
+# refused - did you specify the right host or port?" when it holds
+# "connection refused", else "Unable to connect to the server: <cause>".
+# Server-side apply returns that error unwrapped
+# (k8s.io/kubectl/pkg/cmd/apply/apply.go, applyOneObject). Create and
+# client-side apply wrap it with AddSourceToErr (helpers.go):
+# 'error when creating "STDIN": ' + url.Error ('Post "URL": <cause>', Go
+# net/url Error.Error); apply's lookup of the live object wraps it in the
+# multi-line "retrieving current configuration of:\n" + resource.Info.String()
+# (k8s.io/cli-runtime/pkg/resource/visitor.go) + "\nfrom server for:". The
+# causes are Go net.OpError texts: a reset after the request was written
+# ("read tcp A->B: read: connection reset by peer") and a refused dial
+# ("dial tcp B: connect: connection refused").
+RESET = 'read tcp 10.0.0.2:40000->10.0.0.1:6443: read: connection reset by peer'
+DIAL_REFUSED = 'dial tcp 10.0.0.1:6443: connect: connection refused'
+CONFIGMAPS = 'https://api.example:6443/api/v1/namespaces/ns/configmaps'
+# Server-side apply of two objects: object 1's response lost, object 2 refused at dial.
+SSA_MIXED = 'Unable to connect to the server: ' + RESET + '\n' + REFUSED
+# The same over HTTP/2, kubectl's default over TLS, when the health-check ping
+# goes unanswered (golang.org/x/net/http2/transport.go, closeForLostPing).
+SSA_MIXED_HTTP2 = 'Unable to connect to the server: http2: client connection lost\n' + REFUSED
+SSA_ALL_UNSENT = REFUSED + REFUSED
+CREATE_MIXED = ('error when creating "STDIN": Post "' + CONFIGMAPS + '?fieldManager=kubectl-create&fieldValidation=Strict": '
+                + RESET + '\nerror when creating "STDIN": Post "' + CONFIGMAPS
+                + '?fieldManager=kubectl-create&fieldValidation=Strict": ' + DIAL_REFUSED + '\n')
+
+
+def current_configuration(name):
+    return ('error when retrieving current configuration of:\n'
+            'Resource: "/v1, Resource=configmaps", GroupVersionKind: "/v1, Kind=ConfigMap"\n'
+            'Name: "' + name + '", Namespace: "ns"\n'
+            'from server for: "STDIN": Get "' + CONFIGMAPS + '/' + name + '": ' + DIAL_REFUSED + '\n')
+
+
+APPLY_ALL_UNSENT = current_configuration('a') + current_configuration('b')
+# Client-side apply of one object whose lookup was refused at dial: as the only
+# error, which is not a *url.Error, checkErr prefixes "error: "
+# (k8s.io/kubectl/pkg/cmd/util/helpers.go:210-217, v0.35.0). Real kubectl
+# 1.35.8 output for a cluster-scoped object, with the address replaced.
+APPLY_ONE_UNSENT = ('error: error when retrieving current configuration of:\n'
+                    'Resource: "/v1, Resource=namespaces", GroupVersionKind: "/v1, Kind=Namespace"\n'
+                    'Name: "a", Namespace: ""\n'
+                    'from server for: "ns.yaml": Get "https://api.example:6443/api/v1/namespaces/a": ' + DIAL_REFUSED + '\n')
+APPLY_MIXED = ('error when creating "STDIN": Post "' + CONFIGMAPS
+               + '?fieldManager=kubectl-client-side-apply&fieldValidation=Strict": ' + RESET + '\n'
+               + current_configuration('b'))
+
 
 def result(code, out='', err=''):
     return subprocess.CompletedProcess([], code, out, err)
@@ -112,6 +164,57 @@ class RunRetryTests(unittest.TestCase):
         self.assertIsInstance(value, subprocess.CalledProcessError)
         self.assertEqual((sub.call_count, sleeps), (1, []))
 
+    def test_a_multi_document_change_retries_only_when_every_error_is_unsent(self):
+        # Object 1 stored with its response lost, object 2 refused at dial:
+        # one unsent error does not prove the change sent nothing (#1405).
+        for args, err in ((KUBECTL + ['apply', '--server-side', '-f', '-'], SSA_MIXED),
+                          (KUBECTL + ['apply', '--server-side', '-f', '-'], SSA_MIXED_HTTP2),
+                          (KUBECTL + ['create', '-f', '-'], CREATE_MIXED),
+                          (KUBECTL + ['apply', '-f', '-'], APPLY_MIXED),
+                          # An unknown line next to an unsent error runs once too.
+                          (KUBECTL + ['apply', '-f', '-'], 'Warning: resource is deprecated\n' + DNS)):
+            with self.subTest(err=err):
+                self.assertFalse(install.unsent(result(1, err=err)))
+                value, sub, sleeps, _ = self.run_with([result(1, err=err), result(0, 'x created\n')], args,
+                                                      capture_output=True, input='{}')
+                self.assertIsInstance(value, subprocess.CalledProcessError)
+                self.assertEqual((sub.call_count, sleeps), (1, []))
+        # Every object refused at dial: nothing was sent, so it is sent again.
+        for args, err in ((KUBECTL + ['apply', '--server-side', '-f', '-'], SSA_ALL_UNSENT),
+                          (KUBECTL + ['apply', '-f', '-'], APPLY_ALL_UNSENT),
+                          (KUBECTL + ['apply', '-f', '-'], APPLY_ONE_UNSENT),
+                          (KUBECTL + ['apply', '-f', '-'], '\n' + APPLY_ONE_UNSENT + '\n')):
+            with self.subTest(err=err):
+                self.assertTrue(install.unsent(result(1, err=err)))
+                value, sub, sleeps, log = self.run_with([result(1, err=err), result(0, 'x created\n')], args,
+                                                        capture_output=True, input='{}')
+                self.assertEqual((value.stdout, sub.call_count, sleeps), ('x created\n', 2, [2]))
+                self.assertIn('retrying the unsent request', log)
+        # A value that only resembles the refused message: checkErr prints an
+        # Invalid status without "Error from server" (helpers.go).
+        invalid = ('The ConfigMap "notes" is invalid: data.text: Invalid value: "the connection to the server '
+                   'and the backup was refused - did you specify a port": must be short\n')
+        self.assertFalse(install.unsent(result(1, err=invalid)))
+        # A frame line must be the whole line: frame-like text inside another
+        # line (a warning) is an unrecognised line.
+        for err in ('Warning: annotation note: Name: "a", Namespace: "b"\n' + DNS,
+                    'Warning: quoted error when retrieving current configuration of:\n' + DNS,
+                    'Warning: Resource: "/v1, Resource=configmaps", GroupVersionKind: "/v1, Kind=ConfigMap"\n' + DNS):
+            with self.subTest(err=err):
+                self.assertFalse(install.unsent(result(1, err=err)))
+        # The refused pattern is the wrapper's: kubectl's whole message, not
+        # its tail; a CR-terminated frame line, as grep sees it, is not a frame
+        # line; stdout holding only whitespace still counts as output.
+        for out, err in (('', 'x was refused - did you specify the right host or port\n'),
+                         ('', APPLY_ONE_UNSENT.replace('Name: "a", Namespace: ""\n', 'Name: "a", Namespace: ""\r\n')),
+                         ('\n', DNS), (' ', REFUSED)):
+            with self.subTest(out=out, err=err):
+                self.assertFalse(install.unsent(result(1, out=out, err=err)))
+        # Frame lines alone, or blank stderr, prove nothing.
+        for err in ('', '\n', 'error when retrieving current configuration of:\nName: "a", Namespace: "ns"\n'):
+            with self.subTest(err=err):
+                self.assertFalse(install.unsent(result(1, err=err)))
+
     def test_a_change_that_may_have_reached_the_server_is_not_retried(self):
         webhook = ('Error from server (InternalError): Internal error occurred: failed calling webhook "w": '
                    'dial tcp 10.0.0.1:443: connect: connection refused\n')
@@ -141,7 +244,9 @@ class RunRetryTests(unittest.TestCase):
                 self.assertEqual((sub.call_count, sleeps), (1, []))
 
     def test_the_retry_log_withholds_detail_of_commands_fed_input(self):
-        _, _, _, log = self.run_with([result(1, err=DNS + 'secret-value\n'), result(0, 'ok')], KUBECTL + ['create', '-f', '-'],
+        quoted = ('error when creating "STDIN": Post "https://api.example:6443/secret-value": dial tcp: lookup '
+                  'api.example on 127.0.0.53:53: server misbehaving\n')
+        _, _, _, log = self.run_with([result(1, err=quoted), result(0, 'ok')], KUBECTL + ['create', '-f', '-'],
                                      capture_output=True, input='secret-value')
         self.assertNotIn('secret-value', log)
         self.assertIn('cannot reach the API server: dial tcp: lookup api.example on 127.0.0.53:53: server misbehaving', log)

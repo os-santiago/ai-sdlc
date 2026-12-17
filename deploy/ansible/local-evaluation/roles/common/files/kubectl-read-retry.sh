@@ -10,10 +10,13 @@
 # is itself bounded by the caller's --request-timeout. kubectl diff exits 1 for
 # "differences", which is not a failure and is never retried. A change (apply,
 # create, patch, delete, ...) without an output format is retried the same way
-# only while its request never reached the API server: kubectl could not open
-# a connection ("dial tcp" or "The connection to the server ... was
-# refused", no "Error from server") and printed nothing on stdout, where it
-# reports each object it changed. Reads and changes run as a
+# only while its request never reached the API server: kubectl printed nothing
+# on stdout, where it reports each object it changed, no "Error from server",
+# and every error line says it could not open a connection ("dial tcp" or
+# "The connection to the server ... was refused"), so that a multi-document
+# change whose first object may have landed is not sent again (#1405). The
+# residual cases are documented beside unsent() in tools/install.py. Reads
+# and changes run as a
 # child that receives TERM/INT/HUP sent to the wrapper; every other command
 # (streaming, interactive, port-forward), and every command when /dev/shm is
 # missing, is exec'd unchanged. Exit codes are
@@ -112,11 +115,19 @@ attempt() {
 }
 # kubectl reports a refused connection to the API server as "The connection
 # to the server HOST was refused - did you specify the right host or port?",
-# without the "dial tcp ... connection refused" cause (#1402).
-unsent='dial tcp|the connection to the server .* was refused'
+# without the "dial tcp ... connection refused" cause (#1402). [^ ]+ keeps the
+# match inside that one message (#1405).
+refused='the connection to the server [^ ]+ was refused - did you specify'
+unsent="dial tcp|$refused"
+# The lines of apply's multi-line "error when retrieving current
+# configuration of:" message that carry no error of their own; its last line,
+# "from server for: ...", holds the error (k8s.io/kubectl/pkg/cmd/apply/apply.go,
+# resource.Info.String in k8s.io/cli-runtime/pkg/resource/visitor.go). As
+# kubectl's only error it starts with "error: " (helpers.go checkErr).
+frame='^((error: )?error when retrieving current configuration of:|Resource: "[^"]*", GroupVersionKind: "[^"]*"|Name: "[^"]*", Namespace: "[^"]*")$'
 # Some patterns (service unavailable, too many requests) can also describe a
 # lasting fault, such as a broken aggregated API; those fail after the budget.
-transient='server misbehaving|no such host|temporary failure in name resolution|connection refused|the connection to the server .* was refused|connection reset|i/o timeout|tls handshake timeout|the server is currently unable to handle the request|etcdserver: request timed out|http2: client connection lost|context deadline exceeded|unexpected eof|net/http: request canceled|no route to host|network is unreachable|unable to connect to the server: eof|etcdserver: leader changed|too many requests|service unavailable|the server was unable to return a response in the time allotted'
+transient="server misbehaving|no such host|temporary failure in name resolution|connection refused|$refused|connection reset|i/o timeout|tls handshake timeout|the server is currently unable to handle the request|etcdserver: request timed out|http2: client connection lost|context deadline exceeded|unexpected eof|net/http: request canceled|no route to host|network is unreachable|unable to connect to the server: eof|etcdserver: leader changed|too many requests|service unavailable|the server was unable to return a response in the time allotted"
 start=$SECONDS
 backoffs='2 5 10 20 30'
 [[ "${KUBECTL_READ_RETRY_BACKOFFS:-}" =~ ^[0-9]+( [0-9]+)*$ ]] && backoffs=$KUBECTL_READ_RETRY_BACKOFFS
@@ -126,9 +137,11 @@ for backoff in $backoffs ''; do
   failed=$rc
   [ "$verb" = diff ] && [ "$rc" = 1 ] && failed=0
   if [ "$change" = 1 ]; then
-    # Retried only when nothing was sent: no object reported, a client-side
-    # connection error, no answer from the server.
-    if [ -z "${out%x}" ] && grep -qiE "$unsent" "$work/err" && ! grep -qi 'error from server' "$work/err"; then
+    # Retried only when nothing was sent: no object reported, no answer from
+    # the server, and every non-blank line a client-side connection error or
+    # a frame line of one (one grep -v, no pipe whose SIGPIPE could pass).
+    if [ -z "${out%x}" ] && grep -qiE "$unsent" "$work/err" && ! grep -qi 'error from server' "$work/err" &&
+      ! grep -qviE -e "$unsent" -e "$frame" -e '^[[:space:]]*$' "$work/err"; then
       retryable=1
     else
       retryable=0
