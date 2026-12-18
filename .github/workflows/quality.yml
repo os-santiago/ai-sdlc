@@ -144,6 +144,8 @@ jobs:
           if [ "$SHARD" = 0 ]; then
             go build ./...
             go vet ./...
+            # Measure the checkretry scanner once per run so a slowdown on the 8 MiB inputs is visible (#1398).
+            go test -run '^$' -bench '^BenchmarkScan(NoMatch|Match)$' -benchtime=1x ./internal/checkretry
           fi
           if [ "$SHARD" = 0 ] || [ "$SHARD" = storage ]; then
             part="${SHARD/0/base}"
