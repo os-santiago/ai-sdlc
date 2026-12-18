@@ -273,14 +273,14 @@ class DaemonConfiguration(unittest.TestCase):
     def test_pull_retries_with_backoff_then_succeeds(self):
         results = iter([1, 1, 0])
         delays = []
-        with mock.patch.object(mirror.subprocess, 'run', side_effect=lambda *a, **k: mock.Mock(returncode=next(results))), \
+        with mock.patch.object(mirror.subprocess, 'run', side_effect=lambda *a, **k: mock.Mock(returncode=next(results), stderr='')), \
                 mock.patch('sys.stdout'):
             self.assertEqual(mirror.pull(BK, delays=(1, 2, 3), sleep=delays.append), 3)
         self.assertEqual(delays, [1, 2])
 
     def test_pull_gives_up_after_the_bounded_attempts(self):
         delays = []
-        with mock.patch.object(mirror.subprocess, 'run', return_value=mock.Mock(returncode=1)) as run, \
+        with mock.patch.object(mirror.subprocess, 'run', return_value=mock.Mock(returncode=1, stderr='')) as run, \
                 mock.patch('sys.stdout'):
             with self.assertRaisesRegex(SystemExit, 'after 3 attempts'):
                 mirror.pull(BK, delays=(1, 2), sleep=delays.append)
@@ -288,24 +288,43 @@ class DaemonConfiguration(unittest.TestCase):
         self.assertEqual(delays, [1, 2])
 
     def test_pull_does_not_retry_a_permanent_error(self):
-        failed = mock.Mock(returncode=1, stderr='Error response from daemon: manifest unknown')
-        delays = []
-        with mock.patch.object(mirror.subprocess, 'run', return_value=failed) as run, \
-                mock.patch('sys.stdout'), mock.patch('sys.stderr') as err:
-            with self.assertRaisesRegex(SystemExit, 'permanent error'):
-                mirror.pull(BK, delays=(1, 2), sleep=delays.append)
-        self.assertEqual((run.call_count, delays), (1, []))
-        self.assertIn('manifest unknown', ''.join(c.args[0] for c in err.write.call_args_list))
+        for stderr in ('Error response from daemon: manifest unknown',
+                       'invalid reference format',
+                       'Error response from daemon: pull access denied for x',
+                       'Error response from daemon: repository does not exist or may require docker login',
+                       'Error response from daemon: manifest for mirror.gcr.io/library/x@sha256:ab not found',
+                       'failed to resolve reference "mirror.gcr.io/library/x@sha256:ab": not found'):
+            delays = []
+            with mock.patch.object(mirror.subprocess, 'run', return_value=mock.Mock(returncode=1, stderr=stderr)) as run, \
+                    mock.patch('sys.stdout'), mock.patch('sys.stderr') as err:
+                with self.assertRaisesRegex(SystemExit, 'permanent error'):
+                    mirror.pull(BK, delays=(1, 2), sleep=delays.append)
+            self.assertEqual((run.call_count, delays), (1, []), stderr)
+            self.assertIn(stderr, ''.join(c.args[0] for c in err.write.call_args_list))
 
-    def test_pull_retries_a_transient_error_and_shows_it(self):
-        outcomes = [mock.Mock(returncode=1, stderr='toomanyrequests: quota exceeded'), mock.Mock(returncode=0, stderr='')]
-        with mock.patch.object(mirror.subprocess, 'run', side_effect=outcomes), mock.patch('sys.stdout'), \
-                mock.patch('sys.stderr') as err:
+    def test_pull_retries_transient_errors_and_shows_them(self):
+        for stderr in ('toomanyrequests: quota exceeded',
+                       'denied: Quota exceeded for quota metric',
+                       'error parsing HTTP 404 response body: "404 page not found"',
+                       'failed to authorize: failed to fetch oauth token: 401 Unauthorized',
+                       'Get "https://mirror.gcr.io/v2/": dial tcp: lookup mirror.gcr.io: no such host',
+                       'received unexpected HTTP status: 503 Service Unavailable',
+                       'something docker never said before'):
+            outcomes = [mock.Mock(returncode=1, stderr=stderr), mock.Mock(returncode=0, stderr='')]
+            with mock.patch.object(mirror.subprocess, 'run', side_effect=outcomes), mock.patch('sys.stdout'), \
+                    mock.patch('sys.stderr') as err:
+                self.assertEqual(mirror.pull(BK, delays=(0,), sleep=lambda _: None), 2, stderr)
+            self.assertIn(stderr, ''.join(c.args[0] for c in err.write.call_args_list))
+
+    def test_pull_timeout_shows_dockers_partial_error(self):
+        hung = mirror.subprocess.TimeoutExpired('docker', 1, stderr=b'pulling layer...')
+        with mock.patch.object(mirror.subprocess, 'run', side_effect=[hung, mock.Mock(returncode=0, stderr='')]), \
+                mock.patch('sys.stdout'), mock.patch('sys.stderr') as err:
             self.assertEqual(mirror.pull(BK, delays=(0,), sleep=lambda _: None), 2)
-        self.assertIn('toomanyrequests', ''.join(c.args[0] for c in err.write.call_args_list))
+        self.assertIn('pulling layer...', ''.join(c.args[0] for c in err.write.call_args_list))
 
     def test_pull_timeout_counts_as_a_failed_attempt(self):
-        outcomes = [mirror.subprocess.TimeoutExpired('docker', 1), mock.Mock(returncode=0)]
+        outcomes = [mirror.subprocess.TimeoutExpired('docker', 1), mock.Mock(returncode=0, stderr='')]
         with mock.patch.object(mirror.subprocess, 'run', side_effect=outcomes), mock.patch('sys.stdout'):
             self.assertEqual(mirror.pull(BK, delays=(0,), sleep=lambda _: None), 2)
 
