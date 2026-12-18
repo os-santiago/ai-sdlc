@@ -1457,6 +1457,10 @@ class ForgetBridgeTests(up_tests.Base):
             'space removed after marker': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER_EGRESSentries'),
             'doubled space in marker': valid.replace('ai-sdlc-up managed', 'ai-sdlc-up  managed'),
             'lowercased marker': valid.replace('managed CLUSTER_EGRESS', 'managed cluster_egress'),
+            'space inside marker token': valid.replace('managed CLUSTER_EGRESS', 'managed CLUSTER_ EGRESS'),
+            'separator changed in token': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER-EGRESS entries'),
+            'installer name split': valid.replace('ai-sdlc-up managed', 'ai-sdlc - up managed'),
+            'installer name dropped': valid.replace('# ai-sdlc-up managed', '# managed'),
         }
         for name, text in cases.items():
             self.env.write_text(text)
@@ -1468,6 +1472,13 @@ class ForgetBridgeTests(up_tests.Base):
                     self.assertEqual(self.env.read_text(), text)
                     self.assertEqual(marker.read_bytes(), recorded)
                     self.assertFalse(self.fake.calls)
+
+    def test_operator_comment_naming_cluster_egress_is_not_state(self):
+        text = '# CLUSTER_EGRESS lists the cluster node addresses\n' + self.env.read_text()
+        self.env.write_text(text)
+        self.main(self.args + ['--plan'], self.fake)
+        self.assertNotIn('_atomic_write', self.events)
+        self.assertEqual(self.env.read_text(), text)
 
     def test_unknown_uid_preserves_the_entire_file(self):
         self.record(uid='gone')

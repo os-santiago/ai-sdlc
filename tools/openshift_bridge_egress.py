@@ -104,9 +104,22 @@ LOCK_SUFFIX = '.ai-sdlc-up.lock'
 # replace and can never disagree.
 STATE_STEM = '# ai-sdlc-up managed CLUSTER_EGRESS '
 STATE_PREFIX = STATE_STEM + 'entries (do not edit): '
-# Recognizes the reserved managed-state marker however its spacing or case was
-# damaged, so a mangled header is refused instead of being read as absent.
-STATE_MARKER = re.compile(r'\s*#\s*ai-sdlc-up\s*managed\s*CLUSTER_EGRESS', re.IGNORECASE)
+# A comment that, ignoring whitespace, case and separators, still carries any
+# distinctive part of the header is treated as a candidate managed-state
+# header, so a damaged header is refused instead of being read as absent. Only
+# the exact STATE_PREFIX is then accepted. An operator's own comment that just
+# names CLUSTER_EGRESS stays an ordinary comment.
+_STATE_MARKER_WORDS = ('aisdlcup', 'managedclusteregress', 'clusteregressentries', 'donotedit')
+
+
+def _is_state_marker(line):
+    stripped = line.strip()
+    if not stripped.startswith('#'):
+        return False
+    folded = re.sub(r'[^0-9a-z]', '', stripped.casefold())
+    return any(word in folded for word in _STATE_MARKER_WORDS)
+
+
 UID_RANGE_ANNOTATION = 'openshift.io/sa.scc.uid-range'
 DRIFT = 'model-bridge-egress-drift'
 INCOMPLETE = 'model-bridge-egress-incomplete'
@@ -416,7 +429,7 @@ def _unique_fields(pairs):
 
 def managed_owners(text):
     """Mutation requires a complete ownership map. Never salvage a partial one."""
-    lines = [line for line in text.splitlines() if STATE_MARKER.match(line)]
+    lines = [line for line in text.splitlines() if _is_state_marker(line)]
     if not lines:
         return {}
     try:
