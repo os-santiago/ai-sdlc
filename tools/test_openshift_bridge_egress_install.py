@@ -1489,7 +1489,8 @@ class ForgetBridgeTests(up_tests.Base):
                  'MANAGED_CLUSTER_EGRESS_HINT=1', 'AI_SDLC_UP_MODE=managed',
                  '# /etc/ai-sdlc-remote-caddy/caddy.env', '# Do not edit MODEL_HOST by hand',
                  '# Only with acme-email.caddy installed (step 8): the ACME account contact.',
-                 '#ACME_EMAIL=you@example.net', '# CLUSTER_EGRESS entries are managed below')
+                 '#ACME_EMAIL=you@example.net', '# CLUSTER_EGRESS entries are managed below',
+                 '# Ansible manages these entries. Do not edit by hand.')
         for flag in ('--plan', '--yes'):
             with self.subTest(flag=flag):
                 self.setUp()

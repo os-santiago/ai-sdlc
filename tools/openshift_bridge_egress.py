@@ -110,7 +110,7 @@ STATE_PREFIX = STATE_STEM + 'entries (do not edit): '
 # joined to another line, never reads as absent. Each phrase is long enough that
 # ordinary variables, paths and prose don't contain it; damaging both at once
 # leaves nothing recognizable, which matches main.
-_STATE_MARKER_WORDS = ('aisdlcupmanaged', 'entriesdonotedit')
+_STATE_MARKER_WORDS = ('aisdlcupmanaged', 'clusteregressentriesdonotedit')
 
 
 def _is_state_marker(line):
