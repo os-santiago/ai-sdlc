@@ -30,7 +30,7 @@ from check_docker_hub_refs import composite_steps, jobs, steps  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RETRY = 'Acquire::Retries'
-RETRY_NAME = re.escape(RETRY) + r'(?![\w:])'  # not Acquire::Retries::Delay (#1433)
+RETRY_NAME = '(?i:' + re.escape(RETRY) + r')(?![\w:])'  # not Acquire::Retries::Delay (#1433)
 APT_USE = re.compile(r'\bapt-get\b|\bapt\s+(?:install|update|upgrade|dist-upgrade|build-dep)\b'
                      r'|(?:^|\s)--with-deps\b')
 COMMAND_END = re.compile(r'&&|\|\||[;|\n]')
@@ -75,7 +75,7 @@ def covered(body, configured, match):
         return False  # --with-deps runs apt inside the driver; -o cannot reach it
     end = COMMAND_END.search(body, match.end())
     segment = body[match.start():end.start() if end else len(body)]
-    return bool(INLINE_OPTION.search(segment))
+    return any(not ZERO_VALUE.match(segment, option.end()) for option in INLINE_OPTION.finditer(segment))
 
 
 def logical_lines(text):

@@ -189,6 +189,24 @@ class ContainerfileRules(unittest.TestCase):
         ten = "RUN printf 'Acquire::Retries \"10\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
         self.assertEqual(findings({'Containerfile': BASE + ten}), [])
 
+    def test_option_names_are_case_insensitive(self):
+        # Case insensitive option names should be accepted
+        lower_case = "RUN printf 'acquire::retries \"5\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
+        self.assertEqual(findings({'Containerfile': BASE + lower_case}), [])
+
+        upper_case = BASE + 'RUN apt-get -o ACQUIRE::RETRIES=3 install -y curl\n'
+        self.assertEqual(findings({'Containerfile': upper_case}), [])
+
+    def test_inline_zero_retries_do_not_cover(self):
+        # Zero retries should not count as covering the command
+        zero_retries = BASE + 'RUN apt-get -o Acquire::Retries=0 install -y curl\n'
+        found = findings({'Containerfile': zero_retries})
+        self.assertEqual(len(found), 1)
+
+        # Multiple options where one is zero should not cover
+        multiple_options = BASE + 'RUN apt-get -o Acquire::Retries=0 -o Acquire::Retries=2 install -y curl\n'
+        self.assertEqual(findings({'Containerfile': multiple_options}), [])
+
     def test_retry_delay_alone_is_not_configured(self):
         # Acquire::Retries::Delay names another option; it sets no retry count (#1433).
         delay = "RUN printf 'Acquire::Retries::Delay \"true\";' > /etc/apt/apt.conf.d/80retries\n"
