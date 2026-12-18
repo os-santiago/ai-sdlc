@@ -59,3 +59,13 @@ updates:
     labels: [dependencies]
     commit-message:
       prefix: "chore(deps)"
+  # The BuildKit image CI builders use is pinned in .github/buildkit/Containerfile
+  # (issue #1363); the Docker Hub lint keeps the workflows and the mirror tool
+  # in step with it.
+  - package-ecosystem: docker
+    directory: /.github/buildkit
+    schedule:
+      interval: weekly
+    labels: [dependencies]
+    commit-message:
+      prefix: "chore(deps)"

@@ -45,6 +45,12 @@ DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
 # Seconds to wait after each failed pull; one more attempt than delays.
 PULL_DELAYS = (10, 30, 60)
 PULL_TIMEOUT_SECONDS = 300
+# docker pull errors that a retry cannot fix (#1363 item 5), matched narrowly on
+# docker's own wording. Everything else (quota, throttling, network, server
+# errors, a proxy's 404 page, anything unrecognised) keeps the bounded retry.
+PERMANENT_PULL_ERRORS = re.compile(r'manifest unknown|invalid reference format|pull access denied'
+                                   r'|repository does not exist|manifest for \S+ not found'
+                                   r'|failed to resolve reference [^\n]*: not found$', re.I | re.M)
 
 
 def merged_config(existing, mirror=MIRROR):
@@ -109,15 +115,25 @@ def pull(reference, delays=PULL_DELAYS, sleep=time.sleep):
         raise SystemExit('refusing to pull %s: pre-pulled references must be pinned by @sha256 digest' % reference)
     for attempt, delay in enumerate(tuple(delays) + (None,), 1):
         try:
-            result = subprocess.run(['docker', 'pull', '--quiet', reference], timeout=PULL_TIMEOUT_SECONDS)
+            result = subprocess.run(['docker', 'pull', '--quiet', reference], timeout=PULL_TIMEOUT_SECONDS,
+                                    capture_output=True, text=True, errors='replace')
             if result.returncode == 0:
-                print('pulled %s on attempt %d' % (reference, attempt))
+                print('pulled %s on attempt %d' % (reference, attempt), flush=True)
                 return attempt
-        except subprocess.TimeoutExpired:
-            pass
+            # docker's own error stays visible in the CI log on every failed attempt.
+            if result.stderr:
+                print(result.stderr.rstrip(), file=sys.stderr, flush=True)
+            # A missing manifest, a bad reference or refused access will not heal
+            # within the retry window (about 21 minutes worst case): stop now.
+            if PERMANENT_PULL_ERRORS.search(result.stderr):
+                raise SystemExit('could not pull %s: permanent error, not retried' % reference)
+        except subprocess.TimeoutExpired as timeout:
+            partial = timeout.stderr.decode(errors='replace') if isinstance(timeout.stderr, bytes) else timeout.stderr
+            if partial:
+                print(partial.rstrip(), file=sys.stderr, flush=True)
         if delay is None:
             raise SystemExit('could not pull %s after %d attempts' % (reference, attempt))
-        print('pull of %s failed (attempt %d); retrying in %ds' % (reference, attempt, delay))
+        print('pull of %s failed (attempt %d); retrying in %ds' % (reference, attempt, delay), flush=True)
         sleep(delay)
 
 
@@ -146,7 +162,7 @@ def main(argv=None):
                              % (args.mirror, RELOAD_TIMEOUT_SECONDS, json.dumps(mirrors)))
         time.sleep(2)
     print('docker.io pulls use registry mirror %s; Docker Hub remains the fallback (daemon reports %s)'
-          % (args.mirror, json.dumps(mirrors)))
+          % (args.mirror, json.dumps(mirrors)), flush=True)
     for reference in ([BUILDKIT_IMAGE] if args.pull_buildkit else []) + args.pull:
         pull(reference)
     return 0

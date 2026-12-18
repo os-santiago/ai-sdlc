@@ -26,8 +26,8 @@ func TestDependencyKeyGlobsDefaultToMavenAndFollowTheManifest(t *testing.T) {
 // The delivery dependency refresh is safe only for a manifest whose
 // verification guards every pom.xml and the repository root's .mvn
 // directory — Maven reads extensions.xml, maven.config and jvm.config there
-// (task-maven-dependencies.yaml pins MAVEN_BASEDIR and
-// maven.multiModuleProjectDirectory to the checkout root, so a module's
+// (task-maven-dependencies.yaml exports MAVEN_BASEDIR as the checkout
+// root, so a module's
 // .mvn is never read): one glob of harnessGlobs or dependencies.keyGlobs
 // must cover a POM at every depth (only a ** segment spans directories) and
 // one must cover .mvn/<anything> at the root.

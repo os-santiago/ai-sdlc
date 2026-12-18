@@ -300,6 +300,11 @@ type RunDiagnostic struct {
 // stopMarker is the phrase stop lines carry, in any case and spacing.
 var stopMarker = regexp.MustCompile(`(?i)stopped\s+safely`)
 
+// maxListedFailures bounds the failed= line: it lists at most this many
+// digests, then how many more, so one log record stays small (MaxTests
+// digests could otherwise make it about 33 KB).
+const maxListedFailures = 16
+
 // maxRunDiagnostics bounds the excerpts of one refusal: the baseline, the
 // cross run and every candidate repetition.
 const maxRunDiagnostics = 1 + 1 + 3
@@ -435,6 +440,7 @@ func failedTests(tests map[string]string) []string {
 //
 //	run=baseline repetition=1 exitCode=1 output="[ERROR] ...\n..."
 //	run=cross repetition=1 exitCode=1 failed="<digest> <digest>"
+//	run=cross repetition=1 exitCode=1 failed="<16 digests> (+N more)"
 //
 // The excerpt and the digest list are Go-quoted, so each stays on one line
 // and cannot forge another log record. Any other error has none. The lines
@@ -449,8 +455,14 @@ func OperatorDiagnostics(err error) []string {
 	lines := make([]string, 0, len(refused.Diagnostics))
 	for _, d := range refused.Diagnostics {
 		if len(d.Failed) > 0 {
+			listed := d.Failed
+			suffix := ""
+			if len(listed) > maxListedFailures {
+				suffix = " (+" + strconv.Itoa(len(listed)-maxListedFailures) + " more)"
+				listed = listed[:maxListedFailures]
+			}
 			lines = append(lines, "run="+d.Run+" repetition="+strconv.Itoa(d.Repetition)+" exitCode="+strconv.Itoa(d.ExitCode)+
-				" failed="+strconv.Quote(strings.Join(d.Failed, " ")))
+				" failed="+strconv.Quote(strings.Join(listed, " ")+suffix))
 			continue
 		}
 		lines = append(lines, "run="+d.Run+" repetition="+strconv.Itoa(d.Repetition)+" exitCode="+strconv.Itoa(d.ExitCode)+

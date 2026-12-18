@@ -833,9 +833,8 @@ a POM is a release version bump of a dependency the base already declares,
 after verification and review; any other build change is refused as
 `harness-changed`. Maven also reads `extensions.xml`, `maven.config` and
 `jvm.config` from the repository root's `.mvn` directory, so the same
-guard must cover `.mvn/**` at the root: the refresh pins `MAVEN_BASEDIR`
-and `-Dmaven.multiModuleProjectDirectory` to the checkout root, so a
-module's own `.mvn` is never read and only the root copy is load-bearing.
+guard must cover `.mvn/**` at the root: the refresh exports
+`MAVEN_BASEDIR` as the checkout root, so a module's own `.mvn` is never read and only the root copy is load-bearing.
 A manifest that declares neither guard gives the verifier no such
 protection: a candidate could then change plugins in a POM or add `.mvn`
 hooks, and the refresh would run them. The refresh's own default globs

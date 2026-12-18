@@ -393,8 +393,10 @@ spec:
         # holds one. Pin it to the checkout root so a module's .mvn is never
         # read and only the root .mvn applies — a dependency key file the
         # manifest's verification must guard (project.Manifest.ProtectsPOMs).
-        # The property is forced last on the command line so the reviewed
-        # maven-args cannot re-point it.
+        # The exported MAVEN_BASEDIR is what pins it: the mvn launcher reads
+        # it before any command-line property, and the reviewed maven-args
+        # cannot change it. -Dmaven.multiModuleProjectDirectory is passed for
+        # consistency only; it does not change where Maven 3.9 reads .mvn.
         export MAVEN_BASEDIR="$SOURCE"
         set -- "-Dmaven.repo.local=$repository" -Dmaven.test.failure.ignore=true "$@" "-Dmaven.multiModuleProjectDirectory=$SOURCE"
         case ",$SERVICES," in
