@@ -24,7 +24,7 @@ import (
 )
 
 // TableVersion is the version of the signature table this release reads.
-const TableVersion = "ai-sdlc.check-infra-signatures/v1"
+const TableVersion = "ai-sdlc.check-infra-signatures/v2"
 
 // Bounds of one classification. MaxLogBytes is how much of one job log is
 // read, and so bounds the failed step's section that is matched: a failed
