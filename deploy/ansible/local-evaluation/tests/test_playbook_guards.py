@@ -25,7 +25,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[2]
-TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3', 'htpasswd', 'skopeo')
+TOOLS = ('oc', 'podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3', 'htpasswd', 'skopeo')
 CLUSTER = 'stub-test'
 PRODUCTION_SMOKE = {'rest-villains': '/api/villains/random', 'rest-heroes': '/api/heroes/random'}
 REPOSITORY = 'Example/App'
@@ -1100,15 +1100,31 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual([c for c in self.called('podman', 'exec') if 'sh' in c['argv']], [])
         self.assertEqual(self.scenario.get('imageBuilds', []), [])
 
-    def test_production_requires_explicit_reset_before_replacing_legacy_database(self):
-        values = self.production()
+    def assert_legacy_refusal_before_bootstrap(self, values):
         self.scenario['databaseVolumes'] = {
             'villains-db': {'name': 'data', 'persistentVolumeClaim': {'claimName': 'villains-db-data'}},
             'heroes-db': {'name': 'data', 'emptyDir': {}},
         }
         self.assertNotEqual(self.run_production(values), 0)
         self.assertIn('heroes-db uses emptyDir', self.output)
-        self.assertEqual(self.scenario.get('imageBuilds', []), [])
+        for call in self.called('kubectl'):
+            self.assertIn('get', call['argv'])
+            self.assertFalse({'apply', 'create', 'patch'} & set(call['argv']))
+        for tool in ('oc', 'skopeo'):
+            self.assertEqual(len(self.called(tool)), 0)
+        for verb in ('build', 'push', 'exec'):
+            self.assertEqual(len(self.called('podman', verb)), 0)
+        for key in ('builds', 'copies', 'imageBuilds'):
+            self.assertFalse(self.scenario.get(key), key)
+        self.assertFalse((self.state / 'production/project-manifest.openshift.json').exists())
+        self.assertFalse((self.state / 'production').exists())
+
+    def test_production_openshift_refuses_legacy_database_before_bootstrap(self):
+        self.assert_legacy_refusal_before_bootstrap(self.openshift())
+
+    def test_production_requires_explicit_reset_before_replacing_legacy_database(self):
+        values = self.production()
+        self.assert_legacy_refusal_before_bootstrap(values)
         values['ai_sdlc_production_db_legacy_reset'] = True
         self.assertEqual(self.run_production(values), 0)
         self.assertEqual(len(self.scenario['imageBuilds']), 2)

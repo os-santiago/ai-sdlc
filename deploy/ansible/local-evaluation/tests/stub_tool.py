@@ -327,6 +327,9 @@ def python3(s):
 
 
 def main():
+    if TOOL == 'oc':
+        log()
+        sys.exit('unexpected oc call')
     if TOOL == 'rm':
         log()
         os.execv(real('rm'), ['rm'] + ARGS)

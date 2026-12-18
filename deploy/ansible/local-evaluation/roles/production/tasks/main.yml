@@ -17,15 +17,11 @@
     tasks_from: ownership
   when: ai_sdlc_production_platform == 'kind'
 
-- name: Bootstrap on kind
-  ansible.builtin.include_tasks: kind.yml
-  when: ai_sdlc_production_platform == 'kind'
-
-- name: Bootstrap on OpenShift
-  ansible.builtin.include_tasks: openshift.yml
+- name: Check OpenShift cluster ownership and bind the recorded context
+  ansible.builtin.include_tasks: openshift-ownership.yml
   when: ai_sdlc_production_platform == 'openshift'
 
-# Check every database before changing any module. Only select the data
+# Check every database before either platform writes state. Only select the data
 # volume because run and tmp still use emptyDir on persistent installs.
 - name: Read the current database data volumes
   ansible.builtin.command:
@@ -50,6 +46,14 @@
   loop: "{{ ai_sdlc_production_data_volumes.results }}"
   loop_control:
     label: "{{ item.item.database_service }}"
+
+- name: Bootstrap on kind
+  ansible.builtin.include_tasks: kind.yml
+  when: ai_sdlc_production_platform == 'kind'
+
+- name: Bootstrap on OpenShift
+  ansible.builtin.include_tasks: openshift.yml
+  when: ai_sdlc_production_platform == 'openshift'
 
 - name: Create the production namespace
   ansible.builtin.include_tasks: namespace.yml
