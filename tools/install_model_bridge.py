@@ -44,6 +44,7 @@ KEEPER = 'ai-sdlc-bridge-keeper'
 KEEPER_IMAGE = 'registry.k8s.io/pause:3.10'
 CLIENT_WAIT_SECONDS = 180
 CLIENT_POLL_SECONDS = 5
+RELOAD_GRACE_SECONDS = 15
 NODE_CHECK_SECONDS = 10
 DOCS = 'docs/quickstart.md#local-model-bridge'
 SERVICE_DOCS = 'tools/local_model_service/README.md'
@@ -197,7 +198,7 @@ def admission(run, provider, addresses, url, credential=None):
 
 
 def wait_for_admission(run, provider, addresses, url, credential=None, seconds=CLIENT_WAIT_SECONDS,
-                       sleep=time.sleep, clock=time.monotonic, stream=None, config=None):
+                       sleep=time.sleep, clock=time.monotonic, stream=None, config=None, config_changed=False):
     """Block before the rollout until the bridge admits every node (HTTP 200
     from each), or raise ValueError naming model-bridge-client-denied at the
     deadline. Only HTTP 401/403 blocks: a node that cannot run the check or
@@ -205,6 +206,9 @@ def wait_for_admission(run, provider, addresses, url, credential=None, seconds=C
     stream = stream or sys.stderr
     deadline = clock() + seconds
     announced = False
+    grace_deadline = None
+    if config_changed:
+        grace_deadline = clock() + RELOAD_GRACE_SECONDS
     while True:
         statuses = admission(run, provider, addresses, url, credential)
         denied = sorted(n for n, s in statuses.items() if s in (401, 403))
@@ -220,6 +224,13 @@ def wait_for_admission(run, provider, addresses, url, credential=None, seconds=C
                   '--bridge-config PATH to let the installer add them); waiting up to %d s and checking every %d s...'
                   % (_models_url(url).rsplit('/v1/', 1)[0], listed, statuses[denied[0]], where, seconds,
                      CLIENT_POLL_SECONDS), file=stream, flush=True)
+        if config_changed and grace_deadline and clock() >= grace_deadline:
+            # If we've waited the grace period and still have denied nodes, raise immediately
+            raise ValueError('Model upstream denies the kind nodes (' + DENIED + '): the local model service at '
+                             + url + ' answered HTTP %s to %s. The local model service did not reload its '
+                             'allowlist within %d s, so it predates hot reload and must be restarted now '
+                             '(for example: systemctl restart ai-sdlc-local-maas); rerun the installer. '
+                             'Nothing was rolled out (%s)' % (statuses[denied[0]], listed, RELOAD_GRACE_SECONDS, DOCS))
         if clock() >= deadline:
             raise ValueError('Model upstream denies the kind nodes (' + DENIED + '): the local model service at '
                              + url + ' answered HTTP %s to %s. Add these addresses to "allowedClients" in the service '
@@ -341,5 +352,6 @@ def reconcile_clients(run, provider, addresses, url, credential=None, config=Non
     if needs_credential and credential is None:
         report.update(result='unverified', reason='model-upstream-credential-unavailable')
         return report
-    report.update((wait or wait_for_admission)(run, provider, addresses, url, credential, stream=stream, config=config))
+    report.update((wait or wait_for_admission)(run, provider, addresses, url, credential, stream=stream, config=config,
+                                               config_changed=update['changed'] if config is not None else False))
     return report

@@ -150,6 +150,33 @@ class AdmissionTests(unittest.TestCase):
         self.assertIn('allowedClients" in /x/config.json', text)
         self.assertEqual(clock.now, 2 * bridge.CLIENT_POLL_SECONDS)
 
+    def test_a_denied_node_with_changed_config_fails_immediately_after_grace(self):
+        clock = Clock()
+        with self.assertRaisesRegex(ValueError, r'model-bridge-client-denied\).*predates hot reload.*restart.*ai-sdlc-local-maas'):
+            bridge.wait_for_admission(self.scripted(401), 'podman', self.ADDRESSES, URL,
+                                      sleep=clock.sleep, clock=clock, config='/x/config.json', config_changed=True)
+        # Should have waited exactly the grace period
+        self.assertEqual(clock.now, bridge.RELOAD_GRACE_SECONDS)
+
+    def test_a_denied_node_with_unchanged_config_still_waits_full_time(self):
+        clock = Clock()
+        with self.assertRaisesRegex(ValueError, r'model-bridge-client-denied'):
+            bridge.wait_for_admission(self.scripted(401), 'podman', self.ADDRESSES, URL,
+                                      sleep=clock.sleep, clock=clock, config='/x/config.json', config_changed=False,
+                                      seconds=20)
+        # Should have waited the full time
+        self.assertEqual(clock.now, 20)
+
+    def test_a_denied_node_with_changed_config_gets_admitted_within_grace(self):
+        clock, stream = Clock(), io.StringIO()
+        report = bridge.wait_for_admission(self.scripted(401, 200), 'podman', self.ADDRESSES, URL,
+                                           sleep=clock.sleep, clock=clock, stream=stream, config='/x/config.json',
+                                           config_changed=True)
+        self.assertEqual(report['result'], 'admitted')
+        self.assertEqual(report['statuses'], {'trial-control-plane': 200})
+        # Should have only waited the grace period + one poll
+        self.assertEqual(clock.now, bridge.RELOAD_GRACE_SECONDS + bridge.CLIENT_POLL_SECONDS)
+
     def test_a_node_still_denied_at_the_deadline_stops_before_the_rollout(self):
         clock = Clock()
         with self.assertRaisesRegex(ValueError, r'model-bridge-client-denied\).*HTTP 401 to 10\.89\.0\.126 '
