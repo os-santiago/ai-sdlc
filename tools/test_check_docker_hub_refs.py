@@ -37,7 +37,7 @@ build:
 
 
 class Repository:
-    def __init__(self, files, allowlist=None, config=CONFIG):
+    def __init__(self, files, allowlist=None, config=CONFIG, pin='FROM %s\n' % BK):
         self.directory = tempfile.mkdtemp()
         self.root = Path(self.directory)
         for name, text in files.items():
@@ -48,6 +48,9 @@ class Repository:
             (self.root / '.github/docker-hub-allowlist.txt').write_text(allowlist)
         if config is not None:
             (self.root / '.github/buildkitd.toml').write_text(config)
+        if pin is not None:
+            (self.root / '.github/buildkit').mkdir(parents=True, exist_ok=True)
+            (self.root / '.github/buildkit/Containerfile').write_text(pin)
 
     def __enter__(self):
         return self.root
@@ -56,9 +59,9 @@ class Repository:
         shutil.rmtree(self.directory)
 
 
-def findings(jobs, allowlist=None, config=CONFIG, name='.github/workflows/w.yml'):
+def findings(jobs, allowlist=None, config=CONFIG, name='.github/workflows/w.yml', pin='FROM %s\n' % BK):
     with Repository({name: workflow(jobs) if name.startswith('.github/workflows') else jobs},
-                    allowlist, config) as root:
+                    allowlist, config, pin) as root:
         return [message for _, _, message in lint.check(root)]
 
 
@@ -219,6 +222,18 @@ class BuildKitRules(unittest.TestCase):
         self.assertEqual(findings(MIRRORED, config='[worker.oci]\n'),
                          ['must mirror docker.io through mirror.gcr.io'])
         self.assertEqual(findings(MIRRORED, config=None), ['must mirror docker.io through mirror.gcr.io'])
+
+    def test_buildkit_pin_file_must_match_the_builders_image(self):
+        # Dependabot updates .github/buildkit/Containerfile; the builders must follow it (#1363).
+        for pin in ('FROM moby/buildkit:v0.1.0@sha256:' + 'a' * 64 + '\n', '# FROM %s\n' % BK, None):
+            found = findings(MIRRORED, pin=pin)
+            self.assertEqual(len(found), 1, pin)
+            self.assertTrue(found[0].startswith('must be FROM ' + BK), found)
+        self.assertEqual(findings(MIRRORED), [])
+        self.assertEqual(findings(MIRRORED, pin='# The BuildKit image.\nFROM %s\n' % BK), [])
+
+    def test_the_repository_pin_file_matches_the_builders_image(self):
+        self.assertIn('\nFROM %s\n' % BK, (ROOT / '.github/buildkit/Containerfile').read_text())
 
 
 class Pins(unittest.TestCase):

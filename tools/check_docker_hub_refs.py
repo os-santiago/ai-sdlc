@@ -53,6 +53,8 @@ ALLOWLIST = Path('.github/docker-hub-allowlist.txt')
 MIRROR_HOST = 'mirror.gcr.io'
 MIRROR_STEP = 'tools/ci_docker_hub_mirror.py'
 BUILDKITD_CONFIG = '.github/buildkitd.toml'
+# Dependabot watches this file, so a new BuildKit release opens a pull request (#1363).
+BUILDKIT_PIN = '.github/buildkit/Containerfile'
 DOCKER_HUB_HOSTS = {'docker.io', 'index.docker.io', 'registry-1.docker.io', 'registry.hub.docker.com'}
 DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
 EXPLICIT_HUB = re.compile(r'(?<![\w.-])(?:(?:index\.|registry-1\.)?docker\.io/[\w./-]+(?:[:@][\w.:-]+)?'
@@ -247,6 +249,11 @@ def check(root):
             r'^\[registry\."docker\.io"\]\s*\n\s*mirrors\s*=\s*\["' + re.escape(MIRROR_HOST) + r'"\]',
             config.read_text(), re.M):
         findings.append((BUILDKITD_CONFIG, 1, 'must mirror docker.io through ' + MIRROR_HOST))
+    pin = root / BUILDKIT_PIN
+    if not pin.is_file() or not re.search(r'^FROM\s+' + re.escape(BUILDKIT_IMAGE) + r'\s*$', pin.read_text(), re.M):
+        findings.append((BUILDKIT_PIN, 1, 'must be FROM %s, the BuildKit image the builders use; when Dependabot '
+                         'updates it, update BUILDKIT_IMAGE in tools/ci_docker_hub_mirror.py and the workflows '
+                         'to match' % BUILDKIT_IMAGE))
     for entry, used in allowed.items():
         if not used:
             findings.append((ALLOWLIST.as_posix(), 1, 'unused allowlist entry ' + entry))
