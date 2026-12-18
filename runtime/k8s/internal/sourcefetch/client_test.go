@@ -204,6 +204,9 @@ func TestArchiveLocationAcceptsRepositoryCaseDifferences(t *testing.T) {
 	for _, value := range []string{
 		"https://codeload.github.com/owner/\u017ftack/legacy.tar.gz/" + testSHA,
 		"https://codeload.github.com/owner/stac\u212a/legacy.tar.gz/" + testSHA,
+		// percent-encoded forms decode into Path without RawPath, so they reach the ASCII-only comparison
+		"https://codeload.github.com/owner/%C5%BFtack/legacy.tar.gz/" + testSHA,
+		"https://codeload.github.com/owner/stac%E2%84%AA/tar.gz/" + testSHA,
 	} {
 		if _, err := unicodeRepo.archiveLocation(value, testSHA); !errors.Is(err, ErrSource) {
 			t.Fatalf("non-ASCII case-fold confusable %q accepted: err=%v", value, err)
