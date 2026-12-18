@@ -260,7 +260,7 @@ func (db *DB) StopVerificationWithDetail(ctx context.Context, c VerificationClai
 		// names one; each is recorded only under a live claim.
 		query += ` AND claim_until>clock_timestamp() AND expires_at>clock_timestamp()`
 	}
-	return db.WithTx(ctx, func(tx *sql.Tx) error {
+	return db.withVerificationStop(ctx, c.ID, decision, detail, func(tx *sql.Tx) error {
 		if AssertComponent(ctx, tx, "verifier") != nil {
 			return ErrExecution
 		}
@@ -277,7 +277,7 @@ func (db *DB) StopVerificationWithDetail(ctx context.Context, c VerificationClai
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return ErrExecution
 		}
-		return recordVerificationStop(ctx, tx, c.ID, decision, detail)
+		return nil
 	})
 }
 
@@ -290,6 +290,25 @@ var verificationStopDetailDropped = metrics.Default.NewCounter("ai_sdlc_verifica
 	"Verification stop records written without their already-satisfied review/evidence detail because the detail insert was refused.",
 	metrics.OneOf("decision", "no-failing-test", project.AlreadySatisfied))
 
+// Both stop paths update the request before attempting the optional record.
+// Report a dropped detail only once the fallback row is durable.
+func (db *DB) withVerificationStop(ctx context.Context, id, decision string, detail VerificationStopDetail, update func(*sql.Tx) error) error {
+	var dropped bool
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := update(tx); err != nil {
+			return err
+		}
+		var err error
+		dropped, err = recordVerificationStop(ctx, tx, id, decision, detail)
+		return err
+	})
+	if err == nil && dropped {
+		verificationStopDetailDropped.Inc(decision)
+		log.Printf("verification stop detail dropped verification_id=%s decision=%s review=%s evidence=%s: the detail insert was refused; the stop is recorded without it and stop feedback renders the generic refusal", id, decision, detail.Review, detail.Evidence)
+	}
+	return err
+}
+
 // recordVerificationStop inserts the stop record of a request the same
 // transaction just stopped. A failure (for example a verifier whose grants
 // predate 0050) rolls back only the record: readers then fall back to the
@@ -297,9 +316,8 @@ var verificationStopDetailDropped = metrics.Default.NewCounter("ai_sdlc_verifica
 // already-satisfied detail that is refused (a schema before 0079, or a
 // verifier whose grants predate it) is recorded again without the detail,
 // as before 0079: stop feedback then renders the generic refusal. The
-// fallback counts ai_sdlc_verification_stop_detail_dropped_total and warns,
-// so the missing detail is an operator signal, not silent (issue #1374).
-func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string, detail VerificationStopDetail) error {
+// result reports whether the fallback wrote a row without requested detail.
+func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string, detail VerificationStopDetail) (bool, error) {
 	detail = detail.recordable(decision)
 	attempt := func(query string, args ...any) (bool, error) {
 		if _, err := tx.ExecContext(ctx, `SAVEPOINT verification_stop`); err != nil {
@@ -316,14 +334,13 @@ func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string
 	if detail.Review != "" {
 		ok, err := attempt(`INSERT INTO verification_stops(verification_id,decision,review,evidence) VALUES($1,$2,$3,$4)`, id, decision, detail.Review, detail.Evidence)
 		if ok || err != nil {
-			return err
+			return false, err
 		}
-		verificationStopDetailDropped.Inc(decision)
-		log.Printf("verification stop detail dropped verification_id=%s decision=%s review=%s evidence=%s: the detail insert was refused; the stop is recorded without it and stop feedback renders the generic refusal", id, decision, detail.Review, detail.Evidence)
 	}
-	_, err := attempt(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, id, decision)
-	return err
+	ok, err := attempt(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, id, decision)
+	return ok && detail.Review != "", err
 }
+
 func verificationStopReason(reason string) bool {
 	switch reason {
 	case "expired", "revoked", "uncertain", "rejected", "comparison-failed":
@@ -394,7 +411,7 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 	if !ok {
 		return ErrExecution
 	}
-	return db.WithTx(ctx, func(tx *sql.Tx) error {
+	return db.withVerificationStop(ctx, c.ID, reason, detail, func(tx *sql.Tx) error {
 		if AssertComponent(ctx, tx, "verifier") != nil {
 			return ErrExecution
 		}
@@ -422,7 +439,7 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 			return ErrExecution
 		}
 		// The failure record exists only for these decide reasons.
-		return recordVerificationStop(ctx, tx, c.ID, reason, detail)
+		return nil
 	})
 }
 
