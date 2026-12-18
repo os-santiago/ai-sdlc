@@ -41,10 +41,11 @@ IMAGE_NAME = re.compile(r'containerfile|dockerfile', re.IGNORECASE)
 SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor'}
 WORKFLOWS = '.github/workflows'
 ACTIONS = '.github/actions'
-# A RUN or COPY heredoc (RUN <<EOF ... EOF): its body lines are not
-# instructions, so a Python "from x import y" there starts no stage (#1433).
-# Not a here-string (<<<).
-HEREDOC = re.compile(r'''(?i)^\s*(?:RUN|COPY)\b.*?(?<!<)<<-?\s*["']?([A-Za-z_][A-Za-z0-9_]*)["']?''')
+# A stage start: FROM [--flag=value ...] image [AS name], nothing else. A line
+# inside a RUN <<EOF heredoc such as Python's "from x import y" never fits
+# this grammar, so it starts no stage (#1433); every real FROM still does,
+# so heredoc text can never hide a later stage.
+STAGE = re.compile(r'(?i)FROM(?:\s+--\S+)*\s+\S+(?:\s+AS\s+\S+)?\s*$')
 
 
 def config_writes(body):
@@ -97,12 +98,9 @@ def logical_lines(text):
 
 def check_image_file(path, root):
     relative = path.relative_to(root).as_posix()
-    findings, configured, terminator = [], False, None
+    findings, configured = [], False
     for number, line in logical_lines(path.read_text()):
-        if terminator is not None and line.strip() == terminator:
-            terminator = None
-            continue
-        if terminator is None and re.match(r'(?i)FROM\s', line):
+        if STAGE.match(line.strip()):
             configured = False
         for match in APT_USE.finditer(line):
             if not covered(line, configured, match):
@@ -111,9 +109,6 @@ def check_image_file(path, root):
                 break
         if config_writes(line):
             configured = True
-        if terminator is None:
-            heredoc = HEREDOC.match(line)
-            terminator = heredoc.group(1) if heredoc else None
     return findings
 
 
