@@ -10,6 +10,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailure"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/cifailureflow"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergeflow"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
@@ -74,7 +75,11 @@ func TestCIFailureRepairDecidesBeforeTheStop(t *testing.T) {
 	if checks.reads != 1 || len(*outcomes) != 1 || (*outcomes)[0] != (cifailureflow.Outcome{State: "plan-ready", Checks: 1, Annotations: 1}) {
 		t.Fatal("decision", checks.reads, *outcomes)
 	}
-	if h.count(t, `SELECT count(*) FROM external_review_rounds`) != 0 || h.count(t, `SELECT count(*) FROM outbox`) != 0 {
+	// The legacy outbox is never truncated by the fixture and keeps rows
+	// other components' tests committed on the shared database, so a
+	// command is checked in the release manager's own authorized_outbox,
+	// scoped to this stage's repair operation.
+	if h.count(t, `SELECT count(*) FROM external_review_rounds`) != 0 || h.count(t, `SELECT count(*) FROM authorized_outbox WHERE operation='`+externalreview.Operation+`'`) != 0 {
 		t.Fatal("the decision recorded a round or a command")
 	}
 	if h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='`+store.MergeRequiredCheckFailed+`'`) != 1 {

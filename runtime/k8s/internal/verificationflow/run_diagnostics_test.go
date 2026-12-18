@@ -41,6 +41,41 @@ func TestRunDiagnosticsKeepOnlyFailedRunsSanitizedAgain(t *testing.T) {
 	}
 }
 
+// The failed= line lists at most maxListedFailures digests, then how many
+// more, without changing the diagnostic itself.
+func TestOperatorDiagnosticsCapTheFailedList(t *testing.T) {
+	ids := make([]string, 20)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("d%02d", i)
+	}
+
+	lines := OperatorDiagnostics(DecisionError{Reason: "x", Diagnostics: []RunDiagnostic{{Run: "cross", Repetition: 1, ExitCode: 1, Failed: ids}}})
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 line, got %d", len(lines))
+	}
+
+	expectedFailed := strings.Join(ids[:16], " ") + " (+4 more)"
+	expectedLine := `run=cross repetition=1 exitCode=1 failed="` + expectedFailed + `"`
+	if lines[0] != expectedLine {
+		t.Fatalf("expected %q, got %q", expectedLine, lines[0])
+	}
+
+	if len(ids) != 20 {
+		t.Fatalf("input slice was modified, expected 20, got %d", len(ids))
+	}
+
+	ids16 := ids[:16]
+	lines16 := OperatorDiagnostics(DecisionError{Reason: "x", Diagnostics: []RunDiagnostic{{Run: "cross", Repetition: 1, ExitCode: 1, Failed: ids16}}})
+	if len(lines16) != 1 {
+		t.Fatalf("expected 1 line, got %d", len(lines16))
+	}
+
+	expectedLine16 := `run=cross repetition=1 exitCode=1 failed="` + strings.Join(ids16, " ") + `"`
+	if lines16[0] != expectedLine16 {
+		t.Fatalf("expected %q, got %q", expectedLine16, lines16[0])
+	}
+}
+
 // The cross run never carries an excerpt (its result line stays free of
 // candidate-written text): its failed test digests are logged instead, so
 // an operator can confirm which tests failed on the base code with the

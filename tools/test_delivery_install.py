@@ -235,8 +235,8 @@ class DeliveryOptionTests(unittest.TestCase):
             self.assertNotIn('dependencyRefresh', values['delivery'])
 
     def test_the_refresh_is_refused_for_a_manifest_that_protects_no_mvn_config(self):
-        # The refresh's Maven reads .mvn at the checkout root — the Task pins
-        # MAVEN_BASEDIR and maven.multiModuleProjectDirectory to it
+        # The refresh's Maven reads .mvn at the checkout root — the Task exports
+        # MAVEN_BASEDIR as that root
         # (task-maven-dependencies.yaml) — so without a glob covering
         # .mvn/<anything> there a candidate could name a build extension the
         # refresh loads outside the sandbox (issue #1273).
