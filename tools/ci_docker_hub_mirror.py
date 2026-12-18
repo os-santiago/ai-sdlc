@@ -111,13 +111,13 @@ def pull(reference, delays=PULL_DELAYS, sleep=time.sleep):
         try:
             result = subprocess.run(['docker', 'pull', '--quiet', reference], timeout=PULL_TIMEOUT_SECONDS)
             if result.returncode == 0:
-                print('pulled %s on attempt %d' % (reference, attempt))
+                print('pulled %s on attempt %d' % (reference, attempt), flush=True)
                 return attempt
         except subprocess.TimeoutExpired:
             pass
         if delay is None:
             raise SystemExit('could not pull %s after %d attempts' % (reference, attempt))
-        print('pull of %s failed (attempt %d); retrying in %ds' % (reference, attempt, delay))
+        print('pull of %s failed (attempt %d); retrying in %ds' % (reference, attempt, delay), flush=True)
         sleep(delay)
 
 
@@ -146,7 +146,7 @@ def main(argv=None):
                              % (args.mirror, RELOAD_TIMEOUT_SECONDS, json.dumps(mirrors)))
         time.sleep(2)
     print('docker.io pulls use registry mirror %s; Docker Hub remains the fallback (daemon reports %s)'
-          % (args.mirror, json.dumps(mirrors)))
+          % (args.mirror, json.dumps(mirrors)), flush=True)
     for reference in ([BUILDKIT_IMAGE] if args.pull_buildkit else []) + args.pull:
         pull(reference)
     return 0
