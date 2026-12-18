@@ -1463,6 +1463,8 @@ class ForgetBridgeTests(up_tests.Base):
             'installer name dropped': valid.replace('# ai-sdlc-up managed', '# managed'),
             'byte order mark before header': '\ufeff' + bridge.render_env('', self.entries, self.owners),
             'header without comment sign': valid.replace('# ai-sdlc-up managed', 'ai-sdlc-up managed'),
+            'header joined to a commented assignment': valid.replace(bridge.STATE_PREFIX, '#OLD_DIR=/var/log' + bridge.STATE_PREFIX),
+            'header joined to an assignment': valid.replace(bridge.STATE_PREFIX, 'LOG_DIR=/var/log' + bridge.STATE_PREFIX),
         }
         for name, text in cases.items():
             self.env.write_text(text)
@@ -1484,7 +1486,10 @@ class ForgetBridgeTests(up_tests.Base):
 
     def test_unrelated_assignments_are_not_state(self):
         lines = ('LOG_DIR=/var/log/ai-sdlc-up', 'export NOTE=do-not-edit', '#OLD_DIR=/var/log/ai-sdlc-up',
-                 'MANAGED_CLUSTER_EGRESS_HINT=1', 'AI_SDLC_UP_MODE=managed')
+                 'MANAGED_CLUSTER_EGRESS_HINT=1', 'AI_SDLC_UP_MODE=managed',
+                 '# /etc/ai-sdlc-remote-caddy/caddy.env', '# Do not edit MODEL_HOST by hand',
+                 '# Only with acme-email.caddy installed (step 8): the ACME account contact.',
+                 '#ACME_EMAIL=you@example.net', '# CLUSTER_EGRESS entries are managed below')
         for flag in ('--plan', '--yes'):
             with self.subTest(flag=flag):
                 self.setUp()

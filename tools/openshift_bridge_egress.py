@@ -104,20 +104,16 @@ LOCK_SUFFIX = '.ai-sdlc-up.lock'
 # replace and can never disagree.
 STATE_STEM = '# ai-sdlc-up managed CLUSTER_EGRESS '
 STATE_PREFIX = STATE_STEM + 'entries (do not edit): '
-# A comment that, ignoring whitespace, case and separators, still carries any
-# distinctive part of the header is treated as a candidate managed-state
-# header, so a damaged header is refused instead of being read as absent. Only
-# the exact STATE_PREFIX is then accepted. An operator's own comment that just
-# names CLUSTER_EGRESS stays an ordinary comment.
-_ASSIGNMENT_LINE = re.compile(r'\s*(?:#\s*)?(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=')
-_STATE_MARKER_WORDS = ('aisdlcup', 'managedclusteregress', 'clusteregressentries', 'donotedit')
+# A line that, once case-folded and stripped of everything but [0-9a-z], still
+# holds either distinctive phrase of the header is a candidate header. It is
+# refused unless it is exactly STATE_PREFIX + JSON, so a damaged header, or one
+# joined to another line, never reads as absent. Each phrase is long enough that
+# ordinary variables, paths and prose don't contain it; damaging both at once
+# leaves nothing recognizable, which matches main.
+_STATE_MARKER_WORDS = ('aisdlcupmanaged', 'entriesdonotedit')
 
 
 def _is_state_marker(line):
-    # No leading '#' requirement: a BOM or another invisible prefix must not
-    # hide the header. Ordinary NAME=value assignments are never the header.
-    if _ASSIGNMENT_LINE.match(line):
-        return False
     folded = re.sub(r'[^0-9a-z]', '', line.casefold())
     return any(word in folded for word in _STATE_MARKER_WORDS)
 
