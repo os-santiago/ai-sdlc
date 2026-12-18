@@ -1453,6 +1453,10 @@ class ForgetBridgeTests(up_tests.Base):
             'float version': valid.replace('"version":1', '"version":1.0'),
             'unsupported version': valid.replace('"version":1', '"version":2'),
             'damaged prefix': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER_EGRESS broken'),
+            'tab after marker': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER_EGRESS\tentries'),
+            'space removed after marker': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER_EGRESSentries'),
+            'doubled space in marker': valid.replace('ai-sdlc-up managed', 'ai-sdlc-up  managed'),
+            'lowercased marker': valid.replace('managed CLUSTER_EGRESS', 'managed cluster_egress'),
         }
         for name, text in cases.items():
             self.env.write_text(text)
