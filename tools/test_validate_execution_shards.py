@@ -52,3 +52,12 @@ class ExecutionShardsTest(unittest.TestCase):
         ]:
             content = (workflows / (workflow + '.yml')).read_text()
             self.assertIn(f"{key}: [{', '.join(values)}]", content)
+
+    def test_local_validation_tracks_shard_inputs(self):
+        workflow = Path(__file__).resolve().parents[1] / '.github/workflows/local-validation.yml'
+        filters = [line for line in workflow.read_text().splitlines()
+                   if line.strip().startswith('paths:')]
+        self.assertEqual(len(filters), 2)
+        for line in filters:
+            for filename in (shards.__file__, shards.TABLE, __file__):
+                self.assertIn(f"'tools/{Path(filename).name}'", line)
