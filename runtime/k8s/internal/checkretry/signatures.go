@@ -180,6 +180,11 @@ func subNeeds(re *syntax.Regexp) []need {
 			return nil
 		}
 		s := string(re.Rune)
+		// regexp also matches RuneError against invalid bytes, which need
+		// not contain the UTF-8 encoding of the literal.
+		if strings.ContainsRune(s, utf8.RuneError) {
+			return nil
+		}
 		if re.Flags&syntax.FoldCase != 0 {
 			return []need{{any: []literal{{s: strings.Map(foldMin, s), fold: true}}}}
 		}

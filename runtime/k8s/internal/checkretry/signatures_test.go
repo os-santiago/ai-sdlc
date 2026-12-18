@@ -4,8 +4,10 @@ import (
 	"errors"
 	"io"
 	"os"
+	"regexp"
 	"regexp/syntax"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -406,6 +408,24 @@ func BenchmarkScanMatch(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if got, err := table.Scan(strings.NewReader(log), MaxLogBytes); err != nil || got != "registry-rate-limit" {
 			b.Fatal(got, err)
+		}
+	}
+}
+
+func TestMatchLineMalformedUTF8(t *testing.T) {
+	for _, pattern := range []string{`^.\x{FFFD}$`, `(?i)^a\x{FFFD}$`} {
+		table, err := ParseTable([]byte(`{"version":"` + TableVersion + `","description":"d","signatures":[{"id":"a","description":"d","anyOf":[{"allOf":[` + strconv.Quote(pattern) + `]}]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		re := regexp.MustCompile(pattern)
+		for _, line := range []string{"a\xff", "A\x80", "a\uFFFD", "a\xff\xff", "ab"} {
+			if got, want := table.MatchLine(line, true) == "a", re.MatchString(line); got != want {
+				t.Errorf("%q on %q: MatchLine matched %t, regexp matched %t", pattern, line, got, want)
+			}
+		}
+		if n, ok := needs(pattern); !ok || len(n) != 0 {
+			t.Errorf("%q: expected no required literal, got %v", pattern, n)
 		}
 	}
 }
