@@ -88,6 +88,11 @@ class ContainerfileRules(unittest.TestCase):
         body = "RUN apt-get -o 'Acquire::Retries=5' update && cli.js install --with-deps chromium\n"
         self.assertEqual(len(findings({'Containerfile': BASE + body})), 1)
 
+    def test_inline_option_in_the_same_command_does_not_cover_with_deps(self):
+        # -o cannot reach the apt run inside the Playwright driver
+        body = "RUN cli.js install --with-deps -o 'Acquire::Retries=5' chromium\n"
+        self.assertEqual(len(findings({'Containerfile': BASE + body})), 1)
+
     def test_echoing_the_setting_without_an_apt_conf_write_configures_nothing(self):
         # Printing Acquire::Retries is not writing it into apt.conf(.d): later
         # apt commands are still uncovered.
