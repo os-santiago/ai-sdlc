@@ -440,6 +440,15 @@ func TestDeclarationReviewRoundTwo(t *testing.T) {
 		"api/ITService.java":          false,
 		"api/src/test/TestCount.java": true,
 		"api/src/main/TestCount.java": false,
+		"api/conftest.py":             true,
+		"api/tests.py":                true,
+		"api/count_tests.py":          true,
+		"api/CountSpec.scala":         true,
+		"api/CountTest.php":           true,
+		"web/count.cy.ts":             true,
+		"api/Spec.scala":              false,
+		"api/contests.py":             false,
+		"api/count.cy.go":             false,
 	} {
 		if testPath(p) != want {
 			t.Errorf("testPath(%s) = %v", p, !want)

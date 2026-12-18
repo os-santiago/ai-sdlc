@@ -204,8 +204,11 @@ func documentation(p string) bool {
 // are code. Prefix forms ("TestCount", "ITCount") are not matched: names
 // such as "TestDataLoader" or "TestUtils" are often production code, and
 // under a test source root the directory already marks the file a test.
+// Additional patterns: pytest conftest/tests modules, ScalaTest specs,
+// PHPUnit tests and Cypress specs.
 var testFileName = regexp.MustCompile(`^(?:test_[^/]+\.py|[^/]+_test\.(?:go|py|rb|exs?|c|cc|cpp)|[^/]+_spec\.rb|` +
-	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|(?:[^/]+(?:Test|Tests|TestCase)|[^/]*[a-z0-9](?:IT|ITCase))\.(?:java|kt|kts|scala|groovy|cs))$`)
+	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|(?:[^/]+(?:Test|Tests|TestCase)|[^/]*[a-z0-9](?:IT|ITCase))\.(?:java|kt|kts|scala|groovy|cs)|` +
+	`conftest\.py|tests\.py|[^/]+_tests\.py|[^/]+Spec\.scala|[^/]+Test\.php|[^/]+\.cy\.(?:js|jsx|ts|tsx))$`)
 
 // testPath reports a path in a test directory or a file named as a test
 // (testFileName): tests accompany a change and never count as a surface of
