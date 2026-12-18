@@ -290,6 +290,25 @@ class HostCgroupTests(unittest.TestCase):
                 self.assertIn('Warning', err.getvalue())
                 self.assertNotIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
 
+    def test_docker_default_keeps_the_larger_stored_or_live_limit(self):
+        for layout in ('system.slice/docker-abc.scope', 'docker/abc'):
+            for stored, live in ((16384, 8192), (8192, 16384)):
+                with self.subTest(layout=layout, stored=stored), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / '4242').mkdir()
+                    (root / '4242/cgroup').write_text('0::/' + layout)
+                    scope = root / layout
+                    scope.mkdir(parents=True)
+                    (scope.parent / 'pids.max').write_text('max')
+                    (scope / 'pids.max').write_text(str(live))
+                    node = FakeNode(pids=stored, live=str(live), pid='4242')
+                    node.cgroup_files.append(scope / 'pids.max')
+                    want = dict(self.WANT, pidsLimitExplicit=False)
+                    budget = kind_nodes.effective_limit(node.run, 'docker', 'c', 'kind', {}, want,
+                                                        ['c-control-plane'], root, root)
+                    report = kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', want, root, root)
+                    self.assertEqual((budget, report['pidsLimit'], node.host['PidsLimit']), (16384, 16384, 16384))
+
     def test_default_reinstall_preserves_node_limit_under_external_cap(self):
         for provider, scope in [('docker', 'docker-abc.scope'), ('podman', 'libpod-abc.scope/container')]:
             with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
@@ -715,7 +734,7 @@ class InstallerWiringTests(unittest.TestCase):
 
     def drive(self, argv, installed_candidate=0, runtime_class=False, installed_fetch=0, node_limit=8192, existing=True,
               calls=None, workers=0, full=None, running_candidate=0, shared=False, envs=None, fail_create=False,
-              isolated=False):
+              isolated=False, override_path=None):
         import os
         import subprocess
         import offline_runtime
@@ -807,10 +826,15 @@ class InstallerWiringTests(unittest.TestCase):
                  patch.object(install, 'read_resource', return_value=policy), \
                  patch.object(offline_runtime, 'install', side_effect=AssertionError('nodes first')), extra:
                 try:
+                    if override_path is None:
+                        os.environ.pop('CONTAINERS_CONF_OVERRIDE', None)
+                    else:
+                        os.environ['CONTAINERS_CONF_OVERRIDE'] = str(override_path)
                     install.main(argv + ['--cluster', 'c', '--provider', 'podman'])
                 finally:
                     for env, _ in envs or []:
-                        self.assertFalse(Path(env['CONTAINERS_CONF_OVERRIDE']).exists())
+                        if override_path is None:
+                            self.assertFalse(Path(env['CONTAINERS_CONF_OVERRIDE']).exists())
         return applied
 
     def test_workers_flow_through_to_tekton_probes_and_max_pods(self):
@@ -904,6 +928,21 @@ class InstallerWiringTests(unittest.TestCase):
                 self.assertTrue(any(cmd[:2] == ['podman', 'update'] for cmd in calls))
                 self.assertIn('Warning', err.getvalue())
                 self.assertIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
+
+    def test_podman_create_preserves_operator_override(self):
+        envs, err = [], io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'operator.conf')
+            network = '[network]\nnetwork_backend = "netavark"\n'
+            path.write_text(network)
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(self.Reached):
+                    self.drive(['local', '--node-pids-limit', '16384'], existing=False, envs=envs, override_path=path)
+            self.assertEqual(envs[0][0]['CONTAINERS_CONF_OVERRIDE'], str(path))
+            self.assertEqual(envs[0][1], network)
+            self.assertEqual(path.read_text(), network)
+            self.assertIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
+            self.assertIn('pids_limit = 16384', err.getvalue())
 
     def test_a_new_podman_cluster_is_created_with_the_requested_pids_limit(self):
         # Issue #1370: podman 4.9 keeps reporting the creation value in

@@ -25,7 +25,9 @@ it creates the cluster and reconciles them on every later run.
 The pid limit is reconciled to `--node-pids-limit` when given. Without the
 option it is raised to the default when lower (or unlimited), and a larger
 limit set earlier is kept, like the memory and CPU caps, which are set when
-requested and left as they are otherwise. Lowering a pid limit or memory cap
+requested and left as they are otherwise. Docker keeps the largest finite
+value among the default, the stored limit and the live inner limit. Podman
+ignores the stored limit because it can be stale. Lowering a pid limit or memory cap
 requires the node's current use plus 10% to fit below the new value. The pid
 limit is written on every run: podman nests the node in
 `libpod-<id>.scope/container`, so the value visible inside the node is only
@@ -228,7 +230,9 @@ effective limit is wrong, verification fails and the error names both the
 cgroup levels and the inspect value. To keep the stored value right from the start, a new cluster is
 created with a scoped containers.conf (`pids_limit`) selected through
 `CONTAINERS_CONF_OVERRIDE` for the `kind create cluster` call. The installer removes
-the temporary file even if creation fails. Existing nodes keep their original
+the temporary file even if creation fails. If you already set
+`CONTAINERS_CONF_OVERRIDE`, the installer preserves it and warns you to set
+`pids_limit` under `[containers]` in that file for creation. Existing nodes keep their original
 inspect values.
 
 ## Dependent bounds

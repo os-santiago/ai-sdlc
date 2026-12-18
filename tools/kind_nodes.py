@@ -301,19 +301,19 @@ def live_pids(run, provider, node, cgroup_root=CGROUP_ROOT, proc=Path('/proc')):
             'levels': {'container': inner, **ancestors, **runtime}}
 
 
-def target_limit(current, want):
+def target_limit(current, want, docker_stored=None):
     """The pid limit a node is reconciled to: the requested value, or without
     --node-pids-limit the default unless the node already has a larger one."""
-    if not want.get('pidsLimitExplicit', True) and current is not None and current > want['pidsLimit']:
-        return current
-    return want['pidsLimit']
+    if want.get('pidsLimitExplicit', True):
+        return want['pidsLimit']
+    return max(value for value in (want['pidsLimit'], current, docker_stored) if value is not None)
 
 
 def effective_limit(run, provider, cluster, kind, env, want, names=None,
                     cgroup_root=CGROUP_ROOT, proc=Path('/proc')):
     """The smallest pid limit the nodes will have after reconciliation, which
-    is what the pid budget must be checked against. The live cgroups decide:
-    a larger limit that inspect forgot to record (podman 4.9) is kept."""
+    is what the pid budget must be checked against. Docker also honors a
+    higher stored limit by default. Podman 4.9 inspect data can be stale."""
     if names is None:
         names = _command(run, [kind, 'get', 'nodes', '--name', cluster], env=env, check=True).stdout.split()
     if not names:
@@ -321,7 +321,10 @@ def effective_limit(run, provider, cluster, kind, env, want, names=None,
     limits = []
     for name in names:
         live = live_pids(run, provider, name, cgroup_root, proc)
-        limits.append(_smallest([target_limit(live['inner'], want), live['ancestor']]))
+        stored = None
+        if provider == 'docker' and not want.get('pidsLimitExplicit', True):
+            stored = inspect(run, provider, name)['pidsLimit']
+        limits.append(_smallest([target_limit(live['inner'], want, stored), live['ancestor']]))
     return min(limits)
 
 
@@ -372,7 +375,7 @@ def apply(run, provider, cluster, node, want, cgroup_root=CGROUP_ROOT, proc=Path
     if current['cluster'] != cluster:
         raise ValueError('Kind node container ownership mismatch: ' + node)
     before = live_pids(run, provider, node, cgroup_root, proc)
-    target = target_limit(before['inner'], want)
+    target = target_limit(before['inner'], want, current['pidsLimit'] if provider == 'docker' else None)
     args = []
     changed = before['node'] != target or (provider == 'docker' and current['pidsLimit'] != target)
     if before['inner'] is None or before['inner'] > target:
@@ -421,8 +424,14 @@ def create_env(env, provider, want):
     keeps reporting the creation value in inspect (#1370), and an existing
     node keeps its creation value, so a new cluster is created with the
     limit rather than only updated to it later. The file sets only
-    pids_limit; the rest of the containers.conf chain still applies."""
+    pids_limit; the rest of the containers.conf chain still applies. An
+    existing operator override takes precedence over the temporary file."""
     if provider != 'podman' or not want:
+        yield env
+        return
+    if env.get('CONTAINERS_CONF_OVERRIDE'):
+        print('Warning: preserving CONTAINERS_CONF_OVERRIDE. Set pids_limit = %d under [containers] '
+              'in that file to apply the limit at creation.' % want['pidsLimit'], file=sys.stderr)
         yield env
         return
     with tempfile.NamedTemporaryFile(mode='w', prefix='kind-containers-', suffix='.conf') as config:
