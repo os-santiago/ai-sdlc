@@ -641,3 +641,27 @@ func TestDeclarationReviewRoundTwo(t *testing.T) {
 		}
 	}
 }
+
+func TestTitleScopeAmbiguousWithAssetTooling(t *testing.T) {
+	for _, name := range []string{"webui", "resources"} {
+		t.Run(name, func(t *testing.T) {
+			asset := "src/main/" + name
+			app := asset + "/src/app.ts"
+			service := "services/" + name
+			files := []string{"pom.xml", asset + "/package.json", app, service + "/pom.xml"}
+			d, ok := DeclaredModule("fix("+name+"): update app", "")
+			if !ok || !d.FromTitle {
+				t.Fatalf("expected title declaration, got %+v", d)
+			}
+			if ModuleMismatch(d, files, []string{app}, nil) {
+				t.Error("ambiguous title refused an asset change")
+			}
+			if got := ModuleDirectories(d, files); got != nil {
+				t.Errorf("ambiguous title resolved to %v", got)
+			}
+			if !ModuleMismatch(Declaration{Module: service, FromTitle: true}, files, []string{app}, nil) {
+				t.Error("qualified service title accepted an asset change")
+			}
+		})
+	}
+}

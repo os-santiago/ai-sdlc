@@ -147,16 +147,12 @@ func assetRoot(dir string) bool {
 
 // moduleRoots are the directories of a repository tree, given by its file
 // paths, that hold a build file of their own; the repository root is never
-// one. For a title-only declaration a build file under an asset source
-// root (assetRoot) marks none.
-func moduleRoots(files []string, titleOnly bool) map[string]bool {
+// one. Keep asset tooling here so title matching can detect ambiguity.
+func moduleRoots(files []string) map[string]bool {
 	roots := map[string]bool{}
 	for _, f := range files {
 		dir, base := path.Split(f)
 		if dir = strings.TrimSuffix(dir, "/"); dir == "" || !slices.Contains(buildFiles, base) {
-			continue
-		}
-		if titleOnly && assetRoot(dir) {
 			continue
 		}
 		roots[dir] = true
@@ -189,7 +185,7 @@ func ModuleDirectories(d Declaration, files []string) []string {
 	if !ValidModuleName(d.Module) {
 		return nil
 	}
-	roots := moduleRoots(files, d.FromTitle)
+	roots := moduleRoots(files)
 	var dirs []string
 	anchored := false
 	if namesDirectory(d.Module, files) {
@@ -209,6 +205,11 @@ func ModuleDirectories(d Declaration, files []string) []string {
 		if strings.HasSuffix(dir, suffix) {
 			addName(&dirs, dir)
 		}
+	}
+	// A title matching asset tooling may refer to those assets, even
+	// when a real module shares the same suffix. Judge neither.
+	if d.FromTitle && slices.ContainsFunc(dirs, assetRoot) {
+		return nil
 	}
 	if !anchored && len(dirs) > 0 && existingDirectory(d.Module, files) {
 		if d.FromTitle {
@@ -241,7 +242,7 @@ func namesDirectory(name string, files []string) bool {
 	if existingDirectory(name, files) {
 		return true
 	}
-	for dir := range moduleRoots(files, false) {
+	for dir := range moduleRoots(files) {
 		if strings.HasSuffix(dir, "/"+name) {
 			return true
 		}
