@@ -7,8 +7,12 @@ import (
 	"time"
 )
 
-// WithDeploymentController excludes other reconcilers for this database. It is not
-// execution authority: every effect still requires its durable claim fences.
+// WithDeploymentController excludes competing reconcilers while its session
+// holds the lock. Probes cancel work cooperatively. An independent transaction
+// can commit before loss is observed, including during a blocked retry.
+// Durable claims fence deployment effects separately from session liveness.
+// Work must report an abort as an error. Nil means completed work, even if
+// cancellation raced its commit. Proven loss and failed unlock still surface.
 // The dedicated session never returns to the pool while holding its lock.
 func (db *DB) WithDeploymentController(ctx context.Context, work func(context.Context) error) (acquired bool, err error) {
 	if db == nil || db.Pool == nil || work == nil {
@@ -44,6 +48,7 @@ func (db *DB) WithDeploymentController(ctx context.Context, work func(context.Co
 	}()
 	active, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	done := make(chan struct{})
+	var lost bool // Published by closing done.
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(time.Second)
@@ -71,16 +76,25 @@ func (db *DB) WithDeploymentController(ctx context.Context, work func(context.Co
 					e = check()
 				}
 				stop()
-				if e != nil || !owned {
+				lost = e == nil && !owned
+				if e != nil || lost {
 					cancel()
 					return
 				}
 			}
 		}
 	}()
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		<-done
+		// A probe already in flight may establish loss after work returns.
+		if lost && !errors.Is(err, context.Canceled) {
+			err = errors.Join(err, context.Canceled)
+		}
+	}()
 	err = work(active)
-	if active.Err() != nil {
+	// Only an unsuccessful callback needs additional cancellation context.
+	if err != nil && active.Err() != nil {
 		err = errors.Join(err, active.Err())
 	}
 	return true, err

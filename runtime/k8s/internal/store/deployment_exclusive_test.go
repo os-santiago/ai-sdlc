@@ -16,6 +16,7 @@ import (
 type controllerSession struct {
 	driver.Conn
 	probeErrors             int
+	retryRelease            chan struct{}
 	lost, unlockError       bool
 	probes, unlocks, closes int
 }
@@ -31,6 +32,13 @@ func (s *controllerSession) QueryContext(ctx context.Context, query string, _ []
 		return controllerRow{true}, nil
 	case strings.Contains(query, "pg_locks"):
 		s.probes++
+		if s.probes == 2 && s.retryRelease != nil {
+			select {
+			case <-s.retryRelease:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		if s.probes <= s.probeErrors {
 			return nil, errors.New("probe unavailable")
 		}
@@ -65,19 +73,24 @@ func (r controllerRow) Next(dest []driver.Value) error {
 
 func TestDeploymentControllerProbe(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		probeErrors int
-		lost, abort bool
-		wantProbes  int
+		name                       string
+		probeErrors                int
+		lost, blocked, cooperative bool
+		wantProbes                 int
 	}{
-		{"transient", 1, false, false, 2},
-		{"lost", 0, true, true, 1},
-		{"lost after transient", 1, true, true, 2},
-		{"unconfirmed", 2, false, true, 2},
+		{"transient", 1, false, false, false, 2},
+		{"lost", 0, true, false, false, 1},
+		{"lost after transient", 1, true, false, false, 2},
+		{"blocked retry loses lock", 1, true, true, false, 2},
+		{"unconfirmed in-flight commit", 2, false, false, false, 2},
+		{"unconfirmed cooperative abort", 2, false, false, true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := &controllerSession{probeErrors: tc.probeErrors, lost: tc.lost}
+				if tc.blocked {
+					s.retryRelease = make(chan struct{})
+				}
 				db := &DB{Pool: sql.OpenDB(s)}
 				defer db.Pool.Close()
 				commits := 0
@@ -85,20 +98,32 @@ func TestDeploymentControllerProbe(t *testing.T) {
 					synctest.Wait()
 					time.Sleep(time.Second)
 					synctest.Wait()
-					// An in-flight commit can succeed despite a concurrent cancellation.
-					if !tc.abort || active.Err() == nil {
-						commits++
+					wantCanceled := !tc.blocked && (tc.lost || tc.probeErrors == 2)
+					if (active.Err() != nil) != wantCanceled || s.probes != tc.wantProbes {
+						t.Errorf("before commit: active=%v probes=%d", active.Err(), s.probes)
+					}
+					if tc.cooperative && active.Err() != nil {
+						return active.Err()
+					}
+					// Once dispatched, a commit can succeed despite cancellation.
+					commits++
+					if tc.blocked {
+						close(s.retryRelease)
 					}
 					return nil
 				})
-				if tc.abort {
-					if !errors.Is(err, context.Canceled) || commits != 0 {
-						t.Errorf("expected cancellation before commit, got err=%v commits=%d", err, commits)
-					}
-				} else if err != nil || commits != 1 {
-					t.Errorf("expected successful commit, got err=%v commits=%d", err, commits)
+				wantCommits := 1
+				if tc.cooperative {
+					wantCommits = 0
 				}
-				if !acquired || s.probes != tc.wantProbes || s.unlocks != 1 {
+				if tc.lost || tc.cooperative {
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("expected cancellation, got %v", err)
+					}
+				} else if err != nil {
+					t.Errorf("committed work returned %v", err)
+				}
+				if commits != wantCommits || !acquired || s.probes != tc.wantProbes || s.unlocks != 1 {
 					t.Fatalf("acquired=%v err=%v commits=%d probes=%d unlocks=%d", acquired, err, commits, s.probes, s.unlocks)
 				}
 			})
