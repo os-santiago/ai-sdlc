@@ -18,9 +18,9 @@
 ALTER TABLE verification_stops DROP CONSTRAINT verification_stops_review_decision_check;
 ALTER TABLE verification_stops ADD CONSTRAINT verification_stops_review_decision_check
     CHECK ((review = '' OR decision = 'already-satisfied' OR (decision = 'no-failing-test' AND review <> 'confirmed'))
-        AND (evidence = '' OR review <> ''));
+        AND (evidence = '' OR review <> '')) NOT VALID;
 
 ALTER TABLE stop_feedback DROP CONSTRAINT stop_feedback_stop_check;
 ALTER TABLE stop_feedback ADD CONSTRAINT stop_feedback_stop_check
     CHECK (stop IN ('generation-no-change', 'repair-no-change', 'generation-stopped', 'verification-refused', 'verification-stopped', 'criterion-conflict',
-        'already-satisfied-unconfirmed', 'already-satisfied-unconfirmed-modified', 'module-mismatch'));
+        'already-satisfied-unconfirmed', 'already-satisfied-unconfirmed-modified', 'module-mismatch')) NOT VALID;
