@@ -371,6 +371,7 @@ func TestScopeFitOutOfScopeDeclarationEdges(t *testing.T) {
 		"Modules: frontend and others: packages/web/src/features/search": false,
 		"Modules: frontend, other packages-web":                          false,
 		"Modules: frontend, and more tests":                              false,
+		"Modules: frontend and others, etc.":                             true,
 	} {
 		if e := estimate(s, "Do it", body+"\n\n## Acceptance criteria\n- It works.\n"); e.OutOfBounds != want {
 			t.Errorf("%q: OutOfBounds = %v", body, e.OutOfBounds)
