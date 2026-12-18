@@ -88,6 +88,11 @@ class ContainerfileRules(unittest.TestCase):
         body = "RUN apt-get -o 'Acquire::Retries=5' update && cli.js install --with-deps chromium\n"
         self.assertEqual(len(findings({'Containerfile': BASE + body})), 1)
 
+    def test_inline_option_in_the_same_command_does_not_cover_with_deps(self):
+        # -o cannot reach the apt run inside the Playwright driver
+        body = "RUN cli.js install --with-deps -o 'Acquire::Retries=5' chromium\n"
+        self.assertEqual(len(findings({'Containerfile': BASE + body})), 1)
+
     def test_echoing_the_setting_without_an_apt_conf_write_configures_nothing(self):
         # Printing Acquire::Retries is not writing it into apt.conf(.d): later
         # apt commands are still uncovered.
@@ -135,6 +140,42 @@ class ContainerfileRules(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0][1], 5)
 
+    def test_a_from_line_inside_a_heredoc_is_not_a_stage(self):
+        body = BASE + CONFIG + "RUN <<EOF\nfrom pathlib import Path\nEOF\n" + INSTALL
+        self.assertEqual(findings({'Containerfile': body}), [])
+
+    def test_a_heredoc_body_is_still_checked_for_apt(self):
+        body = BASE + "RUN <<EOF\napt-get install -y curl\nEOF\n"
+        found = findings({'Containerfile': body})
+        self.assertEqual(len(found), 1)
+        self.assertIn('Acquire::Retries', found[0][2])
+
+    def test_a_stage_after_a_heredoc_still_resets(self):
+        body = BASE + CONFIG + "RUN <<EOF\necho hi\nEOF\n" + 'FROM ubuntu:noble AS second\n' + INSTALL
+        found = findings({'Containerfile': body})
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][1], 7)
+
+    def test_python_from_imports_in_a_heredoc_start_no_stage(self):
+        for line in ('from pathlib import Path', 'from . import x', 'from x import y as z', 'FROM x import y', 'from'):
+            body = BASE + CONFIG + 'RUN <<EOF\n%s\nEOF\n' % line + INSTALL
+            self.assertEqual(findings({'Containerfile': body}), [], line)
+
+    def test_real_stage_forms_still_reset(self):
+        for stage in ('FROM ubuntu:noble', 'from ubuntu:noble AS second', 'FROM --platform=$BUILDPLATFORM x AS b',
+                      'FROM  x  as  b  ', '  FROM x AS b'):
+            found = findings({'Containerfile': BASE + CONFIG + INSTALL + stage + '\n' + INSTALL})
+            self.assertEqual(len(found), 1, stage)
+
+    def test_heredoc_text_never_hides_a_later_stage(self):
+        # Shell text a heredoc tracker could misread as an open heredoc
+        # (#1453 audit): the next FROM must still start a stage.
+        for text in ('RUN echo "a <<b"\n', 'RUN python3 -c "print(1<<x)"\n', 'RUN echo $((1 << N))\n',
+                     'RUN <<EOF\necho hi \\\nEOF\n', 'RUN <<END-OF\necho hi\nEND-OF\n',
+                     'RUN <<EOF\necho hi\n', 'RUN cat <<< word\n'):
+            body = BASE + CONFIG + text + 'FROM ubuntu:noble AS second\n' + INSTALL
+            self.assertEqual(len(findings({'Containerfile': body})), 1, text)
+
     def test_config_with_zero_value_is_reported_as_missing(self):
         zero_config = "RUN printf 'Acquire::Retries \"0\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
         found = findings({'Containerfile': BASE + zero_config})
@@ -147,6 +188,70 @@ class ContainerfileRules(unittest.TestCase):
         # A digit later on the line (the file name 80retries) is not the value.
         ten = "RUN printf 'Acquire::Retries \"10\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
         self.assertEqual(findings({'Containerfile': BASE + ten}), [])
+
+    def test_option_names_are_case_insensitive(self):
+        lower_case = "RUN printf 'acquire::retries \"5\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
+        self.assertEqual(findings({'Containerfile': BASE + lower_case}), [])
+
+        upper_case = BASE + 'RUN apt-get -o ACQUIRE::RETRIES=3 install -y curl\n'
+        self.assertEqual(findings({'Containerfile': upper_case}), [])
+
+    def test_inline_zero_retries_do_not_cover(self):
+        zero_retries = BASE + 'RUN apt-get -o Acquire::Retries=0 install -y curl\n'
+        found = findings({'Containerfile': zero_retries})
+        self.assertEqual(len(found), 1)
+
+        # apt keeps the last value given for an option.
+        last_two = BASE + 'RUN apt-get -o Acquire::Retries=0 -o Acquire::Retries=2 install -y curl\n'
+        self.assertEqual(findings({'Containerfile': last_two}), [])
+        last_zero = BASE + 'RUN apt-get -o Acquire::Retries=2 -o Acquire::Retries=0 install -y curl\n'
+        self.assertEqual(len(findings({'Containerfile': last_zero})), 1)
+
+    def test_an_inline_zero_overrides_the_config_files(self):
+        found = findings({'Containerfile': BASE + CONFIG + 'RUN apt-get -o acquire::retries=0 install -y curl\n'})
+        self.assertEqual(len(found), 1)
+        self.assertEqual(findings({'Containerfile': BASE + CONFIG + 'RUN apt-get -o Acquire::Retries=2 install\n'}), [])
+
+    def test_a_trailing_comment_is_not_part_of_the_command(self):
+        found = findings({'Containerfile': BASE + 'RUN apt-get install -y curl # -o Acquire::Retries=3\n'})
+        self.assertEqual(len(found), 1)
+
+    def test_values_are_read_as_apt_reads_numbers(self):
+        for value, configured in (('+0', False), ('-1', False), ('0x0', False), ('08', False),
+                                  ('0x2', True), ('05', True), ('+3', True), ('10', True)):
+            inline = BASE + 'RUN apt-get -o Acquire::Retries=%s install -y curl\n' % value
+            self.assertEqual(findings({'Containerfile': inline}) == [], configured, value)
+            written = "RUN printf 'Acquire::Retries \"%s\";' > /etc/apt/apt.conf.d/80retries\n" % value
+            self.assertEqual(findings({'Containerfile': BASE + written + INSTALL}) == [], configured, value)
+
+    def test_retry_delay_alone_is_not_configured(self):
+        # Acquire::Retries::Delay names another option; it sets no retry count (#1433).
+        delay = "RUN printf 'Acquire::Retries::Delay \"true\";' > /etc/apt/apt.conf.d/80retries\n"
+        body = BASE + delay + INSTALL
+        found = findings({'Containerfile': body})
+        self.assertEqual(len(found), 1)
+        self.assertIn('Acquire::Retries', found[0][2])
+
+    def test_retry_delay_next_to_retries_passes(self):
+        both = ("RUN printf 'Acquire::Retries \"5\"; Acquire::Retries::Delay \"true\";'"
+                " > /etc/apt/apt.conf.d/80retries\n")
+        body = BASE + both + INSTALL
+        self.assertEqual(findings({'Containerfile': body}), [])
+
+    def test_a_longer_option_name_is_not_configured(self):
+        longer = "RUN printf 'Acquire::RetriesMax \"5\";' > /etc/apt/apt.conf.d/80retries\n"
+        self.assertEqual(len(findings({'Containerfile': BASE + longer + INSTALL})), 1)
+
+    def test_inline_retry_delay_option_does_not_cover(self):
+        body = BASE + 'RUN apt-get -o Acquire::Retries::Delay=true install -y curl\n'
+        found = findings({'Containerfile': body})
+        self.assertEqual(len(found), 1)
+        self.assertIn('Acquire::Retries', found[0][2])
+
+    def test_leading_zero_value_counts_as_retries(self):
+        # "05" is five retries, not zero: the (?!\d) guard.
+        body = BASE + "RUN printf 'Acquire::Retries \"05\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
+        self.assertEqual(findings({'Containerfile': body}), [])
 
 
 class WorkflowRules(unittest.TestCase):
@@ -203,6 +308,11 @@ class Main(unittest.TestCase):
         with Repository({'Containerfile': BASE + CONFIG + INSTALL}) as root:
             with mock.patch('sys.stdout', new_callable=io.StringIO):
                 self.assertEqual(lint.main(['--root', str(root)]), 0)
+
+    def test_node_modules_and_vendor_are_skipped(self):
+        files = {'node_modules/x/Dockerfile': BASE + INSTALL,
+                 'vendor/y/Containerfile': BASE + INSTALL}
+        self.assertEqual(findings(files), [])
 
 
 if __name__ == '__main__':

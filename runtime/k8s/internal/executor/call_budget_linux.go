@@ -48,6 +48,10 @@ const callPublishAttempts = 3
 // variable only for tests.
 var callPublishPause = 250 * time.Millisecond
 
+// callPublishSleep is how PublishCallBudget pauses between tries; a variable
+// only for tests.
+var callPublishSleep = time.Sleep
+
 // PublishCallBudget links the call budget marker exclusively, like
 // PublishStop: a second marker, or one already present, is refused.
 func PublishCallBudget(parent string, c CallBudget) error {
@@ -71,7 +75,7 @@ func publishRetried(attempts int, pause time.Duration, publish func() error) err
 		if err == nil || n >= attempts {
 			return err
 		}
-		time.Sleep(pause)
+		callPublishSleep(pause)
 	}
 }
 

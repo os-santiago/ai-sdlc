@@ -448,7 +448,9 @@ def _workflow_jobs(root):
          'versions': {'java': ..., 'node': ...}, 'filtered': None or why,
          'matrix': 'none'|'expanded'|'unresolved', 'unresolved': None or why,
          'anonymousPulls': whether neither the workflow's environment nor the
-         job names an image-name override or a registry login}
+         job names an image-name override or a registry login (never for a
+         job that calls a reusable workflow, which this scan does not read),
+         'reusable': whether the job calls a reusable workflow}
 
     A job reports one check per matrix combination: "<name> (<values>)", or
     its name with ${{ matrix.<axis> }} replaced when the name uses them. When
@@ -487,7 +489,10 @@ def _workflow_jobs(root):
         for job_id, block in _job_blocks(text):
             job = _job(job_id, block)
             job.update(workflow=workflow.name, filtered=filtered)
-            job['anonymousPulls'] = _anonymous_pulls(environment + block)
+            # A job that calls a reusable workflow pulls what the called
+            # workflow pulls, and this scan does not read it: no advice
+            # rather than a false alarm (#1433).
+            job['anonymousPulls'] = not job['reusable'] and _anonymous_pulls(environment + block)
             jobs.append(job)
     return jobs
 
@@ -760,7 +765,7 @@ def _job(job_id, block):
     versions = {k: _visible(v)[:64] for k, v in versions.items() if _visible(v)}
     return {'id': job_id, 'contexts': contexts, 'runs': runs, 'commands': commands, 'versions': versions,
             'matrix': state,
-            'unresolved': why}
+            'unresolved': why, 'reusable': reusable}
 
 
 def _visible(text):
