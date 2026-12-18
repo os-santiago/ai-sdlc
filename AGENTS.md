@@ -25,15 +25,17 @@ preserved only by the `deprecated-github-actions-runtime-2026-11-14` tag.
 
 ## Testing expectations
 
-These rules come from repeated review findings in this repository. Apply them before requesting review.
+These rules come from repeated review findings in this repository. They apply to changed behavior. A typo or wording fix needs none of them.
 
 - **Bug fixes** start with a test that fails for the reported reason.
-- **Refusal and zero-write guards** (installer preflight, delivery refusals, `init-manifest`/`quickstart` stops): test at the outermost entry point with only external tools stubbed. Assert the complete ordered trace of calls and that nothing was written, including when the refusal comes from the last module rather than the first.
-- **Parsers, classifiers and heuristics** (scope checks, workflow scanning, retry signatures): a change must never be worse than `main` for any input. Compare against `main`, and against a reference parser where one exists, over generated mutations (spacing, quoting, escapes, indentation, case, malformed bytes). Refuse explicitly when an input can't be read with certainty.
-- **Leases, claims, retries and time:** test both sides of each ownership check, a paused holder as well as a dead one, and clocks moving in both directions. Count external effects, not only the final state.
+- **Refusal guards** (installer preflight, delivery refusals, `init-manifest`/`quickstart` stops): test at the outermost entry point with only external tools stubbed. Name the side effects the refusal must not cause (writes, applies, builds, pulls) and assert their absence over the complete ordered trace of calls. Assert the diagnostics it must produce (logs, metrics, messages) separately. For batch operations, cover a refusal on the last item as well as the first.
+- **Parsers, classifiers and heuristics** (scope checks, workflow scanning, retry signatures): a change may not add false accepts or false rejects compared with `main`, outside the cases it intends to fix. Check this against `main`, and against a reference parser where one exists, over generated mutations: spacing, quoting, escapes, indentation, case, malformed bytes. Report the counts. Refuse explicitly when an input can't be read with certainty.
+- **Ownership logic** (leases, claims, takeovers): test both sides of each ownership check, and a paused holder as well as a dead one. Count external effects, not only the final state.
+- **Time-sensitive logic:** move clocks forwards and backwards.
+- **Asynchronous assertions:** give each one its own bounded wait.
 - **Fault-injection mocks** must fail only the step under test. A mock that also fakes success elsewhere, for example by marking a process as exited, hides the failure.
 - **CI must actually run new coverage.** Name the workflow job that runs a new test, benchmark or lint. A test that no job invokes is not coverage.
-- **Interface changes:** update every caller and test double, then run the full suite below, not only the focused package.
+- **Interface changes:** check all callers and test doubles, update the affected ones, and run the relevant suite. For runtime changes follow the validation in [CONTRIBUTING.md](CONTRIBUTING.md), including the database-backed fixtures and their skips.
 - **Historical migration fixtures** pin their source migration count. Only tests about the latest migration may use offsets from the end of the catalog.
 
 ## Validation
