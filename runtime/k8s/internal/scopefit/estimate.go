@@ -288,9 +288,12 @@ func (s Scope) leadingList(text string) (list []string, rest string, incomplete 
 		if m == "" {
 			m = s.outsideNamed(end)
 		}
-		if m == "" && listFiller(end) {
-			// A filler word ends the list: the names before it are the
-			// whole declaration, so an out-of-scope member still refuses.
+		if m == "" && listFiller(end) && fillerTail(text, locs[i+1:]) {
+			// Only filler words and separators follow ("frontend, and
+			// more", "frontend only, nothing else"): the names before them
+			// are the whole declaration, so an out-of-scope member still
+			// refuses. Anything else after a filler ("frontend and others:
+			// packages/web") keeps the incomplete-list rule below.
 			return list, text[locs[i][0]:], false
 		}
 		if m == "" {
@@ -331,6 +334,21 @@ func listSeparator(token string) bool {
 		return true
 	}
 	return false
+}
+
+// fillerTail reports whether every list token in locs is a separator or a
+// filler word (listFiller), once quotes and trailing ".;:" are removed.
+func fillerTail(text string, locs [][]int) bool {
+	for _, loc := range locs {
+		raw := text[loc[0]:loc[1]]
+		if listSeparator(raw) {
+			continue
+		}
+		if !listFiller(strings.TrimRight(strings.Trim(strings.TrimRight(raw, ".;:"), "`*_'\""), ".;:")) {
+			return false
+		}
+	}
+	return true
 }
 
 // listFiller reports a word that ends a declaration list without naming a
