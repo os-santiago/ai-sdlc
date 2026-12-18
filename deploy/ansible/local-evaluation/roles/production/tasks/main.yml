@@ -47,6 +47,13 @@
   loop_control:
     label: "{{ item.item.database_service }}"
 
+- name: Check every database for retained storage without its Secret before bootstrap
+  ansible.builtin.include_tasks: database-guard.yml
+  loop: "{{ ai_sdlc_production_modules }}"
+  loop_control:
+    loop_var: ai_sdlc_production_module
+    label: "{{ ai_sdlc_production_module.name }}"
+
 - name: Bootstrap on kind
   ansible.builtin.include_tasks: kind.yml
   when: ai_sdlc_production_platform == 'kind'

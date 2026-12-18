@@ -1108,6 +1108,22 @@ class PlaybookGuards(unittest.TestCase):
         }
         self.assertNotEqual(self.run_production(values), 0)
         self.assertIn('heroes-db uses emptyDir', self.output)
+        self.assert_read_only_preflight(values)
+
+    def assert_orphan_refusal_before_bootstrap(self, values):
+        self.scenario['pvcs'] = {'ai-sdlc-production/heroes-db-data': {'status': {'phase': 'Bound'}}}
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('Restore rest-heroes-database', self.output)
+        self.assertIn('heroes-db-data', self.output)
+        self.assert_read_only_preflight(values, check_claims=True)
+
+    def test_production_kind_refuses_second_module_orphan_before_bootstrap(self):
+        self.assert_orphan_refusal_before_bootstrap(self.production())
+
+    def test_production_openshift_refuses_second_module_orphan_before_bootstrap(self):
+        self.assert_orphan_refusal_before_bootstrap(self.openshift())
+
+    def assert_read_only_preflight(self, values, check_claims=False):
         # Ignore only Ansible module cleanup and kubectl-read-retry.sh's EXIT trap.
         def cleanup(tool, argv):
             return tool == 'rm' and (
@@ -1125,6 +1141,13 @@ class PlaybookGuards(unittest.TestCase):
             expected.append(('kubectl', get + [
                 'deployment', database, '-n', 'ai-sdlc-production', '--ignore-not-found',
                 '-o', 'jsonpath={.spec.template.spec.volumes[?(@.name=="data")]}']))
+        if check_claims:
+            for module in ('villains', 'heroes'):
+                expected.append(('kubectl', get + [
+                    'secret', f'rest-{module}-database', '-n', 'ai-sdlc-production', '--ignore-not-found',
+                    '--no-headers', '-L', 'ai-sdlc.io/credential-revision']))
+                expected.append(('kubectl', get + [
+                    'pvc', f'{module}-db-data', '-n', 'ai-sdlc-production', '--ignore-not-found', '-o', 'name']))
         calls = [(c['tool'], c['argv']) for c in self.calls]
         self.assertEqual([call for call in calls if not cleanup(*call)], expected)
         for key in ('builds', 'copies', 'imageBuilds'):

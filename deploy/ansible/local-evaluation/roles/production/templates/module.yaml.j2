@@ -22,13 +22,12 @@
 {% set database_wait_seconds = 240 %}
 {% set db = m.database_service %}
 {% set ns = ai_sdlc_production_namespace %}
-# The database's schema and data survive a recreated pod (a node reboot):
-# the %prod profile drops and recreates them on every application start
-# anyway, so the demo reset is unchanged and the liveness restart (#1257)
-# stays a rare fallback (#1256, #1258). kind names the local-path
-# provisioner's class; OpenShift names none and the cluster's default
-# StorageClass binds. The Deployment's Recreate strategy keeps the
-# ReadWriteOnce claim singly attached.
+# The claim preserves rows across database pod replacements while the
+# application stays up. A kind node reboot also restarts the application,
+# whose %prod profile drops and recreates the schema (#1258).
+# kind uses the local-path class. OpenShift uses the selected storage
+# class or the cluster default. Recreate keeps the ReadWriteOnce claim
+# singly attached.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
