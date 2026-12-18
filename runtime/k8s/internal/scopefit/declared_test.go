@@ -359,10 +359,20 @@ func TestScopeFitOutOfScopeDeclarationEdges(t *testing.T) {
 		"Modules: frontend unknown-module, backend":  false,
 		"Modules: frontend, unknown-module, backend": false,
 		"Modules: frontend, backend":                 false,
+		"Modules: frontend, and more":                true,
+		"Modules: frontend and others":               true,
+		"Modules: frontend, etc.":                    true,
+		"Modules: frontend y otros":                  true,
+		"Modules: frontend only, nothing else":       true,
+		"Modules: frontend, unknown-module, etc.":    false,
 	} {
 		if e := estimate(s, "Do it", body+"\n\n## Acceptance criteria\n- It works.\n"); e.OutOfBounds != want {
 			t.Errorf("%q: OutOfBounds = %v", body, e.OutOfBounds)
 		}
+	}
+	// A module that happens to be named like a filler word is still a module.
+	if e := estimate(scope("frontend", "other"), "Do it", "Module: other\n\n## Acceptance criteria\n- It works.\n"); !e.OutOfBounds {
+		t.Errorf("an out-of-scope module named like a filler word was ignored: %#v", e)
 	}
 	for _, n := range []int{201, project.MaxOutOfScopeModuleBytes} {
 		long := strings.Repeat("f", n)

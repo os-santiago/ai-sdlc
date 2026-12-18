@@ -288,6 +288,11 @@ func (s Scope) leadingList(text string) (list []string, rest string, incomplete 
 		if m == "" {
 			m = s.outsideNamed(end)
 		}
+		if m == "" && listFiller(end) {
+			// A filler word ends the list: the names before it are the
+			// whole declaration, so an out-of-scope member still refuses.
+			return list, text[locs[i][0]:], false
+		}
 		if m == "" {
 			beforeSeparator := !stop && i+1 < len(locs) && listSeparator(text[locs[i+1][0]:locs[i+1][1]])
 			incomplete = len(list) > 0 && unknownPath(end) && (afterSeparator || beforeSeparator)
@@ -323,6 +328,17 @@ func unknownPath(token string) bool {
 func listSeparator(token string) bool {
 	switch strings.ToLower(token) {
 	case ",", "and", "y", "e", "/", "&", "+":
+		return true
+	}
+	return false
+}
+
+// listFiller reports a word that ends a declaration list without naming a
+// module: "frontend, and more", "frontend, etc.", "frontend y otros" (#1399).
+// A known or out-of-scope module of the same name still counts as a module.
+func listFiller(token string) bool {
+	switch strings.ToLower(token) {
+	case "more", "others", "other", "etc", "otros", "otras", "co", "nothing", "else", "only":
 		return true
 	}
 	return false
