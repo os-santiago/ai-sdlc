@@ -54,7 +54,8 @@ class ValidationDriverTests(unittest.TestCase):
 
     def test_test_plan_shards_execution_like_quality_workflow(self):
         self.write_go_mod()
-        names = ['TestAlpha', 'TestBeta', 'TestDelta', 'TestEpsilon', 'TestGamma']
+        names = sorted(['TestAlpha', 'TestBeta', 'TestDelta', 'TestEpsilon',
+                        'TestGamma', 'ExampleFoo', 'FuzzFoo', 'TestÉchec'])
         outputs = iter([
             'example/runtime/k8s/internal/execution\nexample/runtime/k8s/internal/store\n',
             '\n'.join(names + ['ok  \texample/runtime/k8s/internal/execution\t0.1s']) + '\n',
@@ -74,7 +75,12 @@ class ValidationDriverTests(unittest.TestCase):
             args = stages['test-execution-%d' % shard]
             self.assertEqual(args[-1], 'example/runtime/k8s/internal/execution')
             regex = args[args.index('-run') + 1]
-            sharded += re.fullmatch(r'\^\((.*)\)\$', regex).group(1).split('|')
+            for token in filter(None, regex[2:-2].split('|')):
+                self.assertIn(token, names)
+            sharded.extend(name for name in names if re.search(regex, name))
+            self.assertNotRegex('ExampleFooExtra', regex)
+            self.assertNotRegex('PrefixFuzzFoo', regex)
+            self.assertNotRegex('ok  example/runtime/k8s/internal/execution 0.1s', regex)
         self.assertEqual(sorted(sharded), names)
         self.assertEqual(len(sharded), len(set(sharded)))
 
@@ -82,8 +88,7 @@ class ValidationDriverTests(unittest.TestCase):
         self.write_go_mod()
         names = sorted(name for pkg, name in REQUIRED_TESTS if pkg == 'internal/execution')
         def plan(part, tests):
-            output = self.path / part
-            output.mkdir()
+            output = Path(tempfile.mkdtemp(dir=self.path, prefix=part))
             run = Run('docker', self.path, output, self.path / 'cache', 60, {}, part)
             packages = 'example/runtime/k8s/internal/execution example/runtime/k8s/internal/store'
             results = [subprocess.CompletedProcess([], 0, data)
@@ -96,6 +101,14 @@ class ValidationDriverTests(unittest.TestCase):
         covered = set()
         for index, part in enumerate(parts):
             stages, required = plan(part, names)
+            shifted, proof = plan(part, ['TestAAAExtra'] + names)
+            self.assertEqual(proof, required)
+            if index:
+                for name in names:
+                    self.assertEqual(bool(re.search(stages[0][1][-2], name)),
+                                     bool(re.search(shifted[0][1][-2], name)))
+                _, missing = plan(part, names[1:])
+                self.assertIn(('internal/execution', names[0]), missing)
             self.assertEqual(stages, [full[index]])
             self.assertFalse(covered & required)
             covered.update(required)
