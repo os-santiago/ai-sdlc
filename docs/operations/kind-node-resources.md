@@ -25,19 +25,13 @@ it creates the cluster and reconciles them on every later run.
 The pid limit is reconciled to `--node-pids-limit` when given. Without the
 option it is raised to the default when lower (or unlimited), and a larger
 limit set earlier is kept, like the memory and CPU caps, which are set when
-requested and left as they are otherwise. Docker keeps the largest finite
-value among the default, the stored limit and the live inner limit. Podman
-ignores the stored limit because it can be stale. Lowering a pid limit or memory cap
+requested and left as they are otherwise. Lowering a pid limit or memory cap
 requires the node's current use plus 10% to fit below the new value. The pid
 limit is written on every run: podman nests the node in
 `libpod-<id>.scope/container`, so the value visible inside the node is only
 the inner level, and an update rewrites both. The pid budget is checked
 against the smallest limit the nodes will actually have (a kept larger limit
-counts) and reported as `pidBudget.nodePidsLimit`. An external ancestor
-can restrict this budget without changing the node setting. For example,
-a default reinstall keeps a node at 16,384 under an 8,192 parent and
-budgets for 8,192. A visible cap below the requested or default limit
-fails verification. The limits need a cgroup
+counts) and reported as `pidBudget.nodePidsLimit`. The limits need a cgroup
 v2 host; a cgroup v1 host is refused before any change.
 `podman update` cannot remove a cap (`--memory 0` and `--cpus 0` leave it in
 place), so to lift one either pass a larger value (up to the host's memory or
@@ -213,27 +207,16 @@ podman 5.8.9 on cgroup v2: after `podman update --pids-limit 8192 --memory 6g
 4 CPUs. A kind node is not restarted with the host, so after a host reboot the
 next `./install.sh local` reconciles the limits anyway.
 
-Podman 4.9 (the Ubuntu 24.04 package) is the exception: `podman update
---pids-limit` rewrites the live cgroup but `podman inspect` keeps reporting
-the creation value (#1370). On Podman the stored field is treated as
-metadata only. The installer chooses the node target from the inner
-`pids.max` and checks the runtime scope and external ancestors using the
-container's init PID from `/proc/<pid>/cgroup`. For full verification, run
-on the runtime host with read access to that file and the cgroup hierarchy.
-If the client cannot match the container ID or read the hierarchy (for
-example on Docker Desktop or WSL2), the installer warns and checks the
-inner limit and any verified visible limits. Hidden ancestors may further
-restrict capacity. A child such as `init.scope` bounds only PID 1's
-group and is excluded. Docker must also report the requested limit in
-inspect after the update. Podman can report a stale inspect value. If the
-effective limit is wrong, verification fails and the error names both the
-cgroup levels and the inspect value. To keep the stored value right from the start, a new cluster is
-created with a scoped containers.conf (`pids_limit`) selected through
-`CONTAINERS_CONF_OVERRIDE` for the `kind create cluster` call. The installer removes
-the temporary file even if creation fails. If you already set
-`CONTAINERS_CONF_OVERRIDE`, the installer preserves it and warns you to set
-`pids_limit` under `[containers]` in that file for creation. Existing nodes keep their original
-inspect values.
+Podman 4.9 can still report the creation limit in `podman inspect` after
+an update (#1370). The installer accepts stale Podman metadata only when
+the live inner `pids.max` matches the target. The warning shows the target,
+live value and inspect value. A mismatch in the live value stops the install.
+
+For new Podman clusters the installer sets `pids_limit` in a temporary
+`containers.conf` selected by `CONTAINERS_CONF_OVERRIDE` only during
+`kind create cluster`. It removes the file even if creation fails. If you
+already set this variable, the installer preserves it and warns you to set
+`pids_limit` under `[containers]` in your override.
 
 ## Dependent bounds
 

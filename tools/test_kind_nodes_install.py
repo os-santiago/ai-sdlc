@@ -15,22 +15,16 @@ class FakeNode:
     """A kind node container: stored HostConfig plus its cgroup files."""
 
     def __init__(self, pids=2048, memory=0, nano_cpus=0, cluster='c', used=300, memory_used=10 ** 9, apply=True,
-                 live=None, apply_fields=('--pids-limit', '--memory', '--cpus'), stale_inspect=False, pid=''):
+                 live=None, apply_fields=('--pids-limit', '--memory', '--cpus')):
         self.host = {'PidsLimit': pids, 'Memory': memory, 'NanoCpus': nano_cpus}
         self.labels = {'io.x-k8s.kind.cluster': cluster, 'io.x-k8s.kind.role': 'control-plane'}
         self.used, self.memory_used, self.apply = used, memory_used, apply
         # The live cgroup value; None mirrors the stored HostConfig.
         self.live, self.apply_fields = live, apply_fields
-        # Podman 4.9 (#1370): an update rewrites the live cgroup but the
-        # stored inspect value keeps the creation value. cgroup_files are
-        # host pids.max files an update also rewrites (the libpod scope).
-        self.stale_inspect, self.pid, self.cgroup_files = stale_inspect, pid, []
         self.calls = []
 
     def run(self, args, **kwargs):
         self.calls.append(args)
-        if args[1] == 'inspect' and args[3] == kind_nodes.PID_FORMAT[args[0]]:
-            return SimpleNamespace(stdout=self.pid + '|abc\n' if self.pid else '', returncode=0)
         if args[1] == 'inspect':
             return SimpleNamespace(stdout=json.dumps(self.host) + '|' + json.dumps(self.labels) + '\n', returncode=0)
         if args[1] == 'exec':
@@ -43,13 +37,8 @@ class FakeNode:
             if self.apply:
                 options = {k: v for k, v in zip(args[2:-1:2], args[3:-1:2]) if k in self.apply_fields}
                 if '--pids-limit' in options:
-                    if self.stale_inspect:
-                        self.live = options['--pids-limit']
-                    else:
-                        self.host['PidsLimit'] = int(options['--pids-limit'])
-                        self.live = None
-                    for path in self.cgroup_files:
-                        path.write_text(options['--pids-limit'] + '\n')
+                    self.host['PidsLimit'] = int(options['--pids-limit'])
+                    self.live = None
                 if '--memory' in options:
                     self.host['Memory'] = int(options['--memory'])
                 if '--cpus' in options:
@@ -157,10 +146,6 @@ class PidBudgetTests(unittest.TestCase):
 
 
 class ApplyTests(unittest.TestCase):
-    def setUp(self):
-        # HostCgroupTests exercises the host tree independently.
-        self.enterContext(patch.object(kind_nodes, '_host_pids', return_value=({}, {})))
-
     WANT = {'pidsLimit': 8192, 'pidsLimitExplicit': True, 'memory': None, 'cpus': None}
 
     def test_sets_and_verifies_the_pid_limit_once(self):
@@ -173,13 +158,6 @@ class ApplyTests(unittest.TestCase):
         # The pid limit is always rewritten: podman nests the node cgroup and
         # an update sets both levels; it is idempotent.
         self.assertEqual(node.updates()[-1], ['podman', 'update', '--pids-limit', '8192', 'c-control-plane'])
-
-    def test_docker_requires_persistent_limit_even_when_live_matches(self):
-        node = FakeNode(pids=2048, live='8192', apply=False)
-        with self.assertRaisesRegex(ValueError, 'inspect metadata reports 2048'):
-            kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT)
-        node.apply = True
-        self.assertTrue(kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT)['changed'])
 
     def test_docker_nodes_without_a_limit_get_one(self):
         node = FakeNode(pids=None)
@@ -200,19 +178,12 @@ class ApplyTests(unittest.TestCase):
         explicit = FakeNode(pids=12288)
         self.assertEqual(kind_nodes.apply(explicit.run, 'podman', 'c', 'c-control-plane', self.WANT)['pidsLimit'], 8192)
 
-    def test_a_stored_limit_above_the_live_one_needs_no_headroom(self):
-        # Stale-high inspect metadata with the live cgroup already at the
-        # target: nothing is lowered, so no headroom is needed and the update
-        # is only rewritten (podman 4.9 keeps the creation value, #1370).
+    def test_a_stored_limit_above_the_target_needs_headroom(self):
+        # Live cgroup already at the target; only the stored value is above it.
         busy = FakeNode(pids=16384, live='8192', used=7500)
-        report = kind_nodes.apply(busy.run, 'podman', 'c', 'c-control-plane', self.WANT)
-        self.assertEqual((report['pidsLimit'], report['changed']), (8192, False))
-        self.assertEqual(busy.updates(), [['podman', 'update', '--pids-limit', '8192', 'c-control-plane']])
-        # A live limit above the target still needs headroom to come down.
-        really = FakeNode(pids=8192, live='16384', used=7500)
         with self.assertRaisesRegex(ValueError, 'refusing to lower'):
-            kind_nodes.apply(really.run, 'podman', 'c', 'c-control-plane', self.WANT)
-        self.assertEqual(really.updates(), [])
+            kind_nodes.apply(busy.run, 'podman', 'c', 'c-control-plane', self.WANT)
+        self.assertEqual(busy.updates(), [])
 
     def test_the_effective_limit_is_the_smallest_node_target(self):
         limits = {'c-control-plane': 16384, 'c-worker': 8192, 'c-worker2': 12288}
@@ -220,8 +191,6 @@ class ApplyTests(unittest.TestCase):
         def run(args, **_kwargs):
             if args[1:3] == ['get', 'nodes']:
                 return SimpleNamespace(stdout='\n'.join(limits) + '\n')
-            if args[1] == 'exec':
-                return SimpleNamespace(stdout=str(limits[args[2]]) + '\n')
             return SimpleNamespace(stdout=json.dumps({'PidsLimit': limits[args[-1]]}) + '|' + json.dumps(
                 {'io.x-k8s.kind.cluster': 'c', 'io.x-k8s.kind.role': 'worker'}))
         default = dict(self.WANT, pidsLimitExplicit=False)
@@ -243,180 +212,6 @@ class ApplyTests(unittest.TestCase):
         self.assertTrue(kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT)['changed'])
         self.assertEqual(node.updates(), [['podman', 'update', '--pids-limit', '8192', 'c-control-plane']])
 
-    def test_stale_inspect_data_after_a_successful_update(self):
-        # Issue #1370, podman 4.9: the update rewrites the live cgroup but
-        # inspect keeps reporting the creation value. Verification passes on
-        # the live cgroup and the report keeps the stale value as metadata.
-        node = FakeNode(pids=2048, stale_inspect=True)
-        report = kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT)
-        self.assertEqual((report['pidsLimit'], report['inspectPidsLimit'], report['changed']), (8192, 2048, True))
-        again = kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT)
-        self.assertEqual((again['pidsLimit'], again['inspectPidsLimit'], again['changed']), (8192, 2048, False))
-        # A larger live limit inspect forgot is still kept by a default.
-        raised = FakeNode(pids=2048, stale_inspect=True, live='16384')
-        report = kind_nodes.apply(raised.run, 'podman', 'c', 'c-control-plane',
-                                  dict(self.WANT, pidsLimitExplicit=False))
-        self.assertEqual((report['pidsLimit'], report['changed']), (16384, False))
-
-
-class HostCgroupTests(unittest.TestCase):
-    WANT = ApplyTests.WANT
-
-    def test_unavailable_or_unrelated_host_path_warns(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / '4242').mkdir()
-            (root / 'libpod-def.scope').mkdir()
-            (root / 'libpod-def.scope/pids.max').write_text('2048')
-            for pid, path in (('0', ''), ('4242', '0::/libpod-def.scope'), ('4242', '0::/libpod-abc.scope')):
-                (root / '4242/cgroup').write_text(path)
-                node = FakeNode(pids=8192, pid=pid)
-                with self.subTest(path=path), contextlib.redirect_stderr(io.StringIO()) as err:
-                    live = kind_nodes.live_pids(node.run, 'podman', 'c-control-plane', root, root)
-                    self.assertEqual(live['effective'], 8192)
-                    self.assertIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
-
-    def test_missing_runtime_file_does_not_hide_visible_external_cap(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / '4242').mkdir()
-            (root / '4242/cgroup').write_text('0::/system.slice/docker-abc.scope')
-            (root / 'system.slice').mkdir()
-            (root / 'system.slice/pids.max').write_text('2048')
-            node = FakeNode(pids=8192, pid='4242')
-            with contextlib.redirect_stderr(io.StringIO()) as err:
-                with self.assertRaisesRegex(ValueError, 'system.slice=2048'):
-                    kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT, root, root)
-                self.assertIn('Warning', err.getvalue())
-                self.assertNotIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
-
-    def test_docker_default_keeps_the_larger_stored_or_live_limit(self):
-        for layout in ('system.slice/docker-abc.scope', 'docker/abc'):
-            for stored, live in ((16384, 8192), (8192, 16384)):
-                with self.subTest(layout=layout, stored=stored), tempfile.TemporaryDirectory() as directory:
-                    root = Path(directory)
-                    (root / '4242').mkdir()
-                    (root / '4242/cgroup').write_text('0::/' + layout)
-                    scope = root / layout
-                    scope.mkdir(parents=True)
-                    (scope.parent / 'pids.max').write_text('max')
-                    (scope / 'pids.max').write_text(str(live))
-                    node = FakeNode(pids=stored, live=str(live), pid='4242')
-                    node.cgroup_files.append(scope / 'pids.max')
-                    want = dict(self.WANT, pidsLimitExplicit=False)
-                    budget = kind_nodes.effective_limit(node.run, 'docker', 'c', 'kind', {}, want,
-                                                        ['c-control-plane'], root, root)
-                    report = kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', want, root, root)
-                    self.assertEqual((budget, report['pidsLimit'], node.host['PidsLimit']), (16384, 16384, 16384))
-
-    def test_default_reinstall_preserves_node_limit_under_external_cap(self):
-        for provider, scope in [('docker', 'docker-abc.scope'), ('podman', 'libpod-abc.scope/container')]:
-            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / '4242').mkdir()
-                (root / '4242/cgroup').write_text('0::/system.slice/' + scope)
-                parent = root / 'system.slice'
-                (parent / scope).mkdir(parents=True)
-                (parent / 'pids.max').write_text('8192')
-                node = FakeNode(pids=16384, pid='4242')
-                for path in {parent / scope, parent / scope.split('/')[0]}:
-                    node.cgroup_files.append(path / 'pids.max')
-                    node.cgroup_files[-1].write_text('16384')
-                want = dict(self.WANT, pidsLimitExplicit=False)
-                self.assertEqual(kind_nodes.effective_limit(node.run, provider, 'c', 'kind', {}, want,
-                                                            ['c-control-plane'], root, root), 8192)
-                report = kind_nodes.apply(node.run, provider, 'c', 'c-control-plane', want, root, root)
-                self.assertEqual(node.host['PidsLimit'], 16384)
-                self.assertEqual(report['pidsLimit'], 8192)
-                self.assertFalse(report['changed'])
-
-    def test_podman_init_scope_is_below_the_node(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / '4242').mkdir()
-            (root / '4242/cgroup').write_text('0::/libpod-abc.scope/container/init.scope')
-            scope = root / 'libpod-abc.scope'
-            inner = scope / 'container'
-            (inner / 'init.scope').mkdir(parents=True)
-            (scope / 'pids.max').write_text('8192')
-            (inner / 'pids.max').write_text('8192')
-            (inner / 'init.scope/pids.max').write_text('2514')
-            node = FakeNode(pids=8192, pid='4242')
-            live = kind_nodes.live_pids(node.run, 'podman', 'c-control-plane', root, root)
-            self.assertEqual(live['effective'], 8192)
-            self.assertIn('libpod-abc.scope/container', live['levels'])
-
-    def test_the_effective_limit_covers_the_nested_cgroups(self):
-        # Podman nests the node in libpod-<id>.scope/container: the inner
-        # pids.max and inspect can both read the target while an ancestor
-        # still bounds the node, and that effective limit decides (#1370).
-        with tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as root:
-            Path(proc, '4242').mkdir()
-            Path(proc, '4242', 'cgroup').write_text('0::/system.slice/libpod-abc.scope/container\n')
-            scope = Path(root, 'system.slice', 'libpod-abc.scope')
-            inner = scope / 'container'
-            inner.mkdir(parents=True)
-            Path(root, 'pids.max').write_text('max\n')
-            Path(root, 'system.slice', 'pids.max').write_text('max\n')
-            (scope / 'pids.max').write_text('2048\n')
-            (inner / 'pids.max').write_text('8192\n')
-            node = FakeNode(pids=8192, live='8192', pid='4242')
-            live = kind_nodes.live_pids(node.run, 'podman', 'c-control-plane', Path(root), Path(proc))
-            self.assertEqual(live['effective'], 2048, 'the scope bounds the node even when the inner level reads 8192')
-            self.assertEqual(live['levels']['system.slice/libpod-abc.scope'], '2048')
-
-            # The inner level and inspect both read the target after the
-            # update, but the scope still bounds the node at 2048: the
-            # effective limit is truly wrong and the install stops, naming
-            # the levels next to the inspect metadata.
-            stuck = FakeNode(pids=8192, live='8192', pid='4242')
-            stuck.cgroup_files = [inner / 'pids.max']
-            with self.assertRaisesRegex(ValueError, 'did not apply') as failure:
-                kind_nodes.apply(stuck.run, 'podman', 'c', 'c-control-plane', self.WANT, Path(root), Path(proc))
-            message = str(failure.exception)
-            self.assertIn('libpod-abc.scope=2048', message)
-            self.assertIn('inspect metadata reports 8192', message)
-            self.assertEqual((inner / 'pids.max').read_text().strip(), '8192',
-                             'the inner level moved while the scope stayed at 2048')
-
-            # An update that reaches every level reconciles to the target.
-            (inner / 'pids.max').write_text('2048\n')
-            fixed = FakeNode(pids=2048, stale_inspect=True, pid='4242')
-            fixed.cgroup_files = [scope / 'pids.max', inner / 'pids.max']
-            report = kind_nodes.apply(fixed.run, 'podman', 'c', 'c-control-plane', self.WANT, Path(root), Path(proc))
-            self.assertEqual((report['pidsLimit'], report['inspectPidsLimit']), (8192, 2048))
-
-    def test_docker_systemd_init_scope_is_not_the_container_limit(self):
-        # On Docker the kind node's systemd moves PID 1 into
-        # docker-<id>.scope/init.scope. Its pids.max bounds systemd's own
-        # group, not the container: the runtime scope is the node's limit.
-        with tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as root:
-            Path(proc, '4242').mkdir()
-            Path(proc, '4242', 'cgroup').write_text('0::/system.slice/docker-abc.scope/init.scope\n')
-            scope = Path(root, 'system.slice', 'docker-abc.scope')
-            inner = scope / 'init.scope'
-            inner.mkdir(parents=True)
-            Path(root, 'pids.max').write_text('max\n')
-            Path(root, 'system.slice', 'pids.max').write_text('max\n')
-            (scope / 'pids.max').write_text('8192\n')
-            (inner / 'pids.max').write_text('2514\n')
-            node = FakeNode(pids=8192, live='8192', pid='4242')
-            live = kind_nodes.live_pids(node.run, 'docker', 'c-control-plane', Path(root), Path(proc))
-            self.assertEqual(live['effective'], 8192)
-            self.assertNotIn('system.slice/docker-abc.scope/init.scope', live['levels'])
-            report = kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT, Path(root), Path(proc))
-            self.assertEqual(report['pidsLimit'], 8192)
-            # A bound on the runtime scope itself still counts.
-            (scope / 'pids.max').write_text('2048\n')
-            live = kind_nodes.live_pids(node.run, 'docker', 'c-control-plane', Path(root), Path(proc))
-            self.assertEqual(live['effective'], 2048)
-
-class ClusterResourceTests(unittest.TestCase):
-    WANT = ApplyTests.WANT
-
-    def setUp(self):
-        self.enterContext(patch.object(kind_nodes, '_host_pids', return_value=({}, {})))
-
     def test_create_env_selects_a_scoped_containers_conf_for_podman(self):
         # The supported configuration path of the workaround: the node
         # containers are created with pids_limit, so inspect and the cgroup
@@ -432,6 +227,20 @@ class ClusterResourceTests(unittest.TestCase):
         for provider, want in [('docker', self.WANT), ('podman', None)]:
             with kind_nodes.create_env(original, provider, want) as env:
                 self.assertEqual(env, {'EXISTING': '1'})
+
+    def test_stale_inspect_is_tolerated_only_for_podman_with_matching_live_limit(self):
+        node = FakeNode(pids=2048, live='8192', apply=False)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            report = kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT)
+        self.assertEqual(report['pidsLimit'], 8192)
+        self.assertRegex(err.getvalue(), 'wanted 8192.*live inner 8192.*inspect 2048')
+        with self.assertRaisesRegex(ValueError, 'did not apply'):
+            kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT)
+
+    def test_podman_rejects_wrong_live_limit_even_when_inspect_matches(self):
+        node = FakeNode(pids=8192, live='2048', apply=False)
+        with self.assertRaisesRegex(ValueError, 'wanted 8192.*live inner 2048.*inspect 8192'):
+            kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT)
 
     def test_optional_memory_and_cpu_caps(self):
         node = FakeNode()
@@ -476,8 +285,7 @@ class ClusterResourceTests(unittest.TestCase):
             self.assertEqual([r['node'] for r in reports], ['c-control-plane', 'c-worker', 'c-worker2'])
             self.assertEqual([r['changed'] for r in reports], [True, False, False], 'one shared fake: only the first changed')
             self.assertEqual([u[-1] for u in node.updates()], ['c-control-plane', 'c-worker', 'c-worker2'])
-            self.assertEqual(sum(1 for c in node.calls if c[1] == 'inspect' and 'HostConfig' in c[3]), 6,
-                             'every node inspected and verified')
+            self.assertEqual(sum(1 for c in node.calls if c[1] == 'inspect'), 6, 'every node inspected and verified')
 
     def test_caps_go_to_workers_and_never_to_a_control_plane_with_workers(self):
         with tempfile.TemporaryDirectory() as root:
@@ -734,7 +542,7 @@ class InstallerWiringTests(unittest.TestCase):
 
     def drive(self, argv, installed_candidate=0, runtime_class=False, installed_fetch=0, node_limit=8192, existing=True,
               calls=None, workers=0, full=None, running_candidate=0, shared=False, envs=None, fail_create=False,
-              isolated=False, override_path=None):
+              override_path=None):
         import os
         import subprocess
         import offline_runtime
@@ -759,11 +567,6 @@ class InstallerWiringTests(unittest.TestCase):
             if argv_[:3] == ['kind', 'get', 'nodes']:
                 return subprocess.CompletedProcess(argv_, 0, 'c-control-plane\n' + ''.join(
                     'c-worker%s\n' % ('' if i == 0 else i + 1) for i in range(workers)))
-            if argv_[:2] == ['podman', 'inspect'] and argv_[3] == kind_nodes.PID_FORMAT['podman']:
-                return subprocess.CompletedProcess(argv_, 0, '99999999|abc')
-            if argv_[:2] == ['podman', 'exec']:
-                # The node's inner pids.max (no nested host cgroups here).
-                return subprocess.CompletedProcess(argv_, 0, str(node_limit) + '\n')
             if argv_[:2] == ['podman', 'inspect'] and 'HostConfig' in argv_[3]:
                 role = 'control-plane' if argv_[-1].endswith('control-plane') else 'worker'
                 return subprocess.CompletedProcess(argv_, 0, json.dumps({'PidsLimit': node_limit}) + '|' + json.dumps(
@@ -794,9 +597,6 @@ class InstallerWiringTests(unittest.TestCase):
         import network_probe
         import tekton_ci_install
         extra = _contextlib.ExitStack()
-        if not isolated:
-            extra.enter_context(patch.object(kind_nodes, '_host_pids', return_value=({}, {})))
-            extra.enter_context(patch.object(kind_nodes, 'apply_cluster', side_effect=apply_cluster))
         if full is not None:
             for target, name, value in (
                     (kind_nodes, 'schedule', None), (kind_nodes, 'node_addresses', {'c-control-plane': '10.0.0.1'}),
@@ -824,6 +624,7 @@ class InstallerWiringTests(unittest.TestCase):
                  patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
                  patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), patch.object(install, 'resource_preflight', return_value=None), \
                  patch.object(install, 'read_resource', return_value=policy), \
+                 patch.object(kind_nodes, 'apply_cluster', side_effect=apply_cluster), \
                  patch.object(offline_runtime, 'install', side_effect=AssertionError('nodes first')), extra:
                 try:
                     if override_path is None:
@@ -917,17 +718,6 @@ class InstallerWiringTests(unittest.TestCase):
     def test_failed_create_removes_override(self):
         with self.assertRaisesRegex(RuntimeError, 'create failed'):
             self.drive(['local'], existing=False, envs=[], fail_create=True)
-
-    def test_isolated_pid_namespace_warns_and_continues_after_update(self):
-        for existing in (False, True):
-            full, calls = {}, []
-            with self.subTest(existing=existing), contextlib.redirect_stderr(io.StringIO()) as err:
-                with self.assertRaises(self.Reached):
-                    self.drive(['local', '--tekton-ci'], existing=existing, full=full, isolated=True, calls=calls)
-                self.assertIn('tekton', full)
-                self.assertTrue(any(cmd[:2] == ['podman', 'update'] for cmd in calls))
-                self.assertIn('Warning', err.getvalue())
-                self.assertIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
 
     def test_podman_create_preserves_operator_override(self):
         envs, err = [], io.StringIO()
