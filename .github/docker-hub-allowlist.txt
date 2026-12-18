@@ -6,6 +6,8 @@
 #
 #   <workflow file>:<job>              # job may use Docker without the daemon mirror
 #   <workflow file>:<image reference>  # reference may name Docker Hub directly
+#   <workflow file>:docker://<image>   # a docker:// action, pulled before the mirror step
+#   <workflow file>:podman             # podman run/pull/create, which ignores the daemon mirror
 #
 # Example: .github/workflows/example.yml:docker.io/example/tool@sha256:<digest>  # not cached by the mirror
 # Entries that no longer match anything fail the check.

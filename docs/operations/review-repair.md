@@ -59,9 +59,12 @@ most that many calls; when the generation asks for one more, the mailbox
 does not publish the request, so it never reaches the controller's call
 ledger. It publishes a call budget marker instead (`call-budget.json` in the
 workspace volume, bound to the Pod and the limit), and the launcher ends SCC
-and exits on the step budget. SCC was waiting between steps, so the
-workspace holds what its completed steps wrote, and that candidate is
-exported, captured
+and exits on the step budget (25), classified like SCC's own budget exit 22:
+on the time budget (26) when the run ends at or after its deadline. A failed
+marker publication is retried inside the refused request, so an agent that
+ends on the first refusal still gets the marker. SCC was waiting between
+steps, so the workspace holds what its completed steps wrote, and that
+candidate is exported, captured
 (`generationEnded=step-budget`; a generation that runs out of time instead is
 captured the same way with `generationEnded=time-budget`, see
 [time-budget exit 26](executor-failure-diagnostics.md#time-budget-exit-26),
@@ -98,9 +101,10 @@ budget, and `ActivateLifecycleModel`'s check are unchanged, so both attempts
 together still stay within the budget.
 
 When the call allocation is at most the step budget, a generation offered CI
-tools also gets a fixed turn notice after its step notice. The notice gives
-its turn limit, says that independent reads and edits can share one turn,
-and names the turn from which it adds no new scope (`LowSteps` of the turns).
+tools without a toolchain also gets a fixed turn notice after its step
+notice. The notice gives its turn limit, says that independent reads and
+edits can share one turn, and names the turn from which it adds no new scope
+(`LowSteps` of the turns).
 A generation whose steps end first keeps its prompt unchanged.
 
 The trade-off is that the first attempt has fewer calls and steps. Before the
@@ -145,8 +149,9 @@ that flag, so the Pod fails to start and no work runs. A newer worker under
 an older controller runs without a call limit and without the old step
 clamp, so a generation that spent its whole allocation would have its next
 call refused and end without a candidate. That is fail-closed: the ledger
-still bounds every call. Pods that are already running keep the release
-they started with.
+still bounds every call. A Pod already running when the images change stops
+as on every release: its compiled workload no longer matches its lifecycle
+binding, and the controller ends it.
 
 The derivation itself must happen before the original request expires, while
 the original generation, its verification and the signed handoff are valid.

@@ -51,6 +51,23 @@ class ReadinessMirrorTests(unittest.TestCase):
         self.assertEqual(readiness.refusals(items), [])
         self.assertEqual(readiness.refusals(readiness.section_items('- It works correctly\n')), ['criteria-not-observable'])
 
+    def test_sub_headings_and_plus_bullets(self):
+        # #1347: a deeper sub-heading inside the section is a label that
+        # gives its group context (readiness.go criteriaInContext), and
+        # '+' is a bullet marker like '-' and '*'.
+        items = readiness.section_items('\n### Villains\n- `GET /v` returns `404`\n+ `GET /h` returns `404`\n')
+        self.assertEqual(items, [(-1, 'Villains', 'label'), (0, '`GET /v` returns `404`', 'criterion'),
+                                 (0, '`GET /h` returns `404`', 'criterion')])
+        self.assertEqual(readiness.in_context(items)[0][1], 'Villains `GET /v` returns `404`')
+        # Distinct sub-headings give distinct contexts: the same statement
+        # with a different outcome in another group is not contradictory.
+        items = readiness.section_items('\n### Villains\n- `GET /x` returns `404`\n### Heroes\n- `GET /x` returns `200`\n')
+        self.assertEqual(readiness.in_context(items)[1][1], 'Heroes `GET /x` returns `200`')
+        self.assertNotIn('criteria-contradictory', readiness.refusals(items))
+        # Under one sub-heading the same pair is contradictory.
+        items = readiness.section_items('\n### Villains\n- `GET /x` returns `404`\n- `GET /x` returns `200`\n')
+        self.assertIn('criteria-contradictory', readiness.refusals(items))
+
     def test_contradiction_needs_the_same_numbers(self):
         # readiness_test.go TestContradictionNeedsTheSameNumbers.
         for pair in (['The endpoint returns 1#2', 'The endpoint returns 3##'],

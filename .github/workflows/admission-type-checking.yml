@@ -1,0 +1,117 @@
+# admission-type-checking — refuse CEL type-checking warnings of the generated
+# admission policies on real API servers (#1400).
+#
+# The API server type-checks a ValidatingAdmissionPolicy against its own schema
+# and only reports what it cannot resolve (status.typeChecking.expressionWarnings);
+# a typed selector of a field newer than the server, or one its CEL types drop
+# (a resource.Quantity), is such a warning. The Go tests check every selector
+# against the oldest supported schema (runtime/k8s/internal/apifloor); this
+# gate installs the build Pod policy, as the production installer compiles it,
+# and the delivery Deployment policy on a disposable kind cluster of each
+# supported server and refuses any warning (tools/verify_admission_type_checking.py).
+#
+# One job per server, in parallel: each is a single-node kind cluster, a few
+# policies and no workload, about 1.5-2 minutes in CI, so covering the oldest supported
+# server, the local runtime's and the current CI server's costs no wall time.
+name: admission-type-checking
+on:
+  pull_request:
+    paths:
+      - 'runtime/k8s/internal/apifloor/**'
+      - 'runtime/k8s/internal/buildworkload/**'
+      - 'runtime/k8s/internal/building/**'
+      - 'runtime/k8s/internal/tektontasks/delivery_deployment_cel_test.go'
+      - 'runtime/k8s/components/migrator/**'
+      - 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/files/delivery-deployment-validations.yaml'
+      - 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/templates/delivery.yaml'
+      - 'runtime/k8s/deploy/local/kind.yaml'
+      - 'runtime/k8s/deploy/konflux/upstream.lock.json'
+      - 'runtime/k8s/go.mod'
+      - 'runtime/k8s/go.sum'
+      - 'tools/verify_admission_type_checking.py'
+      - 'tools/test_verify_admission_type_checking.py'
+      - 'tools/install-tools.lock.json'
+      - 'tools/install.py'
+      - 'install.sh'
+      - 'tools/ci_docker_hub_mirror.py'
+      - '.github/workflows/admission-type-checking.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'runtime/k8s/internal/apifloor/**'
+      - 'runtime/k8s/internal/buildworkload/**'
+      - 'runtime/k8s/internal/building/**'
+      - 'runtime/k8s/internal/tektontasks/delivery_deployment_cel_test.go'
+      - 'runtime/k8s/components/migrator/**'
+      - 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/files/delivery-deployment-validations.yaml'
+      - 'runtime/k8s/deploy/helm/ai-sdlc-k8s-runtime/templates/delivery.yaml'
+      - 'runtime/k8s/deploy/local/kind.yaml'
+      - 'runtime/k8s/deploy/konflux/upstream.lock.json'
+      - 'runtime/k8s/go.mod'
+      - 'runtime/k8s/go.sum'
+      - 'tools/verify_admission_type_checking.py'
+      - 'tools/test_verify_admission_type_checking.py'
+      - 'tools/install-tools.lock.json'
+      - 'tools/install.py'
+      - 'install.sh'
+      - 'tools/ci_docker_hub_mirror.py'
+      - '.github/workflows/admission-type-checking.yml'
+permissions:
+  contents: read
+concurrency:
+  group: admission-type-checking-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # floor: the oldest supported server, Kubernetes 1.34
+        #   (runtime/k8s/internal/apifloor/floor.json);
+        # local: the local runtime cluster (runtime/k8s/deploy/local/kind.yaml);
+        # current: the Konflux/CI cluster (runtime/k8s/deploy/konflux/upstream.lock.json).
+        target: [floor, local, current]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Test the gate
+        run: python3 -m unittest discover -s tools -p test_verify_admission_type_checking.py -v
+      - name: Route Docker Hub pulls through mirror.gcr.io and pre-pull the node image (issue #1175)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 tools/ci_docker_hub_mirror.py --pull "$(python3 tools/verify_admission_type_checking.py image --target "$TARGET")"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: runtime/k8s/go.mod
+          cache-dependency-path: runtime/k8s/go.sum
+      - name: Check floor.json is exactly k8s.io/api at its version (catches hand edits)
+        if: matrix.target == 'floor'
+        working-directory: runtime/k8s
+        run: AI_SDLC_FLOOR_REGENERATE_CHECK=1 go test -count=1 -run TestFloorFile ./internal/apifloor
+      - name: Build production installation binary
+        working-directory: runtime/k8s
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/migrator" ./components/migrator/cmd
+      - name: Type-check the generated policies on a disposable cluster
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          ./install.sh tools > "$RUNNER_TEMP/install-tools.json"
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          tools = json.loads((temp / 'install-tools.json').read_text())
+          subprocess.run([sys.executable, 'tools/verify_admission_type_checking.py', 'verify',
+                          '--target', os.environ['TARGET'], '--provider', 'docker',
+                          '--kind', tools['kind'], '--kubectl', tools['kubectl'],
+                          '--binary', str(temp / 'migrator'),
+                          '--output', str(temp / 'admission-type-checking.json')], check=True)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: admission-type-checking-${{ matrix.target }}
+          path: ${{ runner.temp }}/admission-type-checking.json
+          if-no-files-found: warn

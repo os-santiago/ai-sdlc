@@ -66,9 +66,94 @@ class Stub(BaseHTTPRequestHandler):
             self.reply(503, b'Service Unavailable')
         elif self.path == '/invalid/v1/chat/completions':
             self.reply(200, b'{"object": "list"}')
+        elif self.path == '/whole-answer/v1/chat/completions':
+            # Ignores stream: one buffered JSON answer instead of SSE.
+            self.reply(200, json.dumps({'choices': [{'message': {'role': 'assistant', 'content': 'OK'},
+                                                     'finish_reason': 'stop'}]}).encode())
+        elif self.path == '/whole-answer-tool/v1/chat/completions':
+            # Ignores stream, but the buffered JSON answer proposes the call.
+            self.reply(200, json.dumps({'choices': [{'message': {'role': 'assistant', 'content': '',
+                                                     'tool_calls': [{'id': 'call_1', 'type': 'function',
+                                                                     'function': {'name': 'read_file',
+                                                                                  'arguments': '{"path": "README.md"}'}}]},
+                                                    'finish_reason': 'tool_calls'}]}).encode())
+        elif self.path == '/reject-max-tokens/v1/chat/completions' and 'max_tokens' in body:
+            # A model that requires max_completion_tokens refuses the
+            # parameter on either request, the bare latency call too.
+            self.reply(400, json.dumps({'error': {'message':
+                "Unsupported parameter: 'max_tokens' is not supported with this model. "
+                "Use 'max_completion_tokens' instead."}}).encode())
+        elif self.path == '/no-tool-choice/v1/chat/completions' and body.get('tools'):
+            # vLLM started without --enable-auto-tool-choice refuses the
+            # request that carries tools; the bare latency call still passes.
+            self.reply(400, json.dumps({'error': {'message':
+                '"auto" tool choice requires --enable-auto-tool-choice'}}).encode())
+        elif body.get('stream'):
+            self.stream_reply()
         else:
             self.reply(200, json.dumps({'choices': [{'message': {'role': 'assistant', 'content': 'OK'},
                                                      'finish_reason': 'length'}]}).encode())
+
+    def stream_reply(self):
+        """A server-sent-events answer to a stream:true request; the path
+        picks the failure the probe should classify."""
+        if self.path == '/reject-stream/v1/chat/completions':
+            return self.reply(400, json.dumps({'error': {'message':
+                "Unsupported parameter: 'stream_options' is not supported."}}).encode())
+        if self.path == '/reject-shape/v1/chat/completions':
+            return self.reply(400, json.dumps({'error': {'message': 'the model name is unknown'}}).encode())
+        if self.path == '/no-tool-call/v1/chat/completions':
+            events = [{'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'The file is small.'},
+                                    'finish_reason': 'stop'}]}]
+        elif self.path == '/other-tool/v1/chat/completions':
+            events = [{'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_1',
+                                    'type': 'function', 'function': {'name': 'list_files', 'arguments': '{}'}}]},
+                                    'finish_reason': 'tool_calls'}]}]
+        elif self.path == '/wrong-first/v1/chat/completions':
+            # read_file is proposed, but the first call is another tool.
+            events = [{'choices': [{'index': 0, 'delta': {'tool_calls': [
+                                    {'index': 0, 'id': 'call_1', 'type': 'function',
+                                     'function': {'name': 'list_files', 'arguments': '{}'}},
+                                    {'index': 1, 'id': 'call_2', 'type': 'function',
+                                     'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                                    'finish_reason': 'tool_calls'}]}]
+        elif self.path == '/big-stream/v1/chat/completions':
+            # More than BODY_LIMIT of content before the tool call.
+            events = [{'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'x' * 9000}}]},
+                      {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_1',
+                                    'type': 'function', 'function': {'name': 'read_file',
+                                                                     'arguments': '{"path": "README.md"}'}}]},
+                                    'finish_reason': 'tool_calls'}]}]
+        elif self.path == '/split-data/v1/chat/completions':
+            # One event whose JSON spans two data: lines of the same event.
+            events = [b'{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1",'
+                      b'\ndata: "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},'
+                      b' "finish_reason": "tool_calls"}]}']
+        elif self.path == '/stream-error/v1/chat/completions':
+            # A mid-stream error event echoing the presented credential.
+            events = [{'choices': [{'index': 0, 'delta': {'role': 'assistant'}}]},
+                      {'error': {'message': 'overloaded; credential ' + CREDENTIAL + ' rejected'}}]
+        elif self.path == '/bad-chunk/v1/chat/completions':
+            events = ['not-json']
+        else:
+            # The benchmark's answer: a read_file call, its name in two deltas.
+            events = [{'choices': [{'index': 0, 'delta': {'role': 'assistant', 'tool_calls': [
+                                    {'index': 0, 'id': 'call_1', 'type': 'function',
+                                     'function': {'name': 'read_', 'arguments': ''}}]}, 'finish_reason': None}]},
+                      {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0,
+                                    'function': {'name': 'file', 'arguments': '{"path": "README.md"}'}}]},
+                                    'finish_reason': 'tool_calls'}]},
+                      {'choices': [], 'usage': {'prompt_tokens': 24, 'completion_tokens': 10, 'total_tokens': 34}}]
+        data = b''.join(b'data: ' + (event if isinstance(event, bytes) else json.dumps(event).encode()) + b'\n\n'
+                        for event in events) + b'data: [DONE]\n\n'
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass  # the client gave up (timeout case)
 
     def reply(self, status, data):
         try:
@@ -104,11 +189,99 @@ class ProbeTests(unittest.TestCase):
         result = probe.probe(self.upstream())
         self.assertEqual(result['status'], 'reachable')
         self.assertEqual(result['httpStatus'], 200)
-        [seen] = Stub.seen
-        self.assertEqual(seen['body']['model'], 'claude-sonnet')
-        self.assertEqual((seen['body']['max_tokens'], seen['body']['temperature'], seen['body']['stream']), (1, 0, False))
-        self.assertIn('Reply with the single word OK.', seen['body']['messages'][0]['content'])
-        self.assertIsNone(seen['authorization'])
+        first, second = Stub.seen
+        self.assertEqual(first['body']['model'], 'claude-sonnet')
+        self.assertEqual((first['body']['max_tokens'], first['body']['temperature'], first['body']['stream']),
+                         (1, 0, False))
+        self.assertIn('Reply with the single word OK.', first['body']['messages'][0]['content'])
+        self.assertIsNone(first['authorization'])
+        # The second request is the benchmark's first call as the gateway sends it.
+        self.assertEqual((second['body']['model'], second['body']['temperature']), ('claude-sonnet', 0))
+        self.assertEqual((second['body']['stream'], second['body']['stream_options']),
+                         (True, {'include_usage': True}))
+        self.assertEqual(second['body']['max_tokens'], 128)
+        [tool] = second['body']['tools']
+        self.assertEqual((tool['type'], tool['function']['name']), ('function', 'read_file'))
+        self.assertIn('read_file', second['body']['messages'][1]['content'])
+        self.assertNotIn('chat_template_kwargs', second['body'])
+
+    def test_direct_answers_sends_the_chat_template_kwargs(self):
+        result = probe.probe(dict(self.upstream(), directAnswers=True))
+        self.assertEqual(result['status'], 'reachable')
+        self.assertEqual(Stub.seen[1]['body']['chat_template_kwargs'], {'enable_thinking': False})
+
+    def test_a_non_sse_answer_is_read_as_buffered_json_like_the_gateway(self):
+        # A server that ignored stream still proposes the call in its JSON
+        # body; the gateway reads it the same way.
+        result = probe.probe(self.upstream('/whole-answer-tool'))
+        self.assertEqual((result['status'], result['httpStatus']), ('reachable', 200))
+        self.assertTrue(Stub.seen[1]['body']['stream'])
+        result = probe.probe(self.upstream('/whole-answer'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'tool-calls-unsupported', 200))
+        self.assertIn('no tool call', result['message'])
+
+    def test_a_400_naming_stream_is_streaming_unsupported(self):
+        result = probe.probe(self.upstream('/reject-stream'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'streaming-unsupported', 400))
+        self.assertIn('stream_options', result['message'])
+
+    def test_a_400_naming_max_tokens_is_parameter_unsupported(self):
+        result = probe.probe(self.upstream('/reject-max-tokens'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'parameter-unsupported', 400))
+        self.assertIn('max_completion_tokens', result['message'])
+        # The model refused the first request's max_tokens already: the class
+        # is reported even though the streamed request never ran.
+        self.assertEqual(len(Stub.seen), 1)
+
+    def test_a_400_requiring_auto_tool_choice_is_tool_calls_unsupported(self):
+        result = probe.probe(self.upstream('/no-tool-choice'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'tool-calls-unsupported', 400))
+        self.assertIn('enable-auto-tool-choice', result['message'])
+        # The bare latency request carries no tools and passed first.
+        self.assertEqual(len(Stub.seen), 2)
+
+    def test_a_400_naming_neither_is_a_plain_http_status(self):
+        result = probe.probe(self.upstream('/reject-shape'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'http-status', 400))
+        self.assertIn('model name', result['message'])
+
+    def test_a_stream_without_a_read_file_call_is_tool_calls_unsupported(self):
+        result = probe.probe(self.upstream('/no-tool-call'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'tool-calls-unsupported', 200))
+        self.assertIn('no tool call', result['message'])
+        result = probe.probe(self.upstream('/other-tool'))
+        self.assertEqual(result['errorClass'], 'tool-calls-unsupported')
+        self.assertIn('list_files', result['message'])
+        self.assertIn('read_file', result['message'])
+
+    def test_read_file_must_be_the_first_call_as_the_benchmark_requires(self):
+        result = probe.probe(self.upstream('/wrong-first'))
+        self.assertEqual(result['errorClass'], 'tool-calls-unsupported')
+        self.assertIn('list_files', result['message'])
+        self.assertIn('read_file', result['message'])
+
+    def test_an_event_split_across_data_lines_is_one_event(self):
+        self.assertEqual(probe.probe(self.upstream('/split-data'))['status'], 'reachable')
+
+    def test_a_stream_past_the_body_limit_is_still_read(self):
+        self.assertEqual(probe.probe(self.upstream('/big-stream'))['status'], 'reachable')
+
+    def test_an_in_stream_error_is_invalid_with_the_sanitized_message(self):
+        result = probe.probe(self.upstream('/stream-error'), CREDENTIAL)
+        self.assertEqual((result['status'], result['errorClass']), ('unavailable', 'invalid-response'))
+        self.assertIn('overloaded', result['message'])
+        self.assertNotIn(CREDENTIAL, json.dumps(result))
+
+    def test_a_malformed_stream_event_is_an_invalid_response(self):
+        result = probe.probe(self.upstream('/bad-chunk'))
+        self.assertEqual((result['status'], result['errorClass']), ('unavailable', 'invalid-response'))
+        self.assertIn('chat.completion.chunk', result['message'])
 
     def test_a_502_names_the_status_and_a_sanitized_truncated_upstream_message(self):
         result = probe.probe(self.upstream('/retired'), CREDENTIAL)
@@ -160,7 +333,7 @@ class ProbeTests(unittest.TestCase):
         with patch.dict('os.environ', {'HTTP_PROXY': dead, 'http_proxy': dead, 'HTTPS_PROXY': dead,
                                        'https_proxy': dead, 'NO_PROXY': '', 'no_proxy': ''}):
             self.assertEqual(probe.probe(self.upstream())['status'], 'reachable')
-        self.assertEqual(len(Stub.seen), 1)
+        self.assertEqual(len(Stub.seen), 2)
 
     def test_an_unexpected_error_is_an_invalid_response_not_a_timeout(self):
         class Broken:
@@ -283,7 +456,10 @@ class PreflightTests(unittest.TestCase):
                  ({'errorClass': 'name-resolution'}, '--skip-model-probe (OpenShift: install.skipModelProbe)'),
                  ({'errorClass': 'timeout'}, 'probe window'),
                  ({'errorClass': 'connection-refused'}, 'nothing listens'),
-                 ({'errorClass': 'invalid-response'}, 'choices list'))
+                 ({'errorClass': 'invalid-response'}, 'choices list'),
+                 ({'errorClass': 'streaming-unsupported'}, 'stream_options.include_usage'),
+                 ({'errorClass': 'tool-calls-unsupported'}, 'enable tool calling'),
+                 ({'errorClass': 'parameter-unsupported'}, 'accepts max_tokens'))
         for result, cause in cases:
             with self.subTest(result=result):
                 with self.assertRaises(ValueError) as refused:

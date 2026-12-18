@@ -1517,16 +1517,20 @@ class PrerequisiteTests(unittest.TestCase):
         self.assertEqual((cluster.reviews, cluster.sleeps), (1, []))
 
     def test_a_group_that_never_shows_is_refused_within_the_bounded_window(self):
+        # #1245: no review ever showed the Group, so the cluster does not
+        # resolve Group objects (external OIDC); the refusal is early, as
+        # openshift up's unseen bound.
         cluster = self.LaggingCluster([False])
         with self.assertRaisesRegex(ValueError, r'"alice" is in none of the administrator groups.*Nothing was changed\. '
                                                 r'Group ai-sdlc-admins lists "alice", but 3 consecutive reviews did not '
-                                                r'show it within 600 s.*external OIDC'):
+                                                r'show it within %d s.*external OIDC' % tekton.ADMIN_IDENTITY_UNSEEN_SECONDS):
             self.require(cluster)
-        self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
+        self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_UNSEEN_SECONDS)
         self.assertGreater(cluster.reviews, 2)
-        # Flapping until the deadline is refused too.
+        # A review that did show the Group keeps the full window: the
+        # cluster resolves Group objects, one instance may still be stale.
         cluster = self.LaggingCluster([False, True] * 100)
-        with self.assertRaisesRegex(ValueError, 'did not show it within 600 s'):
+        with self.assertRaisesRegex(ValueError, 'did not show it within %d s' % tekton.ADMIN_IDENTITY_RETRY_SECONDS):
             self.require(cluster)
         self.assertLessEqual(sum(cluster.sleeps), tekton.ADMIN_IDENTITY_RETRY_SECONDS)
 

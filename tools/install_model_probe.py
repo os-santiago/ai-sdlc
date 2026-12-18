@@ -3,10 +3,15 @@
 Three read-only views of the same question, "can the gateways call the
 configured model?":
 
-- ``probe``: one bounded completion request from the host to the reviewed
-  OpenAI-compatible upstream, shaped like the gateway benchmark's minimal
-  latency call (one user message, ``max_tokens`` 1, temperature 0), before
-  ``./install.sh local`` changes anything, and on request from the doctor.
+- ``probe``: two bounded completion requests from the host to the reviewed
+  OpenAI-compatible upstream, before ``./install.sh local`` changes anything,
+  and on request from the doctor: the gateway benchmark's minimal latency
+  call (one user message, ``max_tokens`` 1, temperature 0), then its first
+  tool call as the openai adapter sends it (``stream`` with
+  ``stream_options.include_usage``, the ``read_file`` tool and the document's
+  ``directAnswers``; a non-SSE answer is read as bounded JSON, as the gateway
+  reads it), so an endpoint that rejects the request shape or never proposes
+  the read_file call first is refused at install instead of at rollout.
   Only a credential the operator passed to this process (--model-credential-file)
   is sent; a credential that exists only in the cluster is never read.
 - ``gateway_states``: the model gateway containers' state in pod status (the
@@ -35,9 +40,14 @@ REASON = 'model-upstream-unavailable'
 BENCHMARK_REASON = 'model-benchmark-failed'
 CREDENTIAL_UNAVAILABLE = 'model-upstream-credential-unavailable'
 GATEWAY_CONTAINER = 'model-gateway'
-# A short window: one 1-token answer, never the gateway's full call window.
+# A short window shared by both probe requests, never the gateway's full call
+# window: the streamed second request asks for up to 128 tokens, so a model
+# that answers only near the deadline is refused at install as a timeout.
 PROBE_SECONDS = 30
 BODY_LIMIT = 8192
+# A streamed answer may carry content and reasoning before its tool call: its
+# bound is larger than one buffered body (the gateway allows 8 MiB).
+STREAM_LIMIT = 1 << 20
 MESSAGE_LIMIT = 160
 SKIP_FLAG = '--skip-model-probe'
 # The same switches as OpenShift configuration keys (openshift up passes the flags).
@@ -52,6 +62,27 @@ def probe_request(model):
     return {'model': model, 'messages': [{'role': 'user', 'content': 'Run ' + secrets.token_hex(16)
                                           + '. Reply with the single word OK.'}],
             'max_tokens': 1, 'temperature': 0, 'stream': False}
+
+
+# The benchmark's single tool (model_benchmark.TOOLS / TOOL_PROBE).
+READ_TOOL = {'type': 'function', 'function': {
+    'name': 'read_file', 'description': 'Read one repository file.',
+    'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']}}}
+
+
+def shape_request(model, direct_answers=False):
+    """The gateway benchmark's first call (model_benchmark.TOOL_PROBE) as the
+    openai adapter sends it (model_adapters.OpenAIAdapter.backend): streamed
+    with usage, the read_file tool, and for directAnswers the chat template
+    kwargs."""
+    request = {'model': model,
+               'messages': [{'role': 'system', 'content': 'You are a coding agent. Use the provided tools.'},
+                            {'role': 'user', 'content': 'Read the file README.md using the read_file tool.'}],
+               'tools': [READ_TOOL], 'max_tokens': 128, 'temperature': 0,
+               'stream': True, 'stream_options': {'include_usage': True}}
+    if direct_answers:
+        request['chat_template_kwargs'] = {'enable_thinking': False}
+    return request
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -195,10 +226,45 @@ def _connection_class(error):
     return 'connection-failed'
 
 
+def _error_body(error):
+    """The bounded body of an HTTPError answer, the response closed."""
+    try:
+        return error.read(BODY_LIMIT)
+    except (OSError, http.client.HTTPException):
+        return b''
+    finally:
+        error.close()
+
+
+def _refusal(code, body, credential, started, clock):
+    """A refused probe request, classified the same way for either of the two
+    (a model that requires max_completion_tokens refuses max_tokens on the
+    first, non-streamed request already): a 400 naming stream or
+    stream_options is streaming-unsupported, a 400 naming max_tokens is
+    parameter-unsupported, a 400 declining tool calling ('"auto" tool choice
+    requires --enable-auto-tool-choice', vLLM without the flag) is
+    tool-calls-unsupported, and anything else a plain http-status. All carry
+    httpStatus and the upstream's sanitized message."""
+    text = body.decode('utf-8', 'replace').lower()
+    message = upstream_message(body, credential)
+    if code == 400 and re.search(r'\bstream', text):
+        return _result('unavailable', 'streaming-unsupported', clock() - started,
+                       httpStatus=code, message=message)
+    if code == 400 and re.search(r'\bmax_tokens\b', text):
+        return _result('unavailable', 'parameter-unsupported', clock() - started,
+                       httpStatus=code, message=message)
+    if code == 400 and re.search(r'\btool[ _-]?choice\b|auto-tool-choice', text):
+        return _result('unavailable', 'tool-calls-unsupported', clock() - started,
+                       httpStatus=code, message=message)
+    return _result('unavailable', 'http-status', clock() - started,
+                   httpStatus=code, message=message)
+
+
 def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=time.monotonic):
-    """``_probe`` under one total deadline: the socket timeout bounds each
-    wait, not a body dripped a byte at a time, so the exchange runs in a
-    daemon thread that is abandoned (reported as a timeout) at the deadline."""
+    """``_probe`` under one total deadline for both requests: the socket
+    timeout bounds each wait, not a body dripped a byte at a time, so the
+    exchange runs in a daemon thread that is abandoned (reported as a
+    timeout) at the deadline."""
     limit = max(1, min(int(seconds), int(upstream.get('seconds') or seconds)))
     outcome = []
     started = clock()
@@ -212,12 +278,19 @@ def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=t
 
 
 def _probe(upstream, credential, limit, opener, clock):
-    """One completion request to upstream ({'url', 'model', 'seconds', ...}
-    from the reviewed modelGateway values) within min(seconds, the upstream's
-    window). Returns {'status': 'reachable'} with the HTTP status, or
-    {'status': 'unavailable', 'errorClass': ...} where errorClass is
-    http-status (with httpStatus and the upstream's sanitized message),
-    timeout, connection-refused, name-resolution, tls, connection-failed or
+    """Two completion requests to upstream ({'url', 'model', 'seconds',
+    'directAnswers', ...} from the reviewed modelGateway values) within
+    min(seconds, the upstream's window): first the benchmark's minimal latency
+    call (probe_request), then its first tool call as the gateway streams it
+    (shape_request). A refusal of either request gets the same 400
+    classification (_refusal): a model that requires max_completion_tokens
+    rejects the first request's max_tokens: 1 and is reported
+    parameter-unsupported, not a bare http-status. Returns {'status':
+    'reachable'} with the HTTP status, or {'status': 'unavailable',
+    'errorClass': ...} where errorClass is http-status (with httpStatus and
+    the upstream's sanitized message), streaming-unsupported,
+    tool-calls-unsupported, parameter-unsupported, timeout,
+    connection-refused, name-resolution, tls, connection-failed or
     invalid-response. Never raises for an upstream failure."""
     headers = {'Content-Type': 'application/json'}
     if credential:
@@ -230,14 +303,7 @@ def _probe(upstream, credential, limit, opener, clock):
             status = response.status
             body = response.read(BODY_LIMIT + 1)
     except urllib.error.HTTPError as error:
-        try:
-            body = error.read(BODY_LIMIT)
-        except (OSError, http.client.HTTPException):
-            body = b''
-        finally:
-            error.close()
-        return _result('unavailable', 'http-status', clock() - started, httpStatus=error.code,
-                       message=upstream_message(body, credential))
+        return _refusal(error.code, _error_body(error), credential, started, clock)
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
         return _result('unavailable', _connection_class(error), clock() - started)
     except Exception:  # never let the worker thread die into a false timeout
@@ -251,7 +317,149 @@ def _probe(upstream, credential, limit, opener, clock):
         answer = None
     if not isinstance(answer, dict) or not isinstance(answer.get('choices'), list) or not answer['choices']:
         return _result('unavailable', 'invalid-response', elapsed, httpStatus=status)
+    # Reachable: the second request is the gateway's first benchmark call, in
+    # the window the first request left (#1306).
+    return _shape(upstream, headers, credential, max(limit - elapsed, 1), opener, clock, started)
+
+
+def _shape(upstream, headers, credential, left, opener, clock, started):
+    """The probe's second request: the benchmark's tool call streamed
+    (shape_request), read inside the window the reachability request left. A
+    non-SSE 200 is read as bounded JSON, the same fallback the gateway applies
+    (model_adapters._read_completion). Same result contract as _probe: a
+    refusal is classified by _refusal like the first request's, and a 200
+    whose first proposed tool call is not read_file (as the benchmark
+    requires) is tool-calls-unsupported."""
+    request = urllib.request.Request(upstream['url'],
+                                     data=json.dumps(shape_request(upstream['model'],
+                                                                   bool(upstream.get('directAnswers')))).encode(),
+                                     method='POST', headers=headers)
+    try:
+        with (opener or _opener()).open(request, timeout=left) as response:
+            status = response.status
+            media = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            if media == 'text/event-stream':
+                names, problem = _read_stream(response, credential)
+            else:
+                names, problem = _json_answer(response.read(BODY_LIMIT + 1))
+    except urllib.error.HTTPError as error:
+        return _refusal(error.code, _error_body(error), credential, started, clock)
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
+        return _result('unavailable', _connection_class(error), clock() - started)
+    except Exception:  # never let the worker thread die into a false timeout
+        return _result('unavailable', 'invalid-response', clock() - started)
+    elapsed = clock() - started
+    if status != 200:
+        return _result('unavailable', 'http-status', elapsed, httpStatus=status)
+    if problem is not None:
+        return _result('unavailable', 'invalid-response', elapsed, httpStatus=status, message=problem)
+    if names.get(0) != 'read_file':
+        first = names.get(0) or next((names[key] for key in sorted(names)), None)
+        detail = ('the answer proposed no tool call' if not first else
+                  'the first proposed tool call was ' + sanitize(first, credential, 40) + ', not read_file')
+        return _result('unavailable', 'tool-calls-unsupported', elapsed, httpStatus=status, message=detail)
     return _result('reachable', None, elapsed, httpStatus=status)
+
+
+def _json_answer(body):
+    """A 200 answer that is not SSE, parsed the way the gateway reads a server
+    that ignored ``stream`` (model_adapters._read_completion): (names,
+    problem) where names is {0: the name of the first tool call
+    choices[0].message proposed} and problem a fixed line when the body is not
+    a Chat Completions answer."""
+    try:
+        answer = json.loads(body[:BODY_LIMIT])
+    except ValueError:
+        return None, 'the answer was not a Chat Completions JSON object'
+    choices = answer.get('choices') if isinstance(answer, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None, 'the answer was not a Chat Completions JSON object'
+    calls = (choices[0].get('message') or {}).get('tool_calls')
+    names = {}
+    if isinstance(calls, list) and calls and isinstance(calls[0], dict):
+        name = (calls[0].get('function') or {}).get('name')
+        if isinstance(name, str) and name:
+            names[0] = name
+    return names, None
+
+
+def _read_stream(response, credential):
+    """One bounded SSE answer read to ``data: [DONE]`` or close:
+    (names, problem). names maps each streamed tool-call index to the name its
+    deltas assembled; problem is the sanitized message of an in-stream error
+    event, or a fixed line when an event is not a completion chunk or the
+    stream passed STREAM_LIMIT, else None. As SSE defines and the gateway
+    reads it (_Stream.line/dispatch), an event's ``data:`` lines accumulate
+    until a blank line dispatches them."""
+    names, problem, buffer, total, done, data = {}, None, b'', 0, False, []
+
+    def dispatch():
+        """The accumulated data: lines of one event, joined with a line feed."""
+        nonlocal problem, done
+        if not data:
+            return
+        payload = b'\n'.join(data)
+        data.clear()
+        if not payload.strip():
+            return
+        if payload.strip() == b'[DONE]':
+            done = True
+            return
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            event = None
+        if not isinstance(event, dict):
+            problem, done = 'a stream event was not a chat.completion.chunk object', True
+            return
+        if event.get('error'):
+            problem = problem or upstream_message(payload, credential)
+            return
+        choices = event.get('choices') or []
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            calls = (choice.get('delta') or {}).get('tool_calls') if isinstance(choice, dict) else None
+            for call in calls or []:
+                if not isinstance(call, dict):
+                    continue
+                fragment = (call.get('function') or {}).get('name')
+                if isinstance(fragment, str) and fragment:
+                    index = call.get('index')
+                    key = index if type(index) is int else 0
+                    names[key] = names.get(key, '') + fragment
+
+    def feed(line):
+        """One SSE line: a blank line dispatches the event, a ``data:`` field
+        accumulates (one leading space removed), other fields are skipped."""
+        if line.endswith(b'\r'):
+            line = line[:-1]
+        if not line:
+            dispatch()
+            return
+        field, _, value = line.partition(b':')
+        if field != b'data':
+            return
+        data.append(value[1:] if value.startswith(b' ') else value)
+
+    while not done:
+        chunk = response.read1(16384)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > STREAM_LIMIT:
+            problem = 'the stream exceeded %d bytes without [DONE]' % STREAM_LIMIT
+            break
+        *lines, buffer = (buffer + chunk).split(b'\n')
+        for line in lines:
+            feed(line)
+            if done:
+                break
+    if not done:
+        if buffer:
+            feed(buffer)
+        dispatch()  # close ends the last line and event
+    return names, problem
 
 
 _FQDN = re.compile(r'(?=.{4,253}\Z)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]([-a-z0-9]{0,61}[a-z0-9])?\Z')
@@ -310,6 +518,13 @@ CLASS_HINTS = {
     'timeout': 'no answer within the probe window: check the address, firewalls and that the model is loaded',
     'connection-refused': 'nothing listens at that address and port',
     'invalid-response': 'the answer is not an OpenAI Chat Completions response with a choices list',
+    'streaming-unsupported': 'the endpoint refused the streamed request shape: it must accept stream:true with '
+                             'stream_options.include_usage (the gateways send every call streamed)',
+    'tool-calls-unsupported': 'the model must answer the benchmark with a read_file tool call: enable tool calling '
+                              'on the server (vLLM: --enable-auto-tool-choice --tool-call-parser <parser for the '
+                              'model>) or use a model that supports tool calling',
+    'parameter-unsupported': 'the endpoint refuses a request parameter: use a model that accepts max_tokens '
+                             '(models that require max_completion_tokens instead are not supported)',
 }
 
 

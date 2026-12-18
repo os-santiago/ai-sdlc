@@ -235,6 +235,39 @@ func TestNestedCriteriaKeepTheirCondition(t *testing.T) {
 	}
 }
 
+// #1347: a deeper sub-heading inside the criteria section is a label that
+// gives its group context, so the same statement with a different outcome
+// under another sub-heading is not contradictory; the section still ends at
+// a heading of the same or a higher level. '+' bullets re-match for context.
+func TestSubHeadingsGiveContext(t *testing.T) {
+	body := "## Acceptance criteria\n\n### Villains\n- `GET /api/item/{id}` returns `404`\n\n### Heroes\n" +
+		"- `GET /api/item/{id}` returns `200`\n\n## Notes\n- `GET /api/item/{id}` returns `410`\n"
+	issue := Issue{Title: "fix(x): y", Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	got := criteriaInContext(issue)
+	if len(got) != 2 || got[0].context != "Villains" || got[0].text != "Villains `GET /api/item/{id}` returns `404`" ||
+		got[1].context != "Heroes" || got[1].text != "Heroes `GET /api/item/{id}` returns `200`" {
+		t.Fatalf("%#v", got)
+	}
+	if slices.ContainsFunc(ReadinessFindings(issue, Policy{}), func(f ReadinessFinding) bool { return f.Blocking }) {
+		t.Fatal("distinct sub-heading groups contradict each other")
+	}
+	// Under one sub-heading the same pair is contradictory.
+	body = "## Acceptance criteria\n\n### Villains\n- `GET /api/item/{id}` returns `404`\n- `GET /api/item/{id}` returns `410`\n"
+	issue = Issue{Title: "fix(x): y", Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	if !slices.ContainsFunc(ReadinessFindings(issue, Policy{}), func(f ReadinessFinding) bool {
+		return f.Code == admissionfeedback.CriteriaContradictory
+	}) {
+		t.Fatal("same-statement outcomes under one sub-heading not flagged")
+	}
+	// A '+' bullet is re-matched under its label's context.
+	body = "## Acceptance criteria\n\nFor heroes:\n+ `GET /api/heroes` returns `200`\n"
+	issue = Issue{Title: "fix(x): y", Body: body, AcceptanceCriteria: normalizedevent.ExtractAcceptanceCriteria(body)}
+	if got := criteriaInContext(issue); len(got) != 1 || got[0].context != "For heroes:" ||
+		got[0].own != "`GET /api/heroes` returns `200`" {
+		t.Fatalf("%#v", got)
+	}
+}
+
 // Audit B1: an author controls the criteria count (a 128 KiB body holds
 // thousands of bullets); readiness stays linear and small for 10,000.
 // Review (#1345): numbers counted differently once masked never panic, and

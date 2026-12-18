@@ -218,8 +218,10 @@ var emphasisLine = regexp.MustCompile(`^[ \t]*(\*{1,2}|_{1,2})[^*_\s][^*_]*(\*{1
 // criteriaInContext gives each criterion its ancestors' text as context
 // ("For villains: `GET /x` returns `404`"). Ancestors are the bullets it is
 // nested under and the nearest preceding label in the section: a non-blank
-// line that is not a bullet ("For heroes:", "As an admin") or an
-// emphasis-only line, at indent -1, so it starts a new group.
+// line that is not a bullet ("For heroes:", "As an admin"), a deeper
+// sub-heading ("### Villains") or an emphasis-only line, at indent -1, so it
+// starts a new group. The section ends at a heading of the same or a higher
+// level, the same boundary normalizedevent.FindAcceptance uses.
 // normalizedevent flattens bullets and drops these roles, so the bullets
 // are matched again, in order, under the selected heading. When they cannot
 // all be matched (the criteria did not come from this body) each criterion
@@ -244,6 +246,8 @@ func criteriaInContext(issue Issue) []contextualCriterion {
 	last := -1 // the entry the previous line belongs to; -1 after a blank line
 	lines := strings.Split(issue.Body, "\n")
 	fenced := normalizedevent.FencedLines(issue.Body)
+	level := headingDepth(lines[selected.Line])
+scan:
 	for k := selected.Line + 1; k < len(lines); k++ {
 		line := strings.TrimRight(lines[k], "\r")
 		if fenced[k] {
@@ -263,8 +267,24 @@ func criteriaInContext(issue Issue) []contextualCriterion {
 			break
 		}
 		switch {
-		case trimmed == "" || heading.MatchString(line):
+		case trimmed == "":
 			last = -1
+		case heading.MatchString(line):
+			// A heading of the same or a higher level ends the section
+			// (normalizedevent's terminator needs a space after the '#'
+			// run); a deeper one is a label that gives its group context.
+			depth := headingDepth(line)
+			spaced := depth < len(line) && (line[depth] == ' ' || line[depth] == '\t')
+			switch {
+			case spaced && depth <= level:
+				break scan
+			case spaced && depth <= 6:
+				entries = append(entries, entry{indent: -1, criterion: -1,
+					lines: []string{heading.FindStringSubmatch(line)[1]}, label: true})
+				last = len(entries) - 1
+			default:
+				last = -1
+			}
 		case continues:
 			entries[last].lines = append(entries[last].lines, trimmed)
 		case ok && criterion == criteria[matched] && emphasisLine.MatchString(line):
@@ -316,6 +336,16 @@ func criteriaInContext(issue Issue) []contextualCriterion {
 		stack = append(stack, i)
 	}
 	return out
+}
+
+// headingDepth counts the '#' run opening a heading line, like
+// normalizedevent's section-boundary check.
+func headingDepth(line string) int {
+	depth := 0
+	for depth < len(line) && line[depth] == '#' {
+		depth++
+	}
+	return depth
 }
 
 func indentation(line string) int {

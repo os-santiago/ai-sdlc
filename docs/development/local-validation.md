@@ -22,7 +22,10 @@ validation orchestration, not a hermetic build or signed supply-chain provenance
 A unique run owns two labeled containers. PostgreSQL listens only on loopback in
 its container network namespace; the Go runner joins that namespace. No host
 port is published and no existing database is used. Database files live in a
-512 MiB tmpfs mount; no anonymous data volume remains after removal. Readiness
+2 GiB tmpfs mount; no anonymous data volume remains after removal. Because the
+instance is discarded after the run, it disables durability (`fsync`,
+`synchronous_commit`, `full_page_writes`) and keeps WAL compressed, minimally
+logged and bounded at 128 MB, far below the tmpfs capacity. Readiness
 requires a real SQL query over TCP, after the image's initialization server exits. The entire checkout is
 mounted read-only at its original absolute path, including portable contract
 fixtures. Git worktrees also mount their common Git metadata read-only, so commit
@@ -33,7 +36,11 @@ labels support concurrent validators; do not simultaneously remount the same
 checkout or caches with private `:Z` labels from another tool.
 
 After bounded database readiness, the runner performs Go build, vet and
-`go test -json -count=1 -p 1 ./...`. Serial packages avoid fixture role conflicts.
+`go test -json -count=1 -p 1` over every package except `internal/execution`,
+with `internal/store` and `internal/podtransport` in a separate `storage` part,
+then runs `internal/execution` as five deterministic `-run` shards like the
+quality workflow's contract-tests matrix. Sequential stages avoid fixture role
+conflicts on the single disposable PostgreSQL.
 The report requires actual passing persistence tests for migration, intake,
 execution claims and model reservations. A skipped database test cannot satisfy
 that requirement. Optional Kubernetes/provider integration tests still need
@@ -50,13 +57,16 @@ does not uniquely identify uncommitted bytes; validate a clean reviewed commit
 for release evidence. Keep these developer reports out of source control.
 
 ```bash
-python3 tools/validate_runtime.py --provider podman --timeout 3500 --output /tmp/my-new-validation
+python3 tools/validate_runtime.py --provider podman --timeout 3900 --output /tmp/my-new-validation
 ```
 
 The output directory must not already exist. The overall work deadline defaults
-to 3500 seconds and accepts 60–3600. Each Go package has a 40-minute deadline,
-matching the contract job, within a 50-minute test stage; the local-validation CI
-job allows 70 minutes including setup and cleanup. The execution package's
+to 3900 seconds and accepts 60–4200. Each Go package has a 40-minute deadline,
+matching the contract job. The suite runs as sequential stages — `test` for base
+packages, `test-storage` for storage, then five
+`test-execution-*` shards — each bounded at 2700 seconds (the 2400-second
+per-package budget plus margin); the local-validation CI job allows 70 minutes
+including setup and cleanup. The execution package's
 real expiry and recovery waits reach 30 minutes on hosted runners.
 Cleanup has a separate bounded window. A
 failed command exits nonzero, records attempted stages and removes only objects

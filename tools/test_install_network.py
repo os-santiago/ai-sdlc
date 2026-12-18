@@ -160,6 +160,17 @@ class NetworkConformanceTests(unittest.TestCase):
                                                     sleep=clock.sleep), False)
                 self.assertLessEqual(clock.now, max(80, delete_seconds) + 1)
 
+    def test_the_leftover_warning_counts_from_the_start_of_cleanup(self):
+        """#1380: a DELETE that itself outlasts the deadline must not yield
+        "after 0s"; the report counts the whole cleanup, delete included."""
+        clock = FakeClock()
+        call, _ = slow_namespace(clock, delete_seconds=85)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertIs(cleanup_namespace(call, 'owned-probe', 'original-uid', deadline=80,
+                                            clock=clock, sleep=clock.sleep), False)
+        self.assertIn('still terminating after 85s', stderr.getvalue())
+
     def test_a_deletion_that_finishes_within_the_bound_or_is_replaced_is_done(self):
         for output, encode in OUTPUTS:
             for name, kwargs in (('slow but within 180s', {'gone_after': 95}),
@@ -344,11 +355,89 @@ print(json.dumps(report))
         names = [' '.join(c[:2]) for c in commands]
         self.assertEqual(names[:5], ['get namespace'] * 4 + ['create -f'])
         self.assertEqual(clock.now, 2 * network_probe.CLEANUP_POLL_SECONDS)
-        for module in ('verify_candidate_runtime', 'verify_verification_flow', 'verify_review_flow',
-                       'verify_verification_recipe', 'validate_feedback_browser_guard'):
-            source = Path(__file__).resolve().parent.joinpath(module + '.py').read_text()
-            with self.subTest(module):
-                self.assertLess(source.index('await_terminating_predecessor('), source.index("'kind': 'Namespace'"))
+
+    def test_every_fixed_name_verifier_awaits_the_predecessor_before_create(self):
+        """Drive each fixed-name verifier against a fake API whose namespace is
+        still terminating: the kubeconfig read, the predecessor's check and its
+        polls all precede the verifier's own Namespace CREATE, which the fake
+        stops at; a verifier without the wait would create first (#1380)."""
+        import verify_candidate_runtime
+        import verify_review_flow
+        import verify_verification_flow
+        import verify_verification_recipe
+
+        kubeconfig = json.dumps({'clusters': [{'cluster': {'server': 'https://fixture.invalid',
+            'certificate-authority-data': 'Y2E='}}], 'users': [{'user': {
+            'client-certificate-data': 'Y2VydA==', 'client-key-data': 'a2V5'}}]})
+        linger = 2  # polls that still show the predecessor's UID before it is gone
+
+        def predecessor_api(namespace):
+            commands, manifests, state = [], [], {'reads': 0}
+            terminating = json.dumps({'metadata': {'name': namespace, 'uid': 'previous-uid',
+                                                   'deletionTimestamp': '2026-12-17T00:00:00Z'}})
+
+            def run(command, **kwargs):
+                args = [str(c) for c in command[1:]]
+                commands.append(args)
+                if args[:2] == ['config', 'view']:
+                    return SimpleNamespace(returncode=0, stdout=kubeconfig, stderr='')
+                if args[:2] == ['get', 'namespace'] and args[-1] == 'json':
+                    return SimpleNamespace(returncode=0, stdout=terminating, stderr='')
+                if args[:2] == ['get', 'namespace']:
+                    state['reads'] += 1
+                    return SimpleNamespace(returncode=0,
+                                           stdout='previous-uid' if state['reads'] <= linger else '',
+                                           stderr='')
+                if args[:1] == ['create']:
+                    manifests.append(json.loads(kwargs['input']).get('kind'))
+                    raise RuntimeError('stop at the create')
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+            return run, commands, manifests
+
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory)
+            for name in ('quarkus-app/src/main/resources/META-INF/resources/js/utils.js',
+                         'tests/js/utils-locale-fallback.test.js'):
+                path = candidate / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('fixture change')
+            sha = 'a' * 40
+            cases = (
+                ('verify_candidate_runtime', 'ai-sdlc-executors',
+                 lambda: verify_candidate_runtime.verify(['kubectl'], 'worker', 'mailbox', 'binary', sha)),
+                ('verify_verification_flow', 'ai-sdlc-verifiers',
+                 lambda: verify_verification_flow.verify(['kubectl'], 'worker', 'mailbox', 'binary',
+                                                         'verifier-binary', sha, candidate)),
+                ('verify_review_flow', 'ai-sdlc-reviewers',
+                 lambda: verify_review_flow.verify(['kubectl'], 'worker', 'mailbox', 'binary',
+                                                   'review-binary', sha, candidate, 'approve')),
+                ('verify_verification_recipe', 'ai-sdlc-verifiers',
+                 lambda: verify_verification_recipe.verify(['kubectl'], Path('verifier-binary'),
+                                                           'repository', sha, candidate, 'image')),
+            )
+            for module_name, namespace, invoke in cases:
+                with self.subTest(verifier=module_name):
+                    run, commands, manifests = predecessor_api(namespace)
+                    patches = [patch.object(subprocess, 'run', side_effect=run),
+                               patch.object(network_probe.time, 'sleep', lambda seconds: None),
+                               patch.dict(os.environ, {'AI_SDLC_TEST_DATABASE_URL':
+                                   'postgres://postgres:local-ci-only@127.0.0.1:5432/ai_sdlc_test?sslmode=disable'})]
+                    if module_name == 'verify_verification_recipe':
+                        patches.append(patch.object(verify_verification_recipe, 'source_bundle',
+                                                    return_value={'files': []}))
+                    with contextlib.ExitStack() as stack:
+                        for context in patches:
+                            stack.enter_context(context)
+                        with self.assertRaisesRegex(RuntimeError, 'stop at the create'):
+                            invoke()
+                    creates = [i for i, args in enumerate(commands) if args[:1] == ['create']]
+                    self.assertEqual(len(creates), 1)
+                    self.assertEqual(manifests, ['Namespace'])
+                    before = commands[:creates[0]]
+                    self.assertEqual([tuple(c[:2]) for c in before],
+                                     [('config', 'view')] + [('get', 'namespace')] * (linger + 2))
+                    self.assertEqual([c[-1] for c in before[1:]],
+                                     ['json'] + ['jsonpath={.metadata.uid}'] * (linger + 1))
 
     def test_transport_or_exec_failure_is_never_a_successful_denial(self):
         for code, output in [(1, ''), (3, ''), (0, ''), (2, 'probe:allowed'), (0, 'probe:denied')]:

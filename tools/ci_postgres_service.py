@@ -53,7 +53,7 @@ def main(argv=None, sleep=time.sleep, clock=time.monotonic):
     while True:
         status = health(NAME)
         if status == 'healthy':
-            print('PostgreSQL %s is healthy on 127.0.0.1:%d' % (IMAGE, args.port))
+            print('PostgreSQL %s is healthy on 127.0.0.1:%d' % (IMAGE, args.port), flush=True)
             return 0
         if status in ('unhealthy', 'missing') or clock() >= deadline:
             subprocess.run(['docker', 'logs', '--tail', '50', NAME], timeout=30)

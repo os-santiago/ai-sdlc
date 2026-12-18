@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/apifloor"
 	"gopkg.in/yaml.v3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -55,14 +56,25 @@ var (
 )
 
 // same is the presence-safe equality of one field of object and oldObject.
-func same(path string) string {
-	return fmt.Sprintf("(has(object.%[1]s) == has(oldObject.%[1]s)) && (!has(object.%[1]s) || object.%[1]s == oldObject.%[1]s)", path)
+func same(path string) string { return sameAt("object.", "oldObject.", path) }
+
+func sameAt(object, oldObject, field string) string {
+	return fmt.Sprintf("(has(%[1]s%[3]s) == has(%[2]s%[3]s)) && (!has(%[1]s%[3]s) || %[1]s%[3]s == %[2]s%[3]s)", object, oldObject, field)
 }
 
-func all(paths []string, prefix string) string {
+// all compares fields of the struct typ at prefix. A field the oldest
+// supported API server's typ lacks (internal/apifloor) is read through
+// dyn(): a typed selector of it is a type-checking warning there. An empty
+// typ (ObjectMeta, outside k8s.io/api and stable) reads every field typed.
+func all(paths []string, prefix, typ string) string {
+	parent := strings.TrimSuffix(prefix, ".")
 	parts := make([]string, len(paths))
 	for i, p := range paths {
-		parts[i] = same(prefix + p)
+		if typ == "" || apifloor.Typed(typ, p) {
+			parts[i] = same(prefix + p)
+		} else {
+			parts[i] = sameAt("dyn(object."+parent+").", "dyn(oldObject."+parent+").", p)
+		}
 	}
 	return strings.Join(parts, " &&\n  ")
 }
@@ -74,10 +86,10 @@ type validation struct {
 
 func deliveryValidations() []validation {
 	out := []validation{
-		{all(metadataFields, "metadata."), "the delivery controller changes no Deployment metadata"},
-		{all(deploymentSpecFields, "spec."), "the delivery controller changes only container images"},
+		{all(metadataFields, "metadata.", ""), "the delivery controller changes no Deployment metadata"},
+		{all(deploymentSpecFields, "spec.", "DeploymentSpec"), "the delivery controller changes only container images"},
 		{same("spec.template.metadata"), "the delivery controller changes only container images"},
-		{all(append(slices.Clone(podSpecFields), retiredPodSpecFields...), "spec.template.spec."), "the delivery controller changes only container images"},
+		{all(append(slices.Clone(podSpecFields), retiredPodSpecFields...), "spec.template.spec.", "PodSpec"), "the delivery controller changes only container images"},
 		{fmt.Sprintf("size(object.spec.template.spec.containers) == size(oldObject.spec.template.spec.containers) && size(object.spec.template.spec.containers) <= %d", maxDeliveryContainers),
 			"the delivery controller neither adds nor removes containers"},
 	}
@@ -88,7 +100,7 @@ func deliveryValidations() []validation {
 			"  (object.metadata.name in __DEPLOYMENT_MODULES__ &&\n"+
 			"   object.spec.template.spec.containers[%[1]d].image.startsWith(__REGISTRY_PREFIX__ + __DEPLOYMENT_MODULES__[object.metadata.name] + '@sha256:') &&\n"+
 			"   object.spec.template.spec.containers[%[1]d].image.matches(r'^[^@]+@sha256:[0-9a-f]{64}$'))", i)
-		out = append(out, validation{guard + "\n  " + all(containerFields, prefix) + " &&\n  (" + image + "))",
+		out = append(out, validation{guard + "\n  " + all(containerFields, prefix, "Container") + " &&\n  (" + image + "))",
 			"the delivery controller changes a container's image only, to its Deployment's own module in the pinned registry, by digest"})
 	}
 	return out
@@ -262,6 +274,9 @@ func TestDeliveryPolicyComparesNewAndRetiredPodSpecFields(t *testing.T) {
 		"schedulingGroup":    {map[string]any{"podGroupName": "a"}, map[string]any{"podGroupName": "b"}},
 		"evictionResponders": {[]any{map[string]any{"name": "example.com/a", "priority": 200}}, []any{map[string]any{"name": "example.com/b", "priority": 200}}},
 		"workloadRef":        {map[string]any{"name": "a"}, map[string]any{"name": "b"}},
+		// Compared through dyn() too: a map of Quantity, which the API
+		// server's CEL types drop (#1400).
+		"overhead": {map[string]any{"cpu": "100m"}, map[string]any{"cpu": "200m"}},
 	} {
 		update := func(next func(map[string]any)) string {
 			old := plain(t, deliveryDeployment(oldImage))
@@ -280,6 +295,36 @@ func TestDeliveryPolicyComparesNewAndRetiredPodSpecFields(t *testing.T) {
 		if got := update(func(o map[string]any) { delete(pod(o), field) }); got != "deny" {
 			t.Errorf("%s: a removed value is admitted: %s", field, got)
 		}
+	}
+}
+
+// A typed selector of a field newer than the API server's schema is a CEL
+// type-checking warning there, which the CI gate
+// (tools/verify_admission_type_checking.py) refuses. Every selector of the
+// generated delivery policy names a field of the oldest supported API that its
+// CEL types keep; the newer PodSpec fields (evictionResponders,
+// schedulingGroup), the retired workloadRef and overhead (a map of
+// Quantity, which CEL types drop) are compared through dyn() (#1400).
+func TestDeliveryPolicyReadsOnlyOldestAPIFieldsTyped(t *testing.T) {
+	deployment := map[string]string{"object": "DeploymentSpec", "oldObject": "DeploymentSpec"}
+	for _, v := range deliveryValidations() {
+		for _, problem := range apifloor.Check(v.Expression, deployment) {
+			t.Errorf("%s; generate it through dyn()", problem)
+		}
+	}
+	text := renderDeliveryValidations()
+	untyped := 0
+	for _, field := range append(slices.Clone(podSpecFields), retiredPodSpecFields...) {
+		if apifloor.Typed("PodSpec", field) {
+			continue
+		}
+		untyped++
+		if !strings.Contains(text, "dyn(object.spec.template.spec)."+field+" == dyn(oldObject.spec.template.spec)."+field) {
+			t.Errorf("the policy does not compare %s through dyn()", field)
+		}
+	}
+	if untyped < 4 {
+		t.Fatalf("only %d PodSpec fields compared through dyn()", untyped)
 	}
 }
 

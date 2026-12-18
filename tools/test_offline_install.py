@@ -188,7 +188,8 @@ class OfflineProbeRetryTests(unittest.TestCase):
         failures = {step: list(results) for step, results in failures}
         calls = []
         local = json.dumps({name: True for name in probe.LOCAL_KEYS})
-        not_found = subprocess.CompletedProcess([], 1, '', 'Error from server (NotFound)')
+        # --ignore-not-found answers an absent object with an empty success.
+        absent = subprocess.CompletedProcess([], 0, '', '')
 
         def outcome(step, args, stdout='', default=None):
             calls.append(step)
@@ -206,12 +207,12 @@ class OfflineProbeRetryTests(unittest.TestCase):
                 return outcome('namespace', args, json.dumps({'metadata': {'uid': 'ns-uid'}}))
             if args[:1] == ['create'] and body.get('kind') == 'RuntimeClass':
                 return outcome('runtimeclass', args, json.dumps({'metadata': {'uid': 'rc-uid'}}))
-            if args[:2] == ['get', 'namespace'] and '--ignore-not-found' in args:
+            if args[:2] == ['get', 'namespace'] and 'jsonpath={.metadata.uid}' in args:
                 return outcome('cleanup', args)  # Cleanup's poll: the namespace is gone.
             if args[:2] == ['get', 'namespace']:
-                return outcome('namespace-lookup', args, default=not_found)
+                return outcome('namespace-lookup', args, default=absent)
             if args[:2] == ['get', 'runtimeclass']:
-                return outcome('runtimeclass-lookup', args, default=not_found)
+                return outcome('runtimeclass-lookup', args, default=absent)
             if args[:1] == ['create']:
                 return outcome('pod', args)
             if 'wait' in args and '--for=condition=Ready' in args:
@@ -427,6 +428,27 @@ class OfflineProbeRetryTests(unittest.TestCase):
         self.assertEqual(result['retriedFailureClasses'], ['timeout'])
         self.assertEqual(calls.count('runtimeclass-lookup'), 1)
         self.assertEqual(calls.count('cleanup'), 6, 'the adopted class is deleted on both attempts')
+
+    def test_an_unconfirmed_namespace_create_stops_instead_of_retrying(self):
+        # The create and the uid lookup both fail: the namespace may have been
+        # committed, so verification stops rather than retrying over the leak.
+        run, calls = self.kubectl([('namespace', [subprocess.TimeoutExpired('kubectl', 110)]),
+                                   ('namespace-lookup', [subprocess.TimeoutExpired('kubectl', 110)])])
+        with self.assertRaisesRegex(ValueError, 'could not be confirmed') as raised:
+            self.verify(run)
+        self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
+        self.assertEqual(calls.count('namespace'), 1)
+        self.assertEqual(calls.count('namespace-lookup'), 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_an_unconfirmed_runtimeclass_create_stops_instead_of_retrying(self):
+        run, calls = self.kubectl([('runtimeclass', [subprocess.TimeoutExpired('kubectl', 110)]),
+                                   ('runtimeclass-lookup', [subprocess.TimeoutExpired('kubectl', 110)])])
+        with self.assertRaisesRegex(ValueError, 'could not be confirmed') as raised:
+            self.verify(run)
+        self.assertNotIsInstance(raised.exception, probe.ProbeLaunchError)
+        self.assertEqual(calls.count('runtimeclass'), 1)
+        self.assertEqual(self.sleeps, [])
 
     def test_pod_failure_treats_a_container_without_a_reason_as_no_evidence(self):
         running = {'items': [{'status': {'containerStatuses': [{'state': {'running': {}}}]}}]}

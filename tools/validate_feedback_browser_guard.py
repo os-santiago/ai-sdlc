@@ -28,7 +28,11 @@ def verify(kubectl, cluster_uid, image, runner=None):
     runner = runner or subprocess.run
     started = time.monotonic()
     deadline, overall_deadline = started + 180, started + 250
+    # One shared cleanup budget across all three cases. While a cleanup runs
+    # it is a monotonic deadline, so the cluster guards, the DELETE and every
+    # poll sleep consume it, not only the bounded calls (#1364, #1380).
     cleanup_remaining = 70
+    cleanup_deadline = started
     namespace = 'ai-sdlc-browser'
     owner = secrets.token_hex(16)
     result = {'scope': 'actual Kubernetes browser residual-work guard only',
@@ -40,19 +44,12 @@ def verify(kubectl, cluster_uid, image, runner=None):
     result['dirty'] = bool(source.git('status', '--porcelain'))
 
     def call(args, value=None, *, cleanup=False):
-        nonlocal cleanup_remaining
         began = time.monotonic()
-        remaining = min(cleanup_remaining, overall_deadline-began) if cleanup else min(20, deadline-began)
+        remaining = cleanup_deadline-began if cleanup else min(20, deadline-began)
         if remaining <= 0:
             raise ValueError('Original fixture observation deadline expired')
-        try:
-            reply = runner(kubectl + args, input=json.dumps(value) if value is not None else None,
-                           capture_output=True, text=True, timeout=remaining)
-        finally:
-            if cleanup:
-                # One shared, monotonically consumed cleanup budget, including
-                # cluster guards, DELETE and waits across all three cases.
-                cleanup_remaining = max(0, cleanup_remaining - (time.monotonic()-began))
+        reply = runner(kubectl + args, input=json.dumps(value) if value is not None else None,
+                       capture_output=True, text=True, timeout=remaining)
         if reply.returncode or len(reply.stdout) > 4*1024*1024:
             raise ValueError('Bounded fixture Kubernetes operation failed')
         return reply.stdout
@@ -139,12 +136,18 @@ def verify(kubectl, cluster_uid, image, runner=None):
                 previous_uid = uid
             finally:
                 if uid is not None:
-                    scope(cleanup=True)
-                    # The wait ends 10 s inside the shared cleanup budget and the overall
-                    # deadline, after any DELETE time (#1364).
-                    removed = cleanup_namespace(lambda args, value=None: call(args, value, cleanup=True), namespace, uid,
-                                                deadline=min(time.monotonic() + cleanup_remaining, overall_deadline) - 10)
-                    result['cleanup'].append({'kind': kind, 'originalNamespaceRemoved': removed})
+                    # The wait ends 10 s inside the shared cleanup budget and the
+                    # overall deadline, after any DELETE time (#1364). Deriving the
+                    # remaining budget back from the monotonic deadline charges the
+                    # guard, DELETE and poll sleeps alike.
+                    cleanup_deadline = min(time.monotonic() + cleanup_remaining, overall_deadline)
+                    try:
+                        scope(cleanup=True)
+                        removed = cleanup_namespace(lambda args, value=None: call(args, value, cleanup=True), namespace, uid,
+                                                    deadline=cleanup_deadline - 10)
+                        result['cleanup'].append({'kind': kind, 'originalNamespaceRemoved': removed})
+                    finally:
+                        cleanup_remaining = max(0, cleanup_deadline - time.monotonic())
         result['status'] = 'passed'
     except BaseException as error:
         result.update(status='failed', errorType=type(error).__name__)

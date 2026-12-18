@@ -1533,6 +1533,10 @@ def oc_command(kubeconfig=None, context=None):
 # preflight retries this long, this often, until this many consecutive
 # reviews show an administrator group (a stale instance can answer next).
 ADMIN_IDENTITY_RETRY_SECONDS = 600  # as openshift up's wait (#1246)
+# No review has shown the Group after this long: the cluster does not
+# resolve Group objects (external OIDC), which never converges, so the
+# preflight refuses early, as openshift up does (#1245).
+ADMIN_IDENTITY_UNSEEN_SECONDS = 180
 ADMIN_IDENTITY_POLL_SECONDS = 5
 ADMIN_IDENTITY_CONFIRMATIONS = 3
 
@@ -1569,7 +1573,9 @@ def require_admin_identity(run, kubectl, admin_groups=None, kubeconfig=None, con
     When the review shows none but a selected --admin-group Group exists
     and lists the user (membership the API server does not report yet,
     #1195), the review is retried for a bounded window until
-    ADMIN_IDENTITY_CONFIRMATIONS consecutive reviews show it; otherwise the
+    ADMIN_IDENTITY_CONFIRMATIONS consecutive reviews show it; a review
+    that never shows it within ADMIN_IDENTITY_UNSEEN_SECONDS is refused
+    early (external OIDC, as openshift up's wait), and otherwise the
     refusal is immediate. A selected administrator service account user
     (--admin-user, #1205) is covered by its user name alone."""
     administrators = openshift_admin_groups(admin_groups)
@@ -1581,20 +1587,29 @@ def require_admin_identity(run, kubectl, admin_groups=None, kubeconfig=None, con
     listing = _groups_listing(run, kubectl, extra_admin_groups(admin_groups), username) if not covered else []
     if listing:
         sleep, clock = sleep or time.sleep, clock or time.monotonic
-        deadline, streak = clock() + ADMIN_IDENTITY_RETRY_SECONDS, 0
+        started = clock()
+        deadline = started + ADMIN_IDENTITY_RETRY_SECONDS
+        # As openshift up's wait: no review showing the Group at all within
+        # the unseen bound means the cluster does not resolve Group objects
+        # (external OIDC), which never converges, so refuse early.
+        unseen = started + min(ADMIN_IDENTITY_UNSEEN_SECONDS, ADMIN_IDENTITY_RETRY_SECONDS)
+        streak, seen = 0, False
         while streak < ADMIN_IDENTITY_CONFIRMATIONS:
-            if clock() >= deadline:
+            if clock() >= deadline or (not seen and clock() >= unseen):
                 break
             sleep(ADMIN_IDENTITY_POLL_SECONDS)
             username, groups = whoami(run, kubectl)
             covered = sorted(set(groups) & set(administrators))
+            seen = seen or bool(covered)
             streak = streak + 1 if covered else 0
         if streak < ADMIN_IDENTITY_CONFIRMATIONS:
             covered = []
+            window = ADMIN_IDENTITY_RETRY_SECONDS if seen else min(ADMIN_IDENTITY_UNSEEN_SECONDS,
+                                                                   ADMIN_IDENTITY_RETRY_SECONDS)
             pending = (' Group ' + ', '.join(listing) + ' lists ' + json.dumps(username) + ', but %d consecutive reviews '
                        'did not show it within %d s (the cluster may authenticate this identity without OpenShift Group '
                        'objects, such as external OIDC; select a group of its token).' % (
-                           ADMIN_IDENTITY_CONFIRMATIONS, ADMIN_IDENTITY_RETRY_SECONDS))
+                           ADMIN_IDENTITY_CONFIRMATIONS, window))
     if not covered:
         extra = extra_admin_groups(admin_groups)
         group = extra[0] if extra else UP_ADMIN_GROUP
