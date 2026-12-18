@@ -41,6 +41,7 @@ IMAGE_NAME = re.compile(r'containerfile|dockerfile', re.IGNORECASE)
 SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor'}
 WORKFLOWS = '.github/workflows'
 ACTIONS = '.github/actions'
+HEREDOC = re.compile(r'<<-?\s*["\']?([A-Za-z_][A-Za-z0-9_]*)["\']?')  # RUN <<EOF ... EOF: the body lines are not instructions (#1433)
 
 
 def config_writes(body):
@@ -93,8 +94,22 @@ def logical_lines(text):
 
 def check_image_file(path, root):
     relative = path.relative_to(root).as_posix()
-    findings, configured = [], False
+    findings, configured, terminator = [], False, None
     for number, line in logical_lines(path.read_text()):
+        if terminator is not None:
+            if line.strip() == terminator:
+                terminator = None
+            else:
+                # This is heredoc body, skip FROM reset but still check apt use and config
+                for match in APT_USE.finditer(line):
+                    if not covered(line, configured, match):
+                        findings.append((relative, number,
+                                         'apt runs without %s configured earlier in the stage' % RETRY))
+                        break
+                if config_writes(line):
+                    configured = True
+            continue
+
         if re.match(r'(?i)FROM\s', line):
             configured = False
         for match in APT_USE.finditer(line):
@@ -104,6 +119,12 @@ def check_image_file(path, root):
                 break
         if config_writes(line):
             configured = True
+
+        # Check for heredoc start
+        if not line.startswith('#'):
+            heredoc_match = HEREDOC.search(line)
+            if heredoc_match:
+                terminator = heredoc_match.group(1)
     return findings
 
 
