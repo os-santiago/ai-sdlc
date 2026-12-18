@@ -1465,6 +1465,7 @@ class ForgetBridgeTests(up_tests.Base):
             'header without comment sign': valid.replace('# ai-sdlc-up managed', 'ai-sdlc-up managed'),
             'header joined to a commented assignment': valid.replace(bridge.STATE_PREFIX, '#OLD_DIR=/var/log' + bridge.STATE_PREFIX),
             'header joined to an assignment': valid.replace(bridge.STATE_PREFIX, 'LOG_DIR=/var/log' + bridge.STATE_PREFIX),
+            'reserved phrase in operator prose': '# Ansible manages CLUSTER_EGRESS entries. Do not edit by hand.\n' + valid,
         }
         for name, text in cases.items():
             self.env.write_text(text)

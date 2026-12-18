@@ -536,6 +536,10 @@ It never deletes:
    before changing the allowlist or forgetting the UID. Restore the complete
    comment from a known-good copy before retrying. The prefix must be intact
    and the JSON must contain the integer `"version": 1`.
+   The header's two phrases are reserved in the environment file: any line
+   that, ignoring case, spaces and punctuation, contains `ai-sdlc-up managed`
+   or `CLUSTER_EGRESS entries (do not edit)` is read as the header. Keep
+   them out of your own comments, or cleanup refuses the file.
    After a failed restart, rerun cleanup to finish activation. Without `modelBridge`,
    `--forget-state` only removes local state. A pending CSV record alone
    from an interrupted operators-only teardown can also be forgotten.

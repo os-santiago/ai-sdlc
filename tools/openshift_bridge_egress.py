@@ -453,7 +453,9 @@ def managed_owners(text):
                 raise ValueError
         return doc['owners']
     except (ValueError, RecursionError):
-        raise ValueError('The managed CLUSTER_EGRESS state is unreadable; repair it before retrying') from None
+        raise ValueError('The managed CLUSTER_EGRESS state is unreadable; repair it before retrying '
+                         '(only the header line may contain "ai-sdlc-up managed" or '
+                         '"CLUSTER_EGRESS entries (do not edit)")') from None
 
 
 def prune_owner(config, uid, *, plan):
