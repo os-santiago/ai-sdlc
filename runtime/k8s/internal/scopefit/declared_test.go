@@ -374,9 +374,9 @@ func TestScopeFitOutOfScopeDeclarationEdges(t *testing.T) {
 		"Modules: frontend and others, etc.":                             true,
 		// Mutation pins (#1399): a stopped unknown token before a separator,
 		// the separator reset after a known name, and a non-path token.
-		"Modules: frontend notes., and more":                             true,
-		"Modules: frontend and frontend changes":                         true,
-		"Modules: frontend, (see below)":                                 true,
+		"Modules: frontend notes., and more":     true,
+		"Modules: frontend and frontend changes": true,
+		"Modules: frontend, (see below)":         true,
 	} {
 		if e := estimate(s, "Do it", body+"\n\n## Acceptance criteria\n- It works.\n"); e.OutOfBounds != want {
 			t.Errorf("%q: OutOfBounds = %v", body, e.OutOfBounds)
