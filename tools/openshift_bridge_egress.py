@@ -113,10 +113,9 @@ _STATE_MARKER_WORDS = ('aisdlcup', 'managedclusteregress', 'clusteregressentries
 
 
 def _is_state_marker(line):
-    stripped = line.strip()
-    if not stripped.startswith('#'):
-        return False
-    folded = re.sub(r'[^0-9a-z]', '', stripped.casefold())
+    # No leading '#' requirement: a BOM or another invisible prefix must not
+    # hide the header. Assignment lines never contain these words.
+    folded = re.sub(r'[^0-9a-z]', '', line.casefold())
     return any(word in folded for word in _STATE_MARKER_WORDS)
 
 

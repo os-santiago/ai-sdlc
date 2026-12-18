@@ -1461,6 +1461,8 @@ class ForgetBridgeTests(up_tests.Base):
             'separator changed in token': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER-EGRESS entries'),
             'installer name split': valid.replace('ai-sdlc-up managed', 'ai-sdlc - up managed'),
             'installer name dropped': valid.replace('# ai-sdlc-up managed', '# managed'),
+            'byte order mark before header': '\ufeff' + bridge.render_env('', self.entries, self.owners),
+            'header without comment sign': valid.replace('# ai-sdlc-up managed', 'ai-sdlc-up managed'),
         }
         for name, text in cases.items():
             self.env.write_text(text)
