@@ -36,7 +36,10 @@ labels support concurrent validators; do not simultaneously remount the same
 checkout or caches with private `:Z` labels from another tool.
 
 After bounded database readiness, the runner performs Go build, vet and
-`go test -json -count=1 -p 1 ./...`. Serial packages avoid fixture role conflicts.
+`go test -json -count=1 -p 1` over every package except `internal/execution`,
+then runs `internal/execution` as four deterministic `-run` shards like the
+quality workflow's contract-tests matrix. Sequential stages avoid fixture role
+conflicts on the single disposable PostgreSQL.
 The report requires actual passing persistence tests for migration, intake,
 execution claims and model reservations. A skipped database test cannot satisfy
 that requirement. Optional Kubernetes/provider integration tests still need
@@ -53,13 +56,16 @@ does not uniquely identify uncommitted bytes; validate a clean reviewed commit
 for release evidence. Keep these developer reports out of source control.
 
 ```bash
-python3 tools/validate_runtime.py --provider podman --timeout 3500 --output /tmp/my-new-validation
+python3 tools/validate_runtime.py --provider podman --timeout 3900 --output /tmp/my-new-validation
 ```
 
 The output directory must not already exist. The overall work deadline defaults
-to 3500 seconds and accepts 60–3600. Each Go package has a 40-minute deadline,
-matching the contract job, within a 50-minute test stage; the local-validation CI
-job allows 70 minutes including setup and cleanup. The execution package's
+to 3900 seconds and accepts 60–4200. Each Go package has a 40-minute deadline,
+matching the contract job. The suite runs as sequential stages — one `test`
+stage for every package except `internal/execution`, then four
+`test-execution-*` shards — each bounded at 2700 seconds (the 2400-second
+per-package budget plus margin); the local-validation CI job allows 70 minutes
+including setup and cleanup. The execution package's
 real expiry and recovery waits reach 30 minutes on hosted runners.
 Cleanup has a separate bounded window. A
 failed command exits nonzero, records attempted stages and removes only objects

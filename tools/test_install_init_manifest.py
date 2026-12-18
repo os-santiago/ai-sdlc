@@ -1531,6 +1531,27 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             _, notes = self.propose(self.base(workflow))
             self.assertFalse(self.warning(notes), workflow)
 
+    def test_a_job_that_calls_a_reusable_workflow_gets_no_warning(self):
+        # The called workflow may log in or set an override; the scan does
+        # not read it, so it gives no advice rather than a false alarm (#1433).
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/tests.yml\n')
+        files['.github/workflows/tests.yml'] = ('name: tests\non: workflow_call\njobs:\n  test:\n'
+                                                '    runs-on: ubuntu-latest\n'
+                                                '    steps:\n      - run: ./mvnw -B verify\n')
+        _, notes = self.propose(files)
+        self.assertFalse(self.warning(notes))
+        # The same tests in a job of its own still get the warning, step-level
+        # `uses:` lines included: only a job-level `uses:` calls a workflow.
+        plain = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+                 '    steps:\n      - uses: actions/checkout@v4\n      - name: java\n'
+                 '        uses: actions/setup-java@v4\n      - run: ./mvnw -B verify\n')
+        self.assertTrue(self.warning(self.propose(self.base(plain))[1]))
+        # A step sequence written without indentation puts `- uses:` at the job's level.
+        flush = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+                 '    steps:\n    - uses: actions/checkout@v4\n    - run: ./mvnw -B verify\n')
+        self.assertTrue(self.warning(self.propose(self.base(flush))[1]))
+
     def test_an_override_in_another_job_does_not_silence_the_required_one(self):
         # Jobs run on separate runners: the required job's pulls stay
         # anonymous whatever another job logs into or prefixes.

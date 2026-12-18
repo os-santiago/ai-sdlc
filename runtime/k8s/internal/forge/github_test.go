@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -195,16 +196,17 @@ func (f failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // or credential, so intake can say why a scan stopped (#1108).
 func TestNonAPIFailuresAreClassifiedWithoutTheRequest(t *testing.T) {
 	noRetryPause(t)
-	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	closedURL := closed.URL
-	closed.Close()
 	for _, tc := range []struct {
 		name  string
 		setup func(*Client)
 		body  string
 		want  error
 	}{
-		{"connection-refused", func(c *Client) { c.base = closedURL }, "", ErrTransport},
+		// A freed httptest port can be handed to another server under parallel
+		// load, so refusal is a deterministic transport error, not a dead URL.
+		{"connection-refused", func(c *Client) {
+			c.http.Transport = failingTransport{&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+		}, "", ErrTransport},
 		{"dns", func(c *Client) {
 			c.http.Transport = failingTransport{&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "api.github.com", IsNotFound: true}}}
 		}, "", ErrDNS},

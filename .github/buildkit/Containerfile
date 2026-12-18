@@ -1,0 +1,6 @@
+# The BuildKit image every CI builder uses (issue #1363). Nothing builds
+# this file: Dependabot watches it, so a new moby/buildkit release opens a
+# pull request. tools/check_docker_hub_refs.py then requires the same
+# reference in BUILDKIT_IMAGE (tools/ci_docker_hub_mirror.py) and in the
+# workflows' driver options; update them together.
+FROM moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c

@@ -85,13 +85,18 @@ stopped relay, a wrong port) makes every gateway fail its startup benchmark
 timed out, 25 minutes later. Three read-only checks now name it as
 `model-upstream-unavailable`:
 
-1. **Preflight.** `./install.sh local` with `--model-upstream` sends one
-   completion request from the host to the upstream before it creates or
-   changes the cluster, any Secret or the chart. The request uses the shape
+1. **Preflight.** `./install.sh local` with `--model-upstream` sends two
+   bounded completion requests from the host to the upstream before it creates or
+   changes the cluster, any Secret or the chart. The first uses the shape
    of the benchmark's minimal call: one user message, `max_tokens` 1,
-   temperature 0, the document's `model`, no streaming. The window is 30
+   temperature 0, the document's `model`, no streaming. The second is the
+   benchmark's first tool call as the gateway sends it: streamed with
+   `stream_options.include_usage`, the `read_file` tool, `max_tokens` 128.
+   Both share one window of 30
    seconds (or the document's `seconds`, if shorter), a total deadline that
-   also cuts a body dripped slowly. Like the gateway, it
+   also cuts a body dripped slowly; a slow model that answers the streamed
+   call only near the deadline is refused where the first request alone
+   passed. Like the gateway, it
    uses no proxy and follows no redirect. HTTPS is verified against the host's
    system trust store. Only an HTTP 200 answer with a `choices` list passes.
    Anything else refuses the installation, for example:
@@ -103,6 +108,9 @@ timed out, 25 minutes later. Three read-only checks now name it as
 
    The error class is one of `http-status` (with the status and the upstream's
    own error message, at most 160 characters, token-like words redacted),
+   `streaming-unsupported`, `tool-calls-unsupported`, `parameter-unsupported`
+   (a refusal of either request is classified the same way: a 400 naming
+   `stream`, `max_tokens` or tool choice),
    `timeout`, `connection-refused`, `name-resolution`, `tls`,
    `connection-failed` or `invalid-response`. Redaction covers bearer and
    basic tokens, JWTs, URL userinfo, `key`/`token`/`secret`/`password`/`authorization`
