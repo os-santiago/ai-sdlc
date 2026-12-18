@@ -200,8 +200,11 @@ func documentation(p string) bool {
 // a test directory or glob.
 // IT suffixes elsewhere require a lowercase letter or digit before IT.
 var testFileName = regexp.MustCompile(`^(?:test_[^/]+\.py|[^/]+_test\.(?:go|py|rb|exs?|c|cc|cpp)|[^/]+_spec\.rb|` +
-	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|(?:[^/]+(?:Test|Tests|TestCase)|[^/]*[a-z0-9](?:IT|ITCase))\.(?:kt|kts|scala|groovy|cs)|` +
-	`(?:[^/]+(?:Tests|TestCase)|[^/]*[a-z0-9]ITCase)\.java|conftest\.py|tests\.py|[^/]+_tests\.py|[^/]+\.cy\.(?:js|jsx|ts|tsx|mjs|cjs))$`)
+	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|(?:[^/]+(?:Test|Tests|TestCase)|[^/]*[a-z0-9](?:IT|ITCase))\.(?:kt|kts|groovy|cs)|` +
+	`(?:[^/]+(?:Tests|TestCase)|[^/]*[a-z0-9]ITCase)\.(?:java|scala)|[^/]*[a-z0-9]IT\.scala|conftest\.py|tests\.py|[^/]+_tests\.py|[^/]+\.cy\.(?:js|jsx|ts|tsx|mjs|cjs))$`)
+
+// Scala *Test names can also describe production code under src/main.
+var scalaTestName = regexp.MustCompile(`[a-z0-9]Test\.scala$`)
 
 // testPath reports a path in a test directory or a file named as a test
 // (testFileName): tests accompany a change and never count as a surface of
@@ -211,7 +214,11 @@ func testPath(p string) bool {
 	if name != "test_utils.py" && testFileName.MatchString(name) {
 		return true
 	}
-	for _, part := range strings.Split(strings.ToLower(p), "/") {
+	lower := strings.ToLower(p)
+	if scalaTestName.MatchString(name) && !strings.Contains("/"+lower, "/src/main/") {
+		return true
+	}
+	for _, part := range strings.Split(lower, "/") {
 		switch part {
 		case "test", "tests", "__tests__", "testdata", "e2e", "spec", "it":
 			return true
