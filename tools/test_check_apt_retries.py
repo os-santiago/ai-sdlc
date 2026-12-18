@@ -141,24 +141,31 @@ class ContainerfileRules(unittest.TestCase):
         self.assertEqual(found[0][1], 5)
 
     def test_a_from_line_inside_a_heredoc_is_not_a_stage(self):
-        # A 'from' inside a heredoc should not reset the configured state
         body = BASE + CONFIG + "RUN <<EOF\nfrom pathlib import Path\nEOF\n" + INSTALL
         self.assertEqual(findings({'Containerfile': body}), [])
 
     def test_a_heredoc_body_is_still_checked_for_apt(self):
-        # Heredoc body lines should still be checked for apt usage
         body = BASE + "RUN <<EOF\napt-get install -y curl\nEOF\n"
         found = findings({'Containerfile': body})
         self.assertEqual(len(found), 1)
         self.assertIn('Acquire::Retries', found[0][2])
 
     def test_a_stage_after_a_heredoc_still_resets(self):
-        # A stage after a heredoc should still reset the configured state
         body = BASE + CONFIG + "RUN <<EOF\necho hi\nEOF\n" + 'FROM ubuntu:noble AS second\n' + INSTALL
         found = findings({'Containerfile': body})
         self.assertEqual(len(found), 1)
-        # The finding should be on line 7 (the apt-get install line after the heredoc)
         self.assertEqual(found[0][1], 7)
+
+    def test_a_here_string_is_not_a_heredoc(self):
+        # `<<<` feeds one word; the next FROM still starts a stage.
+        body = (BASE + CONFIG + 'RUN cat <<< word\n' + INSTALL + 'from ubuntu:noble AS second\n' + INSTALL)
+        found = findings({'Containerfile': body})
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][1], 6)
+
+    def test_heredoc_markers_outside_run_or_copy_are_ignored(self):
+        body = BASE + CONFIG + 'LABEL note="a <<b"\nfrom ubuntu:noble AS second\n' + INSTALL
+        self.assertEqual(len(findings({'Containerfile': body})), 1)
 
     def test_config_with_zero_value_is_reported_as_missing(self):
         zero_config = "RUN printf 'Acquire::Retries \"0\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
