@@ -451,10 +451,11 @@ def _workflow_jobs(root):
          'unsupported': syntax that requires an explicit check even without a matrix,
          'hasMatrix': whether a matrix is possible, 'runners': {context: runs-on},
          'matrix': 'none'|'expanded'|'unresolved', 'unresolved': None or why,
-         'anonymousPulls': whether neither the workflow's environment nor the
-         job names an image-name override or a registry login (never for a
-         job that calls a reusable workflow, which this scan does not read),
-         'reusable': whether the job calls a reusable workflow}
+         'reusable': whether the job calls a reusable workflow,
+         'uses': the reusable workflow a `uses` job calls, or None,
+         'pullOverrides': None when the job's image pulls are covered by a
+         registry login or a *_HUB_IMAGE_NAME_PREFIX; otherwise the distinct
+         *_DEVSERVICES_IMAGE_NAME variables it defines}
 
     A job reports one check per matrix combination: "<name> (<values>)", or
     its name with ${{ matrix.<axis> }} replaced when the name uses them. When
@@ -493,10 +494,24 @@ def _workflow_jobs(root):
         for job_id, block in _job_blocks(text):
             job = _job(job_id, block)
             job.update(workflow=workflow.name, filtered=filtered)
-            # A job that calls a reusable workflow pulls what the called
-            # workflow pulls, and this scan does not read it: no advice
-            # rather than a false alarm (#1433).
-            job['anonymousPulls'] = not job['reusable'] and _anonymous_pulls(environment + block)
+            uses = job['uses'] or ''
+            if uses:
+                # A job that calls a reusable workflow has no steps of its
+                # own, and the caller's environment does not reach the call:
+                # the pulls happen inside the called workflow. A local
+                # `uses: ./path` is read inside the checkout, within the same
+                # workflow budget; a call elsewhere cannot be read here, so
+                # the block alone decides.
+                scan = list(block)
+                if uses.startswith('./') and budget > 0:
+                    target = root / uses[2:].split('@', 1)[0]
+                    if os.path.realpath(target).startswith(os.path.realpath(root) + os.sep):
+                        called = _read(target)[:budget]
+                        budget -= len(called)
+                        scan += called.splitlines()
+                job['pullOverrides'] = _anonymous_pulls(scan)
+            else:
+                job['pullOverrides'] = _anonymous_pulls(environment + block)
             jobs.append(job)
     return jobs
 
@@ -813,6 +828,7 @@ def _unsupported_check_syntax(block):
 def _job(job_id, block):
     level = _level(block)
     name, reusable, escaped_name = None, False, False
+    uses = None
     for indent, line in _significant(block):
         if indent != level:
             continue
@@ -821,8 +837,10 @@ def _job(job_id, block):
             name = _scalar(match.group(1)) or None
             if _escaped(match.group(1)):
                 escaped_name = True
-        if re.fullmatch(r'\s*uses:\s*\S.*', line):
+        match = re.fullmatch(r'\s*uses:\s*(\S.*)', line)
+        if match:
             reusable = True
+            uses = _scalar(match.group(1))
     axes, why = _matrix(block)
     unsupported = _unsupported_check_syntax(block)
     # The scanner flags every inline strategy, even one with only fail-fast.
@@ -911,7 +929,7 @@ def _job(job_id, block):
     return {'id': job_id, 'contexts': contexts, 'runs': runs, 'commands': commands, 'versions': versions,
             'matrix': state, 'hasMatrix': has_matrix, 'unsupported': unsupported,
             'runners': runners if state == 'expanded' else {contexts[0]: runner},
-            'unresolved': why, 'reusable': reusable}
+            'unresolved': why, 'reusable': reusable, 'uses': uses}
 
 
 def _visible(text):
@@ -919,21 +937,25 @@ def _visible(text):
 
 
 # What keeps a CI job's container image pulls off anonymous Docker Hub
-# (issue #1376): an image-name override in the workflow's or the job's
-# environment (Testcontainers' prefix, or a framework's per-service image
-# variable such as QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME), or a registry
-# login step in the job itself.
-_IMAGE_NAME_OVERRIDE = re.compile(r'\b[A-Z][A-Z0-9_]*_HUB_IMAGE_NAME_PREFIX\b'
-                                  r'|\b[A-Z][A-Z0-9_]*_DEVSERVICES_IMAGE_NAME\b')
+# (issue #1376): a registry login step in the job itself, Testcontainers'
+# prefix in the environment that reaches it (which covers every pull), or a
+# *_DEVSERVICES_IMAGE_NAME variable — one service's pulls each, so the
+# caller compares their count with the pulls the job makes.
+_HUB_IMAGE_NAME_PREFIX = re.compile(r'\b[A-Z][A-Z0-9_]*_HUB_IMAGE_NAME_PREFIX\b')
+_DEVSERVICES_IMAGE_NAME = re.compile(r'\b[A-Z][A-Z0-9_]*_DEVSERVICES_IMAGE_NAME\b')
 _REGISTRY_LOGIN = re.compile(r'\bdocker/login-action\b|\bdocker\s+login\b')
 
 
 def _anonymous_pulls(lines):
-    """Whether the lines (a job's block plus the workflow's own env) name no
-    image-name override and no registry login: the images the job pulls then
-    go to Docker Hub anonymously."""
+    """How the lines (a job's block plus the env that reaches it) cover
+    container image pulls: None when a registry login or a
+    *_HUB_IMAGE_NAME_PREFIX covers every pull; otherwise the set of the
+    distinct per-service *_DEVSERVICES_IMAGE_NAME variables they define,
+    possibly empty — each one covers only its own service's pulls."""
     text = '\n'.join(lines)
-    return not (_IMAGE_NAME_OVERRIDE.search(text) or _REGISTRY_LOGIN.search(text))
+    if _HUB_IMAGE_NAME_PREFIX.search(text) or _REGISTRY_LOGIN.search(text):
+        return None
+    return set(_DEVSERVICES_IMAGE_NAME.findall(text))
 
 
 def _runs_on_pull_requests(text):
@@ -1311,19 +1333,36 @@ def _anonymous_pull_note(job, containers, notes):
     """A review note (issue #1376) when the required CI job's tests likely
     pull container images from Docker Hub anonymously: a verified module's
     tests start containers or use a framework's container services, and the
-    job's workflow names no image-name override and runs no registry login.
-    It is advice only: the manifest is still proposed, and the merge
-    controller's infrastructure retry still applies."""
-    if not containers or job is None or not job['anonymousPulls']:
+    job's workflow names no image-name override that covers them and runs no
+    registry login. Each containers entry is (text, service pulls, other
+    pulls): a *_DEVSERVICES_IMAGE_NAME variable covers only its own
+    service's pulls, so the job's variables must cover every service pull
+    and no pull they cannot reach (Testcontainers, a container image build)
+    may remain. It is advice only: the manifest is still proposed, and the
+    merge controller's infrastructure retry still applies."""
+    if not containers or job is None:
         return
+    overrides = job['pullOverrides']
+    if overrides is None:
+        return
+    service_pulls = sum(item[1] for item in containers)
+    if not any(item[2] for item in containers) and len(overrides) >= service_pulls:
+        return
+    if overrides:
+        missing = ('names only the per-service override%s %s, which do not cover every pull'
+                   % ('s' if len(overrides) > 1 else '', ', '.join(sorted(overrides))))
+    else:
+        missing = 'names no image-name override'
     notes.append('WARNING: the required CI job %s (%s) runs tests that pull container images (%s), and the workflow '
-                 'names no image-name override (TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX or a *_DEVSERVICES_IMAGE_NAME '
-                 'variable) and has no registry login step (docker/login-action or docker login), so it pulls from '
+                 '%s (a *_DEVSERVICES_IMAGE_NAME variable covers one service each; '
+                 'TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX covers them all) and has no registry login step '
+                 '(docker/login-action or docker login), so it pulls from '
                  'Docker Hub anonymously. On a shared GitHub-hosted runner anonymous pulls can hit Docker Hub\'s '
                  'per-IP rate limit and fail the check with 429 Too Many Requests before the candidate\'s code '
                  'runs. Point the job at a mirror or log in: '
                  'docs/bring-your-own-repository.md#avoid-anonymous-docker-hub-pulls-in-required-ci'
-                 % (_visible(job['id']), _visible(job['workflow']), ', '.join(containers)))
+                 % (_visible(job['id']), _visible(job['workflow']),
+                    ', '.join(item[0] for item in containers), missing))
 
 
 # ------------------------------------------------------------- ecosystems ---
@@ -1886,10 +1925,12 @@ def _fit_modules(ecosystem, root, modules, notes, plan=None):
 
 def _jvm(ecosystem, root, modules, notes, containers=None):
     """verification, publication and testGlobs of a Maven or Gradle
-    repository. containers, when a list, receives '<module> (<what>)' for
-    each verified module whose tests pull container images in CI: the Docker
-    scan's findings, a framework's container services (Quarkus Dev Services)
-    and the service backends the proposal declares no service for."""
+    repository. containers, when a list, receives ('<module> (<what>)',
+    service pulls, other pulls) for each verified module whose tests pull
+    container images in CI: the Docker scan's findings, a framework's
+    container services (Quarkus Dev Services) and the service backends the
+    proposal declares no service for. The count lets the anonymous-pull note
+    tell pulls a per-service image variable can cover from the rest."""
     detected = {}
     if ecosystem == 'maven':
         plan, docker_notes, sources = _docker_plan(root, modules, detected)
@@ -1995,7 +2036,10 @@ def _jvm(ecosystem, root, modules, notes, containers=None):
         for module in modules:
             found = ([detected[module]] if module in detected else []) + marks.get(module, [])
             if found:
-                containers.append('%s (%s)' % (_visible(module), '; '.join(found)))
+                service_pulls = sum(1 for item in found
+                                    if item == 'Quarkus Dev Services' or item.endswith(' service'))
+                containers.append(('%s (%s)' % (_visible(module), '; '.join(found)),
+                                   service_pulls, len(found) - service_pulls))
     for module in modules:
         notes.extend(docker_notes.get(module, []))
     _case_notes(sum(_planned_cases(sources[m], plan.get(m)) for m in modules), modules, notes)
@@ -2276,7 +2320,11 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None,
         publication['outOfScopeModules'] = outside
     outside_note = len(notes)
     if check:
-        contexts, job = [check], None
+        contexts = [check]
+        # Attribute the job an explicit --check names so its pull overrides
+        # are judged like any required check's; an unknown name cannot be.
+        job = next((j for j in found['workflowJobs']
+                    if check in j['contexts'] or check == j['id']), None)
         _runner_notes(found['workflowJobs'], contexts, notes)
     else:
         contexts, job = _required_checks(found, ecosystem, notes)
