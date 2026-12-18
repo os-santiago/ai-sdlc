@@ -310,9 +310,16 @@ func TestModuleMismatchIgnoresTestsBesideTheCode(t *testing.T) {
 	ui := Declaration{Module: "ui"}
 	for _, changed := range [][]string{
 		{"api/count_test.go"},
-		{"api/CountTest.java"},
+		{"api/src/test/CountTest.java"},
+		{"api/tests/CountIT.java"},
+		{"api/tests/test_utils.py"},
+		{"api/FooSpec.scala"},
+		{"api/FooTest.php"},
 		{"api/CountTests.java"},
-		{"api/CountIT.java"},
+		{"api/conftest.py"},
+		{"api/tests.py"},
+		{"api/foo_tests.py"},
+		{"api/foo.cy.ts"},
 		{"api/test_count.py"},
 		{"api/count_test.py"},
 		{"api/count.spec.ts"},
@@ -327,6 +334,11 @@ func TestModuleMismatchIgnoresTestsBesideTheCode(t *testing.T) {
 		t.Fatal("code beside its test")
 	}
 	// Names that only contain "test" are code.
+	for _, p := range []string{"api/LoadTest.java", "api/ABTest.java", "api/AUDIT.java", "api/LIMIT.java", "api/test_utils.py", "api/mytest_count.py"} {
+		if !ModuleMismatch(ui, tree, []string{p}, nil) {
+			t.Errorf("production path %s ignored", p)
+		}
+	}
 	for _, p := range []string{"api/Latest.java", "api/contest.py", "api/testing.go", "api/attest.ts", "api/count_test.go.orig"} {
 		if testPath(p) {
 			t.Errorf("%s is a test", p)
@@ -360,6 +372,9 @@ func TestScopeFitOutOfScopeDeclarationEdges(t *testing.T) {
 		"Modules: frontend, and more":                                    true,
 		"Modules: frontend and others":                                   true,
 		"Modules: frontend, etc.":                                        true,
+		"Modules: frontend / UI":                                         true,
+		"Modules: frontend / UI / unknown":                               false,
+		"Modules: frontend, UI":                                          false,
 		"Modules: frontend y otros":                                      true,
 		"Modules: frontend only, nothing else":                           true,
 		"Modules: frontend, unknown-module, etc.":                        false,
@@ -610,12 +625,14 @@ func TestDeclarationReviewRoundTwo(t *testing.T) {
 		t.Fatalf("test-glob entry refused: %#v", e)
 	}
 
-	// JVM test names: ITCase, IT after a lowercase letter or digit; never
-	// all-caps names or prefix forms outside a test root.
+	// Java IT needs a test root. ITCase and non-Java IT require a
+	// lowercase letter or digit before the suffix.
 	for p, want := range map[string]bool{
+		"api/Count2IT.kt":                      true,
+		"api/LIMIT.kt":                         false,
 		"api/CountITCase.java":                 true,
-		"api/CountIT.java":                     true,
-		"api/Count2IT.java":                    true,
+		"api/CountIT.java":                     false,
+		"api/src/test/Count2IT.java":           true,
 		"api/AUDIT.java":                       false,
 		"api/AUDITCase.java":                   false,
 		"api/TestDataLoader.java":              false,

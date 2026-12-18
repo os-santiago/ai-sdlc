@@ -252,6 +252,7 @@ func TestUpgradeObservationDetectsPartialMigrationWithoutClaimingRollback(t *tes
  AND pg_get_indexdef('public.merge_requests_publication_attempt'::regclass) LIKE '%required-check-infra-retry%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_stops_decision_check') NOT LIKE '%module-mismatch%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_failures_reason_check') NOT LIKE '%module-mismatch%'
+ AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='verification_repair_feedback_reason_check') NOT LIKE '%module-mismatch%'
  AND (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='stop_feedback_stop_check') NOT LIKE '%module-mismatch%'`).Scan(&finalFileAbsent); err != nil || !finalFileAbsent {
 		t.Fatal("failed file DDL did not roll back", err)
 	}

@@ -438,7 +438,7 @@ without a model call:
   `module-mismatch`) when no changed path is inside the declared module and
   at least one changed file is code in some other directory. Tests (by
   directory, by a conventional test file name, so tests beside the code
-  such as `api/count_test.go`, `CountTest.java`, `test_count.py` or
+  such as `api/count_test.go`, `test_count.py` or
   `count.spec.ts` count too, or matched by the manifest's
   `verification.testGlobs`) and
   documentation accompany a change wherever they live, and root files (a
@@ -446,6 +446,12 @@ without a model call:
   Neither does an ancestor build file of the declared module: a nested
   module's parent or aggregator build file (`services/pom.xml` for
   `services/rest-narration`) accompanies the change like a root file does.
+  Test-name detection is a heuristic, not an authorization boundary.
+  Publication allow globs still apply to every changed path.
+  Java `*Test.java` and `*IT.java` and Python `test_utils.py` need a test
+  directory (such as `src/test/` or `tests/`) or a matching test glob.
+  Outside `src/main/`, Scala `*Spec.scala` and PHP `*Test.php` count as
+  tests when the suffix follows a lowercase letter or digit.
   A candidate that changes the declared module, also beside other modules,
   is never refused. The decision names the class only, never a path or the
   module. It applies only to a repository with a bound manifest and no

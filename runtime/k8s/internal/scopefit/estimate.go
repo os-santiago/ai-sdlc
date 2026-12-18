@@ -288,7 +288,10 @@ func (s Scope) leadingList(text string) (list []string, rest string, incomplete 
 		if m == "" {
 			m = s.outsideNamed(end)
 		}
-		if m == "" && listFiller(end) && fillerTail(text, locs[i+1:]) {
+		// A trailing "/ UI" labels the preceding module. Keep UI as a
+		// possible module elsewhere, including when another name follows.
+		uiLabel := end == "UI" && i > 0 && text[locs[i-1][0]:locs[i-1][1]] == "/"
+		if m == "" && (listFiller(end) || uiLabel) && fillerTail(text, locs[i+1:]) {
 			// Only filler words and separators follow ("frontend, and
 			// more", "frontend only, nothing else"): the names before them
 			// are the whole declaration, so an out-of-scope member still
