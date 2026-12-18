@@ -336,8 +336,13 @@ class Run:
         rows += ['| `%s` | %.1fs | %ds |' % (package, seconds, TEST_PACKAGE_BUDGET_SECONDS)
                  for package, seconds in sorted(elapsed.items())]
         rows.append('')
-        rows += [':warning: ' + message for message in warnings] or \
-            ['All packages finished within 80% of the go test budget.']
+        rows += [':warning: ' + message for message in warnings]
+        incomplete = [stage['name'] for stage in self.report['stages']
+                      if stage['name'].startswith('test') and stage['status'] != 'passed']
+        if incomplete:
+            rows.append(':warning: Package timing is incomplete for ' + ', '.join(incomplete) + '.')
+        elif not warnings:
+            rows.append('All packages finished within 80% of the go test budget.')
         try:
             with open(summary, 'a', encoding='utf-8') as handle:
                 handle.write('\n'.join(rows) + '\n')

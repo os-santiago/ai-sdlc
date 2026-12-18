@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from validate_bootstrap_inspection import ProvisionedFixture
 from validate_runtime import (EXECUTION_SHARDS, OWNER_LABEL, REQUIRED_TESTS, Run,
                               TEST_PACKAGE_BUDGET_SECONDS, TEST_PACKAGE_TIMEOUT,
                               ValidationError, budget_warnings, main, test_evidence)
@@ -51,6 +52,24 @@ class ValidationDriverTests(unittest.TestCase):
         self.assertEqual(evidence['passedPackages'], 2)
         self.assertEqual(evidence['packageElapsed'],
                          {'internal/execution': 40.0, 'internal/store': 12.5})
+
+    def test_bootstrap_plan_only_runs_provisioned_maintenance(self):
+        fixture = ProvisionedFixture('podman', self.path, self.path, self.path / 'cache', 60, {})
+        plan = fixture.test_plan('runner')
+        self.assertEqual([name for name, _ in plan], ['test'])
+        self.assertEqual(plan[0][1], ['exec', 'runner', 'go', 'test', '-json', '-count=1',
+                                     './internal/store', '-run',
+                                     '^TestBootstrapInspectionProvisionedMaintenance$'])
+
+    def test_budget_summary_identifies_interrupted_shard(self):
+        summary = self.path / 'summary.md'
+        self.run.report['stages'] = [{'name': 'test', 'status': 'passed'},
+                                     {'name': 'test-execution-1', 'status': 'failed'}]
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}, clear=True):
+            self.run.budget_summary({'packageElapsed': {'internal/store': 1.0}})
+        text = summary.read_text()
+        self.assertIn('timing is incomplete for test-execution-1', text)
+        self.assertNotIn('All packages finished', text)
 
     def test_test_plan_shards_execution_like_quality_workflow(self):
         self.write_go_mod()
