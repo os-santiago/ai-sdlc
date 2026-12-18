@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 
-from execution_shards import EXECUTION_SHARDS, discover, partition, run_regex
+from execution_shards import EXECUTION_SHARDS, STORAGE, package_groups, discover, partition, run_regex
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER_LABEL = 'ai-sdlc.io/validation-run'
@@ -255,7 +255,7 @@ class Run:
             record['seconds'] = round(time.monotonic() - start, 3)
 
     def test_plan(self, runner):
-        """One stage for every package except internal/execution, then one
+        """Base and storage package stages, then one
         stage per deterministic execution shard like quality.yml. Shards run
         sequentially: this runner owns a single disposable PostgreSQL, while
         the quality matrix gives every shard its own database."""
@@ -274,13 +274,19 @@ class Run:
             packages = [token for token in (listed.stdout or '').split()
                         if re.fullmatch(module + r'(/[\w.-]+)*', token)]
             execution = [package for package in packages if package.endswith('/internal/execution')]
-            others = sorted(package for package in packages if not package.endswith('/internal/execution'))
-            if len(execution) != 1 or not others:
-                raise ValidationError('Unexpected Go package layout')
-            plan = [('test', ['exec', runner, 'go', 'test', '-json', '-count=1',
-                              '-timeout=' + TEST_PACKAGE_TIMEOUT, '-p', '1'] + others)]
-            if self.part == 'base':
-                self.required = {item for item in REQUIRED_TESTS if item[0] != 'internal/execution'}
+            try:
+                groups = package_groups(packages)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+            plan = []
+            for part, group in groups.items():
+                if self.part in ('all', part):
+                    stage = 'test' if part == 'base' else 'test-storage'
+                    plan.append((stage, ['exec', runner, 'go', 'test', '-json', '-count=1',
+                                         '-timeout=' + TEST_PACKAGE_TIMEOUT, '-p', '1'] + group))
+            if self.part in groups:
+                self.required = {item for item in REQUIRED_TESTS if item[0] != 'internal/execution'
+                                 and (item[0] in STORAGE) == (self.part == 'storage')}
                 return plan
             discovered = self.call(['exec', runner, 'go', 'test', '-list', '.*', execution[0]],
                                    limit=300, check=False)
@@ -504,7 +510,7 @@ class Run:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--part', choices=('all', 'base', *EXECUTION_PARTS), default='all')
+    parser.add_argument('--part', choices=('all', 'base', 'storage', *EXECUTION_PARTS), default='all')
     parser.add_argument('--provider', choices=['auto', 'podman', 'docker'], default='auto')
     parser.add_argument('--timeout', type=int, default=3900, help='Overall work deadline, 60–%d seconds' % MAX_TIMEOUT_SECONDS)
     parser.add_argument('--output', type=Path, help='New private directory for logs and report')

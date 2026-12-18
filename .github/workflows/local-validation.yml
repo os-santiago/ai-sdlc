@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [base, execution-1, execution-2, execution-3, execution-4, execution-5, execution-6]
+        part: [base, storage, execution-1, execution-2, execution-3, execution-4, execution-5]
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:

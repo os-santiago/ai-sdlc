@@ -105,13 +105,14 @@ jobs:
     runs-on: ubuntu-latest
     # internal/execution holds most of the suite (real expiry and recovery
     # waits); its tests are split into deterministic shards, each with its
-    # own disposable database. Shard 0 runs every other package, the build,
+    # own disposable database. Storage runs store and podtransport.
+    # Shard 0 runs the remaining packages, the build,
     # vet and the portable contract validation.
     timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6]
+        shard: [0, storage, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
@@ -143,7 +144,11 @@ jobs:
           if [ "$SHARD" = 0 ]; then
             go build ./...
             go vet ./...
-            mapfile -t packages < <(go list ./... | grep -v '/internal/execution$')
+          fi
+          if [ "$SHARD" = 0 ] || [ "$SHARD" = storage ]; then
+            part="${SHARD/0/base}"
+            listed="$(go list ./... | python3 ../../tools/execution_shards.py --packages "$part")"
+            mapfile -t packages <<< "$listed"
             go test -json -count=1 -p 1 -timeout=40m "${packages[@]}" | tee "$RUNNER_TEMP/runtime-tests.jsonl"
           else
             pattern="$(go test -list '.*' ./internal/execution | python3 ../../tools/execution_shards.py --shard "$SHARD")"

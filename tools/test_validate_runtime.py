@@ -17,6 +17,10 @@ from validate_runtime import (EXECUTION_SHARDS, OWNER_LABEL, REQUIRED_TESTS, Run
                               ValidationError, budget_warnings, main, test_evidence)
 
 
+PACKAGES = ''.join(f'example/runtime/k8s/internal/{name}\n'
+                   for name in ('execution', 'store', 'podtransport', 'intake'))
+
+
 class ValidationDriverTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -80,7 +84,7 @@ class ValidationDriverTests(unittest.TestCase):
         names = sorted(set(names).union(name for pkg, name in REQUIRED_TESTS
                                         if pkg == 'internal/execution'))
         outputs = iter([
-            'example/runtime/k8s/internal/execution\nexample/runtime/k8s/internal/store\n',
+            PACKAGES,
             '\n'.join(names + ['ok  \texample/runtime/k8s/internal/execution\t0.1s']) + '\n',
         ])
         def listed(*args, **kwargs):
@@ -88,9 +92,10 @@ class ValidationDriverTests(unittest.TestCase):
         with patch.object(self.run, 'call', side_effect=listed):
             plan = self.run.test_plan('runner')
         stages = dict(plan)
-        self.assertEqual(sorted(stages), ['test'] + sorted(
-            'test-execution-%d' % shard for shard in range(1, EXECUTION_SHARDS + 1)))
-        self.assertIn('example/runtime/k8s/internal/store', stages['test'])
+        self.assertEqual(sorted(stages), ['test'] + sorted(['test-storage'] + [
+            'test-execution-%d' % shard for shard in range(1, EXECUTION_SHARDS + 1)]))
+        self.assertEqual([arg for stage in ('test', 'test-storage') for arg in stages[stage] if '/' in arg],
+                         ['example/runtime/k8s/internal/' + p for p in ('intake', 'podtransport', 'store')])
         self.assertIn('-timeout=' + TEST_PACKAGE_TIMEOUT, stages['test'])
         self.assertNotIn('example/runtime/k8s/internal/execution', stages['test'])
         sharded = []
@@ -113,9 +118,8 @@ class ValidationDriverTests(unittest.TestCase):
         def plan(part, tests):
             output = Path(tempfile.mkdtemp(dir=self.path, prefix=part))
             run = Run('docker', self.path, output, self.path / 'cache', 60, {}, part)
-            packages = 'example/runtime/k8s/internal/execution example/runtime/k8s/internal/store'
             results = [subprocess.CompletedProcess([], 0, data)
-                       for data in (packages, '\n'.join(tests))]
+                       for data in (PACKAGES, '\n'.join(tests))]
             with patch.object(run, 'call', side_effect=results):
                 return run.test_plan('runner'), run.required
 
@@ -124,13 +128,13 @@ class ValidationDriverTests(unittest.TestCase):
                 plan('execution-2', names)
 
         full, _ = plan('all', names)
-        parts = ['base'] + [f'execution-{i}' for i in range(1, EXECUTION_SHARDS + 1)]
+        parts = ['base', 'storage'] + [f'execution-{i}' for i in range(1, EXECUTION_SHARDS + 1)]
         covered = set()
         for index, part in enumerate(parts):
             stages, required = plan(part, names)
             shifted, proof = plan(part, ['TestAAAExtra'] + names)
             self.assertEqual(proof, required)
-            if index:
+            if index >= 2:
                 for name in names:
                     self.assertEqual(bool(re.search(stages[0][1][-2], name)),
                                      bool(re.search(shifted[0][1][-2], name)))
@@ -140,8 +144,10 @@ class ValidationDriverTests(unittest.TestCase):
             self.assertFalse(covered & required)
             covered.update(required)
             for package, name in required:
-                self.assertEqual(package == 'internal/execution', index != 0)
-                if index:
+                self.assertEqual(package == 'internal/execution', index >= 2)
+                if index < 2:
+                    self.assertEqual(package in ('internal/store', 'internal/podtransport'), index == 1)
+                if index >= 2:
                     self.assertRegex(name, stages[0][1][-2])
         self.assertEqual(covered, REQUIRED_TESTS)
 
@@ -159,8 +165,7 @@ class ValidationDriverTests(unittest.TestCase):
         noise = ('go: downloading github.com/stretchr/testify v1.8.0\n'
                  'go: finding module for package github.com/other/mod\n'
                  'verifying github.com/x/y@v1.0.0: checksum mismatch\n'
-                 'example/runtime/k8s/internal/execution\n'
-                 'example/runtime/k8s/internal/store\n'
+                 + PACKAGES +
                  'example/runtime/k8s-unrelated\n')
         names = sorted(name for pkg, name in REQUIRED_TESTS if pkg == 'internal/execution')
         table.read_text.return_value = json.dumps(dict.fromkeys(names, 1))
@@ -169,14 +174,14 @@ class ValidationDriverTests(unittest.TestCase):
                           side_effect=lambda *args, **kwargs: subprocess.CompletedProcess([], 0, next(outputs))):
             stages = dict(self.run.test_plan('runner'))
         packages = [token for token in stages['test'] if '/' in token]
-        self.assertEqual(packages, ['example/runtime/k8s/internal/store'])
+        self.assertEqual(packages, ['example/runtime/k8s/internal/intake'])
         for args in stages.values():
             self.assertFalse(any('stretchr' in token or 'checksum' in token for token in args))
 
     def test_test_plan_requires_a_shardable_execution_suite(self):
         self.write_go_mod()
         outputs = iter([
-            'example/runtime/k8s/internal/execution\nexample/runtime/k8s/internal/store\n',
+            PACKAGES,
             'ok  \texample/runtime/k8s/internal/execution\t0.1s\n',
         ])
         with patch.object(self.run, 'call',

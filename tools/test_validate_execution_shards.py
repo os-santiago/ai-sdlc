@@ -9,6 +9,14 @@ import execution_shards as shards
 
 
 class ExecutionShardsTest(unittest.TestCase):
+    def test_package_groups_require_complete_unique_layout(self):
+        packages = ['m/internal/' + name for name in ('execution', 'store', 'podtransport', 'other')]
+        for package in packages:
+            with self.assertRaises(ValueError):
+                shards.package_groups([p for p in packages if p != package])
+            with self.assertRaises(ValueError):
+                shards.package_groups(packages + [package])
+
     def test_partition(self):
         timings = {'TestC': 2, 'TestB': 3, 'TestA': 3, 'TestD': 1}
         self.assertEqual(shards.partition(timings, 2, timings),
@@ -52,8 +60,8 @@ class ExecutionShardsTest(unittest.TestCase):
         workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
         indices = range(1, shards.EXECUTION_SHARDS + 1)
         for workflow, key, values in [
-            ('quality', 'shard', ['0', *map(str, indices)]),
-            ('local-validation', 'part', ['base', *(f'execution-{i}' for i in indices)]),
+            ('quality', 'shard', ['0', 'storage', *map(str, indices)]),
+            ('local-validation', 'part', ['base', 'storage', *(f'execution-{i}' for i in indices)]),
         ]:
             content = (workflows / (workflow + '.yml')).read_text()
             self.assertIn(f"{key}: [{', '.join(values)}]", content)

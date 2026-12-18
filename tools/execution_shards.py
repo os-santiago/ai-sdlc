@@ -10,7 +10,24 @@ import re
 import sys
 import zlib
 
-EXECUTION_SHARDS = 6
+EXECUTION_SHARDS = 5
+STORAGE = ('internal/store', 'internal/podtransport')
+
+
+def package_groups(packages):
+    """Split go list output, reserving internal/execution for test sharding."""
+    execution = [p for p in packages if p.endswith('/internal/execution')]
+    if len(execution) != 1 or len(set(packages)) != len(packages):
+        raise ValueError('Unexpected Go package layout')
+    prefix = execution[0].removesuffix('internal/execution')
+    storage = {prefix + path for path in STORAGE}
+    base = set(packages) - storage - set(execution)
+    if not base or not storage.issubset(packages):
+        raise ValueError('Missing base or storage packages')
+    return {'base': sorted(base), 'storage': sorted(storage)}
+
+
+
 TABLE = Path(__file__).with_name('execution-test-timings.json')
 NAME = re.compile(r'(?:Test|Example|Fuzz)\S*')
 
@@ -65,9 +82,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--refresh', nargs='+', type=Path)
+    mode.add_argument('--packages', choices=('base', 'storage'))
     mode.add_argument('--shard', type=int)
     parser.add_argument('--count', type=int, default=EXECUTION_SHARDS)
     args = parser.parse_args()
+    if args.packages:
+        print(*package_groups(sys.stdin.read().splitlines())[args.packages], sep='\n')
+        return
     if args.refresh:
         refresh(args.refresh)
         return
