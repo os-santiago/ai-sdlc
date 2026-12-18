@@ -1541,8 +1541,16 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
                                                 '    steps:\n      - run: ./mvnw -B verify\n')
         _, notes = self.propose(files)
         self.assertFalse(self.warning(notes))
-        # The same tests in a job of its own still get the warning.
-        self.assertTrue(self.warning(self.propose(self.base())[1]))
+        # The same tests in a job of its own still get the warning, step-level
+        # `uses:` lines included: only a job-level `uses:` calls a workflow.
+        plain = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+                 '    steps:\n      - uses: actions/checkout@v4\n      - name: java\n'
+                 '        uses: actions/setup-java@v4\n      - run: ./mvnw -B verify\n')
+        self.assertTrue(self.warning(self.propose(self.base(plain))[1]))
+        # A step sequence written without indentation puts `- uses:` at the job's level.
+        flush = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
+                 '    steps:\n    - uses: actions/checkout@v4\n    - run: ./mvnw -B verify\n')
+        self.assertTrue(self.warning(self.propose(self.base(flush))[1]))
 
     def test_an_override_in_another_job_does_not_silence_the_required_one(self):
         # Jobs run on separate runners: the required job's pulls stay
