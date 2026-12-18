@@ -35,6 +35,7 @@ APT_USE = re.compile(r'\bapt-get\b|\bapt\s+(?:install|update|upgrade|dist-upgrad
 COMMAND_END = re.compile(r'&&|\|\||[;|\n]')
 INLINE_OPTION = re.compile(r'-(?:o|option)[=\s]*["\']?\s*' + RETRY)
 APT_CONF = re.compile(r'apt\.conf')  # apt.conf and apt.conf.d
+ZERO_VALUE = re.compile(r'''\s*=?\s*["'\\]*0+(?!\d)''')  # the value right after Acquire::Retries
 IMAGE_NAME = re.compile(r'containerfile|dockerfile', re.IGNORECASE)
 SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor'}
 WORKFLOWS = '.github/workflows'
@@ -55,22 +56,9 @@ def config_writes(body):
     inline = set()
     for match in INLINE_OPTION.finditer(body):
         inline.update(range(match.start(), match.end()))
-    
-    # Find all RETRY occurrences that are not inline options
-    retry_positions = []
-    for match in re.finditer(RETRY, body):
-        if match.start() not in inline:
-            # Check if this is a config write with value 0
-            # Look for the value after the retry setting
-            value_match = re.search(r'["\']?(\d+)', body[match.end():])
-            if value_match:
-                value = value_match.group(1)
-                if value == '0':
-                    # Skip retries with value 0 as they don't count as configured
-                    continue
-            retry_positions.append(match.start())
-    
-    return retry_positions
+    # A persistent write of zero retries configures nothing (#1433).
+    return [match.start() for match in re.finditer(RETRY, body)
+            if match.start() not in inline and not ZERO_VALUE.match(body, match.end())]
 
 
 def covered(body, configured, match):
