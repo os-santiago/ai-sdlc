@@ -1,10 +1,10 @@
 name: local-validation
 on:
   pull_request:
-    paths: ['tools/validate_runtime.py', 'tools/test_validate_runtime.py', 'tools/validate_feedback_planner.py', 'runtime/k8s/internal/store/review_feedback_upgrade_planner_test.go', 'tools/runtime-validation.lock.json', '.github/workflows/local-validation.yml', 'tools/ci_docker_hub_mirror.py']
+    paths: ['tools/validate_runtime.py', 'tools/test_validate_runtime.py', 'tools/test_validate_feedback_planner.py', 'tools/validate_feedback_planner.py', 'runtime/k8s/internal/store/review_feedback_upgrade_planner_test.go', 'tools/runtime-validation.lock.json', '.github/workflows/local-validation.yml', 'tools/ci_docker_hub_mirror.py']
   push:
     branches: [main]
-    paths: ['tools/validate_runtime.py', 'tools/test_validate_runtime.py', 'tools/validate_feedback_planner.py', 'runtime/k8s/internal/store/review_feedback_upgrade_planner_test.go', 'tools/runtime-validation.lock.json', '.github/workflows/local-validation.yml', 'tools/ci_docker_hub_mirror.py']
+    paths: ['tools/validate_runtime.py', 'tools/test_validate_runtime.py', 'tools/test_validate_feedback_planner.py', 'tools/validate_feedback_planner.py', 'runtime/k8s/internal/store/review_feedback_upgrade_planner_test.go', 'tools/runtime-validation.lock.json', '.github/workflows/local-validation.yml', 'tools/ci_docker_hub_mirror.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,8 +16,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
         run: python3 tools/ci_docker_hub_mirror.py
-      - name: Verify failure and ownership handling
-        run: python3 -m unittest discover -s tools -p test_validate_runtime.py -v
+      - name: Verify runtime and feedback planner validation
+        run: python3 -m unittest discover -s tools -p 'test_validate_*.py' -v
       # 65-minute work budget inside the 70-minute job: sequential execution
       # shards keep roughly 5 minutes for setup, diagnostics and upload.
       - name: Run the documented complete local command
