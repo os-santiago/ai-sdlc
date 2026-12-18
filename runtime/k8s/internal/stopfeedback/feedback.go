@@ -33,13 +33,17 @@ const (
 	// under the project's verification (store.ReviewCriterionConflict).
 	CriterionConflict = store.ReviewCriterionConflict
 	// AlreadySatisfiedUnconfirmed is the verification-refused stop of issue
-	// #1371: a "no-failing-test" refusal whose stop record names new-test or
-	// modified-file evidence and a review that did not confirm it
-	// (disagreed, uncertain or not asked). The candidate's tests for the
-	// criteria already passed on the base code; since issue #1337 such a
-	// decision is never recorded as resolved without the reviewer's
-	// confirmation.
+	// #1371: a "no-failing-test" refusal whose stop record names new-test
+	// evidence and a review that did not confirm it (disagreed, uncertain or
+	// not asked). The candidate's new tests for the criteria already passed
+	// on the base code; since issue #1337 such a decision is never recorded
+	// as resolved without the reviewer's confirmation.
 	AlreadySatisfiedUnconfirmed = "already-satisfied-unconfirmed"
+	// AlreadySatisfiedUnconfirmedModified is the same stop when the stop
+	// record names modified-file evidence instead (issue #1374): the
+	// candidate only updated existing test files, so the comment's wording
+	// does not say tests were written for the criteria.
+	AlreadySatisfiedUnconfirmedModified = "already-satisfied-unconfirmed-modified"
 	// ModuleMismatch is the verification-refused stop of issue #1353: the
 	// refused verification's stop record names the module-mismatch
 	// decision. The proposed change touched only modules other than the
@@ -75,6 +79,9 @@ var templates = map[string]template{
 	AlreadySatisfiedUnconfirmed: {store.StopStageVerification,
 		"Tests written for these acceptance criteria already pass on the current code, so the requirement may already be met. The independent check did not confirm it, so the issue was not treated as done, and no repair is left.",
 		"If the behavior already works, close the issue. If something is still missing, add an acceptance criterion that fails today: an input and the expected result that the current code gets wrong."},
+	AlreadySatisfiedUnconfirmedModified: {store.StopStageVerification,
+		"Existing tests updated for these acceptance criteria already pass on the current code, so the requirement may already be met. The independent check did not confirm it, so the issue was not treated as done, and no repair is left.",
+		"If the behavior already works, close the issue. If something is still missing, add an acceptance criterion that fails today: an input and the expected result that the current code gets wrong."},
 	ModuleMismatch: {store.StopStageVerification,
 		"The proposed change did not touch the module this issue declares: every file it changed is in another module, and no repair is left.",
 		"Check that the declared module (the title scope, the Module line or the module field) is the one that must change. If it is, name in the acceptance criteria the behavior that module must show; if the change belongs elsewhere, declare that module instead."},
@@ -97,9 +104,12 @@ func Stage(stop string) string { return templates[stop].stage }
 // other generation stop is generation-stopped (including a review repair
 // that exited 10). A verification refused on its comparison is
 // already-satisfied-unconfirmed when its stop record names the
-// "no-failing-test" decision with new-test or modified-file evidence and a
-// review outcome other than confirmed (unconfirmedAlreadySatisfied in
-// verificationflow), module-mismatch when its stop record names the
+// "no-failing-test" decision with new-test evidence and a review outcome
+// other than confirmed, already-satisfied-unconfirmed-modified when it
+// names modified-file evidence instead (issue #1374: the same refusal, with
+// the wording for updated existing tests) — both come from
+// unconfirmedAlreadySatisfied in verificationflow — module-mismatch when
+// its stop record names the
 // module-mismatch decision (issue #1353), and verification-refused
 // otherwise, also when it has no stop record or one without that detail; any other failed verification is
 // verification-stopped: uncertain, expired, and rejected, which only a
@@ -126,8 +136,8 @@ func Classify(c store.StopCandidate) string {
 	case store.StopStageVerification:
 		switch c.VerificationReason {
 		case "comparison-failed":
-			if alreadySatisfiedUnconfirmed(c) {
-				return AlreadySatisfiedUnconfirmed
+			if stop := alreadySatisfiedUnconfirmed(c); stop != "" {
+				return stop
 			}
 			if c.VerificationDecision == project.ModuleMismatch {
 				return ModuleMismatch
@@ -144,13 +154,24 @@ func Classify(c store.StopCandidate) string {
 	return ""
 }
 
-// alreadySatisfiedUnconfirmed reports whether a refused verification's stop
-// record names an already-satisfied decision the reviewer did not confirm:
-// the "no-failing-test" decision, an evidence kind and a review outcome
-// from the store's closed sets, other than confirmed.
-func alreadySatisfiedUnconfirmed(c store.StopCandidate) bool {
-	return c.VerificationDecision == "no-failing-test" && c.Review != "confirmed" &&
-		slices.Contains(store.StopVerificationReviews, c.Review) && slices.Contains(store.StopVerificationEvidence, c.Evidence)
+// alreadySatisfiedUnconfirmed names the stop of a refused verification
+// whose stop record names an already-satisfied decision the reviewer did
+// not confirm — the "no-failing-test" decision, an evidence kind and a
+// review outcome from the store's closed sets, other than confirmed — or ""
+// when it does not. The evidence kind selects the stop: new-test evidence
+// is AlreadySatisfiedUnconfirmed, modified-file evidence is
+// AlreadySatisfiedUnconfirmedModified (issue #1374).
+func alreadySatisfiedUnconfirmed(c store.StopCandidate) string {
+	if c.VerificationDecision != "no-failing-test" || c.Review == "confirmed" || !slices.Contains(store.StopVerificationReviews, c.Review) {
+		return ""
+	}
+	switch c.Evidence {
+	case "new-tests":
+		return AlreadySatisfiedUnconfirmed
+	case "modified-files":
+		return AlreadySatisfiedUnconfirmedModified
+	}
+	return ""
 }
 
 // Body renders the comment for a stop. The output is a pure function of the

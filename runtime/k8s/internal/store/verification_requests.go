@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
 )
@@ -211,7 +213,9 @@ func (db *DB) StopVerificationWithDecision(ctx context.Context, c VerificationCl
 
 // StopVerificationReviews and StopVerificationEvidence are the closed sets
 // of the already-satisfied detail a stop record may carry
-// (verification_stops.review and evidence, migration 0079, issue #1371).
+// (verification_stops.review and evidence, migration 0079, issue #1371;
+// since migration 0082 the schema admits 'confirmed' only with an
+// already-satisfied decision, issue #1374).
 // verificationflow keeps the same values (ReviewConfirmed and the others,
 // repositorytests.EvidenceNewTests and EvidenceModifiedFiles) and a test
 // holds them equal.
@@ -256,7 +260,7 @@ func (db *DB) StopVerificationWithDetail(ctx context.Context, c VerificationClai
 		// names one; each is recorded only under a live claim.
 		query += ` AND claim_until>clock_timestamp() AND expires_at>clock_timestamp()`
 	}
-	return db.WithTx(ctx, func(tx *sql.Tx) error {
+	return db.withVerificationStop(ctx, c.ID, decision, detail, func(tx *sql.Tx) error {
 		if AssertComponent(ctx, tx, "verifier") != nil {
 			return ErrExecution
 		}
@@ -273,8 +277,36 @@ func (db *DB) StopVerificationWithDetail(ctx context.Context, c VerificationClai
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return ErrExecution
 		}
-		return recordVerificationStop(ctx, tx, c.ID, decision, detail)
+		return nil
 	})
+}
+
+// verificationStopDetailDropped counts the stop records written without
+// their already-satisfied detail because the insert carrying it was refused
+// (issue #1374): a verifier role provisioned before the 0079 column grants
+// keeps writing stops that the stop feedback then renders as the generic
+// refusal. The decision label is bounded by VerificationStopDetail.recordable.
+var verificationStopDetailDropped = metrics.Default.NewCounter("ai_sdlc_verification_stop_detail_dropped_total",
+	"Verification stop records written without their already-satisfied review/evidence detail because the detail insert was refused.",
+	metrics.OneOf("decision", "no-failing-test", project.AlreadySatisfied))
+
+// Both stop paths update the request before attempting the optional record.
+// Report a dropped detail only once the fallback row is durable.
+func (db *DB) withVerificationStop(ctx context.Context, id, decision string, detail VerificationStopDetail, update func(*sql.Tx) error) error {
+	var dropped bool
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := update(tx); err != nil {
+			return err
+		}
+		var err error
+		dropped, err = recordVerificationStop(ctx, tx, id, decision, detail)
+		return err
+	})
+	if err == nil && dropped {
+		verificationStopDetailDropped.Inc(decision)
+		log.Printf("verification stop detail dropped verification_id=%s decision=%s review=%s evidence=%s: the detail insert was refused; the stop is recorded without it and stop feedback renders the generic refusal", id, decision, detail.Review, detail.Evidence)
+	}
+	return err
 }
 
 // recordVerificationStop inserts the stop record of a request the same
@@ -283,8 +315,9 @@ func (db *DB) StopVerificationWithDetail(ctx context.Context, c VerificationClai
 // request's recorded times, as for every stop before 0050. A record with an
 // already-satisfied detail that is refused (a schema before 0079, or a
 // verifier whose grants predate it) is recorded again without the detail,
-// as before 0079: stop feedback then renders the generic refusal.
-func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string, detail VerificationStopDetail) error {
+// as before 0079: stop feedback then renders the generic refusal. The
+// result reports whether the fallback wrote a row without requested detail.
+func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string, detail VerificationStopDetail) (bool, error) {
 	detail = detail.recordable(decision)
 	attempt := func(query string, args ...any) (bool, error) {
 		if _, err := tx.ExecContext(ctx, `SAVEPOINT verification_stop`); err != nil {
@@ -301,12 +334,13 @@ func recordVerificationStop(ctx context.Context, tx *sql.Tx, id, decision string
 	if detail.Review != "" {
 		ok, err := attempt(`INSERT INTO verification_stops(verification_id,decision,review,evidence) VALUES($1,$2,$3,$4)`, id, decision, detail.Review, detail.Evidence)
 		if ok || err != nil {
-			return err
+			return false, err
 		}
 	}
-	_, err := attempt(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, id, decision)
-	return err
+	ok, err := attempt(`INSERT INTO verification_stops(verification_id,decision) VALUES($1,$2)`, id, decision)
+	return ok && detail.Review != "", err
 }
+
 func verificationStopReason(reason string) bool {
 	switch reason {
 	case "expired", "revoked", "uncertain", "rejected", "comparison-failed":
@@ -377,7 +411,7 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 	if !ok {
 		return ErrExecution
 	}
-	return db.WithTx(ctx, func(tx *sql.Tx) error {
+	return db.withVerificationStop(ctx, c.ID, reason, detail, func(tx *sql.Tx) error {
 		if AssertComponent(ctx, tx, "verifier") != nil {
 			return ErrExecution
 		}
@@ -405,7 +439,7 @@ func (db *DB) stopVerificationWithFailure(ctx context.Context, c VerificationCla
 			return ErrExecution
 		}
 		// The failure record exists only for these decide reasons.
-		return recordVerificationStop(ctx, tx, c.ID, reason, detail)
+		return nil
 	})
 }
 
