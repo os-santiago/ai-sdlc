@@ -157,13 +157,13 @@ class ContainerfileRules(unittest.TestCase):
         self.assertEqual(found[0][1], 7)
 
     def test_python_from_imports_in_a_heredoc_start_no_stage(self):
-        for line in ('from pathlib import Path', 'from . import x', 'from x import y as z', 'FROM x import y'):
+        for line in ('from pathlib import Path', 'from . import x', 'from x import y as z', 'FROM x import y', 'from'):
             body = BASE + CONFIG + 'RUN <<EOF\n%s\nEOF\n' % line + INSTALL
             self.assertEqual(findings({'Containerfile': body}), [], line)
 
     def test_real_stage_forms_still_reset(self):
         for stage in ('FROM ubuntu:noble', 'from ubuntu:noble AS second', 'FROM --platform=$BUILDPLATFORM x AS b',
-                      'FROM  x  as  b  '):
+                      'FROM  x  as  b  ', '  FROM x AS b'):
             found = findings({'Containerfile': BASE + CONFIG + INSTALL + stage + '\n' + INSTALL})
             self.assertEqual(len(found), 1, stage)
 
