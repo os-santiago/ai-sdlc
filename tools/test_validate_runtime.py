@@ -153,7 +153,7 @@ class ValidationDriverTests(unittest.TestCase):
                  'example/runtime/k8s/internal/execution\n'
                  'example/runtime/k8s/internal/store\n'
                  'example/runtime/k8s-unrelated\n')
-        names = ['TestAlpha', 'TestBeta', 'TestGamma', 'TestDelta']
+        names = [f'TestCase{i}' for i in range(EXECUTION_SHARDS)]
         outputs = iter([noise, '\n'.join(names) + '\n'])
         with patch.object(self.run, 'call',
                           side_effect=lambda *args, **kwargs: subprocess.CompletedProcess([], 0, next(outputs))):

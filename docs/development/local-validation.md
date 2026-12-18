@@ -37,7 +37,7 @@ checkout or caches with private `:Z` labels from another tool.
 
 After bounded database readiness, the runner performs Go build, vet and
 `go test -json -count=1 -p 1` over every package except `internal/execution`,
-then runs `internal/execution` as four deterministic `-run` shards like the
+then runs `internal/execution` as six deterministic `-run` shards like the
 quality workflow's contract-tests matrix. Sequential stages avoid fixture role
 conflicts on the single disposable PostgreSQL.
 The report requires actual passing persistence tests for migration, intake,
@@ -62,7 +62,7 @@ python3 tools/validate_runtime.py --provider podman --timeout 3900 --output /tmp
 The output directory must not already exist. The overall work deadline defaults
 to 3900 seconds and accepts 60–4200. Each Go package has a 40-minute deadline,
 matching the contract job. The suite runs as sequential stages — one `test`
-stage for every package except `internal/execution`, then four
+stage for every package except `internal/execution`, then six
 `test-execution-*` shards — each bounded at 2700 seconds (the 2400-second
 per-package budget plus margin); the local-validation CI job allows 70 minutes
 including setup and cleanup. The execution package's
