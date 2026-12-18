@@ -1778,6 +1778,11 @@ class OutputTests(unittest.TestCase):
         matrix = job.get('strategy', {}).get('matrix', {'version': ['alpha', 'beta']})
         axis, values = next(iter(matrix.items()))
         header = f'on: [pull_request]\njobs:\n  {key}:\n    runs-on: ubuntu-latest\n    '
+        yield header.replace(f'{key}:', f'{key}: # job') + 'name: Unit', None
+        for fields in ('name: Unit', 'name: Unit, strategy: {matrix: {v: [17, 21]}}'):
+            for prefix in (f'{key}: ', f'{key}:\n    ', f'"{key}" : ', f"'{key}': # job\n    # comment\n\n      "):
+                yield (f'on: [pull_request]\njobs:\n  {prefix}'
+                       '{runs-on: ubuntu-latest, ' + fields + '}'), 'unsupported job syntax'
         for width in (2, 4):
             pad = ' ' * width
             child = '\n    ' + pad
@@ -1804,6 +1809,28 @@ class OutputTests(unittest.TestCase):
         yield header + '? "name"\n    : Unit', 'explicit mapping key'
         yield header + 'name: Unit\n    strategy:\n      ? "matrix"\n      : {v: [17, 21]}', 'explicit mapping key'
         yield header + f'name: {name}\n    strategy: {{fail-fast: false}}', None
+        # Anchors are defined above `on:` so PyYAML can resolve the aliases.
+        anchors = 'name: &label Unit\nenv: {V: &versions [17, 21], F: &first 17}\n'
+        for value in ('*label', '&mine Unit', '!!str Unit'):
+            yield anchors + header + f'name: {value}\n    steps: [{{run: echo ok}}]', 'anchor, alias or tag'
+        yield (anchors + header + 'name: Unit\n    strategy:\n      matrix:\n        v: *versions',
+               'anchor, alias or tag')
+        yield (anchors + header + 'name: Unit\n    strategy:\n      matrix:\n        v:\n          - *first',
+               'anchor, alias or tag')
+        yield header + "name: '*label'\n    steps: [{run: echo ok}]", None
+        yield header + '&field name: Unit\n    steps: [{run: echo ok}]', 'anchor, alias or tag'
+        for key in ('&m matrix', '!!str matrix'):
+            yield (header + 'name: Unit\n    strategy: {' + key + ': {v: [17, 21]}}\n    steps: [{run: echo ok}]',
+                   'strategy written on one line')
+        yield header + 'runs-on: ubuntu-latest\n    &k name: Unit\n    steps: [{run: echo ok}]', 'anchor, alias or tag'
+        for item in ('a:!b', 'a:*b', 'a:&b', 'a:b'):
+            for quoted in (item, "'%s'" % item, '"%s"' % item):
+                yield header + 'name: Unit\n    strategy:\n      matrix:\n        v:\n          - ' + quoted, None
+        yield header + '!!str name: Unit\n    steps: [{run: echo ok}]', 'anchor, alias or tag'
+        yield (header + 'name: Unit\n    &s strategy:\n      matrix:\n        v: [17, 21]',
+               'anchor, alias or tag')
+        yield (header + 'name: Unit\n    strategy:\n      &m matrix:\n        v: [17, 21]',
+               'anchor, alias or tag')
         yield header + f'name: {name}\n      Tests', 'multiline'
 
     @unittest.skipUnless(yaml, 'PyYAML needed for the differential oracle')
@@ -1814,11 +1841,38 @@ class OutputTests(unittest.TestCase):
                     self.check_workflow(fixture, workflow, reason)
 
     def check_workflow(self, fixture, workflow, reason):
-        import install_quickstart as quickstart
         [(key, job)] = yaml.safe_load(workflow)['jobs'].items()
         name = job['name']
         matrix = job.get('strategy', {}).get('matrix')
         expected = [f'{name} ({v})' for v in next(iter(matrix.values()))] if matrix else [name]
+        if reason and reason != 'unsupported job syntax':
+            reason = f'for {key} .*{reason}'
+        self.check_writers(fixture, workflow, reason, expected)
+
+    def test_unsupported_job_syntax_stops_all_writers(self):
+        flow = '{name: Unit, runs-on: ubuntu-latest}'
+        valid = 'test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./...'
+        for job in (r'"b\u0075ild": ' + flow, r'"b\u0075ild":' + '\n    ' + flow,
+                    'build: &ci ' + flow, 'build: !!map ' + flow, '? build\n  : ' + flow,
+                    'build: *x', 'build:\n    &ci ' + flow, '"build":\n    name: Unit',
+                    'build:', 'build: false', 'build:\n    - name: Unit', '1build:\n    name: Unit'):
+            for body in (job, valid + '\n  ' + job):
+                workflow = 'on: [pull_request]\nx: &x ' + flow + '\njobs:\n  ' + body
+                with self.subTest(body=body):
+                    self.check_writers(next(iter(FIXTURES)), workflow, 'unsupported job syntax')
+        self.check_writers(next(iter(FIXTURES)), 'on: [pull_request]\njobs: {build: ' + flow + '}',
+                           'unsupported job syntax')
+
+    def test_explicit_check_bypasses_unsupported_job_syntax(self):
+        workflow = 'on: [pull_request]\njobs: {build: {name: Unit}}'
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize({'pyproject.toml': '[project]\n', '.github/workflows/test.yml': workflow},
+                               Path(directory, 'repo'))
+            result = init.init_manifest('example/service', output=Path(directory, 'out.json'), path=root, check='Unit')
+            self.assertEqual([c['context'] for c in result['document']['merge']['required']], ['Unit'])
+
+    def check_writers(self, fixture, workflow, reason, expected=None):
+        import install_quickstart as quickstart
         files = {p: t for p, t in FIXTURES[fixture].items() if '/workflows/' not in p}
         files['.github/workflows/test.yml'] = workflow
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
@@ -1839,9 +1893,10 @@ class OutputTests(unittest.TestCase):
                         writer('example/service', output=output, path=root)
 
                 if reason:
-                    with self.assertRaisesRegex(ValueError, f'{key} .*{reason}.*--check'):
-                        publish()
-                    self.assertFalse(work.exists())
+                    with self.subTest(writer=writer.__name__):
+                        with self.assertRaisesRegex(ValueError, f'Cannot determine the checks .*{reason}.*--check'):
+                            publish()
+                        self.assertFalse(work.exists())
                 else:
                     if writer is quickstart.materialize:
                         with self.assertRaises(quickstart.ReviewStop):
