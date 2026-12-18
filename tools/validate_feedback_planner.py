@@ -4,6 +4,12 @@ import validate_runtime
 
 
 class PlannerValidation(validate_runtime.Run):
+    def test_plan(self, runner):
+        # The planner proves one focused store case on its own instance (below);
+        # the internal/execution shards of the shared plan are the full heavy
+        # suite and would blow this validation's bounded budget.
+        return [item for item in super().test_plan(runner) if item[0] == 'test']
+
     def stage(self, name, args, limit=900):
         if name in ('build', 'vet'):
             args = [*args[:-1], './internal/store']
