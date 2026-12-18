@@ -45,6 +45,8 @@ DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
 # Seconds to wait after each failed pull; one more attempt than delays.
 PULL_DELAYS = (10, 30, 60)
 PULL_TIMEOUT_SECONDS = 300
+# docker pull errors that a retry cannot fix (#1363 item 5); anything else, and timeouts, are retried.
+PERMANENT_PULL_ERRORS = re.compile(r'manifest unknown|not found|invalid reference format|unauthorized|denied', re.I)
 
 
 def merged_config(existing, mirror=MIRROR):
@@ -109,10 +111,20 @@ def pull(reference, delays=PULL_DELAYS, sleep=time.sleep):
         raise SystemExit('refusing to pull %s: pre-pulled references must be pinned by @sha256 digest' % reference)
     for attempt, delay in enumerate(tuple(delays) + (None,), 1):
         try:
-            result = subprocess.run(['docker', 'pull', '--quiet', reference], timeout=PULL_TIMEOUT_SECONDS)
+            result = subprocess.run(['docker', 'pull', '--quiet', reference], timeout=PULL_TIMEOUT_SECONDS,
+                                    capture_output=True, text=True)
             if result.returncode == 0:
                 print('pulled %s on attempt %d' % (reference, attempt))
                 return attempt
+            # docker's own error stays visible in the CI log on every failed attempt.
+            stderr = getattr(result, 'stderr', '') or ''
+            stderr = stderr if isinstance(stderr, str) else ''
+            if stderr:
+                print(stderr.rstrip(), file=sys.stderr, flush=True)
+            # A missing manifest, a bad reference or a refused credential will not
+            # heal within the retry window (about 21 minutes worst case): stop now.
+            if PERMANENT_PULL_ERRORS.search(stderr):
+                raise SystemExit('could not pull %s: permanent error, not retried' % reference)
         except subprocess.TimeoutExpired:
             pass
         if delay is None:

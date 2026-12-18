@@ -287,6 +287,23 @@ class DaemonConfiguration(unittest.TestCase):
         self.assertEqual(run.call_count, 3)
         self.assertEqual(delays, [1, 2])
 
+    def test_pull_does_not_retry_a_permanent_error(self):
+        failed = mock.Mock(returncode=1, stderr='Error response from daemon: manifest unknown')
+        delays = []
+        with mock.patch.object(mirror.subprocess, 'run', return_value=failed) as run, \
+                mock.patch('sys.stdout'), mock.patch('sys.stderr') as err:
+            with self.assertRaisesRegex(SystemExit, 'permanent error'):
+                mirror.pull(BK, delays=(1, 2), sleep=delays.append)
+        self.assertEqual((run.call_count, delays), (1, []))
+        self.assertIn('manifest unknown', ''.join(c.args[0] for c in err.write.call_args_list))
+
+    def test_pull_retries_a_transient_error_and_shows_it(self):
+        outcomes = [mock.Mock(returncode=1, stderr='toomanyrequests: quota exceeded'), mock.Mock(returncode=0, stderr='')]
+        with mock.patch.object(mirror.subprocess, 'run', side_effect=outcomes), mock.patch('sys.stdout'), \
+                mock.patch('sys.stderr') as err:
+            self.assertEqual(mirror.pull(BK, delays=(0,), sleep=lambda _: None), 2)
+        self.assertIn('toomanyrequests', ''.join(c.args[0] for c in err.write.call_args_list))
+
     def test_pull_timeout_counts_as_a_failed_attempt(self):
         outcomes = [mirror.subprocess.TimeoutExpired('docker', 1), mock.Mock(returncode=0)]
         with mock.patch.object(mirror.subprocess, 'run', side_effect=outcomes), mock.patch('sys.stdout'):
