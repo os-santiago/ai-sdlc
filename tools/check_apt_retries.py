@@ -75,7 +75,9 @@ def covered(body, configured, match):
         return False  # --with-deps runs apt inside the driver; -o cannot reach it
     end = COMMAND_END.search(body, match.end())
     segment = body[match.start():end.start() if end else len(body)]
-    return any(not ZERO_VALUE.match(segment, option.end()) for option in INLINE_OPTION.finditer(segment))
+    # apt keeps the last -o value for an option, and zero retries is no retry (#1433).
+    options = list(INLINE_OPTION.finditer(segment))
+    return bool(options) and not ZERO_VALUE.match(segment, options[-1].end())
 
 
 def logical_lines(text):
