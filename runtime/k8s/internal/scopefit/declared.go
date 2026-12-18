@@ -122,21 +122,44 @@ func ValidModuleName(name string) bool {
 }
 
 // buildFiles mark a module root: a directory below the repository root
-// that holds its own Maven, Gradle, npm, Go, Python or Cargo build file (the
-// files init-manifest reads modules from).
+// that holds its own Maven, Gradle, npm, Go, Python or Cargo build file.
+// The list is init-manifest's MODULE_BUILD_FILES plus setup.cfg (a
+// setuptools build file of its own); init-manifest also counts the root
+// pom's <module> entries and Gradle settings includes as modules, which a
+// build file of their own need not mark here.
 var buildFiles = []string{"pom.xml", "build.gradle", "build.gradle.kts", "package.json", "go.mod", "pyproject.toml",
 	"setup.py", "setup.cfg", "Cargo.toml"}
 
+// assetRoot reports whether dir sits under a conventional asset source
+// root of a JVM module ("src/main/webui", Quinoa, or
+// "src/main/resources"): a build file there ("src/main/webui/package.json")
+// is the module's asset tooling, so for a title-only declaration it marks
+// no module root of its own.
+func assetRoot(dir string) bool {
+	parts := strings.Split(dir, "/")
+	for i := 0; i+2 < len(parts); i++ {
+		if parts[i] == "src" && parts[i+1] == "main" && (parts[i+2] == "webui" || parts[i+2] == "resources") {
+			return true
+		}
+	}
+	return false
+}
+
 // moduleRoots are the directories of a repository tree, given by its file
 // paths, that hold a build file of their own; the repository root is never
-// one.
-func moduleRoots(files []string) map[string]bool {
+// one. For a title-only declaration a build file under an asset source
+// root (assetRoot) marks none.
+func moduleRoots(files []string, titleOnly bool) map[string]bool {
 	roots := map[string]bool{}
 	for _, f := range files {
 		dir, base := path.Split(f)
-		if dir = strings.TrimSuffix(dir, "/"); dir != "" && slices.Contains(buildFiles, base) {
-			roots[dir] = true
+		if dir = strings.TrimSuffix(dir, "/"); dir == "" || !slices.Contains(buildFiles, base) {
+			continue
 		}
+		if titleOnly && assetRoot(dir) {
+			continue
+		}
+		roots[dir] = true
 	}
 	return roots
 }
@@ -149,29 +172,48 @@ func moduleRoots(files []string) map[string]bool {
 //     directory ("rest-villains/src/main/resources" is anchored at
 //     "rest-villains");
 //   - a deeper module root whose path ends with the declared path (a
-//     nested module named by its last segments).
+//     nested module named by its last segments);
+//   - for a body declaration whose declared path is a directory no module
+//     root anchors, that directory itself: a plain "config/" beside a
+//     nested "services/config" module both answer to "Module: config", so
+//     a change inside the exact directory counts as inside and the suffix
+//     match never lets the nested root win alone.
 //
 // A title scope alone names a module only as a module root itself: a scope
 // such as "config", "api", "cli" or "ui" usually names a plain directory or
-// a category, never a module. A declaration whose directory lies in no
-// module root below the repository root (a single-module repository) names
-// no module, and nothing is judged.
+// a category, never a module, so a title scope whose name is an existing
+// directory that holds no build file names no module (the nested root of
+// the same last segment does not stand in for it), and a build file under
+// an asset source root (assetRoot) marks no module for it. A declaration
+// whose directory lies in no module root below the repository root (a
+// single-module repository) names no module, and nothing is judged.
 func ModuleDirectories(d Declaration, files []string) []string {
 	if !ValidModuleName(d.Module) {
 		return nil
 	}
-	roots := moduleRoots(files)
+	roots := moduleRoots(files, d.FromTitle)
 	var dirs []string
+	anchored := false
 	if namesDirectory(d.Module, files) {
 		for dir := d.Module; dir != "." && dir != ""; dir = path.Dir(dir) {
 			if roots[dir] {
 				addName(&dirs, dir)
+				anchored = true
 				break
 			}
 			if d.FromTitle {
 				break
 			}
 		}
+	}
+	if !anchored && existingDirectory(d.Module, files) {
+		// The declared path is a plain directory of the tree. For a title
+		// scope it names no module at all; for a body declaration it is a
+		// directory the change may live in.
+		if d.FromTitle {
+			return nil
+		}
+		addName(&dirs, d.Module)
 	}
 	suffix := "/" + d.Module
 	for dir := range roots {
@@ -183,6 +225,17 @@ func ModuleDirectories(d Declaration, files []string) []string {
 	return dirs
 }
 
+// existingDirectory reports whether name is a directory of a repository
+// tree, given by its file paths.
+func existingDirectory(name string, files []string) bool {
+	for _, f := range files {
+		if strings.HasPrefix(f, name+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // namesDirectory reports whether name is a directory of a repository tree,
 // or the last segments of a module root's path (a nested module): what a
 // title scope must not name for a body declaration to stay unambiguous.
@@ -190,12 +243,10 @@ func namesDirectory(name string, files []string) bool {
 	if !ValidModuleName(name) {
 		return false
 	}
-	for _, f := range files {
-		if strings.HasPrefix(f, name+"/") {
-			return true
-		}
+	if existingDirectory(name, files) {
+		return true
 	}
-	for dir := range moduleRoots(files) {
+	for dir := range moduleRoots(files, false) {
 		if strings.HasSuffix(dir, "/"+name) {
 			return true
 		}
@@ -209,7 +260,10 @@ func namesDirectory(name string, files []string) bool {
 // and at least one is a file in some directory that is not a test (by
 // directory or conventional file name, so "api/count_test.go" beside the
 // code is a test, or by isTest: the manifest's verification test globs),
-// documentation or repository automation path.
+// documentation or repository automation path, nor an ancestor build file
+// of the declared module (the parent or aggregator "services/pom.xml" of a
+// nested "services/rest-narration" accompanies its change and names no
+// other module).
 // Tests and documentation accompany a change wherever they live, and a
 // change of root files only (a build file, a README) names no module, so
 // neither refuses.
@@ -225,11 +279,25 @@ func ChangesOnlyOtherModules(dirs, changed []string, isTest func(string) bool) b
 			}
 		}
 		if strings.Contains(p, "/") && !testPath(p) && (isTest == nil || !isTest(p)) && !documentation(p) &&
-			!strings.HasPrefix(p, ".github/") {
+			!strings.HasPrefix(p, ".github/") && !ancestorBuildFile(p, dirs) {
 			elsewhere = true
 		}
 	}
 	return elsewhere
+}
+
+// ancestorBuildFile reports whether p is a build file in an ancestor
+// directory of one of the module directories: the parent or aggregator
+// build file of a nested module ("services/pom.xml" for
+// "services/rest-narration"), which accompanies a change to it.
+func ancestorBuildFile(p string, dirs []string) bool {
+	if !slices.Contains(buildFiles, path.Base(p)) {
+		return false
+	}
+	parent := path.Dir(p)
+	return slices.ContainsFunc(dirs, func(dir string) bool {
+		return strings.HasPrefix(dir, parent+"/")
+	})
 }
 
 // ModuleMismatch reports whether a candidate misses an issue's declared
