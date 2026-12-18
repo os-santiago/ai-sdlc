@@ -167,6 +167,10 @@ class ContainerfileRules(unittest.TestCase):
         body = BASE + both + INSTALL
         self.assertEqual(findings({'Containerfile': body}), [])
 
+    def test_a_longer_option_name_is_not_configured(self):
+        longer = "RUN printf 'Acquire::RetriesMax \"5\";' > /etc/apt/apt.conf.d/80retries\n"
+        self.assertEqual(len(findings({'Containerfile': BASE + longer + INSTALL})), 1)
+
     def test_inline_retry_delay_option_does_not_cover(self):
         body = BASE + 'RUN apt-get -o Acquire::Retries::Delay=true install -y curl\n'
         found = findings({'Containerfile': body})
