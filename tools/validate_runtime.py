@@ -12,15 +12,11 @@ import subprocess
 import sys
 import time
 import uuid
-import zlib
+
+from execution_shards import EXECUTION_SHARDS, discover, partition, run_regex
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER_LABEL = 'ai-sdlc.io/validation-run'
-# internal/execution alone outgrew the 40-minute go test budget (issue #1362),
-# so it runs as deterministic shards exactly like the quality workflow's
-# contract-tests matrix: top-level names hashed into shards
-# numbered 1-4, while one stage covers every other package.
-EXECUTION_SHARDS = 4
 EXECUTION_PARTS = tuple(f"execution-{i}" for i in range(1, EXECUTION_SHARDS + 1))
 TEST_PACKAGE_TIMEOUT = '40m'
 TEST_PACKAGE_BUDGET_SECONDS = 2400
@@ -154,11 +150,6 @@ MAX_TIMEOUT_SECONDS = 4200
 
 def database_server_args():
     return [item for name, value in DATABASE_SETTINGS for item in ('-c', name + '=' + value)]
-
-
-def execution_shard(name):
-    # Independent runners may discover different names or diagnostic lines.
-    return zlib.crc32(name.encode('utf-8')) % EXECUTION_SHARDS + 1
 
 
 class ValidationError(Exception):
@@ -296,16 +287,18 @@ class Run:
             log.write(discovered.stdout or '')
             if discovered.returncode:
                 raise ValidationError('Container operation failed; inspect the stage log')
-        tests = sorted(line for line in (discovered.stdout or '').splitlines()
-                       if re.fullmatch(r'(?:Test|Example|Fuzz)\S*', line))
+        tests = discover((discovered.stdout or '').splitlines())
         if len(tests) < EXECUTION_SHARDS:
             raise ValidationError('Too few internal/execution tests to shard')
         if self.part != 'all':
             plan = []
+        shards = partition(tests)
         for shard, part in enumerate(EXECUTION_PARTS, 1):
             if self.part not in ('all', part):
                 continue
-            names = [name for name in tests if execution_shard(name) == shard]
+            names = shards[shard - 1]
+            if not names:
+                raise ValidationError(f'Empty execution shard {shard}')
             if self.part != 'all':
                 # A removed or renamed test must still fail proof collection.
                 self.required = {item for item in REQUIRED_TESTS
@@ -314,7 +307,7 @@ class Run:
             plan.append(('test-execution-%d' % shard,
                          ['exec', runner, 'go', 'test', '-json', '-count=1',
                           '-timeout=' + TEST_PACKAGE_TIMEOUT,
-                          '-run', '^(' + '|'.join(map(re.escape, names)) + ')$', execution[0]]))
+                          '-run', run_regex(names), execution[0]]))
         return plan
 
     def budget_summary(self, evidence):

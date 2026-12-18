@@ -111,7 +111,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4]
+        shard: [0, 1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Route Docker Hub pulls through mirror.gcr.io (issue #1175)
@@ -146,10 +146,8 @@ jobs:
             mapfile -t packages < <(go list ./... | grep -v '/internal/execution$')
             go test -json -count=1 -p 1 -timeout=40m "${packages[@]}" | tee "$RUNNER_TEMP/runtime-tests.jsonl"
           else
-            # Every top-level test lands in exactly one of shards 1-4.
-            tests="$(go test -list '.*' ./internal/execution | grep -E '^Test[A-Za-z0-9_]*$' | sort | awk -v n=4 -v s=$((SHARD - 1)) '(NR - 1) % n == s' | paste -sd'|')"
-            test -n "$tests"
-            go test -json -count=1 -timeout=40m -run "^(${tests})\$" ./internal/execution | tee "$RUNNER_TEMP/runtime-tests.jsonl"
+            pattern="$(go test -list '.*' ./internal/execution | python3 ../../tools/execution_shards.py --shard "$SHARD")"
+            go test -json -count=1 -timeout=40m -run "$pattern" ./internal/execution | tee "$RUNNER_TEMP/runtime-tests.jsonl"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()

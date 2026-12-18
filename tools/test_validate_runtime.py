@@ -71,10 +71,14 @@ class ValidationDriverTests(unittest.TestCase):
         self.assertIn('timing is incomplete for test-execution-1', text)
         self.assertNotIn('All packages finished', text)
 
-    def test_test_plan_shards_execution_like_quality_workflow(self):
+    @patch('execution_shards.TABLE')
+    def test_test_plan_shards_execution_like_quality_workflow(self, table):
         self.write_go_mod()
         names = sorted(['TestAlpha', 'TestBeta', 'TestDelta', 'TestEpsilon',
                         'TestGamma', 'ExampleFoo', 'FuzzFoo', 'TestÉchec'])
+        table.read_text.return_value = json.dumps(dict.fromkeys(names, 1))
+        names = sorted(set(names).union(name for pkg, name in REQUIRED_TESTS
+                                        if pkg == 'internal/execution'))
         outputs = iter([
             'example/runtime/k8s/internal/execution\nexample/runtime/k8s/internal/store\n',
             '\n'.join(names + ['ok  \texample/runtime/k8s/internal/execution\t0.1s']) + '\n',
@@ -115,6 +119,10 @@ class ValidationDriverTests(unittest.TestCase):
             with patch.object(run, 'call', side_effect=results):
                 return run.test_plan('runner'), run.required
 
+        with patch('validate_runtime.partition', return_value=[names] + [[]] * (EXECUTION_SHARDS - 1)):
+            with self.assertRaisesRegex(ValidationError, 'Empty execution shard 2'):
+                plan('execution-2', names)
+
         full, _ = plan('all', names)
         parts = ['base'] + [f'execution-{i}' for i in range(1, EXECUTION_SHARDS + 1)]
         covered = set()
@@ -143,7 +151,8 @@ class ValidationDriverTests(unittest.TestCase):
                 main(['--part', f'execution-{shard}'])
             self.assertEqual(error.exception.code, 2)
 
-    def test_test_plan_ignores_download_diagnostic_noise(self):
+    @patch('execution_shards.TABLE')
+    def test_test_plan_ignores_download_diagnostic_noise(self, table):
         # call() merges stderr into stdout; only tokens that are import paths
         # under the module may reach go test arguments.
         self.write_go_mod()
@@ -153,7 +162,8 @@ class ValidationDriverTests(unittest.TestCase):
                  'example/runtime/k8s/internal/execution\n'
                  'example/runtime/k8s/internal/store\n'
                  'example/runtime/k8s-unrelated\n')
-        names = ['TestAlpha', 'TestBeta', 'TestGamma', 'TestDelta']
+        names = sorted(name for pkg, name in REQUIRED_TESTS if pkg == 'internal/execution')
+        table.read_text.return_value = json.dumps(dict.fromkeys(names, 1))
         outputs = iter([noise, '\n'.join(names) + '\n'])
         with patch.object(self.run, 'call',
                           side_effect=lambda *args, **kwargs: subprocess.CompletedProcess([], 0, next(outputs))):

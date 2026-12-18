@@ -1,10 +1,10 @@
 name: local-validation
 on:
   pull_request:
-    paths: ['tools/validate_runtime.py', 'tools/test_validate_runtime.py', 'tools/test_validate_feedback_planner.py', 'tools/validate_feedback_planner.py', 'runtime/k8s/internal/store/review_feedback_upgrade_planner_test.go', 'tools/runtime-validation.lock.json', '.github/workflows/local-validation.yml', 'tools/ci_docker_hub_mirror.py']
+    paths: ['tools/validate_runtime.py', 'tools/execution_shards.py', 'tools/execution-test-timings.json', 'tools/test_validate_execution_shards.py', 'tools/test_validate_runtime.py', 'tools/test_validate_feedback_planner.py', 'tools/validate_feedback_planner.py', 'runtime/k8s/internal/store/review_feedback_upgrade_planner_test.go', 'tools/runtime-validation.lock.json', '.github/workflows/local-validation.yml', 'tools/ci_docker_hub_mirror.py']
   push:
     branches: [main]
-    paths: ['tools/validate_runtime.py', 'tools/test_validate_runtime.py', 'tools/test_validate_feedback_planner.py', 'tools/validate_feedback_planner.py', 'runtime/k8s/internal/store/review_feedback_upgrade_planner_test.go', 'tools/runtime-validation.lock.json', '.github/workflows/local-validation.yml', 'tools/ci_docker_hub_mirror.py']
+    paths: ['tools/validate_runtime.py', 'tools/execution_shards.py', 'tools/execution-test-timings.json', 'tools/test_validate_execution_shards.py', 'tools/test_validate_runtime.py', 'tools/test_validate_feedback_planner.py', 'tools/validate_feedback_planner.py', 'runtime/k8s/internal/store/review_feedback_upgrade_planner_test.go', 'tools/runtime-validation.lock.json', '.github/workflows/local-validation.yml', 'tools/ci_docker_hub_mirror.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [base, execution-1, execution-2, execution-3, execution-4]
+        part: [base, execution-1, execution-2, execution-3, execution-4, execution-5, execution-6]
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
