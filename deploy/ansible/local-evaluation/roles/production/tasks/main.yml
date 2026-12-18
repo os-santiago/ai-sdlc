@@ -25,6 +25,32 @@
   ansible.builtin.include_tasks: openshift.yml
   when: ai_sdlc_production_platform == 'openshift'
 
+# Check every database before changing any module. Only select the data
+# volume because run and tmp still use emptyDir on persistent installs.
+- name: Read the current database data volumes
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['get', 'deployment', item.database_service, '-n', ai_sdlc_production_namespace,
+                            '--ignore-not-found', '-o', 'jsonpath={.spec.template.spec.volumes[?(@.name=="data")]}'] }}
+  changed_when: false
+  register: ai_sdlc_production_data_volumes
+  loop: "{{ ai_sdlc_production_modules }}"
+  loop_control:
+    label: "{{ item.database_service }}"
+
+- name: Protect legacy databases before switching to persistent storage
+  ansible.builtin.assert:
+    that:
+      - item.stdout == '' or 'emptyDir' not in (item.stdout | from_json) or ai_sdlc_production_db_legacy_reset is true
+    fail_msg: >-
+      {{ item.item.database_service }} uses emptyDir. Replacing its pod with a fresh claim
+      would permanently lose the existing rows. Back up all legacy databases first,
+      then set ai_sdlc_production_db_legacy_reset to boolean true for this run only.
+      See docs/operations/production-delivery.md.
+  loop: "{{ ai_sdlc_production_data_volumes.results }}"
+  loop_control:
+    label: "{{ item.item.database_service }}"
+
 - name: Create the production namespace
   ansible.builtin.include_tasks: namespace.yml
   vars:

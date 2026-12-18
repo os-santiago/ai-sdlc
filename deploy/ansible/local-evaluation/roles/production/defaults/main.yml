@@ -51,6 +51,8 @@ ai_sdlc_production_postgres_image: docker.io/library/postgres:18-alpine@sha256:0
 # profile still drops and recreates the schema on every application start,
 # so demo resets are unchanged.
 ai_sdlc_production_database_storage: 1Gi
+# One-run acknowledgement of data loss for all legacy emptyDir databases.
+ai_sdlc_production_db_legacy_reset: false
 # Use kind's local-path class or let OpenShift select the cluster default.
 # OpenShift up overrides this with storage.storageClass when configured.
 ai_sdlc_production_database_storage_class: "{{ 'standard' if ai_sdlc_production_platform == 'kind' else '' }}"

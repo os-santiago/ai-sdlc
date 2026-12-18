@@ -5,9 +5,7 @@
     ai_sdlc_production_secret_namespace: "{{ ai_sdlc_production_namespace }}"
     ai_sdlc_production_secret_name: "{{ ai_sdlc_production_module.name }}-database"
 
-# A generated password shared by the application and its database, created
-# once; the database starts empty on every rollout, so it never needs to
-# change in place.
+# Keep the original application and database password across pod replacements.
 - name: Create the database Secret of {{ ai_sdlc_production_module.name }}
   ansible.builtin.command:
     argv: "{{ ai_sdlc_kubectl + ['create', '-f', '-'] }}"

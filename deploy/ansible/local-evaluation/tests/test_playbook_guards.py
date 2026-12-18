@@ -1100,6 +1100,26 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual([c for c in self.called('podman', 'exec') if 'sh' in c['argv']], [])
         self.assertEqual(self.scenario.get('imageBuilds', []), [])
 
+    def test_production_requires_explicit_reset_before_replacing_legacy_database(self):
+        values = self.production()
+        self.scenario['databaseVolumes'] = {
+            'villains-db': {'name': 'data', 'persistentVolumeClaim': {'claimName': 'villains-db-data'}},
+            'heroes-db': {'name': 'data', 'emptyDir': {}},
+        }
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('heroes-db uses emptyDir', self.output)
+        self.assertEqual(self.scenario.get('imageBuilds', []), [])
+        values['ai_sdlc_production_db_legacy_reset'] = True
+        self.assertEqual(self.run_production(values), 0)
+        self.assertEqual(len(self.scenario['imageBuilds']), 2)
+
+    def test_production_accepts_existing_database_claim(self):
+        values = self.production()
+        self.scenario['databaseVolumes'] = {
+            'heroes-db': {'name': 'data', 'persistentVolumeClaim': {'claimName': 'heroes-db-data'}}}
+        self.assertEqual(self.run_production(values), 0)
+        self.assertEqual(len(self.scenario['imageBuilds']), 2)
+
     def test_production_bootstraps_once_without_printing_the_credential(self):
         values = self.production()
         # -vvv shows module arguments, so a task that carried the credential without no_log would show it.
@@ -1754,18 +1774,28 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(self.scenario.get('imageBuilds', []), [])
 
 class ProductionDeliveryManifestTests(unittest.TestCase):
-    def test_example_smoke_lists_cover_the_production_role(self):
-        # The role's liveness probe and host smoke check use each module's
-        # smoke path; the delivery manifest must smoke the same path, or a
-        # delivery would certify an application left without its schema
-        # (#1256, #1258).
+    def assert_smoke_coverage(self, modules, expected):
+        self.assertCountEqual([m['deployment'] for m in modules], expected.keys())
+        for module in modules:
+            self.assertIn(expected[module['deployment']], module['smoke'], module['name'])
+
+    def test_delivery_smoke_lists_cover_the_production_role(self):
+        # Readiness can stay green after the database loses its schema (#1258).
         import yaml
         role = {m['name']: m['smoke'] for m in yaml.safe_load(
             (ROOT / 'roles/production/defaults/main.yml').read_text())['ai_sdlc_production_modules']}
         self.assertEqual(role, PRODUCTION_SMOKE)
+        fixture = ROOT / 'tests/fixtures/production-delivery.json'
+        modules = json.loads(fixture.read_text())['delivery']['modules']
+        self.assert_smoke_coverage(modules, role)
+        for incomplete in ([], [m for m in modules if m['deployment'] != 'rest-heroes']):
+            with self.subTest(modules=incomplete), self.assertRaises(AssertionError):
+                self.assert_smoke_coverage(incomplete, role)
+
+    def test_villains_only_example_smokes_villains(self):
         example = REPO / 'examples/quarkus-super-heroes-rest-villains.project.json'
-        for module in json.loads(example.read_text())['delivery']['modules']:
-            self.assertIn(role[module['deployment']], module['smoke'], module['name'])
+        self.assert_smoke_coverage(json.loads(example.read_text())['delivery']['modules'],
+                                   {'rest-villains': PRODUCTION_SMOKE['rest-villains']})
 
 
 if __name__ == '__main__':

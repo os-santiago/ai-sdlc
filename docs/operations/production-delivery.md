@@ -31,6 +31,45 @@ run (after the bootstrap they belong to the delivery controller). Set
 `ai_sdlc_production_revision=<sha>` to bootstrap from a commit other than the
 base-branch head. Variables are in `roles/production/defaults/main.yml`.
 
+### Upgrade a legacy database
+
+The production role checks all module database Deployments before applying
+any module. If a `data` volume uses `emptyDir`, the role stops by default.
+Replacing that pod destroys its rows. The new claim starts empty and the
+role does not migrate data. Fresh installs and databases already on claims
+need no override.
+
+1. Pause deliveries and client writes. Keep the old database pods running.
+   Back up **every** legacy database to protected storage outside the pod.
+   In a private backup directory, run the following for heroes. Repeat with
+   `villains-db`, `superbad`, `villains_database` and a separate archive
+   for villains.
+
+   ```bash
+   umask 077
+   kubectl -n ai-sdlc-production exec deployment/heroes-db -c postgres -- \
+     pg_dump -U superman -d heroes_database -Fc > heroes.dump
+   ```
+
+2. Verify each dump by restoring it into a disposable database and checking
+   the rows. Stop if any backup or verification fails. If you accept the
+   reset of **all** legacy databases, add
+   `-e '{"ai_sdlc_production_db_legacy_reset":true}'` to the production
+   playbook invocation for this run only. Do not persist this setting.
+3. Wait for the new claims to bind and for the applications to finish
+   startup and seed their schemas. With traffic still paused, restore each
+   archive into the corresponding database on its new claim. The following
+   replaces the freshly seeded objects in one transaction.
+
+   ```bash
+   kubectl -n ai-sdlc-production exec -i deployment/heroes-db -c postgres -- \
+     pg_restore -U superman -d heroes_database --clean --if-exists --single-transaction < heroes.dump
+   ```
+
+4. Verify row counts and the two random API paths before resuming traffic.
+   Keep the verified backups. The demo's `%prod` profile resets the schema
+   on each application startup, including a restart after the restore.
+
 ## What it creates
 
 | Object | Where | Notes |

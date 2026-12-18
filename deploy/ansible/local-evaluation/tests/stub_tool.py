@@ -138,7 +138,12 @@ def production_kubectl(s, rest):
             sys.exit(1)
         print(s['token'])
     elif rest[:2] == ['get', 'deployment']:
-        print(s.get('deployments', {}).get(rest[2], ''), end='')
+        if rest[-1] == 'jsonpath={.spec.template.spec.volumes[?(@.name=="data")]}':
+            volume = s.get('databaseVolumes', {}).get(rest[2])
+            if volume:
+                print(json.dumps(volume))
+        else:
+            print(s.get('deployments', {}).get(rest[2], ''), end='')
     elif rest[:2] == ['get', 'route.route.openshift.io']:
         # The Route as a router admitted it (status.ingress[], Admitted),
         # with the host the scenario names; unadmitted without one.
