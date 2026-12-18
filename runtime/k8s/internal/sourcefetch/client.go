@@ -61,12 +61,49 @@ func (c *Client) archiveLocation(location, sha string) (string, error) {
 		return "", ErrSource
 	}
 	if u.Scheme != base.Scheme || u.Host != base.Host || u.User != nil || u.Fragment != "" || u.RawPath != "" ||
-		(u.Path != "/"+c.repository+"/legacy.tar.gz/"+sha && u.Path != "/"+c.repository+"/tar.gz/"+sha) {
+		!archivePathMatches(u.Path, c.repository, sha) {
 		return "", ErrSource
 	}
 	// GitHub's private archive ticket may appear in this query. Keep it only in
 	// memory for this request; neither URL nor response text enters errors.
 	return u.String(), nil
+}
+
+// archivePathMatches verifies that path is /<owner>/<repo>/legacy.tar.gz/<sha>
+// or /<owner>/<repo>/tar.gz/<sha>, comparing only the ASCII repository segment
+// case-insensitively because GitHub redirects use the repository's canonical
+// casing.
+func archivePathMatches(path, repository, sha string) bool {
+	rest, ok := strings.CutPrefix(path, "/")
+	if !ok {
+		return false
+	}
+	if repo, ok := strings.CutSuffix(rest, "/legacy.tar.gz/"+sha); ok {
+		return equalASCIIFold(repo, repository)
+	}
+	if repo, ok := strings.CutSuffix(rest, "/tar.gz/"+sha); ok {
+		return equalASCIIFold(repo, repository)
+	}
+	return false
+}
+
+func equalASCIIFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // Fetch attempts are bounded: a transient failure (a network error or a 5xx

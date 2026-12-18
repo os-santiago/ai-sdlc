@@ -288,6 +288,14 @@ func (s Scope) leadingList(text string) (list []string, rest string, incomplete 
 		if m == "" {
 			m = s.outsideNamed(end)
 		}
+		if m == "" && listFiller(end) && fillerTail(text, locs[i+1:]) {
+			// Only filler words and separators follow ("frontend, and
+			// more", "frontend only, nothing else"): the names before them
+			// are the whole declaration, so an out-of-scope member still
+			// refuses. Anything else after a filler ("frontend and others:
+			// packages/web") keeps the incomplete-list rule below.
+			return list, text[locs[i][0]:], false
+		}
 		if m == "" {
 			beforeSeparator := !stop && i+1 < len(locs) && listSeparator(text[locs[i+1][0]:locs[i+1][1]])
 			incomplete = len(list) > 0 && unknownPath(end) && (afterSeparator || beforeSeparator)
@@ -323,6 +331,32 @@ func unknownPath(token string) bool {
 func listSeparator(token string) bool {
 	switch strings.ToLower(token) {
 	case ",", "and", "y", "e", "/", "&", "+":
+		return true
+	}
+	return false
+}
+
+// fillerTail reports whether every list token in locs is a separator or a
+// filler word (listFiller), once quotes and trailing ".;:" are removed.
+func fillerTail(text string, locs [][]int) bool {
+	for _, loc := range locs {
+		raw := text[loc[0]:loc[1]]
+		if listSeparator(raw) {
+			continue
+		}
+		if !listFiller(strings.TrimRight(strings.Trim(strings.TrimRight(raw, ".;:"), "`*_'\""), ".;:")) {
+			return false
+		}
+	}
+	return true
+}
+
+// listFiller reports a word that ends a declaration list without naming a
+// module: "frontend, and more", "frontend, etc.", "frontend y otros" (#1399).
+// A known or out-of-scope module of the same name still counts as a module.
+func listFiller(token string) bool {
+	switch strings.ToLower(token) {
+	case "more", "others", "other", "etc", "otros", "otras", "co", "nothing", "else", "only":
 		return true
 	}
 	return false

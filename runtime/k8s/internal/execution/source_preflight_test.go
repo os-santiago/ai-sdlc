@@ -312,7 +312,8 @@ func TestObservationOnlyStaleEvidenceIsRetired(t *testing.T) {
 		t.Run(step, func(t *testing.T) {
 			f := queuedPreparationFixture(t)
 			ctx := context.Background()
-			first := f.command.ID()
+			firstCommand := f.command
+			first := firstCommand.ID()
 			addQueuedWorkItem(t, f)
 			if _, e := f.accept(f.envelope(t, f.command)); e != nil {
 				t.Fatal(e)
@@ -324,6 +325,10 @@ func TestObservationOnlyStaleEvidenceIsRetired(t *testing.T) {
 			stale := func() {
 				if _, e := f.Admin.Pool.Exec(`UPDATE intake_observations SET observed_at=clock_timestamp()-interval '10 minutes'`); e != nil {
 					t.Fatal(e)
+				}
+				c := firstCommand
+				if ev, e := f.db.ReadExecutionEvidence(ctx, c.WorkItemID, c.Repository, c.IssueNumber, 60); !errors.Is(e, store.ErrEvidenceStale) || errors.Is(e, store.ErrRepositoryEvidenceStale) || ev.IntakeEvent == "" {
+					t.Fatalf("fixture did not reach the observation-only stale branch: %v", e)
 				}
 			}
 			if step == "preflight" {

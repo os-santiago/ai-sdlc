@@ -188,20 +188,24 @@ func TestWorkloadPassesTheCallLimitToTheMailbox(t *testing.T) {
 // generation on its call allocation even when the agent never sends another
 // request. A permanent failure is refused after the bounded tries.
 func TestPublishCallBudgetRetriesInsideTheRefusedRequest(t *testing.T) {
-	pause := callPublishPause
-	callPublishPause = 50 * time.Millisecond
-	t.Cleanup(func() { callPublishPause = pause })
 	parent := filepath.Join(t.TempDir(), "control")
-	expected := CallBudget{CallBudgetVersion, callBudgetPod, 10}
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		_ = os.Mkdir(parent, 0700)
-	}()
-	if err := PublishCallBudget(parent, expected); err != nil || !callBudgetPresent(parent, expected) {
-		t.Fatal("transient publication failure was not retried", err)
+	// The directory appears during the first pause; nothing really sleeps,
+	// so the test does not depend on the runner's timing.
+	pauses := 0
+	sleep := callPublishSleep
+	callPublishSleep = func(time.Duration) {
+		pauses++
+		if pauses == 1 {
+			_ = os.Mkdir(parent, 0700)
+		}
 	}
-	if err := PublishCallBudget(filepath.Join(t.TempDir(), "missing"), expected); err == nil {
-		t.Fatal("a permanent failure published")
+	t.Cleanup(func() { callPublishSleep = sleep })
+	expected := CallBudget{CallBudgetVersion, callBudgetPod, 10}
+	if err := PublishCallBudget(parent, expected); err != nil || !callBudgetPresent(parent, expected) || pauses != 1 {
+		t.Fatal("transient publication failure was not retried after one pause", err, pauses)
+	}
+	if err := PublishCallBudget(filepath.Join(t.TempDir(), "missing"), expected); err == nil || pauses != callPublishAttempts {
+		t.Fatal("a permanent failure published, or was not retried within its bound", err, pauses)
 	}
 }
 

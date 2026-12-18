@@ -1,12 +1,20 @@
 """Failure-path checks for the local validation driver; no daemon required."""
+from contextlib import redirect_stderr
+from io import StringIO
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-from validate_runtime import OWNER_LABEL, REQUIRED_TESTS, Run, ValidationError, test_evidence
+from validate_bootstrap_inspection import ProvisionedFixture
+from validate_runtime import (EXECUTION_SHARDS, OWNER_LABEL, REQUIRED_TESTS, Run,
+                              TEST_PACKAGE_BUDGET_SECONDS, TEST_PACKAGE_TIMEOUT,
+                              ValidationError, budget_warnings, main, test_evidence)
 
 
 class ValidationDriverTests(unittest.TestCase):
@@ -15,6 +23,11 @@ class ValidationDriverTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)
         self.run = Run('podman', self.path, self.path, self.path / 'cache', 60, {})
+
+    def write_go_mod(self, module='example/runtime/k8s'):
+        target = self.path / 'runtime/k8s'
+        target.mkdir(parents=True, exist_ok=True)
+        (target / 'go.mod').write_text('module ' + module + '\n\ngo 1.27.0\n')
 
     def test_skipped_database_tests_cannot_establish_success(self):
         log = self.path / 'test.log'
@@ -25,6 +38,180 @@ class ValidationDriverTests(unittest.TestCase):
         events[0]['Action'] = 'pass'
         log.write_text('\n'.join(json.dumps(event) for event in events))
         self.assertEqual(len(test_evidence(log)['missingDatabaseProof']), len(REQUIRED_TESTS) - 1)
+
+    def test_evidence_merges_shard_logs_and_tracks_package_elapsed(self):
+        first, second = self.path / 'test.log', self.path / 'test-execution-1.log'
+        package = 'example/runtime/k8s/internal/execution'
+        first.write_text(json.dumps(
+            {'Action': 'pass', 'Package': 'example/runtime/k8s/internal/store', 'Elapsed': 12.5}))
+        second.write_text('\n'.join([
+            json.dumps({'Action': 'pass', 'Package': package, 'Test': 'TestAlpha', 'Elapsed': 0.1}),
+            json.dumps({'Action': 'pass', 'Package': package, 'Elapsed': 40.0}),
+        ]))
+        evidence = test_evidence(first, second)
+        self.assertEqual(evidence['passedPackages'], 2)
+        self.assertEqual(evidence['packageElapsed'],
+                         {'internal/execution': 40.0, 'internal/store': 12.5})
+
+    def test_bootstrap_plan_only_runs_provisioned_maintenance(self):
+        fixture = ProvisionedFixture('podman', self.path, self.path, self.path / 'cache', 60, {})
+        plan = fixture.test_plan('runner')
+        self.assertEqual([name for name, _ in plan], ['test'])
+        self.assertEqual(plan[0][1], ['exec', 'runner', 'go', 'test', '-json', '-count=1',
+                                     './internal/store', '-run',
+                                     '^TestBootstrapInspectionProvisionedMaintenance$'])
+
+    def test_budget_summary_identifies_interrupted_shard(self):
+        summary = self.path / 'summary.md'
+        self.run.report['stages'] = [{'name': 'test', 'status': 'passed'},
+                                     {'name': 'test-execution-1', 'status': 'failed'}]
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}, clear=True):
+            self.run.budget_summary({'packageElapsed': {'internal/store': 1.0}})
+        text = summary.read_text()
+        self.assertIn('timing is incomplete for test-execution-1', text)
+        self.assertNotIn('All packages finished', text)
+
+    def test_test_plan_shards_execution_like_quality_workflow(self):
+        self.write_go_mod()
+        names = sorted(['TestAlpha', 'TestBeta', 'TestDelta', 'TestEpsilon',
+                        'TestGamma', 'ExampleFoo', 'FuzzFoo', 'TestÉchec'])
+        outputs = iter([
+            'example/runtime/k8s/internal/execution\nexample/runtime/k8s/internal/store\n',
+            '\n'.join(names + ['ok  \texample/runtime/k8s/internal/execution\t0.1s']) + '\n',
+        ])
+        def listed(*args, **kwargs):
+            return subprocess.CompletedProcess([], 0, next(outputs))
+        with patch.object(self.run, 'call', side_effect=listed):
+            plan = self.run.test_plan('runner')
+        stages = dict(plan)
+        self.assertEqual(sorted(stages), ['test'] + sorted(
+            'test-execution-%d' % shard for shard in range(1, EXECUTION_SHARDS + 1)))
+        self.assertIn('example/runtime/k8s/internal/store', stages['test'])
+        self.assertIn('-timeout=' + TEST_PACKAGE_TIMEOUT, stages['test'])
+        self.assertNotIn('example/runtime/k8s/internal/execution', stages['test'])
+        sharded = []
+        for shard in range(1, EXECUTION_SHARDS + 1):
+            args = stages['test-execution-%d' % shard]
+            self.assertEqual(args[-1], 'example/runtime/k8s/internal/execution')
+            regex = args[args.index('-run') + 1]
+            for token in filter(None, regex[2:-2].split('|')):
+                self.assertIn(token, names)
+            sharded.extend(name for name in names if re.search(regex, name))
+            self.assertNotRegex('ExampleFooExtra', regex)
+            self.assertNotRegex('PrefixFuzzFoo', regex)
+            self.assertNotRegex('ok  example/runtime/k8s/internal/execution 0.1s', regex)
+        self.assertEqual(sorted(sharded), names)
+        self.assertEqual(len(sharded), len(set(sharded)))
+
+    def test_parts_partition_full_plan_and_database_proof(self):
+        self.write_go_mod()
+        names = sorted(name for pkg, name in REQUIRED_TESTS if pkg == 'internal/execution')
+        def plan(part, tests):
+            output = Path(tempfile.mkdtemp(dir=self.path, prefix=part))
+            run = Run('docker', self.path, output, self.path / 'cache', 60, {}, part)
+            packages = 'example/runtime/k8s/internal/execution example/runtime/k8s/internal/store'
+            results = [subprocess.CompletedProcess([], 0, data)
+                       for data in (packages, '\n'.join(tests))]
+            with patch.object(run, 'call', side_effect=results):
+                return run.test_plan('runner'), run.required
+
+        full, _ = plan('all', names)
+        parts = ['base'] + [f'execution-{i}' for i in range(1, EXECUTION_SHARDS + 1)]
+        covered = set()
+        for index, part in enumerate(parts):
+            stages, required = plan(part, names)
+            shifted, proof = plan(part, ['TestAAAExtra'] + names)
+            self.assertEqual(proof, required)
+            if index:
+                for name in names:
+                    self.assertEqual(bool(re.search(stages[0][1][-2], name)),
+                                     bool(re.search(shifted[0][1][-2], name)))
+                _, missing = plan(part, names[1:])
+                self.assertIn(('internal/execution', names[0]), missing)
+            self.assertEqual(stages, [full[index]])
+            self.assertFalse(covered & required)
+            covered.update(required)
+            for package, name in required:
+                self.assertEqual(package == 'internal/execution', index != 0)
+                if index:
+                    self.assertRegex(name, stages[0][1][-2])
+        self.assertEqual(covered, REQUIRED_TESTS)
+
+    def test_invalid_part(self):
+        for shard in (0, EXECUTION_SHARDS + 1):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                main(['--part', f'execution-{shard}'])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_test_plan_ignores_download_diagnostic_noise(self):
+        # call() merges stderr into stdout; only tokens that are import paths
+        # under the module may reach go test arguments.
+        self.write_go_mod()
+        noise = ('go: downloading github.com/stretchr/testify v1.8.0\n'
+                 'go: finding module for package github.com/other/mod\n'
+                 'verifying github.com/x/y@v1.0.0: checksum mismatch\n'
+                 'example/runtime/k8s/internal/execution\n'
+                 'example/runtime/k8s/internal/store\n'
+                 'example/runtime/k8s-unrelated\n')
+        names = ['TestAlpha', 'TestBeta', 'TestGamma', 'TestDelta']
+        outputs = iter([noise, '\n'.join(names) + '\n'])
+        with patch.object(self.run, 'call',
+                          side_effect=lambda *args, **kwargs: subprocess.CompletedProcess([], 0, next(outputs))):
+            stages = dict(self.run.test_plan('runner'))
+        packages = [token for token in stages['test'] if '/' in token]
+        self.assertEqual(packages, ['example/runtime/k8s/internal/store'])
+        for args in stages.values():
+            self.assertFalse(any('stretchr' in token or 'checksum' in token for token in args))
+
+    def test_test_plan_requires_a_shardable_execution_suite(self):
+        self.write_go_mod()
+        outputs = iter([
+            'example/runtime/k8s/internal/execution\nexample/runtime/k8s/internal/store\n',
+            'ok  \texample/runtime/k8s/internal/execution\t0.1s\n',
+        ])
+        with patch.object(self.run, 'call',
+                          side_effect=lambda *args, **kwargs: subprocess.CompletedProcess([], 0, next(outputs))):
+            with self.assertRaisesRegex(ValidationError, 'shard'):
+                self.run.test_plan('runner')
+
+    def test_budget_warnings_start_at_eighty_percent(self):
+        elapsed = {'internal/execution': TEST_PACKAGE_BUDGET_SECONDS * 0.9,
+                   'internal/store': TEST_PACKAGE_BUDGET_SECONDS * 0.5}
+        warnings = budget_warnings(elapsed)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('internal/execution', warnings[0])
+        self.assertIn('90%', warnings[0])
+        self.assertEqual(budget_warnings({'internal/store': 10.0}), [])
+        self.assertEqual(len(budget_warnings(
+            {'internal/execution': TEST_PACKAGE_BUDGET_SECONDS * 0.8})), 1)
+
+    def test_timeout_accepts_the_workflow_budget_inside_the_job_limit(self):
+        with patch('validate_runtime.shutil.which', return_value=None):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as err:
+                main(['--timeout', '3900'])
+            self.assertIn('Install Docker or Podman', err.getvalue())
+            for value in ('59', '4201'):
+                with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as err:
+                    main(['--timeout', value])
+                self.assertIn('between 60 and 4200 seconds', err.getvalue())
+
+    def test_budget_summary_writes_job_summary_table(self):
+        summary = self.path / 'summary.md'
+        evidence = {'packageElapsed': {'internal/execution': TEST_PACKAGE_BUDGET_SECONDS * 0.9}}
+        # Clear the CI environment: an inherited GITHUB_ACTIONS would make this
+        # test emit a real workflow warning annotation on every run.
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}, clear=True):
+            self.run.budget_summary(evidence)
+        text = summary.read_text()
+        self.assertIn('| `internal/execution` |', text)
+        self.assertIn('go test budget', text)
+        self.assertEqual(len(evidence['budget']['warnings']), 1)
+
+    def test_budget_summary_without_ci_environment(self):
+        evidence = {'packageElapsed': {'internal/store': 1.0}}
+        with patch.dict(os.environ, {}, clear=True):
+            self.run.budget_summary(evidence)
+        self.assertEqual(evidence['budget']['warnings'], [])
 
     def test_cleanup_refuses_unowned_or_malformed_objects(self):
         for data in ([{'Id': 'a' * 64, 'Config': {'Labels': {OWNER_LABEL: 'other'}}}],
@@ -131,6 +318,13 @@ class ValidationDriverTests(unittest.TestCase):
         })
         # max_wal_size is a soft limit; keep it a small fraction of the tmpfs.
         self.assertLessEqual(int(configured['max_wal_size'].removesuffix('MB')) * 8, 2048)
+
+    def test_runner_outlives_the_work_deadline(self):
+        # The default --timeout (3900) used to outlast the runner's sleep (#1362).
+        self.run.deadline = time.monotonic() + 3900
+        self.assertGreaterEqual(self.run.runner_lifetime(), 3900 + 59)
+        self.run.deadline = time.monotonic() + 120
+        self.assertLessEqual(self.run.runner_lifetime(), 181)
 
 
 if __name__ == '__main__':
