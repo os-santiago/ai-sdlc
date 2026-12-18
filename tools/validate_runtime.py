@@ -147,6 +147,8 @@ DATABASE_SETTINGS = (
     ('max_wal_senders', '0'),
 )
 
+MAX_TIMEOUT_SECONDS = 4200
+
 
 def database_server_args():
     return [item for name, value in DATABASE_SETTINGS for item in ('-c', name + '=' + value)]
@@ -223,6 +225,11 @@ class Run:
         if available <= 0:
             raise ValidationError('Overall validation deadline exceeded')
         return min(limit, available)
+
+    def runner_lifetime(self):
+        """Seconds the runner container sleeps: past the whole work deadline,
+        so a late stage fails on the deadline, not on a stopped container."""
+        return int(self.remaining(MAX_TIMEOUT_SECONDS)) + 60
 
     def call(self, args, *, log=None, limit=60, check=True):
         try:
@@ -441,7 +448,7 @@ class Run:
                        *source_mounts,
                        '-v', str(self.cache / 'mod') + ':/go/pkg/mod:z',
                        '-v', str(self.cache / 'build') + ':/root/.cache/go-build:z',
-                       '-w', str(self.root / 'runtime/k8s'), self.lock['go'], 'sleep', str(int(self.remaining(3600)) + 60)], 180)
+                       '-w', str(self.root / 'runtime/k8s'), self.lock['go'], 'sleep', str(self.runner_lifetime())], 180)
             self.stage('git-dependency', ['exec', runner, 'apk', 'add', '--no-cache', 'git'], 120)
             self.stage('git-trust', ['exec', runner, 'git', 'config', '--global', '--add', 'safe.directory', str(self.root)], 10)
             self.stage('build', ['exec', runner, 'go', 'build', './...'])
@@ -479,11 +486,11 @@ class Run:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--provider', choices=['auto', 'podman', 'docker'], default='auto')
-    parser.add_argument('--timeout', type=int, default=3900, help='Overall work deadline, 60–4200 seconds')
+    parser.add_argument('--timeout', type=int, default=3900, help='Overall work deadline, 60–%d seconds' % MAX_TIMEOUT_SECONDS)
     parser.add_argument('--output', type=Path, help='New private directory for logs and report')
     args = parser.parse_args(argv)
-    if not 60 <= args.timeout <= 4200:
-        parser.error('--timeout must be between 60 and 4200 seconds')
+    if not 60 <= args.timeout <= MAX_TIMEOUT_SECONDS:
+        parser.error('--timeout must be between 60 and %d seconds' % MAX_TIMEOUT_SECONDS)
     provider = args.provider
     if provider == 'auto':
         provider = next((name for name in ('podman', 'docker') if shutil.which(name)), None)

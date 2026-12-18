@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -252,6 +253,13 @@ class ValidationDriverTests(unittest.TestCase):
         })
         # max_wal_size is a soft limit; keep it a small fraction of the tmpfs.
         self.assertLessEqual(int(configured['max_wal_size'].removesuffix('MB')) * 8, 2048)
+
+    def test_runner_outlives_the_work_deadline(self):
+        # The default --timeout (3900) used to outlast the runner's sleep (#1362).
+        self.run.deadline = time.monotonic() + 3900
+        self.assertGreaterEqual(self.run.runner_lifetime(), 3900 + 59)
+        self.run.deadline = time.monotonic() + 120
+        self.assertLessEqual(self.run.runner_lifetime(), 181)
 
 
 if __name__ == '__main__':
