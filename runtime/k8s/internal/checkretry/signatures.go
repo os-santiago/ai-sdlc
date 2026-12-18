@@ -356,9 +356,9 @@ func matchAny(res []*regexp.Regexp, line string) bool {
 // prefix (the line's UTC timestamp, a space, then the marker): a step
 // starts with a "##[group]Run " line, an error annotation is a "##[error]"
 // line, and a run step whose process exited reports "##[error]Process
-// completed with exit code N". A step's own output never carries the
-// prefix, so a printed marker (echoed workflow commands, a test log quoting
-// an annotation) neither resets the section nor ends it early.
+// completed with exit code N". The runner timestamps step output too.
+// Anchoring ignores mid-line quotes, but a marker at the start of step
+// output is indistinguishable from a runner marker.
 var (
 	linePrefix  = `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+Z `
 	stepStart   = regexp.MustCompile(linePrefix + `##\[group\]Run `)
@@ -368,10 +368,9 @@ var (
 
 // Scan reads at most limit bytes of a job log and matches the failed step's
 // own section: every line of the step (since its last "##[group]Run " line)
-// up to and including the first "##[error]" annotation, the failure, the
-// markers anchored to the runner's line prefix so a marker the step printed
-// counts for nothing. Lines of earlier steps and lines after the failure
-// are never matched, and neither is a log without an error annotation.
+// up to and including the first "##[error]" annotation. Markers must
+// immediately follow the timestamp, even when printed by a step. Lines
+// outside that section and logs without an error annotation never match.
 // Within the section a pull that recovered before a real failure of the
 // same step still matches: the match buys only the head's one re-run, and
 // the re-run's own failure is refused like any other. A line longer than

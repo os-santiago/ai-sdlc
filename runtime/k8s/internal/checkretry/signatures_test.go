@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
@@ -183,28 +184,38 @@ func TestScanFailedStepSection(t *testing.T) {
 	}
 }
 
-// The section markers are anchored to the runner's line prefix: a marker a
-// step printed (mid-line, or without the timestamp) neither resets the
-// section nor ends it early, and a printed process-exit report does not
-// count as the step's exit.
+func TestSubNeedsWithoutRequiredLiteral(t *testing.T) {
+	// Parse without Simplify so the zero-minimum repeat reaches OpRepeat.
+	for _, pattern := range []string{"abc|[0-9]", "(abc){0,2}"} {
+		re, err := syntax.Parse(pattern, syntax.Perl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := subNeeds(re); len(got) != 0 {
+			t.Errorf("%q requires no literal, got %v", pattern, got)
+		}
+	}
+}
+
+// Mid-line quotes are ignored. Step output that starts with a marker
+// receives the same timestamp as a runner annotation and counts as one.
 func TestScanAnchoredMarkers(t *testing.T) {
 	table := DefaultTable()
 	const fail = ts + "##[error]Process completed with exit code 1.\n"
-	const hit = "Error response from daemon: 429 Too Many Requests\n"
-	// A step echoing "##[group]Run ..." does not reset the section.
+	const hit = ts + "Error response from daemon: 429 Too Many Requests\n"
+	// A mid-line "##[group]Run ..." does not reset the section.
 	printedGroup := ts + "##[group]Run ./mvnw verify\n" + hit + ts + `echo "##[group]Run ./cleanup"` + "\n" + fail
 	if got, _ := table.Scan(strings.NewReader(printedGroup), MaxLogBytes); got != "registry-rate-limit" {
 		t.Fatal("a printed group marker reset the section")
 	}
-	// A real group line still does.
-	reset := hit + ts + "##[group]Run ./mvnw verify\n" + fail
-	if got, _ := table.Scan(strings.NewReader(reset), MaxLogBytes); got != "" {
-		t.Fatal("an anchored group marker did not reset the section")
+	// A step printing a group at the start of a line resets the section.
+	printedStart := hit + ts + "##[group]Run ./cleanup\n" + fail
+	if got, err := table.Scan(strings.NewReader(printedStart), MaxLogBytes); err != nil || got != "" {
+		t.Fatalf("line-leading group: got %q, %v", got, err)
 	}
-	// An un-timestamped group line is step output, not a marker.
-	unanchoredGroup := ts + "##[group]Run ./mvnw verify\n" + hit + "##[group]Run ./cleanup\n" + fail
-	if got, _ := table.Scan(strings.NewReader(unanchoredGroup), MaxLogBytes); got != "registry-rate-limit" {
-		t.Fatal("an un-timestamped group line reset the section")
+	printedFailure := hit + ts + "##[error]example from test output\n"
+	if got, err := table.Scan(strings.NewReader(printedFailure), MaxLogBytes); err != nil || got != "registry-rate-limit" {
+		t.Fatalf("line-leading error: got %q, %v", got, err)
 	}
 	// A step quoting "##[error]" does not end the section early.
 	printedErr := ts + "##[group]Run ./mvnw verify\n" + ts + `test log: expected "##[error]" here` + "\n" + hit + fail
