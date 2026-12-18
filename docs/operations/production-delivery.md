@@ -108,7 +108,14 @@ stops even for an orphaned claim. Claim metadata cannot prove the volume
 is empty. An initialized PostgreSQL database ignores a new startup password.
 Restore the original Secret from backup or reset the database user's
 password inside PostgreSQL and recreate the Secret with the matching
-`password` key before rerunning the role. For a verified empty pre-provisioned
+`password` key before rerunning the role. The application reads the password
+from the Secret only when its container starts, and rerunning the role does not
+restart it (the Secret is not part of the applied manifest), so restart the
+application right after the Secret matches the database, for example
+`kubectl -n <namespace> rollout restart deployment/<module>`. Until then new
+connections fail authentication, and a later liveness restart that does connect
+recreates the schema through the `%prod` profile, so do not leave the module
+running with a mismatched password. For a verified empty pre-provisioned
 claim, provision the Secret before running the role.
 
 ### Manifests
