@@ -206,9 +206,10 @@ def wait_for_admission(run, provider, addresses, url, credential=None, seconds=C
     stream = stream or sys.stderr
     deadline = clock() + seconds
     announced = False
-    grace_deadline = None
-    if config_changed:
-        grace_deadline = clock() + RELOAD_GRACE_SECONDS
+    # The installer just added the nodes to allowedClients: a service with
+    # hot reload admits them within seconds, so a denial that outlasts the
+    # grace means an older service that must be restarted (#1140).
+    grace_deadline = clock() + RELOAD_GRACE_SECONDS if config_changed else None
     while True:
         statuses = admission(run, provider, addresses, url, credential)
         denied = sorted(n for n, s in statuses.items() if s in (401, 403))
@@ -222,10 +223,10 @@ def wait_for_admission(run, provider, addresses, url, credential=None, seconds=C
             print('ACTION REQUIRED before the rollout: the local model service at %s denies the kind node addresses '
                   '%s (HTTP %s). Add them to "allowedClients" %s and restart the service (or rerun with '
                   '--bridge-config PATH to let the installer add them); waiting up to %d s and checking every %d s...'
-                  % (_models_url(url).rsplit('/v1/', 1)[0], listed, statuses[denied[0]], where, seconds,
-                     CLIENT_POLL_SECONDS), file=stream, flush=True)
-        if config_changed and grace_deadline and clock() >= grace_deadline:
-            # If we've waited the grace period and still have denied nodes, raise immediately
+                  % (_models_url(url).rsplit('/v1/', 1)[0], listed, statuses[denied[0]], where,
+                     RELOAD_GRACE_SECONDS if config_changed else seconds, CLIENT_POLL_SECONDS),
+                  file=stream, flush=True)
+        if grace_deadline is not None and clock() >= grace_deadline:
             raise ValueError('Model upstream denies the kind nodes (' + DENIED + '): the local model service at '
                              + url + ' answered HTTP %s to %s. The local model service did not reload its '
                              'allowlist within %d s, so it predates hot reload and must be restarted now '

@@ -155,7 +155,7 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'model-bridge-client-denied\).*predates hot reload.*restart.*ai-sdlc-local-maas'):
             bridge.wait_for_admission(self.scripted(401), 'podman', self.ADDRESSES, URL,
                                       sleep=clock.sleep, clock=clock, config='/x/config.json', config_changed=True)
-        # Should have waited exactly the grace period
+        # It stops at the reload grace, not at the full window.
         self.assertEqual(clock.now, bridge.RELOAD_GRACE_SECONDS)
 
     def test_a_denied_node_with_unchanged_config_still_waits_full_time(self):
@@ -164,7 +164,7 @@ class AdmissionTests(unittest.TestCase):
             bridge.wait_for_admission(self.scripted(401), 'podman', self.ADDRESSES, URL,
                                       sleep=clock.sleep, clock=clock, config='/x/config.json', config_changed=False,
                                       seconds=20)
-        # Should have waited the full time
+        # Without a configuration change the full window still applies.
         self.assertEqual(clock.now, 20)
 
     def test_a_denied_node_with_changed_config_gets_admitted_within_grace(self):
@@ -174,8 +174,8 @@ class AdmissionTests(unittest.TestCase):
                                            config_changed=True)
         self.assertEqual(report['result'], 'admitted')
         self.assertEqual(report['statuses'], {'trial-control-plane': 200})
-        # Should have only waited the grace period + one poll
-        self.assertEqual(clock.now, bridge.RELOAD_GRACE_SECONDS + bridge.CLIENT_POLL_SECONDS)
+        # Admitted on the second check: one poll, well inside the grace period.
+        self.assertEqual(clock.now, bridge.CLIENT_POLL_SECONDS)
 
     def test_a_node_still_denied_at_the_deadline_stops_before_the_rollout(self):
         clock = Clock()
@@ -267,8 +267,8 @@ class AllowlistUpdateTests(unittest.TestCase):
     def test_reconcile_updates_then_checks_and_skips_what_does_not_apply(self):
         waited = []
 
-        def wait(run, provider, addresses, url, credential, stream=None, config=None):
-            waited.append((addresses, credential, config))
+        def wait(run, provider, addresses, url, credential, stream=None, config=None, config_changed=False):
+            waited.append((addresses, credential, config, config_changed))
             return {'result': 'admitted'}
         stream = io.StringIO()
         addresses = {'trial-control-plane': '10.89.0.126'}
@@ -277,7 +277,7 @@ class AllowlistUpdateTests(unittest.TestCase):
         self.assertEqual(report['result'], 'admitted')
         self.assertEqual(report['config']['added'], ['10.89.0.126'])
         self.assertIn('Added the kind node addresses 10.89.0.126 to allowedClients', stream.getvalue())
-        self.assertEqual(waited, [(addresses, None, self.config)])
+        self.assertEqual(waited, [(addresses, None, self.config, True)])
         # Not the local bridge: nothing at all.
         self.assertIsNone(bridge.reconcile_clients(None, 'podman', addresses, URL, wait=wait,
                                                    present=lambda address: False))
