@@ -377,12 +377,13 @@ digest (`@sha256:969c614c…`; it has `/bin/sh` and `curl`). With the block,
      the others off. Its cost is that up never removes an old address it
      did not add itself.
    - With `allowlist: exact`, the value becomes exactly this cluster's
-     entries. Every other entry, and every other cluster's record, is
-     removed. Use it when this cluster is the bridge's only client.
+     entries. This removes foreign entries and requires a single client.
+     Another recorded owner blocks the change. Use merge for shared bridges
+     or [retire destroyed clusters](openshift.md#beta-cluster-rotation) first.
 
    The comment line and the value change in one atomic replace, so they
-   never disagree. A damaged comment line counts as empty, which only ever
-   keeps entries. When the file's content changes, up writes a temporary
+   never disagree. A damaged managed comment blocks updates until repaired.
+   When the file changes, up writes a temporary
    file beside it with the same mode, owner and SELinux label (copied when
    SELinux is present), syncs it, renames it over the file and syncs the
    directory. The previous file is kept as `caddy.env.ai-sdlc-up.bak`. A
@@ -509,8 +510,8 @@ sudo ./install.sh openshift bridge-sync --config openshift-beta.json
   address that a running `up` admitted for its installer run. `down --plan`
   is read-only and does not wait; `down --forget-state` waits too. The lock
   is per cluster name, not per bridge: with `allowlist: exact`, which keeps
-  only one cluster's entries, use one cluster per bridge, or each timer run
-  removes the other cluster's nodes.
+  only one cluster's entries, use one cluster per bridge. A timer run
+  refuses to overwrite another owner's record.
 
 To correct the drift without anyone running a command, install the
 optional timer. It runs `bridge-sync` five minutes after boot and every 15
