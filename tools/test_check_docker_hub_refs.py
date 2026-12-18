@@ -225,7 +225,8 @@ class BuildKitRules(unittest.TestCase):
 
     def test_buildkit_pin_file_must_match_the_builders_image(self):
         # Dependabot updates .github/buildkit/Containerfile; the builders must follow it (#1363).
-        for pin in ('FROM moby/buildkit:v0.1.0@sha256:' + 'a' * 64 + '\n', '# FROM %s\n' % BK, None):
+        for pin in ('FROM moby/buildkit:v0.1.0@sha256:' + 'a' * 64 + '\n', '# FROM %s\n' % BK,
+                    'FROM %s AS b\n' % BK, None):
             found = findings(MIRRORED, pin=pin)
             self.assertEqual(len(found), 1, pin)
             self.assertTrue(found[0].startswith('must be FROM ' + BK), found)
