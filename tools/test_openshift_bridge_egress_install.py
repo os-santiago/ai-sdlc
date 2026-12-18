@@ -1439,17 +1439,31 @@ class ForgetBridgeTests(up_tests.Base):
         self.assertFalse(self.fake.calls)
 
     def test_refuse_before_writes(self):
-        for bad in ('{', '{"owners":[]}', '{"owners":{},"owners":{}}',
-                    json.dumps({'owners': {**self.owners, 'last': {'cluster': 'last', 'entries': ['bad']}}})):
-            text = bridge.STATE_PREFIX + bad + '\n' + ENV
+        valid = self.env.read_text()
+        marker = self.state / up.openshift_install.MARKER
+        recorded = marker.read_bytes()
+        bad_last = {**self.owners, 'last': {'cluster': 'last', 'entries': ['bad']}}
+        cases = {
+            'invalid JSON': bridge.STATE_PREFIX + '{\n' + ENV,
+            'invalid owners': bridge.STATE_PREFIX + '{"version":1,"owners":[]}\n' + ENV,
+            'duplicate owners': bridge.STATE_PREFIX + '{"version":1,"owners":{},"owners":{}}\n' + ENV,
+            'bad last entry': bridge.STATE_PREFIX + json.dumps({'version': 1, 'owners': bad_last}) + '\n' + ENV,
+            'missing version': valid.replace(',"version":1', ''),
+            'boolean version': valid.replace('"version":1', '"version":true'),
+            'float version': valid.replace('"version":1', '"version":1.0'),
+            'unsupported version': valid.replace('"version":1', '"version":2'),
+            'damaged prefix': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER_EGRESS broken'),
+        }
+        for name, text in cases.items():
             self.env.write_text(text)
             for flag in ('--plan', '--yes'):
-                with self.assertRaisesRegex(ValueError, 'unreadable'):
-                    self.main(self.args + [flag], self.fake)
-                self.assertEqual(self.events, [])
-                self.assertEqual(self.env.read_text(), text)
-                self.assertTrue(self.state.exists())
-                self.assertFalse(self.fake.calls)
+                with self.subTest(case=name, flag=flag):
+                    with self.assertRaisesRegex(ValueError, 'unreadable'):
+                        self.main(self.args + [flag], self.fake)
+                    self.assertEqual(self.events, [])
+                    self.assertEqual(self.env.read_text(), text)
+                    self.assertEqual(marker.read_bytes(), recorded)
+                    self.assertFalse(self.fake.calls)
 
     def test_unknown_uid_preserves_the_entire_file(self):
         self.record(uid='gone')

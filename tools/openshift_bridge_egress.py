@@ -102,7 +102,8 @@ LOCK_SUFFIX = '.ai-sdlc-up.lock'
 # CLUSTER_EGRESS entries up added (and each node's last measured address).
 # It sits in the same file as the allowlist, so both change in one atomic
 # replace and can never disagree.
-STATE_PREFIX = '# ai-sdlc-up managed CLUSTER_EGRESS entries (do not edit): '
+STATE_STEM = '# ai-sdlc-up managed CLUSTER_EGRESS '
+STATE_PREFIX = STATE_STEM + 'entries (do not edit): '
 UID_RANGE_ANNOTATION = 'openshift.io/sa.scc.uid-range'
 DRIFT = 'model-bridge-egress-drift'
 INCOMPLETE = 'model-bridge-egress-incomplete'
@@ -412,14 +413,17 @@ def _unique_fields(pairs):
 
 def managed_owners(text):
     """Mutation requires a complete ownership map. Never salvage a partial one."""
-    lines = [line for line in text.splitlines() if line.lstrip().startswith(STATE_PREFIX.split(' (')[0])]
+    lines = [line for line in text.splitlines() if line.lstrip().startswith(STATE_STEM)]
     if not lines:
         return {}
     try:
         if len(lines) != 1 or not lines[0].startswith(STATE_PREFIX):
             raise ValueError
         doc = json.loads(lines[0][len(STATE_PREFIX):], object_pairs_hook=_unique_fields)
-        if not isinstance(doc, dict) or doc.get('version', 1) != 1 or not isinstance(doc.get('owners'), dict):
+        if not isinstance(doc, dict) or not isinstance(doc.get('owners'), dict):
+            raise ValueError
+        version = doc.get('version')
+        if type(version) is not int or version != 1:
             raise ValueError
         for uid, owner in doc['owners'].items():
             if not uid.strip() or not isinstance(owner, dict) or not isinstance(owner.get('cluster'), str):

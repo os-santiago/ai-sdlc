@@ -532,8 +532,11 @@ It never deletes:
    Both teardown paths remove the recorded UID from the local Caddy
    allowlist, keep shared and foreign entries and configured
    `additionalCIDRs`, and restart the proxy before forgetting local state.
-   Repair an unreadable managed comment before retrying. After a failed
-   restart, rerun cleanup to finish activation. Without `modelBridge`,
+   If the managed comment is unreadable, both preview and cleanup stop
+   before changing the allowlist or forgetting the UID. Restore the complete
+   comment from a known-good copy before retrying. The prefix must be intact
+   and the JSON must contain the integer `"version": 1`.
+   After a failed restart, rerun cleanup to finish activation. Without `modelBridge`,
    `--forget-state` only removes local state. A pending CSV record alone
    from an interrupted operators-only teardown can also be forgotten.
 
