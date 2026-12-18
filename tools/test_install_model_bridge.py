@@ -152,7 +152,7 @@ class AdmissionTests(unittest.TestCase):
 
     def test_a_denied_node_with_changed_config_fails_immediately_after_grace(self):
         clock = Clock()
-        with self.assertRaisesRegex(ValueError, r'model-bridge-client-denied\).*predates hot reload.*restart.*ai-sdlc-local-maas'):
+        with self.assertRaisesRegex(ValueError, r'model-bridge-client-denied\).*predates hot reload.*ai-sdlc-local-maas.*credential'):
             bridge.wait_for_admission(self.scripted(401), 'podman', self.ADDRESSES, URL,
                                       sleep=clock.sleep, clock=clock, config='/x/config.json', config_changed=True)
         # It stops at the reload grace, not at the full window.

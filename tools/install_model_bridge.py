@@ -228,10 +228,11 @@ def wait_for_admission(run, provider, addresses, url, credential=None, seconds=C
                   file=stream, flush=True)
         if grace_deadline is not None and clock() >= grace_deadline:
             raise ValueError('Model upstream denies the kind nodes (' + DENIED + '): the local model service at '
-                             + url + ' answered HTTP %s to %s. The local model service did not reload its '
-                             'allowlist within %d s, so it predates hot reload and must be restarted now '
-                             '(for example: systemctl restart ai-sdlc-local-maas); rerun the installer. '
-                             'Nothing was rolled out (%s)' % (statuses[denied[0]], listed, RELOAD_GRACE_SECONDS, DOCS))
+                             + url + ' still answered HTTP %s to %s %d s after the installer added them to "allowedClients". '
+                             'Either the service predates hot reload and must be restarted (for example: systemctl '
+                             'restart ai-sdlc-local-maas), or it rejects the model credential (a wrong token also '
+                             'answers HTTP 401): check both, then rerun the installer. Nothing was rolled out (%s)'
+                             % (statuses[denied[0]], listed, RELOAD_GRACE_SECONDS, DOCS))
         if clock() >= deadline:
             raise ValueError('Model upstream denies the kind nodes (' + DENIED + '): the local model service at '
                              + url + ' answered HTTP %s to %s. Add these addresses to "allowedClients" in the service '
