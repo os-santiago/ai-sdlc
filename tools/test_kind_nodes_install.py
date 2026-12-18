@@ -159,7 +159,7 @@ class PidBudgetTests(unittest.TestCase):
 class ApplyTests(unittest.TestCase):
     def setUp(self):
         # HostCgroupTests exercises the host tree independently.
-        self.enterContext(patch.object(kind_nodes, '_host_pids', return_value={}))
+        self.enterContext(patch.object(kind_nodes, '_host_pids', return_value=({}, {})))
 
     WANT = {'pidsLimit': 8192, 'pidsLimitExplicit': True, 'memory': None, 'cpus': None}
 
@@ -262,33 +262,54 @@ class ApplyTests(unittest.TestCase):
 class HostCgroupTests(unittest.TestCase):
     WANT = ApplyTests.WANT
 
-    def test_unverified_proc_cannot_hide_a_lower_ancestor(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            scope = root / 'libpod-abc.scope'
-            scope.mkdir()
-            (scope / 'pids.max').write_text('2048')
-            node = FakeNode(pids=8192, live='8192', pid='4242')
-            for failure in (FileNotFoundError, PermissionError):
-                with self.subTest(failure=failure), patch.object(Path, 'read_text', side_effect=failure):
-                    with self.assertRaisesRegex(ValueError, 'Cannot verify.*c-control-plane'):
-                        kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT, root, root)
-                    self.assertEqual(node.updates(), [])
-
-    def test_unrelated_or_incomplete_runtime_path_is_refused(self):
+    def test_unavailable_or_unrelated_host_path_warns(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / '4242').mkdir()
             (root / 'libpod-def.scope').mkdir()
-            (root / 'libpod-def.scope/pids.max').write_text('8192')
+            (root / 'libpod-def.scope/pids.max').write_text('2048')
+            for pid, path in (('0', ''), ('4242', '0::/libpod-def.scope'), ('4242', '0::/libpod-abc.scope')):
+                (root / '4242/cgroup').write_text(path)
+                node = FakeNode(pids=8192, pid=pid)
+                with self.subTest(path=path), contextlib.redirect_stderr(io.StringIO()) as err:
+                    live = kind_nodes.live_pids(node.run, 'podman', 'c-control-plane', root, root)
+                    self.assertEqual(live['effective'], 8192)
+                    self.assertIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
+
+    def test_missing_runtime_file_does_not_hide_visible_external_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '4242').mkdir()
+            (root / '4242/cgroup').write_text('0::/system.slice/docker-abc.scope')
+            (root / 'system.slice').mkdir()
+            (root / 'system.slice/pids.max').write_text('2048')
             node = FakeNode(pids=8192, pid='4242')
-            for pid in ('', '0', 'invalid'):
-                with self.subTest(pid=pid), self.assertRaisesRegex(ValueError, 'Cannot verify'):
-                    kind_nodes.live_pids(FakeNode(pid=pid).run, 'podman', 'c-control-plane', root, root)
-            for path in ('', '0::/', '0::/libpod-def.scope', '0::/libpod-abc.scope/container'):
-                with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'Cannot verify'):
-                    (root / '4242/cgroup').write_text(path)
-                    kind_nodes.live_pids(node.run, 'podman', 'c-control-plane', root, root)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaisesRegex(ValueError, 'system.slice=2048'):
+                    kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT, root, root)
+                self.assertIn('Warning', err.getvalue())
+                self.assertNotIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
+
+    def test_default_reinstall_preserves_node_limit_under_external_cap(self):
+        for provider, scope in [('docker', 'docker-abc.scope'), ('podman', 'libpod-abc.scope/container')]:
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / '4242').mkdir()
+                (root / '4242/cgroup').write_text('0::/system.slice/' + scope)
+                parent = root / 'system.slice'
+                (parent / scope).mkdir(parents=True)
+                (parent / 'pids.max').write_text('8192')
+                node = FakeNode(pids=16384, pid='4242')
+                for path in {parent / scope, parent / scope.split('/')[0]}:
+                    node.cgroup_files.append(path / 'pids.max')
+                    node.cgroup_files[-1].write_text('16384')
+                want = dict(self.WANT, pidsLimitExplicit=False)
+                self.assertEqual(kind_nodes.effective_limit(node.run, provider, 'c', 'kind', {}, want,
+                                                            ['c-control-plane'], root, root), 8192)
+                report = kind_nodes.apply(node.run, provider, 'c', 'c-control-plane', want, root, root)
+                self.assertEqual(node.host['PidsLimit'], 16384)
+                self.assertEqual(report['pidsLimit'], 8192)
+                self.assertFalse(report['changed'])
 
     def test_podman_init_scope_is_below_the_node(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -375,7 +396,7 @@ class ClusterResourceTests(unittest.TestCase):
     WANT = ApplyTests.WANT
 
     def setUp(self):
-        self.enterContext(patch.object(kind_nodes, '_host_pids', return_value={}))
+        self.enterContext(patch.object(kind_nodes, '_host_pids', return_value=({}, {})))
 
     def test_create_env_selects_a_scoped_containers_conf_for_podman(self):
         # The supported configuration path of the workaround: the node
@@ -693,7 +714,8 @@ class InstallerWiringTests(unittest.TestCase):
         pass
 
     def drive(self, argv, installed_candidate=0, runtime_class=False, installed_fetch=0, node_limit=8192, existing=True,
-              calls=None, workers=0, full=None, running_candidate=0, shared=False, envs=None, fail_create=False):
+              calls=None, workers=0, full=None, running_candidate=0, shared=False, envs=None, fail_create=False,
+              isolated=False):
         import os
         import subprocess
         import offline_runtime
@@ -718,6 +740,8 @@ class InstallerWiringTests(unittest.TestCase):
             if argv_[:3] == ['kind', 'get', 'nodes']:
                 return subprocess.CompletedProcess(argv_, 0, 'c-control-plane\n' + ''.join(
                     'c-worker%s\n' % ('' if i == 0 else i + 1) for i in range(workers)))
+            if argv_[:2] == ['podman', 'inspect'] and argv_[3] == kind_nodes.PID_FORMAT['podman']:
+                return subprocess.CompletedProcess(argv_, 0, '99999999|abc')
             if argv_[:2] == ['podman', 'exec']:
                 # The node's inner pids.max (no nested host cgroups here).
                 return subprocess.CompletedProcess(argv_, 0, str(node_limit) + '\n')
@@ -751,6 +775,9 @@ class InstallerWiringTests(unittest.TestCase):
         import network_probe
         import tekton_ci_install
         extra = _contextlib.ExitStack()
+        if not isolated:
+            extra.enter_context(patch.object(kind_nodes, '_host_pids', return_value=({}, {})))
+            extra.enter_context(patch.object(kind_nodes, 'apply_cluster', side_effect=apply_cluster))
         if full is not None:
             for target, name, value in (
                     (kind_nodes, 'schedule', None), (kind_nodes, 'node_addresses', {'c-control-plane': '10.0.0.1'}),
@@ -778,8 +805,6 @@ class InstallerWiringTests(unittest.TestCase):
                  patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
                  patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), patch.object(install, 'resource_preflight', return_value=None), \
                  patch.object(install, 'read_resource', return_value=policy), \
-                 patch.object(kind_nodes, '_host_pids', return_value={}), \
-                 patch.object(kind_nodes, 'apply_cluster', side_effect=apply_cluster), \
                  patch.object(offline_runtime, 'install', side_effect=AssertionError('nodes first')), extra:
                 try:
                     install.main(argv + ['--cluster', 'c', '--provider', 'podman'])
@@ -868,6 +893,17 @@ class InstallerWiringTests(unittest.TestCase):
     def test_failed_create_removes_override(self):
         with self.assertRaisesRegex(RuntimeError, 'create failed'):
             self.drive(['local'], existing=False, envs=[], fail_create=True)
+
+    def test_isolated_pid_namespace_warns_and_continues_after_update(self):
+        for existing in (False, True):
+            full, calls = {}, []
+            with self.subTest(existing=existing), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(self.Reached):
+                    self.drive(['local', '--tekton-ci'], existing=existing, full=full, isolated=True, calls=calls)
+                self.assertIn('tekton', full)
+                self.assertTrue(any(cmd[:2] == ['podman', 'update'] for cmd in calls))
+                self.assertIn('Warning', err.getvalue())
+                self.assertIn('CONTAINERS_CONF_OVERRIDE', err.getvalue())
 
     def test_a_new_podman_cluster_is_created_with_the_requested_pids_limit(self):
         # Issue #1370: podman 4.9 keeps reporting the creation value in

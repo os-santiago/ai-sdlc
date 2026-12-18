@@ -31,7 +31,11 @@ limit is written on every run: podman nests the node in
 `libpod-<id>.scope/container`, so the value visible inside the node is only
 the inner level, and an update rewrites both. The pid budget is checked
 against the smallest limit the nodes will actually have (a kept larger limit
-counts) and reported as `pidBudget.nodePidsLimit`. The limits need a cgroup
+counts) and reported as `pidBudget.nodePidsLimit`. An external ancestor
+can restrict this budget without changing the node setting. For example,
+a default reinstall keeps a node at 16,384 under an 8,192 parent and
+budgets for 8,192. A visible cap below the requested or default limit
+fails verification. The limits need a cgroup
 v2 host; a cgroup v1 host is refused before any change.
 `podman update` cannot remove a cap (`--memory 0` and `--cpus 0` leave it in
 place), so to lift one either pass a larger value (up to the host's memory or
@@ -210,13 +214,14 @@ next `./install.sh local` reconciles the limits anyway.
 Podman 4.9 (the Ubuntu 24.04 package) is the exception: `podman update
 --pids-limit` rewrites the live cgroup but `podman inspect` keeps reporting
 the creation value (#1370). On Podman the stored field is treated as
-metadata only — reconciliation decides on the *effective live* limit, the
-smallest `pids.max` across the node's nested cgroups (podman nests the node
-in `libpod-<id>.scope/container`), resolved on the host from the
-container's init pid through `/proc/<pid>/cgroup`. Run the installer on the
-runtime host with read access to that file and the cgroup hierarchy. The
-installer stops if it cannot match the path to the container ID or read the
-node and ancestor limits. A child such as `init.scope` bounds only PID 1's
+metadata only. The installer chooses the node target from the inner
+`pids.max` and checks the runtime scope and external ancestors using the
+container's init PID from `/proc/<pid>/cgroup`. For full verification, run
+on the runtime host with read access to that file and the cgroup hierarchy.
+If the client cannot match the container ID or read the hierarchy (for
+example on Docker Desktop or WSL2), the installer warns and checks the
+inner limit and any verified visible limits. Hidden ancestors may further
+restrict capacity. A child such as `init.scope` bounds only PID 1's
 group and is excluded. Docker must also report the requested limit in
 inspect after the update. Podman can report a stale inspect value. If the
 effective limit is wrong, verification fails and the error names both the

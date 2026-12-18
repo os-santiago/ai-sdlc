@@ -28,6 +28,8 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -234,13 +236,21 @@ def _pids_value(text):
 
 def _host_pids(run, provider, node, cgroup_root, proc):
     """Match the init PID to this container before trusting local ancestors."""
-    raw = _command(run, [provider, 'inspect', '--format', PID_FORMAT[provider], node]).stdout.strip()
-    pid, _, container_id = raw.partition('|')
-    error = ('Cannot verify the host cgroup for %s. Run the installer on the runtime host '
-             'with read access to /proc and /sys/fs/cgroup.' % node)
-    if not pid.isdecimal() or int(pid) <= 0 or not re.fullmatch('[0-9a-f]+', container_id):
-        raise ValueError(error)
+    ancestors, runtime = {}, {}
+
+    def warn():
+        hint = (' For Podman, set pids_limit in a containers.conf selected by CONTAINERS_CONF_OVERRIDE '
+                'when creating the cluster.' if provider == 'podman' else '')
+        print('Warning: Cannot verify all host cgroup limits for %s. Checking the inner pids.max and '
+              'any visible limits only. Run on the runtime host with /proc and cgroup access for full '
+              'verification.' % node + hint, file=sys.stderr)
+
     try:
+        raw = _command(run, [provider, 'inspect', '--format', PID_FORMAT[provider], node]).stdout.strip()
+        pid, _, container_id = raw.partition('|')
+        if not pid.isdecimal() or int(pid) <= 0 or not re.fullmatch('[0-9a-f]+', container_id):
+            warn()
+            return ancestors, runtime
         lines = (proc / pid / 'cgroup').read_text().splitlines()
         relative = next((line[4:] for line in lines if line.startswith('0::/')), '')
         parts = relative.split('/')
@@ -249,33 +259,46 @@ def _host_pids(run, provider, node, cgroup_root, proc):
         names = {prefix + '-' + container_id + '.scope', container_id, prefix + '-' + container_id}
         boundary = next((i + 1 for i, part in enumerate(parts) if part in names), None)
         if boundary is None or any(part in ('', '.', '..') for part in parts):
-            raise ValueError(error)
+            warn()
+            return ancestors, runtime
+        scope = boundary
         # Podman may nest the node one level deeper. PID 1's own groups
         # (e.g. init.scope) below the node never constrain its siblings.
         if provider == 'podman' and parts[boundary:boundary + 1] == ['container']:
             boundary += 1
-        levels = {}
+        incomplete = False
         for depth in range(boundary + 1):
             path = cgroup_root.joinpath(*parts[:depth])
+            levels = ancestors if depth < scope else runtime
             try:
                 levels['/'.join(parts[:depth]) or '/'] = (path / 'pids.max').read_text().strip()
             except FileNotFoundError:
-                # The unified root normally has no pids.max. A missing
-                # runtime directory or limit cannot establish the bound.
+                # The unified root normally has no pids.max.
                 if depth or not path.is_dir():
-                    raise
-        return levels
-    except OSError as exc:
-        raise ValueError(error) from exc
+                    incomplete = True
+            except OSError:
+                incomplete = True
+        if incomplete:
+            warn()
+    except (OSError, subprocess.SubprocessError):
+        warn()
+    return ancestors, runtime
+
+
+def _smallest(limits):
+    return min((value for value in limits if value is not None), default=None)
 
 
 def live_pids(run, provider, node, cgroup_root=CGROUP_ROOT, proc=Path('/proc')):
-    """The smallest live pids.max across the node and its host ancestors."""
-    levels = {'container': _cgroup(run, provider, node, 'pids.max')}
-    levels.update(_host_pids(run, provider, node, cgroup_root, proc))
-    bounded = [_pids_value(value) for value in levels.values()]
-    effective = min(v for v in bounded if v is not None) if any(v is not None for v in bounded) else None
-    return {'effective': effective, 'levels': levels}
+    """Separate limits the runtime can update from external capacity caps."""
+    inner = _cgroup(run, provider, node, 'pids.max')
+    inner_limit = _pids_value(inner)
+    ancestors, runtime = _host_pids(run, provider, node, cgroup_root, proc)
+    ancestor = _smallest(map(_pids_value, ancestors.values()))
+    node_limit = _smallest([inner_limit, *map(_pids_value, runtime.values())])
+    return {'effective': _smallest([ancestor, node_limit]), 'ancestor': ancestor,
+            'node': node_limit, 'inner': inner_limit,
+            'levels': {'container': inner, **ancestors, **runtime}}
 
 
 def target_limit(current, want):
@@ -295,7 +318,11 @@ def effective_limit(run, provider, cluster, kind, env, want, names=None,
         names = _command(run, [kind, 'get', 'nodes', '--name', cluster], env=env, check=True).stdout.split()
     if not names:
         raise ValueError('The kind cluster has no nodes')
-    return min(target_limit(live_pids(run, provider, name, cgroup_root, proc)['effective'], want) for name in names)
+    limits = []
+    for name in names:
+        live = live_pids(run, provider, name, cgroup_root, proc)
+        limits.append(_smallest([target_limit(live['inner'], want), live['ancestor']]))
+    return min(limits)
 
 
 def lowers_limit(run, provider, names, want, cgroup_root=CGROUP_ROOT, proc=Path('/proc')):
@@ -345,10 +372,10 @@ def apply(run, provider, cluster, node, want, cgroup_root=CGROUP_ROOT, proc=Path
     if current['cluster'] != cluster:
         raise ValueError('Kind node container ownership mismatch: ' + node)
     before = live_pids(run, provider, node, cgroup_root, proc)
-    target = target_limit(before['effective'], want)
+    target = target_limit(before['inner'], want)
     args = []
-    changed = before['effective'] != target or (provider == 'docker' and current['pidsLimit'] != target)
-    if before['effective'] is None or before['effective'] > target:
+    changed = before['node'] != target or (provider == 'docker' and current['pidsLimit'] != target)
+    if before['inner'] is None or before['inner'] > target:
         used = int(_cgroup(run, provider, node, 'pids.current'))
         if used * HEADROOM >= target:
             raise ValueError('Node %s runs %d pids; refusing to lower its pid limit to %d without 10%% headroom'
@@ -369,7 +396,8 @@ def apply(run, provider, cluster, node, want, cgroup_root=CGROUP_ROOT, proc=Path
     observed = inspect(run, provider, node)
     after = live_pids(run, provider, node, cgroup_root, proc)
     problems = []
-    if after['effective'] != target or (provider == 'docker' and observed['pidsLimit'] != target):
+    if (after['inner'] != target or after['node'] != target or after['effective'] < want['pidsLimit']
+            or (provider == 'docker' and observed['pidsLimit'] != target)):
         problems.append('pids limit %d wanted; the live cgroups read %s while inspect metadata reports %s'
                         % (target, ', '.join('%s=%s' % level for level in after['levels'].items()),
                            observed['pidsLimit']))
