@@ -20,6 +20,7 @@ OWNER_LABEL = 'ai-sdlc.io/validation-run'
 # contract-tests matrix: sorted top-level tests dealt round-robin into shards
 # numbered 1-4, while one stage covers every other package.
 EXECUTION_SHARDS = 4
+EXECUTION_PARTS = tuple(f"execution-{i}" for i in range(1, EXECUTION_SHARDS + 1))
 TEST_PACKAGE_TIMEOUT = '40m'
 TEST_PACKAGE_BUDGET_SECONDS = 2400
 BUDGET_WARN_FRACTION = 0.8
@@ -158,7 +159,7 @@ class ValidationError(Exception):
     pass
 
 
-def test_evidence(*paths):
+def test_evidence(*paths, required=REQUIRED_TESTS):
     passed, skipped, packages, elapsed = set(), [], set(), {}
     for path in paths:
         with path.open(encoding='utf-8') as stream:
@@ -183,7 +184,7 @@ def test_evidence(*paths):
                         packages.add(package)
                 elif action == 'skip' and test:
                     skipped.append(package + '/' + test)
-    missing = sorted('/'.join(item) for item in REQUIRED_TESTS - passed)
+    missing = sorted('/'.join(item) for item in required - passed)
     return {'passedTests': len(passed), 'passedPackages': len(packages),
             'skippedTests': sorted(skipped), 'missingDatabaseProof': missing,
             'packageElapsed': dict(sorted(elapsed.items()))}
@@ -210,14 +211,16 @@ def budget_warnings(elapsed):
 
 
 class Run:
-    def __init__(self, provider, root, output, cache, timeout, lock):
+    def __init__(self, provider, root, output, cache, timeout, lock, part="all"):
+        self.part = part
+        self.required = REQUIRED_TESTS
         self.provider, self.root, self.output, self.cache = provider, root, output, cache
         self.lock = lock
         self.environment = None
         self.identity = uuid.uuid4().hex
         self.names = ['ai-sdlc-validation-' + self.identity + suffix for suffix in ('-db', '-go')]
         self.deadline = time.monotonic() + timeout
-        self.report = {'version': 1, 'run': self.identity, 'provider': provider,
+        self.report = {'version': 1, 'part': part, 'run': self.identity, 'provider': provider,
                        'images': lock, 'status': 'failed', 'stages': [], 'cleanup': []}
 
     def remaining(self, limit=60):
@@ -277,6 +280,11 @@ class Run:
             others = sorted(package for package in packages if not package.endswith('/internal/execution'))
             if len(execution) != 1 or not others:
                 raise ValidationError('Unexpected Go package layout')
+            plan = [('test', ['exec', runner, 'go', 'test', '-json', '-count=1',
+                              '-timeout=' + TEST_PACKAGE_TIMEOUT, '-p', '1'] + others)]
+            if self.part == 'base':
+                self.required = {item for item in REQUIRED_TESTS if item[0] != 'internal/execution'}
+                return plan
             discovered = self.call(['exec', runner, 'go', 'test', '-list', '.*', execution[0]],
                                    limit=300, check=False)
             log.write(discovered.stdout or '')
@@ -286,10 +294,17 @@ class Run:
                        if re.fullmatch(r'Test[A-Za-z0-9_]*', line))
         if len(tests) < EXECUTION_SHARDS:
             raise ValidationError('Too few internal/execution tests to shard')
-        plan = [('test', ['exec', runner, 'go', 'test', '-json', '-count=1',
-                          '-timeout=' + TEST_PACKAGE_TIMEOUT, '-p', '1'] + others)]
-        for shard in range(1, EXECUTION_SHARDS + 1):
+        if self.part != 'all':
+            plan = []
+        for shard, part in enumerate(EXECUTION_PARTS, 1):
+            if self.part not in ('all', part):
+                continue
             names = tests[shard - 1::EXECUTION_SHARDS]
+            if self.part != 'all':
+                # A removed or renamed test must still fail proof collection.
+                self.required = {item for item in REQUIRED_TESTS
+                                 if item[0] == 'internal/execution' and
+                                 (item[1] in names or item[1] not in tests)}
             plan.append(('test-execution-%d' % shard,
                          ['exec', runner, 'go', 'test', '-json', '-count=1',
                           '-timeout=' + TEST_PACKAGE_TIMEOUT,
@@ -462,7 +477,7 @@ class Run:
                 # Partial shard evidence is still useful on a failing stage.
                 logs = [path for path in logs if path.exists()]
                 if logs:
-                    evidence = test_evidence(*logs)
+                    evidence = test_evidence(*logs, required=self.required)
                     self.report['tests'] = evidence
                     self.budget_summary(evidence)
             if self.report['tests']['missingDatabaseProof']:
@@ -485,6 +500,7 @@ class Run:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--part', choices=('all', 'base', *EXECUTION_PARTS), default='all')
     parser.add_argument('--provider', choices=['auto', 'podman', 'docker'], default='auto')
     parser.add_argument('--timeout', type=int, default=3900, help='Overall work deadline, 60–%d seconds' % MAX_TIMEOUT_SECONDS)
     parser.add_argument('--output', type=Path, help='New private directory for logs and report')
@@ -511,7 +527,7 @@ def main(argv=None):
         parser.error('Container cache path cannot contain colons')
     previous = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
-        result = Run(provider, ROOT, output, cache.absolute(), args.timeout, lock).execute()
+        result = Run(provider, ROOT, output, cache.absolute(), args.timeout, lock, args.part).execute()
     finally:
         signal.signal(signal.SIGTERM, previous)
     print('Validation report: ' + str(output / 'report.json'))

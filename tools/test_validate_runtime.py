@@ -78,6 +78,39 @@ class ValidationDriverTests(unittest.TestCase):
         self.assertEqual(sorted(sharded), names)
         self.assertEqual(len(sharded), len(set(sharded)))
 
+    def test_parts_partition_full_plan_and_database_proof(self):
+        self.write_go_mod()
+        names = sorted(name for pkg, name in REQUIRED_TESTS if pkg == 'internal/execution')
+        def plan(part, tests):
+            output = self.path / part
+            output.mkdir()
+            run = Run('docker', self.path, output, self.path / 'cache', 60, {}, part)
+            packages = 'example/runtime/k8s/internal/execution example/runtime/k8s/internal/store'
+            results = [subprocess.CompletedProcess([], 0, data)
+                       for data in (packages, '\n'.join(tests))]
+            with patch.object(run, 'call', side_effect=results):
+                return run.test_plan('runner'), run.required
+
+        full, _ = plan('all', names)
+        parts = ['base'] + [f'execution-{i}' for i in range(1, EXECUTION_SHARDS + 1)]
+        covered = set()
+        for index, part in enumerate(parts):
+            stages, required = plan(part, names)
+            self.assertEqual(stages, [full[index]])
+            self.assertFalse(covered & required)
+            covered.update(required)
+            for package, name in required:
+                self.assertEqual(package == 'internal/execution', index != 0)
+                if index:
+                    self.assertRegex(name, stages[0][1][-2])
+        self.assertEqual(covered, REQUIRED_TESTS)
+
+    def test_invalid_part(self):
+        for shard in (0, EXECUTION_SHARDS + 1):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                main(['--part', f'execution-{shard}'])
+            self.assertEqual(error.exception.code, 2)
+
     def test_test_plan_ignores_download_diagnostic_noise(self):
         # call() merges stderr into stdout; only tokens that are import paths
         # under the module may reach go test arguments.
