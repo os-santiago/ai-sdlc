@@ -483,6 +483,7 @@ def gateway_configuration(deployments):
             configured[name] = {'adapter': env.get('AI_SDLC_MODEL_ADAPTER'), 'url': env.get('AI_SDLC_MODEL_UPSTREAM_URL'),
                                 'model': env.get('AI_SDLC_MODEL_UPSTREAM_MODEL'),
                                 'seconds': env.get('AI_SDLC_MODEL_UPSTREAM_SECONDS'),
+                                'directAnswers': env.get('AI_SDLC_MODEL_UPSTREAM_DIRECT_ANSWERS') == 'true',
                                 'credential': CREDENTIAL_FILE_ENV in env}
     return configured
 
@@ -522,7 +523,8 @@ def host_probe(configured, credential_file, probe, read_credential, record=None)
     [upstream] = upstreams.values()
     seconds = upstream.get('seconds')
     target = {'url': upstream['url'], 'model': upstream['model'],
-              'seconds': int(seconds) if isinstance(seconds, str) and seconds.isdigit() else None}
+              'seconds': int(seconds) if isinstance(seconds, str) and seconds.isdigit() else None,
+              'directAnswers': bool(upstream.get('directAnswers'))}
     if not install_model_probe.safe_target(target['url']):
         return {'status': 'skipped', 'reason': TARGET_UNSAFE}
     credential = None

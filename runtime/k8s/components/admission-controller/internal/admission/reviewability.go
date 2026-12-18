@@ -105,8 +105,16 @@ func ReviewabilityFindings(issue Issue) []Finding {
 	if selected.Tolerated && operational(selected.Text) && !hasKind(findings, OperationalCriterion) {
 		findings = append(findings, Finding{Kind: OperationalCriterion, Reason: "The acceptance section contains operational or authority notes, not properties a reviewer can verify; remove them, or head the list \"## Acceptance criteria\" if they describe product behavior."})
 	}
+	// A sub-heading inside the criteria section is part of it (#1347): it is
+	// never judged as its own operational section.
+	lines := strings.Split(issue.Body, "\n")
+	var fenced []bool
+	if selected.Tolerated {
+		fenced = normalizedevent.FencedLines(issue.Body)
+	}
+	end := acceptanceEnd(lines, selected, fenced)
 	for _, section := range sections(issue.Body) {
-		if section.line != selected.Line && operational(section.text) {
+		if section.line != selected.Line && !(section.line > selected.Line && section.line < end) && operational(section.text) {
 			findings = append(findings, Finding{Kind: OperationalSection, Section: section.title, Reason: fmt.Sprintf(
 				"Section %q contains operational or authority notes that reviewers would treat as requirements; remove it from the issue.", section.title)})
 		}
@@ -157,12 +165,7 @@ func ProposeRevision(issue Issue) (string, []Finding) {
 	// second section with the criteria section's title is never confused
 	// with it.
 	selected := normalizedevent.FindAcceptance(issue.Body)
-	skip := map[int]bool{}
-	for _, section := range sections(issue.Body) {
-		if section.line != selected.Line && operational(section.text) {
-			skip[section.line] = true
-		}
-	}
+	lines := strings.Split(issue.Body, "\n")
 	// Criteria from a tolerated heading were found ignoring fenced code, so a
 	// heading inside a fence (for example a shell comment) neither ends that
 	// section nor starts another here.
@@ -170,11 +173,21 @@ func ProposeRevision(issue Issue) (string, []Finding) {
 	if selected.Tolerated {
 		fenced = normalizedevent.FencedLines(issue.Body)
 	}
+	// A sub-heading inside the criteria section is part of it (#1347): it
+	// neither ends the acceptance processing below nor can be skipped.
+	end := acceptanceEnd(lines, selected, fenced)
+	inside := func(index int) bool { return index > selected.Line && index < end }
+	skip := map[int]bool{}
+	for _, section := range sections(issue.Body) {
+		if section.line != selected.Line && !inside(section.line) && operational(section.text) {
+			skip[section.line] = true
+		}
+	}
 	var out []string
 	skipping := false
 	inAcceptance := false
-	for index, line := range strings.Split(issue.Body, "\n") {
-		if m := heading.FindStringSubmatch(line); m != nil && strings.HasPrefix(strings.TrimSpace(line), "#") && (fenced == nil || !fenced[index]) {
+	for index, line := range lines {
+		if m := heading.FindStringSubmatch(line); m != nil && strings.HasPrefix(strings.TrimSpace(line), "#") && (fenced == nil || !fenced[index]) && !inside(index) {
 			inAcceptance = index == selected.Line
 			skipping = skip[index]
 		}
@@ -222,6 +235,30 @@ func withoutBaselineClause(criterion string) (string, bool) {
 	return "", false
 }
 
+// acceptanceEnd returns the line where the selected acceptance section ends:
+// the first later heading of the same or a higher level, with the space
+// after the '#' run normalizedevent's terminator requires; deeper headings
+// stay inside (#1347). fenced is FencedLines(body) for a tolerated section,
+// which ignores headings in code blocks, and nil for the documented heading,
+// which is not fence-aware. -1 without a selected section.
+func acceptanceEnd(lines []string, selected normalizedevent.AcceptanceSection, fenced []bool) int {
+	if selected.Line < 0 {
+		return -1
+	}
+	level := headingDepth(lines[selected.Line])
+	for i := selected.Line + 1; i < len(lines); i++ {
+		if fenced != nil && fenced[i] {
+			continue
+		}
+		line := strings.TrimRight(lines[i], "\r")
+		if depth := headingDepth(line); depth >= 1 && depth <= level && depth < len(line) &&
+			(line[depth] == ' ' || line[depth] == '\t') {
+			return i
+		}
+	}
+	return len(lines)
+}
+
 type section struct {
 	title, text string
 	line        int // 0-based line of the heading
@@ -241,7 +278,7 @@ func sections(body string) []section {
 }
 
 // Mirrors normalizedevent's acceptance bullet grammar exactly.
-var criterionBullet = regexp.MustCompile(`^(\s*(?:[-*]|\d+[.)])\s*(?:\[[ xX]\]\s*)?)(.+?)\s*$`)
+var criterionBullet = regexp.MustCompile(`^(\s*(?:[-*+]|\d+[.)])\s*(?:\[[ xX]\]\s*)?)(.+?)\s*$`)
 
 func criterionLine(line string) (criterion, prefix string, ok bool) {
 	m := criterionBullet.FindStringSubmatch(line)

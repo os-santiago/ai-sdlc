@@ -181,6 +181,91 @@ class AnswerTests(Fixture):
         self.assertNotIn('Installation failed', text)
         self.assertFalse(quickstart.default_workdir(quickstart.DEFAULT_CLUSTER).exists())
 
+    def test_maintenance_needs_no_repository_answer(self):
+        # #1369: maintenance evaluates the host without GitHub access; the
+        # LocalInstallation schema still requires an OWNER/REPO string, filled
+        # with the explicit internal placeholder.
+        args = quickstart.parser().parse_args(['--yes', '--cluster', 'qs-eval', '--profile', 'maintenance'])
+        answers = quickstart.collect(args, False)
+        self.assertEqual(answers['repository'], quickstart.NO_REPOSITORY)
+        raw = self.base()
+        del raw['repository']
+        quickstart.validate(raw)
+        self.assertEqual(quickstart.missing_inputs({'cluster': 'qs-eval', 'profile': 'maintenance'}), [])
+        # Delivery and shadow still require a target before any GitHub access.
+        for profile in ('delivery', 'shadow'):
+            missing = {c['id']: c for c in quickstart.missing_inputs({'cluster': 'qs-eval', 'profile': profile})}
+            self.assertEqual(missing['repository']['reason'], 'repository-missing')
+        # An explicit repository for maintenance is still honoured.
+        args = quickstart.parser().parse_args(['--yes', '--cluster', 'qs-eval', '--profile', 'maintenance',
+                                               '--repository', 'example/service'])
+        self.assertEqual(quickstart.collect(args, False)['repository'], 'example/service')
+
+    def test_maintenance_refuses_a_github_auth_connection(self):
+        # #1369: githubAuth gh-cli would hand the repository — the placeholder
+        # when none was given — to the GitHub client; maintenance has none.
+        for answers in (self.base(githubAuth='gh-cli'), self.base(githubAuth='gh-cli', repository=None)):
+            answers = {key: value for key, value in answers.items() if value is not None}
+            with self.subTest(answers=answers), self.assertRaisesRegex(ValueError, 'githubAuth must be none'):
+                quickstart.validate(answers)
+        args = quickstart.parser().parse_args(['--yes', '--cluster', 'qs-eval', '--profile', 'maintenance',
+                                               '--github-auth', 'gh-cli'])
+        with self.assertRaisesRegex(ValueError, 'githubAuth must be none'):
+            quickstart.collect(args, False)
+        # The refusal happens during collect, before any prerequisite check.
+        with patch.object(quickstart, 'prerequisites', side_effect=AssertionError('prerequisites ran')), \
+                self.assertRaisesRegex(ValueError, 'githubAuth must be none'):
+            quickstart.main(['--check', '--yes', '--cluster', 'qs-eval', '--profile', 'maintenance',
+                             '--github-auth', 'gh-cli'], interactive=False)
+        # Omitted or explicit none stays valid; shadow keeps its gh-cli option.
+        quickstart.validate(self.base())
+        quickstart.validate(self.base(githubAuth='none'))
+        quickstart.validate(self.base(profile='shadow', githubAuth='gh-cli'))
+        quickstart.validate(self.base(profile='shadow'))
+
+    def test_the_maintenance_placeholder_is_refused_for_other_profiles(self):
+        # A persisted maintenance config edited to delivery or shadow must not
+        # turn the internal placeholder into a live GitHub target.
+        for profile in ('delivery', 'shadow'):
+            answers = self.base(profile=profile, repository=quickstart.NO_REPOSITORY)
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, 'maintenance placeholder'):
+                quickstart.validate(answers, allow_missing=True)
+        config = self.root / 'quickstart.json'
+        config.write_text(json.dumps(self.base(profile='delivery', repository=quickstart.NO_REPOSITORY)))
+        args = quickstart.parser().parse_args(['--config', str(config), '--yes'])
+        with self.assertRaisesRegex(ValueError, 'maintenance placeholder'):
+            quickstart.collect(args, False)
+        # Maintenance keeps the placeholder; a missing profile is still a
+        # missing input rather than a placeholder refusal.
+        quickstart.validate(self.base(repository=quickstart.NO_REPOSITORY))
+        missing = quickstart.missing_inputs({'cluster': 'qs-eval', 'repository': quickstart.NO_REPOSITORY})
+        self.assertEqual([c['id'] for c in missing], ['profile'])
+
+    def test_the_repository_question_is_skipped_for_maintenance(self):
+        replies = iter(['qs-eval', 'maintenance'])
+        questions = []
+
+        def prompt(question):
+            questions.append(question)
+            return next(replies)
+        answers = quickstart.collect(quickstart.parser().parse_args([]), True, prompt)
+        self.assertEqual(answers['repository'], quickstart.NO_REPOSITORY)
+        self.assertEqual(len(questions), 2)
+        self.assertFalse(any(question.startswith('GitHub repository') for question in questions), questions)
+
+    def test_check_reports_repository_missing_for_shadow_and_delivery_but_not_maintenance(self):
+        # #1369: same --check preflight, per profile.
+        for profile, expected in (('maintenance', 0), ('shadow', 1), ('delivery', 1)):
+            output = io.StringIO()
+            with patch.object(quickstart, 'prerequisites',
+                              side_effect=lambda answers, manifest=None, workdir=None: quickstart.input_checks(answers, workdir)), \
+                    patch.object(install, 'main', side_effect=AssertionError('installer ran')), \
+                    contextlib.redirect_stderr(output):
+                status = quickstart.main(['--check', '--yes', '--cluster', 'qs-eval', '--profile', profile],
+                                         interactive=False)
+            self.assertEqual(status, expected, (profile, output.getvalue()))
+            self.assertEqual('(repository-missing)' in output.getvalue(), expected == 1, profile)
+
 
 HEAD = 'a' * 40
 
@@ -615,6 +700,31 @@ class QuickstartFlowTests(Fixture):
                 self.assertRaisesRegex(ValueError, 'receipt'):
             quickstart.main(self.delivery_args(), interactive=False)
         self.assertEqual(json.loads((self.workdir() / 'project-manifest.json').read_text())['merge']['rulesetID'], 1)
+
+    def test_maintenance_plan_only_needs_no_repository(self):
+        # #1369: a first-time maintenance run passes without --repository;
+        # install.json carries the explicit placeholder the schema requires.
+        status, output = self.quickstart(['--yes', '--plan-only', '--cluster', 'qs-eval',
+                                          '--profile', 'maintenance', '--provider', 'podman'])
+        self.assertEqual(status, 0, output)
+        self.assertEqual([argv[0] for argv in self.calls], ['plan'])
+        self.assertNotIn('--github-auth', self.calls[0])
+        values, _ = install_config.load(self.workdir() / 'install.json')
+        self.assertEqual((values['profile'], values['repository']), ('maintenance', quickstart.NO_REPOSITORY))
+        recorded = json.loads((self.workdir() / 'quickstart.json').read_text())
+        self.assertEqual(recorded['repository'], quickstart.NO_REPOSITORY)
+
+    def test_an_interactive_maintenance_run_needs_no_repository(self):
+        replies = iter(['qs-eval', 'maintenance'])
+        output = io.StringIO()
+        with patch.object(quickstart, 'prerequisites', return_value=ok_checks()), \
+                patch.object(install, 'main', side_effect=self.installer), \
+                patch.object(quickstart, 'seam', return_value=None), \
+                contextlib.redirect_stderr(output):
+            status = quickstart.main(['--plan-only'], prompt=lambda question: next(replies), interactive=True)
+        self.assertEqual(status, 0, output.getvalue())
+        values, _ = install_config.load(self.workdir() / 'install.json')
+        self.assertEqual(values['repository'], quickstart.NO_REPOSITORY)
 
     def test_plan_only_writes_reviewed_files_and_installs_nothing(self):
         status, output = self.quickstart(self.delivery_args('--plan-only'))

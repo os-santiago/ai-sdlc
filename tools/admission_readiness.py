@@ -16,8 +16,9 @@ pattern runs, so both agree.
 criteria are strings, or (indent, text) pairs for nested bullets, or the
 (indent, text, kind) entries section_items returns (readiness.go
 criteriaInContext): a child is read with its ancestors' text as context; a
-line that is not a bullet ("For heroes:") and a bold-only bullet ("**As an
-admin**") are labels at indent -1 that give context and are never judged;
+line that is not a bullet ("For heroes:"), a bold-only bullet ("**As an
+admin**") and a deeper sub-heading inside the section ("### Villains" gives
+"Villains") are labels at indent -1 that give context and are never judged;
 a parent that ends with ":" and has children only introduces them;
 hard-wrapped lines join what they continue; fenced blocks are skipped. The
 vague rule reads each criterion with its own wrapped lines; two criteria
@@ -48,8 +49,11 @@ def go_constant(name, path=READINESS):
 
 VAGUE = go_regex('vagueCriterion')
 EMPHASIS = go_regex('emphasisLine')
-BULLET = go_regex('criterionBullet', REVIEWABILITY)
 NORMALIZED = READINESS.parents[4] / 'internal/normalizedevent/normalizedevent.go'
+# The bullet grammar the extraction itself uses (normalizedevent.bulletLine):
+# '-', '*' and '+' markers and numbered items (#1347).
+BULLET = go_regex('bulletLine', NORMALIZED)
+HEADING = go_regex('heading', REVIEWABILITY)
 _fence = re.search(r'var fenceOpen = regexp\.MustCompile\("([^"\\]*)"\)', NORMALIZED.read_text())
 if not _fence:
     raise RuntimeError('fenceOpen not found in %s' % NORMALIZED)
@@ -157,13 +161,23 @@ def section_items(section):
     heading; kind is 'criterion', 'emphasis' (a bold-only bullet: a criterion
     to admission, but a label here) or 'label' (not a bullet). A hard-wrapped
     line joins the entry above it: one more line of a label, or an indented
-    line right after a bullet. A fenced block is skipped."""
+    line right after a bullet. A fenced block is skipped. A sub-heading
+    inside the section ('### Villains', #1347) is a label with its title:
+    it ends a hard-wrapped entry and gives its group context."""
     items, last = [], None
     lines = section.split('\n')
     for line, fenced in zip(lines, fenced_lines(section)):
         line = line.rstrip('\r')
         match = BULLET.match(line)
+        heading = HEADING.match(line)
+        depth = len(line) - len(line.lstrip('#'))
+        spaced = depth < len(line) and line[depth] in ' \t'
         if fenced or not line.strip():
+            last = None
+        elif heading and spaced and depth <= 6:
+            items.append((-1, heading.group(1), 'label'))
+            last = len(items) - 1
+        elif heading:
             last = None
         elif not match and last is not None and (items[last][2] != 'criterion' or indentation(line) > items[last][0]):
             indent, text, kind = items[last]
@@ -172,7 +186,7 @@ def section_items(section):
             items.append((-1, line.strip().strip('*_ \t'), 'emphasis'))
             last = len(items) - 1
         elif match:
-            items.append((indentation(line), match.group(2), 'criterion'))
+            items.append((indentation(line), match.group(1), 'criterion'))
             last = len(items) - 1
         else:
             items.append((-1, line.strip(), 'label'))

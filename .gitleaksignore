@@ -56,3 +56,6 @@ fc08a21d6f92ee39bdbca13cd5e0c50150ae50d2:tools/test_openshift_operator_credentia
 # Synthetic base64 marker for an existing cookie Secret's data in the console
 # route prerequisites test (PR #1352); current sources build it at run time.
 fb0185a7dc66272136521e7a5368791c59d435ef:tools/test_openshift_console_route_prerequisites_install.py:generic-api-key:28
+# Comment naming an opt-in environment variable (AI_SDLC_..._FLOOR=1) in the
+# apifloor regeneration check (PR #1428); renamed so no detector matches.
+7e54da1a2261fc8fcc9324ec56658fdd972afb04:runtime/k8s/internal/apifloor/generate_test.go:generic-api-key:38

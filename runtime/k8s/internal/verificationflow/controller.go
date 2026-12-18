@@ -66,8 +66,9 @@ type DecisionError struct {
 	// repetition, for the stop log.
 	Run        string
 	Repetition int
-	// Diagnostics are the failed runs' operator-only output excerpts, already
-	// sanitized again here. They are only logged (OperatorDiagnostics): never
+	// Diagnostics are the failed runs' operator-only detail: output
+	// excerpts, already sanitized again here, and the cross run's failed
+	// test digests. They are only logged (OperatorDiagnostics): never
 	// stored, bound into a proof or passed to a model or reviewer.
 	Diagnostics []RunDiagnostic
 	// Review is the independent reviewer's confirmation outcome

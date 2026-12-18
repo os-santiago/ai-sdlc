@@ -257,10 +257,12 @@ anonymously. Use one of these options:
   with your registry's host.
 
 To find the pulls, search the required workflow's last log for `Pulling docker
-image`, `Pulling from` or `docker.io/`. The review notes do not check this
-yet; follow-up issue
-[#1376](https://github.com/os-santiago/ai-sdlc/issues/1376) tracks an
-onboarding warning for it.
+image`, `Pulling from` or `docker.io/`. `init-manifest`'s review notes warn
+when a verified module's tests pull container images (Testcontainers, or a
+framework's container services such as Quarkus Dev Services) and the required
+check's workflow names no image-name override and runs no registry login
+step. The warning is advice only: onboarding still proposes the manifest,
+and the merge controller's infrastructure retry still applies.
 
 ## 4. Check it locally before installing
 

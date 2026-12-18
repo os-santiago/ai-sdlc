@@ -17,3 +17,7 @@ jobs:
         run: |
           python3 tools/check_docker_hub_refs.py
           python3 -m unittest discover -s tools -p test_check_docker_hub_refs.py -v
+      - name: Check that every apt use in image builds and CI runs with retries (issue #1392)
+        run: |
+          python3 tools/check_apt_retries.py
+          python3 -m unittest discover -s tools -p test_check_apt_retries.py -v

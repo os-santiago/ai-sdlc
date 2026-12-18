@@ -194,12 +194,17 @@ def retried(attempt, attempts=ATTEMPTS, backoff=BACKOFF_SECONDS, sleep=time.slee
 def adopted_uid(call, args, name):
     """The uid of a probe resource whose create failed but may have committed.
 
-    Looked up by name and adopted only when it carries the conformance label,
-    so a retry never leaks it and a foreign namesake is never deleted. None
-    when absent or unreachable: the original create failure stands."""
+    Looked up by name --ignore-not-found and adopted only when it carries the
+    conformance label, so a retry never leaks it and a foreign namesake is
+    never deleted. None confirms the resource is absent or not ours; a lookup
+    that cannot answer raises instead, so an unconfirmed create stops
+    verification rather than retrying over a possibly committed resource."""
     try:
         found = json.loads(call(args))
-    except (ProbeLaunchError, ValueError):
+    except ProbeLaunchError as error:
+        raise ValueError('Offline runtime probe create could not be confirmed; temporary resources may remain '
+                         '(class: ' + error.label() + ')') from error
+    except ValueError:
         return None
     metadata = found.get('metadata') if isinstance(found, dict) else None
     if not isinstance(metadata, dict) or metadata.get('name') != name:
@@ -269,7 +274,7 @@ def verify_once(kubectl, image, runtime_class):
         except ProbeLaunchError:
             # A timed-out create may still have committed server-side: adopt
             # the namespace by name and label so the retry cannot leak it.
-            uid = adopted_uid(call, ['get', 'namespace', namespace, '-o', 'json'], namespace)
+            uid = adopted_uid(call, ['get', 'namespace', namespace, '--ignore-not-found', '-o', 'json'], namespace)
             raise
         # Deliberately no NetworkPolicy: native connectivity is the positive
         # control, while the offline runtime must enforce its own boundary.
@@ -298,7 +303,8 @@ def verify_once(kubectl, image, runtime_class):
         except ProbeLaunchError:
             # Same adoption as the namespace: a cluster-scoped RuntimeClass
             # committed before its timeout must not survive the retry.
-            missing_uid = adopted_uid(call, ['get', 'runtimeclass', missing_class, '-o', 'json'], missing_class)
+            missing_uid = adopted_uid(call, ['get', 'runtimeclass', missing_class, '--ignore-not-found', '-o', 'json'],
+                                      missing_class)
             raise
         call(['create', '-f', '-'], pod(namespace, 'missing-handler', image, missing_class))
         deadline = time.monotonic() + 30
@@ -358,7 +364,7 @@ def verify_nodes_once(kubectl, image, runtime_class, nodes):
                            'pod-security.kubernetes.io/enforce': 'restricted'}}}))
             uid = created['metadata']['uid']
         except ProbeLaunchError:
-            uid = adopted_uid(call, ['get', 'namespace', namespace, '-o', 'json'], namespace)
+            uid = adopted_uid(call, ['get', 'namespace', namespace, '--ignore-not-found', '-o', 'json'], namespace)
             raise
         names = {}
         for index, node in enumerate(nodes):

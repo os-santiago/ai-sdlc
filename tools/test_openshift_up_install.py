@@ -14,6 +14,7 @@ from unittest.mock import patch
 import install
 import openshift_install
 import openshift_up as up
+import tekton_ci_install
 
 EXAMPLE = install.ROOT / 'examples/openshift-beta.json'
 UID = 'kube-system-uid-1'
@@ -5534,8 +5535,8 @@ class TransientReadRetryTests(unittest.TestCase):
     def cluster(self, results, clock=lambda: 0):
         calls, sleeps = [], []
 
-        def run(command, **_):
-            calls.append(command)
+        def run(command, **options):
+            calls.append((command, options))
             code, out, err = results.pop(0) if len(results) > 1 else results[0]
             return SimpleNamespace(returncode=code, stdout=out, stderr=err)
         config = {'kubeconfig': '/k', 'context': 'c'}
@@ -5628,15 +5629,74 @@ class TransientReadRetryTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(up.helm_release(cluster), 'deployed')
         self.assertEqual(len(calls), 2)
+        self.assertEqual([options.get('timeout') for _, options in calls], [up.HELM_LIST_SECONDS] * 2)
 
     def test_whoami_reads_through_the_retry(self):
         review = {'status': {'userInfo': {'username': 'admin', 'groups': ['system:authenticated']}}}
         cluster, calls, _ = self.cluster([(1, '', 'dial tcp: connect: connection refused\n'), (0, json.dumps(review), '')])
-        import tekton_ci_install
         with redirect_stderr(io.StringIO()):
             self.assertEqual(tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl),
                              ('admin', ['system:authenticated']))
         self.assertEqual(len(calls), 2)
+        self.assertEqual([options.get('timeout') for _, options in calls],
+                         [tekton_ci_install.IDENTITY_PROCESS_SECONDS] * 2)
+
+    def test_whoami_timeout_is_still_the_identity_value_error(self):
+        cluster, calls, _ = self.cluster([(0, '', '')])
+
+        def timed_out(command, **options):
+            raise subprocess.TimeoutExpired(command, options.get('timeout'))
+        cluster.run = timed_out
+        with self.assertRaisesRegex(ValueError, 'Cannot read the installing identity'):
+            tekton_ci_install.whoami(cluster.read_runner, cluster.kubectl)
+        self.assertEqual(len(calls), 0, 'the runner never returned a result')
+
+    def test_read_runner_refuses_check_true(self):
+        cluster, calls, _ = self.cluster([(0, '', '')])
+        with self.assertRaisesRegex(ValueError, 'check'):
+            cluster.read_runner(cluster.kubectl + ['get', 'nodes'], check=True)
+        self.assertEqual(calls, [])
+        # check=False is exactly how read runs the command: accepted.
+        cluster.read_runner(cluster.kubectl + ['get', 'nodes'], check=False)
+        self.assertEqual(len(calls), 1)
+
+    def test_a_bound_copy_reads_within_the_enclosing_waits_deadline(self):
+        now = [0]
+        cluster, calls, sleeps = self.cluster([(1, '', 'lookup api: server misbehaving\n')], clock=lambda: now[0])
+        cluster.sleep = lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s))
+        bound = cluster.bound({'kubeconfig': '/installer', 'context': 'installer'})
+        self.assertIs(bound.deadlines, cluster.deadlines)
+
+        def check():
+            try:
+                bound.get('runtimeclasses', 'kata')
+            except ValueError as error:
+                return False, str(error)
+            return True, 'ok'
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'Timed out after 30 s'):
+            cluster.wait('kata', 30, check)
+        self.assertLessEqual(now[0], 30 + up.POLL_SECONDS,
+                             'a bound copy\'s reads never retry past the wait deadline')
+        self.assertEqual(cluster.deadlines, [], 'the deadline is released')
+
+    def test_nested_waits_release_their_deadlines(self):
+        cluster, _, _ = self.cluster([(0, '', '')])
+
+        def outer():
+            self.assertEqual(cluster.wait('inner', 30, lambda: (True, 'inner done')), 'inner done')
+            self.assertEqual(len(cluster.deadlines), 1, 'the inner wait released its deadline')
+            return True, 'outer done'
+        self.assertEqual(cluster.wait('outer', 30, outer), 'outer done')
+        self.assertEqual(cluster.deadlines, [])
+
+    def test_a_check_that_raises_releases_the_deadline(self):
+        cluster, _, _ = self.cluster([(0, '', '')])
+
+        def check():
+            raise RuntimeError('the probe failed')
+        with self.assertRaisesRegex(RuntimeError, 'the probe failed'):
+            cluster.wait('a probe', 30, check)
+        self.assertEqual(cluster.deadlines, [], 'the deadline is released')
 
 
 if __name__ == '__main__':

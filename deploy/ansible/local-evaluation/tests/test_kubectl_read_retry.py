@@ -17,6 +17,35 @@ if [ "$n" -le "${FAILS:-0}" ]; then [ -n "${PARTIAL:-}" ] && echo "partial-$n"; 
 echo "args=$* stdin=$in"; exit ${RC:-0}
 '''
 
+# kubectl v0.35.0's printed errors (#1405); tools/test_install_read_retry.py
+# cites the source of each part. Several errors print one message per line
+# (k8s.io/kubectl/pkg/cmd/util/helpers.go, MultipleErrors). StandardErrorMessage
+# (helpers.go) rewrites an unwrapped refused *url.Error as REFUSED and another
+# one as "Unable to connect to the server: <cause>"; create and client-side
+# apply wrap it (AddSourceToErr, helpers.go; the multi-line "retrieving current
+# configuration of:" message, k8s.io/kubectl/pkg/cmd/apply/apply.go).
+REFUSED = 'The connection to the server api.example:6443 was refused - did you specify the right host or port?'
+RESET = 'read tcp 10.0.0.2:40000->10.0.0.1:6443: read: connection reset by peer'
+DIAL_REFUSED = 'dial tcp 10.0.0.1:6443: connect: connection refused'
+CONFIGMAPS = 'https://api.example:6443/api/v1/namespaces/ns/configmaps'
+
+
+def current_configuration(name):
+    return ('error when retrieving current configuration of:\n'
+            'Resource: "/v1, Resource=configmaps", GroupVersionKind: "/v1, Kind=ConfigMap"\n'
+            'Name: "' + name + '", Namespace: "ns"\n'
+            'from server for: "STDIN": Get "' + CONFIGMAPS + '/' + name + '": ' + DIAL_REFUSED)
+
+
+# One client-side apply object whose lookup was refused at dial: as the only
+# error, which is not a *url.Error, checkErr prefixes "error: "
+# (k8s.io/kubectl/pkg/cmd/util/helpers.go:210-217, v0.35.0). Real kubectl
+# 1.35.8 output for a cluster-scoped object, with the address replaced.
+APPLY_ONE_UNSENT = ('error: error when retrieving current configuration of:\n'
+                    'Resource: "/v1, Resource=namespaces", GroupVersionKind: "/v1, Kind=Namespace"\n'
+                    'Name: "a", Namespace: ""\n'
+                    'from server for: "ns.yaml": Get "https://api.example:6443/api/v1/namespaces/a": ' + DIAL_REFUSED)
+
 
 class KubectlReadRetryTests(unittest.TestCase):
     def setUp(self):
@@ -128,6 +157,49 @@ class KubectlReadRetryTests(unittest.TestCase):
         result, calls = self.run_wrapper(['apply', '-f', '-'], 'm', FAILS='9', ERR=refused, PARTIAL='1',
                                          KUBECTL_READ_RETRY_BACKOFFS='0 0')
         self.assertEqual((result.returncode, calls), (2, 1))
+
+    def test_a_multi_document_change_retries_only_when_every_error_is_unsent(self):
+        # Object 1 stored with its response lost, object 2 refused at dial:
+        # one unsent error does not prove the change sent nothing (#1405).
+        create = 'error when creating "STDIN": Post "' + CONFIGMAPS + '?fieldManager=kubectl-create&fieldValidation=Strict": '
+        for args, err in ((['apply', '--server-side', '-f', '-'], 'Unable to connect to the server: ' + RESET + '\n' + REFUSED),
+                          (['create', '-f', '-'], create + RESET + '\n' + create + DIAL_REFUSED),
+                          (['apply', '-f', '-'], create + RESET + '\n' + current_configuration('b')),
+                          (['apply', '-f', '-'], 'Warning: resource is deprecated\n' + REFUSED),
+                          # Frame-like text inside another line is not a frame line.
+                          (['apply', '-f', '-'], 'Warning: annotation note: Name: "a", Namespace: "b"\n' + REFUSED),
+                          (['apply', '-f', '-'], 'Warning: quoted error when retrieving current configuration of:\n' + REFUSED),
+                          (['apply', '-f', '-'], 'Warning: Resource: "/v1, Resource=configmaps", GroupVersionKind: '
+                                                 '"/v1, Kind=ConfigMap"\n' + REFUSED)):
+            with self.subTest(err=err):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(args, 'm', FAILS='9', ERR=err)
+                self.assertEqual((result.returncode, calls), (2, 1))
+                self.assertNotIn('retrying', result.stderr)
+                self.assertIn(err, result.stderr)
+        # Every object refused at dial: nothing was sent, so it is sent again.
+        for args, err in ((['apply', '--server-side', '-f', '-'], REFUSED + '\n' + REFUSED),
+                          (['apply', '-f', '-'], current_configuration('a') + '\n' + current_configuration('b')),
+                          (['apply', '-f', '-'], APPLY_ONE_UNSENT),
+                          (['create', '-f', '-'], create + DIAL_REFUSED + '\n\n' + create + DIAL_REFUSED)):
+            with self.subTest(err=err):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(args, 'm', FAILS='1', ERR=err)
+                self.assertEqual((result.returncode, calls), (0, 2))
+                self.assertIn('stdin=m', result.stdout)
+                self.assertIn('retrying the unsent request', result.stderr)
+
+    def test_the_refused_pattern_stays_inside_kubectl_message(self):
+        # checkErr prints an Invalid status as 'The KIND "NAME" is invalid:
+        # FIELD: MESSAGE' without "Error from server" (helpers.go); a value
+        # that only resembles the refused message is not an unsent change.
+        invalid = ('The ConfigMap "notes" is invalid: data.text: Invalid value: "the connection to the server '
+                   'and the backup was refused - did you specify a port": must be short')
+        for args in (['create', '-f', '-'], ['get', 'cm', 'notes']):
+            with self.subTest(args):
+                (self.tmp / 'count').unlink(missing_ok=True)
+                result, calls = self.run_wrapper(args, 'm', FAILS='9', ERR=invalid)
+                self.assertEqual((result.returncode, calls), (2, 1))
 
     def test_a_signal_to_the_wrapper_stops_kubectl(self):
         slow = self.tmp / 'slow-kubectl'

@@ -4,6 +4,13 @@ networking:
   apiServerAddress: "127.0.0.1"
 nodes:
   - role: control-plane
+    # Kubernetes 1.35, paired with the verified kubectl 1.35.8
+    # (tools/install-tools.lock.json). This is deliberately not the 1.36.4 of
+    # the supply-chain fixture (deploy/konflux/upstream.lock.json), which the
+    # closed build profile needs for native MutatingAdmissionPolicy v1. kind
+    # cannot upgrade a node in place, so a bump means recreating every local
+    # cluster and is a separate change. The admission-type-checking workflow
+    # type-checks the generated policies on both versions and on 1.34 (#1400).
     image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
     kubeadmConfigPatches:
       - |
