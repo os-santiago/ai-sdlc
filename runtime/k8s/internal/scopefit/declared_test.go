@@ -83,13 +83,11 @@ func TestModuleDirectoriesNeedsAModuleRoot(t *testing.T) {
 		"services/rest-narration": {"services/rest-narration"},
 		// A body declaration below a module root is anchored at it.
 		"rest-villains/src/main/resources": {"rest-villains"},
-		// A body declaration names an existing directory in no module root
-		// as itself (issue #1396); names of no directory are not judged.
-		"config":   {"config"},
-		"src":      {"src"},
-		"ui":       nil,
-		"security": nil,
-		"../x":     nil,
+		"config":                           nil,
+		"src":                              nil,
+		"ui":                               nil,
+		"security":                         nil,
+		"../x":                             nil,
 	} {
 		if got := ModuleDirectories(Declaration{Module: module}, quarkusTree); !slices.Equal(got, want) {
 			t.Errorf("%s: %v", module, got)
@@ -187,6 +185,7 @@ func TestModuleMismatchRefusesOnlyChangesOutsideTheDeclaredModule(t *testing.T) 
 	for name, decl := range map[string]Declaration{
 		"unknown module":         {Module: "security"},
 		"plain directory":        {Module: "ui"},
+		"directory, no module":   {Module: "config"},
 		"title directory":        {Module: "src", FromTitle: true},
 		"ambiguous title scope":  {Module: "ui-super-heroes", TitleScope: []string{"rest-villains"}},
 		"category title scope":   {Module: "rest-heroes", TitleScope: []string{"security"}},
@@ -205,14 +204,6 @@ func TestModuleMismatchRefusesOnlyChangesOutsideTheDeclaredModule(t *testing.T) 
 	// A nested module is matched by its directory, not its name alone.
 	if !ModuleMismatch(Declaration{Module: "rest-narration"}, quarkusTree, pr97, nil) {
 		t.Fatal("nested module")
-	}
-	// A body declaration naming a plain directory judges it: changes inside
-	// it are inside, changes in other modules are refused (issue #1396).
-	if !ModuleMismatch(Declaration{Module: "config"}, quarkusTree, pr97, nil) {
-		t.Fatal("plain directory declaration")
-	}
-	if ModuleMismatch(Declaration{Module: "config"}, quarkusTree, []string{"config/application.properties"}, nil) {
-		t.Fatal("change inside the declared plain directory refused")
 	}
 	// A category title scope that is no module leaves the declaration whole.
 	if !ModuleMismatch(Declaration{Module: "ui-super-heroes", TitleScope: []string{"security"}}, quarkusTree, pr97, nil) {
@@ -436,16 +427,9 @@ func TestModuleDirectoriesPlainDirectoryBesideNestedRoot(t *testing.T) {
 	if !ModuleMismatch(goBody, goTree, []string{"internal/server/h.go"}, nil) {
 		t.Fatal("go code elsewhere accepted")
 	}
-	// Without the nested root the plain directory alone is judged too.
-	plain := []string{"pom.xml", "config/app.yaml", "rest-heroes/pom.xml", "rest-heroes/src/main/java/H.java"}
-	if got := ModuleDirectories(body, plain); !slices.Equal(got, []string{"config"}) {
-		t.Fatalf("plain only: %v", got)
-	}
-	if ModuleMismatch(body, plain, []string{"config/app.yaml"}, nil) {
-		t.Fatal("change in the plain directory refused")
-	}
-	if !ModuleMismatch(body, plain, []string{"rest-heroes/src/main/java/H.java"}, nil) {
-		t.Fatal("code elsewhere with a plain directory accepted")
+	single := []string{"pom.xml", "src/App.java", "config/app.yaml"}
+	if ModuleMismatch(Declaration{Module: "src"}, single, []string{"config/app.yaml"}, nil) {
+		t.Fatal("plain src directory triggered a single-module refusal")
 	}
 }
 
@@ -471,6 +455,7 @@ func TestModuleMismatchExemptsAncestorBuildFiles(t *testing.T) {
 	for name, changed := range map[string][]string{
 		"aggregator plus other code": {"services/pom.xml", "rest-heroes/src/main/java/io/quarkus/sample/superheroes/hero/Hero.java"},
 		"sibling build file":         {"other/pom.xml"},
+		"partial parent name":        {"service/pom.xml"},
 		"other ancestor level":       {"deep/services/pom.xml"},
 		"non-build ancestor file":    {"services/util.java"},
 	} {

@@ -173,11 +173,9 @@ func moduleRoots(files []string, titleOnly bool) map[string]bool {
 //     "rest-villains");
 //   - a deeper module root whose path ends with the declared path (a
 //     nested module named by its last segments);
-//   - for a body declaration whose declared path is a directory no module
-//     root anchors, that directory itself: a plain "config/" beside a
-//     nested "services/config" module both answer to "Module: config", so
-//     a change inside the exact directory counts as inside and the suffix
-//     match never lets the nested root win alone.
+//   - for a body declaration matching a nested root, an unanchored
+//     directory at the exact path also counts as inside. A plain
+//     directory alone never makes a declaration judgeable.
 //
 // A title scope alone names a module only as a module root itself: a scope
 // such as "config", "api", "cli" or "ui" usually names a plain directory or
@@ -206,20 +204,17 @@ func ModuleDirectories(d Declaration, files []string) []string {
 			}
 		}
 	}
-	if !anchored && existingDirectory(d.Module, files) {
-		// The declared path is a plain directory of the tree. For a title
-		// scope it names no module at all; for a body declaration it is a
-		// directory the change may live in.
-		if d.FromTitle {
-			return nil
-		}
-		addName(&dirs, d.Module)
-	}
 	suffix := "/" + d.Module
 	for dir := range roots {
 		if strings.HasSuffix(dir, suffix) {
 			addName(&dirs, dir)
 		}
+	}
+	if !anchored && len(dirs) > 0 && existingDirectory(d.Module, files) {
+		if d.FromTitle {
+			return nil
+		}
+		addName(&dirs, d.Module)
 	}
 	slices.Sort(dirs)
 	return dirs
