@@ -57,7 +57,18 @@ need no override.
    `-e '{"ai_sdlc_production_db_legacy_reset":true}'` to the production
    playbook invocation for this run only. Do not persist this setting.
 3. Wait for the new claims to bind and for the applications to finish
-   startup and seed their schemas. With traffic still paused, restore each
+   startup and seed their schemas. Plan for the **application's** liveness
+   probe before restoring. The database has only a readiness probe. During
+   a long restore, table locks can block the random API. Six consecutive
+   failed checks (every 10 seconds) restart the application, whose startup
+   recreates the schema and can erase the restored rows. If the restore
+   could reach that limit, increase the application Deployment's liveness
+   `failureThreshold` to cover the timed trial restore plus a safety margin.
+   Wait for that rollout and schema seeding to finish **before** restoring.
+   Revert the change at the next planned demo reset, since changing the
+   pod template again also restarts the application.
+
+   With traffic still paused, restore each
    archive into the corresponding database on its new claim. The following
    replaces the freshly seeded objects in one transaction.
 
@@ -91,6 +102,15 @@ label `ai-sdlc.io/credential-revision`, read from the API's table view (never
 the data); a Secret whose label differs is rewritten, so a run interrupted
 between the two writes cannot leave the registry and CI out of step. Each database password is generated into its own Secret once.
 
+The role creates each `<module>-database` Secret before its claim. If the
+Secret is missing and `<database Service>-data` already exists, the role
+stops even for an orphaned claim. Claim metadata cannot prove the volume
+is empty. An initialized PostgreSQL database ignores a new startup password.
+Restore the original Secret from backup or reset the database user's
+password inside PostgreSQL and recreate the Secret with the matching
+`password` key before rerunning the role. For a verified empty pre-provisioned
+claim, provision the Secret before running the role.
+
 ### Manifests
 
 Adapted from each module's `deploy/k8s/java25-kubernetes.yml`:
@@ -100,8 +120,9 @@ Adapted from each module's `deploy/k8s/java25-kubernetes.yml`:
   data**; each database keeps its data on a PersistentVolumeClaim
   (`<database Service>-data`, `ai_sdlc_production_database_storage`, the
   local-path class on kind and the selected `storage.storageClass` or the
-  cluster default on OpenShift), so a recreated database pod — a node reboot — keeps its
-  schema (#1258).
+  cluster default on OpenShift). An isolated database pod replacement
+  preserves rows while the application stays up (#1258). Restarting the
+  kind node also restarts the application, so `%prod` recreates the schema.
 - **The application waits for its database.** An init container,
   `wait-for-database`, runs `pg_isready -h <database Service> -p 5432 -d
   <database> -U <user>` every 2 seconds until the database accepts TCP

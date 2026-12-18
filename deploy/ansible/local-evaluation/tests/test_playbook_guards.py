@@ -1142,11 +1142,24 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(self.run_production(values), 0)
         self.assertEqual(len(self.scenario['imageBuilds']), 2)
 
+    def test_production_refuses_missing_database_secret_with_retained_claim(self):
+        values = self.production()
+        self.scenario['pvcs'] = {'ai-sdlc-production/villains-db-data': {'status': {'phase': 'Bound'}}}
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('Restore rest-villains-database', self.output)
+        self.assertIn('villains-db-data', self.output)
+        self.assertNotIn('ai-sdlc-production/rest-villains-database', self.scenario.get('secrets', {}))
+        self.assertFalse(self.scenario.get('imageBuilds'))
+
     def test_production_accepts_existing_database_claim(self):
+        self.scenario['pvcs'] = {'ai-sdlc-production/heroes-db-data': {'status': {'phase': 'Bound'}}}
+        self.scenario['secrets'] = {'ai-sdlc-production/rest-heroes-database': True}
         values = self.production()
         self.scenario['databaseVolumes'] = {
             'heroes-db': {'name': 'data', 'persistentVolumeClaim': {'claimName': 'heroes-db-data'}}}
         self.assertEqual(self.run_production(values), 0)
+        # The other module has neither a claim nor a Secret on first install.
+        self.assertIn('ai-sdlc-production/rest-villains-database', self.scenario['secrets'])
         self.assertEqual(len(self.scenario['imageBuilds']), 2)
 
     def test_production_bootstraps_once_without_printing_the_credential(self):
