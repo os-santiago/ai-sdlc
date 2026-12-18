@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[2]
 TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3', 'htpasswd', 'skopeo')
 CLUSTER = 'stub-test'
+PRODUCTION_SMOKE = {'rest-villains': '/api/villains/random', 'rest-heroes': '/api/heroes/random'}
 REPOSITORY = 'Example/App'
 TEKTON_CLAIM = 'ai-sdlc-ci-maven-cache-' + hashlib.sha256(REPOSITORY.lower().encode()).hexdigest()[:16]
 DEPS_CLAIM = 'deps-' + 'a' * 64
@@ -1032,10 +1033,10 @@ class PlaybookGuards(unittest.TestCase):
                   'ai_sdlc_production_modules': [
                       {'name': 'rest-villains', 'port': 8084, 'node_port': ports[0], 'database_service': 'villains-db',
                        'database': 'villains_database', 'database_user': 'superbad', 'datasource': 'jdbc',
-                       'smoke': '/api/villains/random'},
+                       'smoke': PRODUCTION_SMOKE['rest-villains']},
                       {'name': 'rest-heroes', 'port': 8083, 'node_port': ports[1], 'database_service': 'heroes-db',
                        'database': 'heroes_database', 'database_user': 'superman', 'datasource': 'reactive',
-                       'smoke': '/api/heroes/random'}]}
+                       'smoke': PRODUCTION_SMOKE['rest-heroes']}]}
         values.update(variables)
         return values
 
@@ -1362,6 +1363,11 @@ class PlaybookGuards(unittest.TestCase):
         self.assert_no_production_write()
         self.assertEqual(self.scenario.get('copies', []), [])
         self.assertEqual(self.called('kubectl', 'create'), [])
+
+    def test_production_openshift_uses_the_selected_database_storage_class(self):
+        objects = self.route_attempt(self.openshift(ai_sdlc_production_database_storage_class='gp3-csi'))
+        claim = objects[('PersistentVolumeClaim', 'ai-sdlc-production', 'villains-db-data')]
+        self.assertEqual(claim['spec']['storageClassName'], 'gp3-csi')
 
     def test_production_openshift_seeds_the_base_and_renders_no_fixed_identity(self):
         values = self.openshift()
@@ -1756,6 +1762,7 @@ class ProductionDeliveryManifestTests(unittest.TestCase):
         import yaml
         role = {m['name']: m['smoke'] for m in yaml.safe_load(
             (ROOT / 'roles/production/defaults/main.yml').read_text())['ai_sdlc_production_modules']}
+        self.assertEqual(role, PRODUCTION_SMOKE)
         example = REPO / 'examples/quarkus-super-heroes-rest-villains.project.json'
         for module in json.loads(example.read_text())['delivery']['modules']:
             self.assertIn(role[module['deployment']], module['smoke'], module['name'])

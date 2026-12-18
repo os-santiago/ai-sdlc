@@ -3396,6 +3396,15 @@ class ProductionBootstrapTests(Base):
         self.assertEqual(self.events, [])
         self.assertEqual(fake.mutations, [])
 
+    def test_bootstrap_passes_the_installer_storage_class_to_the_database_claims(self):
+        config = self.write(production=self.BOOTSTRAP, storage={'storageClass': 'gp3-csi'})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            up.main(['up', '--config', str(config), '--plan'], runner=None, installer=None)
+        run = json.loads(out.getvalue())['production']['bootstrap']['run']
+        values = json.loads(run[run.index('-e') + 1])
+        self.assertEqual(values['ai_sdlc_production_database_storage_class'], 'gp3-csi')
+
     def test_plan_seeds_before_the_installer_and_names_each_identity(self):
         out = io.StringIO()
         with redirect_stdout(out):

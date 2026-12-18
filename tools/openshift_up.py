@@ -741,14 +741,15 @@ def production_exposure(config):
 
 def production_role_vars(config):
     """The production role's variables this configuration selects
-    (deploy/ansible/local-evaluation/roles/production): its exposure and
-    apps domain, in the production namespace. The installer does not run
-    that role; the operator runs production.yml with these values."""
+    (deploy/ansible/local-evaluation/roles/production): exposure, apps domain,
+    namespace and database storage for bootstrap or manual production.yml runs."""
     if 'production' not in config:
         return None
     production = config['production']
     values = {'ai_sdlc_production_exposure': production['exposure'],
               'ai_sdlc_production_namespace': config['install'].get('environment', 'ai-sdlc-production')}
+    if 'storageClass' in config.get('storage', {}):
+        values['ai_sdlc_production_database_storage_class'] = config['storage']['storageClass']
     if production['exposure'] == 'route':
         values['ai_sdlc_production_apps_domain'] = production.get('appsDomain', '')
     return values

@@ -60,8 +60,8 @@ Adapted from each module's `deploy/k8s/java25-kubernetes.yml`:
   the schema and loads `import.sql`, so **every rollout resets the demo
   data**; each database keeps its data on a PersistentVolumeClaim
   (`<database Service>-data`, `ai_sdlc_production_database_storage`, the
-  local-path class on kind and the cluster's default StorageClass on
-  OpenShift), so a recreated database pod — a node reboot — keeps its
+  local-path class on kind and the selected `storage.storageClass` or the
+  cluster default on OpenShift), so a recreated database pod — a node reboot — keeps its
   schema (#1258).
 - **The application waits for its database.** An init container,
   `wait-for-database`, runs `pg_isready -h <database Service> -p 5432 -d

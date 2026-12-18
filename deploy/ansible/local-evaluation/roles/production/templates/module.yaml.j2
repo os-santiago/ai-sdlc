@@ -6,7 +6,7 @@
    (or, with ai_sdlc_production_exposure route, a ClusterIP Service behind an
    OpenShift Route with edge TLS), and a database reachable only from its
    application whose data lives on a PersistentVolumeClaim (kind: the
-   local-path class; OpenShift: the cluster's default), so the schema and
+   local-path class; OpenShift: selected or default class), so the schema and
    data survive a recreated pod. With ai_sdlc_production_platform openshift:
    no production node, no fixed UID, GID or fsGroup (restricted-v2 assigns the
    namespace's) and a database image that runs as an arbitrary UID. The
@@ -41,8 +41,8 @@ metadata:
     system: quarkus-super-heroes
 spec:
   accessModes: [ReadWriteOnce]
-{% if kind %}
-  storageClassName: {{ ai_sdlc_production_database_storage_class }}
+{% if ai_sdlc_production_database_storage_class %}
+  storageClassName: {{ ai_sdlc_production_database_storage_class | to_json }}
 {% endif %}
   resources:
     requests:

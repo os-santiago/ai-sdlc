@@ -51,9 +51,9 @@ ai_sdlc_production_postgres_image: docker.io/library/postgres:18-alpine@sha256:0
 # profile still drops and recreates the schema on every application start,
 # so demo resets are unchanged.
 ai_sdlc_production_database_storage: 1Gi
-# kind only: the claim's StorageClass, the local-path provisioner's. On
-# OpenShift the claim names no class and the cluster's default binds.
-ai_sdlc_production_database_storage_class: standard
+# Use kind's local-path class or let OpenShift select the cluster default.
+# OpenShift up overrides this with storage.storageClass when configured.
+ai_sdlc_production_database_storage_class: "{{ 'standard' if ai_sdlc_production_platform == 'kind' else '' }}"
 # The modules: application port and NodePort, its database, and the
 # datasource kind its Quarkus configuration reads (jdbc or reactive). A
 # module the project manifest delivers declares the same NodePort as its
