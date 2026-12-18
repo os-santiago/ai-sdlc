@@ -107,6 +107,13 @@ func TestProcessReportsOriginalTermination(t *testing.T) {
 			if label != tc.label {
 				t.Fatalf("label %q, want %q", label, tc.label)
 			}
+			if tc.name == "deadline" {
+				if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					t.Fatalf("deadline case ended before its bound: %v", ctx.Err())
+				}
+			} else if ctx.Err() != nil {
+				t.Fatalf("the external bound ended %s, not the child: %v", tc.name, ctx.Err())
+			}
 			if tc.name == "unknown-code" && tail.Text() != "boom" {
 				t.Fatalf("stderr not observed: %q", tail.Text())
 			}
