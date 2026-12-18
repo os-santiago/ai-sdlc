@@ -129,6 +129,25 @@ class ContainerfileRules(unittest.TestCase):
                  'tools/script.sh': 'apt-get install curl\n'}
         self.assertEqual(findings(files), [])
 
+    def test_lowercase_from_stage_needs_config(self):
+        # Test that lowercase 'from' also resets configured flag
+        uncovered = 'from ubuntu:noble\n' + INSTALL
+        found = findings({'Containerfile': uncovered})
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][1], 2)
+
+    def test_config_with_zero_value_is_reported_as_missing(self):
+        # A config write with value 0 should not count as configured
+        zero_config = "RUN printf 'Acquire::Retries \"0\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
+        found = findings({'Containerfile': BASE + zero_config})
+        self.assertEqual(len(found), 1)
+        self.assertIn('Acquire::Retries', found[0][2])
+
+    def test_config_with_positive_value_passes(self):
+        # A config write with positive value should count as configured
+        positive_config = "RUN printf 'Acquire::Retries \"3\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
+        self.assertEqual(findings({'Containerfile': BASE + positive_config}), [])
+
 
 class WorkflowRules(unittest.TestCase):
     def test_step_without_retries_fails(self):

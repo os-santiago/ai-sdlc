@@ -36,7 +36,7 @@ COMMAND_END = re.compile(r'&&|\|\||[;|\n]')
 INLINE_OPTION = re.compile(r'-(?:o|option)[=\s]*["\']?\s*' + RETRY)
 APT_CONF = re.compile(r'apt\.conf')  # apt.conf and apt.conf.d
 IMAGE_NAME = re.compile(r'containerfile|dockerfile', re.IGNORECASE)
-SKIP_DIRS = {'.git', '.devin-worktrees'}
+SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor'}
 WORKFLOWS = '.github/workflows'
 ACTIONS = '.github/actions'
 
@@ -55,7 +55,22 @@ def config_writes(body):
     inline = set()
     for match in INLINE_OPTION.finditer(body):
         inline.update(range(match.start(), match.end()))
-    return [match.start() for match in re.finditer(RETRY, body) if match.start() not in inline]
+    
+    # Find all RETRY occurrences that are not inline options
+    retry_positions = []
+    for match in re.finditer(RETRY, body):
+        if match.start() not in inline:
+            # Check if this is a config write with value 0
+            # Look for the value after the retry setting
+            value_match = re.search(r'["\']?(\d+)', body[match.end():])
+            if value_match:
+                value = value_match.group(1)
+                if value == '0':
+                    # Skip retries with value 0 as they don't count as configured
+                    continue
+            retry_positions.append(match.start())
+    
+    return retry_positions
 
 
 def covered(body, configured, match):
@@ -91,7 +106,7 @@ def check_image_file(path, root):
     relative = path.relative_to(root).as_posix()
     findings, configured = [], False
     for number, line in logical_lines(path.read_text()):
-        if line.startswith('FROM '):
+        if re.match(r'(?i)FROM\s', line):
             configured = False
         for match in APT_USE.finditer(line):
             if not covered(line, configured, match):
