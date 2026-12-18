@@ -26,10 +26,16 @@ This check enforces those rules on .github/workflows and .github/actions:
 4. ``docker/setup-buildx-action`` and ``docker buildx create`` use the pinned
    BuildKit image and .github/buildkitd.toml, and the job's mirror step passes
    ``--pull-buildkit``.
+5. No ``uses: docker://`` action (pulled during "Set up job", before any
+   step) and no ``podman run``/``podman pull`` (podman ignores the daemon's
+   ``registry-mirrors``).
+6. A workflow with ``jobs:`` must yield jobs: jobs indented by anything but 2
+   spaces are reported instead of passing unread.
 
 Exceptions live in .github/docker-hub-allowlist.txt, one per line, with a
 reason after ``#``: ``<file>:<job>`` exempts a job from rule 3, and
-``<file>:<image reference>`` exempts a reference from rules 1 and 2. An entry
+``<file>:<image reference>`` exempts a reference from rules 1 and 2,
+``<file>:docker://<image>`` and ``<file>:podman`` from rule 5. An entry
 that no longer matches anything is itself an error, so the list stays exact.
 
 Standard library only; no network access. Exit status 1 lists every finding.
@@ -53,6 +59,8 @@ EXPLICIT_HUB = re.compile(r'(?<![\w.-])(?:(?:index\.|registry-1\.)?docker\.io/[\
                           r'|(?<![/\w.-])kindest/node(?:[:@][\w.:-]+)?)')
 IMAGE_KEY = re.compile(r'^\s*(?:-\s+)?(?:image|container):\s*["\']?([^\s"\'#]+)')
 IMAGE_OPT = re.compile(r'(?<![\w.-])image=(\$\{\{[^}]*\}\}|[\w.:/@-]+)(?=[\s"\',]|$)')
+DOCKER_ACTION = re.compile(r'\buses:\s*["\']?docker://([^\s"\']+)')
+PODMAN_PULL = re.compile(r'\bpodman\s+(?:run|pull)\b')
 USES_DOCKER = re.compile(r'\bdocker\b|\bkind\b|install\.sh"? +(?:local|host|sandbox)\b')
 
 
@@ -145,6 +153,13 @@ def check_file(path, root, allowed):
     # covers explicit Docker Hub references there.
     mirrored = set()
     job_list = jobs(lines) or composite_steps(lines)
+    # A workflow whose jobs are not indented by 2 spaces yields no jobs, and
+    # the check would pass without reading them.
+    if relative.startswith('.github/workflows/') and not job_list:
+        top = next((i for i, line in enumerate(lines) if re.match(r'jobs:\s*(?:#.*)?$', line)), None)
+        if top is not None:
+            report(top, 'no jobs found under jobs:; indent workflow jobs with 2 spaces so this check can read them')
+
     for name, first, last in job_list:
         job_steps = steps(lines, first, last)
         mirror = next((i for i, (_, body) in enumerate(job_steps) if MIRROR_STEP in body), None)
@@ -153,6 +168,14 @@ def check_file(path, root, allowed):
 
     for index, line in enumerate(lines):
         code = '' if line.lstrip().startswith('#') else re.split(r'\s#', line, maxsplit=1)[0]
+        # docker:// actions are pulled during "Set up job", before any step,
+        # and podman ignores the daemon's registry-mirrors (#1363).
+        action = DOCKER_ACTION.search(code)
+        if action and not exempt('docker://' + action.group(1)):
+            report(index, 'docker://%s actions are pulled during Set up job, before %s; run a pinned mirror image '
+                   'in a run step instead' % (action.group(1), MIRROR_STEP))
+        if PODMAN_PULL.search(code) and not exempt('podman'):
+            report(index, 'podman ignores the daemon registry mirror set by %s; use docker' % MIRROR_STEP)
         match = IMAGE_KEY.match(code)
         if match and match.group(1) not in ('', '|', '>'):
             reference = match.group(1)

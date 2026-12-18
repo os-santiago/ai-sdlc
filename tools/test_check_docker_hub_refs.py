@@ -119,6 +119,21 @@ class ReferenceRules(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'needs a reason'):
             findings(MIRRORED, '.github/workflows/w.yml:build\n')
 
+    def test_docker_scheme_actions_fail(self):
+        jobs = MIRRORED + '    - uses: docker://alpine:3\n'
+        self.assertTrue(any('docker://alpine:3 actions are pulled' in m for m in findings(jobs)))
+
+    def test_podman_commands_fail(self):
+        jobs = MIRRORED + '    - run: podman run --rm alpine true\n'
+        self.assertTrue(any('podman ignores the daemon registry mirror' in m for m in findings(jobs)))
+
+    def test_workflow_jobs_indented_by_four_spaces_fail(self):
+        text = 'name: t\non: [push]\njobs:\n    build:\n      runs-on: ubuntu-latest\n      steps:\n        - run: echo hi\n'
+        with Repository({'.github/workflows/w.yml': text}) as root:
+            self.assertTrue(any('no jobs found under jobs:' in m for _, _, m in lint.check(root)))
+        with Repository({'.github/workflows/w.yml': workflow(MIRRORED)}) as root:
+            self.assertFalse(any('no jobs found' in m for _, _, m in lint.check(root)))
+
 
 class DaemonMirrorRule(unittest.TestCase):
     def test_docker_job_without_mirror_step_fails(self):
