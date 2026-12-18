@@ -313,8 +313,8 @@ func TestModuleMismatchIgnoresTestsBesideTheCode(t *testing.T) {
 		{"api/src/test/CountTest.java"},
 		{"api/tests/CountIT.java"},
 		{"api/tests/test_utils.py"},
-		{"api/FooSpec.scala"},
-		{"api/FooTest.php"},
+		{"api/spec/FooSpec.scala"},
+		{"api/tests/FooTest.php"},
 		{"api/CountTests.java"},
 		{"api/conftest.py"},
 		{"api/tests.py"},
@@ -333,8 +333,11 @@ func TestModuleMismatchIgnoresTestsBesideTheCode(t *testing.T) {
 	if !ModuleMismatch(ui, tree, []string{"api/count.go", "api/count_test.go"}, nil) {
 		t.Fatal("code beside its test")
 	}
-	// Names that only contain "test" are code.
-	for _, p := range []string{"api/LoadTest.java", "api/ABTest.java", "api/AUDIT.java", "api/LIMIT.java", "api/test_utils.py", "api/mytest_count.py"} {
+	// Ambiguous names outside test directories are code.
+	for _, p := range []string{
+		"api/OrderSpec.scala", "api/LoadTest.php", "api/CountTest.java", "api/CountIT.java",
+		"api/LoadTest.java", "api/ABTest.java", "api/AUDIT.java", "api/LIMIT.java", "api/test_utils.py", "api/mytest_count.py",
+	} {
 		if !ModuleMismatch(ui, tree, []string{p}, nil) {
 			t.Errorf("production path %s ignored", p)
 		}
@@ -342,6 +345,35 @@ func TestModuleMismatchIgnoresTestsBesideTheCode(t *testing.T) {
 	for _, p := range []string{"api/Latest.java", "api/contest.py", "api/testing.go", "api/attest.ts", "api/count_test.go.orig"} {
 		if testPath(p) {
 			t.Errorf("%s is a test", p)
+		}
+	}
+}
+
+func TestTrailingUIWithWildcardModule(t *testing.T) {
+	pub := project.Publication{Allow: []string{"packages/**"}, MaxChangedFiles: 4, OutOfScopeModules: []string{"frontend"}}
+	s, ok := FromManifest(project.Manifest{Publication: pub})
+	if !ok || !pub.Allows("packages/UI/src/app.ts") || !slices.Contains(s.outside, "frontend") {
+		t.Fatal("expected an allowed UI module and excluded frontend")
+	}
+	for _, body := range []string{"Modules: frontend / UI", "Modules: frontend / `UI`"} {
+		if estimate(s, "Do it", body+"\n\n## Acceptance criteria\n- It works.\n").OutOfBounds {
+			t.Errorf("%q refused despite possible UI module", body)
+		}
+	}
+}
+
+func TestSlashUIKeepsPossibleModule(t *testing.T) {
+	for _, tc := range []struct{ allow, name string }{
+		{"packages/*/src/**", "UI"},
+		{"packages/*/src/**", "`UI`"},
+		{"packages/U?/src/**", "UI"},
+		{"backend/src/**", "`UI`"},
+	} {
+		s, _ := FromManifest(project.Manifest{Publication: project.Publication{
+			Allow: []string{tc.allow}, MaxChangedFiles: 4, OutOfScopeModules: []string{"frontend"},
+		}})
+		if e := estimate(s, "Do it", "Modules: frontend / "+tc.name+"\n\n## Acceptance criteria\n- It works.\n"); e.OutOfBounds {
+			t.Errorf("%s with %s refused: %#v", tc.name, tc.allow, e)
 		}
 	}
 }
@@ -372,6 +404,7 @@ func TestScopeFitOutOfScopeDeclarationEdges(t *testing.T) {
 		"Modules: frontend, and more":                                    true,
 		"Modules: frontend and others":                                   true,
 		"Modules: frontend, etc.":                                        true,
+		"Modules: frontend / `UI`":                                       false,
 		"Modules: frontend / UI":                                         true,
 		"Modules: frontend / UI / unknown":                               false,
 		"Modules: frontend, UI":                                          false,

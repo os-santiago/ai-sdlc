@@ -448,10 +448,9 @@ without a model call:
   `services/rest-narration`) accompanies the change like a root file does.
   Test-name detection is a heuristic, not an authorization boundary.
   Publication allow globs still apply to every changed path.
-  Java `*Test.java` and `*IT.java` and Python `test_utils.py` need a test
-  directory (such as `src/test/` or `tests/`) or a matching test glob.
-  Outside `src/main/`, Scala `*Spec.scala` and PHP `*Test.php` count as
-  tests when the suffix follows a lowercase letter or digit.
+  Java `*Test.java` and `*IT.java`, Scala `*Spec.scala`, PHP `*Test.php`,
+  and Python `test_utils.py` need a test directory (such as `src/test/`,
+  `tests/` or `spec/`) or a matching test glob.
   A candidate that changes the declared module, also beside other modules,
   is never refused. The decision names the class only, never a path or the
   module. It applies only to a repository with a bound manifest and no

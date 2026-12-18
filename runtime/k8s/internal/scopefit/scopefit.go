@@ -196,14 +196,12 @@ func documentation(p string) bool {
 }
 
 // testFileName recognizes tests beside code. Ambiguous Java *Test and
-// *IT classes and Python test_utils.py require a test directory or glob.
+// *IT classes, Scala *Spec, PHP *Test and Python test_utils.py require
+// a test directory or glob.
 // IT suffixes elsewhere require a lowercase letter or digit before IT.
 var testFileName = regexp.MustCompile(`^(?:test_[^/]+\.py|[^/]+_test\.(?:go|py|rb|exs?|c|cc|cpp)|[^/]+_spec\.rb|` +
 	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|(?:[^/]+(?:Test|Tests|TestCase)|[^/]*[a-z0-9](?:IT|ITCase))\.(?:kt|kts|scala|groovy|cs)|` +
 	`(?:[^/]+(?:Tests|TestCase)|[^/]*[a-z0-9]ITCase)\.java|conftest\.py|tests\.py|[^/]+_tests\.py|[^/]+\.cy\.(?:js|jsx|ts|tsx|mjs|cjs))$`)
-
-// Avoid acronym endings like ABTest.php and production specs in src/main.
-var specFileName = regexp.MustCompile(`^[^/]*[a-z0-9](?:Spec\.scala|Test\.php)$`)
 
 // testPath reports a path in a test directory or a file named as a test
 // (testFileName): tests accompany a change and never count as a surface of
@@ -211,9 +209,6 @@ var specFileName = regexp.MustCompile(`^[^/]*[a-z0-9](?:Spec\.scala|Test\.php)$`
 func testPath(p string) bool {
 	name := path.Base(p)
 	if name != "test_utils.py" && testFileName.MatchString(name) {
-		return true
-	}
-	if specFileName.MatchString(name) && !strings.Contains("/"+p, "/src/main/") {
 		return true
 	}
 	for _, part := range strings.Split(strings.ToLower(p), "/") {
