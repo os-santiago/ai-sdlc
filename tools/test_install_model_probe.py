@@ -77,6 +77,17 @@ class Stub(BaseHTTPRequestHandler):
                                                                      'function': {'name': 'read_file',
                                                                                   'arguments': '{"path": "README.md"}'}}]},
                                                     'finish_reason': 'tool_calls'}]}).encode())
+        elif self.path == '/reject-max-tokens/v1/chat/completions' and 'max_tokens' in body:
+            # A model that requires max_completion_tokens refuses the
+            # parameter on either request, the bare latency call too.
+            self.reply(400, json.dumps({'error': {'message':
+                "Unsupported parameter: 'max_tokens' is not supported with this model. "
+                "Use 'max_completion_tokens' instead."}}).encode())
+        elif self.path == '/no-tool-choice/v1/chat/completions' and body.get('tools'):
+            # vLLM started without --enable-auto-tool-choice refuses the
+            # request that carries tools; the bare latency call still passes.
+            self.reply(400, json.dumps({'error': {'message':
+                '"auto" tool choice requires --enable-auto-tool-choice'}}).encode())
         elif body.get('stream'):
             self.stream_reply()
         else:
@@ -89,10 +100,6 @@ class Stub(BaseHTTPRequestHandler):
         if self.path == '/reject-stream/v1/chat/completions':
             return self.reply(400, json.dumps({'error': {'message':
                 "Unsupported parameter: 'stream_options' is not supported."}}).encode())
-        if self.path == '/reject-max-tokens/v1/chat/completions':
-            return self.reply(400, json.dumps({'error': {'message':
-                "Unsupported parameter: 'max_tokens' is not supported with this model. "
-                "Use 'max_completion_tokens' instead."}}).encode())
         if self.path == '/reject-shape/v1/chat/completions':
             return self.reply(400, json.dumps({'error': {'message': 'the model name is unknown'}}).encode())
         if self.path == '/no-tool-call/v1/chat/completions':
@@ -225,6 +232,17 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
                          ('unavailable', 'parameter-unsupported', 400))
         self.assertIn('max_completion_tokens', result['message'])
+        # The model refused the first request's max_tokens already: the class
+        # is reported even though the streamed request never ran.
+        self.assertEqual(len(Stub.seen), 1)
+
+    def test_a_400_requiring_auto_tool_choice_is_tool_calls_unsupported(self):
+        result = probe.probe(self.upstream('/no-tool-choice'))
+        self.assertEqual((result['status'], result['errorClass'], result['httpStatus']),
+                         ('unavailable', 'tool-calls-unsupported', 400))
+        self.assertIn('enable-auto-tool-choice', result['message'])
+        # The bare latency request carries no tools and passed first.
+        self.assertEqual(len(Stub.seen), 2)
 
     def test_a_400_naming_neither_is_a_plain_http_status(self):
         result = probe.probe(self.upstream('/reject-shape'))

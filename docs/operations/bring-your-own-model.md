@@ -260,7 +260,11 @@ network.
 The probe sends a minimal non-streaming request, then the gateway
 benchmark's first call as the gateway sends it: streamed with
 `stream_options.include_usage`, the `read_file` tool and the document's
-`directAnswers` setting. A non-SSE answer is read as buffered JSON, the same
+`directAnswers` setting. Both requests share one 30-second window, and the
+second asks for up to 128 answer tokens: a slow local model that answers the
+streamed call only near the deadline is refused at install as `timeout`
+where the reachability request alone still passed. A non-SSE answer is read
+as buffered JSON, the same
 fallback the gateway applies. An endpoint that rejects the streamed request
 shape, never proposes `read_file` as the first tool call, or refuses
 `max_tokens` is refused at install with the class named in the table below
@@ -281,8 +285,8 @@ in a **call** (the gateway's `model-call` event, `reason` and
 | 404 | Wrong `model` name, or the service does not serve `/v1/chat/completions` at the root of its host | Fix `model`; use a proxy for providers with other paths. |
 | 400 | The request shape is refused, for example `max_tokens`, `stream_options` or `tools` | Use a model and server with streaming and tool calling (vLLM: `--enable-auto-tool-choice`); see #1306. |
 | `streaming-unsupported` (probe) | A 400 named `stream` or `stream_options` | The gateway sends every call with `stream: true` and `stream_options.include_usage`; make the server or proxy accept them. A non-SSE answer is still read as buffered JSON, like the gateway reads it. |
-| `tool-calls-unsupported` (probe) | The answer's first tool call was not `read_file`, or none was proposed | Enable tool calling on the server (vLLM: `--enable-auto-tool-choice --tool-call-parser <parser for the model>`), or use a model that supports tool calling. |
-| `parameter-unsupported` (probe) | A 400 named `max_tokens` | Use a model that accepts `max_tokens`; models that require `max_completion_tokens` instead are not supported. |
+| `tool-calls-unsupported` (probe) | The answer's first tool call was not `read_file`, none was proposed, or a 400 declined tool calling (vLLM without the flag answers `"auto" tool choice requires --enable-auto-tool-choice`) | Enable tool calling on the server (vLLM: `--enable-auto-tool-choice --tool-call-parser <parser for the model>`), or use a model that supports tool calling. |
+| `parameter-unsupported` (probe) | A 400 named `max_tokens`, on either probe request | Use a model that accepts `max_tokens`; models that require `max_completion_tokens` instead are not supported. |
 | 413 | A proxy limits request bodies below 144 KiB | Raise the proxy's limit, or declare it as `maxRequestBytes`. Calls then compact older tool results, and only a request that still does not fit fails as `upstream-request-too-large`. |
 | 429 | Rate limit or quota | Raise the quota or concurrency for the number of gateways. A `Retry-After` of up to 30 s is retried once. |
 | `timeout` (probe) or `deadline` (call) | The endpoint is unreachable, overloaded or too slow for the window | Check the address and firewalls. Raise `seconds` and `callSeconds` within their bounds, or use a faster model. |

@@ -40,7 +40,9 @@ REASON = 'model-upstream-unavailable'
 BENCHMARK_REASON = 'model-benchmark-failed'
 CREDENTIAL_UNAVAILABLE = 'model-upstream-credential-unavailable'
 GATEWAY_CONTAINER = 'model-gateway'
-# A short window: the two bounded probe requests, never the gateway's full call window.
+# A short window shared by both probe requests, never the gateway's full call
+# window: the streamed second request asks for up to 128 tokens, so a model
+# that answers only near the deadline is refused at install as a timeout.
 PROBE_SECONDS = 30
 BODY_LIMIT = 8192
 # A streamed answer may carry content and reasoning before its tool call: its
@@ -224,6 +226,40 @@ def _connection_class(error):
     return 'connection-failed'
 
 
+def _error_body(error):
+    """The bounded body of an HTTPError answer, the response closed."""
+    try:
+        return error.read(BODY_LIMIT)
+    except (OSError, http.client.HTTPException):
+        return b''
+    finally:
+        error.close()
+
+
+def _refusal(code, body, credential, started, clock):
+    """A refused probe request, classified the same way for either of the two
+    (a model that requires max_completion_tokens refuses max_tokens on the
+    first, non-streamed request already): a 400 naming stream or
+    stream_options is streaming-unsupported, a 400 naming max_tokens is
+    parameter-unsupported, a 400 declining tool calling ('"auto" tool choice
+    requires --enable-auto-tool-choice', vLLM without the flag) is
+    tool-calls-unsupported, and anything else a plain http-status. All carry
+    httpStatus and the upstream's sanitized message."""
+    text = body.decode('utf-8', 'replace').lower()
+    message = upstream_message(body, credential)
+    if code == 400 and re.search(r'\bstream', text):
+        return _result('unavailable', 'streaming-unsupported', clock() - started,
+                       httpStatus=code, message=message)
+    if code == 400 and re.search(r'\bmax_tokens\b', text):
+        return _result('unavailable', 'parameter-unsupported', clock() - started,
+                       httpStatus=code, message=message)
+    if code == 400 and re.search(r'\btool[ _-]?choice\b|auto-tool-choice', text):
+        return _result('unavailable', 'tool-calls-unsupported', clock() - started,
+                       httpStatus=code, message=message)
+    return _result('unavailable', 'http-status', clock() - started,
+                   httpStatus=code, message=message)
+
+
 def probe(upstream, credential=None, seconds=PROBE_SECONDS, opener=None, clock=time.monotonic):
     """``_probe`` under one total deadline for both requests: the socket
     timeout bounds each wait, not a body dripped a byte at a time, so the
@@ -246,11 +282,15 @@ def _probe(upstream, credential, limit, opener, clock):
     'directAnswers', ...} from the reviewed modelGateway values) within
     min(seconds, the upstream's window): first the benchmark's minimal latency
     call (probe_request), then its first tool call as the gateway streams it
-    (shape_request). Returns {'status': 'reachable'} with the HTTP status, or
-    {'status': 'unavailable', 'errorClass': ...} where errorClass is
-    http-status (with httpStatus and the upstream's sanitized message),
-    streaming-unsupported, tool-calls-unsupported, parameter-unsupported,
-    timeout, connection-refused, name-resolution, tls, connection-failed or
+    (shape_request). A refusal of either request gets the same 400
+    classification (_refusal): a model that requires max_completion_tokens
+    rejects the first request's max_tokens: 1 and is reported
+    parameter-unsupported, not a bare http-status. Returns {'status':
+    'reachable'} with the HTTP status, or {'status': 'unavailable',
+    'errorClass': ...} where errorClass is http-status (with httpStatus and
+    the upstream's sanitized message), streaming-unsupported,
+    tool-calls-unsupported, parameter-unsupported, timeout,
+    connection-refused, name-resolution, tls, connection-failed or
     invalid-response. Never raises for an upstream failure."""
     headers = {'Content-Type': 'application/json'}
     if credential:
@@ -263,14 +303,7 @@ def _probe(upstream, credential, limit, opener, clock):
             status = response.status
             body = response.read(BODY_LIMIT + 1)
     except urllib.error.HTTPError as error:
-        try:
-            body = error.read(BODY_LIMIT)
-        except (OSError, http.client.HTTPException):
-            body = b''
-        finally:
-            error.close()
-        return _result('unavailable', 'http-status', clock() - started, httpStatus=error.code,
-                       message=upstream_message(body, credential))
+        return _refusal(error.code, _error_body(error), credential, started, clock)
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
         return _result('unavailable', _connection_class(error), clock() - started)
     except Exception:  # never let the worker thread die into a false timeout
@@ -293,11 +326,10 @@ def _shape(upstream, headers, credential, left, opener, clock, started):
     """The probe's second request: the benchmark's tool call streamed
     (shape_request), read inside the window the reachability request left. A
     non-SSE 200 is read as bounded JSON, the same fallback the gateway applies
-    (model_adapters._read_completion). Same result contract as _probe, plus
-    the request-shape classes streaming-unsupported (a 400 naming
-    stream/stream_options), tool-calls-unsupported (the first proposed tool
-    call is not read_file, as the benchmark requires) and
-    parameter-unsupported (a 400 naming max_tokens)."""
+    (model_adapters._read_completion). Same result contract as _probe: a
+    refusal is classified by _refusal like the first request's, and a 200
+    whose first proposed tool call is not read_file (as the benchmark
+    requires) is tool-calls-unsupported."""
     request = urllib.request.Request(upstream['url'],
                                      data=json.dumps(shape_request(upstream['model'],
                                                                    bool(upstream.get('directAnswers')))).encode(),
@@ -311,22 +343,7 @@ def _shape(upstream, headers, credential, left, opener, clock, started):
             else:
                 names, problem = _json_answer(response.read(BODY_LIMIT + 1))
     except urllib.error.HTTPError as error:
-        try:
-            body = error.read(BODY_LIMIT)
-        except (OSError, http.client.HTTPException):
-            body = b''
-        finally:
-            error.close()
-        text = body.decode('utf-8', 'replace').lower()
-        message = upstream_message(body, credential)
-        if error.code == 400 and re.search(r'\bstream', text):
-            return _result('unavailable', 'streaming-unsupported', clock() - started,
-                           httpStatus=error.code, message=message)
-        if error.code == 400 and re.search(r'\bmax_tokens\b', text):
-            return _result('unavailable', 'parameter-unsupported', clock() - started,
-                           httpStatus=error.code, message=message)
-        return _result('unavailable', 'http-status', clock() - started,
-                       httpStatus=error.code, message=message)
+        return _refusal(error.code, _error_body(error), credential, started, clock)
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
         return _result('unavailable', _connection_class(error), clock() - started)
     except Exception:  # never let the worker thread die into a false timeout
