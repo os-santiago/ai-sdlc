@@ -60,7 +60,16 @@ func (db *DB) WithDeploymentController(ctx context.Context, work func(context.Co
 				// shares the session with a probe.
 				probe, stop := context.WithTimeout(context.Background(), 2*time.Second)
 				var owned bool
-				e := conn.QueryRowContext(probe, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid() AND classid=$1::oid AND objid=$2::oid AND objsubid=1 AND mode='ExclusiveLock' AND granted)`, lockID>>32, lockID&0xffffffff).Scan(&owned)
+				// Recheck one inconclusive read on this session within the
+				// same deadline. A negative result is definitive, and two
+				// errors leave ownership unconfirmed, so both fail closed.
+				check := func() error {
+					return conn.QueryRowContext(probe, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid() AND classid=$1::oid AND objid=$2::oid AND objsubid=1 AND mode='ExclusiveLock' AND granted)`, lockID>>32, lockID&0xffffffff).Scan(&owned)
+				}
+				e := check()
+				if e != nil && probe.Err() == nil && active.Err() == nil {
+					e = check()
+				}
 				stop()
 				if e != nil || !owned {
 					cancel()
