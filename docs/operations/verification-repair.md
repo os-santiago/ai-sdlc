@@ -403,6 +403,10 @@ without a model call:
   (`Module: the UI home page`) are no single declaration, and nothing is
   judged. A name is a clean relative path of one to four segments of
   letters, digits, `.`, `_` and `-`.
+  The scope estimator deliberately does not treat `/ X` qualifiers as list
+  terminators. In `Modules: frontend / UI`, `UI` may name a module allowed
+  by a wildcard, so an unresolved `UI` prevents an early refusal based on
+  `frontend` alone.
 - **The module.** The verifier confirms the name against the pinned source
   tree. The declaration must name a *module root*: a directory below the
   repository root that holds its own build file (`pom.xml`,

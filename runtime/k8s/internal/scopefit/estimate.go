@@ -1,7 +1,6 @@
 package scopefit
 
 import (
-	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -289,10 +288,7 @@ func (s Scope) leadingList(text string) (list []string, rest string, incomplete 
 		if m == "" {
 			m = s.outsideNamed(end)
 		}
-		// Only a bare "/ UI" can be a label. An allow wildcard can
-		// hide a real module from moduleNamed's literal prefixes.
-		uiLabel := trimmed == "UI" && i > 0 && text[locs[i-1][0]:locs[i-1][1]] == "/" && !s.allowNamesDirectory(end)
-		if m == "" && (listFiller(end) || uiLabel) && fillerTail(text, locs[i+1:]) {
+		if m == "" && listFiller(end) && fillerTail(text, locs[i+1:]) {
 			// Only filler words and separators follow ("frontend, and
 			// more", "frontend only, nothing else"): the names before them
 			// are the whole declaration, so an out-of-scope member still
@@ -315,26 +311,6 @@ func (s Scope) leadingList(text string) (list []string, rest string, incomplete 
 		}
 	}
 	return list, "", false
-}
-
-// allowNamesDirectory checks possible module segments, including nested
-// names. A trailing ** below src covers source files in that module.
-func (s Scope) allowNamesDirectory(name string) bool {
-	for _, g := range s.globs {
-		parts := strings.Split(g.pattern, "/")
-		for i, part := range parts {
-			if part == "**" && (i < len(parts)-1 || !strings.Contains("/"+g.pattern, "/src/")) {
-				return true
-			}
-			if i == len(parts)-1 {
-				break
-			}
-			if ok, err := path.Match(part, name); err == nil && ok {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // unknownPathName is a clean relative path of plain segments, of any depth.

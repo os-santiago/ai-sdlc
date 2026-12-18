@@ -349,31 +349,30 @@ func TestModuleMismatchIgnoresTestsBesideTheCode(t *testing.T) {
 	}
 }
 
-func TestTrailingUIWithWildcardModule(t *testing.T) {
-	pub := project.Publication{Allow: []string{"packages/**"}, MaxChangedFiles: 4, OutOfScopeModules: []string{"frontend"}}
-	s, ok := FromManifest(project.Manifest{Publication: pub})
-	if !ok || !pub.Allows("packages/UI/src/app.ts") || !slices.Contains(s.outside, "frontend") {
-		t.Fatal("expected an allowed UI module and excluded frontend")
-	}
-	for _, body := range []string{"Modules: frontend / UI", "Modules: frontend / `UI`"} {
-		if estimate(s, "Do it", body+"\n\n## Acceptance criteria\n- It works.\n").OutOfBounds {
-			t.Errorf("%q refused despite possible UI module", body)
-		}
-	}
-}
-
 func TestSlashUIKeepsPossibleModule(t *testing.T) {
-	for _, tc := range []struct{ allow, name string }{
-		{"packages/*/src/**", "UI"},
-		{"packages/*/src/**", "`UI`"},
-		{"packages/U?/src/**", "UI"},
-		{"backend/src/**", "`UI`"},
+	for _, tc := range []struct {
+		allow, path string
+		npm         []string
+	}{
+		{"packages/**", "packages/UI/src/app.ts", nil},
+		{"packages/*/src/**", "packages/UI/src/app.ts", nil},
+		{"packages/U?/src/**", "packages/UI/src/app.ts", nil},
+		{"src/packages/**", "src/packages/UI/src/app.ts", nil},
+		{"src/packages/**", "src/packages/UI/src/app.ts", []string{"src/packages/UI", "src/packages/other/UI"}},
 	} {
-		s, _ := FromManifest(project.Manifest{Publication: project.Publication{
-			Allow: []string{tc.allow}, MaxChangedFiles: 4, OutOfScopeModules: []string{"frontend"},
-		}})
-		if e := estimate(s, "Do it", "Modules: frontend / "+tc.name+"\n\n## Acceptance criteria\n- It works.\n"); e.OutOfBounds {
-			t.Errorf("%s with %s refused: %#v", tc.name, tc.allow, e)
+		pub := project.Publication{Allow: []string{tc.allow}, MaxChangedFiles: 4, OutOfScopeModules: []string{"frontend"}}
+		m := project.Manifest{Publication: pub}
+		if tc.npm != nil {
+			m.Tekton = &project.Tekton{NpmDirectories: tc.npm}
+		}
+		s, ok := FromManifest(m)
+		if !ok || !pub.Allows(tc.path) || !slices.Contains(s.outside, "frontend") {
+			t.Fatalf("expected an allowed UI module and excluded frontend for %+v", tc)
+		}
+		for _, body := range []string{"Modules: frontend / UI", "Modules: frontend / `UI`"} {
+			if estimate(s, "Do it", body+"\n\n## Acceptance criteria\n- It works.\n").OutOfBounds {
+				t.Errorf("%q refused despite possible UI module for %+v", body, tc)
+			}
 		}
 	}
 }
@@ -405,7 +404,7 @@ func TestScopeFitOutOfScopeDeclarationEdges(t *testing.T) {
 		"Modules: frontend and others":                                   true,
 		"Modules: frontend, etc.":                                        true,
 		"Modules: frontend / `UI`":                                       false,
-		"Modules: frontend / UI":                                         true,
+		"Modules: frontend / UI":                                         false,
 		"Modules: frontend / UI / unknown":                               false,
 		"Modules: frontend, UI":                                          false,
 		"Modules: frontend y otros":                                      true,
