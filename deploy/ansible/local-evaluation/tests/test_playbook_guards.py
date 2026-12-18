@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -1107,13 +1108,25 @@ class PlaybookGuards(unittest.TestCase):
         }
         self.assertNotEqual(self.run_production(values), 0)
         self.assertIn('heroes-db uses emptyDir', self.output)
-        for call in self.called('kubectl'):
-            self.assertIn('get', call['argv'])
-            self.assertFalse({'apply', 'create', 'patch'} & set(call['argv']))
-        for tool in ('oc', 'skopeo'):
-            self.assertEqual(len(self.called(tool)), 0)
-        for verb in ('build', 'push', 'exec'):
-            self.assertEqual(len(self.called('podman', verb)), 0)
+        # Ignore only Ansible module cleanup and kubectl-read-retry.sh's EXIT trap.
+        def cleanup(tool, argv):
+            return tool == 'rm' and (
+                (len(argv) == 3 and argv[:2] == ['-f', '-r']
+                 and re.fullmatch(r'/.*/ansible-tmp-[0-9]+\.[0-9]+-[0-9]+-[0-9]+/', argv[2]))
+                or (len(argv) == 2 and argv[0] == '-rf'
+                    and re.fullmatch(r'/dev/shm/tmp\.[a-zA-Z0-9]{10}', argv[1])))
+
+        openshift = values.get('ai_sdlc_production_platform') == 'openshift'
+        context = 'admin' if openshift else 'kind-' + CLUSTER
+        get = ['--kubeconfig', str(self.state / 'kubeconfig'), '--context', context, '--request-timeout=30s', 'get']
+        expected = [] if openshift else [('kind', ['get', 'clusters'])]
+        expected.append(('kubectl', get + ['namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}']))
+        for database in ('villains-db', 'heroes-db'):
+            expected.append(('kubectl', get + [
+                'deployment', database, '-n', 'ai-sdlc-production', '--ignore-not-found',
+                '-o', 'jsonpath={.spec.template.spec.volumes[?(@.name=="data")]}']))
+        calls = [(c['tool'], c['argv']) for c in self.calls]
+        self.assertEqual([call for call in calls if not cleanup(*call)], expected)
         for key in ('builds', 'copies', 'imageBuilds'):
             self.assertFalse(self.scenario.get(key), key)
         self.assertFalse((self.state / 'production/project-manifest.openshift.json').exists())
