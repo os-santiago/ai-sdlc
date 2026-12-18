@@ -27,7 +27,7 @@ This check enforces those rules on .github/workflows and .github/actions:
    BuildKit image and .github/buildkitd.toml, and the job's mirror step passes
    ``--pull-buildkit``.
 5. No ``uses: docker://`` action (pulled during "Set up job", before any
-   step) and no ``podman run``/``podman pull`` (podman ignores the daemon's
+   step) and no ``podman run``/``pull``/``create`` (podman ignores the daemon's
    ``registry-mirrors``).
 6. A workflow with ``jobs:`` must yield jobs: jobs indented by anything but 2
    spaces are reported instead of passing unread.
@@ -60,7 +60,7 @@ EXPLICIT_HUB = re.compile(r'(?<![\w.-])(?:(?:index\.|registry-1\.)?docker\.io/[\
 IMAGE_KEY = re.compile(r'^\s*(?:-\s+)?(?:image|container):\s*["\']?([^\s"\'#]+)')
 IMAGE_OPT = re.compile(r'(?<![\w.-])image=(\$\{\{[^}]*\}\}|[\w.:/@-]+)(?=[\s"\',]|$)')
 DOCKER_ACTION = re.compile(r'\buses:\s*["\']?docker://([^\s"\']+)')
-PODMAN_PULL = re.compile(r'\bpodman\s+(?:run|pull)\b')
+PODMAN_PULL = re.compile(r'\bpodman\s+(?:(?:image|container)\s+)?(?:run|pull|create)\b')
 USES_DOCKER = re.compile(r'\bdocker\b|\bkind\b|install\.sh"? +(?:local|host|sandbox)\b')
 
 
