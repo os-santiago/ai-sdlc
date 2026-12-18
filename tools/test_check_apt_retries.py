@@ -153,6 +153,31 @@ class ContainerfileRules(unittest.TestCase):
         ten = "RUN printf 'Acquire::Retries \"10\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
         self.assertEqual(findings({'Containerfile': BASE + ten}), [])
 
+    def test_retry_delay_alone_is_not_configured(self):
+        # Acquire::Retries::Delay names another option; it sets no retry count (#1433).
+        delay = "RUN printf 'Acquire::Retries::Delay \"true\";' > /etc/apt/apt.conf.d/80retries\n"
+        body = BASE + delay + INSTALL
+        found = findings({'Containerfile': body})
+        self.assertEqual(len(found), 1)
+        self.assertIn('Acquire::Retries', found[0][2])
+
+    def test_retry_delay_next_to_retries_passes(self):
+        both = ("RUN printf 'Acquire::Retries \"5\"; Acquire::Retries::Delay \"true\";'"
+                " > /etc/apt/apt.conf.d/80retries\n")
+        body = BASE + both + INSTALL
+        self.assertEqual(findings({'Containerfile': body}), [])
+
+    def test_inline_retry_delay_option_does_not_cover(self):
+        body = BASE + 'RUN apt-get -o Acquire::Retries::Delay=true install -y curl\n'
+        found = findings({'Containerfile': body})
+        self.assertEqual(len(found), 1)
+        self.assertIn('Acquire::Retries', found[0][2])
+
+    def test_leading_zero_value_counts_as_retries(self):
+        # "05" is five retries, not zero: the (?!\d) guard.
+        body = BASE + "RUN printf 'Acquire::Retries \"05\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
+        self.assertEqual(findings({'Containerfile': body}), [])
+
 
 class WorkflowRules(unittest.TestCase):
     def test_step_without_retries_fails(self):
@@ -208,6 +233,11 @@ class Main(unittest.TestCase):
         with Repository({'Containerfile': BASE + CONFIG + INSTALL}) as root:
             with mock.patch('sys.stdout', new_callable=io.StringIO):
                 self.assertEqual(lint.main(['--root', str(root)]), 0)
+
+    def test_node_modules_and_vendor_are_skipped(self):
+        files = {'node_modules/x/Dockerfile': BASE + INSTALL,
+                 'vendor/y/Containerfile': BASE + INSTALL}
+        self.assertEqual(findings(files), [])
 
 
 if __name__ == '__main__':

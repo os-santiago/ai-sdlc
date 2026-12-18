@@ -30,10 +30,11 @@ from check_docker_hub_refs import composite_steps, jobs, steps  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RETRY = 'Acquire::Retries'
+RETRY_NAME = re.escape(RETRY) + r'(?![\w:])'  # not Acquire::Retries::Delay (#1433)
 APT_USE = re.compile(r'\bapt-get\b|\bapt\s+(?:install|update|upgrade|dist-upgrade|build-dep)\b'
                      r'|(?:^|\s)--with-deps\b')
 COMMAND_END = re.compile(r'&&|\|\||[;|\n]')
-INLINE_OPTION = re.compile(r'-(?:o|option)[=\s]*["\']?\s*' + RETRY)
+INLINE_OPTION = re.compile(r'-(?:o|option)[=\s]*["\']?\s*' + RETRY_NAME)
 APT_CONF = re.compile(r'apt\.conf')  # apt.conf and apt.conf.d
 ZERO_VALUE = re.compile(r'''\s*=?\s*["'\\]*0+(?!\d)''')  # the value right after Acquire::Retries
 IMAGE_NAME = re.compile(r'containerfile|dockerfile', re.IGNORECASE)
@@ -57,7 +58,7 @@ def config_writes(body):
     for match in INLINE_OPTION.finditer(body):
         inline.update(range(match.start(), match.end()))
     # A persistent write of zero retries configures nothing (#1433).
-    return [match.start() for match in re.finditer(RETRY, body)
+    return [match.start() for match in re.finditer(RETRY_NAME, body)
             if match.start() not in inline and not ZERO_VALUE.match(body, match.end())]
 
 
