@@ -29,8 +29,8 @@ class FakeNode:
 
     def run(self, args, **kwargs):
         self.calls.append(args)
-        if args[1] == 'inspect' and args[3] == '{{.State.Pid}}':
-            return SimpleNamespace(stdout=self.pid + '\n' if self.pid else '', returncode=0)
+        if args[1] == 'inspect' and args[3] == kind_nodes.PID_FORMAT[args[0]]:
+            return SimpleNamespace(stdout=self.pid + '|abc\n' if self.pid else '', returncode=0)
         if args[1] == 'inspect':
             return SimpleNamespace(stdout=json.dumps(self.host) + '|' + json.dumps(self.labels) + '\n', returncode=0)
         if args[1] == 'exec':
@@ -157,6 +157,10 @@ class PidBudgetTests(unittest.TestCase):
 
 
 class ApplyTests(unittest.TestCase):
+    def setUp(self):
+        # HostCgroupTests exercises the host tree independently.
+        self.enterContext(patch.object(kind_nodes, '_host_pids', return_value={}))
+
     WANT = {'pidsLimit': 8192, 'pidsLimitExplicit': True, 'memory': None, 'cpus': None}
 
     def test_sets_and_verifies_the_pid_limit_once(self):
@@ -169,6 +173,13 @@ class ApplyTests(unittest.TestCase):
         # The pid limit is always rewritten: podman nests the node cgroup and
         # an update sets both levels; it is idempotent.
         self.assertEqual(node.updates()[-1], ['podman', 'update', '--pids-limit', '8192', 'c-control-plane'])
+
+    def test_docker_requires_persistent_limit_even_when_live_matches(self):
+        node = FakeNode(pids=2048, live='8192', apply=False)
+        with self.assertRaisesRegex(ValueError, 'inspect metadata reports 2048'):
+            kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT)
+        node.apply = True
+        self.assertTrue(kind_nodes.apply(node.run, 'docker', 'c', 'c-control-plane', self.WANT)['changed'])
 
     def test_docker_nodes_without_a_limit_get_one(self):
         node = FakeNode(pids=None)
@@ -211,8 +222,6 @@ class ApplyTests(unittest.TestCase):
                 return SimpleNamespace(stdout='\n'.join(limits) + '\n')
             if args[1] == 'exec':
                 return SimpleNamespace(stdout=str(limits[args[2]]) + '\n')
-            if args[1] == 'inspect' and args[3] == '{{.State.Pid}}':
-                return SimpleNamespace(stdout='')
             return SimpleNamespace(stdout=json.dumps({'PidsLimit': limits[args[-1]]}) + '|' + json.dumps(
                 {'io.x-k8s.kind.cluster': 'c', 'io.x-k8s.kind.role': 'worker'}))
         default = dict(self.WANT, pidsLimitExplicit=False)
@@ -248,6 +257,54 @@ class ApplyTests(unittest.TestCase):
         report = kind_nodes.apply(raised.run, 'podman', 'c', 'c-control-plane',
                                   dict(self.WANT, pidsLimitExplicit=False))
         self.assertEqual((report['pidsLimit'], report['changed']), (16384, False))
+
+
+class HostCgroupTests(unittest.TestCase):
+    WANT = ApplyTests.WANT
+
+    def test_unverified_proc_cannot_hide_a_lower_ancestor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scope = root / 'libpod-abc.scope'
+            scope.mkdir()
+            (scope / 'pids.max').write_text('2048')
+            node = FakeNode(pids=8192, live='8192', pid='4242')
+            for failure in (FileNotFoundError, PermissionError):
+                with self.subTest(failure=failure), patch.object(Path, 'read_text', side_effect=failure):
+                    with self.assertRaisesRegex(ValueError, 'Cannot verify.*c-control-plane'):
+                        kind_nodes.apply(node.run, 'podman', 'c', 'c-control-plane', self.WANT, root, root)
+                    self.assertEqual(node.updates(), [])
+
+    def test_unrelated_or_incomplete_runtime_path_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '4242').mkdir()
+            (root / 'libpod-def.scope').mkdir()
+            (root / 'libpod-def.scope/pids.max').write_text('8192')
+            node = FakeNode(pids=8192, pid='4242')
+            for pid in ('', '0', 'invalid'):
+                with self.subTest(pid=pid), self.assertRaisesRegex(ValueError, 'Cannot verify'):
+                    kind_nodes.live_pids(FakeNode(pid=pid).run, 'podman', 'c-control-plane', root, root)
+            for path in ('', '0::/', '0::/libpod-def.scope', '0::/libpod-abc.scope/container'):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'Cannot verify'):
+                    (root / '4242/cgroup').write_text(path)
+                    kind_nodes.live_pids(node.run, 'podman', 'c-control-plane', root, root)
+
+    def test_podman_init_scope_is_below_the_node(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '4242').mkdir()
+            (root / '4242/cgroup').write_text('0::/libpod-abc.scope/container/init.scope')
+            scope = root / 'libpod-abc.scope'
+            inner = scope / 'container'
+            (inner / 'init.scope').mkdir(parents=True)
+            (scope / 'pids.max').write_text('8192')
+            (inner / 'pids.max').write_text('8192')
+            (inner / 'init.scope/pids.max').write_text('2514')
+            node = FakeNode(pids=8192, pid='4242')
+            live = kind_nodes.live_pids(node.run, 'podman', 'c-control-plane', root, root)
+            self.assertEqual(live['effective'], 8192)
+            self.assertIn('libpod-abc.scope/container', live['levels'])
 
     def test_the_effective_limit_covers_the_nested_cgroups(self):
         # Podman nests the node in libpod-<id>.scope/container: the inner
@@ -314,18 +371,27 @@ class ApplyTests(unittest.TestCase):
             live = kind_nodes.live_pids(node.run, 'docker', 'c-control-plane', Path(root), Path(proc))
             self.assertEqual(live['effective'], 2048)
 
+class ClusterResourceTests(unittest.TestCase):
+    WANT = ApplyTests.WANT
+
+    def setUp(self):
+        self.enterContext(patch.object(kind_nodes, '_host_pids', return_value={}))
+
     def test_create_env_selects_a_scoped_containers_conf_for_podman(self):
         # The supported configuration path of the workaround: the node
         # containers are created with pids_limit, so inspect and the cgroup
         # agree from the start.
-        with tempfile.TemporaryDirectory() as directory:
-            env = kind_nodes.create_env({'EXISTING': '1'}, 'podman', directory, self.WANT)
+        original = {'EXISTING': '1'}
+        with kind_nodes.create_env(original, 'podman', self.WANT) as env:
             path = Path(env['CONTAINERS_CONF_OVERRIDE'])
-            self.assertEqual(path.parent, Path(directory))
             self.assertEqual(path.read_text(), '[containers]\npids_limit = 8192\n')
             self.assertEqual(env['EXISTING'], '1')
-            self.assertEqual(kind_nodes.create_env({'EXISTING': '1'}, 'docker', directory, self.WANT), {'EXISTING': '1'})
-            self.assertEqual(kind_nodes.create_env({'EXISTING': '1'}, 'podman', directory, None), {'EXISTING': '1'})
+            with kind_nodes.create_env(original, 'podman', self.WANT) as other:
+                self.assertNotEqual(other['CONTAINERS_CONF_OVERRIDE'], str(path))
+        self.assertFalse(path.exists())
+        for provider, want in [('docker', self.WANT), ('podman', None)]:
+            with kind_nodes.create_env(original, provider, want) as env:
+                self.assertEqual(env, {'EXISTING': '1'})
 
     def test_optional_memory_and_cpu_caps(self):
         node = FakeNode()
@@ -627,7 +693,7 @@ class InstallerWiringTests(unittest.TestCase):
         pass
 
     def drive(self, argv, installed_candidate=0, runtime_class=False, installed_fetch=0, node_limit=8192, existing=True,
-              calls=None, workers=0, full=None, running_candidate=0, shared=False, envs=None):
+              calls=None, workers=0, full=None, running_candidate=0, shared=False, envs=None, fail_create=False):
         import os
         import subprocess
         import offline_runtime
@@ -641,6 +707,8 @@ class InstallerWiringTests(unittest.TestCase):
                 env = kwargs.get('env') or {}
                 override = env.get('CONTAINERS_CONF_OVERRIDE')
                 envs.append((env, Path(override).read_text() if override else None))
+                if fail_create:
+                    raise RuntimeError('create failed')
             if argv_[:3] == ['kind', 'get', 'clusters']:
                 return subprocess.CompletedProcess(argv_, 0, 'c\n' if existing else '')
             if argv_[:3] == ['kind', 'export', 'kubeconfig']:
@@ -710,9 +778,14 @@ class InstallerWiringTests(unittest.TestCase):
                  patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
                  patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), patch.object(install, 'resource_preflight', return_value=None), \
                  patch.object(install, 'read_resource', return_value=policy), \
+                 patch.object(kind_nodes, '_host_pids', return_value={}), \
                  patch.object(kind_nodes, 'apply_cluster', side_effect=apply_cluster), \
                  patch.object(offline_runtime, 'install', side_effect=AssertionError('nodes first')), extra:
-                install.main(argv + ['--cluster', 'c', '--provider', 'podman'])
+                try:
+                    install.main(argv + ['--cluster', 'c', '--provider', 'podman'])
+                finally:
+                    for env, _ in envs or []:
+                        self.assertFalse(Path(env['CONTAINERS_CONF_OVERRIDE']).exists())
         return applied
 
     def test_workers_flow_through_to_tekton_probes_and_max_pods(self):
@@ -792,6 +865,10 @@ class InstallerWiringTests(unittest.TestCase):
                        existing=False, calls=calls)
         self.assertFalse(any(c[:3] == ['kind', 'create', 'cluster'] for c in calls), 'refused before kind create')
 
+    def test_failed_create_removes_override(self):
+        with self.assertRaisesRegex(RuntimeError, 'create failed'):
+            self.drive(['local'], existing=False, envs=[], fail_create=True)
+
     def test_a_new_podman_cluster_is_created_with_the_requested_pids_limit(self):
         # Issue #1370: podman 4.9 keeps reporting the creation value in
         # inspect, so the cluster is created with a scoped containers.conf
@@ -800,8 +877,7 @@ class InstallerWiringTests(unittest.TestCase):
         with self.assertRaises(self.Reached):
             self.drive(['local', '--node-pids-limit', '8192'], existing=False, envs=envs)
         self.assertEqual(len(envs), 1)
-        env, conf = envs[0]
-        self.assertTrue(env['CONTAINERS_CONF_OVERRIDE'].endswith('kind-containers.conf'))
+        _, conf = envs[0]
         self.assertEqual(conf, '[containers]\npids_limit = 8192\n')
         # An existing cluster is never created, so no override is passed.
         envs.clear()

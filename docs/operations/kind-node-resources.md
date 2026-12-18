@@ -209,18 +209,22 @@ next `./install.sh local` reconciles the limits anyway.
 
 Podman 4.9 (the Ubuntu 24.04 package) is the exception: `podman update
 --pids-limit` rewrites the live cgroup but `podman inspect` keeps reporting
-the creation value (#1370). The stored field is therefore treated as
+the creation value (#1370). On Podman the stored field is treated as
 metadata only — reconciliation decides on the *effective live* limit, the
 smallest `pids.max` across the node's nested cgroups (podman nests the node
 in `libpod-<id>.scope/container`), resolved on the host from the
-container's init pid through `/proc/<pid>/cgroup`. A stale inspect value
-neither forces a refusal nor fails verification; a wrong effective limit
-does fail it, and the error names both the cgroup levels and the inspect
-value. To keep the stored value right from the start, a new cluster is
+container's init pid through `/proc/<pid>/cgroup`. Run the installer on the
+runtime host with read access to that file and the cgroup hierarchy. The
+installer stops if it cannot match the path to the container ID or read the
+node and ancestor limits. A child such as `init.scope` bounds only PID 1's
+group and is excluded. Docker must also report the requested limit in
+inspect after the update. Podman can report a stale inspect value. If the
+effective limit is wrong, verification fails and the error names both the
+cgroup levels and the inspect value. To keep the stored value right from the start, a new cluster is
 created with a scoped containers.conf (`pids_limit`) selected through
-`CONTAINERS_CONF_OVERRIDE` for the `kind create cluster` call — the
-confirmed workaround for that runtime. An already-created node keeps
-whatever inspect recorded.
+`CONTAINERS_CONF_OVERRIDE` for the `kind create cluster` call. The installer removes
+the temporary file even if creation fails. Existing nodes keep their original
+inspect values.
 
 ## Dependent bounds
 

@@ -23,10 +23,12 @@ and the Tekton CI quotas decide how many CI pods run at once next to the
 node's own baseline and one verification run. The committed policy is
 runtime/k8s/deploy/local/node-resources.json.
 """
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / 'runtime/k8s/deploy/local'
@@ -218,7 +220,7 @@ def _cgroup(run, provider, node, name):
 
 HEADROOM = 1.1
 CGROUP_ROOT = Path('/sys/fs/cgroup')
-PID_FORMAT = '{{.State.Pid}}'
+PID_FORMAT = {'docker': '{{.State.Pid}}|{{.Id}}', 'podman': '{{.State.Pid}}|{{.ID}}'}
 
 
 def _pids_value(text):
@@ -230,47 +232,47 @@ def _pids_value(text):
     return int(text)
 
 
-def live_pids(run, provider, node, cgroup_root=CGROUP_ROOT, proc=Path('/proc')):
-    """The node's effective live pid limit: the smallest pids.max across its
-    cgroup levels, or None when unlimited.
-
-    The value read inside the node is only the inner level: podman nests the
-    node in ``libpod-<id>.scope/container`` (docker in
-    ``docker-<id>.scope``), and an ancestor bounds it as much as its own
-    level, so the container's host cgroup is resolved from its init pid and
-    every level through the runtime scope is read (a level without the pids
-    controller bounds nothing). Docker's kind node runs systemd as PID 1,
-    which moves itself into a child ``init.scope`` below the runtime scope;
-    that child only bounds systemd's own group, not the whole container, so
-    it is not part of the node's limit. When the host path cannot be
-    resolved (a remote runtime) only the inner level counts. The stored
-    inspect value is never consulted: podman 4.9 applies ``podman update
-    --pids-limit`` to the live cgroup but keeps reporting the creation value
-    (#1370), so the cgroups are the authority and inspect stays metadata."""
-    levels = {'container': _cgroup(run, provider, node, 'pids.max')}
-    pid = _command(run, [provider, 'inspect', '--format', PID_FORMAT, node]).stdout.strip()
-    relative = ''
-    if pid.isdigit():
-        try:
-            relative = next((line.split('::', 1)[1].strip('/') for line in
-                             (proc / pid / 'cgroup').read_text().splitlines() if line.startswith('0::')), '')
-        except OSError:
-            relative = ''
-    parts = [part for part in relative.split('/') if part]
-    if provider == 'docker':
-        # A kind node's systemd sits in docker-<id>.scope/init.scope; the
-        # container's own boundary is the runtime scope above it.
-        runtime = next((index for index, part in enumerate(parts)
-                        if part.startswith('docker-') and part.endswith('.scope')), None)
-        if runtime is not None:
-            parts = parts[:runtime + 1]
-    if parts:
-        for depth in range(len(parts) + 1):
-            name = '/'.join(parts[:depth]) or '/'
+def _host_pids(run, provider, node, cgroup_root, proc):
+    """Match the init PID to this container before trusting local ancestors."""
+    raw = _command(run, [provider, 'inspect', '--format', PID_FORMAT[provider], node]).stdout.strip()
+    pid, _, container_id = raw.partition('|')
+    error = ('Cannot verify the host cgroup for %s. Run the installer on the runtime host '
+             'with read access to /proc and /sys/fs/cgroup.' % node)
+    if not pid.isdecimal() or int(pid) <= 0 or not re.fullmatch('[0-9a-f]+', container_id):
+        raise ValueError(error)
+    try:
+        lines = (proc / pid / 'cgroup').read_text().splitlines()
+        relative = next((line[4:] for line in lines if line.startswith('0::/')), '')
+        parts = relative.split('/')
+        prefix = 'libpod' if provider == 'podman' else 'docker'
+        # Both systemd scopes and cgroupfs names identify the container.
+        names = {prefix + '-' + container_id + '.scope', container_id, prefix + '-' + container_id}
+        boundary = next((i + 1 for i, part in enumerate(parts) if part in names), None)
+        if boundary is None or any(part in ('', '.', '..') for part in parts):
+            raise ValueError(error)
+        # Podman may nest the node one level deeper. PID 1's own groups
+        # (e.g. init.scope) below the node never constrain its siblings.
+        if provider == 'podman' and parts[boundary:boundary + 1] == ['container']:
+            boundary += 1
+        levels = {}
+        for depth in range(boundary + 1):
+            path = cgroup_root.joinpath(*parts[:depth])
             try:
-                levels[name] = (cgroup_root.joinpath(*parts[:depth]) / 'pids.max').read_text().strip()
+                levels['/'.join(parts[:depth]) or '/'] = (path / 'pids.max').read_text().strip()
             except FileNotFoundError:
-                pass
+                # The unified root normally has no pids.max. A missing
+                # runtime directory or limit cannot establish the bound.
+                if depth or not path.is_dir():
+                    raise
+        return levels
+    except OSError as exc:
+        raise ValueError(error) from exc
+
+
+def live_pids(run, provider, node, cgroup_root=CGROUP_ROOT, proc=Path('/proc')):
+    """The smallest live pids.max across the node and its host ancestors."""
+    levels = {'container': _cgroup(run, provider, node, 'pids.max')}
+    levels.update(_host_pids(run, provider, node, cgroup_root, proc))
     bounded = [_pids_value(value) for value in levels.values()]
     effective = min(v for v in bounded if v is not None) if any(v is not None for v in bounded) else None
     return {'effective': effective, 'levels': levels}
@@ -335,7 +337,7 @@ def apply(run, provider, cluster, node, want, cgroup_root=CGROUP_ROOT, proc=Path
     the node has and whether the change took: podman 4.9 applies
     ``podman update`` to the cgroup but keeps reporting the creation value
     in inspect (#1370), so a stale stored value neither forces a refusal nor
-    fails verification, and a wrong effective limit does fail it. The pid
+    fails verification on Podman. Docker must also persist the target. The pid
     limit is always written, because podman nests the node's cgroup
     (libpod-<id>.scope/container) and an update rewrites both levels.
     """
@@ -345,7 +347,7 @@ def apply(run, provider, cluster, node, want, cgroup_root=CGROUP_ROOT, proc=Path
     before = live_pids(run, provider, node, cgroup_root, proc)
     target = target_limit(before['effective'], want)
     args = []
-    changed = before['effective'] != target
+    changed = before['effective'] != target or (provider == 'docker' and current['pidsLimit'] != target)
     if before['effective'] is None or before['effective'] > target:
         used = int(_cgroup(run, provider, node, 'pids.current'))
         if used * HEADROOM >= target:
@@ -367,7 +369,7 @@ def apply(run, provider, cluster, node, want, cgroup_root=CGROUP_ROOT, proc=Path
     observed = inspect(run, provider, node)
     after = live_pids(run, provider, node, cgroup_root, proc)
     problems = []
-    if after['effective'] != target:
+    if after['effective'] != target or (provider == 'docker' and observed['pidsLimit'] != target):
         problems.append('pids limit %d wanted; the live cgroups read %s while inspect metadata reports %s'
                         % (target, ', '.join('%s=%s' % level for level in after['levels'].items()),
                            observed['pidsLimit']))
@@ -381,7 +383,8 @@ def apply(run, provider, cluster, node, want, cgroup_root=CGROUP_ROOT, proc=Path
             'memory': observed['memory'], 'cpus': observed['cpus'], 'changed': changed}
 
 
-def create_env(env, provider, directory, want):
+@contextmanager
+def create_env(env, provider, want):
     """The environment for ``kind create cluster``: on podman, a scoped
     containers.conf selected through ``CONTAINERS_CONF_OVERRIDE`` so the node
     containers are created with the requested pid limit.
@@ -392,10 +395,12 @@ def create_env(env, provider, directory, want):
     limit rather than only updated to it later. The file sets only
     pids_limit; the rest of the containers.conf chain still applies."""
     if provider != 'podman' or not want:
-        return env
-    path = Path(directory) / 'kind-containers.conf'
-    path.write_text('[containers]\npids_limit = %d\n' % want['pidsLimit'])
-    return dict(env, CONTAINERS_CONF_OVERRIDE=str(path))
+        yield env
+        return
+    with tempfile.NamedTemporaryFile(mode='w', prefix='kind-containers-', suffix='.conf') as config:
+        config.write('[containers]\npids_limit = %d\n' % want['pidsLimit'])
+        config.flush()
+        yield dict(env, CONTAINERS_CONF_OVERRIDE=config.name)
 
 
 def validate_options(args, cgroup_root=CGROUP_ROOT):
