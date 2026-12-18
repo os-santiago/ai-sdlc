@@ -1482,6 +1482,21 @@ class ForgetBridgeTests(up_tests.Base):
         self.assertNotIn('_atomic_write', self.events)
         self.assertEqual(self.env.read_text(), text)
 
+    def test_unrelated_assignments_are_not_state(self):
+        lines = ('LOG_DIR=/var/log/ai-sdlc-up', 'export NOTE=do-not-edit', '#OLD_DIR=/var/log/ai-sdlc-up',
+                 'MANAGED_CLUSTER_EGRESS_HINT=1', 'AI_SDLC_UP_MODE=managed')
+        for flag in ('--plan', '--yes'):
+            with self.subTest(flag=flag):
+                self.setUp()
+                text = '\n'.join(lines) + '\n' + self.env.read_text()
+                self.env.write_text(text)
+                self.main(self.args + [flag], self.fake)
+                after = self.env.read_text()
+                for line in lines:
+                    self.assertIn(line + '\n', after)
+                if flag == '--plan':
+                    self.assertEqual(after, text)
+
     def test_unknown_uid_preserves_the_entire_file(self):
         self.record(uid='gone')
         before = self.env.read_bytes()

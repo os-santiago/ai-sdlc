@@ -109,12 +109,15 @@ STATE_PREFIX = STATE_STEM + 'entries (do not edit): '
 # header, so a damaged header is refused instead of being read as absent. Only
 # the exact STATE_PREFIX is then accepted. An operator's own comment that just
 # names CLUSTER_EGRESS stays an ordinary comment.
+_ASSIGNMENT_LINE = re.compile(r'\s*(?:#\s*)?(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=')
 _STATE_MARKER_WORDS = ('aisdlcup', 'managedclusteregress', 'clusteregressentries', 'donotedit')
 
 
 def _is_state_marker(line):
     # No leading '#' requirement: a BOM or another invisible prefix must not
-    # hide the header. Assignment lines never contain these words.
+    # hide the header. Ordinary NAME=value assignments are never the header.
+    if _ASSIGNMENT_LINE.match(line):
+        return False
     folded = re.sub(r'[^0-9a-z]', '', line.casefold())
     return any(word in folded for word in _STATE_MARKER_WORDS)
 
