@@ -36,7 +36,9 @@ APT_USE = re.compile(r'\bapt-get\b|\bapt\s+(?:install|update|upgrade|dist-upgrad
 COMMAND_END = re.compile(r'&&|\|\||[;|\n]')
 INLINE_OPTION = re.compile(r'-(?:o|option)[=\s]*["\']?\s*' + RETRY_NAME)
 APT_CONF = re.compile(r'apt\.conf')  # apt.conf and apt.conf.d
-ZERO_VALUE = re.compile(r'''\s*=?\s*["'\\]*0+(?!\d)''')  # the value right after Acquire::Retries
+# The value right after Acquire::Retries: apt reads it with strtol(value, 0),
+# so a sign, a 0x hex prefix and a leading-zero octal form all count.
+VALUE = re.compile(r'''\s*=?\s*["'\\]*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)''')
 IMAGE_NAME = re.compile(r'containerfile|dockerfile', re.IGNORECASE)
 SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor'}
 WORKFLOWS = '.github/workflows'
@@ -64,20 +66,36 @@ def config_writes(body):
         inline.update(range(match.start(), match.end()))
     # A persistent write of zero retries configures nothing (#1433).
     return [match.start() for match in re.finditer(RETRY_NAME, body)
-            if match.start() not in inline and not ZERO_VALUE.match(body, match.end())]
+            if match.start() not in inline and not no_retries(body, match.end())]
+
+
+def no_retries(body, pos):
+    """Whether the Acquire::Retries value at ``pos`` asks for no retries
+    (zero or negative, #1433). A value apt would not read as a number is
+    left to apt."""
+    value = VALUE.match(body, pos)
+    if not value:
+        return False
+    digits = value.group(2)
+    # Octal or decimal, digits read as base 10 are zero exactly when the value is.
+    number = int(digits, 16) if digits[:2].lower() == '0x' else int(digits)
+    return value.group(1) == '-' or number == 0
 
 
 def covered(body, configured, match):
     """Whether the apt use at ``match`` in ``body`` runs with retries."""
-    if configured or config_writes(body[:match.start()]):
-        return True
+    persistent = configured or bool(config_writes(body[:match.start()]))
     if match.group().lstrip().startswith('--'):
-        return False  # --with-deps runs apt inside the driver; -o cannot reach it
+        return persistent  # --with-deps runs apt inside the driver; -o cannot reach it
     end = COMMAND_END.search(body, match.end())
-    segment = body[match.start():end.start() if end else len(body)]
-    # apt keeps the last -o value for an option, and zero retries is no retry (#1433).
+    # A trailing shell comment is not part of the command.
+    segment = re.split(r'\s#', body[match.start():end.start() if end else len(body)], maxsplit=1)[0]
+    # The command line overrides the config files, and apt keeps the last -o
+    # value for an option (#1433).
     options = list(INLINE_OPTION.finditer(segment))
-    return bool(options) and not ZERO_VALUE.match(segment, options[-1].end())
+    if options:
+        return not no_retries(segment, options[-1].end())
+    return persistent
 
 
 def logical_lines(text):
