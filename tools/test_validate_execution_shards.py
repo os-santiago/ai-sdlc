@@ -24,6 +24,11 @@ class ExecutionShardsTest(unittest.TestCase):
             for before, after in zip(groups, changed):
                 self.assertEqual(set(before) - {missing}, set(after) - {'TestNew'})
 
+    def test_zero_timings_balance_by_count(self):
+        timings = dict.fromkeys("ABCDEFG", 0)
+        self.assertEqual(shards.partition(timings, 3, timings),
+                         [list("ADG"), list("BE"), list("CF")])
+
     def test_regex(self):
         pattern = shards.run_regex(['TestA.B', 'Example+'])
         for name in ['TestA.B', 'Example+']:

@@ -26,11 +26,13 @@ def partition(names, count=EXECUTION_SHARDS, timings=None):
         timings = json.loads(TABLE.read_text(encoding='utf-8'))
     # Plan against the whole snapshot, even for names absent on this runner.
     loads = [0] * count
+    sizes = [0] * count
     known = {}
     for name in sorted(timings, key=lambda n: (-timings[n], n)):
-        index = loads.index(min(loads))
+        index = min(range(count), key=lambda i: (loads[i], sizes[i], i))
         known[name] = index
         loads[index] += timings[name]
+        sizes[index] += 1
 
     shards = [[] for _ in loads]
     for name in sorted(set(names)):

@@ -297,6 +297,8 @@ class Run:
             if self.part not in ('all', part):
                 continue
             names = shards[shard - 1]
+            if not names:
+                raise ValidationError(f'Empty execution shard {shard}')
             if self.part != 'all':
                 # A removed or renamed test must still fail proof collection.
                 self.required = {item for item in REQUIRED_TESTS
