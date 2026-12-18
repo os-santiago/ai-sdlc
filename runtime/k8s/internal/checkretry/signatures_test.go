@@ -210,6 +210,10 @@ func TestScanAnchoredMarkers(t *testing.T) {
 	if got, _ := table.Scan(strings.NewReader(printedGroup), MaxLogBytes); got != "registry-rate-limit" {
 		t.Fatal("a printed group marker reset the section")
 	}
+	printedCommand := hit + ts + "test log: ::group::Run ./cleanup\n" + fail
+	if got, err := table.Scan(strings.NewReader(printedCommand), MaxLogBytes); err != nil || got != "registry-rate-limit" {
+		t.Fatalf("quoted group command: got %q, %v", got, err)
+	}
 	// A step printing a group at the start of a line resets the section.
 	printedStart := hit + ts + "##[group]Run ./cleanup\n" + fail
 	if got, err := table.Scan(strings.NewReader(printedStart), MaxLogBytes); err != nil || got != "" {
@@ -255,6 +259,13 @@ func TestPrefilterExact(t *testing.T) {
 		"Could not GET 'https://repo/a/b/1/b-1.pom'. Received status code 502 from server: Bad Gateway",
 		"HTTP/1.1 429 Too Many Requests",
 		"",
+	}
+	// Mutate one byte at a time in each ASCII example. Some edits break a
+	// required literal, while others preserve a match in a variable field.
+	for _, seed := range lines {
+		for i := range seed {
+			lines = append(lines, seed[:i]+"~"+seed[i+1:])
+		}
 	}
 	entries, err := os.ReadDir("testdata")
 	if err != nil {
