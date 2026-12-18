@@ -5,10 +5,13 @@ import validate_runtime
 
 class PlannerValidation(validate_runtime.Run):
     def test_plan(self, runner):
-        # The planner proves one focused store case on its own instance (below);
-        # the internal/execution shards of the shared plan are the full heavy
-        # suite and would blow this validation's bounded budget.
-        return [item for item in super().test_plan(runner) if item[0] == 'test']
+        # The shared plan lists every package and shards internal/execution;
+        # that discovery alone can consume this validation's 300-second budget.
+        # The planner proves one focused store case on its own instance instead.
+        return [('test', ['exec', runner, 'go', 'test', '-json', '-count=1',
+                          '-timeout=' + validate_runtime.TEST_PACKAGE_TIMEOUT,
+                          '-run', '^TestUpgradeFenceFeedbackPlannerBlockedHistory$',
+                          './internal/store'])]
 
     def stage(self, name, args, limit=900):
         if name in ('build', 'vet'):
@@ -16,8 +19,7 @@ class PlannerValidation(validate_runtime.Run):
         if name == 'test':
             # Cluster-wide component role names must never be adopted from the
             # shared full-suite fixture. Run only this case in a fresh instance.
-            args = [args[0], '--env', 'AI_SDLC_FEEDBACK_PLANNER_FIXTURE=true', *args[1:-1],
-                    '-run', '^TestUpgradeFenceFeedbackPlannerBlockedHistory$', './internal/store']
+            args = [args[0], '--env', 'AI_SDLC_FEEDBACK_PLANNER_FIXTURE=true', *args[1:]]
         return super().stage(name, args, limit)
 
 

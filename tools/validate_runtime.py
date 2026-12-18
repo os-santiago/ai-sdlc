@@ -252,20 +252,31 @@ class Run:
         stage per deterministic execution shard like quality.yml. Shards run
         sequentially: this runner owns a single disposable PostgreSQL, while
         the quality matrix gives every shard its own database."""
-        listed = self.call(['exec', runner, 'go', 'list', './...'], limit=120).stdout.split()
-        # call() merges stderr into stdout, so dependency-download diagnostics
-        # can appear among the packages; keep only tokens that are real import
-        # paths under the module declared by runtime/k8s/go.mod.
-        module = re.escape(module_path(self.root))
-        packages = [token for token in listed
-                    if re.fullmatch(module + r'(/[\w.-]+)*', token)]
-        execution = [package for package in packages if package.endswith('/internal/execution')]
-        others = sorted(package for package in packages if not package.endswith('/internal/execution'))
-        if len(execution) != 1 or not others:
-            raise ValidationError('Unexpected Go package layout')
-        discovered = self.call(['exec', runner, 'go', 'test', '-list', '.*', execution[0]],
-                               limit=300).stdout.splitlines()
-        tests = sorted(line for line in discovered if re.fullmatch(r'Test[A-Za-z0-9_]*', line))
+        # Package and test discovery feed the plan; mirror their output into a
+        # log so a discovery failure leaves inspectable command evidence.
+        with (self.output / 'test-plan.log').open('x', encoding='utf-8') as log:
+            listed = self.call(['exec', runner, 'go', 'list', './...'],
+                               limit=120, check=False)
+            log.write(listed.stdout or '')
+            if listed.returncode:
+                raise ValidationError('Container operation failed; inspect the stage log')
+            # call() merges stderr into stdout, so dependency-download diagnostics
+            # can appear among the packages; keep only tokens that are real import
+            # paths under the module declared by runtime/k8s/go.mod.
+            module = re.escape(module_path(self.root))
+            packages = [token for token in (listed.stdout or '').split()
+                        if re.fullmatch(module + r'(/[\w.-]+)*', token)]
+            execution = [package for package in packages if package.endswith('/internal/execution')]
+            others = sorted(package for package in packages if not package.endswith('/internal/execution'))
+            if len(execution) != 1 or not others:
+                raise ValidationError('Unexpected Go package layout')
+            discovered = self.call(['exec', runner, 'go', 'test', '-list', '.*', execution[0]],
+                                   limit=300, check=False)
+            log.write(discovered.stdout or '')
+            if discovered.returncode:
+                raise ValidationError('Container operation failed; inspect the stage log')
+        tests = sorted(line for line in (discovered.stdout or '').splitlines()
+                       if re.fullmatch(r'Test[A-Za-z0-9_]*', line))
         if len(tests) < EXECUTION_SHARDS:
             raise ValidationError('Too few internal/execution tests to shard')
         plan = [('test', ['exec', runner, 'go', 'test', '-json', '-count=1',

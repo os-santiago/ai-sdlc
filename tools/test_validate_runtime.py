@@ -132,7 +132,9 @@ class ValidationDriverTests(unittest.TestCase):
     def test_budget_summary_writes_job_summary_table(self):
         summary = self.path / 'summary.md'
         evidence = {'packageElapsed': {'internal/execution': TEST_PACKAGE_BUDGET_SECONDS * 0.9}}
-        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}):
+        # Clear the CI environment: an inherited GITHUB_ACTIONS would make this
+        # test emit a real workflow warning annotation on every run.
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}, clear=True):
             self.run.budget_summary(evidence)
         text = summary.read_text()
         self.assertIn('| `internal/execution` |', text)
