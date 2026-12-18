@@ -151,10 +151,12 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(clock.now, 2 * bridge.CLIENT_POLL_SECONDS)
 
     def test_a_denied_node_with_changed_config_fails_immediately_after_grace(self):
-        clock = Clock()
+        clock, stream = Clock(), io.StringIO()
         with self.assertRaisesRegex(ValueError, r'model-bridge-client-denied\).*predates hot reload.*ai-sdlc-local-maas.*credential'):
             bridge.wait_for_admission(self.scripted(401), 'podman', self.ADDRESSES, URL,
-                                      sleep=clock.sleep, clock=clock, config='/x/config.json', config_changed=True)
+                                      sleep=clock.sleep, clock=clock, stream=stream, config='/x/config.json',
+                                      config_changed=True)
+        self.assertIn('waiting up to %d s' % bridge.RELOAD_GRACE_SECONDS, stream.getvalue())
         # It stops at the reload grace, not at the full window.
         self.assertEqual(clock.now, bridge.RELOAD_GRACE_SECONDS)
 
@@ -278,6 +280,11 @@ class AllowlistUpdateTests(unittest.TestCase):
         self.assertEqual(report['config']['added'], ['10.89.0.126'])
         self.assertIn('Added the kind node addresses 10.89.0.126 to allowedClients', stream.getvalue())
         self.assertEqual(waited, [(addresses, None, self.config, True)])
+        # Addresses already listed: nothing changed, so the full window applies.
+        bridge.reconcile_clients(None, 'podman', addresses, URL, config=self.config, wait=wait,
+                                 present=lambda address: True, stream=io.StringIO())
+        self.assertEqual(waited[-1], (addresses, None, self.config, False))
+        del waited[-1]
         # Not the local bridge: nothing at all.
         self.assertIsNone(bridge.reconcile_clients(None, 'podman', addresses, URL, wait=wait,
                                                    present=lambda address: False))
