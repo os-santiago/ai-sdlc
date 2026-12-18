@@ -1,10 +1,10 @@
 name: review-controller
 on:
   pull_request:
-    paths: ['runtime/k8s/**', 'tools/verify_review_flow.py', 'tools/verify_review_repair_composition.py', 'tools/test_verify_review_repair_composition.py', 'tools/verify_verification_flow.py', 'tools/verify_candidate_runtime.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', '.github/workflows/review-controller.yml', 'tools/ci_docker_hub_mirror.py', 'tools/ci_postgres_service.py', '.github/buildkitd.toml']
+    paths: ['runtime/k8s/**', 'tools/verify_review_flow.py', 'tools/verify_review_repair_composition.py', 'tools/test_verify_review_repair_composition.py', 'tools/verify_verification_flow.py', 'tools/verify_candidate_runtime.py', 'tools/network_probe.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', '.github/workflows/review-controller.yml', 'tools/ci_docker_hub_mirror.py', 'tools/ci_postgres_service.py', '.github/buildkitd.toml']
   push:
     branches: [main]
-    paths: ['runtime/k8s/**', 'tools/verify_review_flow.py', 'tools/verify_review_repair_composition.py', 'tools/test_verify_review_repair_composition.py', 'tools/verify_verification_flow.py', 'tools/verify_candidate_runtime.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', '.github/workflows/review-controller.yml', 'tools/ci_docker_hub_mirror.py', 'tools/ci_postgres_service.py', '.github/buildkitd.toml']
+    paths: ['runtime/k8s/**', 'tools/verify_review_flow.py', 'tools/verify_review_repair_composition.py', 'tools/test_verify_review_repair_composition.py', 'tools/verify_verification_flow.py', 'tools/verify_candidate_runtime.py', 'tools/network_probe.py', 'tools/fixture_runtime_class.py', 'tools/test_fixture_runtime_class.py', 'tools/prepare_verification_fixture.py', 'tools/fixtures/**', '.github/workflows/review-controller.yml', 'tools/ci_docker_hub_mirror.py', 'tools/ci_postgres_service.py', '.github/buildkitd.toml']
 permissions:
   contents: read
 jobs:

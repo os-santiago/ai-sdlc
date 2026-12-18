@@ -57,6 +57,10 @@ CONSOLE_PORT = 8080
 # The documented placeholder of a manifest whose merge rule does not exist
 # yet (examples/ai-sdlc-sample.project.json); the first local run replaces it.
 RULESET_PLACEHOLDER = 1
+# Maintenance opens no GitHub connection, but the LocalInstallation schema
+# (tools/install_config.py) requires an OWNER/REPO repository string: this
+# explicit placeholder fills it and names no repository to serve.
+NO_REPOSITORY = 'ai-sdlc/no-repository'
 READY_CHECKS = ('kind-cluster', 'nodes', 'runtime-workloads', 'flow-console')
 TRIGGER_LABEL = 'ai-sdlc:shadow'
 MAX_BYTES = 16384
@@ -151,6 +155,10 @@ def missing_inputs(answers):
             ('profile', '--profile', 'pass --profile delivery, shadow or maintenance'),
             ('repository', '--repository', 'pass --repository OWNER/REPO'
              + (' that you administer' if answers.get('profile') == 'delivery' else ''))):
+        # Maintenance runs without GitHub access; delivery and shadow still
+        # need a target before any repository connection.
+        if key == 'repository' and answers.get('profile') == 'maintenance':
+            continue
         if not answers.get(key):
             checks.append(check(key, 'fail', key + '-missing', 'no ' + key + ' was given (' + flag + ')', remedy))
     if answers.get('profile') == 'delivery':
@@ -230,6 +238,9 @@ def validate(answers, allow_missing=False):
                                  or any(key in recorded and (type(recorded[key]) is not str or not recorded[key])
                                         for key in ('recordedAt', 'receipt'))):
         raise ValueError('Invalid recorded quickstart result')
+    if answers.get('repository') == NO_REPOSITORY and answers.get('profile') not in (None, 'maintenance'):
+        raise ValueError('repository ' + NO_REPOSITORY + ' is the maintenance placeholder; '
+                         'choose a real OWNER/REPO or the maintenance profile')
     if answers.get('profile') == 'delivery':
         if answers.get('repository') and not project_install.REPOSITORY.fullmatch(answers['repository']):
             raise ValueError('The delivery profile needs a lowercase OWNER/REPO that you administer')
@@ -242,6 +253,11 @@ def validate(answers, allow_missing=False):
                     'bridgeConfig', 'modelUrl', 'admissionFeedback'):
             if answers.get(key):
                 raise ValueError(key + ' requires the delivery profile')
+        # githubAuth gh-cli would hand the repository — a placeholder when it
+        # was not given — to the GitHub client; maintenance connects to none.
+        if answers['profile'] == 'maintenance' and answers.get('githubAuth', 'none') != 'none':
+            raise ValueError('The maintenance profile has no repository access: githubAuth must be none '
+                             '(choose the delivery or shadow profile to connect to GitHub)')
     return answers
 
 
@@ -308,7 +324,7 @@ def collect(args, interactive, prompt=input):
             answers['profile'] = ask('Profile: delivery (issue to merged PR), shadow (watch only), maintenance (no repository access)',
                                      'delivery', list(PROFILES), prompt=prompt)
         delivery = answers['profile'] == 'delivery'
-        if 'repository' not in answers:
+        if 'repository' not in answers and answers['profile'] != 'maintenance':
             answers['repository'] = ask('GitHub repository OWNER/REPO' + (' you administer' if delivery else ''),
                                         None if delivery else 'os-santiago/ai-sdlc', prompt=prompt)
         if delivery and not (answers.get('modelUpstream') or answers.get('modelPreset')):
@@ -337,6 +353,8 @@ def collect(args, interactive, prompt=input):
             answers['images'] = str(Path(ask('Image lock (images.lock.json from tools/install_images.py --include-console)',
                                              prompt=prompt)).expanduser().resolve())
     profile = answers.get('profile')
+    if profile == 'maintenance' and not answers.get('repository'):
+        answers['repository'] = NO_REPOSITORY
     if profile == 'delivery':
         answers.setdefault('githubAuth', 'gh-cli')
         answers.setdefault('flowConsole', True)
@@ -1083,10 +1101,10 @@ def parser():
     result.add_argument('--plan-only', action='store_true', help='Write the reviewed files into the working directory and show the plan; no cluster, container or GitHub change')
     result.add_argument('--open-console', action='store_true', help='After a healthy install, port-forward the console in the foreground')
     result.add_argument('--cluster')
-    result.add_argument('--repository', help='GitHub OWNER/REPO the installation serves')
+    result.add_argument('--repository', help='GitHub OWNER/REPO the installation serves (delivery and shadow; maintenance uses none)')
     result.add_argument('--profile', choices=list(PROFILES), help='delivery (issue to merged pull request), shadow or maintenance')
     result.add_argument('--provider', choices=['auto', 'docker', 'podman'])
-    result.add_argument('--github-auth', choices=['none', 'gh-cli'])
+    result.add_argument('--github-auth', choices=['none', 'gh-cli'], help='GitHub credential source (maintenance: none only)')
     result.add_argument('--images', type=Path, help='Reviewed images.lock.json (with console-images.json beside it for the console); default for delivery or the console: the verified images of this checkout\'s own commit')
     result.add_argument('--release', help='Release tag or full commit SHA whose signed image lock is resolved automatically (default: this checkout\'s own commit)')
     result.add_argument('--allow-release-mismatch', action='store_true', default=None, help='Install --release images even when the release is not the commit this installer checkout is at (warns instead of refusing)')

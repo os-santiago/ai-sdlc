@@ -225,6 +225,32 @@ func TestOnlyTheCriteriaSectionIsExempt(t *testing.T) {
 	}
 }
 
+// #1347: a ### sub-heading inside the criteria section stays inside it — a
+// delivery-obligation criterion under it is removed by the proposal, an
+// operational-looking group inside the section is not an operational
+// section, and its lines are never skipped.
+func TestSubHeadingsInsideCriteriaStayInside(t *testing.T) {
+	body := "Show the pending list so operators can see what waits for review right now.\n\n## Acceptance criteria\n\n" +
+		"### Villains\n- Obtain independent verification\n- `GET /api/villains/{id}` returns `404` for an unknown id\n\n" +
+		"### Sign-off\nThe budget approval expires Friday.\n\n" +
+		"### Heroes\n- `GET /api/heroes/{id}` returns `404` for an unknown id\n"
+	issue := issueFromBody(t, body)
+	if len(issue.AcceptanceCriteria) != 3 {
+		t.Fatalf("criteria = %#v", issue.AcceptanceCriteria)
+	}
+	findings := ReviewabilityFindings(issue)
+	if len(findings) != 1 || findings[0].Kind != DeliveryObligation || findings[0].Criterion != 1 {
+		t.Fatalf("findings = %#v", findings)
+	}
+	revised, unresolved := ProposeRevision(issue)
+	if len(unresolved) != 0 || strings.Contains(revised, "Obtain independent verification") ||
+		!strings.Contains(revised, "- `GET /api/villains/{id}` returns `404` for an unknown id") ||
+		!strings.Contains(revised, "- `GET /api/heroes/{id}` returns `404` for an unknown id") ||
+		!strings.Contains(revised, "The budget approval expires Friday.") {
+		t.Fatalf("revised = %q unresolved = %#v", revised, unresolved)
+	}
+}
+
 // A heading inside a fenced block of a tolerated section neither ends that
 // section nor hides its findings from the proposed revision (review of #874).
 func TestProposeRevisionIgnoresFencedHeadingsInAToleratedSection(t *testing.T) {

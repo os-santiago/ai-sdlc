@@ -130,7 +130,8 @@ TRANSIENT_ADMISSION = ('serviceaccount "default" not found', 'error looking up s
                        # API and admission webhooks still settling right after operator installs.
                        'failed calling webhook', 'internal error occurred',
                        'the server is currently unable to handle the request',
-                       'etcdserver: request timed out', 'connection refused')  # matched lower-cased
+                       'etcdserver: request timed out', 'connection refused',
+                       install.REFUSED)  # matched lower-cased
 LOCK_SECONDS = 900
 MAX_ADDITIONAL = 32
 MAX_ENV_BYTES = 65536

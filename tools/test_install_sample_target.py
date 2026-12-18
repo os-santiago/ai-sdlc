@@ -241,6 +241,16 @@ class FirstIssueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no list under it'):
             sample.check_body(long + '\n## Acceptance criteria\n\nSee the design document for the details.\n')
 
+    def test_sub_headings_and_plus_bullets_hold_their_criteria(self):
+        # #1347: ### groups inside the section keep their bullets and '+' is
+        # a bullet marker; a ## heading still ends the section.
+        long = 'Change the `mathutil` package so callers stop reimplementing the check; tests sit beside it. ' * 2
+        sample.check_body(long + '\n## Acceptance criteria\n\n### Villains\n- `GET /api/villains/{id}` returns `404`\n'
+                          '\n### Heroes\n- `GET /api/heroes/{id}` returns `404`\n\n## Notes\n- not a criterion\n')
+        sample.check_body(long + '\n## Acceptance criteria\n+ `GET /api/heroes/{id}` returns `404`\n')
+        with self.assertRaisesRegex(ValueError, 'no list under it'):
+            sample.check_body(long + '\n## Acceptance criteria\n## Notes\n- `GET /x` returns `200`\n')
+
     def test_own_body_is_checked_before_anything_is_filed(self):
         with tempfile.TemporaryDirectory() as tmp:
             weak = Path(tmp) / 'weak.md'

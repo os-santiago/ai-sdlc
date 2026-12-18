@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -138,6 +139,47 @@ func TestUnbuiltModulesOfAnUnreadableCandidateCannotTell(t *testing.T) {
 	if got, err := unbuiltModules(spec, diff, nil, nil); err != nil || !slices.Equal(got, []string{"a"}) {
 		t.Fatal(got, err)
 	}
+}
+
+// A continuation the mailbox ends at the generation's call allocation
+// (#957) returns as that end: the workspace keeps what its completed steps
+// wrote — the earlier run's snapshot is not restored, the run is not
+// salvaged — and no other continuation starts. With the controller's stop
+// marker too, the run is the stop's, as for the first run (exit 27, not the
+// budget's 25).
+func TestBuildCheckContinuationAtTheCallAllocationKeepsItsSteps(t *testing.T) {
+	failed := exec.Command("/bin/sh", "-c", "exit 1").Run()
+	if failed == nil {
+		t.Fatal("no exit error")
+	}
+	tools := Assignment{Tools: &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"src"}}}}}
+	t.Run("call budget", func(t *testing.T) {
+		f := newScopeFixture(t, 10)
+		f.write("src/A.java", "class A { int x; }\n")
+		r := &scopeRun{f: f, end: sccRun{byCallBudget: true, err: failed}, edit: func() { f.write("src/Built.java", "class Built {}\n") }}
+		end := buildCheck(f.ctx, f.ctx, f.parent, tools, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run)
+		if len(r.calls) != 1 || !end.byCallBudget || end.salvage || end.unbuilt {
+			t.Fatal(len(r.calls), end)
+		}
+		if got := f.files()["src/Built.java"]; got != "class Built {}\n" {
+			t.Fatal("the continuation's steps were not kept", got)
+		}
+		if code := launcherExit(Assignment{}, buildCheckProfile(), end, false, time.Second, time.Second); code != StepBudgetExitCode {
+			t.Fatal("exit", code)
+		}
+	})
+	t.Run("stop wins", func(t *testing.T) {
+		f := newScopeFixture(t, 10)
+		f.write("src/A.java", "class A { int x; }\n")
+		r := &scopeRun{f: f, end: sccRun{byCallBudget: true, byStop: true, err: ErrProcess}, edit: func() { f.write("src/Built.java", "class Built {}\n") }}
+		end := buildCheck(f.ctx, f.ctx, f.parent, tools, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run)
+		if len(r.calls) != 1 || end.salvage || end.err == nil {
+			t.Fatal(len(r.calls), end)
+		}
+		if code := launcherExit(Assignment{}, buildCheckProfile(), end, false, time.Second, time.Second); code != ModelFailureExitCode {
+			t.Fatal("exit", code)
+		}
+	})
 }
 
 func TestUnbuiltFinalEditExitCodeIsTheLaunchersOwn(t *testing.T) {

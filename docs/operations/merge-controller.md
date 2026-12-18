@@ -210,7 +210,7 @@ once (issue #1358). The step is deterministic, with no model involved:
   `required-check-failed`. The section is matched
   against a versioned signature table,
   [`internal/checkretry/signatures.json`](../../runtime/k8s/internal/checkretry/signatures.json)
-  (`ai-sdlc.check-infra-signatures/v1`). The job log also holds the
+  (`ai-sdlc.check-infra-signatures/v2`). The job log also holds the
   candidate's own output (test logs, HTTP traces), so every pattern is
   anchored to the context of a platform tool; a status line alone (429, 401,
   5xx) never matches, and neither does a loopback or private host

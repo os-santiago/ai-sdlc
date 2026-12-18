@@ -17,7 +17,7 @@ func TestConfigurationUpgradeFenceAdmitsCompletedHistoryAndRejectsInFlightWork(t
 	// The current catalog, and the current catalog without its relaxation
 	// migrations and the additive tool journal and external review journal
 	// (which the configuration upgrade's migrator job applies).
-	for _, count := range []int{81, 80, 79, 78, 77, 76, 75, 74, 70, 69, 68, 67, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
+	for _, count := range []int{83, 82, 81, 80, 79, 78, 77, 76, 75, 74, 70, 69, 68, 67, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) { configurationFenceAt(t, count) })
 	}
 }
@@ -34,7 +34,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	}
 	// 0042 adds a table: it is admitted only by its own reviewed list, never
 	// as a relaxation.
-	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-40].Filename}) {
+	if slices.Contains(RelaxationMigrations, "0042_generator_tool_calls.sql") || !slices.Equal(ToolJournalMigrations, []string{catalog[len(catalog)-42].Filename}) {
 		t.Fatal("tool journal migration misclassified")
 	}
 	// 0043 and 0044 add tables too, and 0046 extends the same journal:
@@ -42,23 +42,23 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0043_external_review.sql") || slices.Contains(ToolJournalMigrations, "0043_external_review.sql") ||
 		slices.Contains(RelaxationMigrations, "0044_external_review_repair.sql") || slices.Contains(ToolJournalMigrations, "0044_external_review_repair.sql") ||
 		slices.Contains(RelaxationMigrations, "0046_external_review_declaration.sql") || slices.Contains(AdmissionFeedbackMigrations, "0046_external_review_declaration.sql") ||
-		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-39].Filename, catalog[len(catalog)-38].Filename, catalog[len(catalog)-36].Filename}) {
+		!slices.Equal(ExternalReviewMigrations, []string{catalog[len(catalog)-41].Filename, catalog[len(catalog)-40].Filename, catalog[len(catalog)-38].Filename}) {
 		t.Fatal("external review migration misclassified")
 	}
 	// 0045 adds a table too: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0045_admission_feedback.sql") || slices.Contains(ToolJournalMigrations, "0045_admission_feedback.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0045_admission_feedback.sql") ||
-		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-37].Filename}) {
+		!slices.Equal(AdmissionFeedbackMigrations, []string{catalog[len(catalog)-39].Filename}) {
 		t.Fatal("admission feedback migration misclassified")
 	}
 	// 0047 only adds the flow console's SELECT policies: a relaxation.
-	if !slices.Contains(RelaxationMigrations, "0047_flow_console_work_reader.sql") || catalog[len(catalog)-35].Filename != "0047_flow_console_work_reader.sql" {
+	if !slices.Contains(RelaxationMigrations, "0047_flow_console_work_reader.sql") || catalog[len(catalog)-37].Filename != "0047_flow_console_work_reader.sql" {
 		t.Fatal("flow console work reader migration misclassified")
 	}
 	// 0048 adds a table: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0048_verification_failure.sql") || slices.Contains(ToolJournalMigrations, "0048_verification_failure.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0048_verification_failure.sql") || slices.Contains(AdmissionFeedbackMigrations, "0048_verification_failure.sql") ||
-		!slices.Equal(VerificationFailureMigrations, []string{catalog[len(catalog)-34].Filename}) {
+		!slices.Equal(VerificationFailureMigrations, []string{catalog[len(catalog)-36].Filename}) {
 		t.Fatal("verification failure migration misclassified")
 	}
 	// 0049 adds tables and alters repair lineage: admitted only by its own
@@ -66,14 +66,14 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0049_verification_repair.sql") || slices.Contains(ToolJournalMigrations, "0049_verification_repair.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0049_verification_repair.sql") || slices.Contains(AdmissionFeedbackMigrations, "0049_verification_repair.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0049_verification_repair.sql") ||
-		!slices.Equal(VerificationRepairMigrations, []string{catalog[len(catalog)-33].Filename, catalog[len(catalog)-27].Filename}) {
+		!slices.Equal(VerificationRepairMigrations, []string{catalog[len(catalog)-35].Filename, catalog[len(catalog)-29].Filename}) {
 		t.Fatal("verification repair migration misclassified")
 	}
 	// 0050 adds a table: admitted only by its own reviewed list.
 	if slices.Contains(RelaxationMigrations, "0050_verification_stops.sql") || slices.Contains(ToolJournalMigrations, "0050_verification_stops.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0050_verification_stops.sql") || slices.Contains(AdmissionFeedbackMigrations, "0050_verification_stops.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0050_verification_stops.sql") || slices.Contains(VerificationRepairMigrations, "0050_verification_stops.sql") ||
-		!slices.Equal(VerificationStopMigrations, []string{catalog[len(catalog)-32].Filename, catalog[len(catalog)-31].Filename}) {
+		!slices.Equal(VerificationStopMigrations, []string{catalog[len(catalog)-34].Filename, catalog[len(catalog)-33].Filename}) {
 		t.Fatal("verification stop migration misclassified")
 	}
 	// 0051 only narrows the stop record's writer policy: admitted by the
@@ -81,7 +81,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 	if slices.Contains(RelaxationMigrations, "0051_verification_stop_writer.sql") || slices.Contains(ToolJournalMigrations, "0051_verification_stop_writer.sql") ||
 		slices.Contains(ExternalReviewMigrations, "0051_verification_stop_writer.sql") || slices.Contains(AdmissionFeedbackMigrations, "0051_verification_stop_writer.sql") ||
 		slices.Contains(VerificationFailureMigrations, "0051_verification_stop_writer.sql") || slices.Contains(VerificationRepairMigrations, "0051_verification_stop_writer.sql") ||
-		catalog[len(catalog)-31].Filename != "0051_verification_stop_writer.sql" {
+		catalog[len(catalog)-33].Filename != "0051_verification_stop_writer.sql" {
 		t.Fatal("verification stop writer migration misclassified")
 	}
 	// 0052 adds the delivery journal: admitted only by its own reviewed list.
@@ -91,7 +91,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("delivery journal migration misclassified")
 		}
 	}
-	if !slices.Equal(DeliveryJournalMigrations, []string{catalog[len(catalog)-30].Filename}) || catalog[len(catalog)-30].Filename != "0052_delivery_journal.sql" {
+	if !slices.Equal(DeliveryJournalMigrations, []string{catalog[len(catalog)-32].Filename}) || catalog[len(catalog)-32].Filename != "0052_delivery_journal.sql" {
 		t.Fatal("delivery journal migration misclassified")
 	}
 	// 0053 only widens the model allocation, call and repair allowance checks
@@ -108,7 +108,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("relaxation migration misclassified", name)
 		}
 	}
-	if catalog[len(catalog)-29].Filename != "0053_model_call_cap_48.sql" || catalog[len(catalog)-28].Filename != "0054_merge_required_check_failed.sql" {
+	if catalog[len(catalog)-31].Filename != "0053_model_call_cap_48.sql" || catalog[len(catalog)-30].Filename != "0054_merge_required_check_failed.sql" {
 		t.Fatal("catalog order changed")
 	}
 	// 0055 extends the verification repair ledger to missing-tests refusals:
@@ -119,7 +119,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("missing-tests repair migration misclassified")
 		}
 	}
-	if catalog[len(catalog)-27].Filename != "0055_verification_repair_missing_tests.sql" {
+	if catalog[len(catalog)-29].Filename != "0055_verification_repair_missing_tests.sql" {
 		t.Fatal("catalog order changed")
 	}
 	// 0056 adds a nullable column to execution_candidates: admitted only by
@@ -130,7 +130,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("generation trace migration misclassified")
 		}
 	}
-	if !slices.Equal(GenerationTraceMigrations, []string{catalog[len(catalog)-26].Filename}) || catalog[len(catalog)-26].Filename != "0056_generation_trace.sql" {
+	if !slices.Equal(GenerationTraceMigrations, []string{catalog[len(catalog)-28].Filename}) || catalog[len(catalog)-28].Filename != "0056_generation_trace.sql" {
 		t.Fatal("generation trace migration misclassified")
 	}
 	// 0057 only admits one more review stop reason: a relaxation.
@@ -140,7 +140,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("review budget reason migration misclassified")
 		}
 	}
-	if !slices.Contains(RelaxationMigrations, "0057_review_budget_exhausted.sql") || catalog[len(catalog)-25].Filename != "0057_review_budget_exhausted.sql" {
+	if !slices.Contains(RelaxationMigrations, "0057_review_budget_exhausted.sql") || catalog[len(catalog)-27].Filename != "0057_review_budget_exhausted.sql" {
 		t.Fatal("review budget reason migration misclassified")
 	}
 	// 0058 only admits the publication scope refusal reasons: a relaxation.
@@ -150,7 +150,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("publication scope refusal migration misclassified")
 		}
 	}
-	if !slices.Contains(RelaxationMigrations, "0058_publication_scope_refusals.sql") || catalog[len(catalog)-24].Filename != "0058_publication_scope_refusals.sql" {
+	if !slices.Contains(RelaxationMigrations, "0058_publication_scope_refusals.sql") || catalog[len(catalog)-26].Filename != "0058_publication_scope_refusals.sql" {
 		t.Fatal("publication scope refusal migration misclassified")
 	}
 	// 0059 only admits the named capture refusal stop reasons: a relaxation.
@@ -160,7 +160,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("capture refusal migration misclassified")
 		}
 	}
-	if !slices.Contains(RelaxationMigrations, "0059_capture_refusal_reasons.sql") || catalog[len(catalog)-23].Filename != "0059_capture_refusal_reasons.sql" {
+	if !slices.Contains(RelaxationMigrations, "0059_capture_refusal_reasons.sql") || catalog[len(catalog)-25].Filename != "0059_capture_refusal_reasons.sql" {
 		t.Fatal("capture refusal migration misclassified")
 	}
 	// 0060 only widens the model allocation, call and repair allowance checks
@@ -172,7 +172,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("model call cap 64 migration misclassified")
 		}
 	}
-	if !slices.Contains(RelaxationMigrations, "0060_model_call_cap_64.sql") || catalog[len(catalog)-22].Filename != "0060_model_call_cap_64.sql" {
+	if !slices.Contains(RelaxationMigrations, "0060_model_call_cap_64.sql") || catalog[len(catalog)-24].Filename != "0060_model_call_cap_64.sql" {
 		t.Fatal("model call cap 64 migration misclassified")
 	}
 	// 0061 only replaces the publication effect primary key by a partial
@@ -184,7 +184,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("publication lookup retry migration misclassified")
 		}
 	}
-	if !slices.Contains(RelaxationMigrations, "0061_publication_lookup_retry.sql") || catalog[len(catalog)-21].Filename != "0061_publication_lookup_retry.sql" {
+	if !slices.Contains(RelaxationMigrations, "0061_publication_lookup_retry.sql") || catalog[len(catalog)-23].Filename != "0061_publication_lookup_retry.sql" {
 		t.Fatal("publication lookup retry migration misclassified")
 	}
 	// 0062 only admits the delivery dependency refresh kinds, diagnostics
@@ -195,7 +195,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("delivery dependency refresh migration misclassified")
 		}
 	}
-	if !slices.Contains(RelaxationMigrations, "0062_delivery_dependency_refresh.sql") || catalog[len(catalog)-20].Filename != "0062_delivery_dependency_refresh.sql" {
+	if !slices.Contains(RelaxationMigrations, "0062_delivery_dependency_refresh.sql") || catalog[len(catalog)-22].Filename != "0062_delivery_dependency_refresh.sql" {
 		t.Fatal("delivery dependency refresh migration misclassified")
 	}
 	// 0063 only admits the delivery soak kind, diagnostics and causes: a
@@ -206,7 +206,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("delivery production soak migration misclassified")
 		}
 	}
-	if !slices.Contains(RelaxationMigrations, "0063_delivery_production_soak.sql") || catalog[len(catalog)-19].Filename != "0063_delivery_production_soak.sql" {
+	if !slices.Contains(RelaxationMigrations, "0063_delivery_production_soak.sql") || catalog[len(catalog)-21].Filename != "0063_delivery_production_soak.sql" {
 		t.Fatal("delivery production soak migration misclassified")
 	}
 	// 0064 adds the delivery quarantine clears: admitted only by its own
@@ -217,7 +217,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("delivery quarantine migration misclassified")
 		}
 	}
-	if !slices.Equal(DeliveryQuarantineMigrations, []string{catalog[len(catalog)-18].Filename}) || catalog[len(catalog)-18].Filename != "0064_delivery_quarantine_clears.sql" {
+	if !slices.Equal(DeliveryQuarantineMigrations, []string{catalog[len(catalog)-20].Filename}) || catalog[len(catalog)-20].Filename != "0064_delivery_quarantine_clears.sql" {
 		t.Fatal("delivery quarantine migration misclassified")
 	}
 	// 0065 adds the delivery approval gate: admitted only by its own
@@ -228,7 +228,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("delivery approval migration misclassified")
 		}
 	}
-	if !slices.Equal(DeliveryApprovalMigrations, []string{catalog[len(catalog)-17].Filename}) || catalog[len(catalog)-17].Filename != "0065_delivery_approvals.sql" {
+	if !slices.Equal(DeliveryApprovalMigrations, []string{catalog[len(catalog)-19].Filename}) || catalog[len(catalog)-19].Filename != "0065_delivery_approvals.sql" {
 		t.Fatal("delivery approval migration misclassified")
 	}
 	// 0066 adds the failure drills: admitted only by its own reviewed list,
@@ -239,12 +239,12 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("delivery drill migration misclassified")
 		}
 	}
-	if !slices.Equal(DeliveryDrillMigrations, []string{catalog[len(catalog)-16].Filename}) || catalog[len(catalog)-16].Filename != "0066_delivery_drills.sql" {
+	if !slices.Equal(DeliveryDrillMigrations, []string{catalog[len(catalog)-18].Filename}) || catalog[len(catalog)-18].Filename != "0066_delivery_drills.sql" {
 		t.Fatal("delivery drill migration misclassified")
 	}
 	// 0067 admits the already-satisfied verification decision (issue #1100):
 	// a relaxation, like 0058.
-	if !slices.Contains(RelaxationMigrations, "0067_already_satisfied_decision.sql") || catalog[len(catalog)-15].Filename != "0067_already_satisfied_decision.sql" {
+	if !slices.Contains(RelaxationMigrations, "0067_already_satisfied_decision.sql") || catalog[len(catalog)-17].Filename != "0067_already_satisfied_decision.sql" {
 		t.Fatal("already-satisfied decision migration misclassified")
 	}
 	// 0068 adds the intake backoff resets (issue #1108): admitted only by
@@ -255,22 +255,22 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("intake backoff migration misclassified")
 		}
 	}
-	if !slices.Equal(IntakeBackoffMigrations, []string{catalog[len(catalog)-14].Filename}) || catalog[len(catalog)-14].Filename != "0068_intake_backoff_resets.sql" {
+	if !slices.Equal(IntakeBackoffMigrations, []string{catalog[len(catalog)-16].Filename}) || catalog[len(catalog)-16].Filename != "0068_intake_backoff_resets.sql" {
 		t.Fatal("intake backoff migration misclassified")
 	}
 	// 0069 admits the infrastructure decision on an uncertain verification
 	// stop record (issue #1092): a relaxation, like 0067.
-	if !slices.Contains(RelaxationMigrations, "0069_infrastructure_stop_decision.sql") || catalog[len(catalog)-13].Filename != "0069_infrastructure_stop_decision.sql" {
+	if !slices.Contains(RelaxationMigrations, "0069_infrastructure_stop_decision.sql") || catalog[len(catalog)-15].Filename != "0069_infrastructure_stop_decision.sql" {
 		t.Fatal("infrastructure stop decision migration misclassified")
 	}
 	// 0070 admits the generator tool call timeout state (issue #1194): a
 	// relaxation, like 0054.
-	if !slices.Contains(RelaxationMigrations, "0070_tool_call_timeout.sql") || catalog[len(catalog)-12].Filename != "0070_tool_call_timeout.sql" {
+	if !slices.Contains(RelaxationMigrations, "0070_tool_call_timeout.sql") || catalog[len(catalog)-14].Filename != "0070_tool_call_timeout.sql" {
 		t.Fatal("tool call timeout migration misclassified")
 	}
 	// 0071 admits the base-moved publication stop reason (issue #1265): a
 	// relaxation, like 0058.
-	if !slices.Contains(RelaxationMigrations, "0071_publication_base_moved.sql") || catalog[len(catalog)-11].Filename != "0071_publication_base_moved.sql" {
+	if !slices.Contains(RelaxationMigrations, "0071_publication_base_moved.sql") || catalog[len(catalog)-13].Filename != "0071_publication_base_moved.sql" {
 		t.Fatal("publication base moved migration misclassified")
 	}
 	// 0072 adds the intake lane holds (issue #1267): admitted only by its
@@ -280,17 +280,17 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("intake lane migration misclassified")
 		}
 	}
-	if !slices.Equal(IntakeLaneMigrations, []string{catalog[len(catalog)-10].Filename}) || catalog[len(catalog)-10].Filename != "0072_intake_repository_lanes.sql" {
+	if !slices.Equal(IntakeLaneMigrations, []string{catalog[len(catalog)-12].Filename}) || catalog[len(catalog)-12].Filename != "0072_intake_repository_lanes.sql" {
 		t.Fatal("intake lane migration misclassified")
 	}
 	// 0073 admits the policy-frozen delivery run reason (issue #1055): a
 	// relaxation, like 0062.
-	if !slices.Contains(RelaxationMigrations, "0073_delivery_policy_frozen.sql") || catalog[len(catalog)-9].Filename != "0073_delivery_policy_frozen.sql" {
+	if !slices.Contains(RelaxationMigrations, "0073_delivery_policy_frozen.sql") || catalog[len(catalog)-11].Filename != "0073_delivery_policy_frozen.sql" {
 		t.Fatal("delivery policy-frozen migration misclassified")
 	}
 	// 0074 admits the infrastructure kill stop decisions on an uncertain
 	// verification stop record (issue #1303): a relaxation, like 0069.
-	if !slices.Contains(RelaxationMigrations, "0074_verification_kill_stop_decisions.sql") || catalog[len(catalog)-8].Filename != "0074_verification_kill_stop_decisions.sql" {
+	if !slices.Contains(RelaxationMigrations, "0074_verification_kill_stop_decisions.sql") || catalog[len(catalog)-10].Filename != "0074_verification_kill_stop_decisions.sql" {
 		t.Fatal("verification kill stop decision migration misclassified")
 	}
 	// 0075 adds the stop feedback journal (issue #1327): admitted only by
@@ -300,7 +300,7 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("stop feedback migration misclassified")
 		}
 	}
-	if !slices.Equal(StopFeedbackMigrations, []string{catalog[len(catalog)-7].Filename}) || catalog[len(catalog)-7].Filename != "0075_stop_feedback.sql" {
+	if !slices.Equal(StopFeedbackMigrations, []string{catalog[len(catalog)-9].Filename}) || catalog[len(catalog)-9].Filename != "0075_stop_feedback.sql" {
 		t.Fatal("stop feedback migration misclassified")
 	}
 	// 0076 adds the no-change diagnostic columns to execution_failures
@@ -311,19 +311,19 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("no-change diagnostic migration misclassified")
 		}
 	}
-	if !slices.Equal(NoChangeDiagnosticMigrations, []string{catalog[len(catalog)-6].Filename}) || catalog[len(catalog)-6].Filename != "0076_no_change_diagnostic.sql" {
+	if !slices.Equal(NoChangeDiagnosticMigrations, []string{catalog[len(catalog)-8].Filename}) || catalog[len(catalog)-8].Filename != "0076_no_change_diagnostic.sql" {
 		t.Fatal("no-change diagnostic migration misclassified")
 	}
 	// 0077 admits the criterion-conflict review reason and stop feedback
 	// stop (issue #1022): a relaxation, as 0057 was.
-	if !slices.Contains(RelaxationMigrations, "0077_review_criterion_conflict.sql") || catalog[len(catalog)-5].Filename != "0077_review_criterion_conflict.sql" {
+	if !slices.Contains(RelaxationMigrations, "0077_review_criterion_conflict.sql") || catalog[len(catalog)-7].Filename != "0077_review_criterion_conflict.sql" {
 		t.Fatal("criterion conflict relaxation misclassified")
 	}
 	// 0078 adds the repository readiness record and its feedback journal
 	// and widens the lane holds (issue #1339): admitted only by its own
 	// reviewed list, never as a relaxation.
 	if slices.Contains(RelaxationMigrations, "0078_repository_readiness.sql") || slices.Contains(IntakeLaneMigrations, "0078_repository_readiness.sql") ||
-		!slices.Equal(RepositoryReadinessMigrations, []string{catalog[len(catalog)-4].Filename}) || catalog[len(catalog)-4].Filename != "0078_repository_readiness.sql" {
+		!slices.Equal(RepositoryReadinessMigrations, []string{catalog[len(catalog)-6].Filename}) || catalog[len(catalog)-6].Filename != "0078_repository_readiness.sql" {
 		t.Fatal("repository readiness migration misclassified")
 	}
 	// 0079 adds the already-satisfied detail columns to the verification
@@ -334,19 +334,30 @@ func TestConfigurationSourceAdmitsOnlyMissingRelaxations(t *testing.T) {
 			t.Fatal("stop feedback detail migration misclassified")
 		}
 	}
-	if !slices.Equal(StopFeedbackDetailMigrations, []string{catalog[len(catalog)-3].Filename}) || catalog[len(catalog)-3].Filename != "0079_verification_stop_review.sql" {
+	if !slices.Equal(StopFeedbackDetailMigrations, []string{catalog[len(catalog)-5].Filename, catalog[len(catalog)-2].Filename, catalog[len(catalog)-1].Filename}) ||
+		catalog[len(catalog)-5].Filename != "0079_verification_stop_review.sql" || catalog[len(catalog)-2].Filename != "0082_stop_feedback_detail_followups.sql" ||
+		catalog[len(catalog)-1].Filename != "0083_validate_stop_feedback_detail.sql" {
 		t.Fatal("stop feedback detail migration misclassified")
 	}
 	// 0080 admits the required-check-infra-retry merge reason and narrows
 	// the merge request uniqueness index (issue #1358): a relaxation, as
 	// 0054 and 0040 were.
-	if !slices.Contains(RelaxationMigrations, "0080_required_check_infra_retry.sql") || catalog[len(catalog)-2].Filename != "0080_required_check_infra_retry.sql" {
+	if !slices.Contains(RelaxationMigrations, "0080_required_check_infra_retry.sql") || catalog[len(catalog)-4].Filename != "0080_required_check_infra_retry.sql" {
 		t.Fatal("required check infrastructure relaxation misclassified")
 	}
 	// 0081 admits the module-mismatch verification decision and stop
 	// feedback stop (issue #1353): a relaxation, as 0058 and 0077 were.
-	if !slices.Contains(RelaxationMigrations, "0081_module_mismatch_decision.sql") || catalog[len(catalog)-1].Filename != "0081_module_mismatch_decision.sql" {
+	if !slices.Contains(RelaxationMigrations, "0081_module_mismatch_decision.sql") || catalog[len(catalog)-3].Filename != "0081_module_mismatch_decision.sql" {
 		t.Fatal("module mismatch relaxation misclassified")
+	}
+	// 0082 tightens the verification stop record's review decision check
+	// (confirmed only with already-satisfied) and admits the
+	// already-satisfied-unconfirmed-modified stop (issue #1374): admitted
+	// only by the stop feedback detail list, never as a relaxation, as 0079.
+	for _, list := range [][]string{RelaxationMigrations, VerificationStopMigrations, StopFeedbackMigrations, NoChangeDiagnosticMigrations, RepositoryReadinessMigrations} {
+		if slices.Contains(list, "0082_stop_feedback_detail_followups.sql") {
+			t.Fatal("stop feedback detail follow-up migration misclassified")
+		}
 	}
 	changed := slices.Clone(catalog)
 	changed[len(changed)-1].SHA256 = strings.Repeat("0", 64)

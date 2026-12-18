@@ -117,6 +117,7 @@ def cleanup_namespace(call, namespace, uid, timeout=CLEANUP_SECONDS, deadline=No
     UID, and any failed read still raise."""
     valid_namespace(namespace)
     clock, sleep = clock or time.monotonic, sleep or time.sleep
+    started = clock()
     # The API evaluates the UID with the deletion atomically. A replacement
     # namespace must survive even if it appears between our reads and DELETE.
     call(['delete', '--raw', '/api/v1/namespaces/' + namespace, '-f', '-'],
@@ -124,7 +125,9 @@ def cleanup_namespace(call, namespace, uid, timeout=CLEANUP_SECONDS, deadline=No
     start = clock()
     if namespace_gone(call, namespace, uid, cleanup_end(start, timeout, deadline), clock, sleep):
         return True
-    report_leftover(namespace, int(clock() - start))
+    # Count from the start of cleanup, not the DELETE's return: a DELETE that
+    # itself outlasts the caller's deadline must not report "after 0s" (#1380).
+    report_leftover(namespace, int(clock() - started))
     return False
 
 

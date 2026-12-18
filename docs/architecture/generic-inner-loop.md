@@ -1028,14 +1028,28 @@ run is no longer counted in `failToPass` when:
    shows that the test checks the change. A modified test still counts.
 
 A class maps to a changed test source file in two ways. A class-per-file
-source (`.java`, `.kt`, `.scala`, `.groovy`, and a `.py` module) maps
-through the same keys the [compile-failure rule](#verification-with-the-repositorys-own-tests-repository-testsv1)
-uses. A JavaScript, TypeScript, Go or Python source also maps when the
-classname is the file's own path, or a trailing part of it (Vitest and Jest
-reporters write `src/foo.test.ts`, relative to their root). Any other changed
-file, such as a test resource, maps to nothing, so adding
+source (`.java`, `.kt`, `.scala`, `.groovy`, and a `.py` module, whose
+classname is the dotted module path) maps through the same keys the
+[compile-failure rule](#verification-with-the-repositorys-own-tests-repository-testsv1)
+uses. A JavaScript or TypeScript source also maps when the classname is
+the file's own path, or a trailing part of it (Vitest and Jest reporters
+write `src/foo.test.ts`, relative to their root); the match is on whole
+path components, so `oo.test.ts` does not map to `src/foo.test.ts`. Go and
+pytest reporters never write a file path as the classname, so `.go` and
+`.py` are not path extensions. Any other changed file, such as a test
+resource, maps to nothing, so adding
 `src/test/resources/.../UIResourceIT.txt` cannot bring a flaky, untouched
 `UIResourceIT` back as evidence.
+
+The trailing-part match can still over-attribute an untouched test's
+cross-run failure to a file the candidate changed (issue #1321): a
+basename-only JS classname (`foo.test.ts`) maps to a changed
+`*/foo.test.ts`; a Python dotted suffix (`x.test_a`) maps to a changed
+`*/x/test_a.py`; and the `.` of a classname folds to `/`, so a dotted
+classname also maps to a same-named file of another language
+(`tests.test_x` to a changed `*/tests/test_x.java`). Each case needs the
+candidate to change a test source whose trailing components equal the
+classname, and the reviewer sees that change in `changedTestFiles`.
 
 New tests are read as before, and a test failing in the baseline was already
 no regression. A candidate left without evidence is refused as the

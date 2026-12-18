@@ -44,6 +44,7 @@ KEEPER = 'ai-sdlc-bridge-keeper'
 KEEPER_IMAGE = 'registry.k8s.io/pause:3.10'
 CLIENT_WAIT_SECONDS = 180
 CLIENT_POLL_SECONDS = 5
+RELOAD_GRACE_SECONDS = 15
 NODE_CHECK_SECONDS = 10
 DOCS = 'docs/quickstart.md#local-model-bridge'
 SERVICE_DOCS = 'tools/local_model_service/README.md'
@@ -197,7 +198,7 @@ def admission(run, provider, addresses, url, credential=None):
 
 
 def wait_for_admission(run, provider, addresses, url, credential=None, seconds=CLIENT_WAIT_SECONDS,
-                       sleep=time.sleep, clock=time.monotonic, stream=None, config=None):
+                       sleep=time.sleep, clock=time.monotonic, stream=None, config=None, config_changed=False):
     """Block before the rollout until the bridge admits every node (HTTP 200
     from each), or raise ValueError naming model-bridge-client-denied at the
     deadline. Only HTTP 401/403 blocks: a node that cannot run the check or
@@ -205,6 +206,10 @@ def wait_for_admission(run, provider, addresses, url, credential=None, seconds=C
     stream = stream or sys.stderr
     deadline = clock() + seconds
     announced = False
+    # The installer just added the nodes to allowedClients: a service with
+    # hot reload admits them within seconds, so a denial that outlasts the
+    # grace means an older service that must be restarted (#1140).
+    grace_deadline = clock() + RELOAD_GRACE_SECONDS if config_changed else None
     while True:
         statuses = admission(run, provider, addresses, url, credential)
         denied = sorted(n for n, s in statuses.items() if s in (401, 403))
@@ -218,8 +223,16 @@ def wait_for_admission(run, provider, addresses, url, credential=None, seconds=C
             print('ACTION REQUIRED before the rollout: the local model service at %s denies the kind node addresses '
                   '%s (HTTP %s). Add them to "allowedClients" %s and restart the service (or rerun with '
                   '--bridge-config PATH to let the installer add them); waiting up to %d s and checking every %d s...'
-                  % (_models_url(url).rsplit('/v1/', 1)[0], listed, statuses[denied[0]], where, seconds,
-                     CLIENT_POLL_SECONDS), file=stream, flush=True)
+                  % (_models_url(url).rsplit('/v1/', 1)[0], listed, statuses[denied[0]], where,
+                     RELOAD_GRACE_SECONDS if config_changed else seconds, CLIENT_POLL_SECONDS),
+                  file=stream, flush=True)
+        if grace_deadline is not None and clock() >= grace_deadline:
+            raise ValueError('Model upstream denies the kind nodes (' + DENIED + '): the local model service at '
+                             + url + ' still answered HTTP %s to %s %d s after the installer added them to "allowedClients". '
+                             'Either the service predates hot reload and must be restarted (for example: systemctl '
+                             'restart ai-sdlc-local-maas), or it rejects the model credential (a wrong token also '
+                             'answers HTTP 401): check both, then rerun the installer. Nothing was rolled out (%s)'
+                             % (statuses[denied[0]], listed, RELOAD_GRACE_SECONDS, DOCS))
         if clock() >= deadline:
             raise ValueError('Model upstream denies the kind nodes (' + DENIED + '): the local model service at '
                              + url + ' answered HTTP %s to %s. Add these addresses to "allowedClients" in the service '
@@ -341,5 +354,6 @@ def reconcile_clients(run, provider, addresses, url, credential=None, config=Non
     if needs_credential and credential is None:
         report.update(result='unverified', reason='model-upstream-credential-unavailable')
         return report
-    report.update((wait or wait_for_admission)(run, provider, addresses, url, credential, stream=stream, config=config))
+    report.update((wait or wait_for_admission)(run, provider, addresses, url, credential, stream=stream, config=config,
+                                               config_changed=update['changed'] if config is not None else False))
     return report

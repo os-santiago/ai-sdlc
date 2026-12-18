@@ -210,6 +210,58 @@ func TestAFilePathClassnameMapsToTheChangedFile(t *testing.T) {
 	}
 }
 
+// The path-classname match is on whole path components (issue #1321):
+// "oo.test.ts" is a byte suffix of "src/foo.test.ts" but not a trailing
+// component of it, so the untouched file's test is noise. A plain
+// string-suffix mutant of changedTestClassKeys fails this test. A whole
+// trailing component — a basename-only classname — still maps, as a
+// reporter rooted in a subdirectory writes it.
+func TestAPathClassnameMatchesOnlyWholeComponents(t *testing.T) {
+	v := project.Verification{Repeat: 1, TestGlobs: []string{"**/*.test.ts"}, Result: project.Result{ExitCode: true, JUnitPath: "report.xml"}}
+	changes := []Change{{Path: "src/foo.ts"}, {Path: "src/foo.test.ts"}}
+	base := noiseRun(t, 0, "oo.test.ts#does something")
+	crossRun := noiseRun(t, 1, "oo.test.ts#does something!fail")
+	candidate := noiseRun(t, 0, "oo.test.ts#does something")
+	d := Decide(v, Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+	if d.Passed || d.Reason != "no-failing-test" || d.Summary.CrossNoise != 1 || d.Summary.FailToPass != 0 {
+		t.Fatal("a byte-suffix classname mapped to the changed file", d)
+	}
+	base = noiseRun(t, 0, "foo.test.ts#does something")
+	crossRun = noiseRun(t, 1, "foo.test.ts#does something!fail")
+	candidate = noiseRun(t, 0, "foo.test.ts#does something")
+	d = Decide(v, Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+	if !d.Passed || d.Summary.FailToPass != 1 || d.Summary.CrossNoise != 0 {
+		t.Fatal("a basename-only classname did not map", d)
+	}
+}
+
+// A pytest module classname is the dotted module path ("tests.test_x"),
+// which maps to its file through the class-per-file keys (".py" in
+// classFileExtensions): dropping it there fails this test (issue #1321).
+// A modified existing test of the module still counts.
+func TestAPytestModuleClassnameMapsToTheChangedFile(t *testing.T) {
+	v := project.Verification{Repeat: 1, TestGlobs: []string{"tests/**"}, Result: project.Result{ExitCode: true, JUnitPath: "report.xml"}}
+	changes := []Change{{Path: "src/price.py"}, {Path: "tests/test_price.py"}}
+	base := noiseRun(t, 0, "tests.test_price#test_formats")
+	crossRun := noiseRun(t, 1, "tests.test_price#test_formats!fail")
+	candidate := noiseRun(t, 0, "tests.test_price#test_formats")
+	d := Decide(v, Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+	if !d.Passed || d.Summary.FailToPass != 1 || d.Summary.CrossNoise != 0 {
+		t.Fatal("pytest module classname", d)
+	}
+	// The same classname may be another file's: "tests.test_price" maps to
+	// the changed "a/tests/test_price.py" as well, so an untouched
+	// "b/tests/test_price.py" reported from a deeper root still counts —
+	// the residual over-matching changedTestClassKeys documents, visible
+	// to the reviewer in ChangedTestFiles.
+	v.TestGlobs = []string{"a/tests/**"}
+	changes = []Change{{Path: "src/price.py"}, {Path: "a/tests/test_price.py"}}
+	d = Decide(v, Evidence{Baseline: base, Cross: crossRun, Candidate: []Run{candidate}, Changes: changes})
+	if !d.Passed || d.Summary.FailToPass != 1 || d.Summary.CrossNoise != 0 {
+		t.Fatal("the residual over-match did not count", d)
+	}
+}
+
 // A new test counts as before even when its class maps to no changed file
 // (a Go classname is the package path): only tests in the baseline report
 // need the mapping.

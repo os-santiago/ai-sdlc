@@ -15,7 +15,11 @@ lists every Secret the chart consumes.
 The installer needs Python 3.11+, Git, Internet access and a working Docker
 or Podman installation. Allow at least 4 CPUs, 6 GiB available RAM and
 15 GiB free disk for kind, PostgreSQL and image downloads. These are initial
-planning allowances, not measured production sizing.
+planning allowances, not measured production sizing. Native Windows
+(including Git Bash) is not an installer host: it reports
+`platform-unsupported` there before doing anything; enter through a WSL2
+distribution (not yet validated) or a Linux amd64 host
+([quickstart prerequisites](quickstart.md#prerequisites)).
 
 The installer checks Linux inotify limits before creating a cluster. If it
 reports a low limit, run `sudo ./install.sh host --configure-host` once and

@@ -297,7 +297,9 @@ generated tools can write:
   ([#957](https://github.com/os-santiago/ai-sdlc/issues/957),
   [repair reserve](review-repair.md#repair-reserve)). The mailbox log says
   `model call allocation ended calls=N`. A failed marker publication is
-  retried on the agent's next request beyond the allocation, at most three
+  retried inside the refused request first (a few bounded tries, pauses
+  apart, so an agent that ends on the first refusal still gets the marker),
+  then on the agent's next request beyond the allocation, at most three
   times, and that request is never published either. A controller stop
   after a failed model call keeps its exit 27, even when both markers appear
   together.
@@ -1326,8 +1328,9 @@ deadline (the result line's `timedOut`), or by the out-of-memory killer
 counter grew across the failed run). The line names the first killed run,
 for example `verification-timeout run=cross repetition=1` or
 `verification-out-of-memory run=candidate repetition=2`, and the diagnostic
-lines of the failed baseline and candidate runs follow (the cross run has
-none), showing where the run was when it was killed. The exit code alone
+lines of the failed baseline and candidate runs follow (the cross run keeps
+no output excerpt, only its failed test digests), showing where the run was
+when it was killed. The exit code alone
 is not the observation: a repository command that exits 124 or 137 by
 itself stays `refused-candidate-failed`, and a sandbox without a readable
 `memory.events` observes no out-of-memory kill. The stop is not a refusal
@@ -1496,12 +1499,20 @@ verification diagnostic (operator only, untrusted repository output): run=baseli
 `[ERROR]` lines (at most 12), then `...`, then the last lines (at most 24),
 together at most 4 KiB. It is Go-quoted, so it stays on one line.
 
+`failed` is set only for the cross run (issue #1321): the sorted digests
+of the tests its report shows failed — digests, never names — so an
+operator can confirm a `no-failing-test` refusal, which tests failed on
+the base code with the candidate's test files and the summary discarded
+as baseline or cross noise
+([baseline noise rule](../architecture/generic-inner-loop.md#baseline-noise-rule-decidev10-issue-1317)).
+
 **Which runs.** Only the runs whose failure refuses the candidate get an
 excerpt: the baseline and the candidate (the runs that also execute any
 `verification.analysis`). Their pods pass the runner the `diagnose`
 argument. The cross run (the candidate's tests on the base code) is
 expected to fail on almost every verification and runs candidate-written
-tests, so it never keeps its output. Its result line stays exactly as before,
+tests, so it never keeps its output; its failed test digests are logged
+instead, as above. Its result line stays exactly as before,
 and `CrossResultSHA256` stays deterministic. Analysis commands' own output
 is still discarded.
 

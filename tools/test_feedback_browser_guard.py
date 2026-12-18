@@ -1,5 +1,7 @@
 """Failure controls for the disposable Kubernetes guard fixture itself."""
+import contextlib
 import copy
+import io
 import json
 import subprocess
 import unittest
@@ -12,15 +14,26 @@ import validate_feedback_browser_guard as fixture
 class API:
     cluster = '00000000-0000-0000-0000-000000000001'
 
-    def __init__(self, replace_before=None, cleanup_cost=5):
+    def __init__(self, replace_before=None, cleanup_cost=5, predecessor_polls=0, cleanup_linger=0):
         self.namespace = None
         self.creates, self.deletes, self.timeouts = [], [], []
+        self.order = []
         self.residue = False
         self.sequence = 1
         self.now = 0
         self.cleanup_cost = cleanup_cost
         self.replace_before = replace_before
         self.cleanup = False
+        # A previous run's namespace of the same fixed name, still terminating
+        # for predecessor_polls UID polls; and, after a DELETE, the fixture's
+        # own UID still answering for cleanup_linger polls.
+        self.predecessor = 'previous-uid' if predecessor_polls else None
+        self.predecessor_polls = predecessor_polls
+        self.cleanup_linger = cleanup_linger
+        self.deleted_uid, self.linger = None, 0
+
+    def sleep(self, seconds):
+        self.now += seconds
 
     def __call__(self, args, *, input, timeout, **kwargs):
         value = json.loads(input) if input else None
@@ -36,6 +49,7 @@ class API:
             answer = {'metadata': {'uid': self.cluster}}
         elif command[0] == 'create':
             self.creates.append(value['kind'])
+            self.order.append('create ' + value['kind'])
             answer = copy.deepcopy(value)
             self.sequence += 1
             answer.setdefault('metadata', {})['uid'] = f'00000000-0000-0000-0000-{self.sequence:012d}'
@@ -46,11 +60,26 @@ class API:
                 self.residue = True
         elif command[:3] == ['get', 'namespace', 'ai-sdlc-browser'] and '--ignore-not-found' in command:
             # Cleanup's UID poll, or the check for a terminating predecessor.
-            if self.namespace is None:
+            if self.predecessor is not None:
+                if not polled:
+                    self.order.append('predecessor read')
+                    answer = {'metadata': {'name': 'ai-sdlc-browser', 'uid': self.predecessor,
+                                           'deletionTimestamp': '2026-12-17T00:00:00Z'}}
+                else:
+                    self.predecessor_polls -= 1
+                    if self.predecessor_polls <= 0:
+                        self.predecessor = None
+                    self.order.append('predecessor poll')
+                    return SimpleNamespace(returncode=0, stdout=self.predecessor or '', stderr='')
+            elif self.namespace is None:
+                if self.linger:
+                    self.linger -= 1
+                    return SimpleNamespace(returncode=0, stdout=self.deleted_uid, stderr='')
                 return SimpleNamespace(returncode=0, stdout='', stderr='')
-            if polled:
+            elif polled:
                 return SimpleNamespace(returncode=0, stdout=self.namespace['metadata']['uid'], stderr='')
-            answer = copy.deepcopy(self.namespace)
+            else:
+                answer = copy.deepcopy(self.namespace)
         elif command[:3] == ['get', 'namespace', 'ai-sdlc-browser']:
             answer = copy.deepcopy(self.namespace)
             if (self.replace_before == 'network' and self.creates == ['Namespace']
@@ -66,8 +95,10 @@ class API:
             self.deletes.append(value['preconditions']['uid'])
             if self.deletes[-1] != self.namespace['metadata']['uid']:
                 return SimpleNamespace(returncode=1, stdout='', stderr='conflict')
-            # The fixture namespace has no finalizers: it is gone by the next read.
+            # The fixture namespace has no finalizers: it is gone once linger
+            # more polls have still reported its UID (default 0: next read).
             self.cleanup = False
+            self.deleted_uid, self.linger = self.namespace['metadata']['uid'], self.cleanup_linger
             self.namespace = None
             answer = {}
         else:
@@ -79,7 +110,8 @@ class GuardFixtureTests(unittest.TestCase):
     def run_fixture(self, api):
         source = SimpleNamespace(git=lambda *args: b'fixture-head' if args[0] == 'rev-parse' else b'')
         with patch.object(fixture, 'Source', return_value=source), patch.object(
-                fixture.time, 'monotonic', side_effect=lambda: api.now):
+                fixture.time, 'monotonic', side_effect=lambda: api.now), patch.object(
+                fixture.time, 'sleep', side_effect=api.sleep):
             return fixture.verify(['kubectl'], api.cluster, 'fixture@sha256:' + 'a'*64, runner=api)
 
     def test_replacement_cannot_receive_namespaced_post_or_cleanup(self):
@@ -100,6 +132,26 @@ class GuardFixtureTests(unittest.TestCase):
         self.assertEqual(api.timeouts, list(range(70, 25, -5)))
         self.assertEqual(result['cleanupSecondsUsed'], 45)
         self.assertEqual(len(result['cleanup']), 3)
+
+    def test_a_terminating_predecessor_delays_the_namespace_create(self):
+        """#1380: the fixed fixture name's terminating predecessor is awaited
+        before this run's CREATE; checked behaviourally, not in source text."""
+        api = API(predecessor_polls=2)
+        result = self.run_fixture(api)
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(api.order[:4], ['predecessor read', 'predecessor poll',
+                                       'predecessor poll', 'create Namespace'])
+
+    def test_cleanup_budget_counts_the_poll_sleeps(self):
+        """#1380: namespace_gone's 3 s poll sleeps consume the shared cleanup
+        budget, so the per-call timeouts and cleanupSecondsUsed count them."""
+        api = API(cleanup_linger=1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = self.run_fixture(api)
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(api.timeouts, [70, 65, 60, 52, 47, 42, 37, 29, 24, 19, 14])
+        self.assertEqual(result['cleanupSecondsUsed'], 61)
+        self.assertIs(result['cleanup'][-1]['originalNamespaceRemoved'], False)
 
     def test_cleanup_timeout_stops_without_next_namespace(self):
         api = API(cleanup_cost=40)

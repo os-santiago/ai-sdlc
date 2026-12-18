@@ -1829,9 +1829,13 @@ class Cluster:
         return install.run(command, sleep=self.sleep, clock=self.clock, retry_reads=False, retry_limit=limit, **options)
 
     def bound(self, config):
-        """The same tools bound to another kubeconfig (the installer's)."""
+        """The same tools bound to another kubeconfig (the installer's). The
+        copy shares this cluster's deadlines, so a read it makes inside a
+        wait stays within the wait's deadline."""
         runner = install.run if self.run == self.bounded_run else self.run
-        return Cluster(config, self.binaries, runner, self.sleep, self.clock)
+        bound = Cluster(config, self.binaries, runner, self.sleep, self.clock)
+        bound.deadlines = self.deadlines
+        return bound
 
     def get(self, resource, name=None, namespace=None, selector=None, all_namespaces=False):
         """One object (None when absent) or, without a name, the items of a
@@ -1875,7 +1879,8 @@ class Cluster:
 
     def read_runner(self, command, **options):
         options.pop('capture_output', None)
-        options.pop('check', None)
+        if options.pop('check', False):
+            raise ValueError('read_runner runs every read unchecked; check=True is not supported')
         return self.read(command, **options)
 
     def create(self, item):
