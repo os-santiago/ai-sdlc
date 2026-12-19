@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergewriter"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/merging"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
@@ -163,8 +162,7 @@ func Plan(c store.MergeReconciliation) (mergewriter.Plan, bool) {
 	if authority.Digest(c.Payload) != c.PayloadDigest || authority.DecodeStrict(c.Payload, &cmd) != nil || cmd.Version != merging.Version || cmd.ID() != c.RequestID {
 		return mergewriter.Plan{}, false
 	}
-	x := mergegate.Expected{Repository: cmd.Repository, PullRequest: cmd.PullRequest, HeadSHA: cmd.HeadSHA, BaseSHA: cmd.BaseSHA, TreeSHA: cmd.TreeSHA, Branch: cmd.Branch}
-	p, e := mergewriter.PlanMerge(x, cmd.IssueNumber)
+	p, e := mergewriter.PlanMerge(cmd.Expected(), cmd.IssueNumber)
 	if e != nil || p.RequestDigest != c.RequestDigest {
 		return mergewriter.Plan{}, false
 	}
