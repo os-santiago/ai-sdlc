@@ -13,11 +13,11 @@ import sys
 import time
 import uuid
 
-from execution_shards import EXECUTION_SHARDS, STORAGE, package_groups, discover, partition, run_regex
+from execution_shards import (PARTS, package_groups, discover, load_table,
+                              module_prefix, partition, run_regex, slot_preloads)
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER_LABEL = 'ai-sdlc.io/validation-run'
-EXECUTION_PARTS = tuple(f"execution-{i}" for i in range(1, EXECUTION_SHARDS + 1))
 TEST_PACKAGE_TIMEOUT = '40m'
 TEST_PACKAGE_BUDGET_SECONDS = 2400
 BUDGET_WARN_FRACTION = 0.8
@@ -255,10 +255,11 @@ class Run:
             record['seconds'] = round(time.monotonic() - start, 3)
 
     def test_plan(self, runner):
-        """Base and storage package stages, then one
-        stage per deterministic execution shard like quality.yml. Shards run
-        sequentially: this runner owns a single disposable PostgreSQL, while
-        the quality matrix gives every shard its own database."""
+        """Base and storage package stages plus one execution -run stage per
+        slot, mirroring quality.yml: the package slots also run the execution
+        slice the timing table assigns to their slack. Stages run sequentially:
+        this runner owns a single disposable PostgreSQL, while the quality
+        matrix gives every shard its own database."""
         # Package and test discovery feed the plan; mirror their output into a
         # log so a discovery failure leaves inspectable command evidence.
         with (self.output / 'test-plan.log').open('x', encoding='utf-8') as log:
@@ -278,42 +279,49 @@ class Run:
                 groups = package_groups(packages)
             except ValueError as exc:
                 raise ValidationError(str(exc)) from exc
-            plan = []
-            for part, group in groups.items():
-                if self.part in ('all', part):
-                    stage = 'test' if part == 'base' else 'test-storage'
-                    plan.append((stage, ['exec', runner, 'go', 'test', '-json', '-count=1',
-                                         '-timeout=' + TEST_PACKAGE_TIMEOUT, '-p', '1'] + group))
-            if self.part in groups:
-                self.required = {item for item in REQUIRED_TESTS if item[0] != 'internal/execution'
-                                 and (item[0] in STORAGE) == (self.part == 'storage')}
-                return plan
             discovered = self.call(['exec', runner, 'go', 'test', '-list', '.*', execution[0]],
                                    limit=300, check=False)
             log.write(discovered.stdout or '')
             if discovered.returncode:
                 raise ValidationError('Container operation failed; inspect the stage log')
         tests = discover((discovered.stdout or '').splitlines())
-        if len(tests) < EXECUTION_SHARDS:
+        if len(tests) < len(PARTS):
             raise ValidationError('Too few internal/execution tests to shard')
-        if self.part != 'all':
-            plan = []
-        shards = partition(tests)
-        for shard, part in enumerate(EXECUTION_PARTS, 1):
+        table = load_table()
+        if not table['packages']:
+            raise ValidationError('Package timings missing; refresh execution-test-timings.json')
+        prefix = module_prefix(packages)
+        preloads = slot_preloads(groups, prefix, table['packages'])
+        shards = partition(tests, len(preloads), table['tests'], preloads)
+        plan = []
+        for slot, part in enumerate(PARTS):
             if self.part not in ('all', part):
                 continue
-            names = shards[shard - 1]
+            if part in groups:
+                stage = 'test' if part == 'base' else 'test-storage'
+                plan.append((stage, ['exec', runner, 'go', 'test', '-json', '-count=1',
+                                     '-timeout=' + TEST_PACKAGE_TIMEOUT, '-p', '1']
+                                    + groups[part]))
+            names = shards[slot]
             if not names:
-                raise ValidationError(f'Empty execution shard {shard}')
-            if self.part != 'all':
+                if part not in groups:
+                    # Package slots may legitimately carry no execution slice,
+                    # but a test-only slot must never come up empty.
+                    raise ValidationError('Empty execution shard ' + part)
+            else:
+                suffix = part.split('-', 1)[1] if part.startswith('execution-') else part
+                plan.append(('test-execution-' + suffix,
+                             ['exec', runner, 'go', 'test', '-json', '-count=1',
+                              '-timeout=' + TEST_PACKAGE_TIMEOUT,
+                              '-run', run_regex(names), execution[0]]))
+            if self.part == part:
                 # A removed or renamed test must still fail proof collection.
+                group = {path.removeprefix(prefix) for path in groups.get(part, ())}
+                slot_tests = set(names)
                 self.required = {item for item in REQUIRED_TESTS
-                                 if item[0] == 'internal/execution' and
-                                 (item[1] in names or item[1] not in tests)}
-            plan.append(('test-execution-%d' % shard,
-                         ['exec', runner, 'go', 'test', '-json', '-count=1',
-                          '-timeout=' + TEST_PACKAGE_TIMEOUT,
-                          '-run', run_regex(names), execution[0]]))
+                                 if (item[0] == 'internal/execution'
+                                     and (item[1] in slot_tests or item[1] not in tests))
+                                 or (item[0] != 'internal/execution' and item[0] in group)}
         return plan
 
     def budget_summary(self, evidence):
@@ -510,7 +518,7 @@ class Run:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--part', choices=('all', 'base', 'storage', *EXECUTION_PARTS), default='all')
+    parser.add_argument('--part', choices=('all', *PARTS), default='all')
     parser.add_argument('--provider', choices=['auto', 'podman', 'docker'], default='auto')
     parser.add_argument('--timeout', type=int, default=3900, help='Overall work deadline, 60–%d seconds' % MAX_TIMEOUT_SECONDS)
     parser.add_argument('--output', type=Path, help='New private directory for logs and report')

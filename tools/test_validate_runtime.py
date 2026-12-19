@@ -11,14 +11,23 @@ import time
 import unittest
 from unittest.mock import patch
 
+from execution_shards import EXECUTION_SHARDS, PARTS
 from validate_bootstrap_inspection import ProvisionedFixture
-from validate_runtime import (EXECUTION_SHARDS, OWNER_LABEL, REQUIRED_TESTS, Run,
+from validate_runtime import (OWNER_LABEL, REQUIRED_TESTS, Run,
                               TEST_PACKAGE_BUDGET_SECONDS, TEST_PACKAGE_TIMEOUT,
                               ValidationError, budget_warnings, main, test_evidence)
 
 
-PACKAGES = ''.join(f'example/runtime/k8s/internal/{name}\n'
-                   for name in ('execution', 'store', 'podtransport', 'intake'))
+PACKAGES = ''.join(f'example/runtime/k8s/{name}\n'
+                   for name in ('internal/execution', 'internal/store', 'internal/podtransport',
+                                'internal/intake', 'components/migrator/cmd'))
+# Small enough that the fixture's slots all receive an execution slice.
+PACKAGE_TIMINGS = {'internal/store': 20, 'internal/podtransport': 10,
+                   'internal/intake': 5}
+
+
+def table_json(tests, weight=10):
+    return json.dumps({'tests': dict.fromkeys(tests, weight), 'packages': PACKAGE_TIMINGS})
 
 
 class ValidationDriverTests(unittest.TestCase):
@@ -80,7 +89,7 @@ class ValidationDriverTests(unittest.TestCase):
         self.write_go_mod()
         names = sorted(['TestAlpha', 'TestBeta', 'TestDelta', 'TestEpsilon',
                         'TestGamma', 'ExampleFoo', 'FuzzFoo', 'TestÉchec'])
-        table.read_text.return_value = json.dumps(dict.fromkeys(names, 1))
+        table.read_text.return_value = table_json(names)
         names = sorted(set(names).union(name for pkg, name in REQUIRED_TESTS
                                         if pkg == 'internal/execution'))
         outputs = iter([
@@ -92,15 +101,19 @@ class ValidationDriverTests(unittest.TestCase):
         with patch.object(self.run, 'call', side_effect=listed):
             plan = self.run.test_plan('runner')
         stages = dict(plan)
-        self.assertEqual(sorted(stages), ['test'] + sorted(['test-storage'] + [
-            'test-execution-%d' % shard for shard in range(1, EXECUTION_SHARDS + 1)]))
+        self.assertEqual(sorted(stages), sorted(
+            ['test', 'test-storage', 'test-execution-base', 'test-execution-storage']
+            + ['test-execution-%d' % shard for shard in range(1, EXECUTION_SHARDS + 1)]))
         self.assertEqual([arg for stage in ('test', 'test-storage') for arg in stages[stage] if '/' in arg],
-                         ['example/runtime/k8s/internal/' + p for p in ('intake', 'podtransport', 'store')])
+                         ['example/runtime/k8s/' + p for p in (
+                             'components/migrator/cmd', 'internal/intake',
+                             'internal/podtransport', 'internal/store')])
         self.assertIn('-timeout=' + TEST_PACKAGE_TIMEOUT, stages['test'])
         self.assertNotIn('example/runtime/k8s/internal/execution', stages['test'])
         sharded = []
-        for shard in range(1, EXECUTION_SHARDS + 1):
-            args = stages['test-execution-%d' % shard]
+        for stage, args in stages.items():
+            if not stage.startswith('test-execution-'):
+                continue
             self.assertEqual(args[-1], 'example/runtime/k8s/internal/execution')
             regex = args[args.index('-run') + 1]
             for token in filter(None, regex[2:-2].split('|')):
@@ -112,9 +125,11 @@ class ValidationDriverTests(unittest.TestCase):
         self.assertEqual(sorted(sharded), names)
         self.assertEqual(len(sharded), len(set(sharded)))
 
-    def test_parts_partition_full_plan_and_database_proof(self):
+    @patch('execution_shards.TABLE')
+    def test_parts_partition_full_plan_and_database_proof(self, table):
         self.write_go_mod()
         names = sorted(name for pkg, name in REQUIRED_TESTS if pkg == 'internal/execution')
+        table.read_text.return_value = table_json(names)
         def plan(part, tests):
             output = Path(tempfile.mkdtemp(dir=self.path, prefix=part))
             run = Run('docker', self.path, output, self.path / 'cache', 60, {}, part)
@@ -123,32 +138,41 @@ class ValidationDriverTests(unittest.TestCase):
             with patch.object(run, 'call', side_effect=results):
                 return run.test_plan('runner'), run.required
 
-        with patch('validate_runtime.partition', return_value=[names] + [[]] * (EXECUTION_SHARDS - 1)):
-            with self.assertRaisesRegex(ValidationError, 'Empty execution shard 2'):
+        with patch('validate_runtime.partition', return_value=[names] + [[]] * (len(PARTS) - 1)):
+            with self.assertRaisesRegex(ValidationError, 'Empty execution shard execution-2'):
                 plan('execution-2', names)
 
         full, _ = plan('all', names)
-        parts = ['base', 'storage'] + [f'execution-{i}' for i in range(1, EXECUTION_SHARDS + 1)]
+        slices = {'base': full[0:2], 'storage': full[2:4]}
+        slices.update({'execution-%d' % i: [full[3 + i]] for i in range(1, EXECUTION_SHARDS + 1)})
         covered = set()
-        for index, part in enumerate(parts):
+        for index, part in enumerate(PARTS):
             stages, required = plan(part, names)
             shifted, proof = plan(part, ['TestAAAExtra'] + names)
             self.assertEqual(proof, required)
-            if index >= 2:
+            self.assertEqual(stages, slices[part])
+            # Adding an undiscovered test must not move required tests between
+            # slots: compare the execution -run regex before and after.
+            regexes = [args[args.index('-run') + 1]
+                       for stage, args in stages if stage.startswith('test-execution-')]
+            shifted_regexes = [args[args.index('-run') + 1]
+                               for stage, args in shifted if stage.startswith('test-execution-')]
+            self.assertEqual(len(regexes), len(shifted_regexes))
+            for regex, shifted_regex in zip(regexes, shifted_regexes):
                 for name in names:
-                    self.assertEqual(bool(re.search(stages[0][1][-2], name)),
-                                     bool(re.search(shifted[0][1][-2], name)))
+                    self.assertEqual(bool(re.search(regex, name)),
+                                     bool(re.search(shifted_regex, name)))
+            if regexes:
                 _, missing = plan(part, names[1:])
                 self.assertIn(('internal/execution', names[0]), missing)
-            self.assertEqual(stages, [full[index]])
             self.assertFalse(covered & required)
             covered.update(required)
             for package, name in required:
-                self.assertEqual(package == 'internal/execution', index >= 2)
-                if index < 2:
-                    self.assertEqual(package in ('internal/store', 'internal/podtransport'), index == 1)
-                if index >= 2:
-                    self.assertRegex(name, stages[0][1][-2])
+                if package == 'internal/execution':
+                    self.assertRegex(name, stages[-1][1][-2])
+                else:
+                    self.assertEqual(package in ('internal/store', 'internal/podtransport'),
+                                     part == 'storage')
         self.assertEqual(covered, REQUIRED_TESTS)
 
     def test_invalid_part(self):
@@ -168,13 +192,14 @@ class ValidationDriverTests(unittest.TestCase):
                  + PACKAGES +
                  'example/runtime/k8s-unrelated\n')
         names = sorted(name for pkg, name in REQUIRED_TESTS if pkg == 'internal/execution')
-        table.read_text.return_value = json.dumps(dict.fromkeys(names, 1))
+        table.read_text.return_value = table_json(names)
         outputs = iter([noise, '\n'.join(names) + '\n'])
         with patch.object(self.run, 'call',
                           side_effect=lambda *args, **kwargs: subprocess.CompletedProcess([], 0, next(outputs))):
             stages = dict(self.run.test_plan('runner'))
         packages = [token for token in stages['test'] if '/' in token]
-        self.assertEqual(packages, ['example/runtime/k8s/internal/intake'])
+        self.assertEqual(packages, ['example/runtime/k8s/components/migrator/cmd',
+                                    'example/runtime/k8s/internal/intake'])
         for args in stages.values():
             self.assertFalse(any('stretchr' in token or 'checksum' in token for token in args))
 

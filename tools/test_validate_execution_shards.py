@@ -32,10 +32,45 @@ class ExecutionShardsTest(unittest.TestCase):
             for before, after in zip(groups, changed):
                 self.assertEqual(set(before) - {missing}, set(after) - {'TestNew'})
 
+    def test_partition_preloads_shift_the_balance(self):
+        timings = {'TestA': 4, 'TestB': 4, 'TestC': 4, 'TestD': 4}
+        # Slot 0 already carries 8 seconds of package work, so the tests fill
+        # the other slots first and both sides settle at the same total load.
+        groups = shards.partition(timings, 4, timings, preloads=[8, 8, 0, 0])
+        loads = [pre + sum(timings[n] for n in group)
+                 for pre, group in zip([8, 8, 0, 0], groups)]
+        self.assertEqual(loads, [8, 8, 8, 8])
+        flat = shards.partition(timings, 4, timings)
+        for group in flat:
+            self.assertEqual(len(group), 1)
+        with self.assertRaises(ValueError):
+            shards.partition(timings, 2, timings, preloads=[0])
+
     def test_zero_timings_balance_by_count(self):
         timings = dict.fromkeys("ABCDEFG", 0)
         self.assertEqual(shards.partition(timings, 3, timings),
                          [list("ADG"), list("BE"), list("CF")])
+
+    def test_slot_index_maps_matrix_labels(self):
+        self.assertEqual(shards.slot_index('0'), 0)
+        self.assertEqual(shards.slot_index('storage'), 1)
+        for index in range(1, shards.EXECUTION_SHARDS + 1):
+            self.assertEqual(shards.slot_index(str(index)), index + 1)
+        for token in ('6', 'base', '-1', '7'):
+            with self.assertRaises(ValueError, msg=token):
+                shards.slot_index(token)
+
+    def test_slot_preloads_charge_packages_and_shard_zero_overhead(self):
+        groups = {'base': ['m/internal/intake', 'm/internal/merging'],
+                  'storage': ['m/internal/store', 'm/internal/podtransport']}
+        timings = {'internal/store': 200, 'internal/podtransport': 50,
+                   'internal/intake': 40}
+        preloads = shards.slot_preloads(groups, 'm/', timings)
+        self.assertEqual(len(preloads), len(shards.PARTS))
+        # The unknown base package estimates at the median measured package.
+        self.assertEqual(preloads[0], 40 + 50 + shards.BASE_OVERHEAD_SECONDS)
+        self.assertEqual(preloads[1], 250)
+        self.assertEqual(preloads[2:], [0.0] * shards.EXECUTION_SHARDS)
 
     def test_regex(self):
         pattern = shards.run_regex(['TestA.B', 'Example+'])
@@ -50,18 +85,31 @@ class ExecutionShardsTest(unittest.TestCase):
             events = [dict(Package='mod/internal/execution', Action=action, Test=name, Elapsed=1)
                       for action, name in [('pass', 'TestA'), ('fail', 'Example'),
                                            ('pass', 'TestA/sub'), ('run', 'FuzzFoo')]]
-            events.append(dict(events[0], Package='mod/other', Test='TestOther'))
+            events += [dict(Package='mod/internal/store', Action='pass', Elapsed=12.5),
+                       dict(Package='mod/internal/store', Action='pass', Elapsed=9.0),
+                       dict(Package='mod/internal/execution', Action='pass', Elapsed=99.0),
+                       dict(Package='other-mod/pkg', Action='pass', Elapsed=3.0),
+                       dict(Package='mod/internal/execution', Action='pass', Test='TestA/sub2')]
             path.write_text('\n'.join(map(json.dumps, events)))
             with patch.object(shards, 'TABLE', path.with_suffix('.json')):
                 shards.refresh([path])
-                self.assertEqual(json.loads(shards.TABLE.read_text()), {'TestA': 1, 'Example': 1})
+                written = json.loads(shards.TABLE.read_text())
+                self.assertEqual(written['tests'], {'TestA': 1, 'Example': 1})
+                # Non-execution packages land in the package table relativized
+                # to the module prefix; the execution package itself does not.
+                self.assertEqual(written['packages'], {'internal/store': 12.5})
+            path.write_text(json.dumps(dict(Package='mod/internal/execution',
+                                            Action='pass', Test='TestA/sub')))
+            with patch.object(shards, 'TABLE', path.with_suffix('.json')):
+                with self.assertRaisesRegex(ValueError, 'execution timings'):
+                    shards.refresh([path])
 
     def test_workflow_matrices(self):
         workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
         indices = range(1, shards.EXECUTION_SHARDS + 1)
         for workflow, key, values in [
             ('quality', 'shard', ['0', 'storage', *map(str, indices)]),
-            ('local-validation', 'part', ['base', 'storage', *(f'execution-{i}' for i in indices)]),
+            ('local-validation', 'part', list(shards.PARTS)),
         ]:
             content = (workflows / (workflow + '.yml')).read_text()
             self.assertIn(f"{key}: [{', '.join(values)}]", content)
