@@ -1401,7 +1401,7 @@ class OverlayTaskTests(unittest.TestCase):
     def vectors(self):
         return json.loads(OVERLAY_VECTORS.read_text())
 
-    def resolve(self, artifacts, key=None, fail_on=None, extensions=None, corrupt=(), platform=None):
+    def resolve(self, artifacts, key=None, fail_on=None, extensions=None, corrupt=(), platform=None, engine='1.12.2'):
         """Run the resolve step with a recording mvn stub; return the result
         and the recorded invocations (argv, working directory listing).
 
@@ -1415,7 +1415,8 @@ class OverlayTaskTests(unittest.TestCase):
         naming its deployment artifact) and a JUnit engine jar into the
         local repository and lists them with their paths; a requested BOM
         POM manages its platform properties; fail_on='goal:<goal>' fails
-        that goal."""
+        that goal; engine is the listed JUnit Platform engine version (as a
+        BOM managing a versionless engine would select it)."""
         text = step('maven-dependency-overlay', 'resolve')['script']
         with tempfile.TemporaryDirectory() as directory:
             bin_dir, overlay, home, tmp = (Path(directory, n) for n in ('bin', 'overlay', 'home', 'tmp'))
@@ -1424,7 +1425,8 @@ class OverlayTaskTests(unittest.TestCase):
             Path(directory, 'settings.xml').write_text('<settings/>')
             log = Path(directory, 'mvn.log')
             Path(directory, 'stub.json').write_text(json.dumps({'log': str(log), 'fail_on': fail_on or '',
-                                                                'extensions': extensions or {}, 'corrupt': list(corrupt)}))
+                                                                'extensions': extensions or {}, 'corrupt': list(corrupt),
+                                                                'engine': engine}))
             Path(bin_dir, 'mvn').write_text(
                 '#!/usr/bin/python3 -I\n'
                 'import json, os, sys, zipfile\n'
@@ -1440,7 +1442,7 @@ class OverlayTaskTests(unittest.TestCase):
                 '    if goal.endswith(":list"):\n'
                 '        repo = opts["maven.repo.local"]\n'
                 '        arc = os.path.join(repo, "io/quarkus/quarkus-arc/3.33.5/quarkus-arc-3.33.5.jar")\n'
-                '        engine = os.path.join(repo, "org/junit/platform/junit-platform-engine/1.12.2/junit-platform-engine-1.12.2.jar")\n'
+                '        engine = os.path.join(repo, "org/junit/platform/junit-platform-engine/%%s/junit-platform-engine-%%s.jar" %% (stub["engine"], stub["engine"]))\n'
                 '        for path, props in ((arc, "deployment-artifact=io.quarkus\\\\:quarkus-arc-deployment\\\\:3.33.5\\n"\n'
                 '                "conditional-dependencies=io.quarkus\\\\:quarkus-flyway-mysql\\\\:3.33.5 io.quarkus\\\\:x\\\\:\\\\:jar\\\\:3.33.5 bad${x}\\n"), (engine, None)):\n'
                 '            os.makedirs(os.path.dirname(path), exist_ok=True)\n'
@@ -1450,7 +1452,7 @@ class OverlayTaskTests(unittest.TestCase):
                 '                    z.writestr("META-INF/quarkus-extension.properties", props)\n'
                 '        open(opts["outputFile"], "w").write("The following files have been resolved:\\n"\n'
                 '            "   io.quarkus:quarkus-arc:jar:3.33.5:compile:%%s -- module io.quarkus.arc\\n"\n'
-                '            "   org.junit.platform:junit-platform-engine:jar:1.12.2:test:%%s\\n" %% (arc, engine))\n'
+                '            "   org.junit.platform:junit-platform-engine:jar:%%s:test:%%s\\n" %% (arc, stub["engine"], engine))\n'
                 '    sys.exit(1 if stub["fail_on"] == "goal:" + goal else 0)\n'
                 'art = opts["artifact"]\n'
                 'g, a, v, p = (art.split(":") + ["jar"])[:4]\n'
@@ -1582,6 +1584,54 @@ class OverlayTaskTests(unittest.TestCase):
         result, calls, summary, marker, _, _ = self.resolve('a:b:1:pom', platform=self.PLATFORM, fail_on='goal:%s:resolve' % dep)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((summary, marker), (None, None))
+
+    def test_every_derived_download_passes_the_release_check_before_any_request(self):
+        # #1499 audit: a BOM can manage a versionless JUnit Platform engine,
+        # so the launcher version (and every other coordinate the task
+        # derives) names no validated input. Whatever the resolution lists,
+        # no coordinate the release check refuses is ever requested: the
+        # task fails first, before the marker and the result.
+        self.require_java()
+        dep = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1'
+
+        def requested(calls):
+            return [c.split('-Dartifact=')[1].split()[0] for c in calls if '-Dartifact=' in c]
+
+        artifacts = 'io.quarkus.platform:quarkus-bom:3.33.5:pom'
+        # A snapshot or timestamped-snapshot engine: the resolution is
+        # refused as listed, so no launcher (or other derived) request.
+        for engine in ('1.11.0-SNAPSHOT', '1.11.0-snapshot', '1.11.0-20240101.123456-7'):
+            result, calls, summary, marker, _, _ = self.resolve(artifacts, platform=self.PLATFORM, engine=engine)
+            self.assertEqual(result.returncode, 1, (engine, result.stderr))
+            self.assertIn('resolved a snapshot version', result.stderr)
+            self.assertEqual(requested(calls), [artifacts], engine)
+            self.assertNotIn('junit-platform-launcher', '\n'.join(calls))
+            self.assertEqual((summary, marker), (None, None), engine)
+        # A listed engine version the release grammar refuses that is no
+        # snapshot (no leading digit): resolve's own check refuses the
+        # launcher before Maven sees it.
+        result, calls, summary, marker, _, _ = self.resolve(artifacts, platform=self.PLATFORM, engine='v1.11.0')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('refused coordinate org.junit.platform:junit-platform-launcher:v1.11.0:jar', result.stderr)
+        self.assertNotIn('junit-platform-launcher', '\n'.join(requested(calls)))
+        self.assertEqual((summary, marker), (None, None))
+        # The platform properties coordinate is derived from a BOM's: one
+        # the grammar refuses (an artifactId past 128 characters once
+        # suffixed) is never requested.
+        long_bom = 'b' * 120
+        result, calls, summary, marker, _, _ = self.resolve(
+            'g:%s:1.0:pom' % long_bom, platform='bom:g:%s:1.0\ndep:io.quarkus:quarkus-arc:jar:-:compile:-' % long_bom)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('refused coordinate g:%s-quarkus-platform-properties:1.0:properties' % long_bom, result.stderr)
+        self.assertNotIn('quarkus-platform-properties', '\n'.join(requested(calls)))
+        self.assertEqual((summary, marker), (None, None))
+        # Control: a release engine resolves its launcher, and every
+        # requested coordinate passed the check (Maven saw only those).
+        result, calls, summary, _, _, _ = self.resolve(artifacts, platform=self.PLATFORM, engine='1.11.0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(requested(calls)[-1], 'org.junit.platform:junit-platform-launcher:1.11.0:jar')
+        self.assertEqual([c.split()[-1] for c in calls if c.split()[-1].startswith(dep + ':') and '-Dartifact=' not in c],
+                         [dep + ':resolve', dep + ':list'] * 2)
 
     def test_resolve_refuses_an_invalid_platform_list_before_maven(self):
         for value in ('<project/>', 'dep:g:b:jar:-:compile:-', 'bom:g:a:1\nbom:g:a:1', 'bom:g:a:1\n', 'bom:g:a:1-SNAPSHOT',

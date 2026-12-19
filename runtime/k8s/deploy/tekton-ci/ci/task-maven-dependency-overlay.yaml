@@ -188,10 +188,14 @@ spec:
           ''|*"
         ") echo 'invalid artifacts' >&2; exit 2;;
         esac
-        # One release coordinate: the requested ones and the deployment
-        # artifacts of Quarkus extensions (below) pass the same check.
+        # One release coordinate: every coordinate this task downloads, the
+        # requested ones and every one derived below (deployment artifacts,
+        # platform properties, the JUnit Platform launcher), passes this same
+        # check before any request: resolve runs it itself. PACKAGINGS (an
+        # alternation, default jar|pom) is the only part a caller narrows.
+        # release_coordinate COORDINATE [PACKAGINGS]
         release_coordinate() {
-          matches "$1" '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[0-9][0-9A-Za-z._+-]{0,63}:(jar|pom)' \
+          matches "$1" '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}:[0-9][0-9A-Za-z._+-]{0,63}:('"${2:-jar|pom}"')' \
             || { echo 'invalid artifact coordinate' >&2; return 1; }
           local version="${1#*:*:}"
           version="${version%:*}"
@@ -246,9 +250,15 @@ spec:
         # .mvn directory or extension.
         empty="$(mktemp -d /tmp/overlay.XXXXXX)"
         cd "$empty"
+        # resolve COORDINATE [PACKAGINGS] [TRANSITIVE]: the only
+        # dependency:get call. The coordinate, requested or derived, passes
+        # release_coordinate first; a refused one fails the task before any
+        # request (#1499: a BOM-managed snapshot engine must not pull a
+        # snapshot launcher).
         resolve() {
+          release_coordinate "$1" "${2:-jar|pom}" || { echo "refused coordinate $1" >&2; exit 1; }
           echo "Resolving $1"
-          mvn -B -ntp -C -s "$SETTINGS" "-Dmaven.repo.local=$OVERLAY" "$plugin" "-Dartifact=$1" -Dtransitive=true
+          (cd "$empty" && mvn -B -ntp -C -s "$SETTINGS" "-Dmaven.repo.local=$OVERLAY" "$plugin" "-Dartifact=$1" "-Dtransitive=${3:-true}")
         }
         while IFS= read -r line; do
           resolve "$line"
@@ -431,11 +441,26 @@ spec:
           # artifacts and conditional dependencies; round 2 adds the
           # deployment artifacts of those conditional dependencies; round 3
           # resolves what round 2 added. Bounded: no further rounds.
+          # Each round's resolution is listed and must hold release versions
+          # only: a version the BOMs manage or a dependency brings names no
+          # coordinate this task checks, so a snapshot there fails the task
+          # before any download derived from it and before the marker.
+          # The version is the field before the scope, with or without a
+          # classifier; read whole first (a pipe into grep -q under pipefail
+          # could otherwise lose a match to the writer's SIGPIPE).
+          releases_only() {
+            local versions
+            versions="$(awk -F: '/^ +[^ :]+:[^ :]+:/ { sub(/:\/.*$/, ""); print $(NF-1) }' "$1")"
+            if grep -Eiq -- 'SNAPSHOT|-[0-9]{8}[.][0-9]{6}-[0-9]+$' <<< "$versions"; then
+              echo 'the platform dependencies resolved a snapshot version' >&2; exit 1
+            fi
+          }
           while :; do
             round=$((round + 1))
             pmvn "$dir" "$dep:resolve"
-            [ "$round" -lt 3 ] || break
             pmvn "$dir" -DoutputFile="$lists/resolved-$round.txt" -DoutputAbsoluteArtifactFilename=true "$dep:list"
+            releases_only "$lists/resolved-$round.txt"
+            [ "$round" -lt 3 ] || break
             [ "$round" != 1 ] || cp "$lists/resolved-1.txt" "$lists/resolved.txt"
             next=''
             scan "$lists/resolved-$round.txt" "$([ "$round" = 1 ] && echo 1 || echo 0)"
@@ -454,12 +479,12 @@ spec:
             bompom="$OVERLAY/${g//.//}/$a/$v/$a-$v.pom"
             if [ -f "$bompom" ] && grep -qF "<artifactId>$a-quarkus-platform-properties</artifactId>" "$bompom"; then
               echo "Resolving the platform properties of $g:$a:$v"
-              (cd "$empty" && mvn -B -ntp -C -s "$SETTINGS" "-Dmaven.repo.local=$OVERLAY" "$plugin" \
-                "-Dartifact=$g:$a-quarkus-platform-properties:$v:properties" -Dtransitive=false)
+              resolve "$g:$a-quarkus-platform-properties:$v:properties" properties false
             fi
           done <<< "$boms"
           # The launcher surefire fetches at test time for the resolved
-          # JUnit Platform engine.
+          # JUnit Platform engine; resolve refuses a version that is not a
+          # release (a BOM can manage a versionless engine).
           for version in $(sed -n 's/^ *org\.junit\.platform:junit-platform-engine:jar:\([0-9A-Za-z.-]\{1,40\}\):.*/\1/p' "$lists/resolved.txt" | sort -u); do
             resolve "org.junit.platform:junit-platform-launcher:$version:jar"
           done
