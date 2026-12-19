@@ -9,7 +9,14 @@ provider references. One hidden marker per finding,
     <!-- ai-sdlc-finding: <fingerprint> -->
 
 lets a re-run recognize every finding already filed (open or closed), so it
-never files it twice.
+never files it twice. A platform-upgrade issue also carries one marker for
+its manifest and BOM,
+
+    <!-- ai-sdlc-platform: <manifest> <group:artifact> -->
+
+so that while it is open no second platform upgrade is planned for them: a
+second one would ask to change the same installed BOM version, and the BOM's
+new findings keep the per-package path with a reason instead.
 
 Only report-stated facts and fixed templates reach an issue. Model free
 text never does: the issue is the next agent's task input.
@@ -35,6 +42,11 @@ import vuln_schema as schema
 POLICY_SCHEMA = 'ai-sdlc.vulnerability-intake-policy/v1'
 PLAN_SCHEMA = 'ai-sdlc.vulnerability-issue-plan/v1'
 MARKER = re.compile(r'<!-- ai-sdlc-finding: ([0-9a-f]{64}) -->')
+# The manifest and BOM an open platform-upgrade issue reserves (render_platform_upgrade): the
+# manifest in the path character set (checked with clean_path when read) and the group:artifact
+# coordinates in vuln_platform's PACKAGE set.
+PLATFORM_MARKER = re.compile(
+    r'<!-- ai-sdlc-platform: ([A-Za-z0-9._@+/-]{1,1024}) ([A-Za-z0-9_.-]{1,100}:[A-Za-z0-9_.-]{1,100}) -->')
 LABEL = re.compile(r'[^,\n\r]{1,50}')
 MAX_BODY = 60_000
 
@@ -720,6 +732,7 @@ def render_platform_upgrade(manifest, bom, target, covered, not_fixed, policy, a
         '',
         *_references(covered),
         '',
+        f'<!-- ai-sdlc-platform: {manifest} {coordinates} -->',
         *_markers(covered),
     ]
     labels = list(policy['labels']['base']) + [policy['triggerLabel'] if armed else policy['labels']['dependency']]
@@ -765,16 +778,20 @@ def _platform_targets(platform, groups):
         shadowed.update(found)
 
 
-def plan_platform(candidates, platform, policy, project):
+def plan_platform(candidates, platform, policy, project, open_upgrades=None):
     """Platform upgrades for the findings that reach dependency issue planning.
 
     Returns (issues, covered fingerprints, summary, warnings). Findings not covered keep the
     per-package path; a reason is recorded for each one in the summary and, when the upgrade
-    does not fix it, in the warnings and the issue body."""
+    does not fix it, in the warnings and the issue body. open_upgrades is
+    existing_platform_upgrades(): while an open platform-upgrade issue exists for a manifest
+    and BOM, that BOM is excluded from planning — a second open issue would ask to change the
+    same installed BOM version — and its findings keep the per-package path with a reason."""
     issues, covered, summary, warnings = [], set(), [], []
     if not platform:
         return issues, covered, summary, warnings
-    groups, skipped = {}, {}
+    open_upgrades = open_upgrades or {}
+    groups, skipped, blocked = {}, {}, {}
     for finding in candidates:
         manifest = finding['component']['manifest']
         context = platform['manifests'].get(manifest) if platform_bom.eligible(finding) else None
@@ -783,8 +800,13 @@ def plan_platform(candidates, platform, policy, project):
         index, reason = platform_bom.assign(finding, context)
         if index is None:
             skipped.setdefault(manifest, []).append({'finding': finding['id'], 'reason': reason})
-        else:
+            continue
+        bom = context['boms'][index]
+        number = open_upgrades.get((manifest, f'{bom["groupId"]}:{bom["artifactId"]}'))
+        if number is None:
             groups.setdefault((manifest, index), []).append(finding)
+        else:
+            blocked.setdefault((manifest, index), []).append(finding)
     targets, shadowed = _platform_targets(platform, groups)
     for (manifest, index), members in sorted(groups.items()):
         bom = platform['manifests'][manifest]['boms'][index]
@@ -837,6 +859,17 @@ def plan_platform(candidates, platform, policy, project):
         covered |= fixed
         entry.update(armed=armed, covers=[f['id'] for f in chosen])
         summary.append(entry)
+    for (manifest, index), members in sorted(blocked.items()):
+        bom = platform['manifests'][manifest]['boms'][index]
+        coordinates = f'{bom["groupId"]}:{bom["artifactId"]}'
+        number = open_upgrades[(manifest, coordinates)]
+        reason = f'{coordinates} already has an open platform-upgrade issue #{number}'
+        summary.append({'manifest': manifest, 'bom': coordinates, 'from': bom['installed'], 'to': None,
+                        'property': bom['property'], 'armed': False, 'covers': [], 'notFixed': [],
+                        'notPlanned': 'open-issue', 'openIssue': number,
+                        'notCovered': [{'finding': f['id'], 'reason': reason} for f in members]})
+        warnings += [f'{manifest}: not covered by a platform upgrade, {reason}; it keeps the per-package path'
+                     for f in members]
     for manifest, items in sorted(skipped.items()):
         summary.append({'manifest': manifest, 'bom': None, 'notCovered': items})
         warnings += [f'{manifest}: not covered by a platform upgrade, {item["reason"]}; it keeps the per-package path'
@@ -886,6 +919,28 @@ def existing_fingerprints(issues, login=None):
     return found
 
 
+def existing_platform_upgrades(issues, login=None):
+    """(manifest, group:artifact) -> issue number of each open platform-upgrade issue.
+
+    An open platform-upgrade issue reserves its manifest and BOM: a second open issue for them
+    would ask to change the same installed BOM version, so plan excludes the BOM while the issue
+    is open. A closed one reserves nothing — its findings keep their own markers and a new upgrade
+    may be planned. With a login, only issues authored by that account count, exactly as with the
+    finding markers."""
+    found = {}
+    for issue in issues:
+        if not isinstance(issue, dict) or 'pull_request' in issue or type(issue.get('number')) is not int:
+            continue
+        if issue.get('state') != 'open':
+            continue
+        if login is not None and ((issue.get('user') or {}).get('login') or '').lower() != login.lower():
+            continue
+        for manifest, bom in PLATFORM_MARKER.findall(issue.get('body') or ''):
+            if clean_path(manifest) and platform_bom.PACKAGE.fullmatch(bom):
+                found.setdefault((manifest, bom), issue['number'])
+    return found
+
+
 def plan(document, existing_issues, policy, project=None, platform=None):
     """The issues to create, in priority order, and what was skipped and why.
 
@@ -904,7 +959,8 @@ def plan(document, existing_issues, policy, project=None, platform=None):
     pending = [f for f in document['findings'] if f['fingerprint'] not in known
                and schema.severity_at_least(f['severity'], policy['minSeverity'])]
     platform_issues, covered, platform_summary, platform_warnings = plan_platform(
-        [f for f in pending if f['category'] == 'dependency'], platform, policy, project)
+        [f for f in pending if f['category'] == 'dependency'], platform, policy, project,
+        existing_platform_upgrades(existing_issues, policy['intakeLogin']))
     warnings += platform_warnings
     skipped, code, upgrades, deps = [], [], [], {}
     for finding in document['findings']:
