@@ -819,5 +819,307 @@ class AllowlistPropertyTests(unittest.TestCase):
         self.assertGreater(fallback_runs, 20)
 
 
+# ------------------------------------------------------------- effective model: never claim unproven coverage
+
+INSTALLED, CANDIDATE = '3.32.1', '3.40.2.1'
+GUAVA_PIN = ('<dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>'
+             '<version>33.5.0-jre</version></dependency>')
+NESTED_IMPORT = ('<dependency><groupId>org.example</groupId><artifactId>other-bom</artifactId><version>1.0</version>'
+                 '<type>pom</type><scope>import</scope></dependency>')
+# The profiles the real io.quarkus.platform:quarkus-bom 3.32.1 POM carries (build only), trimmed.
+REAL_PROFILES = ('<profiles><profile><id>release</id><build><plugins><plugin><artifactId>maven-gpg-plugin</artifactId>'
+                 '<version>3.2.7</version></plugin></plugins></build></profile><profile><id>releaseCi</id><activation>'
+                 '<property><name>env.CI</name></property></activation><build><pluginManagement><plugins><plugin>'
+                 '<artifactId>maven-gpg-plugin</artifactId></plugin></plugins></pluginManagement></build></profile>'
+                 '</profiles>')
+
+
+def profile(body, activation='<activation><activeByDefault>true</activeByDefault></activation>', ident='compat'):
+    return f'<profile><id>{ident}</id>{activation}{body}</profile>'
+
+
+def bom_with(version, old, new, files=None):
+    """The recorded repository with one BOM POM (only that one) changed."""
+    files = files or recorded_files()
+    path = BOM_PATH.format(v=version)
+    assert old.encode() in files[path], (version, old)
+    files[path] = files[path].replace(old.encode(), new.encode(), 1)
+    return files
+
+
+def coverage_table(issue):
+    return [line for line in issue['body'].split('\n') if line.startswith('| `')]
+
+
+class EffectiveModelTests(unittest.TestCase):
+    """The planner never claims coverage it cannot prove from the BOM as Maven evaluates it (#1498 audit
+    round 3). Every mutation is applied to the installed BOM and to the candidate BOM independently."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.control, cls.control_doc = run_plan()
+        cls.control_issue = platform_issues(cls.control)[0]
+
+    def plan(self, files=None, manifest=None):
+        doc = document()
+        return run_plan(manifest=manifest, repository=memory_repository(files or recorded_files()), doc=doc)[0], doc
+
+    def assert_refused(self, result, doc, what, reason='coverage cannot be proven'):
+        self.assertEqual(platform_issues(result), [])
+        self.assertEqual(result['platform'], [])
+        self.assertFalse(any(i['armed'] for i in result['issues']))
+        self.assertTrue(any(what in w and reason in w and 'platform upgrade not planned' in w
+                            for w in result['warnings']), result['warnings'])
+        # The findings, Guava first, keep the per-package path.
+        guava = by_name(doc, GUAVA)['fingerprint']
+        self.assertTrue(any(guava in i['findings'] and i['kind'] == 'dependency-update' for i in result['issues']))
+        self.assertNotIn('33.7.2-jre', ''.join(i['body'] for i in result['issues']))
+
+    def assert_unchanged(self, result):
+        upgrade = platform_issues(result)[0]
+        self.assertTrue(upgrade['armed'])
+        self.assertEqual(upgrade['title'], self.control_issue['title'])
+        self.assertEqual(upgrade['findings'], self.control_issue['findings'])
+        self.assertEqual(coverage_table(upgrade), coverage_table(self.control_issue))
+
+    def test_the_control_coverage_table(self):
+        self.assertEqual(self.control_issue['title'],
+                         'chore(deps): upgrade quarkus-bom from 3.32.1 to 3.40.2.1 (fixes 62 advisories)')
+        row = '| `com.google.guava:guava` | high | 33.5.0-jre | 33.7.2-android | 33.5.0-jre | 33.7.2-jre |'
+        self.assertEqual(len(coverage_table(self.control_issue)), 13)  # one row per covered finding
+        self.assertTrue(any(line.startswith(row) for line in coverage_table(self.control_issue)))
+
+    def test_the_auditor_probe_an_active_by_default_profile_pin(self):
+        """The audit probe: an activeByDefault profile of the candidate pins Guava 33.5.0-jre."""
+        pin = profile(f'<dependencyManagement><dependencies>{GUAVA_PIN}</dependencies></dependencyManagement>')
+        for version in (CANDIDATE, INSTALLED):
+            with self.subTest(bom=version):
+                result, doc = self.plan(bom_with(version, '</project>', f'<profiles>{pin}</profiles></project>'))
+                self.assert_refused(result, doc, f'quarkus-bom:{version}')
+
+    def test_bom_shapes_that_can_change_what_it_manages(self):
+        cases = {
+            'profile pin, any activation': ('</project>', '<profiles>' + profile(
+                f'<dependencyManagement><dependencies>{GUAVA_PIN}</dependencies></dependencyManagement>',
+                '<activation><property><name>!skip</name></property></activation>') + '</profiles></project>'),
+            'profile pin, no activation': ('</project>', '<profiles>' + profile(
+                f'<dependencyManagement><dependencies>{GUAVA_PIN}</dependencies></dependencyManagement>', '')
+                + '</profiles></project>'),
+            'profile BOM import': ('</project>', '<profiles>' + profile(
+                f'<dependencyManagement><dependencies>{NESTED_IMPORT}</dependencies></dependencyManagement>')
+                + '</profiles></project>'),
+            'profile beside an inert one': ('</project>', REAL_PROFILES.replace('</profiles>', profile(
+                '<dependencyManagement/>') + '</profiles>') + '</project>'),
+            'profile relocation': ('</project>', '<profiles>' + profile(
+                '<distributionManagement><relocation><version>1</version></relocation></distributionManagement>')
+                + '</profiles></project>'),
+            'parent POM': ('<packaging>pom</packaging>', '<packaging>pom</packaging><parent><groupId>org.example</groupId>'
+                           '<artifactId>parent</artifactId><version>1</version></parent>'),
+            'nested BOM import': ('<dependencies>', f'<dependencies>{NESTED_IMPORT}'),
+            'relocation': ('</project>', '<distributionManagement><relocation><groupId>org.example</groupId>'
+                           '</relocation></distributionManagement></project>'),
+            'Maven 4.1 model': ('<modelVersion>4.0.0</modelVersion>', '<modelVersion>4.1.0</modelVersion>'),
+            'unknown element': ('</project>', '<mixins><mixin><groupId>org.example</groupId></mixin></mixins></project>'),
+        }
+        for name, (old, new) in cases.items():
+            for version in (INSTALLED, CANDIDATE):
+                with self.subTest(case=name, bom=version):
+                    result, doc = self.plan(bom_with(version, old, new))
+                    self.assert_refused(result, doc, f'quarkus-bom:{version}')
+        for version in (INSTALLED, CANDIDATE):
+            with self.subTest(case='interpolated scope', bom=version):
+                result, doc = self.plan(bom_with(version, '<artifactId>guava</artifactId>',
+                                                 '<artifactId>guava</artifactId><scope>${s}</scope>'))
+                self.assert_refused(result, doc, f'quarkus-bom:{version}', 'interpolated coordinates')
+
+    def test_inert_profiles_change_nothing(self):
+        """Profiles that cannot touch dependencyManagement (the real Quarkus BOM's release profiles,
+        properties, plugin builds) keep the decision and the coverage table, whatever their activation."""
+        inert = {
+            'real Quarkus profiles': REAL_PROFILES,
+            'active properties and build': '<profiles>' + profile(
+                '<properties><guava.version>33.5.0-jre</guava.version></properties><build/><dependencies>'
+                f'{GUAVA_PIN}</dependencies>') + '</profiles>',
+        }
+        for name, profiles in inert.items():
+            for version in (INSTALLED, CANDIDATE):
+                with self.subTest(case=name, bom=version):
+                    self.assert_unchanged(self.plan(bom_with(version, '</project>', profiles + '</project>'))[0])
+
+    def test_module_shapes_that_can_change_what_it_pins(self):
+        text = pom().decode()
+        native = '<id>native</id>'
+        cases = {
+            'parent POM': ('<modelVersion>4.0.0</modelVersion>', '<modelVersion>4.0.0</modelVersion><parent><groupId>'
+                           'org.example</groupId><artifactId>parent</artifactId><version>1</version></parent>',
+                           'parent POM'),
+            'profile pin': (native, native + f'<dependencyManagement><dependencies>{GUAVA_PIN}</dependencies>'
+                            '</dependencyManagement>', 'profile with dependencyManagement'),
+            'profile BOM import': (native, native + f'<dependencyManagement><dependencies>{NESTED_IMPORT}'
+                                   '</dependencies></dependencyManagement>', 'profile with dependencyManagement'),
+            'Maven 4.1 model': ('<modelVersion>4.0.0</modelVersion>', '<modelVersion>4.1.0</modelVersion>',
+                                'not a Maven 4.0.0 model'),
+        }
+        for name, (old, new, reason) in cases.items():
+            with self.subTest(case=name):
+                self.assertIn(old, text)
+                result, doc = self.plan(manifest=text.replace(old, new, 1).encode())
+                self.assert_refused(result, doc, 'The manifest', reason)
+
+    def test_randomized_profiles_arm_only_when_inert(self):
+        """Random profiles (any activation, inert or dependencyManagement bodies) in a random BOM,
+        installed or candidate: armed iff every profile is inert, and then the table is unchanged."""
+        import random
+        rng = random.Random(14983)
+        activations = ['', '<activation><activeByDefault>true</activeByDefault></activation>',
+                       '<activation><activeByDefault>false</activeByDefault></activation>',
+                       '<activation><jdk>[17,)</jdk></activation>', '<activation><os><family>unix</family></os></activation>',
+                       '<activation><property><name>env.CI</name></property></activation>',
+                       '<activation><file><exists>pom.xml</exists></file></activation>']
+        inert = ['<build><plugins/></build>', '<properties><x>1</x></properties>', f'<dependencies>{GUAVA_PIN}</dependencies>',
+                 '<repositories/>', '<modules/>']
+        live = [f'<dependencyManagement><dependencies>{GUAVA_PIN}</dependencies></dependencyManagement>',
+                f'<dependencyManagement><dependencies>{NESTED_IMPORT}</dependencies></dependencyManagement>',
+                '<dependencyManagement><dependencies><dependency><groupId>io.netty</groupId><artifactId>netty-handler'
+                '</artifactId><version>4.1.999.Final</version></dependency></dependencies></dependencyManagement>',
+                '<distributionManagement><relocation/></distributionManagement>', '<unknown/>']
+        seen = {True: 0, False: 0}
+        versions = [p.split('/')[-2] for p in recorded_files() if p.endswith('.pom')]
+        for iteration in range(60):
+            version = rng.choice(versions)
+            profiles, refused = [], False
+            for index in range(rng.randint(1, 3)):
+                bodies = rng.sample(inert, rng.randint(0, 2))
+                if rng.random() < 0.4:
+                    bodies.append(rng.choice(live))
+                    refused = True
+                rng.shuffle(bodies)
+                profiles.append(profile(''.join(bodies), rng.choice(activations), f'p{index}'))
+            files = bom_with(version, '</project>', '<profiles>' + ''.join(profiles) + '</profiles></project>')
+            seen[refused] += 1
+            with self.subTest(iteration=iteration, bom=version, refused=refused):
+                result, doc = self.plan(files)
+                if refused:
+                    self.assert_refused(result, doc, f'quarkus-bom:{version}')
+                else:
+                    self.assert_unchanged(result)
+        self.assertGreater(min(seen.values()), 10)
+
+
+# ------------------------------------------------------------- review threads (#1498)
+
+EARLIER_BOM = ('<?xml version="1.0" encoding="UTF-8"?><project xmlns="http://maven.apache.org/POM/4.0.0">'
+               '<modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>a-bom</artifactId>'
+               '<version>{v}</version><packaging>pom</packaging><dependencyManagement><dependencies>{managed}'
+               '</dependencies></dependencyManagement></project>')
+
+
+def managed_entry(group, artifact, version):
+    return f'<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId><version>{version}</version></dependency>'
+
+
+def with_earlier_import(files, later):
+    """The module imports org.example:a-bom:1.0 before quarkus-bom; a-bom 1.0 manages vertx-core at the
+    installed version, and a-bom 1.1 fixes it while also managing guava at `later`."""
+    files = dict(files)
+    files['org/example/a-bom/maven-metadata.xml'] = (
+        b'<?xml version="1.0" encoding="UTF-8"?><metadata><groupId>org.example</groupId><artifactId>a-bom</artifactId>'
+        b'<versioning><versions><version>1.0</version><version>1.1</version></versions></versioning></metadata>')
+    files['org/example/a-bom/1.0/a-bom-1.0.pom'] = EARLIER_BOM.format(
+        v='1.0', managed=managed_entry('io.vertx', 'vertx-core', '4.5.25')).encode()
+    files['org/example/a-bom/1.1/a-bom-1.1.pom'] = EARLIER_BOM.format(
+        v='1.1', managed=managed_entry('io.vertx', 'vertx-core', '4.5.36')
+        + (managed_entry('com.google.guava', 'guava', later) if later else '')).encode()
+    manifest = pom().decode().replace(
+        '<dependencyManagement>\n        <dependencies>',
+        '<dependencyManagement>\n        <dependencies>' + managed_entry('org.example', 'a-bom', '1.0')
+        .replace('</version>', '</version><type>pom</type><scope>import</scope>'), 1)
+    return files, manifest.encode()
+
+
+class ReviewThreadTests(unittest.TestCase):
+    def test_an_earlier_import_upgraded_in_the_same_plan_shadows_a_later_bom(self):
+        """Maven applies the first import that manages a package: when a-bom (first) moves to 1.1 and
+        1.1 manages Guava 33.5.0-jre, quarkus-bom's 33.7.2-jre is not what the module gets."""
+        doc = document()
+        files, manifest = with_earlier_import(recorded_files(), '33.5.0-jre')
+        result = run_plan(manifest=manifest, repository=memory_repository(files), doc=doc)[0]
+        upgrades = {i['title'].split(' from ')[0]: i for i in platform_issues(result)}
+        guava, vertx = by_name(doc, GUAVA)['fingerprint'], by_name(doc, 'io.vertx:vertx-core')['fingerprint']
+        self.assertEqual(upgrades['chore(deps): upgrade a-bom']['findings'], [vertx])
+        quarkus = upgrades['chore(deps): upgrade quarkus-bom']
+        self.assertNotIn(guava, quarkus['findings'])
+        self.assertNotIn(vertx, quarkus['findings'])
+        self.assertFalse(any(line.startswith('| `com.google.guava:guava`') for line in coverage_table(quarkus)))
+        self.assertTrue(any('com.google.guava:guava' in w and 'a-bom 1.1, imported earlier' in w
+                            and 'first import that manages' in w for w in result['warnings']), result['warnings'])
+        self.assertTrue(any(guava in i['findings'] for i in result['issues'] if i['kind'] == 'dependency-update'))
+        # Control: when a-bom 1.1 does not manage Guava, quarkus-bom still covers it.
+        files, manifest = with_earlier_import(recorded_files(), None)
+        result = run_plan(manifest=manifest, repository=memory_repository(files), doc=doc)[0]
+        quarkus = next(i for i in platform_issues(result) if 'quarkus-bom' in i['title'])
+        self.assertIn(guava, quarkus['findings'])
+
+    def test_an_oversized_platform_issue_falls_back_instead_of_aborting(self):
+        from unittest import mock
+        doc = document()
+        policy = issues.load_policy(POLICY)
+        bound = len(platform_issues(run_plan(doc=doc)[0])[0]['body']) - 1
+        with mock.patch.object(issues, 'MAX_BODY', bound):
+            planned, covered, summary, warnings = issues.plan_platform(
+                [f for f in doc['findings'] if f['category'] == 'dependency'], context(doc), policy, CONTRACT)
+        self.assertEqual((planned, covered), ([], set()))  # nothing covered: every finding keeps its path
+        self.assertTrue(any(f'body would exceed {bound} characters' in w for w in warnings), warnings)
+        self.assertEqual((summary[0]['to'], summary[0]['armed'], summary[0]['notPlanned']), (None, False, 'body-size'))
+
+    def test_equal_releases_rank_in_a_stable_order(self):
+        for versions in (['1.1.0', '1.1', '1.2'], ['1.1', '1.2', '1.1.0'], ['1.2', '1.1.0', '1.1']):
+            self.assertEqual(platform.candidates(set(versions), '1.0'), ['1.1', '1.1.0', '1.2'])
+        bom = {'candidates': [['1.1.0', {'a:b': '2'}], ['1.1', {'a:b': '2'}]]}
+        finding = {'fingerprint': 'f', 'component': {'name': 'a:b', 'fixedVersion': '2'}}
+        self.assertEqual(platform.select(bom, [finding])[0], '1.1')
+
+    def test_a_deeply_nested_pom_never_exhausts_recursion(self):
+        depth = 50_000
+        deep = '<configuration>' + '<x>' * depth + '</x>' * depth + '</configuration>'
+        text = pom().decode().replace('<artifactId>quarkus-maven-plugin</artifactId>',
+                                      '<artifactId>quarkus-maven-plugin</artifactId>' + deep, 1)
+        result = run_plan(manifest=text.encode())[0]  # no RecursionError
+        self.assertEqual(platform_issues(result)[0]['title'],
+                         'chore(deps): upgrade quarkus-bom from 3.32.1 to 3.40.2.1 (fixes 62 advisories)')
+
+    def test_a_truncated_github_response_is_a_fetch_error(self):
+        import http.client
+
+        class Response:
+            status, headers = 200, None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, limit):
+                raise http.client.IncompleteRead(b'partial')
+
+        class Opener:
+            def open(self, request, timeout=None):
+                return Response()
+        with self.assertRaises(fetch.FetchError):
+            fetch.GitHub('', opener=Opener()).get_raw('/repos/o/r/contents/pom.xml')
+
+    def test_an_oversized_manifest_file_is_read_bounded_and_falls_back(self):
+        import types
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'pom.xml'
+            path.write_bytes(pom() + b'<!--' + b'x' * (4 * platform.MAX_MANIFEST_BYTES) + b'-->')
+            args = types.SimpleNamespace(manifest_file=[f'pom.xml={path}'], maven_repository=None,
+                                         maven_repository_dir=str(MAVEN))
+            with redirect_stderr(io.StringIO()):
+                result = cli.platform_context(args, issues.load_policy(POLICY), document(), None)
+        self.assertEqual(result['manifests'], {})
+        self.assertTrue(any('exceeds the size bound' in w for w in result['warnings']), result['warnings'])
+
 if __name__ == '__main__':
     unittest.main()

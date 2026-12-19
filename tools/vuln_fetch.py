@@ -117,7 +117,7 @@ class GitHub:
         except urllib.error.HTTPError as error:
             error.close()
             raise FetchError(f'GitHub {method} {path.split("?")[0]} failed with HTTP {error.code}') from None
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):  # IncompleteRead on a truncated response
             raise FetchError(f'GitHub {method} {path.split("?")[0]} failed') from None
         if len(raw) > MAX_PAGE_BYTES:
             raise FetchError('GitHub response exceeded the size bound')

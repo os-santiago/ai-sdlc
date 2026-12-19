@@ -34,6 +34,19 @@ Invariants (everything else fails closed):
   undecodable bytes), no DTD or entity declaration, bounded size.
 - Structure: a singleton element that appears twice is ambiguous and raises
   PlatformError (a missing one is simply absent).
+- Effective model: coverage is claimed only from dependencyManagement that
+  Maven would apply exactly as read, whatever profiles are active. The
+  planner never emulates parent inheritance, profile activation, nested BOM
+  imports or relocation; a model where any of them could change what a BOM
+  manages, or what a module pins, is refused (check_bom_model,
+  check_module_model):
+  - BOM (the installed one and every candidate alike): modelVersion 4.0.0,
+    no parent, only known top-level elements, no relocation, no managed entry
+    of scope import (or with an interpolated scope), and every profile holds
+    only elements that cannot touch dependencyManagement (id, activation,
+    build, ...), so a profile's activation never needs evaluating.
+  - Module pom: modelVersion 4.0.0, no parent, and no profile with
+    dependencyManagement (a profile-scoped pin or BOM import).
 
 Rendering and arming live in vuln_issues (render_platform_upgrade, plan).
 """
@@ -82,6 +95,12 @@ def _version_key(version):
     return numbers
 
 
+def _ordered(left, right):
+    """compare, with the version string as a stable tie-break for equal releases (1.1 and 1.1.0), so
+    ranking never depends on set or input order."""
+    return compare(left, right) or (left > right) - (left < right)
+
+
 def compare(left, right):
     """The one comparator for ranking and fix checks, on VERSION_GRAMMAR versions only: numeric
     segments in order, trailing zeros ignored; Final is the release itself and jre/android are
@@ -104,7 +123,7 @@ def candidates(versions, installed):
         raise PlatformError('the installed BOM version is outside the supported grammar')
     line = major(installed)
     found = {v for v in versions if valid_version(v) and major(v) == line and compare(v, installed) > 0}
-    return sorted(found, key=functools.cmp_to_key(compare))
+    return sorted(found, key=functools.cmp_to_key(_ordered))
 
 
 # ---------------------------------------------------------------- XML
@@ -197,6 +216,7 @@ def analyze_pom(raw):
     root = parse_xml(raw, MAX_MANIFEST_BYTES, where)
     if _local(root.tag) != 'project':
         raise PlatformError('The manifest is not a Maven project')
+    check_module_model(root, where)
     properties = _properties(root, where)
 
     def resolve(text):
@@ -295,18 +315,19 @@ def _property_readers(root, prop, bom, group, resolve):
                       ['project', 'build', 'pluginManagement', 'plugins', 'plugin'])
     where = 'The manifest'
 
-    def walk(node, parent, chain):
-        names = chain + [_local(node.tag)]
-        if prop in node.tag and names != ['project', 'properties', prop]:
+    def visit(node, parent, depth, prefix):
+        # prefix: the element names from the root, kept only to the depth the checks read (6).
+        name = _local(node.tag)
+        if prop in node.tag and (depth, prefix) != (3, ('project', 'properties', prop)):
             return False
         if any(prop in k or prop in v for k, v in node.attrib.items()) or prop in (node.tail or ''):
             return False
         if prop in (node.text or ''):
-            if (node.text or '').strip() != ref or len(node) or names[-1] != 'version':
+            if (node.text or '').strip() != ref or len(node) or name != 'version':
                 return False
             if parent is bom:
                 pass
-            elif (names[:-1] in plugin_parents
+            elif (depth in (5, 6) and list(prefix[:-1]) in plugin_parents
                   and resolve(_leaf(parent, 'groupId', where) or 'org.apache.maven.plugins') == group):
                 artifact = resolve(_leaf(parent, 'artifactId', where))
                 if artifact is None:
@@ -314,15 +335,87 @@ def _property_readers(root, prop, bom, group, resolve):
                 plugins.add(f'{group}:{artifact}')
             else:
                 return False
-        return all(walk(c, node, names) for c in node)
+        return True
 
-    return sorted(plugins) if walk(root, None, []) else None
+    # Iterative (an explicit stack) with a bounded prefix, so a deeply nested but size-bounded pom
+    # exhausts neither recursion nor memory.
+    stack = [(root, None, 1, (_local(root.tag),))]
+    while stack:
+        node, parent, depth, prefix = stack.pop()
+        if not visit(node, parent, depth, prefix):
+            return None
+        stack.extend((c, node, depth + 1, prefix + (_local(c.tag),) if depth < 6 else prefix) for c in reversed(node))
+    return sorted(plugins)
+
+
+# ---------------------------------------------------------------- effective model
+
+MODEL_VERSION = '4.0.0'
+# The top-level elements of the 4.0.0 model that cannot change the dependencyManagement a BOM exports
+# to an importer, once relocation, profiles and nested imports are checked. Anything else (parent, a
+# newer model's mixins, an unknown element) refuses the BOM.
+BOM_TOP_LEVEL = frozenset((
+    'modelVersion', 'groupId', 'artifactId', 'version', 'packaging', 'name', 'description', 'url',
+    'inceptionYear', 'organization', 'licenses', 'developers', 'contributors', 'mailingLists', 'prerequisites',
+    'scm', 'issueManagement', 'ciManagement', 'distributionManagement', 'properties', 'dependencyManagement',
+    'dependencies', 'repositories', 'pluginRepositories', 'build', 'reporting', 'modules', 'profiles'))
+# The profile elements that cannot change a BOM's exported dependencyManagement. A profile holding
+# only these is inert for coverage whether or not it is active, so its activation is never
+# evaluated; any other element (dependencyManagement first of all) refuses the BOM. Properties are
+# inert because interpolation is never resolved: a managed version that reads one is unknown, and an
+# interpolated coordinate or scope refuses the BOM.
+BOM_PROFILE_INERT = frozenset((
+    'id', 'activation', 'build', 'reporting', 'modules', 'repositories', 'pluginRepositories', 'dependencies',
+    'properties'))
+
+
+def _element_names(node):
+    return {_local(c.tag) for c in node if isinstance(c.tag, str)}
+
+
+def _model_version(root, where):
+    if _leaf(root, 'modelVersion', where) != MODEL_VERSION:
+        raise PlatformError(f'{where} is not a Maven {MODEL_VERSION} model; coverage cannot be proven')
+
+
+def _profiles(root):
+    return [p for section in _children(root, 'profiles') for p in _children(section, 'profile')]
+
+
+def check_module_model(root, where):
+    """Refuse a module pom whose effective dependencyManagement depends on what the planner does not
+    read: a parent POM (its pins win over the module's imports) or a profile with
+    dependencyManagement (a profile-scoped pin or BOM import, whose activation is not evaluated)."""
+    _model_version(root, where)
+    if _children(root, 'parent'):
+        raise PlatformError(f'{where} inherits from a parent POM, whose dependencyManagement is not read; '
+                            'coverage cannot be proven')
+    if any(_children(profile, 'dependencyManagement') for profile in _profiles(root)):
+        raise PlatformError(f'{where} has a profile with dependencyManagement (a pin or BOM import whose activation '
+                            'is not evaluated); coverage cannot be proven')
+
+
+def check_bom_model(root, what):
+    """Refuse a BOM whose exported dependencyManagement may differ from its own top-level list as
+    read (BOM_TOP_LEVEL, BOM_PROFILE_INERT, no relocation). Nested imports: managed_versions."""
+    _model_version(root, what)
+    unknown = _element_names(root) - BOM_TOP_LEVEL
+    if unknown:
+        # Element names are input and never echoed; parent is named because it is the common case.
+        detail = 'inherits from a parent POM' if unknown == {'parent'} else 'declares an element outside the model'
+        raise PlatformError(f'{what} {detail}, which can change what it manages; coverage cannot be proven')
+    if any(_children(section, 'relocation') for section in _children(root, 'distributionManagement')):
+        raise PlatformError(f'{what} is relocated; coverage cannot be proven')
+    if any(_element_names(profile) - BOM_PROFILE_INERT for profile in _profiles(root)):
+        raise PlatformError(f'{what} has a profile that can change its dependencyManagement (profile activation is '
+                            'not evaluated); coverage cannot be proven')
 
 
 # ---------------------------------------------------------------- BOM and metadata
 
 def managed_versions(raw, what):
-    """group:artifact -> version from a BOM's own dependencyManagement. Entries with a classifier
+    """group:artifact -> version from a BOM's own dependencyManagement, refused unless that list is
+    exactly what Maven exports to an importer (check_bom_model; a nested import). Entries with a classifier
     or a non-jar type are skipped. Interpolation is never resolved: an interpolated groupId,
     artifactId, type or classifier refuses the BOM, and a version outside VERSION_GRAMMAR
     (interpolated included) is recorded as unknown (None), so it never counts as a fix. A
@@ -330,16 +423,22 @@ def managed_versions(raw, what):
     root = parse_xml(raw, MAX_POM_BYTES, what)
     if _local(root.tag) != 'project':
         raise PlatformError(f'{what} is not a Maven project')
+    check_bom_model(root, what)
     _properties(root, what)  # validated for duplicates; never used to resolve interpolation
     managed = {}
     section = _path(root, what, 'dependencyManagement', 'dependencies')
     for dependency in _children(section, 'dependency') if section is not None else []:
         group, artifact, version = (_leaf(dependency, 'groupId', what), _leaf(dependency, 'artifactId', what),
                                     _leaf(dependency, 'version', what))
-        if any('$' in (_leaf(dependency, f, what) or '') for f in ('groupId', 'artifactId', 'type', 'classifier')):
-            # An interpolated coordinate could be any package, including one listed literally: it
-            # cannot establish what the BOM manages, so the BOM is refused.
+        if any('$' in (_leaf(dependency, f, what) or '')
+               for f in ('groupId', 'artifactId', 'type', 'classifier', 'scope')):
+            # An interpolated coordinate could be any package, including one listed literally, and an
+            # interpolated scope could be import: it cannot establish what the BOM manages, so the
+            # BOM is refused.
             raise PlatformError(f'{what} manages a package with interpolated coordinates')
+        if _leaf(dependency, 'scope', what) == 'import':
+            # A nested BOM import manages packages this list does not show, and it is not walked.
+            raise PlatformError(f'{what} imports another BOM, which is not read; coverage cannot be proven')
         if _leaf(dependency, 'classifier', what) or (_leaf(dependency, 'type', what) or 'jar') != 'jar':
             continue
         if not (group and artifact and COORDINATE.fullmatch(group) and COORDINATE.fullmatch(artifact)):
@@ -519,7 +618,7 @@ def select(bom, findings):
     or (None, empty) when no candidate fixes any. Ranking and fix checks use compare only."""
     best, chosen = 0, (None, frozenset())
     ordered = sorted((c for c in bom['candidates'] if valid_version(c[0])),
-                     key=functools.cmp_to_key(lambda a, b: compare(a[0], b[0])))
+                     key=functools.cmp_to_key(lambda a, b: _ordered(a[0], b[0])))
     for version, managed in ordered:
         fixed = frozenset(f['fingerprint'] for f in findings if fixes(managed.get(f['component']['name']), f))
         if len(fixed) > best:

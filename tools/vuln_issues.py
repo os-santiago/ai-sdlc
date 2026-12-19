@@ -725,6 +725,44 @@ def render_platform_upgrade(manifest, bom, target, covered, not_fixed, policy, a
             'findings': [f['fingerprint'] for f in covered], 'severity': severity, 'kind': 'platform-upgrade'}
 
 
+def _platform_targets(platform, groups):
+    """The target of each (manifest, BOM index) group, {key: (version, fixed fingerprints)}, and the
+    findings an earlier import shadows, {fingerprint: reason}.
+
+    Maven applies the first import that manages a package. assign() gives a finding to the first
+    import that manages it at the installed versions, but an earlier import planned for an upgrade
+    in the same run may manage it at its target: then that import, not the finding's own BOM,
+    selects the version, so the finding is not covered by its BOM. Removing a finding can change a
+    group's target, so this repeats until no new finding is shadowed (the set only grows)."""
+    shadowed = {}
+    while True:
+        targets = {key: platform_bom.select(platform['manifests'][key[0]]['boms'][key[1]],
+                                            [f for f in members if f['fingerprint'] not in shadowed])
+                   for key, members in groups.items()}
+        found = {}
+        for (manifest, index), members in groups.items():
+            fixed = targets[(manifest, index)][1]
+            for finding in members:
+                if finding['fingerprint'] not in fixed:
+                    continue
+                name = finding['component']['name']
+                for earlier in range(index):
+                    target = targets.get((manifest, earlier), (None,))[0]
+                    if target is None:
+                        continue  # not upgraded: at its installed version it does not manage the package
+                    bom = platform['manifests'][manifest]['boms'][earlier]
+                    managed = next((m for v, m in bom['candidates'] if v == target), {})
+                    if name in managed:
+                        found[finding['fingerprint']] = (
+                            f'{bom["artifactId"]} {target}, imported earlier in {manifest} and upgraded in the same '
+                            f'plan, manages {name} {platform_bom.managed_at(bom, target, name) or "at an unknown version"}'
+                            ', and Maven applies the first import that manages a package')
+                        break
+        if not found:
+            return targets, shadowed
+        shadowed.update(found)
+
+
 def plan_platform(candidates, platform, policy, project):
     """Platform upgrades for the findings that reach dependency issue planning.
 
@@ -745,9 +783,10 @@ def plan_platform(candidates, platform, policy, project):
             skipped.setdefault(manifest, []).append({'finding': finding['id'], 'reason': reason})
         else:
             groups.setdefault((manifest, index), []).append(finding)
+    targets, shadowed = _platform_targets(platform, groups)
     for (manifest, index), members in sorted(groups.items()):
         bom = platform['manifests'][manifest]['boms'][index]
-        target, fixed = platform_bom.select(bom, members)
+        target, fixed = targets[(manifest, index)]
         newest = bom['candidates'][-1][0] if bom['candidates'] else None
         not_fixed = []
         for f in members:
@@ -755,7 +794,9 @@ def plan_platform(candidates, platform, policy, project):
                 continue
             name, line = f['component']['name'], platform_bom.major(bom['installed'])
             reach = [v for v, managed in bom['candidates'] if platform_bom.fixes(managed.get(name), f)]
-            if not reach:
+            if f['fingerprint'] in shadowed:
+                reason = shadowed[f['fingerprint']]
+            elif not reach:
                 reason = (f'no {line}.x release of {bom["artifactId"]} after {bom["installed"]} manages {name} at '
                           f'{f["component"]["fixedVersion"]} or later'
                           + (f' (the newest, {newest}, manages {platform_bom.managed_at(bom, newest, name)})'
@@ -781,7 +822,16 @@ def plan_platform(candidates, platform, policy, project):
                 'no project contract was given (--project-manifest)' if project is None else
                 'the project contract protects the manifest (harnessGlobs) or does not publish it '
                 '(publication allow/deny)'))
-        issues.append(render_platform_upgrade(manifest, bom, target, chosen, not_fixed, policy, armed))
+        issue = render_platform_upgrade(manifest, bom, target, chosen, not_fixed, policy, armed)
+        if len(issue['body']) > MAX_BODY:
+            # One issue cannot carry every covered marker: the findings keep the per-package path
+            # (markers are never truncated, so an issue never silently drops a finding).
+            warnings.append(f'{manifest}: platform upgrade to {target} not planned, its body would exceed '
+                            f'{MAX_BODY} characters; its findings keep the per-package path')
+            entry.update(to=None, notPlanned='body-size')
+            summary.append(entry)
+            continue
+        issues.append(issue)
         covered |= fixed
         entry.update(armed=armed, covers=[f['id'] for f in chosen])
         summary.append(entry)
