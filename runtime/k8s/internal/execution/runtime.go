@@ -6,10 +6,12 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/intake"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelbroker"
@@ -227,6 +229,15 @@ func capturedState(record store.CandidateRecord) string {
 	}
 	if trace, err := steptrace.DecodeRecord(record.Trace); err == nil {
 		state += " trace=" + trace.Counts().Attribute()
+	}
+	// The format step's evidence (issue #1512): enumerated outcome and
+	// reason and a file count only, never a path or formatter output.
+	if format, err := candidateformat.DecodeEvidence([]byte(record.Format)); err == nil {
+		state += " format=" + format.Outcome
+		if format.Reason != "" {
+			state += "/" + format.Reason
+		}
+		state += " formatFiles=" + strconv.Itoa(format.Files)
 	}
 	return state
 }

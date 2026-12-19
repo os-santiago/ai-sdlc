@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/modelmailbox"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repositorytests"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
@@ -38,6 +39,7 @@ type TestsRun struct {
 	runs      int
 	imported  bool
 	tests     string // container ID of the tests container seen by Import
+	format    bool   // the format run (repositorytests.RunFormat)
 }
 
 // PlanTestsRun compiles the run and checks, before any effect, that source is
@@ -78,6 +80,11 @@ func PlanTestsRunTree(client *Client, p repositorytests.Pod, admission RuntimeCl
 		run: p.Run, sourceSHA: p.SourceSHA, treeSHA: p.TreeSHA256, tree: tree, runs: repositorytests.Repetitions(p.Run, p.Verification),
 		timeout: time.Duration(p.Verification.TimeoutSeconds) * time.Second, analysis: time.Duration(repositorytests.AnalysisSeconds(p.Run, p.Verification)) * time.Second,
 		services: time.Duration(p.Verification.ServiceReadySeconds()) * time.Second}
+	if p.Run == repositorytests.RunFormat {
+		// One result line after the formatter's two runs; no service.
+		t.format, t.runs, t.analysis, t.services = true, 1, 0, 0
+		t.timeout = 2 * time.Duration(p.Verification.Format.TimeoutSeconds) * time.Second
+	}
 	config, _ := json.Marshal(w.ConfigMap)
 	pod, _ := json.Marshal(w.Pod)
 	if authority.DecodeStrict(config, &t.resources.config) != nil || authority.DecodeStrict(pod, &t.resources.pod) != nil {
@@ -396,9 +403,44 @@ func (t *TestsRun) Import(ctx context.Context, uid string) error {
 	return nil
 }
 
+// ReadFormatResult waits for a format run's pod to succeed, then reads the
+// tests container's bounded log: exactly one candidateformat.Result line,
+// from the same container instance Import observed. The result is untrusted
+// formatter output; candidateformat.Apply decides what of it to keep.
+func (t *TestsRun) ReadFormatResult(ctx context.Context, uid string) (candidateformat.Result, error) {
+	if t == nil || !t.format || t.tests == "" || !resourceUID.MatchString(uid) {
+		return candidateformat.Result{}, ErrTransport
+	}
+	deadline := time.Now().Add(t.resultWindow())
+	if _, err := t.poll(ctx, uid, deadline, func(o testsObservation) bool { return o.phase == core.PodSucceeded }); err != nil {
+		return candidateformat.Result{}, err
+	}
+	if o, err := t.observe(ctx, uid); err != nil || o.phase != core.PodSucceeded || o.tests != t.tests {
+		return candidateformat.Result{}, ErrTransport
+	}
+	r := t.resources
+	limit := int64(candidateformat.MaxResultBytes + 1)
+	raw, err := r.fetch(ctx, r.url("pods", r.pod.Name)+"/log?container=tests&limitBytes="+url.QueryEscape(itoa(limit+1)), "*/*", limit)
+	if err != nil {
+		return candidateformat.Result{}, err
+	}
+	if after, err := t.observe(ctx, uid); err != nil || after.phase != core.PodSucceeded || after.tests != t.tests {
+		return candidateformat.Result{}, ErrTransport
+	}
+	body, ok := bytes.CutSuffix(raw, []byte("\n"))
+	if !ok || bytes.ContainsAny(body, "\n\r") {
+		return candidateformat.Result{}, ErrTransport
+	}
+	result, err := candidateformat.ParseResult(body)
+	if err != nil {
+		return candidateformat.Result{}, ErrTransport
+	}
+	return result, nil
+}
+
 // ReadResult waits for the pod to succeed, then collects (see Collect).
 func (t *TestsRun) ReadResult(ctx context.Context, uid string) ([]repositorytests.Run, []byte, error) {
-	if t == nil || t.tests == "" || !resourceUID.MatchString(uid) {
+	if t == nil || t.format || t.tests == "" || !resourceUID.MatchString(uid) {
 		return nil, nil, ErrTransport
 	}
 	deadline := time.Now().Add(t.resultWindow())
@@ -424,7 +466,7 @@ func (t *TestsRun) resultWindow() time.Duration {
 // (repositorytests.Run.InfrastructureKill), which the decision turns into an
 // infrastructure stop.
 func (t *TestsRun) Collect(ctx context.Context, uid string) ([]repositorytests.Run, []byte, error) {
-	if t == nil || t.tests == "" || !resourceUID.MatchString(uid) {
+	if t == nil || t.format || t.tests == "" || !resourceUID.MatchString(uid) {
 		return nil, nil, ErrTransport
 	}
 	if o, err := t.observe(ctx, uid); err != nil || o.phase != core.PodSucceeded || o.tests != t.tests {

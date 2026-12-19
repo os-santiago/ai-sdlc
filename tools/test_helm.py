@@ -1385,6 +1385,41 @@ class ProjectManifestChartTests(unittest.TestCase):
         values.update(extra)
         return values
 
+    def test_format_step_renders_only_for_a_manifest_formatter(self):
+        """#1512: a manifest with verification.format gives the execution
+        controller one Role in ai-sdlc-verifiers (no list, watch or Secret
+        access) and the worker the variable enabling format pods; without
+        one, or with candidate.formatStep false, the render is unchanged."""
+        before = self.render_values(self.cache_auto_values())
+        self.assertEqual(before.returncode, 0, before.stderr)
+        values = self.cache_auto_values()
+        manifest = json.loads(values['project']['manifestJSON'])
+        manifest['verification']['format'] = {'command': ['mvn', '-o', 'spotless:apply'], 'timeoutSeconds': 60}
+        values['project']['manifestJSON'] = json.dumps(manifest, separators=(',', ':'))
+        on = self.render_values(values)
+        self.assertEqual(on.returncode, 0, on.stderr)
+        docs = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']): d for d in yaml.safe_load_all(on.stdout) if d}
+        old = {(d['kind'], d['metadata'].get('namespace'), d['metadata']['name']) for d in yaml.safe_load_all(before.stdout) if d}
+        # The project ConfigMap's name follows the manifest's content.
+        added = {k for k in set(docs) - old if not (k[0] == 'ConfigMap' and k[2].startswith('ai-sdlc-project-'))}
+        self.assertEqual(added, {('Role', 'ai-sdlc-verifiers', 'execution-format'), ('RoleBinding', 'ai-sdlc-verifiers', 'execution-format')})
+        role = docs[('Role', 'ai-sdlc-verifiers', 'execution-format')]
+        for rule in role['rules']:
+            self.assertFalse({'list', 'watch', 'update', 'patch'} & set(rule['verbs']) and rule['resources'] != ['networkpolicies'], rule)
+            self.assertNotIn('secrets', rule['resources'])
+        binding = docs[('RoleBinding', 'ai-sdlc-verifiers', 'execution-format')]
+        self.assertEqual(binding['subjects'][0]['name'], 'ai-sdlc-execution-controller')
+        worker = next(d for k, d in docs.items() if k[0] == 'Deployment' and k[2].endswith('-worker'))
+        env = {e['name']: e.get('value') for e in worker['spec']['template']['spec']['containers'][0]['env']}
+        self.assertEqual(env.get('AI_SDLC_CANDIDATE_FORMAT'), 'pods')
+        values['candidate']['formatStep'] = False
+        off = self.render_values(values)
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertNotIn('execution-format', off.stdout)
+        self.assertNotIn('AI_SDLC_CANDIDATE_FORMAT', off.stdout)
+        self.assertNotIn('execution-format', before.stdout)
+        self.assertNotIn('AI_SDLC_CANDIDATE_FORMAT', before.stdout)
+
     def test_dependency_cache_auto_is_off_by_default_and_grants_only_bounded_writes(self):
         """#1057: enabled, the verifier may only create and read cache runs
         pinned to the manifest's modules, and the cache sealer may only write

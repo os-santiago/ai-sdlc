@@ -80,6 +80,45 @@ subjects:
     namespace: {{ include "ai-sdlc-k8s-runtime.namespace" . }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: verification-controller}
 ---
+{{- if include "ai-sdlc-k8s-runtime.formatStep" . }}
+{{- /* Format step (issue #1512, docs/operations/project-manifest-installation.md):
+       the execution controller runs a manifest's formatter on an exported
+       candidate in one pod here, before capture. The same verbs as the
+       verification controller: create, read and delete its pod and settings
+       ConfigMap, import the tree through the transfer sidecar (exec), read
+       the runner's single result line (log), read the sealed dependency
+       cache claim, and list the deny-all policy before any create. No list
+       or watch of pods, no Secrets, no PersistentVolumeClaim writes. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: execution-format, namespace: ai-sdlc-verifiers}
+rules:
+  - apiGroups: [""]
+    resources: [pods, configmaps]
+    verbs: [create, get, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [get, create]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: execution-format, namespace: ai-sdlc-verifiers}
+subjects:
+  - kind: ServiceAccount
+    name: ai-sdlc-execution-controller
+    namespace: {{ include "ai-sdlc-k8s-runtime.namespace" . }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: execution-format}
+{{- end }}
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: ai-sdlc-verifier-egress, namespace: {{ include "ai-sdlc-k8s-runtime.namespace" . }}}

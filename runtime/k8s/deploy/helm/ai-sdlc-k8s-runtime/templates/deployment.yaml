@@ -68,6 +68,9 @@ spec:
             - {name: AI_SDLC_MODEL_GATEWAY_SECONDS, value: {{ add $.Values.modelGateway.upstream.seconds 30 | quote }}}
             - {name: AI_SDLC_MODEL_GATEWAY_PROFILE, value: benchmark}
             {{- end }}
+            {{- if and (eq $key "worker") (include "ai-sdlc-k8s-runtime.formatStep" $) }}
+            - {name: AI_SDLC_CANDIDATE_FORMAT, value: pods}
+            {{- end }}
             {{- if and (eq $key "intake") (has $.Values.runtime.mode (list "shadow" "candidate" "verification")) }}
             - {name: AI_SDLC_GITHUB_CREDENTIAL_PATH, value: /etc/ai-sdlc/github/credential.json}
             {{- end }}
