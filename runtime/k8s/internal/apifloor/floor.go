@@ -71,14 +71,23 @@ func Typed(typ, field string) bool {
 }
 
 // Check returns every typed selector of expression whose field the oldest
-// supported API does not have. roots maps a CEL variable (object, oldObject)
-// to the struct its spec field is: "PodSpec" for a Pod policy,
-// "DeploymentSpec" for a Deployment policy. Other fields of the roots
-// (metadata, status) and other variables are not checked. Selectors are
-// followed through fields, list indexes and the comprehension macros (all,
-// exists, exists_one, filter, map), whose variable takes the element type;
-// a selector after dyn(...), a map key or a function result is not checked,
-// as the API server's type checker does not resolve it either.
+// supported API does not have, and every construct a field could hide behind
+// unverified (fail closed: an index into a message, object construction of a
+// typed value, a conditional whose arms' types differ). roots maps a CEL
+// variable (object, oldObject) to the struct its spec field is: "PodSpec" for
+// a Pod policy, "DeploymentSpec" for a Deployment policy; the
+// MutatingAdmissionPolicy construction types Object and OldObject alias
+// object and oldObject, and a dotted key such as "variables.ready" binds a
+// named variable to a floor type ("PodSpec", "[]Container" or a scalar "").
+// Other fields of the roots (metadata, status) and other variables are not
+// checked. Selectors are followed through fields, optional selections (.?f,
+// [?i]), list indexes, groupings and conditionals whose arms share a type,
+// cel.bind variables and the comprehension macros (all, exists, exists_one,
+// filter, map), whose variables take the element type — the index variable
+// of a two-variable form (all(i, c, ...)) is an int and map keeps the
+// transform's type when it resolves to one. A selector after dyn(...), a map
+// key or a function result is not checked, as the API server's type checker
+// does not resolve it either.
 func Check(expression string, roots map[string]string) []string {
 	c := checker{tokens: tokenize(expression), roots: roots}
 	c.scan(0, len(c.tokens), map[string]string{})
@@ -127,21 +136,36 @@ func (c *checker) scan(from, to int, scope map[string]string) {
 	}
 }
 
-// chain checks the chain starting at i, if one does: a root or
-// comprehension variable, or a grouping parenthesis, which keeps the type of
-// the chain it holds ((object.spec).x selects object.spec.x). It returns
-// where the chain ends and its type there ("" when no longer known).
+// chain checks the chain starting at i, if one does: a root, a comprehension
+// or bound variable, a grouping parenthesis, which keeps the type of the
+// chain it holds ((object.spec).x selects object.spec.x), or a cel.bind call.
+// It returns where the chain ends and its type there ("" when no longer
+// known).
 func (c *checker) chain(i, to int, scope map[string]string) (int, string, string, bool) {
 	t := c.tokens[i]
 	if t.kind == 'i' && (i == 0 || c.tokens[i-1].kind != '.') {
-		if typ, path, ok := c.start(t.value, scope); ok && !c.at(i+1, '(') {
+		// cel.bind(name, init, result) is a macro, not a selector: its
+		// variable takes the type init resolves to in result.
+		if t.value == "cel" && c.at(i+1, '.') && c.at(i+2, 'i') && c.tokens[i+2].value == "bind" && c.at(i+3, '(') {
+			return c.bind(i, to, scope)
+		}
+		typ, path, ok := c.start(t.value, scope)
+		if !ok && c.at(i+1, '.') && c.at(i+2, 'i') && !c.at(i+3, '(') {
+			// A namespaced variable bound to a floor type by the caller
+			// (variables.NAME in roots).
+			if bound, ok := c.roots[t.value+"."+c.tokens[i+2].value]; ok {
+				next, typ, path := c.follow(i+3, to, bound, t.value+"."+c.tokens[i+2].value, scope)
+				return next, typ, path, true
+			}
+		}
+		if ok && !c.at(i+1, '(') {
 			next, typ, path := c.follow(i+1, to, typ, path, scope)
 			return next, typ, path, true
 		}
 	}
 	if t.kind == '(' && !c.isCall(i) {
 		end := c.closing(i)
-		if next, typ, path, ok := c.chain(i+1, end, scope); ok && next == end && typ != "" {
+		if typ, path, ok := c.group(i+1, end, scope); ok && typ != "" {
 			if end >= to {
 				return end, "", path, true
 			}
@@ -154,15 +178,139 @@ func (c *checker) chain(i, to int, scope map[string]string) (int, string, string
 	return i, "", "", false
 }
 
+// bind checks the cel.bind(name, init, result) starting at i: init's chains
+// are checked, and result's with name bound to init's type. The call's type
+// is the type result resolves to, so a chain may follow it.
+func (c *checker) bind(i, to int, scope map[string]string) (int, string, string, bool) {
+	open := i + 3
+	end := c.closing(open)
+	parts := c.args(open+1, end)
+	if len(parts) != 3 || parts[0][0]+1 != parts[0][1] || c.tokens[parts[0][0]].kind != 'i' {
+		c.scan(open+1, end, scope)
+		return end + 1, "", "", true
+	}
+	name := c.tokens[parts[0][0]].value
+	typ := ""
+	if init, _, ok := c.group(parts[1][0], parts[1][1], scope); ok {
+		typ = init
+	} else {
+		c.scan(parts[1][0], parts[1][1], scope)
+	}
+	inner := make(map[string]string, len(scope)+1)
+	for k, v := range scope {
+		inner[k] = v
+	}
+	inner[name] = typ
+	next, rtyp, rpath, ok := c.chain(parts[2][0], parts[2][1], inner)
+	if !ok || next != parts[2][1] {
+		c.scan(parts[2][0], parts[2][1], inner)
+		return end + 1, "", "", true
+	}
+	if rtyp == "" {
+		return end + 1, "", "", true
+	}
+	next, rtyp, rpath = c.follow(end+1, to, rtyp, "cel.bind:"+rpath, scope)
+	return next, rtyp, rpath, true
+}
+
+// group resolves the type of the expression in tokens [from, to): a chain
+// consuming it whole, or a conditional cond ? arm : arm whose arms resolve to
+// the same type (nested conditionals too). An arm of unverifiable type
+// (dyn(...), a call result) keeps the conditional unverifiable, like
+// dyn(...); arms of different types cannot be proven and are refused.
+func (c *checker) group(from, to int, scope map[string]string) (string, string, bool) {
+	if next, typ, path, ok := c.chain(from, to, scope); ok && next == to {
+		return typ, path, true
+	}
+	if q, colon, ok := c.ternary(from, to); ok {
+		c.scan(from, q, scope)
+		t1, p1, ok1 := c.group(q+1, colon, scope)
+		t2, p2, ok2 := c.group(colon+1, to, scope)
+		if !ok1 || !ok2 {
+			return "", "", false
+		}
+		if t1 != "" && t1 == t2 {
+			return t1, p1 + " ?: " + p2, true
+		}
+		if t1 != "" && t2 != "" {
+			c.problems = append(c.problems, fmt.Sprintf("(%s ?: %s): the conditional's types %s and %s differ", p1, p2, t1, t2))
+		}
+		return "", "", true
+	}
+	return "", "", false
+}
+
+// ternary locates a conditional cond ? arm : arm in tokens [from, to),
+// returning the ? index and the index of its :; .? optional selectors and
+// bracketed parts do not count, and nested conditionals nest right.
+func (c *checker) ternary(from, to int) (int, int, bool) {
+	depth, q, nested := 0, -1, 0
+	for i := from; i < to; i++ {
+		switch c.tokens[i].kind {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case '?':
+			if depth == 0 && (i == from || c.tokens[i-1].kind != '.') {
+				if q < 0 {
+					q = i
+				} else {
+					nested++
+				}
+			}
+		case ':':
+			if depth == 0 && q >= 0 {
+				if nested > 0 {
+					nested--
+				} else {
+					return q, i, true
+				}
+			}
+		}
+	}
+	return -1, -1, false
+}
+
+// args splits tokens [from, to) at top-level commas (call arguments or the
+// fields of an object construction).
+func (c *checker) args(from, to int) [][2]int {
+	var out [][2]int
+	depth, start := 0, from
+	for i := from; i < to; i++ {
+		switch c.tokens[i].kind {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, [2]int{start, i})
+				start = i + 1
+			}
+		}
+	}
+	return append(out, [2]int{start, to})
+}
+
 // isCall reports whether the parenthesis at i opens a call's arguments.
 func (c *checker) isCall(i int) bool { return i > 0 && c.tokens[i-1].kind == 'i' }
 
-// start resolves a chain's first identifier to its type.
+// start resolves a chain's first identifier to its type. Object and
+// OldObject, the MutatingAdmissionPolicy construction types, alias the
+// object and oldObject roots.
 func (c *checker) start(name string, scope map[string]string) (string, string, bool) {
 	if typ, ok := scope[name]; ok {
 		return typ, name, true
 	}
-	if spec, ok := c.roots[name]; ok {
+	root := name
+	switch name {
+	case "Object":
+		root = "object"
+	case "OldObject":
+		root = "oldObject"
+	}
+	if spec, ok := c.roots[root]; ok {
 		return "object:" + spec, name, true
 	}
 	return "", "", false
@@ -178,40 +326,46 @@ func (c *checker) follow(i, to int, typ, path string, scope map[string]string) (
 			end := c.closing(i)
 			c.scan(i+1, end, scope)
 			typ, path, i = typ[2:], path+"[]", end+1
-		case c.at(i, '.') && c.at(i+1, 'i') && c.at(i+2, '('):
-			name, open := c.tokens[i+1].value, i+2
-			end := c.closing(open)
-			if strings.HasPrefix(typ, "[]") && isMacro(name) && c.at(open+1, 'i') && c.at(open+2, ',') {
-				inner := make(map[string]string, len(scope)+1)
-				for k, v := range scope {
-					inner[k] = v
-				}
-				inner[c.tokens[open+1].value] = typ[2:]
-				c.scan(open+3, end, inner)
-				if name == "filter" {
-					// filter keeps the typed elements; the chain goes on.
-					path, i = path+".filter()", end+1
-					continue
-				}
-			} else {
-				c.scan(open+1, end, scope)
-			}
+		case c.at(i, '[') && typ != "":
+			// object['spec']: an index into a message names a field the
+			// checker cannot verify — refuse rather than skip it.
+			end := c.closing(i)
+			c.scan(i+1, end, scope)
+			c.problems = append(c.problems, fmt.Sprintf("%s[i]: an index into %s names a field the checker cannot verify", path, strings.TrimPrefix(typ, "object:")))
 			return end + 1, "", path
-		case c.at(i, '.') && c.at(i+1, 'i'):
-			field := c.tokens[i+1].value
-			next, known := c.field(typ, field)
-			if next == Untyped {
-				c.problems = append(c.problems, fmt.Sprintf("%s.%s: %s.%s is a resource.Quantity (or a list or map of one), which the API server's CEL types drop", path, field, strings.TrimPrefix(typ, "object:"), field))
-				return i + 2, "", path
+		case c.at(i, '{') && typ != "":
+			// Object construction Type{field: value} on a typed chain: its
+			// fields are verified; values are scanned.
+			end := c.closing(i)
+			c.construction(i+1, end, typ, path, scope)
+			return end + 1, "", path
+		case c.at(i, '.'):
+			j := i + 1
+			optional := c.at(j, '?')
+			if optional {
+				j++ // optional field selection .?field selects field
 			}
-			if !known {
-				c.problems = append(c.problems, fmt.Sprintf("%s.%s: %s has no field %s in %s %s", path, field, strings.TrimPrefix(typ, "object:"), field, floor.Module, floor.Version))
-				return i + 2, "", path
+			if !optional && c.at(j, 'i') && c.at(j+1, '(') {
+				return c.call(j, to, typ, path, scope)
 			}
-			if next == "" {
-				return i + 2, "", path
+			if c.at(j, 'i') {
+				field := c.tokens[j].value
+				next, known := c.field(typ, field)
+				if next == Untyped {
+					c.problems = append(c.problems, fmt.Sprintf("%s.%s: %s.%s is a resource.Quantity (or a list or map of one), which the API server's CEL types drop", path, field, strings.TrimPrefix(typ, "object:"), field))
+					return j + 1, "", path
+				}
+				if !known {
+					c.problems = append(c.problems, fmt.Sprintf("%s.%s: %s has no field %s in %s %s", path, field, strings.TrimPrefix(typ, "object:"), field, floor.Module, floor.Version))
+					return j + 1, "", path
+				}
+				if next == "" {
+					return j + 1, "", path
+				}
+				typ, path, i = next, path+"."+field, j+1
+				continue
 			}
-			typ, path, i = next, path+"."+field, i+2
+			return i, typ, path
 		default:
 			return i, typ, path
 		}
@@ -219,14 +373,87 @@ func (c *checker) follow(i, to int, typ, path string, scope map[string]string) (
 	return i, typ, path
 }
 
+// call checks the .name(args) selector starting at the identifier nameAt: a
+// comprehension macro on a list binds its variables and may keep a type
+// (filter keeps the elements, map keeps the transform's); any other call
+// result is unverifiable and ends the chain.
+func (c *checker) call(nameAt, to int, typ, path string, scope map[string]string) (int, string, string) {
+	name, open := c.tokens[nameAt].value, nameAt+1
+	end := c.closing(open)
+	if strings.HasPrefix(typ, "[]") && isMacro(name) && c.at(open+1, 'i') && c.at(open+2, ',') {
+		inner := make(map[string]string, len(scope)+2)
+		for k, v := range scope {
+			inner[k] = v
+		}
+		args := open + 3
+		if c.at(open+3, 'i') && c.at(open+4, ',') {
+			// The two-variable form binds index or key (an int on a list)
+			// and element.
+			inner[c.tokens[open+1].value] = "int"
+			inner[c.tokens[open+3].value] = typ[2:]
+			args = open + 5
+		} else {
+			inner[c.tokens[open+1].value] = typ[2:]
+		}
+		c.scan(args, end, inner)
+		switch name {
+		case "filter":
+			// filter keeps the typed elements; the chain goes on.
+			return c.follow(end+1, to, typ, path+".filter()", scope)
+		case "map":
+			// map's elements have the transform's type when it resolves.
+			typ = "[]"
+			if parts := c.args(args, end); len(parts) > 0 {
+				last := parts[len(parts)-1]
+				if next, etyp, _, ok := c.chain(last[0], last[1], inner); ok && next == last[1] && etyp != "" {
+					typ += etyp
+				}
+			}
+			return c.follow(end+1, to, typ, path+".map()", scope)
+		}
+	} else {
+		c.scan(open+1, end, scope)
+	}
+	return end + 1, "", path
+}
+
+// construction checks the fields of a Type{field: value} construction of a
+// typed chain at tokens [from, to): each top-level name must be a field of
+// the type (the element type for a list construction); values are scanned.
+func (c *checker) construction(from, to int, typ, path string, scope map[string]string) {
+	typ = strings.TrimPrefix(typ, "[]")
+	for _, part := range c.args(from, to) {
+		if part[0]+1 < part[1] && c.tokens[part[0]].kind == 'i' && c.at(part[0]+1, ':') {
+			field := c.tokens[part[0]].value
+			if next, known := c.field(typ, field); next == Untyped {
+				c.problems = append(c.problems, fmt.Sprintf("%s{%s}: %s.%s is a resource.Quantity (or a list or map of one), which the API server's CEL types drop", path, field, strings.TrimPrefix(typ, "object:"), field))
+			} else if !known {
+				c.problems = append(c.problems, fmt.Sprintf("%s{%s}: %s has no field %s in %s %s", path, field, strings.TrimPrefix(typ, "object:"), field, floor.Module, floor.Version))
+			}
+			c.scan(part[0]+1, part[1], scope)
+			continue
+		}
+		c.scan(part[0], part[1], scope)
+	}
+}
+
 // field returns the type of typ.field; known is false only for a struct of
-// the floor that lacks the field. An opaque type ("") ends the chain.
+// the floor that lacks the field — or for a list or a scalar, which have no
+// fields at all. An opaque type ("") ends the chain.
 func (c *checker) field(typ, field string) (next string, known bool) {
 	if spec, ok := strings.CutPrefix(typ, "object:"); ok {
 		if field == "spec" {
 			return spec, true
 		}
 		return "", true
+	}
+	if strings.HasPrefix(typ, "[]") {
+		// A list's macros and index access are handled by the caller.
+		return "", false
+	}
+	switch typ {
+	case "int", "uint", "double", "string", "bool", "bytes", "duration", "timestamp":
+		return "", false
 	}
 	fields, ok := floor.Types[typ]
 	if !ok {

@@ -40,12 +40,12 @@ class PolicyTest(unittest.TestCase):
         validations = gate.DELIVERY_VALIDATIONS.read_text()
         self.assertEqual(text.count('\n    - expression:'), validations.count('\n- expression:'))
         self.assertIn('dyn(object.spec.template.spec).schedulingGroup', text)
-        # The chart matches the same UPDATE of apps Deployments, with a
-        # wildcard version the type checker skips; the gate names apps/v1.
+        # The chart matches the same UPDATE of apps/v1 Deployments, itself
+        # type-checkable since #1429; the gate names the same match.
         template = (gate.K8S / 'deploy/helm/ai-sdlc-k8s-runtime/templates/delivery.yaml').read_text()
         section = template[template.index('name: ai-sdlc-delivery-controller-deployments'):]
         section = section[:section.index('validations:')]
-        for line in ('- apiGroups: [apps]', 'apiVersions: ["*"]', 'operations: [UPDATE]', 'resources: [deployments]'):
+        for line in ('- apiGroups: [apps]', 'apiVersions: ["v1"]', 'operations: [UPDATE]', 'resources: [deployments]'):
             self.assertIn(line, section)
         self.assertIn('apiVersions: [v1]', text)
         self.assertNotIn('"*"', text)

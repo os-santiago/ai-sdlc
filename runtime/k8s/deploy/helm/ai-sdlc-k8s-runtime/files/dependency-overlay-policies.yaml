@@ -8,6 +8,12 @@
 #
 # Each entry is one ValidatingAdmissionPolicy (spec) and the
 # matchResources of its Deny binding.
+#
+# Every matchConstraints narrows apiVersions to v1: the installed Tekton
+# must serve PipelineRuns as tekton.dev/v1 (the installer preflight
+# requires it) and the core-group kinds serve only v1, so the default
+# matchPolicy Equivalent keeps each match identical while a wildcard
+# version would leave status.typeChecking empty (#1429).
 ai-sdlc-verifier-dependency-overlay-runs:
   # The verifier's overlay PipelineRuns: exactly the shape
   # podtransport.DependencyOverlayRun builds. The catalog policy
@@ -23,7 +29,7 @@ ai-sdlc-verifier-dependency-overlay-runs:
     matchConstraints:
       resourceRules:
         - apiGroups: [tekton.dev]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [CREATE]
           resources: [pipelineruns]
     matchConditions:
@@ -80,7 +86,7 @@ ai-sdlc-ci-overlay-sealer-claims:
     matchConstraints:
       resourceRules:
         - apiGroups: [""]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [CREATE, UPDATE, DELETE]
           resources: [persistentvolumeclaims]
     matchConditions:
@@ -128,7 +134,7 @@ ai-sdlc-ci-overlay-sealer-volumes:
     matchConstraints:
       resourceRules:
         - apiGroups: [""]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [UPDATE]
           resources: [persistentvolumes]
     matchConditions:
@@ -194,7 +200,7 @@ ai-sdlc-ci-overlay-sealer-runs:
     matchConstraints:
       resourceRules:
         - apiGroups: [tekton.dev]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [DELETE]
           resources: [pipelineruns]
     matchConditions:
@@ -219,7 +225,7 @@ ai-sdlc-ci-overlay-sealer-pods:
     matchConstraints:
       resourceRules:
         - apiGroups: [""]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [DELETE]
           resources: [pods]
     matchConditions:
