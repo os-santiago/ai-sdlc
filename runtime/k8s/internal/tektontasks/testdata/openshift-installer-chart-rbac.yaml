@@ -621,7 +621,8 @@
       "verbs": [
         "create",
         "get",
-        "patch"
+        "patch",
+        "list"
       ]
     },
     {

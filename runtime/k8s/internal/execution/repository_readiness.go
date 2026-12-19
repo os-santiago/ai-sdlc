@@ -10,7 +10,6 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/podtransport"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	repositoryreadiness "github.com/os-santiago/ai-sdlc/runtime/k8s/internal/readiness"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/tektontasks"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
 
@@ -59,7 +58,7 @@ func (r Runtime) PollReadiness(ctx context.Context) (repositoryreadiness.Report,
 		}
 		return nil
 	}
-	cluster := func() (tektontasks.Cluster, error) {
+	cluster := func() (repositoryreadiness.Cluster, error) {
 		token, e := ReadBounded(r.TokenPath, 8192)
 		if e != nil {
 			return nil, e

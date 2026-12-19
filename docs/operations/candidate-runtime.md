@@ -475,8 +475,12 @@ Tools are off by default. Enable them at installation:
   installation: each `tekton.tools` entry on `maven-build-test` becomes one
   tool whose targets are the declared `tekton.modules`.
 - The installer also renders the execution controller's Role
-  `ai-sdlc-generator-tools` in `ai-sdlc-ci` (create, get and patch
-  PipelineRuns; create, patch, delete and list candidate ConfigMaps). With
+  `ai-sdlc-generator-tools` in `ai-sdlc-ci` (create, get, patch and list
+  PipelineRuns; create, patch, delete and list candidate ConfigMaps). List
+  lets the repository readiness runner wait for an active CI cache fill of
+  the claimed revision instead of recording `cache-incomplete` (#1487). It
+  covers every PipelineRun in `ai-sdlc-ci`, because a label selector cannot
+  narrow a grant. It includes no watch and no Secret access. With
   generator tools it installs Tekton CI before the runtime chart, so the
   admission policies that bound that Role exist before the grant: runs are
   only the catalog pipelines with build-test under `ai-sdlc-offline`,

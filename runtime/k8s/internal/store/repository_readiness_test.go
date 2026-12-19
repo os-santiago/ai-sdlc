@@ -1062,3 +1062,47 @@ func TestReadinessLatestIsNeverASupersededRecord(t *testing.T) {
 		t.Fatal("the latest record is a superseded one", latest.BaseRevision, latest.State, found, err)
 	}
 }
+
+// An intake observation may predate a successful worker re-check. A stale
+// request must neither requeue that revision nor consume another re-check.
+func TestReadinessReadyBetweenObservationAndRequest(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	base := readinessBase('c')
+	f.request(base)
+	finish := func(o ReadinessOutcome) {
+		t.Helper()
+		claim, ok, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if _, _, err := f.worker.FinishReadiness(ctx, claim, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish(ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete})
+	age := func() {
+		t.Helper()
+		if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET finished_at=clock_timestamp()-interval '31 minutes' WHERE repository=$1 AND base_revision=$2`, f.repository, base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age()
+	observed, ok, err := LatestReadiness(ctx, f.intake, f.repository)
+	if err != nil || !ok || observed.EffectiveResult != CauseCacheIncomplete {
+		t.Fatal(ok, err, observed)
+	}
+	if f.request(base).State != ReadinessPending {
+		t.Fatal("expected automatic re-check")
+	}
+	finish(ReadinessOutcome{State: ReadinessReady})
+	age()
+	r, err := RequestBaseReadiness(ctx, f.intake, f.repository, observed.BaseRevision)
+	if err != nil || r.State != ReadinessReady || r.EffectiveResult != ReadinessReady {
+		t.Fatal(r, err)
+	}
+	var count int
+	if err := f.admin.Pool.QueryRow(`SELECT auto_rechecks FROM repository_readiness WHERE repository=$1 AND base_revision=$2`, f.repository, base).Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+}

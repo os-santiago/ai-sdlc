@@ -81,14 +81,18 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: execution-contr
        removes only a candidate (ai-sdlc-ci-candidate-configmap-deletes). The
        installer applies those policies before this grant. List cannot be
        narrowed: reads are not admitted, and the namespace holds only
-       candidates and the public root CA bundle. */}}
+       candidates and the public root CA bundle. List on PipelineRuns lets
+       the repository readiness runner see an active CI cache fill of the
+       claimed revision and wait for it (#1487); a label selector filters the
+       result but cannot narrow the grant, which covers every PipelineRun in
+       ai-sdlc-ci. No watch, and no access to Secrets. */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: ai-sdlc-generator-tools, namespace: ai-sdlc-ci}
 rules:
   - apiGroups: [tekton.dev]
     resources: [pipelineruns]
-    verbs: [create, get, patch]
+    verbs: [create, get, patch, list]
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [create, patch, delete, list]

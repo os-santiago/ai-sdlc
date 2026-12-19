@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -387,9 +388,9 @@ func summary(t *testing.T, s tektontasks.MavenSummary) string {
 	return string(raw)
 }
 
-func runner(journal *fakeJournal, cluster tektontasks.Cluster) Runner {
+func runner(journal *fakeJournal, cluster Cluster) Runner {
 	return Runner{Journal: journal, Repository: "example-org/project", Manifest: manifest(), RuntimeClass: "ai-sdlc-offline", Poll: time.Millisecond,
-		Cluster: func() (tektontasks.Cluster, error) { return cluster, nil }, Authorized: func(context.Context) error { return nil }}
+		Cluster: func() (Cluster, error) { return cluster, nil }, Authorized: func(context.Context) error { return nil }}
 }
 
 // An attempt runs maven-build-test once per module on the base revision,
@@ -659,4 +660,78 @@ func TestGateInheritsOnlyARecentReadyResult(t *testing.T) {
 			t.Errorf("%s: %+v", tc.name, got)
 		}
 	}
+}
+
+func (*fakeCluster) FillRunning(context.Context, string, string) (bool, error) { return false, nil }
+
+type warmingCluster struct {
+	*fakeCluster
+	checks   int
+	active   int
+	failure  error
+	firstRun time.Time
+}
+
+func (c *warmingCluster) FillRunning(ctx context.Context, repo, revision string) (bool, error) {
+	c.checks++
+	if repo != "example-org/project" || revision != base || len(c.objects) > 0 {
+		return false, errors.New("unexpected fill query")
+	}
+	return c.checks <= c.active, c.failure
+}
+
+func (c *warmingCluster) Create(ctx context.Context, obj map[string]any) (string, string, error) {
+	if c.firstRun.IsZero() {
+		c.firstRun = time.Now()
+	}
+	return c.fakeCluster.Create(ctx, obj)
+}
+
+func TestRunnerWaitsForCacheFill(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		active  int
+		wait    time.Duration
+		failure error
+	}{
+		{"idle", 0, 0, nil},
+		{"running", 2, 20 * time.Second, nil},
+		{"expired", 100, 4 * time.Minute, nil},
+		// A list failure ends the wait: the runs proceed as without it.
+		{"unavailable", 0, 0, errors.New("list failed")},
+		{"unavailable while running", 100, 0, errors.New("list failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				missing := summary(t, tektontasks.MavenSummary{Module: "rest-heroes", MavenExitCode: 1, MissingDependencies: true})
+				c := &warmingCluster{fakeCluster: &fakeCluster{summaries: slices.Repeat([]string{missing}, 4)}, active: tc.active, failure: tc.failure}
+				j := &fakeJournal{claim: store.ReadinessClaim{Repository: "example-org/project", BaseRevision: base, Attempt: 1}}
+				r := runner(j, c)
+				r.Poll = 10 * time.Second
+				start := time.Now()
+				report, ran, err := r.Step(context.Background())
+				if err != nil || !ran || len(j.finished) != 1 || c.checks == 0 {
+					t.Fatal(report, ran, err, c.checks)
+				}
+				if c.firstRun.Sub(start) != tc.wait || len(c.objects) != 4 || report.Cause != store.CauseCacheIncomplete {
+					t.Fatal(c.firstRun.Sub(start), len(c.objects), report)
+				}
+			})
+		})
+	}
+}
+
+func TestRunnerStopsDuringFillWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &warmingCluster{fakeCluster: &fakeCluster{}, active: 100}
+		j := &fakeJournal{claim: store.ReadinessClaim{Repository: "example-org/project", BaseRevision: base, Attempt: 1}}
+		r := runner(j, c)
+		r.Poll = 10 * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, ran, err := r.Step(ctx)
+		if !ran || !errors.Is(err, ErrRunner) || c.checks != 1 || len(c.objects) != 0 || len(j.finished) != 0 {
+			t.Fatal(ran, err, c.checks, len(c.objects), len(j.finished))
+		}
+	})
 }

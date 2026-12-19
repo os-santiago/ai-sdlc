@@ -262,7 +262,7 @@ class ChartTests(unittest.TestCase):
         docs = [d for d in yaml.safe_load_all(enabled.stdout) if d and d['metadata'].get('name') == 'ai-sdlc-generator-tools']
         self.assertEqual(sorted((d['kind'], d['metadata']['namespace']) for d in docs), [('Role', 'ai-sdlc-ci'), ('RoleBinding', 'ai-sdlc-ci')])
         role = next(d for d in docs if d['kind'] == 'Role')
-        self.assertEqual(role['rules'], [{'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get', 'patch']},
+        self.assertEqual(role['rules'], [{'apiGroups': ['tekton.dev'], 'resources': ['pipelineruns'], 'verbs': ['create', 'get', 'patch', 'list']},
                                          {'apiGroups': [''], 'resources': ['configmaps'], 'verbs': ['create', 'patch', 'delete', 'list']}])
         binding = next(d for d in docs if d['kind'] == 'RoleBinding')
         self.assertEqual(binding['subjects'], [{'kind': 'ServiceAccount', 'name': 'ai-sdlc-execution-controller', 'namespace': 'ai-sdlc-runtime'}])
