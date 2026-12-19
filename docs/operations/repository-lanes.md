@@ -134,10 +134,17 @@ manager, which evaluates them, records each published pull request that
 matches on everything but those (an upgrade changed the images, a profile or
 the recipe while it was published) in `merge_strandings` (issue #1508), and
 the intake reads only that record's publication, issue, generation and
-state: a stranded pull request stops holding the repository at once, and
-once the release manager supersedes it the issue is recorded again as a new
-generation, exactly once, because only the superseded publication's own
-generation, while it is the issue's current one, is delivered again ([stranded publications](merge-controller.md#stranded-publications)).
+state. The record removes only the awaiting-merge condition: a stranded
+lane with recent activity still holds the repository for `store.LaneSettle`
+like any stopped lane, and so does any other non-terminal condition (a
+quarantine, a pending repair hand-off). Once the release manager supersedes
+the pull request the issue is recorded again as a new generation, exactly
+once, and only while all of these hold at the next scan: the superseded
+publication's generation is still the issue's current one, the issue is
+still eligible (open, labelled, unchanged), its work item still runs, and
+none of its work merged. Otherwise nothing is delivered again: a withdrawn
+or merged lane, a closed or relabelled issue, or a newer generation already
+recorded ([stranded publications](merge-controller.md#stranded-publications)).
 A pull request a person closed is still never selected again, and the intake
 cannot tell it apart from one whose merge gate waits. While the gate waits (required checks, a required review,
 an external review round) the merge loop keeps its state in memory and
@@ -281,8 +288,10 @@ the next scan after the upgrade decides again.
   settle window after the verdict, the next issue runs concurrently.
 - A pull request the merge loop will never select again for a reason other
   than a stranding (a person closed it) holds the repository for up to
-  `store.LaneMergeWait` (4 hours); a stranding holds it only until the
-  release manager records it (its next merge poll); a merge gate that waits longer
+  `store.LaneMergeWait` (4 hours); a stranding stops counting as awaiting
+  the merge once the release manager records it (its next merge poll), but
+  the lane may still hold the repository for `store.LaneSettle` after recent
+  activity or for another non-terminal condition; a merge gate that waits longer
   than that frees the repository and the next issue may end `base-moved`. A
   lane that stopped holds it for up to `store.LaneSettle`.
 - A quarantine holds, with no time bound, until it is resolved or the issue

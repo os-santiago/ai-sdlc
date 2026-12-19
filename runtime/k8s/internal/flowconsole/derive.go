@@ -280,14 +280,22 @@ const (
 	DiagnosticMergeStranded              = "merge-stranded"
 	DiagnosticMergeSuperseded            = "merge-superseded"
 	DiagnosticMergeSupersessionUncertain = "merge-supersession-uncertain"
+	DiagnosticMergeMergedOutside         = "merge-merged-outside"
 )
+
+// strandingEvent reports a stranded publication's blocked event: the
+// collector refreshes it in place when the recorded reason changes.
+func strandingEvent(e flowevent.Event) bool {
+	return e.Stage == "merge" && e.Step == "stranded"
+}
 
 // strandings emits each stranded publication on its lane: blocked at merge
 // (merge-stranded, with the closed reason) from its first observation, then
 // stopped safely once the release manager superseded its pull request
 // (merge-superseded) or could not tell whether it did
-// (merge-supersession-uncertain). A pull request merged outside emits
-// nothing here: the merge itself is the fact.
+// (merge-supersession-uncertain), or completed when the supersession found
+// its pull request merged outside (merge-merged-outside). The blocked event
+// keeps its ID when the reason changes; the collector refreshes it.
 func (d *deriver) strandings(rows []store.FlowStranding) {
 	for _, s := range rows {
 		if s.ObservedAt.Before(s.FirstObservedAt) {
@@ -304,6 +312,8 @@ func (d *deriver) strandings(rows []store.FlowStranding) {
 			d.emit(l, "merge", "superseded", flowevent.KindStoppedSafely, DiagnosticMergeSuperseded, *s.FinishedAt, 0, 0, reason, s.PublicationID)
 		case store.SupersessionUncertain:
 			d.emit(l, "merge", "superseded", flowevent.KindStoppedSafely, DiagnosticMergeSupersessionUncertain, *s.FinishedAt, 0, 0, reason, s.PublicationID)
+		case store.SupersessionMerged:
+			d.emit(l, "merge", "merged-outside", flowevent.KindCompleted, DiagnosticMergeMergedOutside, *s.FinishedAt, 0, 0, reason, s.PublicationID)
 		}
 	}
 }

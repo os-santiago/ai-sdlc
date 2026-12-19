@@ -36,8 +36,9 @@ var (
 // MaxSupersedeBody bounds the supersession comment.
 const MaxSupersedeBody = 2048
 
-// SupersedeFence is checked immediately before the first write request; an
-// error stops the supersession before anything is sent.
+// SupersedeFence is checked immediately before each write request: an error
+// before the comment stops the supersession before anything is sent; one
+// before the close leaves it uncertain.
 type SupersedeFence func(context.Context) error
 
 // SupersedeTarget is the pull request a supersession may close: its number,
@@ -123,6 +124,11 @@ func (w *Writer) Supersede(ctx context.Context, target SupersedeTarget, body str
 	}
 	if w.supersedeRequest(ctx, http.MethodPost, "/repos/"+w.repository+"/issues/"+strconv.Itoa(pullRequest)+"/comments", raw, http.StatusCreated, &comment) != nil || comment.ID <= 0 {
 		return "", 0, ErrSupersedeUncertain
+	}
+	// The fence is checked again before the close; the comment is already
+	// posted, so a refusal is uncertain (never retried), not not-sent.
+	if ctx.Err() != nil || fence(ctx) != nil {
+		return "", comment.ID, ErrSupersedeUncertain
 	}
 	var closed struct {
 		State  string `json:"state"`

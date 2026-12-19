@@ -1,3 +1,4 @@
+import http.client
 import json
 import subprocess
 from types import SimpleNamespace
@@ -121,6 +122,26 @@ class OpenPublicationPullsTests(unittest.TestCase):
         self.assertEqual(found, [{'pullRequest': 7, 'issue': 5}, {'pullRequest': 10, 'issue': 12}])
         self.assertEqual(paths, ['/repos/example/project/pulls?state=open&sort=created&direction=asc&per_page=100&page=1'])
         self.assertNotIn('secret', json.dumps(found))
+
+    def test_a_truncated_response_is_the_sanitized_refusal(self):
+        class Truncated:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size):
+                raise http.client.IncompleteRead(b'[', 10)
+
+        class Opener:
+            def open(self, request, timeout):
+                return Truncated()
+        with patch.object(client.urllib.request, 'build_opener', return_value=Opener()):
+            with self.assertRaisesRegex(ValueError, '^GitHub client validation failed'):
+                client.open_publication_pulls(TOKEN, REPO)
 
     def test_pages_are_bounded_and_scope_is_checked_before_requests(self):
         full = [self.pull(n, 'feature/x') for n in range(100)]

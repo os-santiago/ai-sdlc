@@ -1375,10 +1375,11 @@ class StrandingGuardTests(Base):
         message = str(refused.exception)
         for text in ('#7 (issue #5)', '#9 (issue #8)', '--accept-stranding', 'Nothing was changed', 'stranded-publications'):
             self.assertIn(text, message)
-        # Only the read-only validation ran: no cluster write, no installer run.
+        # Refused before anything ran (before the operator credential
+        # bootstrap and the installer's validation too): no cluster write,
+        # no installer call; GitHub was read once.
         self.assertEqual(fake.mutations, mutations)
-        self.assertEqual(installer.calls[len(calls):], [installer.calls[-1]])
-        self.assertEqual(installer.calls[-1][0], 'plan')
+        self.assertEqual(installer.calls[len(calls):], [])
         self.assertEqual(self.pull_lookups, ['OWNER/REPO'])
 
     def test_accepted_stranding_proceeds_and_reports_the_publications(self):

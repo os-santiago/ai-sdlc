@@ -1,4 +1,5 @@
 """Explicit local GitHub client bootstrap. Never used by generated workloads."""
+import http.client
 import json
 import re
 import subprocess
@@ -53,8 +54,9 @@ def _get(token, path, shape, headers=False):
         if not isinstance(value, shape):
             raise ValueError('response shape')
         return (value, received) if headers else value
-    except (OSError, ValueError):
-        # API bodies, redirects and credentials never enter diagnostic output.
+    except (OSError, ValueError, http.client.HTTPException):
+        # API bodies, redirects and credentials never enter diagnostic output;
+        # a truncated response (IncompleteRead) is the same refusal.
         raise ValueError('GitHub client validation failed; check authentication and repository access') from None
 
 

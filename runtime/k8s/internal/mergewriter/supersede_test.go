@@ -182,6 +182,25 @@ func TestSupersedeCloseAnswerMustSayNotMerged(t *testing.T) {
 	}
 }
 
+// The fence is checked again before the close: a refusal after the comment
+// sends no close and is uncertain, with the comment ID.
+func TestSupersedeFenceIsCheckedBeforeTheClose(t *testing.T) {
+	calls := 0
+	second := func(context.Context) error {
+		calls++
+		if calls == 2 {
+			return errors.New("stale")
+		}
+		return nil
+	}
+	s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK}
+	w, ctx := fixture(t, s.handler(t))
+	outcome, comment, e := w.Supersede(ctx, target, "superseded", second)
+	if !errors.Is(e, ErrSupersedeUncertain) || outcome != "" || comment != 9001 || calls != 2 || len(s.calls) != 2 {
+		t.Fatal("a refused fence before the close", outcome, comment, e, calls, s.calls)
+	}
+}
+
 // An invalid target (no proven head, another base) sends nothing at all.
 func TestSupersedeRefusesAnInvalidTarget(t *testing.T) {
 	for _, bad := range []SupersedeTarget{

@@ -27,6 +27,7 @@ type StrandingJournal interface {
 	FinishMergeSupersession(context.Context, store.MergeStranding, string, int64) error
 	ReadPublishedRecord(context.Context, string) (store.PublishedRecord, error)
 	ExternalReviewMergeTarget(context.Context, string, string, string) (store.ExternalReviewMergeTarget, error)
+	ExpireExternalReviewRounds(context.Context) error
 }
 
 // Superseder is the supersession forge effect (*mergewriter.Writer).
@@ -140,6 +141,13 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 	if writer == nil {
 		return StrandingIdle, nil
 	}
+	// A planned external review round past its deadline can no longer push;
+	// expire it here, since a stranded publication never reaches the
+	// planner that otherwise expires it, so it stops deferring the
+	// supersession.
+	if journal.ExpireExternalReviewRounds(ctx) != nil {
+		return "", ErrMerge
+	}
 	s, found, e := journal.BeginMergeSupersession(ctx, selection)
 	if e != nil {
 		return "", ErrMerge
@@ -166,8 +174,18 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 		}
 		return StrandingSupersessionNotSent, nil
 	}
+	// The fence re-reads the installation's configuration before each write:
+	// a publication selectable again (a rollback during the send) or a
+	// frozen authority stops it.
 	fence := func(ctx context.Context) error {
-		live, e := journal.MergeSupersessionLive(ctx, selection, s)
+		current, now, e := r.selection()
+		if e != nil {
+			return e
+		}
+		if current.Freeze {
+			return errStrandingStale
+		}
+		live, e := journal.MergeSupersessionLive(ctx, now, s)
 		if e != nil {
 			return e
 		}

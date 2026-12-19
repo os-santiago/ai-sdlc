@@ -461,6 +461,30 @@ func TestOpenExternalReviewRoundDefersSupersession(t *testing.T) {
 	}
 }
 
+// A planned round past its deadline can no longer push: the stranding
+// reconciliation expires it and supersedes the pull request.
+func TestExpiredExternalReviewRoundNoLongerDefersSupersession(t *testing.T) {
+	h := newStrandingHarness(t)
+	h.review = strings.Repeat("d", 64)
+	h.supersede = func(context.Context, mergewriter.SupersedeFence) (string, int64, error) {
+		return mergewriter.SupersedeClosed, 1, nil
+	}
+	h.step(t, true)
+	h.settle(t)
+	lineage := []byte(`{"publicationID":"` + h.f.PublicationID + `","round":1,"parentHeadSHA":"` + h.publishedHead(t) + `"}`)
+	h.round(t, lineage, authority.Digest(lineage), "planned")
+	if _, e := h.f.Admin.Pool.Exec(`UPDATE external_review_rounds SET deadline_at=clock_timestamp()-interval '1 second', created_at=clock_timestamp()-interval '1 hour'`); e != nil {
+		t.Fatal(e)
+	}
+	if state := h.step(t, true); state != mergeflow.StrandingSuperseded || h.writes != 1 {
+		t.Fatal("an expired planned round still deferred the supersession", state, h.writes)
+	}
+	var state string
+	if e := h.f.Admin.Pool.QueryRow(`SELECT state FROM external_review_rounds`).Scan(&state); e != nil || state != "expired" {
+		t.Fatal("the round was not expired", state, e)
+	}
+}
+
 // round records external review round 1 of the fixture publication.
 func (h *strandingHarness) round(t *testing.T, lineage []byte, digest, state string) {
 	t.Helper()

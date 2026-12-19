@@ -39,7 +39,7 @@ func TestStrandedPublicationEvents(t *testing.T) {
 		{5, flowevent.KindBlocked, DiagnosticMergeStranded},
 		{6, flowevent.KindBlocked, DiagnosticMergeStranded}, {6, flowevent.KindStoppedSafely, DiagnosticMergeSuperseded},
 		{7, flowevent.KindBlocked, DiagnosticMergeStranded}, {7, flowevent.KindStoppedSafely, DiagnosticMergeSupersessionUncertain},
-		{8, flowevent.KindBlocked, DiagnosticMergeStranded},
+		{8, flowevent.KindBlocked, DiagnosticMergeStranded}, {8, flowevent.KindCompleted, DiagnosticMergeMergedOutside},
 	}
 	if len(got) != len(want) {
 		t.Fatal("stranding events", got)
@@ -64,5 +64,41 @@ func TestStrandedPublicationEvents(t *testing.T) {
 		if events[i].ID != again[i].ID {
 			t.Fatal("unstable event id", events[i], again[i])
 		}
+	}
+}
+
+// A changed stranding reason revises the published blocked event in place:
+// same ID, the new reason, even after the capacity bound evicted it.
+func TestStrandedEventIsRefreshedWhenItsReasonChanges(t *testing.T) {
+	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	row := func(reason string) []flowevent.Event {
+		return Derive(store.FlowJournal{ObservedAt: now, Strandings: []store.FlowStranding{
+			{PublicationID: "publication-a", WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Repository: "os-santiago/demo", Issue: 5, Reason: reason, State: "stranded", FirstObservedAt: now.Add(-time.Hour), ObservedAt: now},
+		}}, DeriveOptions{})
+	}
+	refreshable := func(e flowevent.Event) bool { return intakeHold(e) || strandingEvent(e) }
+	hub := NewHub(8, "journal")
+	first := row(store.StrandedReviewConfiguration)
+	if len(first) != 1 || hub.Refresh(first, refreshable) != 0 || hub.Publish(first) != 1 {
+		t.Fatal("a new stranding is published, not refreshed", first)
+	}
+	changed := row(store.StrandedAuthority)
+	if changed[0].ID != first[0].ID {
+		t.Fatal("a changed reason changed the event id")
+	}
+	if hub.Refresh(changed, refreshable) != 1 {
+		t.Fatal("a changed reason was not refreshed")
+	}
+	var found []flowevent.Event
+	for _, e := range hub.Events() {
+		if strandingEvent(e) {
+			found = append(found, e)
+		}
+	}
+	if len(found) != 1 || found[0].Attributes["reason"] != "authority" {
+		t.Fatal("the console kept the old reason", found)
+	}
+	if hub.Refresh(changed, refreshable) != 0 {
+		t.Fatal("an unchanged stranding was refreshed")
 	}
 }
