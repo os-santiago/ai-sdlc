@@ -37,7 +37,7 @@ spec:
             - {name: AI_SDLC_PROVENANCE, value: {{ .Values.provenance.enabled | quote }}}
             - {name: AI_SDLC_BUILD, value: {{ .Values.build.enabled | quote }}}
             - {name: AI_SDLC_MERGE, value: {{ .Values.merge.enabled | quote }}}
-            {{- if and .Values.merge.externalReviewJSON .Values.merge.enabled .Values.publication.enabled .Values.review.enabled (eq .Values.runtime.mode "verification") }}
+            {{- if and (or .Values.merge.externalReviewJSON .Values.merge.ciFailureRepairJSON) .Values.merge.enabled .Values.publication.enabled .Values.review.enabled (eq .Values.runtime.mode "verification") }}
             - {name: AI_SDLC_EXTERNAL_REVIEW, value: "true"}
             {{- end }}
             {{- if and .Values.admissionFeedback.enabled .Values.publication.enabled }}
