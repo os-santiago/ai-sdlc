@@ -66,8 +66,10 @@ revision and shared Maven claim. A verifier run on a separate claim does
 not delay readiness. If a fill is pending or running, the worker polls every
 10 seconds for up to four minutes within the existing five-minute attempt
 margin. It proceeds immediately if no fill is active. When the wait expires,
-the offline build still determines the result. A list failure counts as an
-infrastructure failure. The worker needs `list` on PipelineRuns in that
+the offline build still determines the result. A list failure ends the
+wait and the runs proceed as they would without it: the check only
+coordinates the wait, so it never blocks a revision that can be tested or
+records a result before the attempt yields to a newer revision. The worker needs `list` on PipelineRuns in that
 namespace for this check.
 
 Each attempt runs every declared Tekton module (sorted, at most 4 modules)

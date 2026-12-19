@@ -697,7 +697,9 @@ func TestRunnerWaitsForCacheFill(t *testing.T) {
 		{"idle", 0, 0, nil},
 		{"running", 2, 20 * time.Second, nil},
 		{"expired", 100, 4 * time.Minute, nil},
+		// A list failure ends the wait: the runs proceed as without it.
 		{"unavailable", 0, 0, errors.New("list failed")},
+		{"unavailable while running", 100, 0, errors.New("list failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -710,12 +712,6 @@ func TestRunnerWaitsForCacheFill(t *testing.T) {
 				report, ran, err := r.Step(context.Background())
 				if err != nil || !ran || len(j.finished) != 1 || c.checks == 0 {
 					t.Fatal(report, ran, err, c.checks)
-				}
-				if tc.failure != nil {
-					if len(c.objects) != 0 || j.finished[0].State != store.ReadinessError {
-						t.Fatal(report, len(c.objects))
-					}
-					return
 				}
 				if c.firstRun.Sub(start) != tc.wait || len(c.objects) != 4 || report.Cause != store.CauseCacheIncomplete {
 					t.Fatal(c.firstRun.Sub(start), len(c.objects), report)

@@ -168,13 +168,13 @@ func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 	var runs []RunResult
 	cluster, err := r.Cluster()
 	if err == nil {
-		err = r.waitForFill(attemptCtx, cluster, claim.BaseRevision)
+		r.waitForFill(attemptCtx, cluster, claim.BaseRevision)
 		if attemptCtx.Err() != nil {
 			return report, true, ErrRunner
 		}
 	}
 	if err != nil {
-		// CI client creation or fill observation failed: an infrastructure error of this
+		// The CI client could not be built: an infrastructure error of this
 		// attempt, retried with backoff.
 		runs = append(runs, RunResult{Module: plan.Modules[0], Run: 1, Infrastructure: true})
 	}
@@ -266,21 +266,22 @@ func (r Runner) run(ctx context.Context, cluster tektontasks.Cluster, tool, modu
 
 // Allow the shared cache to warm once per attempt. Leave a minute of the
 // attempt margin for journal calls. The first run checks authority, yields
-// to newer revisions and renews its lease after this wait.
-func (r Runner) waitForFill(ctx context.Context, cluster Cluster, base string) error {
+// to newer revisions and renews its lease after this wait. The observation
+// only coordinates the wait: a list failure ends it and the runs proceed as
+// without it, so an unobservable fill neither blocks a testable revision nor
+// records a result that bypasses the yield to a newer one. The caller checks
+// ctx afterwards.
+func (r Runner) waitForFill(ctx context.Context, cluster Cluster, base string) {
 	wait, cancel := context.WithTimeout(ctx, attemptMargin-time.Minute)
 	defer cancel()
 	for {
 		running, err := cluster.FillRunning(wait, r.Repository, base)
-		if wait.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil || !running {
-			return err
+		if wait.Err() != nil || err != nil || !running {
+			return
 		}
 		select {
 		case <-wait.Done():
-			return ctx.Err()
+			return
 		case <-time.After(max(r.Poll, time.Second)):
 		}
 	}
