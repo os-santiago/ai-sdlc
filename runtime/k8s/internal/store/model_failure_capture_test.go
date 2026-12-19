@@ -143,7 +143,7 @@ func TestModelFailureCaptureRefusesUnprovenNoResponse(t *testing.T) {
 // verification repair handoff failed silently until the request expired.
 // Any other unanswered call still refuses the read.
 func TestModelFailureCandidateKeepsItsRepairAllowance(t *testing.T) {
-	for _, scenario := range []string{"model-failure", "not-last", "live-call", "unhanded-completion"} {
+	for _, scenario := range []string{"model-failure", "not-last", "live-call", "unhanded-completion", "ambiguous-stored-response"} {
 		t.Run(scenario, func(t *testing.T) {
 			db, worker, l, a, exported, deltaRaw := modelFailureCaptureFixture(t)
 			if _, err := worker.CaptureLifecycleCandidate(context.Background(), l, a.ID, exported, deltaRaw); err != nil {
@@ -165,6 +165,13 @@ func TestModelFailureCandidateKeepsItsRepairAllowance(t *testing.T) {
 				mutation = `UPDATE model_calls SET state='started' WHERE allocation_id=$1 AND sequence=2`
 			case "unhanded-completion":
 				mutation = `UPDATE model_calls SET state='completed',output_bytes=2,response_sha256=repeat('e',64),response_status=200 WHERE allocation_id=$1 AND sequence=2`
+			// The abandoned-call exemption only applies while the last call
+			// carries no stored response: an ambiguous last call with a
+			// response_sha256 but no handoff means the answer was retained
+			// without delivery proof — unobservable, never the repairable
+			// model-failure shape (kills the response_sha256-IS-NULL mutant).
+			case "ambiguous-stored-response":
+				mutation = `UPDATE model_calls SET output_bytes=2,response_sha256=repeat('e',64),response_status=200 WHERE allocation_id=$1 AND sequence=2`
 			}
 			if mutation != "" {
 				if _, err := db.Pool.Exec(mutation, a.ID); err != nil {
@@ -183,6 +190,78 @@ func TestModelFailureCandidateKeepsItsRepairAllowance(t *testing.T) {
 			// reserved calls, the abandoned one included.
 			if err != nil || allowance.Limits != (ModelLimits{2, 100000 - 200, 100000 - 2048}) || allowance.ResponseLimit != 1024 {
 				t.Fatal("model-failure parent's repair allowance", allowance, err)
+			}
+		})
+	}
+}
+
+// The orchestrator derives the child through LockRepairParent inside its
+// signed inbox transaction (#1015, #1295): it takes the sealed parent's budget
+// lock and reads the same allowance the verifier observed, including the
+// model-failure exemption for the one abandoned last call. The lock outlives
+// the read — a second lock waits until the transaction ends — and a parent
+// whose last call it cannot prove unanswered, or whose work item stopped
+// running, derives nothing.
+func TestModelFailureParentLocksItsRepairAllowance(t *testing.T) {
+	for _, scenario := range []string{"model-failure", "ambiguous-stored-response", "not-running"} {
+		t.Run(scenario, func(t *testing.T) {
+			db, worker, l, a, exported, deltaRaw := modelFailureCaptureFixture(t)
+			if _, err := worker.CaptureLifecycleCandidate(context.Background(), l, a.ID, exported, deltaRaw); err != nil {
+				t.Fatal("capture", err)
+			}
+			// What the controller's cleanup and stop leave after the capture.
+			if _, err := db.Pool.Exec(`UPDATE execution_requests SET state='stopped',stop_reason='candidate-captured' WHERE id=$1;`, l.Claim.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Pool.Exec(`UPDATE execution_lifecycles SET cleanup_state='complete' WHERE request_id=$1`, l.Claim.ID); err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "ambiguous-stored-response":
+				if _, err := db.Pool.Exec(`UPDATE model_calls SET output_bytes=2,response_sha256=repeat('e',64),response_status=200 WHERE allocation_id=$1 AND sequence=2`, a.ID); err != nil {
+					t.Fatal(err)
+				}
+			case "not-running":
+				if _, err := db.Pool.Exec(`UPDATE work_items SET status='completed' WHERE uuid=$1`, a.WorkItem); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			orch := repairRoles(t, db)["orchestrator"]
+			tx, err := orch.Pool.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			allowance, err := LockRepairParent(ctx, tx, a.WorkItem, l.Claim.ID, a.ID)
+			if scenario != "model-failure" {
+				want := ErrObservationUnavailable
+				if scenario == "not-running" {
+					want = ErrExecution
+				}
+				if !errors.Is(err, want) {
+					t.Fatal("locked a parent it cannot derive", scenario, allowance, err)
+				}
+				return
+			}
+			if err != nil || allowance.Limits != (ModelLimits{2, 100000 - 200, 100000 - 2048}) || allowance.ResponseLimit != 1024 {
+				t.Fatal("model-failure parent's locked allowance", allowance, err)
+			}
+			// The retained lock covers the derivation: a second parent's lock
+			// attempt can only wait for this transaction to end.
+			wait, stopWait := context.WithTimeout(ctx, 2*time.Second)
+			_, blocked := orch.Pool.ExecContext(wait, `SELECT public.lock_repair_parent_budget($1)`, a.WorkItem)
+			stopWait()
+			if blocked == nil {
+				t.Fatal("second parent lock acquired inside the derivation")
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			free, stopFree := context.WithTimeout(ctx, 2*time.Second)
+			defer stopFree()
+			if _, err := orch.Pool.ExecContext(free, `SELECT public.lock_repair_parent_budget($1)`, a.WorkItem); err != nil {
+				t.Fatal("parent lock not released when the transaction ended", err)
 			}
 		})
 	}
