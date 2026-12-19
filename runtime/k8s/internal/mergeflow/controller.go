@@ -43,6 +43,9 @@ type Runtime struct {
 	// (Strandings, issue #1508); unset, stranded publications are only
 	// recorded and reported.
 	Superseder Superseder
+	// StrandingFinishTimeout bounds recording one supersession outcome;
+	// zero means SupersessionFinishTimeout.
+	StrandingFinishTimeout time.Duration
 	// Reconciler and Observer, when both set, resolve an uncertain merge
 	// effect that quarantines merges by a read-only forge observation.
 	Reconciler *mergerecovery.Reconciler

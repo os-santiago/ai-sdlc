@@ -76,6 +76,12 @@ const (
 // the close, each bounded by the transport.
 const SupersessionTimeout = 60 * time.Second
 
+// SupersessionFinishTimeout bounds recording one supersession outcome. Each
+// record gets its own bound, started when it is recorded (never before the
+// forge calls), detached from the poll's context, so a slow send that
+// succeeded is still recorded.
+const SupersessionFinishTimeout = 5 * time.Second
+
 var errStrandingStale = errors.New("stranded publication no longer current")
 
 // StrandingLine is the bounded log line of a newly stranded publication.
@@ -141,13 +147,21 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 	if !found {
 		return StrandingIdle, nil
 	}
+	bound := r.StrandingFinishTimeout
+	if bound <= 0 {
+		bound = SupersessionFinishTimeout
+	}
+	// finish records an outcome with a fresh, detached bound started now.
+	finish := func(outcome string, comment int64) error {
+		record, done := context.WithTimeout(context.WithoutCancel(ctx), bound)
+		defer done()
+		return journal.FinishMergeSupersession(record, s, outcome, comment)
+	}
 	send, cancel := context.WithTimeout(ctx, SupersessionTimeout)
 	defer cancel()
-	finish, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer done()
 	target, e := supersessionTarget(send, journal, s)
 	if e != nil {
-		if journal.FinishMergeSupersession(finish, s, store.SupersessionNotSent, 0) != nil {
+		if finish(store.SupersessionNotSent, 0) != nil {
 			return StrandingSupersessionNotSent, ErrMerge
 		}
 		return StrandingSupersessionNotSent, nil
@@ -163,33 +177,33 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 		return nil
 	}
 	outcome, comment, e := writer.Supersede(send, target, SupersessionBody(s), fence)
-	// The outcome is recorded with its own bound (finish), even when the
-	// send used up the poll's context.
+	// The outcome is recorded with its own bound (finish), started after
+	// the send, even when the send used up the poll's context.
 	switch {
 	case errors.Is(e, mergewriter.ErrSupersedeNotSent):
-		if journal.FinishMergeSupersession(finish, s, store.SupersessionNotSent, 0) != nil {
+		if finish(store.SupersessionNotSent, 0) != nil {
 			return StrandingSupersessionNotSent, ErrMerge
 		}
 		return StrandingSupersessionNotSent, nil
 	case e != nil:
 		// A write may have been sent; the comment ID is kept only on a
 		// completed supersession.
-		if journal.FinishMergeSupersession(finish, s, store.SupersessionUncertain, 0) != nil {
+		if finish(store.SupersessionUncertain, 0) != nil {
 			return StrandingSupersessionUncertain, ErrMerge
 		}
 		return StrandingSupersessionUncertain, nil
 	case outcome == mergewriter.SupersedeMergedOutside:
-		if journal.FinishMergeSupersession(finish, s, store.SupersessionMerged, 0) != nil {
+		if finish(store.SupersessionMerged, 0) != nil {
 			return StrandingMergedOutside, ErrMerge
 		}
 		return StrandingMergedOutside, nil
 	case outcome == mergewriter.SupersedeClosed || outcome == mergewriter.SupersedeAlreadyClosed:
-		if journal.FinishMergeSupersession(finish, s, store.SupersessionSuperseded, comment) != nil {
+		if finish(store.SupersessionSuperseded, comment) != nil {
 			return StrandingSuperseded, ErrMerge
 		}
 		return StrandingSuperseded, nil
 	default:
-		if journal.FinishMergeSupersession(finish, s, store.SupersessionUncertain, 0) != nil {
+		if finish(store.SupersessionUncertain, 0) != nil {
 			return StrandingSupersessionUncertain, ErrMerge
 		}
 		return StrandingSupersessionUncertain, nil

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/execution"
@@ -33,6 +34,7 @@ type strandingHarness struct {
 	pullRequest     int
 	branch, body    string
 	target          mergewriter.SupersedeTarget
+	finishBound     time.Duration
 }
 
 func newStrandingHarness(t *testing.T) *strandingHarness {
@@ -43,7 +45,7 @@ func newStrandingHarness(t *testing.T) *strandingHarness {
 
 func (h *strandingHarness) runtime() mergeflow.Runtime {
 	f := h.f
-	return mergeflow.Runtime{DB: f.DB,
+	return mergeflow.Runtime{DB: f.DB, StrandingFinishTimeout: h.finishBound,
 		Policy: func() (authority.Policy, intake.Config, string, error) { return f.Policy, f.Intake, h.profile, nil },
 		Review: func() (publicationflow.ReviewPolicy, error) {
 			return publicationflow.ReviewPolicy{Profile: f.ReviewProfile, Configuration: h.review}, nil
@@ -386,6 +388,51 @@ func TestUnreportedStrandingIsReportedByALaterObservation(t *testing.T) {
 	h.step(t, false)
 	if len(h.reports) != 2 || h.reports[1].PublicationID != h.f.PublicationID {
 		t.Fatal("a left-over stranding was not reported exactly once more", h.reports)
+	}
+}
+
+// A send slower than the outcome's recording bound is still recorded: the
+// bound starts when the outcome is recorded, not before the forge calls
+// (issue #1508 audit). A close that succeeded after a slow send is recorded
+// superseded, so the intake delivers the issue again; a slow send that sent
+// nothing returns to stranded with its retry time. The bound is shortened
+// so the send outlasts it without a long sleep.
+func TestSlowSupersessionOutcomesAreStillRecorded(t *testing.T) {
+	const bound, send = 300 * time.Millisecond, 600 * time.Millisecond
+	h := newStrandingHarness(t)
+	h.finishBound = bound
+	h.review = strings.Repeat("d", 64)
+	h.supersede = func(ctx context.Context, fence mergewriter.SupersedeFence) (string, int64, error) {
+		if fence(ctx) != nil {
+			return "", 0, mergewriter.ErrSupersedeNotSent
+		}
+		time.Sleep(send)
+		return mergewriter.SupersedeClosed, 77, nil
+	}
+	h.step(t, true)
+	h.settle(t)
+	if state := h.step(t, true); state != mergeflow.StrandingSuperseded || h.writes != 1 {
+		t.Fatal("a slow successful supersession was not recorded", state, h.writes)
+	}
+	if _, state, comment := h.row(t); state != store.SupersessionSuperseded || comment != 77 {
+		t.Fatal("a slow successful supersession was not recorded superseded", state, comment)
+	}
+
+	g := newStrandingHarness(t)
+	g.finishBound = bound
+	g.review = strings.Repeat("d", 64)
+	g.supersede = func(context.Context, mergewriter.SupersedeFence) (string, int64, error) {
+		time.Sleep(send)
+		return "", 0, mergewriter.ErrSupersedeNotSent
+	}
+	g.step(t, true)
+	g.settle(t)
+	if state := g.step(t, true); state != mergeflow.StrandingSupersessionNotSent {
+		t.Fatal("a slow not-sent supersession was not recorded", state)
+	}
+	var waiting bool
+	if e := g.f.Admin.Pool.QueryRow(`SELECT state='stranded' AND retry_at>clock_timestamp() FROM merge_strandings`).Scan(&waiting); e != nil || !waiting {
+		t.Fatal("a slow not-sent supersession lost its retry time", e)
 	}
 }
 
