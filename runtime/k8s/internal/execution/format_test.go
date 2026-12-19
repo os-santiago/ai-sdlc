@@ -177,7 +177,43 @@ func TestFormatIsSkippedWithoutClaimTime(t *testing.T) {
 	if l.formatCandidate(context.Background(), l.prepared.Source(), time.Now().Add(time.Hour)) != nil {
 		t.Fatal("an unchanged export was formatted")
 	}
+	reserve := time.Now().Add(time.Hour)
+	if attempt := l.formatCandidate(context.Background(), raw, reserve); attempt == nil || attempt.skip != "" || len(fake.requests) != 1 ||
+		!fake.requests[0].Deadline.Equal(reserve.Add(-formatCleanupBound)) {
+		t.Fatal("the run must end formatCleanupBound before reserve", attempt, fake.requests)
+	}
 	if FormatID("a", strings.Repeat("b", 64)) == FormatID("a", strings.Repeat("c", 64)) || !strings.HasPrefix(FormatID("a", "b"), "format-") {
 		t.Fatal("format id")
+	}
+}
+
+// A skip is recorded as such even when capture changed the tree (an
+// external review repair drops its declaration before capture).
+func TestFormatSkipIsDecidedBeforeTheTreeCheck(t *testing.T) {
+	tree := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("a", 40), Files: []workspacebundle.File{{Path: "a.txt", Mode: 0644, Data: []byte("a\n")}}}
+	a := &formatAttempt{tree: strings.Repeat("b", 64), skip: candidateformat.SkipExternalReview}
+	if _, e := a.apply(project.Manifest{}, tree, tree); e.Reason != candidateformat.SkipExternalReview {
+		t.Fatal("skip reason", e)
+	}
+	a.skip = ""
+	if _, e := a.apply(project.Manifest{}, tree, tree); e.Reason != candidateformat.SkipCandidateInvalid {
+		t.Fatal("another tree must not be formatted", e)
+	}
+}
+
+// A failed deletion is kept and retried after a later run's own, bounded.
+func TestFailedFormatCleanupIsKeptForRetry(t *testing.T) {
+	var s leftoverSet
+	for i := 0; i < maxFormatLeftovers+3; i++ {
+		// A nil plan fails every deletion.
+		s.clean(context.Background(), formatLeftover{podUID: "p", configUID: "c"})
+	}
+	if len(s.pending) != maxFormatLeftovers {
+		t.Fatal("leftovers", len(s.pending))
+	}
+	s = leftoverSet{}
+	s.clean(context.Background(), formatLeftover{})
+	if len(s.pending) != 0 {
+		t.Fatal("nothing acknowledged must be kept", s.pending)
 	}
 }

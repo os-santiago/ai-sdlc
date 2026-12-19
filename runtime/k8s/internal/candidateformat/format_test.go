@@ -214,3 +214,23 @@ func TestFormattedReplacesOnlyListedTrackedFiles(t *testing.T) {
 		t.Fatal("formatted copy", out.Files[2].Path)
 	}
 }
+
+// Paths that escape to many bytes still leave an encodable diagnostic: the
+// sample shrinks and the file count stays.
+func TestEvidenceSampleFitsTheEncodedBound(t *testing.T) {
+	var paths []string
+	for i := 0; i < 6; i++ {
+		seg := strings.Repeat("<", 200)
+		paths = append(paths, string(rune('a'+i))+"/"+seg+"/"+seg+"/"+seg+"/"+seg)
+	}
+	for _, p := range paths {
+		if !workspacebundle.ValidPath(p) {
+			t.Fatal("fixture path", p)
+		}
+	}
+	e := evidence(Refused, ReasonUntouchedPath, strings.Repeat("a", 64), strings.Repeat("a", 64), paths)
+	raw := e.Encode()
+	if raw == nil || len(raw) > MaxEvidenceBytes || e.Files != 6 || len(e.Paths) == 0 || len(e.Paths) == 6 || e.Reason != ReasonUntouchedPath {
+		t.Fatal("evidence", len(raw), e.Files, len(e.Paths))
+	}
+}

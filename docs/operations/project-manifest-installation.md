@@ -980,9 +980,12 @@ The worker's capture line names the outcome, for example
 candidate was formatting is refused as `repair-no-change`.
 
 The step never stops a run and calls no model. It needs both formatter
-timeouts and two minutes of the attempt's claim before capture; a
-generation that used its whole budget is captured unformatted
-(`skipped/time`). External review repairs are not reformatted.
+timeouts, two minutes and its 25-second cleanup bound of the attempt's
+claim before capture; a generation that used its whole budget is captured
+unformatted (`skipped/time`). The pod and its ConfigMap are deleted before
+capture's margin starts; a deletion that fails is retried after the
+controller's later format runs. External review repairs are not
+reformatted.
 
 Installation: in verification mode, when the installed manifest declares a
 formatter, the chart binds the execution controller to the

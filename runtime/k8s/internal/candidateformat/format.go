@@ -361,6 +361,16 @@ func evidence(outcome, reason, input, output string, paths []string) Evidence {
 	if len(sorted) > 0 {
 		e.Paths = sorted
 	}
+	// The sample shrinks until the encoding fits; Files and the reason stay.
+	for len(e.Paths) > 0 {
+		if raw, err := json.Marshal(e); err == nil && len(raw) <= MaxEvidenceBytes {
+			break
+		}
+		e.Paths = e.Paths[:len(e.Paths)-1]
+	}
+	if len(e.Paths) == 0 {
+		e.Paths = nil
+	}
 	return e
 }
 

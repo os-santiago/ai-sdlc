@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
@@ -57,6 +58,52 @@ func formatMinimum(v project.Verification) time.Duration {
 // formatCleanupBound bounds the deletion of a format pod and its settings.
 const formatCleanupBound = 25 * time.Second
 
+// formatLeftover is a format run's acknowledged resources not yet deleted.
+type formatLeftover struct {
+	run               *podtransport.TestsRun
+	podUID, configUID string
+}
+
+// maxFormatLeftovers bounds the failed deletions a controller keeps.
+const maxFormatLeftovers = 64
+
+// formatLeftovers keeps the resources whose deletion failed (the
+// ConfigMap has no owner, and a failed pod outlives its deadline as an
+// object), so the controller retries them after each later run's own.
+var formatLeftovers leftoverSet
+
+type leftoverSet struct {
+	mu      sync.Mutex
+	pending []formatLeftover
+}
+
+// clean deletes current, then the kept leftovers, within ctx; what fails
+// is kept, at most maxFormatLeftovers of it.
+func (s *leftoverSet) clean(ctx context.Context, current formatLeftover) {
+	s.mu.Lock()
+	queue := append([]formatLeftover{current}, s.pending...)
+	s.pending = nil
+	s.mu.Unlock()
+	var failed []formatLeftover
+	for _, l := range queue {
+		if l.podUID != "" && l.run.DeletePod(ctx, l.podUID) == nil {
+			l.podUID = ""
+		}
+		if l.configUID != "" && l.run.DeleteConfig(ctx, l.configUID) == nil {
+			l.configUID = ""
+		}
+		if l.podUID != "" || l.configUID != "" {
+			failed = append(failed, l)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = append(failed, s.pending...)
+	if n := len(s.pending); n > maxFormatLeftovers {
+		s.pending = s.pending[:maxFormatLeftovers]
+	}
+}
+
 // errFormatDependencies is a manifest dependency cache that is not sealed for
 // the base tree.
 var errFormatDependencies = errors.New("format dependency cache unavailable")
@@ -90,12 +137,13 @@ type formatAttempt struct {
 // apply decides the attempt for the capture's tree. A tree other than the
 // one the formatter ran on is never formatted.
 func (a *formatAttempt) apply(m project.Manifest, source, tree workspacebundle.Bundle) (workspacebundle.Bundle, candidateformat.Evidence) {
-	digest, err := tree.TreeDigest()
-	switch {
-	case err != nil || digest != a.tree:
-		return tree, candidateformat.Skip(tree, candidateformat.SkipCandidateInvalid)
-	case a.skip != "":
+	// A skip is decided first: an external review repair's capture drops
+	// its declaration, so its tree never matches the exported one.
+	if a.skip != "" {
 		return tree, candidateformat.Skip(tree, a.skip)
+	}
+	if digest, err := tree.TreeDigest(); err != nil || digest != a.tree {
+		return tree, candidateformat.Skip(tree, candidateformat.SkipCandidateInvalid)
 	}
 	return candidateformat.Apply(m, source, tree, a.result)
 }
@@ -137,15 +185,18 @@ func (l *Lifecycle) formatCandidate(ctx context.Context, exported []byte, reserv
 		attempt.skip = candidateformat.SkipExternalReview
 	case l.formatter == nil:
 		attempt.skip = candidateformat.SkipInstallation
-	case time.Until(reserve) < formatMinimum(*m.Verification):
+	case time.Until(reserve) < formatMinimum(*m.Verification)+formatCleanupBound:
 		attempt.skip = candidateformat.SkipTime
 	}
 	if attempt.skip != "" {
 		return attempt
 	}
-	ctx, cancel := context.WithDeadline(ctx, reserve)
+	// The run ends formatCleanupBound before reserve, so its deletions end
+	// by reserve and never cost the capture its margin.
+	end := reserve.Add(-formatCleanupBound)
+	ctx, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
-	result, err := l.formatter.format(ctx, formatRequest{Manifest: m, Source: source, Tree: tree, TreeSHA256: digest, WorkItemID: a.WorkItemID, RequestID: l.durable.Claim.ID, Deadline: reserve})
+	result, err := l.formatter.format(ctx, formatRequest{Manifest: m, Source: source, Tree: tree, TreeSHA256: digest, WorkItemID: a.WorkItemID, RequestID: l.durable.Claim.ID, Deadline: end})
 	switch {
 	case errors.Is(err, errFormatDependencies):
 		attempt.skip = candidateformat.SkipDependencies
@@ -195,17 +246,14 @@ func (f podFormatter) format(ctx context.Context, r formatRequest) (result candi
 	}
 	configUID, podUID := "", ""
 	defer func() {
-		// Only acknowledged UIDs are deleted, with a bound of their own.
-		// The pod's activeDeadlineSeconds bounds one that outlives a failed
-		// deletion; its settings hold no secret.
-		cleanup, stop := context.WithTimeout(context.Background(), formatCleanupBound)
+		// Only acknowledged UIDs are deleted, within formatCleanupBound and
+		// never past the claim's reserve (r.Deadline + formatCleanupBound).
+		// A failed deletion is kept and retried after a later run's own.
+		bounded, stop := context.WithDeadline(context.Background(), r.Deadline.Add(formatCleanupBound))
 		defer stop()
-		if podUID != "" {
-			_ = run.DeletePod(cleanup, podUID)
-		}
-		if configUID != "" {
-			_ = run.DeleteConfig(cleanup, configUID)
-		}
+		cleanup, stopCleanup := context.WithTimeout(bounded, formatCleanupBound)
+		defer stopCleanup()
+		formatLeftovers.clean(cleanup, formatLeftover{run: run, podUID: podUID, configUID: configUID})
 	}()
 	if configUID, err = run.CreateConfig(ctx); err != nil {
 		return result, err
