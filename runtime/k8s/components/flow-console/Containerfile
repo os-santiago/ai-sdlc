@@ -2,7 +2,7 @@
 #   podman build -f components/flow-console/Containerfile -t ai-sdlc-flow-console:dev .
 # The UI is embedded in the binary (internal/flowconsole/ui); the image has no
 # shell, package manager or Node runtime. The demo fixture is not shipped.
-FROM docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS webbuild
+FROM docker.io/library/node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS webbuild
 WORKDIR /src
 COPY internal/flowconsole/web/package.json internal/flowconsole/web/package-lock.json ./internal/flowconsole/web/
 RUN cd internal/flowconsole/web && npm ci --ignore-scripts --no-audit --no-fund
