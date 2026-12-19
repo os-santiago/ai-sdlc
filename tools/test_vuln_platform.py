@@ -1171,5 +1171,123 @@ class ReservedPropertyTests(unittest.TestCase):
         self.assertTrue(any('quarkus.version is also read outside the import' in w for w in result['warnings']))
 
 
+# ------------------------------------------------------------- one management key per package (#1498 audit round 5)
+
+QUARKUS_CORE = '<dependencies>\n        <!-- Quarkus Core -->'
+GUAVA_LEGACY = ('<dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>'
+                '<classifier>legacy</classifier>{version}</dependency>')
+
+
+def module_with(snippet, where=QUARKUS_CORE):
+    text = pom().decode()
+    assert where in text
+    return text.replace(where, where + snippet, 1).encode()
+
+
+def boms_with(snippet, versions=None):
+    """The recorded repository with snippet added to dependencyManagement of the given BOMs (all by
+    default), keeping the existing default-key entries."""
+    files = recorded_files()
+    for path in [p for p in files if p.endswith('.pom')]:
+        if versions is None or path.split('/')[-2] in versions:
+            assert b'<dependencies>' in files[path]
+            files[path] = files[path].replace(b'<dependencies>', b'<dependencies>' + snippet.encode(), 1)
+    return files
+
+
+class ManagementKeyTests(unittest.TestCase):
+    """Coverage is claimed only when the package resolves to exactly one management key (type jar, no
+    classifier) across the module and every BOM read, and the module does not override it."""
+
+    def plan(self, manifest=None, files=None, direct=False):
+        doc = document()
+        if direct:
+            by_name(doc, GUAVA)['component']['relationship'] = 'direct'
+        return run_plan(manifest=manifest, repository=memory_repository(files or recorded_files()), doc=doc)[0], doc
+
+    def assert_guava_refused(self, result, doc, reason):
+        guava = by_name(doc, GUAVA)['fingerprint']
+        upgrade = platform_issues(result)[0]
+        self.assertNotIn(guava, upgrade['findings'])
+        self.assertFalse(any(line.startswith('| `com.google.guava:guava`') for line in coverage_table(upgrade)))
+        self.assertEqual(upgrade['title'], 'chore(deps): upgrade quarkus-bom from 3.32.1 to 3.39.4 (fixes 61 advisories)')
+        self.assertTrue(any(GUAVA in w and reason in w and 'coverage cannot be proven' in w
+                            for w in result['warnings']), result['warnings'])
+        self.assertTrue(any(guava in i['findings'] and i['kind'] == 'dependency-update' for i in result['issues']))
+
+    def test_the_auditor_probe_a_classifier_variant_in_module_and_boms(self):
+        manifest = module_with(GUAVA_LEGACY.format(version=''))
+        files = boms_with(GUAVA_LEGACY.format(version='<version>33.5.0-jre</version>'))
+        self.assert_guava_refused(*self.plan(manifest, files, direct=True), 'non-default type or classifier')
+
+    def test_the_default_key_control(self):
+        """The same additions with the default key (no classifier) keep the Guava coverage."""
+        result, doc = self.plan(module_with(GUAVA_LEGACY.replace('<classifier>legacy</classifier>', '')
+                                            .format(version='')), direct=True)
+        upgrade = platform_issues(result)[0]
+        self.assertIn(by_name(doc, GUAVA)['fingerprint'], upgrade['findings'])
+        self.assertEqual(coverage_table(upgrade), coverage_table(platform_issues(run_plan()[0])[0]))
+
+    def test_each_variant_location_and_type_alias(self):
+        variant = GUAVA_LEGACY.format(version='<version>33.5.0-jre</version>')
+        test_jar = ('<dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>'
+                    '<type>test-jar</type>{version}</dependency>')
+        cases = {
+            'module classifier only': (module_with(GUAVA_LEGACY.format(version='')), None),
+            'module test-jar type': (module_with(test_jar.format(version='')), None),
+            'module ejb-client type in a profile': (module_with(
+                '<dependencies><dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>'
+                '<type>ejb-client</type></dependency></dependencies>', '<id>native</id>'), None),
+            'installed BOM only': (None, boms_with(variant, {'3.32.1'})),
+            'candidate BOM only': (None, boms_with(variant, {'3.40.2.1'})),
+            'every BOM, test-jar': (None, boms_with(test_jar.format(version='<version>33.5.0-jre</version>'))),
+        }
+        for name, (manifest, files) in cases.items():
+            with self.subTest(case=name):
+                self.assert_guava_refused(*self.plan(manifest, files), 'non-default type or classifier')
+
+    def test_module_overrides(self):
+        exclusion = ('<dependency><groupId>io.quarkus</groupId><artifactId>quarkus-arc</artifactId><exclusions>'
+                     '<exclusion><groupId>{g}</groupId><artifactId>{a}</artifactId></exclusion></exclusions></dependency>')
+        cases = {
+            'literal exclusion': (module_with(exclusion.format(g='com.google.guava', a='guava')), 'exclusion'),
+            'group wildcard exclusion': (module_with(exclusion.format(g='com.google.guava', a='*')), 'exclusion'),
+            'versionless module management': (module_with(
+                '<dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId></dependency>',
+                PIN_AFTER_IMPORT), 'managed without a version'),
+        }
+        for name, (manifest, reason) in cases.items():
+            with self.subTest(case=name):
+                self.assert_guava_refused(*self.plan(manifest), reason)
+        # A build extension of the package resolves outside dependencyManagement.
+        extension = module_with('<extensions><extension><groupId>com.google.guava</groupId><artifactId>guava'
+                                '</artifactId><version>33.5.0-jre</version></extension></extensions>',
+                                '<build>')
+        self.assert_guava_refused(*self.plan(extension), 'build extension')
+        # A full wildcard matches every package: no finding is claimed.
+        result, doc = self.plan(module_with(exclusion.format(g='*', a='*')))
+        self.assertEqual(platform_issues(result), [])
+        self.assertTrue(any(GUAVA in w and 'matched by an exclusion' in w for w in result['warnings']))
+        # An exclusion of another package changes nothing.
+        result = self.plan(module_with(exclusion.format(g='org.example', a='other')))[0]
+        self.assertEqual(platform_issues(result)[0]['title'], platform_issues(run_plan()[0])[0]['title'])
+        # An interpolated exclusion is unknown: the module falls back.
+        result = self.plan(module_with(exclusion.format(g='${g}', a='guava')))[0]
+        self.assertEqual(platform_issues(result), [])
+        self.assertTrue(any('exclusion with interpolated' in w for w in result['warnings']))
+
+    def test_already_covered_classes(self):
+        """Direct version (declared), version ranges (outside the grammar) stay refused."""
+        ranged = with_managed_pin('com.google.guava', 'guava').replace(b'<version>33.5.0-jre</version>',
+                                                                       b'<version>[33.0,34.0)</version>')
+        result, doc = self.plan(ranged)
+        self.assertNotIn(by_name(doc, GUAVA)['fingerprint'], platform_issues(result)[0]['findings'])
+        files = recorded_files()
+        path = BOM_PATH.format(v='3.40.2.1')
+        files[path] = files[path].replace(b'<version>33.7.2-jre</version>', b'<version>[33.7.2-jre,)</version>')
+        result, doc = self.plan(files=files)
+        self.assertNotIn(by_name(doc, GUAVA)['fingerprint'], platform_issues(result)[0]['findings'])
+
+
 if __name__ == '__main__':
     unittest.main()

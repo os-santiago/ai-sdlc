@@ -34,6 +34,16 @@ Invariants (everything else fails closed):
   undecodable bytes), no DTD or entity declaration, bounded size.
 - Structure: a singleton element that appears twice is ambiguous and raises
   PlatformError (a missing one is simply absent).
+- One management key: Maven manages groupId:artifactId:type:classifier, while
+  a finding names only groupId:artifactId. Coverage is claimed for a finding
+  only when its package has exactly one key (type jar, no classifier) across
+  the module (dependencies, dependencyManagement, profiles, plugin
+  dependencies) and every BOM read (installed and candidates, used or not),
+  and the module does not own it: no explicit version (declared), no
+  versionless management entry of its own, no exclusion that matches it
+  (wildcards included), no build extension of it. Anything else is refused
+  per package with "coverage cannot be proven" (analyze_pom refused and
+  exclusions, Managed.variants, assign).
 - Effective model: coverage is claimed only from dependencyManagement that
   Maven would apply exactly as read, whatever profiles are active. The
   planner never emulates parent inheritance, profile activation, nested BOM
@@ -259,7 +269,9 @@ def analyze_pom(raw):
     managed = _path(root, where, 'dependencyManagement', 'dependencies')
     top_imports = {id(d) for d in (_children(managed, 'dependency') if managed is not None else [])
                    if _leaf(d, 'scope', where) == 'import' and _leaf(d, 'type', where) == 'pom'}
-    declared = set()
+    top_managed = {id(d) for d in (_children(managed, 'dependency') if managed is not None else [])
+                   if id(d) not in top_imports}
+    declared, refused = set(), {}
     for dependency in root.iter():
         if _local(dependency.tag) != 'dependency':
             continue
@@ -274,8 +286,38 @@ def analyze_pom(raw):
                 raise PlatformError('The manifest declares a dependency with interpolated or structured coordinates; '
                                     'unknown coordinates cannot establish that a package is not pinned')
             values[field] = value
+        package = f'{values.get("groupId")}:{values.get("artifactId")}'
         if _one(dependency, 'version', where) is not None:
-            declared.add(f'{values.get("groupId")}:{values.get("artifactId")}')
+            declared.add(package)
+        elif id(dependency) in top_managed:
+            # A management entry of the module without a version: the module, not the BOM, owns the key.
+            refused.setdefault(package, f'{package} is managed without a version in the manifest')
+        if (values.get('type') or 'jar') != 'jar' or values.get('classifier'):
+            # Another management key of the same groupId:artifactId (type aliases such as test-jar or
+            # ejb-client included): a finding names only groupId:artifactId, so it cannot be told apart.
+            refused.setdefault(package, f'{package} has a variant with a non-default type or classifier in the manifest')
+
+    # A build extension is resolved with its own version, outside dependencyManagement.
+    for extension in root.iter():
+        if _local(extension.tag) == 'extension' and _one(extension, 'artifactId', where) is not None:
+            pair = [_leaf(extension, f, where) for f in ('groupId', 'artifactId')]
+            if any(v is not None and '$' in v for v in pair):
+                raise PlatformError('The manifest declares a build extension with interpolated coordinates; '
+                                    'unknown coordinates cannot establish what it resolves')
+            package = f'{pair[0] or "org.apache.maven.plugins"}:{pair[1]}'
+            refused.setdefault(package, f'{package} is a build extension in the manifest, outside dependencyManagement')
+
+    # Exclusions remove a package from a path, so the module, not the BOM, decides whether and where it
+    # resolves. Wildcards are kept as patterns; interpolated or structured exclusions are unknown.
+    exclusions = []
+    for exclusion in root.iter():
+        if _local(exclusion.tag) != 'exclusion':
+            continue
+        pair = tuple(_leaf(exclusion, f, where) for f in ('groupId', 'artifactId'))
+        if any(v is None or not (v == '*' or COORDINATE.fullmatch(v)) for v in pair):
+            raise PlatformError('The manifest declares an exclusion with interpolated, structured or missing coordinates; '
+                                'unknown coordinates cannot establish what it removes')
+        exclusions.append(pair)
 
     # Validate the build structure used to recognize platform plugins (duplicates are ambiguous).
     build = _one(root, 'build', where)
@@ -332,7 +374,8 @@ def analyze_pom(raw):
         raise PlatformError('The manifest imports too many BOMs')
     for entry in imports:
         del entry['element']
-    return {'imports': imports, 'declared': declared, 'unusable': unusable}
+    return {'imports': imports, 'declared': declared, 'unusable': unusable, 'refused': refused,
+            'exclusions': exclusions}
 
 
 def _property_readers(root, prop, bom, group, resolve):
@@ -442,6 +485,15 @@ def check_bom_model(root, what):
 
 # ---------------------------------------------------------------- BOM and metadata
 
+class Managed(dict):
+    """group:artifact -> version for the default management key (type jar, no classifier), plus
+    variants: the group:artifact pairs the BOM also manages under another type or classifier."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.variants = set()
+
+
 def managed_versions(raw, what):
     """group:artifact -> version from a BOM's own dependencyManagement, refused unless that list is
     exactly what Maven exports to an importer (check_bom_model; a nested import). Entries with a classifier
@@ -454,7 +506,7 @@ def managed_versions(raw, what):
         raise PlatformError(f'{what} is not a Maven project')
     check_bom_model(root, what)
     _properties(root, what)  # validated for duplicates; never used to resolve interpolation
-    managed = {}
+    managed = Managed()
     section = _path(root, what, 'dependencyManagement', 'dependencies')
     for dependency in _children(section, 'dependency') if section is not None else []:
         group, artifact, version = (_leaf(dependency, 'groupId', what), _leaf(dependency, 'artifactId', what),
@@ -469,6 +521,10 @@ def managed_versions(raw, what):
             # A nested BOM import manages packages this list does not show, and it is not walked.
             raise PlatformError(f'{what} imports another BOM, which is not read; coverage cannot be proven')
         if _leaf(dependency, 'classifier', what) or (_leaf(dependency, 'type', what) or 'jar') != 'jar':
+            # Another management key of the package (groupId:artifactId:type:classifier): recorded, so a
+            # finding that names only groupId:artifactId is never claimed for it.
+            if group and artifact:
+                managed.variants.add(f'{group}:{artifact}')
             continue
         if not (group and artifact and COORDINATE.fullmatch(group) and COORDINATE.fullmatch(artifact)):
             continue
@@ -587,9 +643,20 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
         names = {f['component']['name'] for f in members}
         try:
             pom = analyze_pom(read_manifest(manifest))
+            refused = {n: r for n, r in pom['refused'].items() if n in names}
+            for name in sorted(names):
+                group, artifact = name.split(':', 1)
+                if any(g in ('*', group) and a in ('*', artifact) for g, a in pom['exclusions']):
+                    refused.setdefault(name, f'{name} is matched by an exclusion in the manifest')
             boms = []
+
+            def note_variants(managed, label):
+                for name in sorted(managed.variants & names):
+                    refused.setdefault(name, f'{name} has a variant with a non-default type or classifier in {label}')
+
             for entry in pom['imports']:
                 installed = repository.managed(entry['groupId'], entry['artifactId'], entry['version'])
+                note_variants(installed, f'{entry["artifactId"]} {entry["version"]}')
                 relevant = names - pom['declared']
                 if not relevant & set(installed):
                     continue
@@ -597,13 +664,17 @@ def prepare(findings, read_manifest, repository, max_candidates=DEFAULT_MAX_CAND
                 if len(releases) > max_candidates:
                     raise PlatformError(f'{entry["groupId"]}:{entry["artifactId"]} has {len(releases)} newer releases '
                                         f'in its major line, above the bound of {max_candidates}')
+                read = []
+                for version in releases:
+                    managed = repository.managed(entry['groupId'], entry['artifactId'], version)
+                    note_variants(managed, f'{entry["artifactId"]} {version}')
+                    read.append([version, {n: m for n, m in sorted(managed.items()) if n in names}])
                 boms.append({'groupId': entry['groupId'], 'artifactId': entry['artifactId'],
                              'installed': entry['version'], 'property': entry['property'], 'plugins': entry['plugins'],
                              'installedManaged': {n: installed[n] for n in sorted(names & set(installed))},
-                             'candidates': [[v, {n: m for n, m in sorted(repository.managed(
-                                 entry['groupId'], entry['artifactId'], v).items()) if n in names}]
-                                 for v in releases]})
-            context[manifest] = {'declared': pom['declared'], 'boms': boms, 'unusable': pom['unusable']}
+                             'candidates': read})
+            context[manifest] = {'declared': pom['declared'], 'boms': boms, 'unusable': pom['unusable'],
+                                 'refused': refused}
             for reason in pom['unusable']:
                 warnings.append(f'{manifest}: platform upgrade skips {reason}')
         except PlatformError as error:
@@ -618,6 +689,9 @@ def assign(finding, manifest_context):
     name, installed, fixed = c['name'], c['versions'][0], c['fixedVersion']
     if name in manifest_context['declared']:
         return None, f'{name} is declared with its own version in {c["manifest"]}'
+    if name in manifest_context.get('refused', {}):
+        # One management key per package (type jar, no classifier) that only the BOM controls, or no claim.
+        return None, f'{manifest_context["refused"][name]}; coverage cannot be proven'
     if not (valid_version(installed) and valid_version(fixed)):
         return None, f'the installed or fixed version of {name} is outside the supported version grammar'
     if compare(fixed, installed) <= 0:
