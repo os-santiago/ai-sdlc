@@ -1121,5 +1121,55 @@ class ReviewThreadTests(unittest.TestCase):
         self.assertEqual(result['manifests'], {})
         self.assertTrue(any('exceeds the size bound' in w for w in result['warnings']), result['warnings'])
 
+# ------------------------------------------------------------- reserved expression names (#1498 audit round 4)
+
+def renamed_property(name, project_version='3.32.1'):
+    """The fork pom with the BOM version property renamed to name, and the project's own version
+    equal to the installed BOM, so only the property edit separates the two values."""
+    return (pom().replace(b'<version>1.0.0</version>', f'<version>{project_version}</version>'.encode(), 1)
+            .replace(b'${project.version}', project_version.encode()).replace(b'quarkus.version', name.encode()))
+
+
+class ReservedPropertyTests(unittest.TestCase):
+    """Maven resolves model fields, environment, settings and system properties from sources a pom
+    <properties> entry does not control, so such a name is never an editable BOM version."""
+
+    def assert_refused(self, result, name):
+        self.assertEqual(platform_issues(result), [])
+        self.assertFalse(any(i['armed'] for i in result['issues']))
+        self.assertTrue(any(f'version property {name} is a reserved Maven expression name' in w
+                            and 'coverage cannot be proven' in w for w in result['warnings']), result['warnings'])
+
+    def test_the_auditor_probe_project_and_pom_version(self):
+        control = platform_issues(run_plan(renamed_property('quarkus.version'))[0])
+        self.assertEqual([(i['armed'], i['title']) for i in control],
+                         [(True, 'chore(deps): upgrade quarkus-bom from 3.32.1 to 3.40.2.1 (fixes 62 advisories)')])
+        for name in ('project.version', 'pom.version'):
+            with self.subTest(name=name):
+                self.assert_refused(run_plan(renamed_property(name))[0], name)
+
+    def test_every_reserved_prefix_and_name(self):
+        names = ['env.QUARKUS', 'settings.localRepository', 'session.x', 'maven.build.timestamp', 'java.home',
+                 'jdk.x', 'sun.x', 'os.name', 'user.home', 'file.separator', 'line.separator', 'path.separator',
+                 'basedir', 'project.basedir', 'baseUri', 'version', 'Project.Version', 'ENV.x', 'parent.version',
+                 'build.x', 'native.encoding', 'stdout.encoding', 'mojo.x', 'plugin.x', 'localRepository']
+        for name in names:
+            with self.subTest(name=name):
+                self.assertFalse(platform.editable_property(name))
+                self.assert_refused(run_plan(renamed_property(name))[0], name)
+        for name in ('quarkus.version', 'quarkus.platform.version', 'my_bom-version', 'projectversion'):
+            self.assertTrue(platform.editable_property(name), name)
+        for name in ('', '.x', 'x..y', 'x.', '1x', None):
+            self.assertFalse(platform.editable_property(name), name)
+
+    def test_a_property_redefined_in_a_module_profile_is_not_editable(self):
+        text = pom().decode().replace('<quarkus.native.enabled>true</quarkus.native.enabled>',
+                                      '<quarkus.native.enabled>true</quarkus.native.enabled>'
+                                      '<quarkus.version>3.40.2.1</quarkus.version>', 1)
+        result = run_plan(text.encode())[0]
+        self.assertEqual(platform_issues(result), [])
+        self.assertTrue(any('quarkus.version is also read outside the import' in w for w in result['warnings']))
+
+
 if __name__ == '__main__':
     unittest.main()

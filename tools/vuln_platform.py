@@ -203,6 +203,30 @@ def _properties(root, where):
 
 # ---------------------------------------------------------------- module pom
 
+# A BOM version "${name}" is editable only when name is a plain POM property: Maven resolves model
+# fields (project.*, pom.*), the base directory, build timestamp, environment, settings, session,
+# user (-D) and Java system properties from sources the pom's <properties> do not control (several
+# of them before the pom's properties), so editing a same-named property would not move the BOM.
+# The name must match EDITABLE_PROPERTY and must not be, or start with, a reserved name
+# (case-insensitive, since environment names are on some platforms).
+EDITABLE_PROPERTY = re.compile(r'[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*')
+RESERVED_PROPERTY_PREFIXES = ('project.', 'pom.', 'env.', 'settings.', 'session.', 'maven.', 'java.', 'javax.',
+                              'jdk.', 'sun.', 'os.', 'user.', 'file.', 'line.', 'path.', 'awt.', 'native.',
+                              'stdout.', 'stderr.', 'mojo.', 'plugin.', 'parent.', 'build.', 'basedir.',
+                              'baseuri.', 'localrepository.', 'reactorprojects.', 'executedproject.')
+RESERVED_PROPERTY_NAMES = frozenset(('basedir', 'baseuri', 'project', 'pom', 'env', 'settings', 'session',
+                                     'localrepository', 'reactorprojects', 'executedproject', 'parent',
+                                     'version', 'groupid', 'artifactid', 'packaging', 'name', 'description', 'url',
+                                     'build', 'modelversion'))
+
+
+def editable_property(name):
+    """Whether a pom <properties> entry named name is what Maven substitutes for ${name}."""
+    lowered = name.lower() if isinstance(name, str) else ''
+    return (bool(EDITABLE_PROPERTY.fullmatch(name or '')) and lowered not in RESERVED_PROPERTY_NAMES
+            and not lowered.startswith(RESERVED_PROPERTY_PREFIXES))
+
+
 def analyze_pom(raw):
     """The BOM imports and the dependencies declared with a version in one pom.xml.
 
@@ -288,6 +312,11 @@ def analyze_pom(raw):
         else:
             prop = reference.group(1)
             value = properties.get(prop)
+            if not editable_property(prop):
+                unusable.append(f'the BOM import {name} version property {prop} is a reserved Maven expression name '
+                                '(model, environment, settings or system) that a POM property may not control; '
+                                'coverage cannot be proven')
+                continue
             if not valid_version(value):
                 unusable.append(f'the BOM import {name} version property {prop} is not defined in the pom with a '
                                 'literal version of the supported grammar')
