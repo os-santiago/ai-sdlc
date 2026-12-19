@@ -19,7 +19,18 @@ type Journal interface {
 	RenewReadiness(ctx context.Context, claim store.ReadinessClaim, lease time.Duration) (store.ReadinessClaim, error)
 	FinishReadiness(ctx context.Context, claim store.ReadinessClaim, o store.ReadinessOutcome) (string, string, error)
 	YieldReadiness(ctx context.Context, claim store.ReadinessClaim) (bool, error)
+	DeferReadiness(ctx context.Context, claim store.ReadinessClaim, delay time.Duration) (bool, error)
+	CacheIncompleteReadiness(ctx context.Context, repository string, window time.Duration) (store.CacheIncompleteAttempt, bool, error)
+	RecheckReadinessAfterFill(ctx context.Context, repository, base string, completed time.Time) (bool, error)
 }
+
+// Report.Recorded values of a step that recorded no result: the attempt was
+// deferred while the CI cache fill of its base revision is in progress, or a
+// cache-incomplete result was returned to pending once that fill completed.
+const (
+	Deferred  = "deferred"
+	Rechecked = "rechecked"
+)
 
 // attemptMargin is added to the runs' bounds in AttemptBoundFor: the
 // initial fill wait, journal calls and PipelineRun creation.
@@ -63,7 +74,7 @@ var ErrRunner = errors.New("repository readiness attempt stopped")
 // Cluster extends the tool client only for the readiness worker.
 type Cluster interface {
 	tektontasks.Cluster
-	FillRunning(ctx context.Context, repo, base string) (bool, error)
+	FillRuns(ctx context.Context, repo, base string) ([]tektontasks.FillRun, error)
 }
 
 // Runner runs one readiness attempt per step for the policy's repository.
@@ -116,6 +127,10 @@ func (r Report) Line() string {
 	case store.ReadinessSuperseded:
 		// Not a result: the doctor's line pattern (attempt=n/m) skips it.
 		return fmt.Sprintf("repository readiness %s %s: superseded by a newer base revision; the attempt yielded", r.Repository, r.BaseRevision)
+	case Deferred:
+		return fmt.Sprintf("repository readiness %s %s: the CI dependency cache fill of the base revision is in progress; the attempt was deferred", r.Repository, r.BaseRevision)
+	case Rechecked:
+		return fmt.Sprintf("repository readiness %s %s: the CI dependency cache fill completed after a cache-incomplete result; re-checking", r.Repository, r.BaseRevision)
 	}
 	line := fmt.Sprintf("repository readiness %s %s: %s attempt=%d/%d", r.Repository, r.BaseRevision, result, r.Attempt, store.ReadinessMaxAttempts)
 	if r.Cause != "" {
@@ -140,8 +155,16 @@ func (r Report) Line() string {
 // revision and records the result. Each module runs once, and once more only
 // when its first run did not pass. Before each run the attempt yields when a
 // newer base revision of the repository was requested (Report.Recorded
-// store.ReadinessSuperseded, nothing recorded as a result). It returns false
-// when readiness does not apply to the manifest or nothing is due.
+// store.ReadinessSuperseded, nothing recorded as a result).
+//
+// An attempt never records cache-incomplete while the CI cache fill of its
+// base revision is in progress (issue #1511): it waits for the fill within
+// the attempt margin, and is deferred (Deferred, not counted) when the fill
+// is still in progress then, or when it started while the runs read the
+// cache. When nothing is due, a cache-incomplete result of the current
+// record is re-checked once the fill of its revision completed after the
+// attempt that recorded it (Rechecked). It returns false when readiness does
+// not apply to the manifest or nothing is due.
 func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 	plan, ok := PlanOf(r.Manifest)
 	if !ok || r.Journal == nil || r.Cluster == nil || r.Authorized == nil || r.Manifest.Repository != r.Repository {
@@ -160,17 +183,21 @@ func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 		return Report{}, false, ErrRunner
 	}
 	if !found {
-		return Report{}, false, nil
+		return r.recheckAfterFill(ctx)
 	}
 	report := Report{Repository: claim.Repository, BaseRevision: claim.BaseRevision, Attempt: claim.Attempt}
 	attemptCtx, cancel := context.WithTimeout(ctx, AttemptBoundFor(len(plan.Modules), runBound))
 	defer cancel()
 	var runs []RunResult
 	cluster, err := r.Cluster()
+	clusterReady := err == nil
 	if err == nil {
-		r.waitForFill(attemptCtx, cluster, claim.BaseRevision)
+		fill, observed := r.waitForFill(attemptCtx, cluster, claim.BaseRevision)
 		if attemptCtx.Err() != nil {
 			return report, true, ErrRunner
+		}
+		if observed && fill.State == fillActive {
+			return r.deferAttempt(ctx, claim, report)
 		}
 	}
 	if err != nil {
@@ -211,6 +238,16 @@ func (r Runner) Step(ctx context.Context) (Report, bool, error) {
 		}
 	}
 	decided := Decide(runs)
+	if clusterReady && decided.Outcome.State == store.ReadinessNotReady && decided.Outcome.Cause == store.CauseCacheIncomplete {
+		// A fill that started while the runs read the cache decides the
+		// result once it ends, never this attempt.
+		observe, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		fill, observed := r.observeFill(observe, cluster, claim.BaseRevision)
+		stop()
+		if observed && fill.State == fillActive {
+			return r.deferAttempt(ctx, claim, report)
+		}
+	}
 	report.Cause, report.FlakyTests, report.Dropped, report.FailingTests = decided.Outcome.Cause, decided.Outcome.FlakyTests, decided.Dropped, decided.Outcome.FailingTests
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer stop()
@@ -264,25 +301,89 @@ func (r Runner) run(ctx context.Context, cluster tektontasks.Cluster, tool, modu
 	return result
 }
 
-// Allow the shared cache to warm once per attempt. Leave a minute of the
-// attempt margin for journal calls. The first run checks authority, yields
-// to newer revisions and renews its lease after this wait. The observation
-// only coordinates the wait: a list failure ends it and the runs proceed as
-// without it, so an unobservable fill neither blocks a testable revision nor
-// records a result that bypasses the yield to a newer one. The caller checks
-// ctx afterwards.
-func (r Runner) waitForFill(ctx context.Context, cluster Cluster, base string) {
+// waitForFill allows the CI cache fill of the base revision to finish
+// within the attempt margin, leaving a minute of it for journal calls, and
+// returns the last observation. The first run checks authority, yields to
+// newer revisions and renews its lease after this wait. The observation only
+// coordinates the wait: a list failure ends it unobserved and the runs
+// proceed as without it, so an unobservable fill neither blocks a testable
+// revision nor records a result that bypasses the yield to a newer one. The
+// caller checks ctx afterwards.
+func (r Runner) waitForFill(ctx context.Context, cluster Cluster, base string) (fillState, bool) {
 	wait, cancel := context.WithTimeout(ctx, attemptMargin-time.Minute)
 	defer cancel()
+	var last fillState
+	observed := false
 	for {
-		running, err := cluster.FillRunning(wait, r.Repository, base)
-		if wait.Err() != nil || err != nil || !running {
-			return
+		fill, ok := r.observeFill(wait, cluster, base)
+		if wait.Err() != nil {
+			return last, observed
+		}
+		if !ok {
+			return fillState{}, false
+		}
+		last, observed = fill, true
+		if fill.State != fillActive {
+			return last, true
 		}
 		select {
 		case <-wait.Done():
-			return
+			return last, true
 		case <-time.After(max(r.Poll, time.Second)):
 		}
 	}
+}
+
+// observeFill reads the fill state of base, or false when the fill runs
+// cannot be listed.
+func (r Runner) observeFill(ctx context.Context, cluster Cluster, base string) (fillState, bool) {
+	runs, err := cluster.FillRuns(ctx, r.Repository, base)
+	if err != nil {
+		return fillState{}, false
+	}
+	return fillStateOf(runs, fillTargets(r.Manifest), time.Now()), true
+}
+
+// deferAttempt returns the claimed record to pending, not counted, while the
+// fill of its base revision is in progress.
+func (r Runner) deferAttempt(ctx context.Context, claim store.ReadinessClaim, report Report) (Report, bool, error) {
+	journal, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer stop()
+	deferred, err := r.Journal.DeferReadiness(journal, claim, fillDeferral)
+	if err != nil || !deferred {
+		return report, true, ErrRunner
+	}
+	report.Recorded = Deferred
+	return report, true, nil
+}
+
+// recheckAfterFill re-checks the current record's cache-incomplete result,
+// recorded within FillRecheckWindow, once the CI cache fill of its base
+// revision completed after the attempt that recorded it: once per fill
+// completion (store.RecheckReadinessAfterFill). A fill that ended without
+// filling every module, or one that cannot be observed, re-checks nothing.
+func (r Runner) recheckAfterFill(ctx context.Context) (Report, bool, error) {
+	attempt, found, err := r.Journal.CacheIncompleteReadiness(ctx, r.Repository, FillRecheckWindow)
+	if err != nil {
+		return Report{}, false, ErrRunner
+	}
+	if !found {
+		return Report{}, false, nil
+	}
+	cluster, err := r.Cluster()
+	if err != nil {
+		return Report{}, false, nil
+	}
+	fill, observed := r.observeFill(ctx, cluster, attempt.BaseRevision)
+	if !observed || fill.State != fillFilled || !fill.Completed.After(attempt.StartedAt) {
+		return Report{}, false, nil
+	}
+	rechecked, err := r.Journal.RecheckReadinessAfterFill(ctx, r.Repository, attempt.BaseRevision, fill.Completed)
+	if err != nil {
+		return Report{}, false, ErrRunner
+	}
+	if !rechecked {
+		return Report{}, false, nil
+	}
+	return Report{Repository: r.Repository, BaseRevision: attempt.BaseRevision, Recorded: Rechecked}, true, nil
 }
