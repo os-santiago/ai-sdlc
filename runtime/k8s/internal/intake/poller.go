@@ -85,6 +85,10 @@ type ScanResult struct {
 	// admission refused their admission-only revision: a refused issue
 	// does not wait for the lane.
 	Refused []int
+	// Redelivered lists the issues this scan recorded again, unchanged, as
+	// a new generation because the release manager superseded their
+	// stranded pull request (issue #1508).
+	Redelivered []int
 }
 type lease struct {
 	token    string
@@ -263,6 +267,9 @@ func (p Poller) scan(ctx context.Context, reserved lease) (ScanResult, error) {
 			if outcome.queued {
 				result.Queued = append(result.Queued, snapshot.Issue.Number)
 			}
+			if outcome.redelivered {
+				result.Redelivered = append(result.Redelivered, snapshot.Issue.Number)
+			}
 			if outcome.refused {
 				result.Refused = append(result.Refused, snapshot.Issue.Number)
 			}
@@ -415,6 +422,10 @@ type recordOutcome struct {
 	refused         bool
 	held            *Hold
 	laneUnavailable bool
+	// redelivered: the issue's content was unchanged, but the release
+	// manager superseded its stranded pull request, so it is recorded again
+	// as a new generation (issue #1508).
+	redelivered bool
 	readiness       readinessOutcome
 }
 
@@ -480,7 +491,22 @@ func (p Poller) record(ctx context.Context, snapshot Snapshot, leaseToken string
 			return nil
 		}
 		if previous == dispatchKey {
-			return observe(generation, dispatchKey)
+			// An unchanged issue is recorded again only when the release
+			// manager superseded the pull request of its current
+			// generation, stranded by an upgrade (issue #1508): the new
+			// generation runs under the current configuration. It takes the
+			// lane and readiness checks below like any eligible revision.
+			if !snapshot.Eligible {
+				return observe(generation, dispatchKey)
+			}
+			superseded, err := p.strandedSuperseded(ctx, tx, snapshot)
+			if err != nil {
+				return err
+			}
+			if !superseded {
+				return observe(generation, dispatchKey)
+			}
+			outcome.redelivered = true
 		}
 		// The head is this content's admission-only revision (issue #1355):
 		// admission decides it independently of the lane. A refused one
@@ -616,6 +642,29 @@ func (p Poller) admissionRefused(ctx context.Context, tx *sql.Tx, snapshot Snaps
 		return false, err
 	}
 	return refused, nil
+}
+
+// strandedSuperseded reports whether the issue's current generation has a
+// pull request the release manager superseded after it was stranded
+// (store.StrandedIssueSuperseded). The read runs under a savepoint: when it
+// cannot run (role provisioning has not granted the stranding record yet),
+// the issue counts as not superseded and is not recorded again, as before
+// issue #1508.
+func (p Poller) strandedSuperseded(ctx context.Context, tx *sql.Tx, snapshot Snapshot) (bool, error) {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT intake_stranding_check`); err != nil {
+		return false, err
+	}
+	superseded, err := store.StrandedIssueSuperseded(ctx, tx, snapshot.Repository, snapshot.Issue.Number)
+	if err != nil {
+		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT intake_stranding_check`); rollbackErr != nil {
+			return false, rollbackErr
+		}
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT intake_stranding_check`); err != nil {
+		return false, err
+	}
+	return superseded, nil
 }
 
 // laneBlocker takes the repository's lane lock and returns another issue

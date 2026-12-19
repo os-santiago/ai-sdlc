@@ -39,6 +39,10 @@ type Runtime struct {
 	GatePolicy func(projectSHA256 string) (mergegate.Policy, error)
 	Gates      Gates
 	Writer     Transport
+	// Superseder, when set, closes stranded pull requests with one comment
+	// (Strandings, issue #1508); unset, stranded publications are only
+	// recorded and reported.
+	Superseder Superseder
 	// Reconciler and Observer, when both set, resolve an uncertain merge
 	// effect that quarantines merges by a read-only forge observation.
 	Reconciler *mergerecovery.Reconciler
@@ -409,6 +413,25 @@ func observationUnavailable(pullRequest int, e error) error {
 	return ObservationError{PullRequest: pullRequest, Gate: gateDenial(e)}
 }
 
+// selection is the current merge selection: the authority, intake
+// configuration, execution profile, review profile and configuration and
+// verification recipe the merge loop requires a publication to have been
+// recorded under.
+func (r Runtime) selection() (authority.Policy, store.MergeSelection, error) {
+	if r.Policy == nil || r.Review == nil {
+		return authority.Policy{}, store.MergeSelection{}, ErrMerge
+	}
+	p, intake, profile, e := r.Policy()
+	if e != nil {
+		return p, store.MergeSelection{}, ErrMerge
+	}
+	review, e := r.Review()
+	if e != nil {
+		return p, store.MergeSelection{}, ErrMerge
+	}
+	return p, store.MergeSelection{AuthorityRevision: p.Revision(), IntakeConfiguration: intake.Digest(), ExecutionProfile: profile, ReviewProfile: review.Profile, ReviewConfiguration: review.Configuration, RecipeRevision: verification.CurrentRecipeRevision(p.Repository)}, nil
+}
+
 // PollOnce is called only by the owning component loop. Waiting for CI does not
 // reserve or extend a lease. An uncertain write blocks the component, and a
 // publication whose request may have been sent is never turned into a fresh
@@ -454,11 +477,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 	// publication selected by this poll it replaces the wait recorded below.
 	var observedGate func(mergegate.Observation)
 	if id == "" {
-		p, intake, profile, e := r.Policy()
-		if e != nil {
-			return "", ErrMerge
-		}
-		review, e := r.Review()
+		p, selection, e := r.selection()
 		if e != nil {
 			return "", ErrMerge
 		}
@@ -466,7 +485,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 		if r.Selector != nil {
 			selectNext = r.Selector
 		}
-		publicationID, e := selectNext(ctx, store.MergeSelection{AuthorityRevision: p.Revision(), IntakeConfiguration: intake.Digest(), ExecutionProfile: profile, ReviewProfile: review.Profile, ReviewConfiguration: review.Configuration, RecipeRevision: verification.CurrentRecipeRevision(p.Repository)}, r.Rotation.snapshot())
+		publicationID, e := selectNext(ctx, selection, r.Rotation.snapshot())
 		if e != nil {
 			return "", ErrMerge
 		}

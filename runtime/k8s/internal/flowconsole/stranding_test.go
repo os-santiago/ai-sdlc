@@ -1,0 +1,68 @@
+package flowconsole
+
+import (
+	"testing"
+	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
+)
+
+// A stranded publication (issue #1508) is one blocked merge event on its
+// lane with the closed reason; its supersession adds one stopped-safely
+// event; re-deriving the same rows yields the same event ids.
+func TestStrandedPublicationEvents(t *testing.T) {
+	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	first, finished := now.Add(-40*time.Minute), now.Add(-5*time.Minute)
+	j := store.FlowJournal{ObservedAt: now, Strandings: []store.FlowStranding{
+		{PublicationID: "publication-a", WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 1, Repository: "os-santiago/demo", Issue: 5, Reason: store.StrandedReviewConfiguration, State: "stranded", FirstObservedAt: first, ObservedAt: now},
+		{PublicationID: "publication-b", WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2c", Attempt: 2, Repository: "os-santiago/demo", Issue: 6, Reason: store.StrandedRecipe, State: store.SupersessionSuperseded, FirstObservedAt: first, ObservedAt: finished, FinishedAt: &finished},
+		{PublicationID: "publication-c", WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2d", Attempt: 1, Repository: "os-santiago/demo", Issue: 7, Reason: store.StrandedAuthority, State: store.SupersessionUncertain, FirstObservedAt: first, ObservedAt: finished, FinishedAt: &finished},
+		{PublicationID: "publication-d", WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2e", Attempt: 1, Repository: "os-santiago/demo", Issue: 8, Reason: store.StrandedIntake, State: store.SupersessionMerged, FirstObservedAt: first, ObservedAt: finished, FinishedAt: &finished},
+	}}
+	events := Derive(j, DeriveOptions{})
+	type key struct {
+		issue      int
+		kind, diag string
+	}
+	got := map[key]flowevent.Event{}
+	for _, e := range events {
+		if e.Stage != "merge" {
+			continue
+		}
+		if e.Validate() != nil {
+			t.Fatal("invalid event", e)
+		}
+		got[key{e.Issue, e.Kind, e.Diagnostic}] = e
+	}
+	want := []key{
+		{5, flowevent.KindBlocked, DiagnosticMergeStranded},
+		{6, flowevent.KindBlocked, DiagnosticMergeStranded}, {6, flowevent.KindStoppedSafely, DiagnosticMergeSuperseded},
+		{7, flowevent.KindBlocked, DiagnosticMergeStranded}, {7, flowevent.KindStoppedSafely, DiagnosticMergeSupersessionUncertain},
+		{8, flowevent.KindBlocked, DiagnosticMergeStranded},
+	}
+	if len(got) != len(want) {
+		t.Fatal("stranding events", got)
+	}
+	for _, k := range want {
+		e, ok := got[k]
+		if !ok {
+			t.Fatal("missing", k, got)
+		}
+		if e.Attributes["reason"] == "" || e.Component != "release-manager" || e.WorkItem == "" {
+			t.Fatal("event without its reason or lane", e)
+		}
+	}
+	if got[key{5, flowevent.KindBlocked, DiagnosticMergeStranded}].Attributes["reason"] != "review-configuration" || !got[key{5, flowevent.KindBlocked, DiagnosticMergeStranded}].Time.Equal(first) {
+		t.Fatal("stranded event reason or time", got[key{5, flowevent.KindBlocked, DiagnosticMergeStranded}])
+	}
+	again := Derive(j, DeriveOptions{})
+	if len(again) != len(events) {
+		t.Fatal("re-derivation changed the events")
+	}
+	for i := range events {
+		if events[i].ID != again[i].ID {
+			t.Fatal("unstable event id", events[i], again[i])
+		}
+	}
+}

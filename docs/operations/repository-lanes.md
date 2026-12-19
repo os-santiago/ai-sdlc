@@ -100,7 +100,7 @@ issue (see below).
 | **Admission or planning pending** | Its newest revision is eligible and not admission-only, under the current authority, under any intake configuration of the repository, and planning has not processed it. | Admission decided against it, or the signed hand-off to admission or from admission to planning is exhausted and its last attempt's lease has ended (the relay marks a hand-off exhausted when it reserves that attempt, before sending it), or `store.LanePlanningHorizon` (40 minutes: two hand-offs of `store.OutboxRetryHorizon`, 20 minutes each) passed since it was recorded. |
 | **Work pending** | One of its live (`ready` or `running`) work items that has not merged has a request queued at any stage, or a claimed one, or an external review round of its pull request is still planned. | A queued request until it expires; a claimed generation until its command expires (plus the settle window); another claimed stage request until its lease lapsed `store.LaneMaxIdle` ago; an external review round until its deadline. |
 | **Waiting for the next stage** | One of those work items has no generation yet, a captured candidate without a verification, a passed verification without a review, a passed review without a publication, a forwarded review or verification repair not derived yet, or a derived repair whose generation request does not exist yet. | `store.LaneMaxIdle` (30 minutes) after the lane's last activity. |
-| **Awaiting the merge** | One of those work items has a published pull request the merge loop may still select: the work item is `running`, the generation ran under the current authority, its review passed with complete cleanup, and the publication has no merge, no terminal merge stop and fewer than the allowed merge attempts. | `store.LaneMergeWait` (4 hours) after the lane's last activity. An authority rotation, a recorded withdrawal or a terminal merge stop ends this condition at once; the lane's recent activity can still hold the repository for up to `store.LaneSettle` after it. |
+| **Awaiting the merge** | One of those work items has a published pull request the merge loop may still select: the work item is `running`, the generation ran under the current authority, its review passed with complete cleanup, the publication has no merge, no terminal merge stop and fewer than the allowed merge attempts, and the release manager has not recorded it [stranded](merge-controller.md#stranded-publications). | `store.LaneMergeWait` (4 hours) after the lane's last activity. An authority rotation, a recorded withdrawal, a terminal merge stop or a recorded stranding ends this condition at once; the lane's recent activity can still hold the repository for up to `store.LaneSettle` after it. |
 | **Stopped recently** | One of those work items had any activity. | `store.LaneSettle` (5 minutes). |
 | **Merged recently** | One of its work items merged. | `store.LaneSettle`. `main` has moved, but a scan that read `main` just before that merge must not record against it. |
 | **Delivering** | A delivery run of the issue is queued or claimed (building, releasing, deploying or verifying production, including the soak). | `store.LaneDeliveryMax` (1 hour) after the run's last update. A run awaiting an approval never holds. |
@@ -129,17 +129,22 @@ working delivery; or when it stopped moving for longer than its bound.
 The merge loop also requires the issue's current intake generation, the
 current intake configuration, execution profile, review profile and
 configuration, and verification recipe revision. The intake cannot read
-those without the signed payloads, which it is not granted. A pull request
-that matches only on what the intake can read (for example after an upgrade
-changed the recipe while it was published, or after a person closed it) is
-never selected again, and the intake cannot tell it apart from one whose
-merge gate waits. While the gate waits (required checks, a required review,
+those without the signed payloads, which it is not granted. The release
+manager, which evaluates them, records each published pull request that
+matches on everything but those (an upgrade changed the images, a profile or
+the recipe while it was published) in `merge_strandings` (issue #1508), and
+the intake reads only that record's publication, state and finish time: a
+stranded pull request stops holding the repository at once, and once the
+release manager supersedes it the issue is recorded again as a new
+generation ([stranded publications](merge-controller.md#stranded-publications)).
+A pull request a person closed is still never selected again, and the intake
+cannot tell it apart from one whose merge gate waits. While the gate waits (required checks, a required review,
 an external review round) the merge loop keeps its state in memory and
 writes nothing, so a short bound would free the repository while the pull
 request may still merge, and the next issue would end `base-moved`: the
 original bug. The awaiting-merge bound is therefore `store.LaneMergeWait`
-(4 hours). The trade-off: a pull request that will never be selected again
-holds the repository for up to 4 hours. Release it sooner by withdrawing its
+(4 hours). The trade-off: a pull request a person closed holds the
+repository for up to 4 hours. Release it sooner by withdrawing its
 issue (see below).
 
 ### Why a delivery holds only while it works
@@ -273,8 +278,10 @@ the next scan after the upgrade decides again.
   from a review or verification verdict) counts as waiting once its repair
   hand-off is recorded; if recording the hand-off itself takes longer than the
   settle window after the verdict, the next issue runs concurrently.
-- A pull request the merge loop will never select again holds the repository
-  for up to `store.LaneMergeWait` (4 hours); a merge gate that waits longer
+- A pull request the merge loop will never select again for a reason other
+  than a stranding (a person closed it) holds the repository for up to
+  `store.LaneMergeWait` (4 hours); a stranding holds it only until the
+  release manager records it (its next merge poll); a merge gate that waits longer
   than that frees the repository and the next issue may end `base-moved`. A
   lane that stopped holds it for up to `store.LaneSettle`.
 - A quarantine holds, with no time bound, until it is resolved or the issue

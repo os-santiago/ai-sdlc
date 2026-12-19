@@ -64,4 +64,8 @@ var intakeLanePrivileges = []string{
 	`GRANT SELECT(verification_id,work_item_uuid,outcome,created_at) ON verification_repair_handoffs TO aisdlc_intake`,
 	`GRANT SELECT(work_item_uuid,parent_review_id,parent_verification_id,child_request_id,expires_at,created_at) ON execution_repairs TO aisdlc_intake`,
 	`GRANT EXECUTE ON FUNCTION public.intake_plan_admission_exhausted(text) TO aisdlc_intake`,
+	// Stranded publications (migration 0084, issue #1508): which
+	// publication the release manager found stranded or superseded, and
+	// when it finished; never its pull request, branch or reason.
+	`GRANT SELECT(publication_id,repository,issue_number,state,finished_at) ON merge_strandings TO aisdlc_intake`,
 }

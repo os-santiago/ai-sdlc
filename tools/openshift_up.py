@@ -90,6 +90,7 @@ import delivery_registry
 import dependency_cache_warm_install as dependency_cache_warm
 import dependency_proxy_install
 import functools
+import github_client
 import install
 import install_console
 import openshift_bridge_egress as bridge_egress
@@ -3794,6 +3795,48 @@ def stale_bridge_owners(cluster, owners, live_uid):
     return stale
 
 
+STRANDING_GUIDE = 'docs/operations/merge-controller.md#stranded-publications'
+
+
+def stranding_check(config, installed, lookup=None):
+    """The published ai-sdlc pull requests still open in the repository,
+    read before up changes anything (#1508). An upgrade that changes the
+    worker or model mailbox image, the review or execution profile, the
+    verification recipe, the authority or the intake configuration strands
+    each of them: the merge controller can no longer merge it, records it
+    stranded and, after the settle period, closes it with a comment so the
+    intake delivers its issue again as a new generation. up refuses while
+    any is open unless --accept-stranding acknowledges that. None when the
+    check does not apply (merge off, or no installation of this cluster
+    yet). Read-only: the operator's gh credential lists open pull requests;
+    no Secret and no cluster object is read."""
+    if not installed or not config['install'].get('merge') or not config['install'].get('repository'):
+        return None
+    lookup = lookup or (lambda repository: github_client.open_publication_pulls(github_client.from_gh(), repository))
+    repository = config['install']['repository']
+    try:
+        pulls = lookup(repository)
+    except ValueError as error:
+        # The installer needs the same gh credential for merge, so it stops
+        # on its own if gh is unusable; an unreadable list only warns.
+        return {'checked': False, 'warning': 'cannot list the open ai-sdlc pull requests of ' + repository + ' (' + str(error)
+                + '); an upgrade that changes images or configuration strands those waiting for their merge ('
+                + STRANDING_GUIDE + ')'}
+    if not pulls:
+        return {'checked': True, 'open': []}
+    listed = ', '.join('#%d (issue #%d)' % (p['pullRequest'], p['issue']) for p in pulls)
+    if not config.get('acceptStranding'):
+        raise ValueError('Published ai-sdlc pull requests are still waiting for their merge in ' + repository + ': ' + listed
+                         + '. An upgrade that changes the worker or model mailbox image, the review or execution profile, '
+                         'the verification recipe, the authority or the intake configuration strands them: the merge '
+                         'controller can no longer merge them, closes each with a comment 30 minutes later and the '
+                         'issue is delivered again as a new generation (a new model run). Merge or close them first, '
+                         'or rerun with --accept-stranding to proceed (' + STRANDING_GUIDE + '). Nothing was changed')
+    return {'checked': True, 'open': pulls, 'accepted': True,
+            'warning': 'accepted stranding of the published pull requests waiting for their merge in ' + repository + ': '
+            + listed + ' (' + STRANDING_GUIDE + ')'}
+
+
 def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
@@ -3812,10 +3855,14 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         print('model-bridge-stale-owners: ' + json.dumps(stale), file=sys.stderr)
     if bridge and bridge_egress.settings(config)['allowlist'] == 'exact' and bridge.owners.keys() - {cluster_uid}:
         raise ValueError('Exact allowlist would remove other owners; use merge or prune explicitly')
-    if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster, cluster_uid):
+    recorded = check_recorded_identity(config, cluster_uid)
+    if recorded is None and foreign_installation(cluster, cluster_uid):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
                          'install over an installation it cannot prove it owns. Nothing was changed')
+    # Refused before any change (#1508): an upgrade strands the published
+    # pull requests still waiting for their merge.
+    stranding = stranding_check(config, recorded is not None)
     planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
     # Planned (and refused) before any Subscription, so a refusal changes nothing.
     kata_plan = (plan_kata(cluster, config, cluster_uid)
@@ -3834,6 +3881,11 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
     if stale:
         report['model-bridge-stale-owners'] = stale
+    if stranding is not None:
+        report['strandedPublications'] = stranding
+        if stranding.get('warning'):
+            report.setdefault('warnings', []).append(stranding['warning'])
+            print('WARNING: ' + stranding['warning'], file=sys.stderr, flush=True)
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
         report['openshiftPipelines'] = ensure_pipelines(cluster, config, cluster_uid, objects)
     report['sandbox'] = ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan)
@@ -4605,6 +4657,10 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     parser.add_argument('--yes', action='store_true', help='down, credentials revoke: delete without the confirmation prompt')
     parser.add_argument('--remove-operators', action='store_true',
                         help='down: also remove the operators, KataConfig and RuntimeClass that up created (never others)')
+    parser.add_argument('--accept-stranding', action='store_true',
+                        help='up: proceed although published pull requests still wait for their merge; an upgrade '
+                        'that changes images or configuration strands them, and each is closed and its issue '
+                        'delivered again (docs/operations/merge-controller.md#stranded-publications)')
     parser.add_argument('--refresh-model-credential', action='store_true',
                         help='up: replace the installed model endpoint token with install.modelCredentialFile '
                         '(rotation; docs/operations/bring-your-own-model.md#rotate-the-token)')
@@ -4633,6 +4689,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     # Before the credentials dispatch, so credentials never ignores it.
     if args.refresh_model_credential and args.action != 'up':
         raise ValueError('--refresh-model-credential applies to up only')
+    if args.accept_stranding and (args.action != 'up' or args.plan):
+        raise ValueError('--accept-stranding applies to up only')
     if args.action == 'credentials':
         return credentials(args, load(args.config, 'credentials'), binaries, runner, prompt, interactive, sleep, clock)
     if args.action != 'down' and (args.yes or args.remove_operators or args.forget_state):
@@ -4648,6 +4706,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         if not config['install'].get('modelCredentialFile'):
             raise ValueError('--refresh-model-credential needs install.modelCredentialFile: the file with the new token')
         config['refreshModelCredential'] = True
+    if args.accept_stranding:
+        config['acceptStranding'] = True
     if args.action == 'up' and args.plan:
         print(json.dumps(plan_up(config), indent=2))
         return 0
