@@ -63,6 +63,10 @@ type DependencyVersionChange struct {
 	// version update, see pomproperties.go). It is omitted otherwise, so
 	// literal changes and their digests are unchanged.
 	Property string `json:"property,omitempty"`
+	// Plugin marks a build plugin whose version a platform version move
+	// changes with the BOM (pomplatform.go); GroupID and ArtifactID are the
+	// plugin's. It is omitted otherwise.
+	Plugin bool `json:"plugin,omitempty"`
 }
 
 // Bounds of a version update.
@@ -109,7 +113,9 @@ func ReleaseVersion(v string) bool {
 func ValidDependencyVersionChange(d DependencyVersionChange) bool {
 	return cleanPath(d.Path) == nil && path.Base(d.Path) == "pom.xml" && coordinateText.MatchString(d.GroupID) &&
 		coordinateText.MatchString(d.ArtifactID) && coordinateText.MatchString(d.From) && d.From != d.To && (!d.BOM || d.Managed) &&
-		(d.To == "" || ReleaseVersion(d.To)) && (d.Property == "" || (d.To != "" && versionProperty(d.Property)))
+		(d.To == "" || ReleaseVersion(d.To)) && (d.Property == "" || (d.To != "" && versionProperty(d.Property)) ||
+		(d.To != "" && (d.BOM || d.Plugin) && platformProperty(d.Property))) &&
+		(!d.Plugin || (!d.Managed && !d.BOM && d.Property != ""))
 }
 
 // VersionUpdatable reports whether a changed path may be a version update:
@@ -181,6 +187,9 @@ func sortVersionChanges(changes []DependencyVersionChange) {
 		a, b := changes[i], changes[j]
 		if a.Path != b.Path {
 			return a.Path < b.Path
+		}
+		if a.Plugin != b.Plugin {
+			return !a.Plugin
 		}
 		if a.Managed != b.Managed {
 			return !a.Managed

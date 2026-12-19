@@ -10,7 +10,8 @@
 # matchResources of its Deny binding.
 ai-sdlc-verifier-dependency-overlay-runs:
   # The verifier's overlay PipelineRuns: exactly the shape
-  # podtransport.DependencyOverlayRun builds. The catalog policy
+  # podtransport.DependencyOverlayRun builds (platform-dependencies only for a BOM or
+  # platform version move, issue #1499; the catalog policy checks its form). The catalog policy
   # ai-sdlc-ci-pipelineruns applies every generic rule (fields, accounts,
   # the artifacts grammar, workspaces) to these runs too, and
   # ai-sdlc-verifier-pipelineruns (files/dependency-verifier-policies.yaml)
@@ -47,12 +48,13 @@ ai-sdlc-verifier-dependency-overlay-runs:
           object.metadata.name.startsWith('deps-overlay-' + variables.key.substring(0, 32) + '-')
         message: the run is named deps-overlay-<first 32 digits of its key>-<6 hexadecimal digits>
       - expression: >-
-          variables.params.size() == 5 &&
           ['overlay-key', 'artifacts', 'claim-size', 'storage-class', 'access-mode'].all(n, variables.params.exists_one(p, has(p.name) && p.name == n)) &&
+          (variables.params.size() == 5 ||
+           (variables.params.size() == 6 && variables.params.exists_one(p, has(p.name) && p.name == 'platform-dependencies'))) &&
           variables.params.exists(p, p.name == 'claim-size' && p.value == __CLAIM_SIZE__) &&
           variables.params.exists(p, p.name == 'storage-class' && p.value == __STORAGE_CLASS__) &&
           variables.params.exists(p, p.name == 'access-mode' && p.value == __ACCESS_MODE__)
-        message: the run takes exactly its key, its artifacts and the installation's claim settings
+        message: the run takes exactly its key, its artifacts, the installation's claim settings and, for a platform move, its dependency list
       - expression: >-
           has(object.spec.workspaces) && object.spec.workspaces.size() == 2 &&
           object.spec.workspaces.exists_one(w, w.name == 'overlay' && has(w.persistentVolumeClaim) &&

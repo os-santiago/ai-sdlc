@@ -93,6 +93,10 @@ func TestReviewerSeesDependencyVersionChanges(t *testing.T) {
 	if property != "rest-villains/pom.xml io.quarkiverse.openapi.generator:quarkus-openapi-generator-server via property openapi-generator-server.version 2.24.0 -> 2.25.0" {
 		t.Fatal(property)
 	}
+	plugin := dependencyVersionList([]project.DependencyVersionChange{{Path: "pom.xml", GroupID: "io.quarkus.platform", ArtifactID: "quarkus-maven-plugin", Plugin: true, From: "3.32.1", To: "3.33.5", Property: "quarkus.version"}})
+	if plugin != "pom.xml io.quarkus.platform:quarkus-maven-plugin (build plugin, moved with the platform BOM) via property quarkus.version 3.32.1 -> 3.33.5" {
+		t.Fatal(plugin)
+	}
 	many := make([]project.DependencyVersionChange, project.MaxDependencyVersionChanges)
 	for i := range many {
 		many[i] = changes[0]
