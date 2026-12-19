@@ -60,7 +60,7 @@ const formatCleanupBound = 25 * time.Second
 
 // formatLeftover is a format run's acknowledged resources not yet deleted.
 type formatLeftover struct {
-	run               *podtransport.TestsRun
+	run               podtransport.RunCleanup
 	podUID, configUID string
 }
 
@@ -253,7 +253,7 @@ func (f podFormatter) format(ctx context.Context, r formatRequest) (result candi
 		defer stop()
 		cleanup, stopCleanup := context.WithTimeout(bounded, formatCleanupBound)
 		defer stopCleanup()
-		formatLeftovers.clean(cleanup, formatLeftover{run: run, podUID: podUID, configUID: configUID})
+		formatLeftovers.clean(cleanup, formatLeftover{run: run.Cleanup(), podUID: podUID, configUID: configUID})
 	}()
 	if configUID, err = run.CreateConfig(ctx); err != nil {
 		return result, err

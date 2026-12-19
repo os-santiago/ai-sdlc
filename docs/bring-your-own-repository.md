@@ -149,8 +149,10 @@ Open the workflow of the required check and compare it with
    }
    ```
 
-   A formatting gate (Spotless `spotless:check`, `test -z "$(gofmt -l .)"`,
-   Prettier `--check`; a check must exit non-zero on a difference) belongs in the command too, but declare the matching
+   A formatting gate (Spotless `spotless:check`, Prettier `--check`, or
+   for Go `["sh", "-c", "files=$(gofmt -l .) && test -z \"$files\""]`,
+   which keeps gofmt's own failure; a check must exit non-zero on a
+   difference) belongs in the command too, but declare the matching
    formatter as `verification.format`, so a candidate that is only
    misformatted is formatted before verification instead of spending a
    repair (see [the format step](operations/project-manifest-installation.md#the-format-step)).

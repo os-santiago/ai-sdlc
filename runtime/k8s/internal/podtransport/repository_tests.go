@@ -132,6 +132,41 @@ func (t *TestsRun) DeleteConfig(ctx context.Context, uid string) error {
 	return t.resources.DeleteConfig(ctx, uid)
 }
 
+// RunCleanup deletes one run's acknowledged pod and settings later. It keeps
+// only the client, the namespace and the two names: no tree, settings or
+// pod template.
+type RunCleanup struct {
+	resources *Resources
+}
+
+// Cleanup returns the run's deletion handle.
+func (t *TestsRun) Cleanup() RunCleanup {
+	if t == nil || t.resources == nil {
+		return RunCleanup{}
+	}
+	r := t.resources
+	return RunCleanup{resources: &Resources{client: r.client, binding: Binding{Namespace: r.binding.Namespace},
+		config: core.ConfigMap{ObjectMeta: meta.ObjectMeta{Name: r.config.Name}}, pod: core.Pod{ObjectMeta: meta.ObjectMeta{Name: r.pod.Name}}}}
+}
+
+// DeletePod deletes the acknowledged pod; one already gone (404, or a 409
+// on the UID precondition: the name now holds another object) is deleted.
+func (c RunCleanup) DeletePod(ctx context.Context, uid string) error {
+	return goneIsRemoved(c.resources.DeletePod(ctx, uid))
+}
+
+// DeleteConfig deletes the acknowledged settings, as DeletePod.
+func (c RunCleanup) DeleteConfig(ctx context.Context, uid string) error {
+	return goneIsRemoved(c.resources.DeleteConfig(ctx, uid))
+}
+
+func goneIsRemoved(err error) error {
+	if RemovalStep(err) == "delete-status-409" {
+		return nil
+	}
+	return err
+}
+
 // testsObservation is one exact read of the pod.
 type testsObservation struct {
 	phase      core.PodPhase

@@ -2,6 +2,7 @@ package podtransport
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -84,5 +85,40 @@ func TestFormatRunRefusesAmbiguousOrFailedResults(t *testing.T) {
 	c.mu.Unlock()
 	if _, err := run.ReadFormatResult(context.Background(), testsPodUID); err == nil {
 		t.Fatal("a failed pod's log accepted")
+	}
+}
+
+// The cleanup handle names only the namespace and the two objects, and an
+// object already gone (404, or 409 on the UID precondition) counts as
+// deleted, so a retried leftover leaves the set.
+func TestFormatRunCleanupHandleIsSmallAndTreatsGoneAsDeleted(t *testing.T) {
+	p, source := testsFixturePod()
+	c := &testsCluster{state: "running", reply: honestReply(p, source), log: formatLog(), plan: asFormatRun}
+	run := testsServer(t, c)
+	h := run.Cleanup()
+	configName, podName := run.Names()
+	r := h.resources
+	if r.config.Name != configName || r.pod.Name != podName || r.binding.Namespace != run.resources.binding.Namespace ||
+		len(r.config.Data) != 0 || len(r.pod.Spec.Containers) != 0 || len(r.binding.Assignment) != 0 {
+		t.Fatal("the handle must keep only the names", r.config.Name, r.pod.Name)
+	}
+	for status, gone := range map[int]bool{404: true, 409: true, 403: false, 422: false} {
+		client, stop := overlayClient(t, func(w http.ResponseWriter, req *http.Request) {
+			if req.Method != http.MethodDelete || !strings.HasSuffix(req.URL.Path, "/pods/"+podName) {
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{}`))
+		})
+		h.resources.client = client
+		err := h.DeletePod(context.Background(), testsPodUID)
+		stop()
+		if (err == nil) != gone {
+			t.Fatal("status", status, err)
+		}
+	}
+	if (RunCleanup{}).DeleteConfig(context.Background(), testsPodUID) == nil {
+		t.Fatal("an empty handle deleted nothing")
 	}
 }
