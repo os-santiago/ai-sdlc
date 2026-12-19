@@ -1401,17 +1401,21 @@ class JavaTrimTests(unittest.TestCase):
             self.assertEqual(platform.java_trim(char + 'jar' + char), char + 'jar' + char)
 
     def test_the_auditor_probe_an_nbsp_type_in_the_candidate(self):
-        result = PresenceTests().plan(two_import_files('<type>&#160;jar</type>'))
-        self.assertEqual(platform_issues(result), [])
-        self.assertFalse(any(i['armed'] for i in result['issues']))
-        self.assertTrue(any('quarkus-bom:3.40.2.1' in w and 'whitespace or control characters' in w
-                            for w in result['warnings']), result['warnings'])
+        # As a reference (the probe) it is refused lexically; as the literal character, by the trim rule.
+        for extra, reason in (('<type>&#160;jar</type>', 'canonical POM subset'),
+                              ('<type>\u00a0jar</type>', 'whitespace or control characters')):
+            with self.subTest(extra=extra):
+                result = PresenceTests().plan(two_import_files(extra))
+                self.assertEqual(platform_issues(result), [])
+                self.assertFalse(any(i['armed'] for i in result['issues']))
+                self.assertTrue(any('quarkus-bom:3.40.2.1' in w and reason in w for w in result['warnings']),
+                                result['warnings'])
 
     def test_unicode_spaces_in_every_field_and_side(self):
         cases = {'type': ('', '<type>{c}jar</type>'), 'classifier': ('', '<classifier>{c}</classifier>'),
                  'scope': ('', '<scope>compile{c}</scope>')}
         for char in UNICODE_SPACES:
-            ref = f'&#{ord(char)};'
+            ref = char  # the literal character (UTF-8): a reference is refused lexically (round 8)
             for field, (_, template) in cases.items():
                 extra = template.format(c=ref)
                 with self.subTest(char=hex(ord(char)), field=field, side='candidate BOM'):
@@ -1445,6 +1449,105 @@ class JavaTrimTests(unittest.TestCase):
         # An inner ASCII space is not padding.
         result = PresenceTests().plan(two_import_files('<type>ja r</type>'))
         self.assertEqual(platform_issues(result), [])
+
+
+# ------------------------------------------------------------- canonical POM subset (#1498 audit round 8)
+
+PREFIXED_GUAVA = ('<m:dependency xmlns:m="http://maven.apache.org/POM/4.0.0"><m:groupId>com.google.guava</m:groupId>'
+                  '<m:artifactId>guava</m:artifactId><m:version>33.7.2-jre</m:version></m:dependency>')
+
+
+def candidate_guava_entry(files, replacement):
+    """files with the Guava entry of quarkus-bom 3.40.2.1 replaced by replacement."""
+    path = BOM_PATH.format(v='3.40.2.1')
+    text = files[path].decode()
+    match = re.search(r'<dependency>\s*<groupId>com\.google\.guava</groupId>.*?</dependency>', text, re.S)
+    assert match
+    files[path] = (text[:match.start()] + replacement + text[match.end():]).encode()
+    return files
+
+
+class CanonicalPomTests(unittest.TestCase):
+    """The planner reasons only about POMs in a canonical XML subset; any module pom or BOM outside it is
+    refused, so Maven's non-namespace-aware reader and ElementTree never read the same bytes differently."""
+
+    def assert_bom_refused(self, result, version='3.40.2.1'):
+        self.assertEqual(platform_issues(result), [])
+        self.assertFalse(any(i['armed'] for i in result['issues']))
+        self.assertTrue(any(f'quarkus-bom:{version}' in w and 'canonical POM subset' in w
+                            and 'platform upgrade not planned' in w for w in result['warnings']), result['warnings'])
+
+    def test_the_auditor_probe_a_prefixed_managed_dependency(self):
+        self.assert_bom_refused(PresenceTests().plan(candidate_guava_entry(two_import_files(''), PREFIXED_GUAVA)))
+
+    def test_the_unprefixed_control_arms(self):
+        unprefixed = PREFIXED_GUAVA.replace('m:', '').replace(' xmlns:m="http://maven.apache.org/POM/4.0.0"', '')
+        result = PresenceTests().plan(candidate_guava_entry(two_import_files(''), unprefixed))
+        self.assertEqual([(i['armed'], i['title']) for i in platform_issues(result)],
+                         [(True, 'chore(deps): upgrade quarkus-bom from 3.32.1 to 3.40.2.1 (fixes 1 advisory)')])
+        self.assertTrue(platform_issues(run_plan()[0])[0]['armed'])
+
+    def test_lexical_forms_outside_the_subset_on_either_side(self):
+        bom_cases = {
+            'same-URI prefixed project': (
+                [('<project xmlns="http://maven.apache.org/POM/4.0.0">',
+                  '<p:project xmlns:p="http://maven.apache.org/POM/4.0.0">'), ('</project>', '</p:project>')]),
+            'prefixed attribute': ([('<dependency>', '<dependency xsi:type="x">')]),
+            'unprefixed attribute outside configuration': ([('<dependency>', '<dependency id="x">')]),
+            'other default namespace': ([('xmlns="http://maven.apache.org/POM/4.0.0"', 'xmlns="urn:other"')]),
+            'nested namespace declaration': ([('<dependencyManagement>',
+                                               '<dependencyManagement xmlns="http://maven.apache.org/POM/4.0.0">')]),
+            'CDATA in a version': ([('<version>{v}</version>', '<version><![CDATA[{v}]]></version>')]),
+            'NBSP reference in model text': ([('<packaging>pom</packaging>', '<packaging>pom&#160;</packaging>')]),
+            'ASCII character reference': ([('<packaging>pom</packaging>', '<packaging>&#112;om</packaging>')]),
+            'processing instruction': ([('<dependencyManagement>', '<?pi data?><dependencyManagement>')]),
+        }
+        for name, edits in bom_cases.items():
+            for version in ('3.32.1', '3.40.2.1'):
+                with self.subTest(case=name, bom=version):
+                    files = recorded_files()
+                    path = BOM_PATH.format(v=version)
+                    text = files[path].decode()
+                    for old, new in edits:
+                        old, new = old.replace('{v}', version), new.replace('{v}', version)
+                        self.assertIn(old, text)
+                        text = text.replace(old, new, 1)
+                    files[path] = text.encode()
+                    self.assert_bom_refused(run_plan(repository=memory_repository(files))[0], version)
+        module = pom().decode()
+        module_cases = {
+            'prefixed element': ('<packaging>jar</packaging>',
+                                 '<m:packaging xmlns:m="http://maven.apache.org/POM/4.0.0">jar</m:packaging>'),
+            'CDATA in a version': ('<version>3.27.7</version>', '<version><![CDATA[3.27.7]]></version>'),
+            'NBSP reference in a comment-free text': ('<packaging>jar</packaging>', '<packaging>jar&#160;</packaging>'),
+            'attribute on a dependency': ('<artifactId>assertj-core</artifactId>', '<artifactId a="b">assertj-core</artifactId>'),
+        }
+        for name, (old, new) in module_cases.items():
+            with self.subTest(case=name, side='module'):
+                self.assertIn(old, module)
+                result = run_plan(module.replace(old, new, 1).encode())[0]
+                self.assertEqual(platform_issues(result), [])
+                self.assertTrue(any('The manifest is outside the canonical POM subset' in w for w in result['warnings']),
+                                result['warnings'])
+
+    def test_allowed_forms_keep_the_plan(self):
+        """Predefined entities, comments, the model's inheritance flags (as in the real Quarkus BOM) and
+        attributes inside plugin configuration stay inside the subset."""
+        control = platform_issues(run_plan()[0])[0]['title']
+        files = recorded_files()
+        path = BOM_PATH.format(v='3.40.2.1')
+        files[path] = files[path].replace(
+            b'<packaging>pom</packaging>',
+            b'<packaging>pom</packaging><name>A &amp; B &lt;&gt; &quot;&apos;</name><!-- &#160; &nbsp; -->'
+            b'<scm child.scm.connection.inherit.append.path="false"><url>x</url></scm>', 1)
+        self.assertEqual(platform_issues(run_plan(repository=memory_repository(files))[0])[0]['title'], control)
+        module = pom().decode().replace('<compilerArgs>', '<compilerArgs combine.children="append">', 1)
+        self.assertEqual(platform_issues(run_plan(module.encode())[0])[0]['title'], control)
+
+    def test_the_real_shapes_pass(self):
+        for path in [p for p in recorded_files() if p.endswith('.pom')]:
+            platform.managed_versions(recorded_files()[path], path)
+        platform.analyze_pom(pom())
 
 
 if __name__ == '__main__':

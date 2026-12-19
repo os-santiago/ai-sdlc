@@ -66,6 +66,7 @@ from pathlib import Path
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
+import xml.parsers.expat
 
 DEFAULT_REPOSITORY = 'https://repo1.maven.org/maven2'
 REPOSITORY_URL = re.compile(r'https://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%+-]{1,200}){0,8}/?')
@@ -139,8 +140,72 @@ def candidates(versions, installed):
 
 # ---------------------------------------------------------------- XML
 
-def parse_xml(raw, limit, what):
-    """The one XML path: bounded, UTF-8 only, no DTD or entity declaration, well-formed."""
+POM_NAMESPACE = 'http://maven.apache.org/POM/4.0.0'
+XSI_NAMESPACE = 'http://www.w3.org/2001/XMLSchema-instance'
+# The attributes of the Maven 4.0.0 model outside plugin configuration (inheritance flags only).
+MODEL_ATTRIBUTES = {
+    'project': frozenset(('child.project.url.inherit.append.path',)),
+    'scm': frozenset(('child.scm.connection.inherit.append.path', 'child.scm.developerConnection.inherit.append.path',
+                      'child.scm.url.inherit.append.path')),
+    'site': frozenset(('child.site.url.inherit.append.path',)),
+}
+REFERENCE = re.compile(r'&([^;\s]{0,32});?')
+PREDEFINED = frozenset(('amp', 'lt', 'gt', 'quot', 'apos'))
+COMMENT = re.compile(r'<!--.*?-->', re.S)
+
+
+def check_canonical_pom(raw, text, what):
+    """The canonical XML subset the planner reasons about; any POM outside it is refused, because
+    Maven's non-namespace-aware reader and ElementTree can read the same bytes differently.
+
+    Read lexically (expat with namespace processing off, so qualified names stay raw): element
+    names unprefixed; on <project> only xmlns (the POM 4.0.0 namespace), xmlns:xsi (the XSI
+    namespace), xsi:schemaLocation and the model's inheritance flag; elsewhere only the model's
+    inheritance flags (scm, site), and unprefixed attributes inside a <configuration> subtree
+    (combine.children and plugin-defined ones); no CDATA section, processing instruction or
+    DOCTYPE; no character or entity reference other than the five predefined ones."""
+    def refuse(reason):
+        raise PlatformError(f'{what} is outside the canonical POM subset ({reason}); coverage cannot be proven')
+
+    for match in REFERENCE.finditer(COMMENT.sub('', text)):
+        if match.group(1) not in PREDEFINED or not match.group(0).endswith(';'):
+            refuse('a character or entity reference other than the five predefined ones')
+    stack = []
+
+    def start(name, attributes):
+        if ':' in name:
+            refuse('a prefixed element')
+        configuration = 'configuration' in stack or name == 'configuration'
+        for key, value in attributes.items():
+            if not stack and name == 'project' and (
+                    (key == 'xmlns' and value == POM_NAMESPACE) or (key == 'xmlns:xsi' and value == XSI_NAMESPACE)
+                    or key == 'xsi:schemaLocation'):
+                continue
+            if key in MODEL_ATTRIBUTES.get(name, ()) and value in ('true', 'false'):
+                continue
+            if configuration and ':' not in key and not key.startswith('xmlns'):
+                continue
+            refuse('an attribute outside the model')
+        stack.append(name)
+
+    def forbid(reason):
+        return lambda *args: refuse(reason)
+
+    parser = xml.parsers.expat.ParserCreate()
+    parser.StartElementHandler = start
+    parser.EndElementHandler = lambda name: stack.pop()
+    parser.StartCdataSectionHandler = forbid('a CDATA section')
+    parser.ProcessingInstructionHandler = forbid('a processing instruction')
+    parser.StartDoctypeDeclHandler = forbid('a DOCTYPE')
+    try:
+        parser.Parse(raw, True)
+    except xml.parsers.expat.ExpatError:
+        raise PlatformError(f'{what} is not well-formed XML') from None
+
+
+def parse_xml(raw, limit, what, pom=False):
+    """The one XML path: bounded, UTF-8 only, no DTD or entity declaration, well-formed, and for a
+    POM the canonical subset (check_canonical_pom)."""
     if not isinstance(raw, (bytes, bytearray)) or len(raw) > limit:
         raise PlatformError(f'{what} exceeds the size bound')
     raw = bytes(raw)
@@ -158,6 +223,8 @@ def parse_xml(raw, limit, what):
     upper = text.upper()
     if '<!DOCTYPE' in upper or '<!ENTITY' in upper:
         raise PlatformError(f'{what} declares a DTD or entity')
+    if pom:
+        check_canonical_pom(raw, text, what)
     try:
         return ET.fromstring(raw)
     except (ET.ParseError, ValueError):
@@ -280,7 +347,7 @@ def analyze_pom(raw):
     as the version of this import or of a build plugin of the BOM's own groupId whose artifactId
     resolves to a COORDINATE literal (the platform's Maven plugin moves with it)."""
     where = 'The manifest'
-    root = parse_xml(raw, MAX_MANIFEST_BYTES, where)
+    root = parse_xml(raw, MAX_MANIFEST_BYTES, where, pom=True)
     if _local(root.tag) != 'project':
         raise PlatformError('The manifest is not a Maven project')
     check_module_model(root, where)
@@ -541,7 +608,7 @@ def managed_versions(raw, what):
     artifactId, type or classifier refuses the BOM, and a version outside VERSION_GRAMMAR
     (interpolated included) is recorded as unknown (None), so it never counts as a fix. A
     duplicated singleton element or a package managed twice is ambiguous and raises."""
-    root = parse_xml(raw, MAX_POM_BYTES, what)
+    root = parse_xml(raw, MAX_POM_BYTES, what, pom=True)
     if _local(root.tag) != 'project':
         raise PlatformError(f'{what} is not a Maven project')
     check_bom_model(root, what)
