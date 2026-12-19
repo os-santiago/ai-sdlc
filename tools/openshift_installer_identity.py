@@ -294,7 +294,7 @@ ROLE_REFERENCES = (
     (CI_NAMESPACE, 'ai-sdlc-verification-controller'),
     ('ai-sdlc-executors', 'execution-controller'), ('ai-sdlc-reviewers', 'review-controller'),
     ('ai-sdlc-verifiers', 'ai-sdlc-ci-cache-sealer'), ('ai-sdlc-verifiers', 'ai-sdlc-ci-overlay-sealer'),
-    ('ai-sdlc-verifiers', 'verification-controller'),
+    ('ai-sdlc-verifiers', 'verification-controller'), ('ai-sdlc-verifiers', 'execution-format'),
     (VULNERABILITY_INTAKE_NAMESPACE, 'vulnerability-intake-scheduler'))
 PRODUCTION_ROLES = ('ai-sdlc-delivery-controller',)
 # What no Role or ClusterRole the installer creates or changes may grant (the
