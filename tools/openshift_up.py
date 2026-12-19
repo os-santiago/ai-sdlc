@@ -3837,14 +3837,9 @@ def stranding_check(config, installed, lookup=None):
             + listed + ' (' + STRANDING_GUIDE + ')'}
 
 
-_STRANDING_UNCHECKED = object()
-
-
-def up(config, cluster, installer=run_installer, bootstrapper=None, stranding=_STRANDING_UNCHECKED):
+def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
-    what it created for an idempotent rerun. stranding is the publication
-    check _main already ran before any change (including the operator
-    credential bootstrap); without it, up runs the check itself."""
+    what it created for an idempotent rerun."""
     require_files(config)
     check_route_ca(config)
     recover_previous_session(config)
@@ -3867,8 +3862,7 @@ def up(config, cluster, installer=run_installer, bootstrapper=None, stranding=_S
                          'install over an installation it cannot prove it owns. Nothing was changed')
     # Refused before any change (#1508): an upgrade strands the published
     # pull requests still waiting for their merge.
-    if stranding is _STRANDING_UNCHECKED:
-        stranding = stranding_check(config, recorded is not None)
+    stranding = stranding_check(config, recorded is not None)
     planned = plan_admin_group(cluster, config, cluster_uid) if admin_group(config) else None
     # Planned (and refused) before any Subscription, so a refusal changes nothing.
     kata_plan = (plan_kata(cluster, config, cluster_uid)
@@ -4737,7 +4731,10 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
     # Refused before any change (#1508), so before the operator credential
     # bootstrap too: a rerun of a recorded installation with published pull
     # requests still open (the local installer record; no cluster read).
-    stranding = stranding_check(config, ownership_record(config) is not None) if args.action == 'up' else None
+    # Only the refusal matters here; up checks again (read-only) for its
+    # report once it knows the cluster.
+    if args.action == 'up':
+        stranding_check(config, ownership_record(config) is not None)
     config = activate_operator_credential(config, args, binaries, runner, sleep, clock)
     if not Path(config['kubeconfig']).is_file():
         raise ValueError('The kubeconfig does not exist: ' + config['kubeconfig'])
@@ -4761,7 +4758,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         return 0
     with session_lock(config):
         if args.action == 'up':
-            print(json.dumps(up(config, cluster, installer, stranding=stranding), indent=2))
+            print(json.dumps(up(config, cluster, installer), indent=2))
             return 0
         plan = plan_down(config, cluster, args.remove_operators)
         print(json.dumps(plan, indent=2))
