@@ -57,6 +57,37 @@ func mergeRotationOrder(after, parked string) string {
   f.published_at, f.publication_id`
 }
 
+// mergeSelectionFrom joins a published record (f) to everything the merge
+// selection reads: its publication (p), generation (e), passed review (r),
+// verification (v), work item (w) and the issue's current intake head (h)
+// and revision (i). Only the issue's current intake generation joins.
+const mergeSelectionFrom = `FROM published_records f
+ JOIN publication_requests p ON p.id=f.publication_id
+ JOIN execution_requests e ON e.id=p.candidate_id
+ JOIN review_runs r ON r.id=p.review_id
+ JOIN verification_requests v ON v.id=p.verification_id
+ JOIN work_items w ON w.uuid=e.work_item_uuid
+ JOIN intake_heads h ON h.repository=e.repository
+  AND h.issue_number=(convert_from(e.payload,'UTF8')::jsonb->>'issueNumber')::integer
+  AND h.generation=(convert_from(e.payload,'UTF8')::jsonb->>'generation')::bigint
+ JOIN intake_revisions i ON i.repository=h.repository AND i.issue_number=h.issue_number AND i.generation=h.generation`
+
+// mergeSelectionBase is the part of the merge selection that does not
+// depend on the installation's configuration: a published publication of a
+// running work item with a passed, cleaned-up review.
+const mergeSelectionBase = `p.state='published' AND r.state='passed' AND r.cleanup_state='complete' AND w.status='running'`
+
+// mergeSelectionMatches is the part that does: the generation, review and
+// verification were recorded under the current authority ($1), intake
+// configuration ($2), execution profile ($3), review profile ($4), review
+// configuration ($5, which binds the worker and mailbox images) and
+// verification recipe ($6). A publication that meets mergeSelectionBase but
+// not this is stranded (mergeStrandingReason).
+const mergeSelectionMatches = `e.authority_revision=$1 AND i.config_digest=$2
+  AND convert_from(e.payload,'UTF8')::jsonb->>'profileSHA256'=$3
+  AND r.profile_digest=$4 AND r.configuration_digest=$5
+  AND convert_from(v.payload,'UTF8')::jsonb->>'recipeRevision'=$6`
+
 // NextMergePublication selects the oldest eligible publication. It is
 // NextRotatedMergePublication with an empty rotation.
 func (db *DB) NextMergePublication(ctx context.Context, selection MergeSelection) (string, error) {
@@ -86,20 +117,8 @@ func (db *DB) NextRotatedMergePublication(ctx context.Context, selection MergeSe
 		return "", ErrExecution
 	}
 	var id string
-	e := db.Pool.QueryRowContext(ctx, `SELECT f.publication_id FROM published_records f
- JOIN publication_requests p ON p.id=f.publication_id
- JOIN execution_requests e ON e.id=p.candidate_id
- JOIN review_runs r ON r.id=p.review_id
- JOIN verification_requests v ON v.id=p.verification_id
- JOIN work_items w ON w.uuid=e.work_item_uuid
- JOIN intake_heads h ON h.repository=e.repository
-  AND h.issue_number=(convert_from(e.payload,'UTF8')::jsonb->>'issueNumber')::integer
-  AND h.generation=(convert_from(e.payload,'UTF8')::jsonb->>'generation')::bigint
- JOIN intake_revisions i ON i.repository=h.repository AND i.issue_number=h.issue_number AND i.generation=h.generation
- WHERE p.state='published' AND e.authority_revision=$1 AND i.config_digest=$2
-  AND convert_from(e.payload,'UTF8')::jsonb->>'profileSHA256'=$3
-  AND r.profile_digest=$4 AND r.configuration_digest=$5 AND r.state='passed' AND r.cleanup_state='complete'
-  AND w.status='running' AND convert_from(v.payload,'UTF8')::jsonb->>'recipeRevision'=$6
+	e := db.Pool.QueryRowContext(ctx, `SELECT f.publication_id `+mergeSelectionFrom+`
+ WHERE `+mergeSelectionBase+` AND `+mergeSelectionMatches+`
   AND `+mergeAttemptAllowed("f.publication_id")+`
   AND `+mergeRotationOrder("$7", "$8")+` LIMIT 1`, selection.AuthorityRevision, selection.IntakeConfiguration, selection.ExecutionProfile, selection.ReviewProfile, selection.ReviewConfiguration, selection.RecipeRevision, rotation.After, parked).Scan(&id)
 	if e == sql.ErrNoRows {

@@ -89,13 +89,17 @@ var flowConsoleColumns = map[string][]string{
 	// bounded reason), since when, when it last renewed the hold and when
 	// it released it. The blocking issue is never granted.
 	"intake_lane_holds": {"repository", "issue_number", "reason", "cause", "held_since", "observed_at", "released_at"},
+	// Stranded publications (0084): which publication the merge loop no
+	// longer selects, the closed reason, its supersession state and times.
+	// The pull request, branch and comment ID are never granted.
+	"merge_strandings": {"publication_id", "repository", "issue_number", "reason", "state", "first_observed_at", "observed_at", "finished_at"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -334,6 +338,22 @@ type FlowVerdict struct {
 	Decision  string
 }
 
+// FlowStranding is a publication the merge loop no longer selects because
+// an upgrade changed what its review, generation or verification were
+// recorded under (0084, issue #1508), and its supersession state.
+type FlowStranding struct {
+	PublicationID   string
+	WorkItem        string
+	Attempt         int
+	Repository      string
+	Issue           int
+	Reason          string
+	State           string
+	FirstObservedAt time.Time
+	ObservedAt      time.Time
+	FinishedAt      *time.Time
+}
+
 // FlowJournal is one consistent read of the timeline surface.
 type FlowJournal struct {
 	ObservedAt time.Time
@@ -371,6 +391,9 @@ type FlowJournal struct {
 	// DeliveryClears are the quarantine clears of the listed runs (0064),
 	// read only when the console holds their grant.
 	DeliveryClears []FlowDeliveryClear
+	// Strandings are the stranded publications (0084), read only when the
+	// console holds their grant.
+	Strandings []FlowStranding
 	// Partial says an optional journal (flowConsoleOptionalTables) was not
 	// readable with the console's current grants and was skipped.
 	Partial bool
@@ -455,6 +478,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["intake_lane_holds"] {
 		r.intakeHolds(&j)
 	}
+	if readable["merge_strandings"] {
+		r.strandings(&j)
+	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables)
 	if r.err != nil {
 		return FlowJournal{}, ErrFlowJournal
@@ -525,6 +551,25 @@ func (r *flowReader) intake(j *FlowJournal) {
 			return err
 		}
 		j.Intake = append(j.Intake, v)
+		return nil
+	})
+}
+
+// strandings reads the stranded publications observed or finished inside
+// the window, with the work item and attempt of their generation.
+func (r *flowReader) strandings(j *FlowJournal) {
+	r.query(`SELECT s.publication_id,e.work_item_uuid,e.attempt,s.repository,s.issue_number,s.reason,s.state,s.first_observed_at,s.observed_at,s.finished_at
+ FROM merge_strandings s JOIN publication_requests p ON p.id=s.publication_id JOIN execution_requests e ON e.id=p.candidate_id
+ WHERE s.observed_at>=$1 OR s.finished_at>=$1 ORDER BY s.first_observed_at DESC LIMIT $2`, func(rows *sql.Rows) error {
+		var v FlowStranding
+		var finished sql.NullTime
+		if err := rows.Scan(&v.PublicationID, &v.WorkItem, &v.Attempt, &v.Repository, &v.Issue, &v.Reason, &v.State, &v.FirstObservedAt, &v.ObservedAt, &finished); err != nil {
+			return err
+		}
+		if finished.Valid {
+			v.FinishedAt = &finished.Time
+		}
+		j.Strandings = append(j.Strandings, v)
 		return nil
 	})
 }
