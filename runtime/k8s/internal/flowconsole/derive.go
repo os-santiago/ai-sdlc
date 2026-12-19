@@ -80,7 +80,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 		d.issues[w.UUID] = w
 	}
 	d.intake(j.Intake)
-	d.intakeHolds(j.IntakeHolds, j.Admissions)
+	d.intakeHolds(j.IntakeHolds, j.Admissions, j.Intake)
 	d.workItems(j.WorkItems)
 	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls), repairKinds(j.Repairs))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
@@ -237,12 +237,32 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 // is then shown as DiagnosticAdmittedWaitingForLane. A refused issue's hold
 // ends at once. Once the lane is free the intake records the accepted issue
 // for dispatch and the hold ends.
-func (d *deriver) intakeHolds(rows []store.FlowIntakeHold, admissions []store.FlowAdmission) {
-	latest := map[link]store.FlowAdmission{}
+//
+// The acceptance must decide the held content (issue #1384): an issue edited
+// while still held is recorded again, and until admission decides the new
+// revision the earlier acceptance is stale — the hold stays a plain hold.
+// The journal does not name the revision an admission decided, so the newest
+// intake revision of the issue stands in for the held one: a decision is
+// journaled only after its revision exists, so the held revision's admission
+// is the newest decided admission whose created_at is not before the held
+// revision's record time (a redelivery only bumps updated_at). When no
+// revision of the issue is in the window the earlier UpdatedAt check stands.
+func (d *deriver) intakeHolds(rows []store.FlowIntakeHold, admissions []store.FlowAdmission, intake []store.FlowIntake) {
+	// decided is the newest decided admission of each issue: an admission row
+	// is keyed by its issue revision, so created_at orders the decisions by
+	// the revision they decided.
+	decided := map[link]store.FlowAdmission{}
 	for _, a := range admissions {
 		l := link{repository: a.Repository, issue: a.Issue}
-		if prior, ok := latest[l]; !ok || a.UpdatedAt.After(prior.UpdatedAt) {
-			latest[l] = a
+		if prior, ok := decided[l]; !ok || a.CreatedAt.After(prior.CreatedAt) || (a.CreatedAt.Equal(prior.CreatedAt) && a.UpdatedAt.After(prior.UpdatedAt)) {
+			decided[l] = a
+		}
+	}
+	newest := map[link]time.Time{}
+	for _, r := range intake {
+		l := link{repository: r.Repository, issue: r.Issue}
+		if at, ok := newest[l]; !ok || r.ObservedAt.After(at) {
+			newest[l] = r.ObservedAt
 		}
 	}
 	for _, h := range rows {
@@ -259,10 +279,12 @@ func (d *deriver) intakeHolds(rows []store.FlowIntakeHold, admissions []store.Fl
 		}
 		decision := ""
 		diagnostic := h.Reason
-		if a, ok := latest[l]; ok && a.Decision == "accepted" && !a.UpdatedAt.Before(h.HeldSince) {
-			decision = a.Decision
-			if h.Reason == store.LaneHoldReason {
-				diagnostic = DiagnosticAdmittedWaitingForLane
+		if a, ok := decided[l]; ok && a.Decision == "accepted" && !a.UpdatedAt.Before(h.HeldSince) {
+			if heldAt, seen := newest[l]; !seen || heldAt.Before(h.HeldSince) || !a.CreatedAt.Before(heldAt) {
+				decision = a.Decision
+				if h.Reason == store.LaneHoldReason {
+					diagnostic = DiagnosticAdmittedWaitingForLane
+				}
 			}
 		}
 		// A readiness hold (repository-not-ready, migration 0078) carries its

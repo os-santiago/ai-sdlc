@@ -158,6 +158,32 @@ func TestBusyLaneAcceptedIssuesWaitAndAreDispatchedInOrder(t *testing.T) {
 	}
 }
 
+// A held issue whose admission-only revision is still undecided when the
+// lane ends is recorded for dispatch anyway (issue #1384): the lane gate
+// decided nothing about admission, so the intake records the issue again
+// from the current main as a dispatchable revision and hands it to admission
+// like any revision.
+func TestUndecidedAdmissionOnlyRevisionIsRecordedForDispatchWhenTheLaneFrees(t *testing.T) {
+	f := laneSetup(t, 110, 111)
+	if first := f.scan(t); first.Recorded != 1 || !slices.Equal(first.Queued, []int{111}) || len(first.Holds) != 1 || first.Holds[0].Blocker != 110 {
+		t.Fatalf("first scan %+v", first)
+	}
+	if _, queued := f.admissionOnly(t, 111); !queued {
+		t.Fatal("the held issue was not recorded admission-only")
+	}
+	// #110's lane ends while #111's admission is still undecided.
+	f.decide(t, 110, "accepted")
+	f.planned(t, 110)
+	f.lanes.main = strings.Repeat("b", 40)
+	freed := f.scan(t)
+	if freed.Recorded != 1 || len(freed.Holds) != 0 || f.hold(t, 111) != 0 || f.recorded(t, 111) != strings.Repeat("b", 40) {
+		t.Fatalf("scan after the lane freed %+v", freed)
+	}
+	if s, queued := f.admissionOnly(t, 111); queued || s.Generation != 2 || !f.admissionHandOff(t, 111) {
+		t.Fatal("the undecided issue was not recorded for dispatch", s)
+	}
+}
+
 // An admission-only snapshot is valid only while eligible, and its content
 // key differs from the dispatchable one only by the mark, so the
 // dispatchable key is unchanged by the upgrade.

@@ -321,6 +321,33 @@ func TestReadinessGateRechecksACacheIncompleteResultByTime(t *testing.T) {
 	}
 }
 
+// An issue whose own lane is mid-generation is never held by another
+// issue's lane — but the readiness gate still applies to it: while the
+// repository is not ready at the issue's base revision its new revision is
+// held and recorded admission-only, so a revision that cannot dispatch is
+// never planned into work (issue #1384; its in-flight lane is untouched
+// until the gate opens).
+func TestReadinessGateHoldsAnIssueWithAnActiveLane(t *testing.T) {
+	f := readinessSetup(t, 85)
+	repo := f.poller.Config.Repository
+	// Issue 85's own lane is mid-generation.
+	item := f.workItem(t, repo, 85, "running", 0)
+	f.execution(t, repo, item, "claimed", -2)
+	result := f.scan(t)
+	if result.Recorded != 0 || len(result.Holds) != 1 || result.Holds[0] != (Hold{Issue: 85, Reason: store.LaneHoldNotReady, Cause: store.HoldCauseChecking, Base: f.lanes.main, Fresh: true}) {
+		t.Fatalf("scan %+v", result)
+	}
+	if reason, cause, base := f.readinessHold(t, 85); reason != store.LaneHoldNotReady || cause != store.HoldCauseChecking || base != f.lanes.main {
+		t.Fatal("not held", reason, cause, base)
+	}
+	if _, queued := f.admissionOnly(t, 85); !queued || f.recorded(t, 85) != "" || len(result.Queued) != 1 {
+		t.Fatal("the held issue was not recorded admission-only")
+	}
+	if records, events := f.dispatchCounts(t); records != 0 || events != 0 {
+		t.Fatal("a held issue emitted work", records, events)
+	}
+}
+
 // While the lane check cannot run, recording an issue never writes a hold
 // release (as before readiness): a role provisioning without the hold
 // grants must not stop intake.
