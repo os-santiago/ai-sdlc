@@ -796,7 +796,7 @@
               "name": {
                 "type": "string",
                 "maxLength": 63,
-                "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+                "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$(?![\\s\\S])",
                 "description": "The image repository, Deployment and Service name (an RFC 1035 label without consecutive hyphens)"
               },
               "path": {

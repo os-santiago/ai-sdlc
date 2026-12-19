@@ -3428,6 +3428,32 @@ class ProductionBootstrapTests(Base):
             with self.subTest('schema ' + name), self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(dict(base, production=cases[name][0]), schema)
 
+    def test_module_name_with_a_newline_is_refused_by_both_validators(self):
+        """#1507: under Python re.search (the jsonschema library) '^...$' admits
+        one trailing newline that up's fullmatch refuses. The pattern's
+        $(?![\\s\\S]) asserts the true end, so a name carrying a newline is
+        refused by the schema, by validate and by the outermost load, which
+        writes nothing."""
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        base = json.loads(EXAMPLE.read_text())
+        for name in ('otel-example-quarkus\n', 'otel-example-quarkus\n\n', 'otel\nexample-quarkus'):
+            production = dict(self.BOOTSTRAP, **copy.deepcopy(self.OTEL))
+            production['modules'][0]['name'] = name
+            with self.subTest(name=repr(name)):
+                with self.assertRaisesRegex(jsonschema.ValidationError, 'does not match'):
+                    jsonschema.validate(dict(base, production=production), schema)
+                with self.assertRaisesRegex(ValueError, 'name is invalid'):
+                    up.validate(dict(base, production=production))
+                with self.assertRaisesRegex(ValueError, 'name is invalid'):
+                    up.load(self.write(production=production))
+                self.assertFalse(self.variant.exists(), 'no variant is written')
+        # The clean name the pattern guards still passes all three.
+        production = dict(self.BOOTSTRAP, **copy.deepcopy(self.OTEL))
+        jsonschema.validate(dict(base, production=production), schema)
+        up.validate(dict(base, production=production))
+        self.assertEqual(up.production_modules(up.load(self.write(production=production))), ('otel-example-quarkus',))
+
     def test_the_variant_lives_outside_the_state_directory(self):
         # Default: beside the configuration file.
         config = up.load(self.write(production=self.BOOTSTRAP))

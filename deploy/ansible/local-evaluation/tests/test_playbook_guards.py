@@ -1129,6 +1129,20 @@ class PlaybookGuards(unittest.TestCase):
             self.assertIn('Invalid production inputs', self.output, system)
             self.assert_no_production_write()
 
+    def test_production_refuses_a_module_name_with_a_newline(self):
+        """#1507: under Python match a bare '$' admits one trailing newline that
+        openshift up's fullmatch refuses; the pattern's $(?![\\s\\S]) asserts
+        the true end. The refusal happens before any build, apply or exec."""
+        module = {'name': 'otel-example-quarkus', 'port': 8080, 'node_port': 30080, 'smoke': '/api/users'}
+        for name in ('otel-example-quarkus\n', 'otel-example-quarkus\n\n', 'otel\nexample-quarkus'):
+            values = self.production()
+            values['ai_sdlc_production_modules'] = [dict(module, name=name)]
+            self.assertNotEqual(self.run_production(values), 0, repr(name))
+            self.assertIn('Invalid production module', self.output, repr(name))
+            self.assert_no_production_write()
+        # The clean name still passes the guard.
+        self.assertEqual(self.run_production(self.production()), 0, self.output[-3000:])
+
     def run_production(self, values, check=False, verbose=False):
         code = self.run_playbook('production.yml', check=check, verbose=verbose, **values)
         self.scenario = json.loads((self.tmp / 'scenario.json').read_text())

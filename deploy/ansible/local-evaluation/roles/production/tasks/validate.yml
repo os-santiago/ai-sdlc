@@ -62,7 +62,11 @@
     that:
       # name: an RFC 1035 label (it names the Service) and a maven-image
       # --image name (tools/tekton_ci_run.py IMAGE_NAME): no consecutive hyphens.
-      - item.name is string and item.name | length <= 63 and item.name is match('^[a-z][a-z0-9]*(-[a-z0-9]+)*$')
+      # $(?![\s\S]) asserts the true end: under Python match/search a bare $
+      # still admits one trailing newline that openshift up's fullmatch (and
+      # the spec/openshift-beta.schema.json pattern) refuse. \Z is not used so
+      # the two patterns stay identical; ECMA-262 reads \Z as a literal Z.
+      - item.name is string and item.name | length <= 63 and item.name is match('^[a-z][a-z0-9]*(-[a-z0-9]+)*$(?![\s\S])')
       # path (optional): the module directory, "." or a relative directory
       # without dot segments (the Tekton CI catalog's module key).
       - >-
