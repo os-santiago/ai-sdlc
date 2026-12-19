@@ -3651,6 +3651,47 @@ def foreign_installation(cluster, cluster_uid):
         and annotations.get(OWNER_ANNOTATION) == cluster_uid)
 
 
+def stale_bridge_owners(cluster, owners, live_uid):
+    """Check only locally recorded contexts. Never take a server or command
+    from the bridge comment. Bound the total time spent on old clusters."""
+    stale = []
+    deadline = cluster.clock() + 15
+    for uid, owner in owners.items():
+        if uid == live_uid:
+            continue
+        name = owner['cluster']
+        reason = 'unreachable'
+        if name == cluster.config['cluster']:
+            reason = 'UID mismatch'
+        elif install.CLUSTER_NAME.fullmatch(name):
+            state = install.state_dir(name)
+            saved = state / 'kubeconfig'
+            try:
+                if state.is_symlink() or (state / openshift_install.MARKER).is_symlink():
+                    raise ValueError('Unsafe saved state')
+                record = ownership_record({'cluster': name})
+                remaining = deadline - cluster.clock()
+                if isinstance(record, dict) and record.get('clusterUID') != uid:
+                    reason = 'UID mismatch'
+                elif (isinstance(record, dict) and isinstance(record.get('context'), str) and record['context']
+                      and not saved.is_symlink() and saved.is_file() and remaining > 0):
+                    result = cluster.run([cluster.binaries['kubectl'], '--kubeconfig', str(saved),
+                                          '--context', record['context'], '--request-timeout=4s', 'get', 'namespace',
+                                          'kube-system', '-o', 'jsonpath={.metadata.uid}'],
+                                         capture_output=True, check=False, timeout=min(5, remaining), retry_unsent=False)
+                    if not result.returncode and result.stdout.strip():
+                        if result.stdout.strip() == uid:
+                            continue
+                        reason = 'UID mismatch'
+                elif remaining <= 0:
+                    reason = 'unverified (probe budget exhausted)'
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+        stale.append({'cluster': name, 'clusterUID': uid, 'reason': reason,
+                      'command': './install.sh openshift down --config FILE --forget-state'})
+    return stale
+
+
 def up(config, cluster, installer=run_installer, bootstrapper=None):
     """Every layer in order; each step refuses with a named error and leaves
     what it created for an idempotent rerun."""
@@ -3664,6 +3705,11 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
         raise ValueError('The installer refused the derived options before any change: ' + detail[0])
     bridge = bridge_egress.prepare(config)  # modelBridge: checked before any change (#1191)
     cluster_uid = cluster.identity()
+    stale = stale_bridge_owners(cluster, bridge.owners, cluster_uid) if bridge else []
+    if stale:
+        print('model-bridge-stale-owners: ' + json.dumps(stale), file=sys.stderr)
+    if bridge and bridge_egress.settings(config)['allowlist'] == 'exact' and bridge.owners.keys() - {cluster_uid}:
+        raise ValueError('Exact allowlist would remove other owners; use merge or prune explicitly')
     if check_recorded_identity(config, cluster_uid) is None and foreign_installation(cluster, cluster_uid):
         raise ValueError('The cluster already has the ai-sdlc release or the ' + RELEASE_NAMESPACE + ' namespace, but '
                          'this workstation has no installer record for cluster ' + config['cluster'] + '; refusing to '
@@ -3684,6 +3730,8 @@ def up(config, cluster, installer=run_installer, bootstrapper=None):
                                                      creates_namespace=not service_account_mode(config))
     objects = prerequisite_objects(config, cluster_uid)
     report = {'cluster': config['cluster'], 'clusterUID': cluster_uid}
+    if stale:
+        report['model-bridge-stale-owners'] = stale
     if config['install'].get('tektonCI') or 'pipelinesSubscription' in objects:
         report['openshiftPipelines'] = ensure_pipelines(cluster, config, cluster_uid, objects)
     report['sandbox'] = ensure_sandbox(cluster, config, cluster_uid, objects, kata_plan)
@@ -3957,6 +4005,8 @@ def plan_down(config, cluster, remove_operators=False):
     recorded = check_recorded_identity(config, cluster_uid)
     plan = {'cluster': config['cluster'], 'clusterUID': cluster_uid, 'installerRecord': recorded is not None}
     if recorded is not None:
+        if bridge_egress.settings(config):
+            plan['modelBridge'] = bridge_egress.prune_owner(config, cluster_uid, plan=True)
         plan.update(helmRelease=helm_release(cluster), namespaces=owned_namespaces(cluster, config, cluster_uid),
                     clusterScoped=owned_cluster_objects(cluster, cluster_uid),
                     localState=str(install.state_dir(config['cluster'])))
@@ -4097,6 +4147,8 @@ def down_bootstrap(config, cluster, plan, namespaces, removed_as=None):
     seeder_removed = delete_installer_identity(cluster, plan.get('baseSeeder', []), cluster_uid, config['cluster'])
     kept = [i['resource'] + ' ' + i['name'] + ' (' + i['kept'] + ')' for i in plan.get('operators', []) if i.get('kept')]
     if plan['installerRecord']:
+        if 'modelBridge' in plan:
+            bridge_egress.prune_owner(config, cluster_uid, plan=False)
         forget_state(config)
     removed = dict({k: plan.get(k) for k in ('helmRelease', 'clusterScoped', 'adminGroups', 'probeNamespaces')
                     if plan.get(k)},
@@ -4131,6 +4183,27 @@ def recreated_tekton_config(cluster, limits):
         if cluster.clock() >= deadline:
             return []
         cluster.sleep(POLL_SECONDS)
+
+
+def forget_plan(config):
+    state = install.state_dir(config['cluster'])
+    plan = {'localState': str(state) if state.exists() else None}
+    if not state.exists():
+        return plan
+    marker = state / openshift_install.MARKER
+    if state.is_symlink() or marker.is_symlink() or not state.is_dir():
+        raise ValueError('The installer state is not a plain directory or record; refusing')
+    if not marker.exists():
+        entries = list(state.iterdir())
+        if len(entries) != 1 or entries[0].name != PENDING or not entries[0].is_file() or entries[0].is_symlink():
+            raise ValueError('The state of cluster ' + config['cluster'] + ' is not an OpenShift installation; refusing')
+    elif bridge_egress.settings(config):
+        record = ownership_record(config)
+        uid = record.get('clusterUID') if isinstance(record, dict) else None
+        if not isinstance(uid, str) or not uid.strip() or record.get('cluster', config['cluster']) != config['cluster']:
+            raise ValueError('Invalid installer ownership record; refusing')
+        plan['modelBridge'] = bridge_egress.prune_owner(config, uid, plan=True)
+    return plan
 
 
 def forget_state(config):
@@ -4434,7 +4507,7 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
                         help='up: replace the installed model endpoint token with install.modelCredentialFile '
                         '(rotation; docs/operations/bring-your-own-model.md#rotate-the-token)')
     parser.add_argument('--forget-state', action='store_true',
-                        help='down: only remove the local installer state of this cluster name (for a cluster already destroyed)')
+                        help='down: remove the bridge owner and local installer state of this cluster name (for a cluster already destroyed)')
     parser.add_argument('--admin-user', help='credentials bootstrap or revoke: log in once as this cluster administrator '
                         '(OpenShift OAuth); the password comes from --password-stdin or --password-fd, never an argument')
     parser.add_argument('--password-stdin', action='store_true', help='with --admin-user: read the password from stdin '
@@ -4466,8 +4539,8 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         raise ValueError('status is read-only; --plan applies to up and down')
     if args.action == 'bridge-sync' and args.plan:
         raise ValueError('--plan applies to up and down; ./install.sh openshift status shows the drift bridge-sync corrects')
-    if args.forget_state and (args.plan or args.remove_operators):
-        raise ValueError('--forget-state touches no cluster; it takes no --plan or --remove-operators')
+    if args.forget_state and args.remove_operators:
+        raise ValueError('--forget-state touches no cluster; it takes no --remove-operators')
     config = load(args.config, args.action)
     if args.refresh_model_credential:
         if not config['install'].get('modelCredentialFile'):
@@ -4477,10 +4550,20 @@ def _main(argv, binaries, runner, installer, prompt, interactive, sleep, clock):
         print(json.dumps(plan_up(config), indent=2))
         return 0
     if args.forget_state:
+        plan = forget_plan(config)
+        if args.plan:
+            print(json.dumps(plan, indent=2))
+            return 0
         if not args.yes:
-            confirm(config, None, prompt, interactive)
-        with session_lock(config):  # never under a running up or bridge-sync
-            print(json.dumps({'forgotten': forget_state(config)}, indent=2))
+            print(json.dumps(plan, indent=2), file=sys.stderr)
+            confirm(config, plan, prompt, interactive)
+        with session_lock(config):
+            if forget_plan(config) != plan:
+                raise ValueError('Installer or bridge state changed; review the plan again')
+            if 'modelBridge' in plan:
+                plan['modelBridge'] = bridge_egress.prune_owner(config, plan['modelBridge']['clusterUID'], plan=False)
+            plan['forgotten'] = forget_state(config)
+            print(json.dumps(plan, indent=2))
         return 0
     binaries = binaries or cluster_tools(args.action == 'up')
     config = activate_operator_credential(config, args, binaries, runner, sleep, clock)

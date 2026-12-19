@@ -8,7 +8,8 @@ CRI-O, OVN-Kubernetes). It is not yet a supported installation path.
 
 For the disposable beta cluster (epic #1141), one reviewed file describes the
 whole stack and one command stands it up or tears it down, so the cluster can
-be recreated whenever needed:
+be recreated whenever needed. Before reusing the configuration, follow the
+[beta cluster rotation checklist](#beta-cluster-rotation).
 
 ```bash
 cp examples/openshift-beta.json ocp.json   # edit: kubeconfig, context, repository, model endpoint, credential paths
@@ -513,11 +514,42 @@ It never deletes:
 - the registry patch;
 - GitHub state.
 
-For a cluster that is already destroyed, `down --forget-state` removes only the
-local state, so that `up` can record the new cluster. It also accepts a state
-directory that holds only the pending CSV record, which an interrupted
-operators-only `down` (no installer record) leaves behind. It refuses a
-directory with anything else in it.
+### Beta cluster rotation
+
+1. Keep the old configuration and installer state until cleanup finishes.
+   Run normal `down` before destroying the cluster when possible. If the
+   cluster is already gone, use the old file with its original `modelBridge`
+   settings on the installer host. Confirm destruction independently first.
+2. Preview the local state and the exact bridge networks to remove, then
+   confirm the same operation without `--plan`.
+
+   ```bash
+   ./install.sh openshift down --config ocp.json --forget-state --plan
+   ./install.sh openshift down --config ocp.json --forget-state
+   ```
+
+3. Check that cleanup succeeded before reusing the name or addresses.
+   Both teardown paths remove the recorded UID from the local Caddy
+   allowlist, keep shared and foreign entries and configured
+   `additionalCIDRs`, and restart the proxy before forgetting local state.
+   If the managed comment is unreadable, both preview and cleanup stop
+   before changing the allowlist or forgetting the UID. Restore the complete
+   comment from a known-good copy before retrying. The prefix must be intact
+   and the JSON must contain the integer `"version": 1`.
+   The header's two phrases are reserved in the environment file: any line
+   that, ignoring case, spaces and punctuation, contains `ai-sdlc-up managed`
+   or `CLUSTER_EGRESS entries (do not edit)` is read as the header. Keep
+   them out of your own comments, or cleanup refuses the file.
+   After a failed restart, rerun cleanup to finish activation. Without `modelBridge`,
+   `--forget-state` only removes local state. A pending CSV record alone
+   from an interrupted operators-only teardown can also be forgotten.
+
+During `up`, `model-bridge-stale-owners` lists other owners that cannot be
+verified through their saved local contexts or whose UIDs differ. An outage
+or missing local record can also cause a warning. Check the UID before using
+the suggested command with that owner's file. Cleanup needs the original
+installer record and never guesses a UID from a name. If the record is lost,
+review the allowlist manually. `up` never prunes another owner.
 
 kubectl and helm always run with the file's kubeconfig and context.
 `tools/openshift_up.py` itself never gets a Secret: it lists the Helm release
