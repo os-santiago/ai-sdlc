@@ -81,7 +81,7 @@ verifier fill of a separate claim is not part of it. The fill is:
 | State | Rule |
 | --- | --- |
 | in progress | A run of the chain is unfinished (created less than two hours ago: every fill run is bounded to one hour, so an older one is stuck and ignored), or one finished less than three minutes ago while a module is not filled yet (the next run of the chain is due). |
-| filled | Every expected module run succeeded. Its completion is the latest completion of those runs. |
+| filled | The newest run of every expected module (a failure wins a tie) succeeded, none of them predates the revision's newest `deps-cache-*` run, and they ran as one chain: each was created at most three minutes after the previous one completed. Its completion is the latest completion of those runs. The CI cache claim can be recreated between fills and the worker does not read the claim, so a success left by an earlier fill never combines with a later fill's runs, and a newer failure always wins; such an ambiguous history is not filled (no skipped wait, no re-check). |
 | ended | The chain ended without filling every module (a failed run, or a partial fill). |
 | none | No run of the chain exists for the revision. |
 

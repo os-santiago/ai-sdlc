@@ -1138,6 +1138,28 @@ func TestReadinessFillDeferralAndRecheckAfterFill(t *testing.T) {
 	if deferred, err := f.worker.DeferReadiness(ctx, claim, time.Minute); err != nil || deferred {
 		t.Fatal("a lost lease was deferred", deferred, err)
 	}
+	// An expired lease is never deferred: no attempt is refunded and the
+	// lapsed record stays claimable at once.
+	g := newReadinessFixture(t)
+	g.request(base)
+	expired, found, err := g.worker.ClaimReadiness(ctx, g.repository, 30*time.Minute)
+	if err != nil || !found {
+		t.Fatal(expired, found, err)
+	}
+	if _, err := g.admin.Pool.Exec(`UPDATE repository_readiness SET lease_until=clock_timestamp()-interval '1 second' WHERE repository=$1`, g.repository); err != nil {
+		t.Fatal(err)
+	}
+	if deferred, err := g.worker.DeferReadiness(ctx, expired, time.Minute); err != nil || deferred {
+		t.Fatal("an expired lease was deferred", deferred, err)
+	}
+	var lease sql.NullTime
+	var next bool
+	if err := g.admin.Pool.QueryRow(`SELECT lease_until,next_attempt_at<=clock_timestamp() FROM repository_readiness WHERE repository=$1`, g.repository).Scan(&lease, &next); err != nil || !lease.Valid || !next {
+		t.Fatal("the expired deferral changed the record", lease, next, err)
+	}
+	if state, _, attempts := g.record(base); state != ReadinessRunning || attempts != 1 {
+		t.Fatal("the expired deferral changed the record", state, attempts)
+	}
 	if _, found, _ := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute); found {
 		t.Fatal("a deferred record was claimed before its delay")
 	}

@@ -44,7 +44,8 @@ const (
 	// fillActive: a run of the chain is unfinished, or one finished within
 	// fillLinkGap while a module is not filled yet (the next link is due).
 	fillActive = "active"
-	// fillFilled: every expected module run succeeded.
+	// fillFilled: the newest run of every expected module succeeded, as one
+	// chain (fillStateOf).
 	fillFilled = "filled"
 	// fillEnded: the chain ended without filling every module (a failed
 	// run, or a partial fill).
@@ -52,8 +53,7 @@ const (
 )
 
 // fillState is the fill of a base revision at now, and when it completed
-// (fillFilled only: the latest completion of the expected module runs, zero
-// when unknown).
+// (fillFilled only: the latest completion of the expected module runs).
 type fillState struct {
 	State     string
 	Completed time.Time
@@ -84,51 +84,78 @@ func fillTargets(m project.Manifest) []fillTarget {
 	return targets
 }
 
-// fillStateOf decides the fill state from the observed runs.
+// fillStateOf decides the fill state from the observed runs. Only one fill
+// counts as filled: for every expected module the newest run (by creation;
+// a failure wins a tie) succeeded, none of them predates the newest
+// deps-cache head of the revision (a later chain started there), and they
+// ran as one chain, each created at most fillLinkGap after the previous one
+// completed. The CI claim can be deleted and recreated between fills, and
+// the worker cannot read the claim itself, so a success left by an earlier
+// fill (an earlier claim) never combines with a later fill's runs, and a
+// newer failure always wins over an older success. Such an ambiguous history
+// is not filled: it neither skips the wait nor triggers a re-check.
 func fillStateOf(runs []tektontasks.FillRun, targets []fillTarget, now time.Time) fillState {
 	if len(runs) == 0 {
 		return fillState{State: fillNone}
 	}
-	var lastFinished time.Time
-	filled := map[fillTarget]time.Time{}
+	var lastFinished, headFloor time.Time
 	for _, run := range runs {
-		switch run.State {
-		case tektontasks.FillPending:
+		if run.Head && run.Created.After(headFloor) {
+			headFloor = run.Created
+		}
+		if run.State == tektontasks.FillPending {
 			if !run.Created.IsZero() && now.Sub(run.Created) < maxFillAge {
 				return fillState{State: fillActive}
 			}
 			continue
-		case tektontasks.FillSucceeded:
-			if !run.Head {
-				target := fillTarget{run.Pipeline, run.Target}
-				if at, ok := filled[target]; !ok || run.Completed.After(at) {
-					filled[target] = run.Completed
-				}
-			}
 		}
 		if run.Completed.After(lastFinished) {
 			lastFinished = run.Completed
 		}
 	}
-	var completed time.Time
-	all := len(targets) > 0
-	for _, target := range targets {
-		at, ok := filled[target]
-		if !ok {
-			all = false
-			break
-		}
-		if at.After(completed) {
-			completed = at
-		}
-	}
-	if all {
-		// A completion time Tekton did not write leaves Completed zero: the
-		// fill is finished, but it triggers no re-check.
+	if filled, completed := oneFill(runs, targets, headFloor); filled {
 		return fillState{State: fillFilled, Completed: completed}
 	}
 	if !lastFinished.IsZero() && now.Sub(lastFinished) < fillLinkGap {
 		return fillState{State: fillActive}
 	}
 	return fillState{State: fillEnded}
+}
+
+// oneFill reports whether the newest run of every target succeeded as part of
+// one chain started at or after headFloor, and its latest completion.
+func oneFill(runs []tektontasks.FillRun, targets []fillTarget, headFloor time.Time) (bool, time.Time) {
+	if len(targets) == 0 {
+		return false, time.Time{}
+	}
+	newest := map[fillTarget]tektontasks.FillRun{}
+	for _, run := range runs {
+		if run.Head {
+			continue
+		}
+		target := fillTarget{run.Pipeline, run.Target}
+		current, ok := newest[target]
+		if !ok || run.Created.After(current.Created) || (run.Created.Equal(current.Created) && run.State != tektontasks.FillSucceeded) {
+			newest[target] = run
+		}
+	}
+	chain := make([]tektontasks.FillRun, 0, len(targets))
+	for _, target := range targets {
+		run, ok := newest[target]
+		if !ok || run.State != tektontasks.FillSucceeded || run.Created.IsZero() || run.Completed.IsZero() || run.Created.Before(headFloor) {
+			return false, time.Time{}
+		}
+		chain = append(chain, run)
+	}
+	slices.SortFunc(chain, func(a, b tektontasks.FillRun) int { return a.Created.Compare(b.Created) })
+	completed := chain[0].Completed
+	for i := 1; i < len(chain); i++ {
+		if chain[i].Created.Sub(chain[i-1].Completed) > fillLinkGap {
+			return false, time.Time{}
+		}
+		if chain[i].Completed.After(completed) {
+			completed = chain[i].Completed
+		}
+	}
+	return true, completed
 }

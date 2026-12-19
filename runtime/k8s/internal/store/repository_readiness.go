@@ -538,7 +538,8 @@ func (db *DB) YieldReadiness(ctx context.Context, claim ReadinessClaim) (bool, e
 // pending, the attempt is not counted, and it is due again after delay. It
 // keeps started_at, so the gate holds the record as checking (claimed) rather
 // than failing open as unclaimed; its hold bound still runs from the
-// request. It reports false when the lease was lost.
+// request. It reports false, changing nothing, when the lease was lost or
+// expired (a lapsed attempt is counted, as ClaimReadiness counts it).
 func (db *DB) DeferReadiness(ctx context.Context, claim ReadinessClaim, delay time.Duration) (bool, error) {
 	if !validReadinessKey(claim.Repository, claim.BaseRevision) || claim.Token == "" || delay < time.Second || delay > time.Hour {
 		return false, ErrReadiness
@@ -549,7 +550,7 @@ func (db *DB) DeferReadiness(ctx context.Context, claim ReadinessClaim, delay ti
 	var state string
 	err := db.Pool.QueryRowContext(ctx, `UPDATE repository_readiness SET state='pending',attempts=GREATEST(attempts-1,0),lease_token=NULL,lease_until=NULL,
   next_attempt_at=clock_timestamp()+$4::bigint*interval '1 second'
- WHERE repository=$1 AND base_revision=$2 AND lease_token=$3 AND state='running' RETURNING state`,
+ WHERE repository=$1 AND base_revision=$2 AND lease_token=$3 AND state='running' AND lease_until>clock_timestamp() RETURNING state`,
 		claim.Repository, claim.BaseRevision, claim.Token, int64(delay/time.Second)).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

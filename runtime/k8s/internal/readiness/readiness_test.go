@@ -783,6 +783,19 @@ func TestFillStateReadsTheExpectedRunsOfTheRevision(t *testing.T) {
 			moduleRun("rest-villains", tektontasks.FillFailed, ago(55*time.Minute), ago(50*time.Minute))}, fillState{State: fillEnded}},
 		{"a failed run then a successful rerun", targets, append(filledRuns(ago(10*time.Minute)), moduleRun("rest-villains", tektontasks.FillFailed, ago(time.Hour), ago(50*time.Minute))),
 			fillState{State: fillFilled, Completed: ago(10 * time.Minute)}},
+		{"a stale success with the next fill's first run", targets, []tektontasks.FillRun{
+			moduleRun("rest-villains", tektontasks.FillSucceeded, ago(time.Hour), ago(55*time.Minute)),
+			moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(5*time.Minute), ago(10*time.Second))}, fillState{State: fillActive}},
+		{"a stale success, the next fill's first run long done", targets, []tektontasks.FillRun{
+			moduleRun("rest-villains", tektontasks.FillSucceeded, ago(time.Hour), ago(55*time.Minute)),
+			moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(15*time.Minute), ago(10*time.Minute))}, fillState{State: fillEnded}},
+		{"a newer failure wins over an older success", targets, append(filledRuns(ago(time.Hour)),
+			moduleRun("rest-villains", tektontasks.FillFailed, ago(20*time.Minute), ago(15*time.Minute))), fillState{State: fillEnded}},
+		{"module runs before the newest head belong to an earlier chain", targets, append(filledRuns(ago(time.Hour)),
+			headRun(tektontasks.FillSucceeded, ago(30*time.Minute), ago(25*time.Minute))), fillState{State: fillEnded}},
+		{"a success without a completion time is ambiguous", targets, []tektontasks.FillRun{
+			moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(time.Hour), ago(55*time.Minute)),
+			moduleRun("rest-villains", tektontasks.FillSucceeded, ago(55*time.Minute), time.Time{})}, fillState{State: fillEnded}},
 		{"a stuck run never holds", targets, []tektontasks.FillRun{headRun(tektontasks.FillPending, ago(maxFillAge), time.Time{})}, fillState{State: fillEnded}},
 		{"a rerun of a filled revision", targets, append(filledRuns(ago(time.Hour)), headRun(tektontasks.FillPending, ago(time.Minute), time.Time{})), fillState{State: fillActive}},
 	} {
@@ -891,10 +904,19 @@ func TestRunnerRechecksOnceAfterTheFillCompletes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		missing := summary(t, tektontasks.MavenSummary{Module: "rest-heroes", MavenExitCode: 1, MissingDependencies: true})
 		var phase string
-		var completed time.Time
+		var completed, t0 time.Time
 		c := &fillCluster{fakeCluster: &fakeCluster{summaries: slices.Repeat([]string{missing}, 12)}}
 		c.fill = func(n int, now time.Time) ([]tektontasks.FillRun, error) {
+			// The claim was recreated after a fill of the same revision: an
+			// earlier claim's rest-villains success must never combine with
+			// the new fill's runs, and a newer failure wins over it.
+			stale := moduleRun("rest-villains", tektontasks.FillSucceeded, t0.Add(-35*time.Minute), t0.Add(-30*time.Minute))
+			heroes := moduleRun("rest-heroes", tektontasks.FillSucceeded, t0.Add(4*time.Minute), t0.Add(9*time.Minute))
 			switch phase {
+			case "stale-gap":
+				return []tektontasks.FillRun{stale, heroes}, nil
+			case "stale-failed":
+				return []tektontasks.FillRun{stale, heroes, moduleRun("rest-villains", tektontasks.FillFailed, t0.Add(10*time.Minute), t0.Add(14*time.Minute))}, nil
 			case "running":
 				return []tektontasks.FillRun{headRun(tektontasks.FillPending, now.Add(-time.Minute), time.Time{})}, nil
 			case "filled":
@@ -915,6 +937,17 @@ func TestRunnerRechecksOnceAfterTheFillCompletes(t *testing.T) {
 		start := time.Now()
 		if report := step(); report.Cause != store.CauseCacheIncomplete || c.firstRun != start || j.incomplete == nil {
 			t.Fatal("not yet created", report, c.firstRun.Sub(start))
+		}
+		t0 = start
+		time.Sleep(9*time.Minute + 10*time.Second)
+		phase = "stale-gap"
+		if report := step(); report.Recorded != "" || j.rechecks != 0 {
+			t.Fatal("a stale success combined with the new fill's first run", report)
+		}
+		time.Sleep(10 * time.Minute)
+		phase = "stale-failed"
+		if report := step(); report.Recorded != "" || j.rechecks != 0 {
+			t.Fatal("re-checked after a failed fill", report)
 		}
 		time.Sleep(time.Minute)
 		phase = "running"
