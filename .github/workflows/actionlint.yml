@@ -21,3 +21,7 @@ jobs:
         run: |
           python3 tools/check_apt_retries.py
           python3 -m unittest discover -s tools -p test_check_apt_retries.py -v
+      - name: Check that every distroless base is pinned by tag and digest (issue #1471)
+        run: |
+          python3 tools/check_distroless_pins.py
+          python3 -m unittest discover -s tools -p test_check_distroless_pins.py -v
