@@ -1519,9 +1519,6 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             # An image-name override on the job.
             'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
             '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n' + steps,
-            # A framework's per-service image variable on the job.
-            'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
-            '    env:\n      QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/postgres:18\n' + steps,
             # An override in the workflow's own environment.
             'name: ci\non: [pull_request]\nenv:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
             'jobs:\n  build:\n    runs-on: ubuntu-latest\n' + steps,
@@ -1536,18 +1533,9 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             _, notes = self.propose(self.base(workflow))
             self.assertFalse(self.warning(notes), workflow)
 
-    def test_a_job_that_calls_a_reusable_workflow_gets_no_warning(self):
-        # The called workflow may log in or set an override; the scan does
-        # not read it, so it gives no advice rather than a false alarm (#1433).
-        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
-                          '    uses: ./.github/workflows/tests.yml\n')
-        files['.github/workflows/tests.yml'] = ('name: tests\non: workflow_call\njobs:\n  test:\n'
-                                                '    runs-on: ubuntu-latest\n'
-                                                '    steps:\n      - run: ./mvnw -B verify\n')
-        _, notes = self.propose(files)
-        self.assertFalse(self.warning(notes))
-        # The same tests in a job of its own still get the warning, step-level
-        # `uses:` lines included: only a job-level `uses:` calls a workflow.
+    def test_step_level_uses_lines_do_not_call_a_workflow(self):
+        # A job of its own with step-level `uses:` lines still gets the
+        # warning: only a job-level `uses:` calls a reusable workflow.
         plain = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
                  '    steps:\n      - uses: actions/checkout@v4\n      - name: java\n'
                  '        uses: actions/setup-java@v4\n      - run: ./mvnw -B verify\n')
@@ -1556,6 +1544,102 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         flush = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
                  '    steps:\n    - uses: actions/checkout@v4\n    - run: ./mvnw -B verify\n')
         self.assertTrue(self.warning(self.propose(self.base(flush))[1]))
+
+    def test_a_devservices_override_covers_only_its_own_services_pulls(self):
+        # A *_DEVSERVICES_IMAGE_NAME variable renames one service's image:
+        # every service pull needs its own variable, and the variables cannot
+        # cover the pulls they do not reach (Testcontainers, a container
+        # image build).
+        quarkus = {'pom.xml': pom('orders', QUARKUS + ['io.quarkus:quarkus-jdbc-postgresql',
+                                                       'io.quarkus:quarkus-messaging-kafka']),
+                   'src/main/java/org/example/Orders.java': 'package org.example;\nclass Orders {}\n',
+                   self.TESTS + 'OrdersTest.java': 'package org.example;\nclass OrdersTest { @Test void a() {} }\n'}
+        one_var = '    env:\n      QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/postgres:18\n'
+        two_vars = one_var + '      QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/kafka:7\n'
+
+        # One variable for two service pulls leaves Kafka's anonymous.
+        files = dict(quarkus, **{'.github/workflows/ci.yml':
+                                 self.CI.replace('    steps:', one_var + '    steps:')})
+        _, notes = self.propose(files)
+        warning = self.warning(notes)
+        self.assertIn('a Kafka service', warning)
+        self.assertIn('QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME', warning)
+
+        # One variable each covers every pull the job makes.
+        files['.github/workflows/ci.yml'] = self.CI.replace('    steps:', two_vars + '    steps:')
+        _, notes = self.propose(files)
+        self.assertFalse(self.warning(notes))
+
+        # On the Testcontainers fixture a per-service variable cannot cover
+        # the container pulls at all.
+        _, notes = self.propose(self.base(self.CI.replace('    steps:', one_var + '    steps:')))
+        self.assertIn('QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME', self.warning(notes))
+
+    def test_a_reusable_workflow_job_is_checked_in_the_called_workflow(self):
+        # A `uses` job has no env or steps of its own, and the caller's
+        # environment does not reach the call: a local `uses: ./` target is
+        # read inside the checkout and decides whether the pulls stay
+        # anonymous.
+        caller = ('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                  '    uses: ./.github/workflows/reusable.yml\n')
+        reusable = ('name: reusable\non: [workflow_call]\njobs:\n  test:\n'
+                    '    runs-on: ubuntu-latest\n    steps:\n'
+                    '      - uses: docker/login-action@v3\n      - run: ./mvnw -B verify\n')
+        files = self.base(caller)
+        files['.github/workflows/reusable.yml'] = reusable
+        _, notes = self.propose(files)
+        self.assertFalse(self.warning(notes))
+
+        # Without the login the call's anonymous pulls are reported on the
+        # `uses` job.
+        files['.github/workflows/reusable.yml'] = \
+            reusable.replace('      - uses: docker/login-action@v3\n', '')
+        _, notes = self.propose(files)
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
+        # An override in the called workflow reaches the job's pulls; one in
+        # the caller's own environment does not — the call never sees it.
+        files['.github/workflows/reusable.yml'] = \
+            ('name: reusable\non: [workflow_call]\n'
+             'env:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+             'jobs:\n  test:\n    runs-on: ubuntu-latest\n'
+             '    steps:\n      - run: ./mvnw -B verify\n')
+        _, notes = self.propose(files)
+        self.assertFalse(self.warning(notes))
+        files['.github/workflows/reusable.yml'] = \
+            ('name: reusable\non: [workflow_call]\njobs:\n  test:\n    runs-on: ubuntu-latest\n'
+             '    steps:\n      - run: ./mvnw -B verify\n')
+        files['.github/workflows/ci.yml'] = \
+            ('name: ci\non: [pull_request]\n'
+             'env:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+             'jobs:\n  build:\n    uses: ./.github/workflows/reusable.yml\n')
+        _, notes = self.propose(files)
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
+        # A call outside the checkout cannot be read, so the `uses` job is
+        # judged on its own block and the warning stays.
+        files['.github/workflows/ci.yml'] = \
+            files['.github/workflows/ci.yml'].replace('./.github/workflows/reusable.yml',
+                                                      'example/actions/.github/workflows/ci.yml@main')
+        del files['.github/workflows/reusable.yml']
+        _, notes = self.propose(files)
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
+    def test_an_explicit_check_keeps_the_warning(self):
+        # --check names the required context the proposal declares; the job
+        # behind it is judged like any detected required check.
+        manifest, notes = self.propose(self.base(), check='build')
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
+        self.assertIn('build (ci.yml)', self.warning(notes))
+        # An override on that job still silences it.
+        with_prefix = self.CI.replace('    steps:',
+                                      '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+                                      '    steps:')
+        _, notes = self.propose(self.base(with_prefix), check='build')
+        self.assertFalse(self.warning(notes))
+        # A check no detected job reports cannot be attributed to one.
+        _, notes = self.propose(self.base(), check='some-other-check')
+        self.assertFalse(self.warning(notes))
 
     def test_an_override_in_another_job_does_not_silence_the_required_one(self):
         # Jobs run on separate runners: the required job's pulls stay

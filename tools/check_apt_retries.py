@@ -37,8 +37,9 @@ COMMAND_END = re.compile(r'&&|\|\||[;|\n]')
 INLINE_OPTION = re.compile(r'-(?:o|option)[=\s]*["\']?\s*' + RETRY_NAME)
 APT_CONF = re.compile(r'apt\.conf')  # apt.conf and apt.conf.d
 # The value right after Acquire::Retries: apt reads it with strtol(value, 0),
-# so a sign, a 0x hex prefix and a leading-zero octal form all count.
-VALUE = re.compile(r'''\s*=?\s*["'\\]*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)''')
+# which also skips leading whitespace inside the quotes, so a sign, a 0x hex
+# prefix and a leading-zero octal form all count.
+VALUE = re.compile(r'''\s*=?\s*["'\\]*\s*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)''')
 IMAGE_NAME = re.compile(r'containerfile|dockerfile', re.IGNORECASE)
 SKIP_DIRS = {'.git', '.devin-worktrees', 'node_modules', 'vendor'}
 WORKFLOWS = '.github/workflows'

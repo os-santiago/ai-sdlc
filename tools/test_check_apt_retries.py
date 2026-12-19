@@ -217,7 +217,9 @@ class ContainerfileRules(unittest.TestCase):
         self.assertEqual(len(found), 1)
 
     def test_values_are_read_as_apt_reads_numbers(self):
+        # strtol skips leading whitespace, so a quoted " 0" is still zero.
         for value, configured in (('+0', False), ('-1', False), ('0x0', False), ('08', False),
+                                  (' 0', False), (' -1', False),
                                   ('0x2', True), ('05', True), ('+3', True), ('10', True)):
             inline = BASE + 'RUN apt-get -o Acquire::Retries=%s install -y curl\n' % value
             self.assertEqual(findings({'Containerfile': inline}) == [], configured, value)

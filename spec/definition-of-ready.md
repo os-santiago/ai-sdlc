@@ -82,6 +82,13 @@ These rules map 1:1 onto intake validators — e.g. the intake reusable
 workflow (`ai-sdlc-intake.yml`) SHOULD evaluate R1–R6 and apply
 `scc:not-ready` on failure.
 
+The AC section runs to the next heading of the same or a higher level:
+a deeper `###` sub-heading inside it — `Out of scope`, `Notes` — is read
+as part of the section, and the bullets under it count as criteria
+(#1347). An issue written before that reading may therefore re-extract
+differently, and in-flight work can see a readiness change on its next
+fresh extraction.
+
 R4's floor and the atomicity ceiling now have a schema home
 (`ai-sdlc.schema.json`): `triggers.min_body_length` (default 120, matching
 R4) and `triggers.acceptance_criteria.{min,max}` (`min` default 1, matching

@@ -443,10 +443,10 @@ func failedTests(tests map[string]string) []string {
 //	run=cross repetition=1 exitCode=1 failed="<16 digests> (+N more)"
 //
 // The excerpt and the digest list are Go-quoted, so each stays on one line
-// and cannot forge another log record. Any other error has none. The lines
-// never say "stopped safely", not even inside the excerpt, so tools that
-// collect stop lines into reports (tools/evaluation/run_battery.py) never
-// pick up repository output.
+// and cannot forge another log record. Any other error
+// has none. The lines never say "stopped safely", not even inside the
+// excerpt, so tools that collect stop lines into reports
+// (tools/evaluation/run_battery.py) never pick up repository output.
 func OperatorDiagnostics(err error) []string {
 	var refused DecisionError
 	if !errors.As(err, &refused) {

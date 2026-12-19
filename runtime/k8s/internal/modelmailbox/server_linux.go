@@ -49,7 +49,7 @@ type Server struct {
 	// callsSignalled records that it succeeded and callsAttempts how often
 	// it was tried. All accessed only while holding active.
 	callLimit      uint64
-	callsEnded     func() error
+	callsEnded     func(ctx context.Context) error
 	callsSignalled bool
 	callsAttempts  int
 }
@@ -65,11 +65,12 @@ const maxCallEndAttempts = 3
 // call budget marker, so the launcher ends the generation on its step budget
 // and exports it; a failed publication is retried on later such requests, at
 // most maxCallEndAttempts times) and every such request is refused with
-// local_call_allocation.
+// local_call_allocation. It runs with the refused request's context, so a
+// cancelled request cuts its retry's pause short.
 // The controller's durable ledger still bounds every call; this local bound
 // only ends the generation before the ledger would refuse a call, which
 // leaves no candidate.
-func (s *Server) LimitCalls(calls int, ended func() error) error {
+func (s *Server) LimitCalls(calls int, ended func(ctx context.Context) error) error {
 	if calls < 1 || calls > MaxRequests || ended == nil {
 		return errors.New("invalid mailbox call limit")
 	}
@@ -171,7 +172,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The request is never published, whether or not its end is.
 		if !s.callsSignalled && s.callsAttempts < maxCallEndAttempts {
 			s.callsAttempts++
-			if err := s.callsEnded(); err != nil {
+			if err := s.callsEnded(r.Context()); err != nil {
 				log.Printf("model call allocation marker not published calls=%d attempt=%d", s.callLimit, s.callsAttempts)
 			} else {
 				s.callsSignalled = true
