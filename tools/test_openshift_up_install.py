@@ -5261,7 +5261,9 @@ class InstallerClusterRoleTests(unittest.TestCase):
                                 'container': 'rest-villains', 'port': 8084, 'smoke': ['/q/health/ready']}]}
         manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': section,
                                'verification': {'dependencies': {'cachePath': '/deps', 'keyGlobs': ['**/pom.xml'],
-                                                                 'overlayPath': '/deps-overlay'}},
+                                                                 'overlayPath': '/deps-overlay'},
+                                                'format': {'command': ['mvn', '-B', '-o', 'spotless:apply'],
+                                                           'timeoutSeconds': 180, 'paths': ['src/main/java/**']}},
                                'tekton': {'modules': {'rest-villains': {'services': ['postgres'], 'browser': True},
                                                       'rest-heroes': {'services': ['none']}}}}, separators=(',', ':'))
         policy = {'repository': 'example/service', 'projectSHA256': hashlib.sha256(manifest.encode()).hexdigest(),

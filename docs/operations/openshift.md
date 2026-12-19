@@ -1911,7 +1911,8 @@ and `pods/exec`) and act as an identity no guard matches.
   `ai-sdlc-executors/execution-controller`, `ai-sdlc-reviewers/review-controller`,
   `ai-sdlc-verifiers/ai-sdlc-ci-cache-sealer`,
   `ai-sdlc-verifiers/ai-sdlc-ci-overlay-sealer`,
-  `ai-sdlc-verifiers/verification-controller`, and
+  `ai-sdlc-verifiers/verification-controller`,
+  `ai-sdlc-verifiers/execution-format` (with `verification.format`), and
   `ai-sdlc-delivery-controller` in production), and the vulnerability
   intake's `ai-sdlc-vuln-intake/vulnerability-intake-scheduler`, which
   `install.vulnerabilityIntake` applies outside the chart. Production's
