@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 
 import vuln_fetch as fetch
@@ -1696,6 +1697,84 @@ class TransportAndPolicyTests(unittest.TestCase):
         with self.assertRaises(platform.PlatformError):
             platform.analyze_pom(pom().decode().replace('<packaging>jar</packaging>',
                                                         '<packaging a="b">jar</packaging>', 1).encode())
+
+
+# ------------------------------------------------------------- delta audit of 40f01361
+
+def nested_document():
+    """The otel findings, moved to the module a/b (manifest a/b/pom.xml)."""
+    doc = document()
+    for finding in doc['findings']:
+        finding['component']['manifest'] = 'a/b/pom.xml'
+        finding['module'] = 'a/b'
+    return doc
+
+
+class RepositoryFiles:
+    """A fake GitHub client serving repository files by path; anything else is HTTP 404."""
+
+    def __init__(self, files):
+        self.files, self.paths = files, []
+
+    def get_raw(self, path, max_bytes):
+        name = urllib.parse.unquote(path.split('/contents/', 1)[1].split('?', 1)[0])
+        self.paths.append(name)
+        if name not in self.files:
+            raise fetch.NotFound('GitHub GET failed with HTTP 404')
+        return self.files[name]
+
+
+class DeltaAuditTests(unittest.TestCase):
+    def context(self, doc, client, mapping=(), offline=False):
+        import types
+        args = types.SimpleNamespace(manifest_file=list(mapping), maven_repository=None,
+                                     maven_repository_dir=str(MAVEN), offline=offline)
+        with redirect_stderr(io.StringIO()):
+            return cli.platform_context(args, issues.load_policy(POLICY), doc, client)
+
+    def test_every_ancestor_maven_config_is_checked(self):
+        doc = nested_document()
+        client = RepositoryFiles({'a/b/pom.xml': pom(), 'a/.mvn/maven.config': b'-Dquarkus.version=3.32.1\n'})
+        result = self.context(doc, client)
+        self.assertEqual(result['manifests'], {})
+        self.assertTrue(any('a/.mvn/maven.config' in w and 'coverage cannot be proven' in w for w in result['warnings']),
+                        result['warnings'])
+        # Control: with no unsafe configuration anywhere, the nested module is planned; every ancestor was read.
+        client = RepositoryFiles({'a/b/pom.xml': pom(), 'a/.mvn/maven.config': b'-B\n'})
+        self.assertIn('a/b/pom.xml', self.context(doc, client)['manifests'])
+        self.assertEqual(sorted(p for p in client.paths if p.endswith('maven.config')),
+                         ['.mvn/maven.config', 'a/.mvn/maven.config', 'a/b/.mvn/maven.config'])
+
+    def test_a_missing_manifest_online_keeps_the_per_package_path(self):
+        doc = document()
+        result = self.context(doc, RepositoryFiles({}))  # pom.xml and every configuration: HTTP 404
+        self.assertEqual(result['manifests'], {})
+        self.assertTrue(any('pom.xml: platform upgrade not planned' in w and 'does not exist' in w
+                            for w in result['warnings']), result['warnings'])
+        plan = issues.plan(doc, [], issues.load_policy(POLICY), CONTRACT, result)
+        self.assertEqual(platform_issues(plan), [])
+        self.assertTrue(plan['issues'])
+
+    def test_offline_partial_mappings_never_create_the_client(self):
+        calls = []
+
+        def factory():
+            calls.append(1)
+            raise AssertionError('the GitHub client was created')
+        with tempfile.TemporaryDirectory() as directory:
+            config, manifest = Path(directory) / 'maven.config', Path(directory) / 'pom.xml'
+            config.write_bytes(b'-B\n')
+            manifest.write_bytes(pom())
+            for mapping, missing in (([f'.mvn/maven.config={config}'], 'pom.xml is not readable offline'),
+                                     ([f'pom.xml={manifest}'], '.mvn/maven.config is not readable offline')):
+                with self.subTest(mapping=mapping):
+                    result = self.context(document(), factory, mapping, offline=True)
+                    self.assertEqual(result['manifests'], {})
+                    self.assertTrue(any(missing in w for w in result['warnings']), result['warnings'])
+            result = self.context(document(), factory, [f'.mvn/maven.config={config}', f'pom.xml={manifest}'],
+                                  offline=True)
+            self.assertIn('pom.xml', result['manifests'])
+        self.assertEqual(calls, [])
 
 
 if __name__ == '__main__':
