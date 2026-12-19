@@ -91,6 +91,12 @@ func TestMergeStopLineNamesTheStage(t *testing.T) {
 		{"merge-stopped", errors.New("forge body"), "merge reconciliation stopped safely: merge-stopped stage=unknown"},
 		{"merge-stopped", mergeflow.StopError{Stage: "gate-unavailable", Exhausted: true}, "merge reconciliation stopped safely: merge-stopped stage=gate-unavailable attempts=exhausted"},
 		{"merge-quarantined", mergeflow.ErrMerge, "merge reconciliation stopped safely: merge-quarantined"},
+		// A gate that refused the pull request names the check (issue #1505).
+		{"merge-observation-unavailable", mergeflow.ObservationError{PullRequest: 7, Gate: "head-parent-mismatch"}, "merge reconciliation stopped safely: merge-observation-unavailable pull_request=7 gate=head-parent-mismatch"},
+		{"merge-observation-unavailable", mergeflow.ObservationError{PullRequest: 7, Gate: "unavailable"}, "merge reconciliation stopped safely: merge-observation-unavailable pull_request=7 gate=unavailable"},
+		{"merge-observation-unavailable", mergeflow.ObservationError{PullRequest: 7, Gate: "forge body"}, "merge reconciliation stopped safely: merge-observation-unavailable pull_request=7 gate=unknown"},
+		{"merge-observation-unavailable", mergeflow.ErrMerge, "merge reconciliation stopped safely: merge-observation-unavailable"},
+		{"merge-stopped", mergeflow.StopError{Stage: "gate-unavailable", Gate: "checks-changed"}, "merge reconciliation stopped safely: merge-stopped stage=gate-unavailable gate=checks-changed"},
 	} {
 		if got := mergeStopLine(c.state, c.err); got != c.want {
 			t.Errorf("mergeStopLine(%q) = %q, want %q", c.state, got, c.want)

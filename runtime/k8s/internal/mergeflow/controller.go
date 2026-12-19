@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
@@ -256,19 +257,22 @@ func (r Runtime) journal() *store.MergeJournal {
 // expected is the pull request state a merge must observe. Its head is the
 // published commit or, once external review repair pushed rounds, the last
 // pushed round's result, whose recorded parent chain leads back to the
-// published commit (store.ExternalReviewMergeHead); the tree is that head's.
-// The base, branch and pull request never change.
+// published commit (store.ExternalReviewMergeTarget); the tree is that head's
+// and the lineage that recorded chain, so the gate accepts the head only with
+// exactly the parent the lineage proves (the base for the published commit,
+// the previous head for a round result). The base, branch and pull request
+// never change.
 func (r Runtime) expected(ctx context.Context, c publication.Command, f store.PublishedRecord) (mergegate.Expected, error) {
 	var proof store.PublicationProof
 	var effects []store.PublicationEvidence
 	if authority.DecodeStrict(f.Proof, &proof) != nil || authority.DecodeStrict(f.Effects, &effects) != nil || len(effects) != 4 || proof.PublicationID != c.ID() {
 		return mergegate.Expected{}, ErrMerge
 	}
-	head, tree, e := r.DB.ExternalReviewMergeHead(ctx, c.ID(), proof.CommitSHA, effects[0].Receipt.SHA)
+	target, e := r.DB.ExternalReviewMergeTarget(ctx, c.ID(), proof.CommitSHA, effects[0].Receipt.SHA)
 	if e != nil {
 		return mergegate.Expected{}, ErrMerge
 	}
-	return mergegate.Expected{Repository: c.Repository, PullRequest: proof.PullRequest, HeadSHA: head, BaseSHA: c.SourceSHA, TreeSHA: tree, Branch: proof.Branch}, nil
+	return mergegate.Expected{Repository: c.Repository, PullRequest: proof.PullRequest, HeadSHA: target.Head, BaseSHA: c.SourceSHA, TreeSHA: target.Tree, Branch: proof.Branch, Lineage: target.Lineage}, nil
 }
 
 // gateChange names the first difference between the queued gate and its
@@ -313,9 +317,13 @@ func gateChange(queued, current mergegate.Observation) string {
 // "effect-intent" stop whose intent commit landed, stays "uncertain" and is
 // never retried. Exhausted is set when the journal recorded this not-sent
 // request as the publication's last allowed attempt. It unwraps to ErrMerge.
+//
+// Gate, for a "gate-unavailable" stop, names the check that refused the
+// pre-send gate re-observation (mergegate.DenialReason; see DiagnosticGate).
 type StopError struct {
 	Stage     string
 	Exhausted bool
+	Gate      string
 }
 
 func (e StopError) Error() string { return "merge stopped at " + e.Stage }
@@ -352,6 +360,53 @@ func DiagnosticStage(err error) string {
 		return "unknown"
 	}
 	return stop.Stage
+}
+
+// DiagnosticGate is the bounded gate denial of a stop or of an unavailable
+// observation (mergegate.Denials), "unavailable" for a gate error without a
+// denial reason, or "" when err carries none. It never carries forge text.
+func DiagnosticGate(err error) string {
+	var stop StopError
+	var observation ObservationError
+	gate := ""
+	switch {
+	case errors.As(err, &stop):
+		gate = stop.Gate
+	case errors.As(err, &observation):
+		gate = observation.Gate
+	}
+	if gate == "" || gate == "unavailable" || slices.Contains(mergegate.Denials, gate) {
+		return gate
+	}
+	return "unknown"
+}
+
+// ObservationError is a poll that ended "merge-observation-unavailable": the
+// gate could not observe, or refused, the expected pull request. Gate names
+// the check that refused it (mergegate.DenialReason), "unavailable" for a
+// gate error without a reason. It unwraps to ErrMerge.
+type ObservationError struct {
+	PullRequest int
+	Gate        string
+}
+
+func (e ObservationError) Error() string {
+	return "merge observation unavailable: " + e.Gate
+}
+func (e ObservationError) Unwrap() error { return ErrMerge }
+
+// gateDenial names a gate error for the stop log.
+func gateDenial(e error) string {
+	if reason := mergegate.DenialReason(e); reason != "" {
+		return reason
+	}
+	return "unavailable"
+}
+
+// observationUnavailable is the error of a poll whose gate observation of
+// the pull request failed.
+func observationUnavailable(pullRequest int, e error) error {
+	return ObservationError{PullRequest: pullRequest, Gate: gateDenial(e)}
 }
 
 // PollOnce is called only by the owning component loop. Waiting for CI does not
@@ -469,7 +524,7 @@ func (r Runtime) PollOnce(ctx context.Context) (string, error) {
 			park = ParkMergedOutside
 			return "merge-pull-request-merged-outside", nil
 		case e != nil:
-			return "merge-observation-unavailable", ErrMerge
+			return "merge-observation-unavailable", observationUnavailable(want.PullRequest, e)
 		}
 		gateObserved = true
 		if !observed.Ready && observed.RequiredCheckFailed {
@@ -626,7 +681,7 @@ func (r Runtime) infraRetry(ctx context.Context, j *store.MergeJournal, publicat
 		// pending meanwhile is a wait, never a refusal.
 		fresh, e := r.Gates.Collect(ctx, want, gp)
 		if e != nil {
-			return infraStep{state: "merge-observation-unavailable", err: ErrMerge}
+			return infraStep{state: "merge-observation-unavailable", err: observationUnavailable(pr, e)}
 		}
 		if fresh.Ready || !fresh.RequiredCheckFailed || fresh.Expected != want {
 			return infraStep{observed: fresh, wait: true}
@@ -757,7 +812,7 @@ func (r Runtime) sign(ctx context.Context, publicationID string, c publication.C
 	if !expires.After(now.Add(5 * time.Second)) {
 		return store.MergeRequest{}, "merge-observation-expired", ErrMerge
 	}
-	command := merging.Command{Version: merging.Version, PublicationID: publicationID, PublicationRecordSHA256: fact.Digest(), GateSHA256: authority.Digest(gate), Repository: c.Repository, IssueNumber: c.IssueNumber, PullRequest: want.PullRequest, HeadSHA: want.HeadSHA, BaseSHA: want.BaseSHA, TreeSHA: want.TreeSHA, Branch: want.Branch, AuthorityRevision: p.Revision(), IssuedAt: now.UnixMilli(), ExpiresAt: expires.UnixMilli()}
+	command := merging.Command{Version: merging.Version, PublicationID: publicationID, PublicationRecordSHA256: fact.Digest(), GateSHA256: authority.Digest(gate), Repository: c.Repository, IssueNumber: c.IssueNumber, PullRequest: want.PullRequest, HeadSHA: want.HeadSHA, BaseSHA: want.BaseSHA, TreeSHA: want.TreeSHA, Branch: want.Branch, Lineage: want.Lineage, AuthorityRevision: p.Revision(), IssuedAt: now.UnixMilli(), ExpiresAt: expires.UnixMilli()}
 	payload, _ := json.Marshal(command)
 	receipt, e := key.Seal(p, command.ID(), "merge-publication", payload)
 	if e != nil {
@@ -842,7 +897,7 @@ func (r Runtime) run(ctx context.Context, j *store.MergeJournal, id string, obse
 	calls, armed := 0, false
 	// presend holds the stage that refused the first fence call, so the stop
 	// names why no merge request was sent.
-	presend := ""
+	presend, presendGate := "", ""
 	transportFence := func(ctx context.Context, digest string) error {
 		calls++
 		if calls > 2 {
@@ -871,6 +926,7 @@ func (r Runtime) run(ctx context.Context, j *store.MergeJournal, id string, obse
 					// the gate was being observed again.
 					return deny("gate-deadline")
 				}
+				presendGate = gateDenial(e)
 				return deny("gate-unavailable")
 			}
 			if observedGate != nil {
@@ -905,7 +961,7 @@ func (r Runtime) run(ctx context.Context, j *store.MergeJournal, id string, obse
 	if e != nil || calls != 2 || effect.Token == "" {
 		switch {
 		case presend != "":
-			return stopped(presend)
+			return StopError{Stage: presend, Gate: presendGate}
 		case !armed:
 			return stopped("transport-before-send")
 		}
