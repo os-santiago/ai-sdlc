@@ -2,6 +2,7 @@ package tektontasks
 
 import (
 	"context"
+	"regexp"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,7 +21,13 @@ const (
 	fillHeadPipeline = "ai-sdlc-maven-dependency-cache"
 	// maxFillListPages bounds each list of FillRuns (50 runs a page).
 	maxFillListPages = 40
+	// FillChainAnnotation carries the fill chain identity the warm
+	// installer stamps on every maven-dependencies run of one fill
+	// (tools/dependency_cache_warm_install.py CHAIN_ANNOTATION).
+	FillChainAnnotation = "ai-sdlc.io/fill-chain"
 )
+
+var fillChain = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // Fill run states.
 const (
@@ -40,8 +47,12 @@ type FillRun struct {
 	Head bool
 	// Pipeline and Target identify a module run: ai-sdlc-maven-dependencies
 	// or its -browser variant, and the tekton.modules entry it filled.
-	Pipeline  string
-	Target    string
+	Pipeline string
+	Target   string
+	// Chain is the fill chain identity of a module run, "" when the run
+	// carries none (an older installer, an operator fill, a delivery
+	// refresh) or an invalid one.
+	Chain     string
 	State     string
 	Created   time.Time
 	Completed time.Time
@@ -70,6 +81,9 @@ func (d DynamicCluster) FillRuns(ctx context.Context, repo, base string) ([]Fill
 		}
 		run := fillRun(item)
 		run.Pipeline, run.Target = name, annotations["ai-sdlc.io/target"]
+		if chain := annotations[FillChainAnnotation]; fillChain.MatchString(chain) {
+			run.Chain = chain
+		}
 		runs = append(runs, run)
 	})
 	if err != nil {

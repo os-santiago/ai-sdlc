@@ -81,9 +81,16 @@ verifier fill of a separate claim is not part of it. The fill is:
 | State | Rule |
 | --- | --- |
 | in progress | A run of the chain is unfinished (created less than two hours ago: every fill run is bounded to one hour, so an older one is stuck and ignored), or one finished less than three minutes ago while a module is not filled yet (the next run of the chain is due). |
-| filled | The newest run of every expected module (a failure wins a tie) succeeded, none of them predates the revision's newest `deps-cache-*` run, and they ran as one chain: each was created at most three minutes after the previous one completed. Its completion is the latest completion of those runs. The CI cache claim can be recreated between fills and the worker does not read the claim, so a success left by an earlier fill never combines with a later fill's runs, and a newer failure always wins; such an ambiguous history is not filled (no skipped wait, no re-check). |
+| filled | The fill's explicit identity decides, never timing. The warm installer stamps every `maven-dependencies` run of one fill with one chain identity (annotation `ai-sdlc.io/fill-chain`; a rerun of the install continues the chain of the runs it reuses, a new fill gets a new one). The revision is filled only when the newest run of every expected module (a failure wins a tie) carries the identity of the newest stamped fill, succeeded, does not predate the revision's newest `deps-cache-*` run, and the runs were created in the installer's module order. Its completion is the latest completion of those runs. The CI cache claim can be recreated between fills and the worker does not read the claim, so a success of an earlier fill never combines with a later fill's runs, and a newer failure or another writer's newer run always wins. |
 | ended | The chain ended without filling every module (a failed run, or a partial fill). |
 | none | No run of the chain exists for the revision. |
+
+Runs without a chain identity (an older installer, an operator's
+`tools/tekton_ci_run.py` fill, the delivery controller's refresh) are never
+filled: they never trigger the re-check below, and the intake's time-based
+re-check covers them. An unfinished one, or one that just finished, still
+keeps the fill in progress. A rerun that refills an earlier module after a
+later one (created out of the module order) is not filled either.
 
 Before the first run of each attempt, while the fill is in progress, the
 worker polls every 10 seconds for up to four minutes within the existing

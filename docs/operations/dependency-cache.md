@@ -450,7 +450,10 @@ journals it. See
 [dependency refresh](delivery-controller.md#dependency-refresh). Without the
 delivery controller, run
 `python3 tools/tekton_ci_run.py maven-dependencies --project <catalog> --module <m> --resolution no-tests --wait 3600`
-on the new base head; with a repository manager installed it resolves
+on the new base head (such a fill carries no fill chain identity, so it
+never triggers the readiness re-check after a fill; see
+[repository readiness](repository-readiness.md#waiting-for-the-ci-cache-fill));
+with a repository manager installed it resolves
 through the manager (pass no `--maven-mirror-url`). The refresh covers
 delivery modules only; fill `tekton.modules` entries that only `build_test`
 builds the same way.

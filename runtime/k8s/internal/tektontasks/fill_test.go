@@ -52,9 +52,11 @@ func TestFillRunsListsTheChainOfTheRevision(t *testing.T) {
 	base := strings.Repeat("a", 40)
 	other := strings.Repeat("b", 40)
 	claim := CacheClaim(repo)
+	// The fill chain identity: valid on one run, invalid on another.
+	chains := map[string]string{"maven-dependencies-running": "0123456789abcdef", "maven-dependencies-failed": "NOT-A-CHAIN"}
 	module := func(name, pipeline, owner, rev, pvc, st, extra string) string {
-		return fmt.Sprintf(`{"metadata":{"name":%q,"creationTimestamp":"2026-12-19T15:45:00Z","labels":{"ai-sdlc.io/revision":%q},"annotations":{"ai-sdlc.io/repository":%q,"ai-sdlc.io/target":"rest-heroes"}%s},"spec":{"pipelineRef":{"name":%q},"workspaces":[{"name":"maven-cache","persistentVolumeClaim":{"claimName":%q}}]},"status":%s}`,
-			name, rev, owner, extra, pipeline, pvc, st)
+		return fmt.Sprintf(`{"metadata":{"name":%q,"creationTimestamp":"2026-12-19T15:45:00Z","labels":{"ai-sdlc.io/revision":%q},"annotations":{"ai-sdlc.io/repository":%q,"ai-sdlc.io/target":"rest-heroes","ai-sdlc.io/fill-chain":%q}%s},"spec":{"pipelineRef":{"name":%q},"workspaces":[{"name":"maven-cache","persistentVolumeClaim":{"claimName":%q}}]},"status":%s}`,
+			name, rev, owner, chains[name], extra, pipeline, pvc, st)
 	}
 	head := func(name, owner, rev, st string) string {
 		return fmt.Sprintf(`{"metadata":{"name":%q,"creationTimestamp":"2026-12-19T15:44:00Z"},"spec":{"pipelineRef":{"name":"ai-sdlc-maven-dependency-cache"},"params":[{"name":"repository","value":%q},{"name":"revision","value":%q}]},"status":%s}`,
@@ -88,7 +90,7 @@ func TestFillRunsListsTheChainOfTheRevision(t *testing.T) {
 	}
 	at := func(s string) time.Time { v, _ := time.Parse(time.RFC3339, s); return v }
 	want := []FillRun{
-		{Name: "maven-dependencies-running", Pipeline: "ai-sdlc-maven-dependencies", Target: "rest-heroes", State: FillPending, Created: at("2026-12-19T15:45:00Z")},
+		{Name: "maven-dependencies-running", Pipeline: "ai-sdlc-maven-dependencies", Target: "rest-heroes", Chain: "0123456789abcdef", State: FillPending, Created: at("2026-12-19T15:45:00Z")},
 		{Name: "maven-dependencies-browser-done", Pipeline: "ai-sdlc-maven-dependencies-browser", Target: "rest-heroes", State: FillSucceeded, Created: at("2026-12-19T15:45:00Z"), Completed: at("2026-12-19T15:53:00Z")},
 		{Name: "maven-dependencies-failed", Pipeline: "ai-sdlc-maven-dependencies", Target: "rest-heroes", State: FillFailed, Created: at("2026-12-19T15:45:00Z"), Completed: at("2026-12-19T15:52:00Z")},
 		{Name: "deps-cache-own", Head: true, State: FillSucceeded, Created: at("2026-12-19T15:44:00Z"), Completed: at("2026-12-19T15:50:00Z")},

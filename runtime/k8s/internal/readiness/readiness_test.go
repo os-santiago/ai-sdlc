@@ -746,10 +746,28 @@ func moduleRun(module, state string, created, completed time.Time) tektontasks.F
 	return tektontasks.FillRun{Name: "maven-dependencies-" + module, Pipeline: "ai-sdlc-maven-dependencies", Target: module, State: state, Created: created, Completed: completed}
 }
 
+// Fill chain identities the warm installer stamps on one fill's runs.
+const (
+	chainA = "aaaaaaaaaaaaaaaa"
+	chainB = "bbbbbbbbbbbbbbbb"
+)
+
+func chained(chain string, runs ...tektontasks.FillRun) []tektontasks.FillRun {
+	out := make([]tektontasks.FillRun, 0, len(runs))
+	for _, run := range runs {
+		if !run.Head {
+			run.Chain = chain
+		}
+		out = append(out, run)
+	}
+	return out
+}
+
+// filledRuns is one complete fill of chain A completed at completed.
 func filledRuns(completed time.Time) []tektontasks.FillRun {
-	return []tektontasks.FillRun{headRun(tektontasks.FillSucceeded, completed.Add(-20*time.Minute), completed.Add(-10*time.Minute)),
+	return chained(chainA, headRun(tektontasks.FillSucceeded, completed.Add(-20*time.Minute), completed.Add(-10*time.Minute)),
 		moduleRun("rest-heroes", tektontasks.FillSucceeded, completed.Add(-10*time.Minute), completed.Add(-5*time.Minute)),
-		moduleRun("rest-villains", tektontasks.FillSucceeded, completed.Add(-5*time.Minute), completed)}
+		moduleRun("rest-villains", tektontasks.FillSucceeded, completed.Add(-5*time.Minute), completed))
 }
 
 // The fill state reads the fill's own record of the revision: the expected
@@ -793,9 +811,29 @@ func TestFillStateReadsTheExpectedRunsOfTheRevision(t *testing.T) {
 			moduleRun("rest-villains", tektontasks.FillFailed, ago(20*time.Minute), ago(15*time.Minute))), fillState{State: fillEnded}},
 		{"module runs before the newest head belong to an earlier chain", targets, append(filledRuns(ago(time.Hour)),
 			headRun(tektontasks.FillSucceeded, ago(30*time.Minute), ago(25*time.Minute))), fillState{State: fillEnded}},
-		{"a success without a completion time is ambiguous", targets, []tektontasks.FillRun{
+		{"a success without a completion time is ambiguous", targets, chained(chainA,
 			moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(time.Hour), ago(55*time.Minute)),
-			moduleRun("rest-villains", tektontasks.FillSucceeded, ago(55*time.Minute), time.Time{})}, fillState{State: fillEnded}},
+			moduleRun("rest-villains", tektontasks.FillSucceeded, ago(55*time.Minute), time.Time{})), fillState{State: fillEnded}},
+		// Round-2 audit probe: the previous fill's last module and the next
+		// fill's first module within a few minutes, the claim recreated in
+		// between and no new head. Never filled: awaiting rest-villains.
+		{"the previous fill's last module then the next fill's first (no identity)", targets, append(filledRuns(ago(310*time.Second)),
+			moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(250*time.Second), ago(10*time.Second))), fillState{State: fillActive}},
+		{"the previous fill's last module then the next fill's first (next chain)", targets, append(filledRuns(ago(310*time.Second)),
+			chained(chainB, moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(250*time.Second), ago(10*time.Second)))...), fillState{State: fillActive}},
+		{"the same, once the link gap passed", targets, append(filledRuns(ago(10*time.Minute)),
+			chained(chainB, moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(9*time.Minute), ago(5*time.Minute)))...), fillState{State: fillEnded}},
+		{"a complete fill without an identity is never filled", targets, []tektontasks.FillRun{
+			moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(time.Hour), ago(55*time.Minute)),
+			moduleRun("rest-villains", tektontasks.FillSucceeded, ago(55*time.Minute), ago(50*time.Minute))}, fillState{State: fillEnded}},
+		{"a fill created out of the installer's target order", targets, chained(chainA,
+			moduleRun("rest-villains", tektontasks.FillSucceeded, ago(time.Hour), ago(55*time.Minute)),
+			moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(55*time.Minute), ago(50*time.Minute))), fillState{State: fillEnded}},
+		{"two fills mixed", targets, append(chained(chainA, moduleRun("rest-heroes", tektontasks.FillSucceeded, ago(time.Hour), ago(55*time.Minute))),
+			chained(chainB, moduleRun("rest-villains", tektontasks.FillSucceeded, ago(55*time.Minute), ago(50*time.Minute)))...), fillState{State: fillEnded}},
+		{"a rerun of the same fill", targets, append(filledRuns(ago(time.Hour)),
+			chained(chainA, moduleRun("rest-villains", tektontasks.FillSucceeded, ago(30*time.Minute), ago(25*time.Minute)))...),
+			fillState{State: fillFilled, Completed: ago(25 * time.Minute)}},
 		{"a stuck run never holds", targets, []tektontasks.FillRun{headRun(tektontasks.FillPending, ago(maxFillAge), time.Time{})}, fillState{State: fillEnded}},
 		{"a rerun of a filled revision", targets, append(filledRuns(ago(time.Hour)), headRun(tektontasks.FillPending, ago(time.Minute), time.Time{})), fillState{State: fillActive}},
 	} {
@@ -1047,6 +1085,51 @@ func TestRunnerStopsDuringFillWait(t *testing.T) {
 		_, ran, err := r.Step(ctx)
 		if !ran || !errors.Is(err, ErrRunner) || c.checks != 1 || len(c.objects) != 0 || len(j.finished) != 0 || j.deferred != 0 {
 			t.Fatal(ran, err, c.checks, len(c.objects), len(j.finished), j.deferred)
+		}
+	})
+}
+
+// Round-2 audit: the re-check is decided on the fill's identity, never on
+// timing. After a cache-incomplete result, the previous fill (chain A, its
+// last module done just before the attempt) followed within minutes by the
+// next fill's first module (chain B, the claim recreated, no new head) is
+// not filled; a chain B whose runs were created out of the installer's
+// target order is not filled either. Only chain B complete, in order,
+// re-checks, once.
+func TestRunnerRechecksOnlyOneFillChainInOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		missing := summary(t, tektontasks.MavenSummary{Module: "rest-heroes", MavenExitCode: 1, MissingDependencies: true})
+		var runs []tektontasks.FillRun
+		c := &fillCluster{fakeCluster: &fakeCluster{summaries: slices.Repeat([]string{missing}, 8)}}
+		c.fill = func(n int, now time.Time) ([]tektontasks.FillRun, error) { return runs, nil }
+		j := &fakeJournal{claim: store.ReadinessClaim{Repository: "example-org/project", BaseRevision: base, Attempt: 1, Token: "t"}}
+		r := missingRunner(t, c, j)
+		t0 := time.Now()
+		at := func(d time.Duration) time.Time { return t0.Add(d) }
+		// Chain A finished just before the attempt: filled, so the attempt
+		// runs at once and records cache-incomplete.
+		runs = filledRuns(at(-10 * time.Second))
+		if report, _, err := r.Step(context.Background()); err != nil || report.Cause != store.CauseCacheIncomplete || j.incomplete == nil {
+			t.Fatal(report, err)
+		}
+		step := func(name string) {
+			t.Helper()
+			if report, _, err := r.Step(context.Background()); err != nil || report.Recorded != "" || j.rechecks != 0 {
+				t.Fatal(name, report, err, j.rechecks)
+			}
+		}
+		time.Sleep(5 * time.Minute)
+		runs = append(filledRuns(at(-10*time.Second)), chained(chainB, moduleRun("rest-heroes", tektontasks.FillSucceeded, at(50*time.Second), at(4*time.Minute+50*time.Second)))...)
+		step("the next fill's first module with the previous fill's last")
+		time.Sleep(10 * time.Minute)
+		runs = append(runs, chained(chainB, moduleRun("rest-villains", tektontasks.FillSucceeded, at(6*time.Minute), at(8*time.Minute)),
+			moduleRun("rest-heroes", tektontasks.FillSucceeded, at(8*time.Minute), at(9*time.Minute)))...)
+		step("a fill out of the installer's target order")
+		time.Sleep(5 * time.Minute)
+		runs = append(runs, chained(chainB, moduleRun("rest-villains", tektontasks.FillSucceeded, at(16*time.Minute), at(18*time.Minute)))...)
+		time.Sleep(time.Minute)
+		if report, _, err := r.Step(context.Background()); err != nil || report.Recorded != Rechecked || j.rechecks != 1 {
+			t.Fatal("one complete fill in order did not re-check", report, err)
 		}
 	})
 }
