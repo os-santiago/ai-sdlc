@@ -1115,9 +1115,10 @@ class PlaybookGuards(unittest.TestCase):
             self.assertNotEqual(self.run_production(values), 0, bad)
             self.assertIn('Invalid production module otel-example-quarkus', self.output, bad)
             self.assert_no_production_write()
-        # The name is an RFC 1035 label (it names the Service), and the
-        # system label a Kubernetes label value.
-        for name in ('otel_example', 'otel.example', '1otel'):
+        # The name is an RFC 1035 label (it names the Service) without
+        # consecutive hyphens (the maven-image --image name), and the system
+        # label a Kubernetes label value.
+        for name in ('otel_example', 'otel.example', '1otel', 'a--b', '-otel', 'otel-', 'a' * 64):
             values = self.production()
             values['ai_sdlc_production_modules'] = [dict(module, name=name)]
             self.assertNotEqual(self.run_production(values), 0, name)

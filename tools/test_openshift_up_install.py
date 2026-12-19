@@ -3405,6 +3405,11 @@ class ProductionBootstrapTests(Base):
             'underscore name': (change(module_name='otel_example'), 'name is invalid'),
             'dotted name': (change(module_name='otel.example'), 'name is invalid'),
             'digit-first name': (change(module_name='1otel'), 'name is invalid'),
+            'double hyphen name': (change(module_name='a--b'), 'name is invalid'),
+            'leading hyphen name': (change(module_name='-otel'), 'name is invalid'),
+            'trailing hyphen name': (change(module_name='otel-'), 'name is invalid'),
+            'long name': (change(module_name='o' * 64), 'must be a non-empty string'),
+            'long route host label': (change(module_name='o' * 45), 'Route host label over 63'),
             'no system label': (change(repository='os-santiago/_otel'), 'system label'),
             'long system label': (change(repository='os-santiago/' + 'o' * 64), 'system label'),
         }
@@ -3418,7 +3423,8 @@ class ProductionBootstrapTests(Base):
         with self.assertRaisesRegex(ValueError, 'not a supported module'):
             up.validate(dict(base, production=unverified))
         for name in ('modules alone', 'no modules', 'catalog outside the projects', 'database', 'bad smoke', 'bad page', 'empty',
-                     'underscore name', 'dotted name', 'digit-first name'):
+                     'underscore name', 'dotted name', 'digit-first name', 'double hyphen name', 'leading hyphen name',
+                     'trailing hyphen name', 'long name'):
             with self.subTest('schema ' + name), self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(dict(base, production=cases[name][0]), schema)
 

@@ -270,8 +270,10 @@ PRODUCTION_SOURCE_FIELDS = ('repository', 'catalog', 'modules')
 PRODUCTION_MODULE_REQUIRED = ('name', 'port', 'smoke')
 PRODUCTION_MODULE_OPTIONAL = ('path', 'page', 'nodePort')
 _PRODUCTION_REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}')
-# production.modules[].name: an RFC 1035 label, as it names a Service.
-_PRODUCTION_MODULE_NAME = re.compile(r'[a-z]([-a-z0-9]{0,61}[a-z0-9])?')
+# production.modules[].name (at most 63 characters): an RFC 1035 label, as it
+# names a Service, and a maven-image --image name (tekton_ci_run.IMAGE_NAME),
+# so no consecutive hyphens.
+_PRODUCTION_MODULE_NAME = re.compile(r'[a-z][a-z0-9]*(-[a-z0-9]+)*')
 # The production role's system label: the repository name, lowercased.
 _LABEL_VALUE = re.compile(r'[a-z0-9]([-a-z0-9_.]{0,61}[a-z0-9])?')
 _PRODUCTION_CATALOG = re.compile(r'runtime/k8s/deploy/tekton-ci/projects/[a-z0-9][a-z0-9._-]{0,99}\.json')
@@ -735,11 +737,11 @@ def validate_production(config):
             raise ValueError('production.' + extra[0] + ' applies to exposure route only')
     if production.get('linkModule') and not config['install'].get('flowConsole'):
         raise ValueError('production.linkModule requires install.flowConsole')
-    validate_production_source(production)
+    validate_production_source(production, config['install'].get('environment', 'ai-sdlc-production'))
     validate_production_bootstrap(config)
 
 
-def validate_production_source(production):
+def validate_production_source(production, namespace='ai-sdlc-production'):
     """production.repository, catalog and modules: all three or none. The
     catalog is a committed Tekton CI catalog of that repository; each module
     names its image, Deployment and Service, its directory (path, a catalog
@@ -773,6 +775,11 @@ def validate_production_source(production):
         where = 'production.modules[%d]' % index
         _fields(module, where, PRODUCTION_MODULE_REQUIRED, PRODUCTION_MODULE_OPTIONAL)
         name = _string(module['name'], where + '.name', _PRODUCTION_MODULE_NAME, 63)
+        if production['exposure'] == 'route' and (
+                len(name + '-' + namespace) > 63
+                or len(name + '-' + namespace + '.' + production.get('appsDomain', '')) > 253):
+            raise ValueError(where + '.name and the production namespace make a Route host label over 63'
+                             ' characters (<name>-<namespace>) or a host over 253')
         path = module.get('path', name)
         _string(path, where + '.path', None, 200)
         if path != '.' and (not _MODULE_PATH.fullmatch(path) or any(part in ('.', '..') for part in path.split('/'))):
