@@ -125,6 +125,8 @@ def load_policy(value=None):
         if unknown:
             raise PolicyError(f'Unknown policy keys {sorted(unknown)}')
         for key, item in value.items():
+            if isinstance(DEFAULT_POLICY[key], dict) and not isinstance(item, dict):
+                raise PolicyError(f'Policy {key} must be an object')
             if isinstance(item, dict):
                 extra = set(item) - set(DEFAULT_POLICY[key])
                 if extra:

@@ -395,11 +395,14 @@ class CliTests(unittest.TestCase):
             (tmp / 'findings.json').write_text(json.dumps(doc))
             (tmp / 'policy.json').write_text(json.dumps(POLICY))
             (tmp / 'project.json').write_text(json.dumps(CONTRACT))
+            (tmp / 'maven.config').write_text('-B\n-ntp\n')  # only options that cannot change the model
             err = io.StringIO()
             with redirect_stderr(err), redirect_stdout(io.StringIO()):
                 code = cli.main(['issues', '--findings', str(tmp / 'findings.json'), '--policy', str(tmp / 'policy.json'),
                                  '--offline', '--project-manifest', str(tmp / 'project.json'),
                                  '--manifest-file', f'pom.xml={FIXTURES / "otel-pom.xml"}',
+                                 '--manifest-file', f'.mvn/maven.config={tmp / "project.json"}'.replace(
+                                     'project.json', 'maven.config'),
                                  '--maven-repository-dir', str(MAVEN),
                                  '--output', str(tmp / 'plan.json'), '--summary', str(tmp / 'summary.json')])
             self.assertEqual(code, 0, err.getvalue())
@@ -1108,15 +1111,17 @@ class ReviewThreadTests(unittest.TestCase):
             def open(self, request, timeout=None):
                 return Response()
         with self.assertRaises(fetch.FetchError):
-            fetch.GitHub('', opener=Opener()).get_raw('/repos/o/r/contents/pom.xml')
+            fetch.GitHub(None, opener=Opener()).get_raw('/repos/o/r/contents/pom.xml')
 
     def test_an_oversized_manifest_file_is_read_bounded_and_falls_back(self):
         import types
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'pom.xml'
             path.write_bytes(pom() + b'<!--' + b'x' * (4 * platform.MAX_MANIFEST_BYTES) + b'-->')
-            args = types.SimpleNamespace(manifest_file=[f'pom.xml={path}'], maven_repository=None,
-                                         maven_repository_dir=str(MAVEN))
+            config = Path(directory) / 'maven.config'
+            config.write_bytes(b'')
+            args = types.SimpleNamespace(manifest_file=[f'pom.xml={path}', f'.mvn/maven.config={config}'],
+                                         maven_repository=None, maven_repository_dir=str(MAVEN))
             with redirect_stderr(io.StringIO()):
                 result = cli.platform_context(args, issues.load_policy(POLICY), document(), None)
         self.assertEqual(result['manifests'], {})
@@ -1548,6 +1553,149 @@ class CanonicalPomTests(unittest.TestCase):
         for path in [p for p in recorded_files() if p.endswith('.pom')]:
             platform.managed_versions(recorded_files()[path], path)
         platform.analyze_pom(pom())
+
+
+# ------------------------------------------------------------- review threads after the round-9 audit
+
+class MavenConfigTests(unittest.TestCase):
+    """.mvn/maven.config can override the BOM version property (-D) or bring settings profiles (-s):
+    unless it holds only options that cannot change the model, no platform upgrade is planned."""
+
+    def context(self, files, offline=True, client=None):
+        import types
+        with tempfile.TemporaryDirectory() as directory:
+            mapping = []
+            for path, raw in files.items():
+                local = Path(directory) / path.replace('/', '_')
+                local.write_bytes(raw)
+                mapping.append(f'{path}={local}')
+            args = types.SimpleNamespace(manifest_file=mapping, maven_repository=None, maven_repository_dir=str(MAVEN),
+                                         offline=offline)
+            with redirect_stderr(io.StringIO()):
+                return cli.platform_context(args, issues.load_policy(POLICY), document(), client)
+
+    def test_a_user_property_refuses_the_repository(self):
+        for config in (b'-Dquarkus.version=3.32.1\n', b'--define=quarkus.version=3.32.1', b'-D quarkus.version=1',
+                       b'-s .mvn/settings.xml', b'-Pcompat', b'# comment', b'\xff'):
+            with self.subTest(config=config):
+                result = self.context({'pom.xml': pom(), '.mvn/maven.config': config})
+                self.assertEqual(result['manifests'], {})
+                self.assertTrue(any('pom.xml: platform upgrade not planned' in w and 'coverage cannot be proven' in w
+                                    for w in result['warnings']), result['warnings'])
+
+    def test_safe_options_and_an_absent_file(self):
+        for config in (b'', b'-B\n-ntp\n-T 4\n', b'--batch-mode -e -T1C'):
+            with self.subTest(config=config):
+                self.assertIn('pom.xml', self.context({'pom.xml': pom(), '.mvn/maven.config': config})['manifests'])
+
+        class Client:
+            def get_raw(self, path, max_bytes):
+                raise fetch.NotFound('GitHub GET failed with HTTP 404')
+        self.assertIn('pom.xml', self.context({'pom.xml': pom()}, offline=False, client=Client())['manifests'])
+
+        class Failing:
+            def get_raw(self, path, max_bytes):
+                raise fetch.FetchError('GitHub GET failed with HTTP 500')
+        result = self.context({'pom.xml': pom()}, offline=False, client=Failing())
+        self.assertEqual(result['manifests'], {})
+        self.assertTrue(any('cannot be checked' in w for w in result['warnings']))
+
+    def test_offline_never_opens_the_credential_file(self):
+        def factory():
+            raise AssertionError('the GitHub client was created')
+        result = self.context({'pom.xml': pom()}, offline=True, client=factory)
+        self.assertEqual(result['manifests'], {})
+        self.assertTrue(any('not readable offline' in w for w in result['warnings']))
+        doc = document()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'findings.json').write_text(json.dumps(doc))
+            (tmp / 'policy.json').write_text(json.dumps(POLICY))
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                code = cli.main(['issues', '--findings', str(tmp / 'findings.json'), '--policy', str(tmp / 'policy.json'),
+                                 '--offline', '--token-file', str(tmp / 'absent-token'),
+                                 '--manifest-file', f'pom.xml={FIXTURES / "otel-pom.xml"}',
+                                 '--maven-repository-dir', str(MAVEN), '--output', str(tmp / 'plan.json')])
+            self.assertEqual(code, 0)
+            self.assertTrue((tmp / 'plan.json').exists())
+
+
+class TransportAndPolicyTests(unittest.TestCase):
+    def test_a_body_shorter_than_its_content_length_is_truncated(self):
+        class Response:
+            status = 200
+
+            def __init__(self, length):
+                self.headers = {'Content-Length': length}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, limit):
+                return b'<project/>'
+
+        class Opener:
+            def __init__(self, length):
+                self.length = length
+
+            def open(self, request, timeout=None):
+                return Response(self.length)
+        self.assertEqual(fetch.GitHub(None, opener=Opener('10')).get_raw('/repos/o/r/contents/pom.xml'), b'<project/>')
+        with self.assertRaises(fetch.FetchError):
+            fetch.GitHub(None, opener=Opener('20')).get_raw('/repos/o/r/contents/pom.xml')
+        self.assertEqual(fetch.download_report('https://repo.example/x.pom', what='The POM', max_bytes=100,
+                                               opener=Opener('10')), b'<project/>')
+        with self.assertRaises(fetch.FetchError):
+            fetch.download_report('https://repo.example/x.pom', what='The POM', max_bytes=100, opener=Opener('20'))
+
+    def test_get_raw_reads_only_its_bound(self):
+        reads = []
+
+        class Response:
+            status, headers = 200, {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, limit):
+                reads.append(limit)
+                return b'x' * limit
+
+        class Opener:
+            def open(self, request, timeout=None):
+                return Response()
+        with self.assertRaises(fetch.FetchError):
+            fetch.GitHub(None, opener=Opener()).get_raw('/repos/o/r/contents/pom.xml', 1024)
+        self.assertEqual(reads, [1025])
+
+    def test_a_null_policy_section_is_refused(self):
+        for key in ('platformUpgrade', 'dependencyTrigger'):
+            with self.subTest(key=key), self.assertRaises(issues.PolicyError):
+                issues.load_policy(dict(POLICY, **{key: None}))
+        self.assertFalse(issues.load_policy({k: v for k, v in POLICY.items() if k != 'platformUpgrade'})
+                         ['platformUpgrade']['enabled'])
+
+    def test_a_growing_mirror_file_is_read_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'g' / 'a' / 'maven-metadata.xml'
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b'x' * (platform.MAX_METADATA_BYTES + 10))
+            with self.assertRaises(platform.PlatformError):
+                platform.MavenRepository(directory=directory).versions('g', 'a')
+
+    def test_configuration_state_is_inherited_not_searched(self):
+        deep = '<x>' * 3000 + '</x>' * 3000
+        text = pom().decode().replace('<compilerArgs>', '<compilerArgs combine.children="append">' + deep, 1)
+        platform.analyze_pom(text.encode())  # attributes inside configuration stay allowed
+        with self.assertRaises(platform.PlatformError):
+            platform.analyze_pom(pom().decode().replace('<packaging>jar</packaging>',
+                                                        '<packaging a="b">jar</packaging>', 1).encode())
 
 
 if __name__ == '__main__':

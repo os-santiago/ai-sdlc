@@ -175,7 +175,8 @@ def check_canonical_pom(raw, text, what):
     def start(name, attributes):
         if ':' in name:
             refuse('a prefixed element')
-        configuration = 'configuration' in stack or name == 'configuration'
+        # The configuration state is inherited per level, so no ancestor walk per element.
+        configuration = (stack[-1] if stack else False) or name == 'configuration'
         for key, value in attributes.items():
             if not stack and name == 'project' and (
                     (key == 'xmlns' and value == POM_NAMESPACE) or (key == 'xmlns:xsi' and value == XSI_NAMESPACE)
@@ -186,7 +187,7 @@ def check_canonical_pom(raw, text, what):
             if configuration and ':' not in key and not key.startswith('xmlns'):
                 continue
             refuse('an attribute outside the model')
-        stack.append(name)
+        stack.append(configuration)
 
     def forbid(reason):
         return lambda *args: refuse(reason)
@@ -686,9 +687,11 @@ class MavenRepository:
             if not target.startswith(base + os.sep):
                 raise PlatformError(f'{what} is outside the Maven repository directory')
             try:
-                if os.path.getsize(target) > limit:
+                with open(target, 'rb') as handle:  # bounded even if the file grows after any size check
+                    raw = handle.read(limit + 1)
+                if len(raw) > limit:
                     raise PlatformError(f'{what} exceeds the size bound')
-                return Path(target).read_bytes()[:limit + 1]
+                return raw
             except OSError:
                 raise PlatformError(f'{what} is not readable from the Maven repository directory') from None
         download = self._download
@@ -712,6 +715,43 @@ class MavenRepository:
         what = f'The POM of {group}:{artifact}:{version}'
         raw = self._read(group.split('.') + [artifact, version, f'{artifact}-{version}.pom'], MAX_POM_BYTES, what)
         return managed_versions(raw, what)
+
+
+# ---------------------------------------------------------------- Maven command-line configuration
+
+MAX_MAVEN_CONFIG_BYTES = 64 * 1024
+# .mvn/maven.config holds command-line options Maven applies to every build. User properties (-D,
+# --define) override pom properties such as the BOM version property, -s/-gs bring settings profiles
+# whose properties are injected into the model, and -P/-f/-pl change what is built. Only options
+# that cannot change the model are accepted; anything else (or anything unparsable) refuses.
+SAFE_MAVEN_OPTIONS = frozenset((
+    '-B', '--batch-mode', '-e', '--errors', '-X', '--debug', '-q', '--quiet', '-ntp', '--no-transfer-progress',
+    '-U', '--update-snapshots', '-o', '--offline', '-V', '--show-version', '-C', '--strict-checksums', '-c',
+    '--lax-checksums', '-fae', '--fail-at-end', '-ff', '--fail-fast', '-fn', '--fail-never', '-nsu',
+    '--no-snapshot-updates', '--color=never', '--color=always', '--color=auto'))
+THREADS = re.compile(r'(?:-T|--threads=)?[1-9][0-9]{0,3}(?:\.[0-9]{1,3})?C?')
+
+
+def maven_config_reason(raw):
+    """None when a .mvn/maven.config holds only options that cannot change the model, else the
+    reason it refuses the platform upgrade."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_MAVEN_CONFIG_BYTES:
+        return '.mvn/maven.config exceeds the size bound'
+    try:
+        text = bytes(raw).decode('utf-8', errors='strict')
+    except UnicodeDecodeError:
+        return '.mvn/maven.config is not valid UTF-8'
+    tokens = text.split()  # Maven 3.9 reads one option per line; older versions split on whitespace
+    for index, token in enumerate(tokens):
+        if token in SAFE_MAVEN_OPTIONS:
+            continue
+        if THREADS.fullmatch(token) and (token[0] == '-' or (index and tokens[index - 1] in ('-T', '--threads'))):
+            continue
+        if token in ('-T', '--threads') and index + 1 < len(tokens) and THREADS.fullmatch(tokens[index + 1]):
+            continue
+        return ('.mvn/maven.config sets an option that can change the build model (user properties such as -D or '
+                '--define override pom properties)')
+    return None
 
 
 # ---------------------------------------------------------------- findings

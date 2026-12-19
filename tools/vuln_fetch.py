@@ -52,6 +52,17 @@ class FetchError(RuntimeError):
     """A provider read failed or exceeded a bound. Messages never carry response bodies."""
 
 
+class NotFound(FetchError):
+    """The API answered HTTP 404: the path does not exist at that revision."""
+
+
+def _complete(raw, length, limit, what):
+    """A body shorter than a declared Content-Length is a truncated transfer, even when the bounded
+    read raised nothing (a body above the bound is refused by the caller's size check)."""
+    if length.isdigit() and len(raw) < min(int(length), limit + 1):
+        raise FetchError(f'{what} was truncated')
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -98,7 +109,7 @@ class GitHub:
         self._opener = opener or urllib.request.build_opener(_NoRedirect())
         self._agent = user_agent
 
-    def _request(self, method, path, body=None, accept='application/vnd.github+json'):
+    def _request(self, method, path, body=None, accept='application/vnd.github+json', max_bytes=MAX_PAGE_BYTES):
         if not path.startswith('/') or '//' in path or '..' in path:
             raise FetchError('Invalid API path')
         headers = {'Accept': accept, 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': self._agent}
@@ -111,16 +122,19 @@ class GitHub:
         req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
         try:
             with self._opener.open(req, timeout=30) as response:
-                raw = response.read(MAX_PAGE_BYTES + 1)
+                raw = response.read(max_bytes + 1)
                 link = response.headers.get('Link', '') if response.headers else ''
+                length = (response.headers.get('Content-Length') if response.headers else None) or ''
                 status = response.status
         except urllib.error.HTTPError as error:
             error.close()
-            raise FetchError(f'GitHub {method} {path.split("?")[0]} failed with HTTP {error.code}') from None
+            failure = NotFound if error.code == 404 else FetchError
+            raise failure(f'GitHub {method} {path.split("?")[0]} failed with HTTP {error.code}') from None
         except (OSError, ValueError, http.client.HTTPException):  # IncompleteRead on a truncated response
             raise FetchError(f'GitHub {method} {path.split("?")[0]} failed') from None
-        if len(raw) > MAX_PAGE_BYTES:
+        if len(raw) > max_bytes:
             raise FetchError('GitHub response exceeded the size bound')
+        _complete(raw, length, max_bytes, 'The GitHub response')
         return status, raw, link
 
     def get_json(self, path, accept='application/vnd.github+json'):
@@ -153,7 +167,7 @@ class GitHub:
 
     def get_raw(self, path, max_bytes=MAX_PAGE_BYTES):
         """A file's raw content (contents API with the raw media type), bounded."""
-        _, raw, _ = self._request('GET', path, accept='application/vnd.github.raw')
+        _, raw, _ = self._request('GET', path, accept='application/vnd.github.raw', max_bytes=max_bytes)
         if len(raw) > max_bytes:
             raise FetchError('GitHub file exceeded the size bound')
         return raw
@@ -323,6 +337,7 @@ def download_report(url, token=None, opener=None, what='Report', max_bytes=None,
         raise FetchError(f'{what} from {host} could not be read') from None
     if len(raw) > max_bytes:
         raise FetchError(f'{what} from {host} exceeds the size bound')
+    _complete(raw, length, max_bytes, f'{what} from {host}')
     return raw
 
 
