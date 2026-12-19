@@ -97,8 +97,9 @@ func TestCIFailureRepairWaitsForAnOpenRoundThenStops(t *testing.T) {
 	h, checks, outcomes := ciFailureHarness(t, cfg)
 	ctx := context.Background()
 	lineage, _ := json.Marshal(map[string]any{"publicationID": h.f.PublicationID, "round": 1})
+	reviewItems, _ := externalreview.EncodeItems([]externalreview.Item{{Thread: "PRRT_a", Text: "finding"}})
 	round := store.ExternalReviewRound{ID: "external-repair-" + strings.Repeat("a", 64), PublicationID: h.f.PublicationID, Round: 1, Lineage: lineage,
-		LineageSHA256: authority.Digest(lineage), Items: []byte(`[{"thread":"PRRT_a"}]`), FeedbackSHA256: strings.Repeat("c", 64), DeadlineAt: time.Now().Add(time.Hour)}
+		LineageSHA256: authority.Digest(lineage), Items: reviewItems, FeedbackSHA256: strings.Repeat("c", 64), DeadlineAt: time.Now().Add(time.Hour)}
 	if e := h.f.DB.PlanExternalReviewRound(ctx, round); e != nil {
 		t.Fatal(e)
 	}
@@ -116,6 +117,105 @@ func TestCIFailureRepairWaitsForAnOpenRoundThenStops(t *testing.T) {
 	}
 	if checks.reads != 0 || (*outcomes)[1].State != "budget-exhausted" {
 		t.Fatal("ended round decision", checks.reads, *outcomes)
+	}
+}
+
+// ciFailureDerivingHarness wires the stage-2 planner (journal and signing
+// identity) into the hook, as the release manager does when the installation
+// enables the signed derivation (AI_SDLC_EXTERNAL_REVIEW).
+func ciFailureDerivingHarness(t *testing.T, cfg cifailure.Config) (*retryHarness, *ciFailedChecks, *[]cifailureflow.Outcome) {
+	h := newRetryHarness(t)
+	h.gateObserving(false, true, []string{mergegate.ReasonChecksNotPassed, mergegate.ReasonNativeMergeNotReady}, nil)
+	checks := &ciFailedChecks{}
+	outcomes := &[]cifailureflow.Outcome{}
+	planner := cifailureflow.Planner{Rounds: h.f.DB, DB: h.f.DB, Policy: func() (cifailure.Config, error) { return cfg, nil }, Checks: checks,
+		Identity: func() (authority.Policy, authority.Identity, error) { return h.f.Policy, h.f.Identity, nil }}
+	h.r.RequiredCheckFailed = func(ctx context.Context, w mergeflow.Wait) {
+		if w.State != mergeflow.StateRequiredCheckFailed || w.PublicationID != h.f.PublicationID || w.CandidateID == "" || w.Expected.HeadSHA == "" {
+			t.Error("hook subject", w)
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("unbounded hook")
+		}
+		out, e := planner.Step(ctx, cifailureflow.Subject{PublicationID: w.PublicationID, CandidateID: w.CandidateID, Expected: w.Expected})
+		if e != nil {
+			t.Error("planner", e)
+		}
+		*outcomes = append(*outcomes, out)
+	}
+	return h, checks, outcomes
+}
+
+// With the journal and signing identity installed, the one failed check
+// records and hands off the publication's CI round: the round's items are
+// check-kind, the derivation command is queued, and the journal waits out
+// the round instead of recording the stop. The next poll reports the open
+// round and hands nothing off again.
+func TestCIFailureRepairDerivesTheRound(t *testing.T) {
+	cfg := cifailure.Default()
+	cfg.Enabled = true
+	h, checks, outcomes := ciFailureDerivingHarness(t, cfg)
+	ctx := context.Background()
+	if state, e := h.r.PollOnce(ctx); e != nil || state != "merge-waiting-for-checks" || h.writes != 0 {
+		t.Fatal("the open round waits the refusal", state, e, h.writes)
+	}
+	if checks.reads != 1 || len(*outcomes) != 1 || (*outcomes)[0] != (cifailureflow.Outcome{State: "derived", Checks: 1, Annotations: 1}) {
+		t.Fatal("decision", checks.reads, *outcomes)
+	}
+	var state, handoff string
+	var items []byte
+	if e := h.f.Admin.Pool.QueryRow(`SELECT state,COALESCE(handoff_id,''),items FROM external_review_rounds WHERE publication_id=$1`, h.f.PublicationID).Scan(&state, &handoff, &items); e != nil {
+		t.Fatal("round not recorded", e)
+	}
+	decoded, e := externalreview.DecodeItems(items)
+	if e != nil || state != "planned" || handoff == "" || externalreview.ItemsKind(decoded) != "check" {
+		t.Fatal("round record", state, handoff, e)
+	}
+	// The outbox count is scoped to this publication's handoff: the shared
+	// test database keeps other tests' commands.
+	handedOff := `SELECT count(*) FROM authorized_outbox o JOIN external_review_rounds r ON r.handoff_id=o.event_id WHERE r.publication_id='` + h.f.PublicationID + `'`
+	if h.count(t, handedOff) != 1 {
+		t.Fatal("round not handed off")
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests WHERE publication_id='`+h.f.PublicationID+`'`) != 0 {
+		t.Fatal("the journal did not wait out the round")
+	}
+	if state, e := h.r.PollOnce(ctx); e != nil || state != "merge-waiting-for-checks" {
+		t.Fatal("second poll", state, e)
+	}
+	if len(*outcomes) != 2 || (*outcomes)[1].State != "round-open" || checks.reads != 1 {
+		t.Fatal("open round decision", checks.reads, *outcomes)
+	}
+	if h.count(t, handedOff) != 1 {
+		t.Fatal("round handed off twice")
+	}
+}
+
+// Once the publication's required-check-failed stop is recorded, the journal
+// refuses a CI-failure round outright: the publication is over. The same row
+// through the review-kind insert stays journal-legal — its write fence, not
+// the insert, guards it (PlanExternalReviewRound).
+func TestCIFailureRepairJournalRefusesALateRound(t *testing.T) {
+	h, _, _ := ciFailureHarness(t, cifailure.Default())
+	ctx := context.Background()
+	if state, e := h.r.PollOnce(ctx); e != nil || state != mergeflow.StateRequiredCheckFailed {
+		t.Fatal(state, e)
+	}
+	if h.count(t, `SELECT count(*) FROM merge_requests WHERE reason='`+store.MergeRequiredCheckFailed+`'`) != 1 {
+		t.Fatal("stop not recorded")
+	}
+	items, _ := externalreview.EncodeItems([]externalreview.Item{{Thread: "CHECK_" + strings.Repeat("a", 24), Text: `Required check "build" concluded "failure".`}})
+	lineage, _ := json.Marshal(map[string]any{"publicationID": h.f.PublicationID, "round": 1})
+	round := store.ExternalReviewRound{ID: "external-repair-" + strings.Repeat("b", 64), PublicationID: h.f.PublicationID, Round: 1, Lineage: lineage,
+		LineageSHA256: authority.Digest(lineage), Items: items, FeedbackSHA256: authority.Digest(items), DeadlineAt: time.Now().Add(time.Hour)}
+	if e := h.f.DB.PlanCIFailureRound(ctx, round); e == nil {
+		t.Fatal("late CI round recorded")
+	}
+	if h.count(t, `SELECT count(*) FROM external_review_rounds`) != 0 {
+		t.Fatal("late round row written")
+	}
+	if e := h.f.DB.PlanExternalReviewRound(ctx, round); e != nil {
+		t.Fatal("review round refused", e)
 	}
 }
 

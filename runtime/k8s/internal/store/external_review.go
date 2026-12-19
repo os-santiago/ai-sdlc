@@ -71,6 +71,39 @@ func (db *DB) PlanExternalReviewRound(ctx context.Context, r ExternalReviewRound
 	return nil
 }
 
+// PlanCIFailureRound records a planned CI-failure repair round
+// (cifailureflow). Beyond PlanExternalReviewRound's bounds it refuses a late
+// round at the journal: when the publication has any merge request that is
+// queued, claimed or merged, or failed with an outcome other than provably
+// not sent — a recorded required-check-failed stop (MergeJournal.RefuseMerge)
+// included — the publication is over and no CI round may start. The
+// RefuseMerge the CI-failure step precedes cannot have recorded yet: the
+// round is planned in the same poll, and refusing a later recording is what
+// keeps the at-most-one-CI-round budget a journal invariant, not only a
+// planner decision.
+func (db *DB) PlanCIFailureRound(ctx context.Context, r ExternalReviewRound) error {
+	if !r.valid() {
+		return ErrExternalReview
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return ErrExternalReview
+	}
+	result, e := db.Pool.ExecContext(ctx, `INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,deadline_at)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE $8::timestamptz > clock_timestamp()
+  AND NOT EXISTS(SELECT 1 FROM merge_requests m WHERE m.publication_id=$2
+   AND (m.state IN ('queued','claimed','merged') OR m.reason NOT IN (`+mergeOpenReasons+`)))`,
+		r.ID, r.PublicationID, r.Round, r.Lineage, r.LineageSHA256, r.Items, r.FeedbackSHA256, r.DeadlineAt)
+	if e != nil {
+		return ErrExternalReview
+	}
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return ErrExternalReview
+	}
+	return nil
+}
+
 // ExternalReviewRounds returns a publication's rounds in round order.
 func (db *DB) ExternalReviewRounds(ctx context.Context, publicationID string) ([]ExternalReviewRoundRecord, error) {
 	if !publicationIDPattern.MatchString(publicationID) {
