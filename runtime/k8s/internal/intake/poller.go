@@ -426,7 +426,7 @@ type recordOutcome struct {
 	// manager superseded its stranded pull request, so it is recorded again
 	// as a new generation (issue #1508).
 	redelivered bool
-	readiness       readinessOutcome
+	readiness   readinessOutcome
 }
 
 // contentKey identifies what the intake recorded for an issue: the content
