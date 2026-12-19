@@ -270,6 +270,10 @@ PRODUCTION_SOURCE_FIELDS = ('repository', 'catalog', 'modules')
 PRODUCTION_MODULE_REQUIRED = ('name', 'port', 'smoke')
 PRODUCTION_MODULE_OPTIONAL = ('path', 'page', 'nodePort')
 _PRODUCTION_REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}')
+# production.modules[].name: an RFC 1035 label, as it names a Service.
+_PRODUCTION_MODULE_NAME = re.compile(r'[a-z]([-a-z0-9]{0,61}[a-z0-9])?')
+# The production role's system label: the repository name, lowercased.
+_LABEL_VALUE = re.compile(r'[a-z0-9]([-a-z0-9_.]{0,61}[a-z0-9])?')
 _PRODUCTION_CATALOG = re.compile(r'runtime/k8s/deploy/tekton-ci/projects/[a-z0-9][a-z0-9._-]{0,99}\.json')
 _MODULE_PATH = re.compile(r'[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*')
 _REQUEST_PATH = re.compile(r'/[A-Za-z0-9/_.-]*')
@@ -750,6 +754,9 @@ def validate_production_source(production):
     repository = _string(production['repository'], 'production.repository', _PRODUCTION_REPOSITORY, 201)
     if any(part in ('.', '..') for part in repository.split('/')):
         raise ValueError('production.repository is invalid: ' + repository)
+    if not _LABEL_VALUE.fullmatch(repository.split('/')[-1].lower()):
+        raise ValueError('production.repository names the system label: its name, lowercased, must be a Kubernetes'
+                         ' label value (up to 63 characters, beginning and ending with a letter or digit)')
     catalog = _string(production['catalog'], 'production.catalog', _PRODUCTION_CATALOG, 200)
     import tekton_ci_run
     try:
@@ -765,7 +772,7 @@ def validate_production_source(production):
     for index, module in enumerate(modules):
         where = 'production.modules[%d]' % index
         _fields(module, where, PRODUCTION_MODULE_REQUIRED, PRODUCTION_MODULE_OPTIONAL)
-        name = _string(module['name'], where + '.name', _MODULE, 63)
+        name = _string(module['name'], where + '.name', _PRODUCTION_MODULE_NAME, 63)
         path = module.get('path', name)
         _string(path, where + '.path', None, 200)
         if path != '.' and (not _MODULE_PATH.fullmatch(path) or any(part in ('.', '..') for part in path.split('/'))):

@@ -1083,6 +1083,26 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(production_rollouts, ['deployment/otel-example-quarkus'])
         self.assertEqual(sorted(set(self.served_paths)), ['/api/users', '/q/health/ready'], 'no page check')
 
+    def test_production_keeps_yaml_ambiguous_names_and_labels_strings(self):
+        """A module named "true" and the system label "123" stay strings in
+        every rendered object: the template quotes each interpolation."""
+        values = self.production(
+            ai_sdlc_production_repository='os-santiago/otel-example-quarkus', ai_sdlc_production_system='123',
+            ai_sdlc_production_project='runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json')
+        port = values['ai_sdlc_production_modules'][0]['node_port']
+        values['ai_sdlc_production_modules'] = [
+            {'name': 'true', 'path': '.', 'port': 8080, 'node_port': port, 'smoke': '/api/users', 'page': ''}]
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        objects = self.applied_objects()
+        self.assertEqual(sorted((k[0], k[2]) for k in objects if k[1] == 'ai-sdlc-production'),
+                         [('Deployment', 'true'), ('NetworkPolicy', 'default-deny'), ('NetworkPolicy', 'true'),
+                          ('Service', 'true')])
+        deployment = objects[('Deployment', 'ai-sdlc-production', 'true')]
+        for labels in (deployment['metadata']['labels'], deployment['spec']['template']['metadata']['labels'],
+                       objects[('Service', 'ai-sdlc-production', 'true')]['metadata']['labels']):
+            self.assertEqual((labels['system'], labels['app.kubernetes.io/name']), ('123', 'true'))
+        self.assertEqual(deployment['spec']['template']['spec']['containers'][0]['name'], 'true')
+
     def test_production_refuses_partial_databases_and_unsafe_module_paths(self):
         module = {'name': 'otel-example-quarkus', 'port': 8080, 'node_port': 30080, 'smoke': '/api/users'}
         for bad in (dict(path='..'), dict(path='../x'), dict(path='a/../b'), dict(path='./a'), dict(path='/srv'),
@@ -1094,6 +1114,18 @@ class PlaybookGuards(unittest.TestCase):
             values['ai_sdlc_production_modules'] = [dict(module, **bad)]
             self.assertNotEqual(self.run_production(values), 0, bad)
             self.assertIn('Invalid production module otel-example-quarkus', self.output, bad)
+            self.assert_no_production_write()
+        # The name is an RFC 1035 label (it names the Service), and the
+        # system label a Kubernetes label value.
+        for name in ('otel_example', 'otel.example', '1otel'):
+            values = self.production()
+            values['ai_sdlc_production_modules'] = [dict(module, name=name)]
+            self.assertNotEqual(self.run_production(values), 0, name)
+            self.assertIn('Invalid production module ' + name, self.output, name)
+            self.assert_no_production_write()
+        for system in ('_app', 'app.', 'a' * 64):
+            self.assertNotEqual(self.run_production(self.production(ai_sdlc_production_system=system)), 0, system)
+            self.assertIn('Invalid production inputs', self.output, system)
             self.assert_no_production_write()
 
     def run_production(self, values, check=False, verbose=False):

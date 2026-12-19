@@ -3402,6 +3402,11 @@ class ProductionBootstrapTests(Base):
             'no port': (change(module_port=None), 'requires: port'),
             'twice': (change(modules=[dict(module), dict(module)]), 'repeats'),
             'empty': (change(modules=[]), '1 to 8 modules'),
+            'underscore name': (change(module_name='otel_example'), 'name is invalid'),
+            'dotted name': (change(module_name='otel.example'), 'name is invalid'),
+            'digit-first name': (change(module_name='1otel'), 'name is invalid'),
+            'no system label': (change(repository='os-santiago/_otel'), 'system label'),
+            'long system label': (change(repository='os-santiago/' + 'o' * 64), 'system label'),
         }
         for name, (production, message) in cases.items():
             with self.subTest(name), self.assertRaisesRegex(ValueError, message):
@@ -3412,7 +3417,8 @@ class ProductionBootstrapTests(Base):
                           modules=[{'name': 'rest-narration', 'port': 8095, 'smoke': '/api/narration/hello'}])
         with self.assertRaisesRegex(ValueError, 'not a supported module'):
             up.validate(dict(base, production=unverified))
-        for name in ('modules alone', 'no modules', 'catalog outside the projects', 'database', 'bad smoke', 'bad page', 'empty'):
+        for name in ('modules alone', 'no modules', 'catalog outside the projects', 'database', 'bad smoke', 'bad page', 'empty',
+                     'underscore name', 'dotted name', 'digit-first name'):
             with self.subTest('schema ' + name), self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(dict(base, production=cases[name][0]), schema)
 
