@@ -62,6 +62,15 @@ func TestFormatEntrypointReportsFailuresAndRemovedFiles(t *testing.T) {
 	if r := runFormat(t, "rm go.mod"); len(r.Removed) != 1 || r.Removed[0] != "go.mod" || r.Idempotent {
 		t.Fatalf("removed file %+v", r)
 	}
+	// A formatter that moves the workspace away and puts a symbolic link
+	// (or another directory) in its place is never read: every tracked
+	// file counts as removed, which the controller refuses.
+	if r := runFormat(t, "sed -i 's/module x/module y/' go.mod && cd .. && mv repository other && ln -s other repository"); len(r.Removed) != 1 || len(r.Changes) != 0 || r.Idempotent {
+		t.Fatalf("replaced workspace by a symlink %+v", r)
+	}
+	if r := runFormat(t, "sed -i 's/module x/module y/' go.mod && cd .. && mv repository other && cp -r other repository"); len(r.Removed) != 1 || len(r.Changes) != 0 {
+		t.Fatalf("replaced workspace by a copy %+v", r)
+	}
 	// A symbolic link replacing a tracked file is never followed.
 	if r := runFormat(t, "rm go.mod && ln -s /etc/hostname go.mod"); len(r.Removed) != 1 || len(r.Changes) != 0 {
 		t.Fatalf("symlink %+v", r)

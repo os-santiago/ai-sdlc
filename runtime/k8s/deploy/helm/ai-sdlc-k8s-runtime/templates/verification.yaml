@@ -102,9 +102,12 @@ rules:
   - apiGroups: [""]
     resources: [pods/exec]
     verbs: [get, create]
+  {{- if include "ai-sdlc-k8s-runtime.dependencyCache" . }}
+  # verification.dependencies: read the sealed cache claim the pod mounts.
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [get]
+  {{- end }}
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [list]

@@ -355,6 +355,13 @@ func formatCandidate(ctx context.Context, args []string, out io.Writer, parent, 
 // changed tracked files, once more on a fresh copy of its output under
 // scratch, and returns the result.
 func formatRuns(ctx context.Context, v project.Verification, tree workspacebundle.Bundle, workspace, scratch string) (candidateformat.Result, error) {
+	// The workspace directory's identity is fixed before any repository
+	// code runs; a formatter that replaces it is never read
+	// (candidateformat.Collect).
+	root, err := candidateformat.RootOf(workspace)
+	if err != nil {
+		return candidateformat.Result{}, runnerFailure(repositorytests.RunnerFailureTreeMismatch, "imported tree does not match")
+	}
 	runner := repositorytests.Runner{Verification: v, Workspace: workspace, Scratch: scratch, ReapAll: os.Getpid() == 1}
 	code, timedOut, err := runner.Format(ctx)
 	if err != nil {
@@ -364,7 +371,7 @@ func formatRuns(ctx context.Context, v project.Verification, tree workspacebundl
 	if code != 0 || timedOut {
 		return result, nil
 	}
-	result.Changes, result.Removed, result.Truncated = candidateformat.Collect(workspace, tree)
+	result.Changes, result.Removed, result.Truncated = candidateformat.Collect(workspace, root, tree)
 	if len(result.Changes) == 0 || len(result.Removed) > 0 || result.Truncated {
 		// Nothing to apply, or nothing the controller would keep: a first
 		// run that changed nothing already showed the output is stable.
@@ -377,11 +384,15 @@ func formatRuns(ctx context.Context, v project.Verification, tree workspacebundl
 		return candidateformat.Result{}, runnerFailure(repositorytests.RunnerFailureFormatCopy, "format copy failed")
 	}
 	second := repositorytests.Runner{Verification: v, Workspace: filepath.Join(again, "repository"), Scratch: scratch, ReapAll: os.Getpid() == 1}
+	secondRoot, err := candidateformat.RootOf(second.Workspace)
+	if err != nil {
+		return candidateformat.Result{}, runnerFailure(repositorytests.RunnerFailureFormatCopy, "format copy failed")
+	}
 	code, timedOut, err = second.Format(ctx)
 	if err != nil {
 		return candidateformat.Result{}, runnerFailureWrap(repositorytests.RunnerFailureFormatError, err)
 	}
-	changes, removed, truncated := candidateformat.Collect(second.Workspace, formatted)
+	changes, removed, truncated := candidateformat.Collect(second.Workspace, secondRoot, formatted)
 	result.Idempotent = code == 0 && !timedOut && len(changes) == 0 && len(removed) == 0 && !truncated
 	return result, nil
 }

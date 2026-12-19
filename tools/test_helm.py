@@ -1407,6 +1407,15 @@ class ProjectManifestChartTests(unittest.TestCase):
         for rule in role['rules']:
             self.assertFalse({'list', 'watch', 'update', 'patch'} & set(rule['verbs']) and rule['resources'] != ['networkpolicies'], rule)
             self.assertNotIn('secrets', rule['resources'])
+        self.assertIn(['persistentvolumeclaims'], [r['resources'] for r in role['rules']], 'dependencies: the cache claim is readable')
+        # Without verification.dependencies the Role cannot read claims.
+        nodeps = json.loads(values['project']['manifestJSON'])
+        del nodeps['verification']['dependencies']
+        plain = dict(values, project={'manifestJSON': json.dumps(nodeps, separators=(',', ':'))})
+        rendered = self.render_values(plain)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        plain_role = next(d for d in yaml.safe_load_all(rendered.stdout) if d and d['kind'] == 'Role' and d['metadata']['name'] == 'execution-format')
+        self.assertNotIn(['persistentvolumeclaims'], [r['resources'] for r in plain_role['rules']])
         binding = docs[('RoleBinding', 'ai-sdlc-verifiers', 'execution-format')]
         self.assertEqual(binding['subjects'][0]['name'], 'ai-sdlc-execution-controller')
         worker = next(d for k, d in docs.items() if k[0] == 'Deployment' and k[2].endswith('-worker'))
