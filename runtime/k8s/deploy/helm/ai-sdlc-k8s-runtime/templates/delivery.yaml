@@ -307,10 +307,15 @@ metadata:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
+  # The installed Tekton serves PipelineRuns as tekton.dev/v1 (the pinned
+  # release and the OpenShift Pipelines preflight require it), and the default
+  # matchPolicy Equivalent still converts and matches a request of another
+  # served version; a wildcard version would keep status.typeChecking empty
+  # (the API server type-checks no wildcard rule, #1429).
   matchConstraints:
     resourceRules:
       - apiGroups: [tekton.dev]
-        apiVersions: ["*"]
+        apiVersions: ["v1"]
         operations: [CREATE]
         resources: [pipelineruns]
   matchConditions:
@@ -386,10 +391,14 @@ metadata:
     {{- include "ai-sdlc-k8s-runtime.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
+  # Deployments are served only as apps/v1, so the default matchPolicy
+  # Equivalent keeps the match identical; a wildcard version would keep
+  # status.typeChecking empty (the API server type-checks no wildcard rule,
+  # #1429).
   matchConstraints:
     resourceRules:
       - apiGroups: [apps]
-        apiVersions: ["*"]
+        apiVersions: ["v1"]
         operations: [UPDATE]
         resources: [deployments]
   matchConditions:

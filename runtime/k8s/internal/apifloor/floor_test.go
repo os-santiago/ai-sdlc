@@ -34,6 +34,41 @@ func TestCheckRefusesTypedSelectorsOfNewerFields(t *testing.T) {
 		"((object.spec.containers)[0]).notAField == 1": "((object.spec.containers)[]).notAField",
 		// A nested comprehension keeps the outer variable.
 		"object.spec.containers.all(c, c.ports.all(p, p.nope && c.nope2))": "c.nope2",
+		// Optional field selection selects the same field (#1429).
+		"has(object.spec.?schedulingGroup)":      "object.spec.schedulingGroup",
+		"object.spec.containers.?notAField == 1": "object.spec.containers.notAField",
+		"object.spec.containers[?0].notAField":   "object.spec.containers[].notAField",
+		// A list has no fields (#1429).
+		"object.spec.containers.notAField": "object.spec.containers.notAField",
+		// A conditional whose arms share a type keeps it; one whose arms'
+		// types differ cannot be proven and is refused (#1429).
+		"(object.spec.hostNetwork ? object : oldObject).spec.schedulingGroup":   "(object ?: oldObject).spec.schedulingGroup",
+		"(has(object.spec.hostIPC) ? object.spec : oldObject.spec).workloadRef": "(object.spec ?: oldObject.spec).workloadRef",
+		"(object.spec.hostNetwork ? object : object.spec).x":                    "(object ?: object.spec)",
+		// cel.bind's variable takes init's type (#1429).
+		"cel.bind(s, object.spec, s.schedulingGroup)":                "s.schedulingGroup",
+		"cel.bind(s, object.spec.containers, s.all(c, c.notAField))": "c.notAField",
+		"cel.bind(s, object.spec, s).schedulingGroup":                "cel.bind:s.schedulingGroup",
+		"cel.bind(s, object.spec.containers, s)[0].notAField":        "cel.bind:s[].notAField",
+		// The two-variable comprehension binds index and element (#1429).
+		"object.spec.containers.all(i, c, c.notAField)":    "c.notAField",
+		"object.spec.containers.all(i, c, i.notAField)":    "i.notAField",
+		"object.spec.containers.exists(i, c, has(c.nope))": "c.nope",
+		// Macros chained after map keep its transform's type when it
+		// resolves to one (#1429).
+		"object.spec.containers.map(c, c).exists(c, c.notAField)": "c.notAField",
+		"object.spec.containers.map(c, c).map(c, c.notAField)":    "c.notAField",
+		"object.spec.containers.map(c, c)[0].notAField":           "object.spec.containers.map()[].notAField",
+		"object.spec.containers.map(c, c.ports).all(p, p.nope)":   "p.nope",
+		// An index into a message cannot be verified (#1429).
+		"object['spec'].notAField":  "object[i]",
+		"object.spec['containers']": "object.spec[i]",
+		// Object construction verifies its fields; Object/OldObject alias
+		// the roots (MutatingAdmissionPolicy apply configurations, #1429).
+		"Object{spec: Object.spec{schedulingGroup: {podGroupName: 'x'}}}":                  "Object.spec{schedulingGroup}",
+		"Object.spec{notAField: 1}":                                                        "Object.spec{notAField}",
+		"Object.spec.containers{notAField: 'x'}":                                           "Object.spec.containers{notAField}",
+		"OldObject{spec: OldObject.spec{volumes: [OldObject.spec.volumes{notAField: 1}]}}": "OldObject.spec.volumes{notAField}",
 	} {
 		got := Check(expression, pod)
 		if !slices.ContainsFunc(got, func(p string) bool { return strings.HasPrefix(p, want+":") }) {
@@ -59,6 +94,23 @@ func TestCheckAdmitsFloorFieldsAndUntypedReads(t *testing.T) {
 		"(object.spec.hostNetwork || false) && (1 + 2) > 0 && (dyn(object.spec)).schedulingGroup == 1",      // function results are untyped here
 		"object.spec.hostnameOverride == oldObject.spec.hostnameOverride && object.spec.os.name == 'linux'", // 1.34 fields
 		"object.spec.terminationGracePeriodSeconds <= 1.5e3 && object.spec.priority == 0u",
+		// Optional selection of a floor field stays typed (#1429).
+		"object.spec.?containers[?0].name == 'x' && object.spec.?hostname == 'n'",
+		// A conditional whose arms share a type stays typed (#1429).
+		"(object.spec.hostNetwork ? object : oldObject).spec.hostIPC && (object.spec.hostIPC ? object.spec : oldObject.spec).hostname == 'h'",
+		// An arm of unverifiable type keeps the conditional unverifiable,
+		// like dyn(...).
+		"(object.spec.hostNetwork ? dyn(object.spec) : oldObject.spec).schedulingGroup == 1",
+		// cel.bind of an unverifiable initializer binds an unverifiable
+		// variable, like dyn(...); a map literal is not construction.
+		"cel.bind(s, dyn(object.spec), s.schedulingGroup == 1) && 'x' in {'a': 1, 'b': 2}",
+		// The two-variable form on a floor field, and a construction whose
+		// fields are all verifiable (#1429).
+		"object.spec.containers.all(i, c, i >= 0 && c.name != '') && object.spec.volumes.exists(i, v, i == 0 || has(v.emptyDir))",
+		"Object{spec: Object.spec{containers: [Object.spec.containers{name: 'x', image: object.spec.hostname}]}}",
+		"JSONPatch{op: 'add', path: '/spec/x', value: object.spec.hostname} && Object{metadata: {'a': 'b'}, spec: {}}",
+		// map of unverifiable elements stays unverifiable.
+		"object.spec.containers.map(c, c.name).exists(n, n == 'x') && object.spec.containers.map(c, dyn(c)).exists(n, n.x)",
 	} {
 		if got := Check(expression, pod); len(got) != 0 {
 			t.Errorf("%s: %v", expression, got)
@@ -66,6 +118,32 @@ func TestCheckAdmitsFloorFieldsAndUntypedReads(t *testing.T) {
 	}
 	if got := Check("object.spec.replicas == 1 && object.spec.template.spec.hostIPC && object.spec.template.metadata.labels.x == 'y'", deployment); len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+// A policy variable the caller knows the type of binds through a dotted
+// roots key (variables.NAME, #1429).
+func TestCheckFollowsBoundVariableTypes(t *testing.T) {
+	roots := map[string]string{"object": "PodSpec", "oldObject": "PodSpec",
+		"variables.old": "PodSpec", "variables.items": "[]Container", "variables.phase": ""}
+	for expression, want := range map[string]string{
+		"variables.old.schedulingGroup":       "variables.old.schedulingGroup",
+		"variables.items.all(c, c.notAField)": "c.notAField",
+		"variables.old['spec']":               "variables.old[i]",
+		"variables.items{notAField: 1}":       "variables.items{notAField}",
+	} {
+		got := Check(expression, roots)
+		if !slices.ContainsFunc(got, func(p string) bool { return strings.HasPrefix(p, want+":") }) {
+			t.Errorf("%s: want a problem for %s, got %v", expression, want, got)
+		}
+	}
+	for _, expression := range []string{
+		"variables.old.hostname == 'x' && variables.items.exists(c, c.name == 'a')",
+		"variables.phase.anything || variables.unknown.nope", // untyped or unbound
+	} {
+		if got := Check(expression, roots); len(got) != 0 {
+			t.Errorf("%s: %v", expression, got)
+		}
 	}
 }
 

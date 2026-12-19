@@ -6,6 +6,10 @@
 # pins its runs field by field. __PIPELINES__ is the CEL list of the enabled
 # pipelines. Evaluated with CEL in
 # internal/podtransport/dependency_cache_cel_test.go.
+# The matchConstraints narrow apiVersions to v1: the installed Tekton must
+# serve PipelineRuns as tekton.dev/v1 (the installer preflight requires it)
+# and the default matchPolicy Equivalent keeps the match identical, while a
+# wildcard version would leave status.typeChecking empty (#1429).
 ai-sdlc-verifier-pipelineruns:
   binding:
     namespaceSelector:
@@ -15,7 +19,7 @@ ai-sdlc-verifier-pipelineruns:
     matchConstraints:
       resourceRules:
         - apiGroups: [tekton.dev]
-          apiVersions: ["*"]
+          apiVersions: ["v1"]
           operations: [CREATE]
           resources: [pipelineruns]
     matchConditions:
