@@ -334,8 +334,8 @@ exists is never replaced or adopted, so a rerun creates only what is missing.
      package already exists under any name, up creates none of the first three
      and only waits for that installation. A sandboxed containers CSV without
      any Subscription counts as preinstalled: up creates none of the three
-     and waits for a CSV in phase `Succeeded`. A preinstalled CSV whose only
-     phase is `Failed` (every CSV of the package there has failed) is refused
+     and waits for a CSV in phase `Succeeded`. A preinstalled CSV in phase
+     `Failed` while no CSV of the package there has succeeded is refused
      read-only, before the Pipelines step or any other change. The wait
      applies the same rule if that happens while up waits.
      Then up creates the KataConfig with
@@ -618,9 +618,11 @@ With Manual:
     again on the next poll, within `timeouts.operatorSeconds`. The API server
     reports a failed test only as a generic 422 ("the server rejected our
     request due to an error in our request"), so after any refused approval
-    up re-reads the plan. If the plan is gone, already approved, or carries
-    another CSV list, up reads again on the next poll. Otherwise up stops
-    with the sanitized error.
+    up re-reads the plan. If the re-read finds the plan approved with the
+    expected CSV list — the patch landed and only its answer was lost — up
+    records the approval as its own. If the plan is gone or carries another
+    CSV list, up reads again on the next poll. Otherwise up stops with the
+    sanitized error.
 - **What up never approves.** Once a CSV is installed, a new InstallPlan is
   an upgrade. up never approves it, and never approves anything for a
   Subscription it did not create. `up` reports a waiting upgrade as

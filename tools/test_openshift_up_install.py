@@ -1498,12 +1498,22 @@ class OperatorApprovalTests(Base):
         def new_csvs(fake_):  # the plan now carries another CSV
             fake_.objects[key]['spec']['clusterServiceVersionNames'] = [up.PIPELINES_PACKAGE + '.v2']
 
-        for race in (regenerate, approve_elsewhere, new_csvs):
+        for race in (regenerate, new_csvs):
             with self.subTest(race=race.__name__):
                 fake.objects[key] = copy.deepcopy(plan)
                 fake.races = [race]
                 self.assertIsNone(up.initial_install_plan(cluster, item, *owner))
                 self.assertEqual(fake.races, [])
+        # The patch landed although kubectl reported a failure (its answer was
+        # lost), or another actor approved the same plan first — the re-read
+        # cannot tell them apart, so the approval is recorded as this run's
+        # rather than looking external (#1397).
+        fake.objects[key] = copy.deepcopy(plan)
+        fake.races = [approve_elsewhere]
+        self.assertEqual(up.initial_install_plan(cluster, item, *owner),
+                         {'name': 'p', 'namespace': 'openshift-operators',
+                          'csv': up.PIPELINES_PACKAGE + '.v1', 'action': 'approved'})
+        self.assertEqual(fake.races, [])
         # Nothing changed, and the same generic 422 (or any other refusal): an error.
         for race, message in (('rejected', 'the server rejected our request'), ('forbidden', 'Forbidden')):
             with self.subTest(race=race):
@@ -1705,6 +1715,30 @@ class OperatorApprovalTests(Base):
         self.assertEqual(report['installPlan']['name'], 'install-00001')
         self.assertTrue(fake.find(up.INSTALL_PLAN, 'install-00001', 'openshift-operators')['spec']['approved'])
 
+    def test_the_pending_plan_hint_names_this_runs_switch(self):
+        # This run switches Manual→Automatic, so a still-pending
+        # Manual-generated plan was not left by an interrupted earlier run —
+        # the timeout hint says so (#1397). The expected CSV is unresolved
+        # (no startingCSV, no currentCSV yet), so up cannot approve the plan
+        # in the switching run either.
+        fake = FakeCluster()
+        item = owned_subscription(up.PIPELINES_PACKAGE, 'openshift-operators', 'Manual', installed=False)
+        item['status'] = {'state': 'UpgradePending',
+                          'installPlanRef': {'name': 'p', 'namespace': 'openshift-operators'}}
+        fake.add(item)
+        fake.objects[(up.INSTALL_PLAN, 'openshift-operators', 'p')] = {
+            'kind': 'InstallPlan', 'metadata': {'name': 'p', 'namespace': 'openshift-operators'},
+            'spec': {'approved': False, 'clusterServiceVersionNames': [up.PIPELINES_PACKAGE + '.v1']}}
+        fake.add({'kind': 'RuntimeClass', 'metadata': {'name': 'kata'}, 'handler': 'kata'})
+        operators = {'pipelines': {'install': True, 'installPlanApproval': 'Automatic'}, 'sandbox': {'mode': 'existing'}}
+        with self.assertRaises(ValueError) as raised:
+            self.main(['up', '--config', str(self.write(operators=operators,
+                                                        install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        message = str(raised.exception)
+        self.assertIn('this run switched this Subscription from Manual after the plan was generated', message)
+        self.assertNotIn('earlier switch', message)
+        self.assertFalse(fake.find(up.INSTALL_PLAN, 'p', 'openshift-operators')['spec']['approved'])
+
     def test_a_preinstalled_sandbox_csv_must_succeed(self):
         fake = FakeCluster()
         installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
@@ -1776,7 +1810,10 @@ class OperatorApprovalTests(Base):
         self.assertEqual([m for m in fake.mutations if m[0] in ('create', 'patch') and m[1] == up.SUBSCRIPTION],
                          [('patch', up.SUBSCRIPTION, up.PIPELINES_PACKAGE)])
 
-    def test_a_preinstalled_sandbox_csv_is_refused_only_when_every_csv_failed(self):
+    def test_a_preinstalled_sandbox_csv_is_refused_when_failed_and_none_succeeded(self):
+        # A Succeeded CSV of the package clears a sibling's Failed (#1397: the
+        # preflight and the wait refuse a Failed CSV only while none has
+        # succeeded, so the refusal happens before any change).
         fake = FakeCluster()
         installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
         fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v1')]['status']['phase'] = 'Failed'
@@ -1786,6 +1823,23 @@ class OperatorApprovalTests(Base):
         code, out = self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['sandbox']['csv'], 'ClusterServiceVersion ' + up.OSC_PACKAGE + '.v2 phase Succeeded')
+        # Failed + Installing: the wait would refuse the mix, so the read-only
+        # preflight refuses it first — before the Pipelines Subscription.
+        fake = FakeCluster()
+        installed_csv(fake, up.OSC_PACKAGE, up.OSC_NAMESPACE)
+        fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v1')]['status']['phase'] = 'Failed'
+        fake.objects[(up.CSV, up.OSC_NAMESPACE, up.OSC_PACKAGE + '.v2')] = {
+            'kind': 'ClusterServiceVersion', 'metadata': {'name': up.OSC_PACKAGE + '.v2', 'namespace': up.OSC_NAMESPACE},
+            'status': {'phase': 'Installing'}}
+        with self.assertRaisesRegex(ValueError, 'preinstalled ClusterServiceVersion openshift-sandboxed-containers-operator/'
+                                                'sandboxed-containers-operator.v1 failed to install.*Nothing was changed'):
+            self.main(['up', '--config', str(self.write(install={'deliveryRegistry': {'mode': 'zot'}}))], fake)
+        self.assertEqual(fake.mutations, [], 'refused before the Pipelines Subscription or any other change')
+        # The wait applies the same rule when the mix shows up while up waits.
+        with self.assertRaisesRegex(ValueError, 'preinstalled ClusterServiceVersion '
+                                                'openshift-sandboxed-containers-operator/'
+                                                'sandboxed-containers-operator.v1 failed to install'):
+            up.wait_preinstalled_csv(self.cluster(fake), up.OSC_PACKAGE, up.OSC_NAMESPACE, 900)
 
     def blocked_tekton(self, fake, params=PARAMS_1_17, version='v0.68.2'):
         fake.add(tekton_config('False', params=params, message='Components not in ready state: TektonAddon: reconcile '
