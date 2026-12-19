@@ -64,6 +64,7 @@ import functools
 import os
 from pathlib import Path
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 
 DEFAULT_REPOSITORY = 'https://repo1.maven.org/maven2'
@@ -189,10 +190,37 @@ def _path(node, where, *names):
     return node
 
 
+# Maven's XML reader (Xpp3, trimming on) trims with Java String.trim(): only characters up to U+0020.
+# Python's str.strip() also removes U+00A0, U+2007, U+3000 and others, which would read "&#160;jar"
+# as "jar" where Maven keeps a different type, so the one trim is java_trim.
+JAVA_TRIM = ''.join(chr(c) for c in range(0x21))
+
+
+def java_trim(text):
+    return text.strip(JAVA_TRIM)
+
+
 def _text(node):
+    """An element's text as Maven reads it (java_trim), None when absent or structured."""
     if node is None or len(node):
         return None
-    return (node.text or '').strip()
+    return java_trim(node.text or '')
+
+
+def _unsafe(text):
+    """Whether a trimmed value still holds whitespace or a control, format or separator character
+    (U+00A0, U+2007, U+202F, U+FEFF, U+3000, U+0085, an inner space...)."""
+    return any(c.isspace() or unicodedata.category(c)[0] in 'CZ' for c in text)
+
+
+def _strict(node, where):
+    """_text for a coordinate, type, classifier, scope or version: a value that java_trim leaves with
+    whitespace or control characters is refused rather than guessed."""
+    text = _text(node)
+    if text is not None and _unsafe(text):
+        raise PlatformError(f'{where} has a coordinate or version with whitespace or control characters that Maven '
+                            'does not trim')
+    return text
 
 
 def _default(text, default):
@@ -201,7 +229,7 @@ def _default(text, default):
 
 
 def _leaf(node, name, where):
-    return _text(_one(node, name, where))
+    return _strict(_one(node, name, where), where)
 
 
 def _properties(root, where):
@@ -283,7 +311,7 @@ def analyze_pom(raw):
         values, nodes = {}, {}
         for field in DEPENDENCY_FIELDS:
             node = _one(dependency, field, where)
-            value = _text(node)
+            value = _strict(node, where)
             if node is not None and (value is None or '$' in value):
                 if (field == 'version' and id(dependency) in top_imports and value is not None
                         and PROPERTY_REF.fullmatch(value)):
@@ -401,7 +429,7 @@ def _property_readers(root, prop, bom, group, resolve):
         if any(prop in k or prop in v for k, v in node.attrib.items()) or prop in (node.tail or ''):
             return False
         if prop in (node.text or ''):
-            if (node.text or '').strip() != ref or len(node) or name != 'version':
+            if java_trim(node.text or '') != ref or len(node) or name != 'version':
                 return False
             if parent is bom:
                 pass
@@ -524,7 +552,7 @@ def managed_versions(raw, what):
         # Presence, not truthiness: an empty element is a value Maven keeps (an empty classifier makes the
         # key "jar:", not "jar"), so absent and empty are never merged.
         nodes = {f: _one(dependency, f, what) for f in DEPENDENCY_FIELDS}
-        texts = {f: _text(n) for f, n in nodes.items()}
+        texts = {f: _strict(n, what) for f, n in nodes.items()}
         for field in ('groupId', 'artifactId', 'type', 'classifier', 'scope'):
             if nodes[field] is not None and texts[field] is None:
                 raise PlatformError(f'{what} manages a package with structured coordinates')

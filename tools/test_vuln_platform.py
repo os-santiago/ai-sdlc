@@ -531,7 +531,8 @@ class AuditProbeTests(unittest.TestCase):
                                       '</artifactId>')
         self.assertNotEqual(text, pom().decode())
         result = self.plan_files(manifest=text.encode())
-        self.assert_fallback(result, 'platform upgrade skips the BOM import')
+        # Inner whitespace in a coordinate refuses the module (round 7), before the import is examined.
+        self.assert_fallback(result, 'whitespace or control characters')
         for issue in result['issues']:
             self.assertNotIn('example.invalid', issue['body'])
 
@@ -1383,6 +1384,67 @@ class PresenceTests(unittest.TestCase):
         result = run_plan(extension)[0]
         self.assertEqual(platform_issues(result), [])
         self.assertTrue(any('build extension with interpolated, structured or empty' in w for w in result['warnings']))
+
+
+# ------------------------------------------------------------- Java String.trim() semantics (#1498 audit round 7)
+
+UNICODE_SPACES = ['\u00a0', '\u2007', '\u202f', '\ufeff', '\u3000', '\u0085']
+
+
+class JavaTrimTests(unittest.TestCase):
+    """Maven trims element text with Java String.trim() (characters up to U+0020 only); anything else
+    left in a coordinate, type, classifier, scope or version is refused, never trimmed away."""
+
+    def test_java_trim(self):
+        self.assertEqual(platform.java_trim('\t\n\r \x00\x1fjar \x0b\x0c'), 'jar')
+        for char in UNICODE_SPACES:
+            self.assertEqual(platform.java_trim(char + 'jar' + char), char + 'jar' + char)
+
+    def test_the_auditor_probe_an_nbsp_type_in_the_candidate(self):
+        result = PresenceTests().plan(two_import_files('<type>&#160;jar</type>'))
+        self.assertEqual(platform_issues(result), [])
+        self.assertFalse(any(i['armed'] for i in result['issues']))
+        self.assertTrue(any('quarkus-bom:3.40.2.1' in w and 'whitespace or control characters' in w
+                            for w in result['warnings']), result['warnings'])
+
+    def test_unicode_spaces_in_every_field_and_side(self):
+        cases = {'type': ('', '<type>{c}jar</type>'), 'classifier': ('', '<classifier>{c}</classifier>'),
+                 'scope': ('', '<scope>compile{c}</scope>')}
+        for char in UNICODE_SPACES:
+            ref = f'&#{ord(char)};'
+            for field, (_, template) in cases.items():
+                extra = template.format(c=ref)
+                with self.subTest(char=hex(ord(char)), field=field, side='candidate BOM'):
+                    result = PresenceTests().plan(two_import_files(extra))
+                    self.assertEqual(platform_issues(result), [])
+                    self.assertTrue(any('whitespace or control characters' in w for w in result['warnings']))
+                with self.subTest(char=hex(ord(char)), field=field, side='module'):
+                    result = PresenceTests().plan(two_import_files(''), extra)
+                    self.assertEqual(platform_issues(result), [])
+                    self.assertTrue(any('whitespace or control characters' in w for w in result['warnings']))
+            for old, new, what in (
+                    (b'<version>33.7.2-jre</version>', f'<version>33.7.2-jre{ref}</version>'.encode(), 'version'),
+                    (b'<groupId>com.google.guava</groupId>', f'<groupId>{ref}com.google.guava</groupId>'.encode(),
+                     'groupId')):
+                with self.subTest(char=hex(ord(char)), field=what, side='candidate BOM'):
+                    files = two_import_files('')
+                    path = BOM_PATH.format(v='3.40.2.1')
+                    files[path] = files[path].replace(old, new, 1)
+                    result = PresenceTests().plan(files)
+                    self.assertEqual(platform_issues(result), [])
+                    self.assertTrue(any('whitespace or control characters' in w for w in result['warnings']))
+
+    def test_ascii_padding_is_trimmed_like_maven(self):
+        """Padding with characters up to U+0020 (space, tab, newline, carriage return, other controls
+        allowed in XML 1.0 are only these) is trimmed: the default key and the armed plan stay."""
+        for pad in (' ', '\t', '\n', '\r\n', ' \t\n '):
+            with self.subTest(pad=repr(pad)):
+                result = PresenceTests().plan(two_import_files(f'<type>{pad}jar{pad}</type>'), f'<type>{pad}jar{pad}</type>')
+                self.assertEqual([(i['armed'], i['title']) for i in platform_issues(result)],
+                                 [(True, 'chore(deps): upgrade quarkus-bom from 3.32.1 to 3.40.2.1 (fixes 1 advisory)')])
+        # An inner ASCII space is not padding.
+        result = PresenceTests().plan(two_import_files('<type>ja r</type>'))
+        self.assertEqual(platform_issues(result), [])
 
 
 if __name__ == '__main__':
