@@ -249,9 +249,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 			return 1
 		}
 	}
+	// The baseline commit is resolved here, before SCC starts, and passed to
+	// every trusted git call: the generation's Git directory and its refs are
+	// generator-writable once the generation has a shell (issue #894).
+	baseline := ""
 	baselineCtx, stopBaseline := context.WithTimeout(ctx, BaselineBound)
 	if p.Version != ReviewProfileVersion {
-		err = InitializeBaseline(baselineCtx, WorkspaceDirectory, "/opt/ai-sdlc/empty-git-template")
+		baseline, err = InitializeBaseline(baselineCtx, WorkspaceDirectory, "/opt/ai-sdlc/empty-git-template")
 	}
 	stopBaseline()
 	if err != nil {
@@ -278,6 +282,12 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 1
 	}
 	env := launchEnvironment(p, a.Toolchain, stateDirectory)
+	if baseline != "" {
+		// The tools server reads the baseline commit from SCC's
+		// environment; run_shell children never receive it (its allowed
+		// env list, SCCConfiguration).
+		env = append(env, generatortools.BaselineCommitEnv+"="+baseline)
+	}
 	runCtx, stopRun := context.WithTimeout(ctx, time.Duration(p.MaxSeconds)*time.Second)
 	defer stopRun()
 	args := sccArguments(p, prompt, stateDirectory)
@@ -298,13 +308,13 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	// counts its steps and run (priorSteps, priorRuns).
 	priorSteps, priorRuns := 0, 0
 	if end.err == nil && !end.byCallBudget && scopeCheckApplies(a, p) {
-		end, priorSteps, priorRuns = scopeChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end)
+		end, priorSteps, priorRuns = scopeChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, baseline)
 	}
 	// The build check (issue #1097): a clean exit with an unbuilt final edit
 	// continues while the generation's budgets allow, and is labeled
 	// otherwise. Every other exit of the first run is returned as before.
 	if end.err == nil && !end.byCallBudget && p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
-		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, priorSteps, priorRuns)
+		end = buildChecked(ctx, runCtx, a, p, stop, env, prompt, started, tail, end, priorSteps, priorRuns, baseline)
 	}
 	label, err := end.label, end.err
 	// SCC's original termination, for the operator log only (issue #1030):
@@ -330,7 +340,7 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	// #1099): ignored files the baseline lacks are removed before an
 	// exported exit. Generations without tools keep their workspace as is.
 	if p.Version == ProfileVersion && ToolsEnabled(p, a.Tools) {
-		code = alignExport(ctx, WorkspaceDirectory, code)
+		code = alignExport(ctx, WorkspaceDirectory, code, baseline)
 	}
 	return code
 }
@@ -459,15 +469,16 @@ func collectEnds(p Profile, stop ends, stopped, spent func() bool) (byStop, byCa
 // priorSteps and priorRuns are the steps and runs of a scope check
 // continuation before it (scopeChecked), 0 when none ran: the build check's
 // continuations stay within the steps the first run was given.
-func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun, priorSteps, priorRuns int) sccRun {
+func buildChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun, priorSteps, priorRuns int, baseline string) sccRun {
 	run := func(args []string) sccRun { return runGeneration(runCtx, p, stop, env, args, tail) }
-	return buildCheck(ctx, runCtx, WorkspaceDirectory, a, p, prompt, started, end, priorSteps, priorRuns, run)
+	return buildCheck(ctx, runCtx, WorkspaceDirectory, a, p, prompt, started, end, priorSteps, priorRuns, run, baseline)
 }
 
 // buildCheck is buildChecked on the workspace under parent, with each
-// continuation started by run.
-func buildCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, priorSteps, priorRuns int, run func(args []string) sccRun) sccRun {
-	diff := generatortools.GitCandidate("/usr/bin/git", parent+"/git", parent+"/repository", parent+"/tmp")
+// continuation started by run. baseline is the baseline commit's object id,
+// resolved before the generation ran.
+func buildCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, priorSteps, priorRuns int, run func(args []string) sccRun, baseline string) sccRun {
+	diff := generatortools.GitCandidate("/usr/bin/git", parent+"/git", parent+"/repository", parent+"/tmp", baseline)
 	summary := SummaryFile(parent)
 	usedSteps, readable := priorSteps, true
 	for n := 0; ; n++ {
@@ -496,7 +507,7 @@ func buildCheck(ctx, runCtx context.Context, parent string, a Assignment, p Prof
 			end.unbuilt = true
 			return end
 		}
-		finished, err := snapshotWorkspace(runCtx, parent)
+		finished, err := snapshotWorkspace(runCtx, parent, baseline)
 		// The snapshot takes time of its own: the continuation's budget is
 		// measured again after it.
 		plan, fits = buildNudge(p, n, priorRuns+n+1, usedSteps, len(records), time.Since(started))

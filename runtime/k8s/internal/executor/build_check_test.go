@@ -157,7 +157,7 @@ func TestBuildCheckContinuationAtTheCallAllocationKeepsItsSteps(t *testing.T) {
 		f := newScopeFixture(t, 10)
 		f.write("src/A.java", "class A { int x; }\n")
 		r := &scopeRun{f: f, end: sccRun{byCallBudget: true, err: failed}, edit: func() { f.write("src/Built.java", "class Built {}\n") }}
-		end := buildCheck(f.ctx, f.ctx, f.parent, tools, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run)
+		end := buildCheck(f.ctx, f.ctx, f.parent, tools, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run, f.baseline)
 		if len(r.calls) != 1 || !end.byCallBudget || end.salvage || end.unbuilt {
 			t.Fatal(len(r.calls), end)
 		}
@@ -172,7 +172,7 @@ func TestBuildCheckContinuationAtTheCallAllocationKeepsItsSteps(t *testing.T) {
 		f := newScopeFixture(t, 10)
 		f.write("src/A.java", "class A { int x; }\n")
 		r := &scopeRun{f: f, end: sccRun{byCallBudget: true, byStop: true, err: ErrProcess}, edit: func() { f.write("src/Built.java", "class Built {}\n") }}
-		end := buildCheck(f.ctx, f.ctx, f.parent, tools, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run)
+		end := buildCheck(f.ctx, f.ctx, f.parent, tools, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run, f.baseline)
 		if len(r.calls) != 1 || end.salvage || end.err == nil {
 			t.Fatal(len(r.calls), end)
 		}

@@ -75,7 +75,14 @@ func toolsMCP(args []string, workspace string, in io.Reader, out io.Writer) int 
 	// exits: leave once SCC has written its summary.
 	ctx, stopWatch := generatortools.WatchDone(ctx, *doneFile, generatortools.DonePoll)
 	defer stopWatch()
-	candidate := generatortools.GitCandidate("/usr/bin/git", workspace+"/git", workspace+"/repository", workspace+"/tmp")
+	// The launcher resolved the baseline commit before SCC started and set it
+	// in SCC's environment (issue #894); without it the server refuses to
+	// run rather than diffing against a ref the generation could repoint.
+	baseline := os.Getenv(generatortools.BaselineCommitEnv)
+	if !generatortools.CommitID(baseline) {
+		return 2
+	}
+	candidate := generatortools.GitCandidate("/usr/bin/git", workspace+"/git", workspace+"/repository", workspace+"/tmp", baseline)
 	// The launcher reads the build record after SCC exits (issue #1097); a
 	// line that cannot be written only leaves that call unrecorded.
 	records := generatortools.BuildRecordFile(workspace)

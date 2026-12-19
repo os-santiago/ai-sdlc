@@ -106,7 +106,7 @@ func TestWorkspaceScopeChangesCountAsVerificationDoes(t *testing.T) {
 	if err := os.Rename(filepath.Join(f.repo, "src/R.java"), filepath.Join(f.repo, "src/R2.java")); err != nil {
 		t.Fatal(err)
 	}
-	changes, err := workspaceScopeChanges(f.ctx, f.parent)
+	changes, err := workspaceScopeChanges(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestWorkspaceScopeChangesCountAsVerificationDoes(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(f.repo, "target/classes/A.class")); err != nil {
 		t.Fatal("the check removed an ignored file", err)
 	}
-	if _, err := pruneIgnored(f.ctx, f.parent); err != nil {
+	if _, err := pruneIgnored(f.ctx, f.parent, f.baseline); err != nil {
 		t.Fatal(err)
 	}
 	result, err := workspacebundle.Export(f.parent, pruneSourceSHA)
@@ -154,7 +154,7 @@ func TestWorkspaceScopeChangesGiveALinkModeZero(t *testing.T) {
 	if err := os.Symlink("A.java", filepath.Join(f.repo, "src/Link.java")); err != nil {
 		t.Fatal(err)
 	}
-	changes, err := workspaceScopeChanges(f.ctx, f.parent)
+	changes, err := workspaceScopeChanges(f.ctx, f.parent, f.baseline)
 	if err != nil || len(changes) != 1 || changes[0].Path != "src/Link.java" || changes[0].Mode != 0 || changes[0].Data != nil {
 		t.Fatal(changes, err)
 	}
@@ -173,11 +173,11 @@ func TestWorkspaceScopeChangesBoundTheContentRead(t *testing.T) {
 	saved := maxScopeCheckBytes
 	t.Cleanup(func() { maxScopeCheckBytes = saved })
 	maxScopeCheckBytes = 100
-	if _, err := workspaceScopeChanges(f.ctx, f.parent); err == nil {
+	if _, err := workspaceScopeChanges(f.ctx, f.parent, f.baseline); err == nil {
 		t.Fatal("read past the total bound")
 	}
 	maxScopeCheckBytes = 120
-	if changes, err := workspaceScopeChanges(f.ctx, f.parent); err != nil || len(changes) != 2 {
+	if changes, err := workspaceScopeChanges(f.ctx, f.parent, f.baseline); err != nil || len(changes) != 2 {
 		t.Fatal(changes, err)
 	}
 }
@@ -193,7 +193,7 @@ func TestWorkspaceScopeChangesRefuseGitAttributes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.parent, "git", "info", "attributes"), []byte("* filter=x\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := workspaceScopeChanges(f.ctx, f.parent); err == nil {
+	if _, err := workspaceScopeChanges(f.ctx, f.parent, f.baseline); err == nil {
 		t.Fatal("checked with planted attributes")
 	}
 }
@@ -250,7 +250,7 @@ func TestScopeCheckContinuesOnce(t *testing.T) {
 		f.write("docs/guide.md", scopeBaseline["docs/guide.md"])
 	}}
 	p := buildCheckProfile()
-	end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), p, f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run)
+	end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), p, f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run, f.baseline)
 	if len(r.calls) != 1 || steps != 10 || runs != 1 || end.err != nil || end.salvage {
 		t.Fatal(len(r.calls), steps, runs, end)
 	}
@@ -272,7 +272,7 @@ func TestScopeCheckContinuesOnce(t *testing.T) {
 		t.Fatal("the first summary was not moved aside", err)
 	}
 	// Still four changed files: the candidate is handed off as it is.
-	changes, err := workspaceScopeChanges(f.ctx, f.parent)
+	changes, err := workspaceScopeChanges(f.ctx, f.parent, f.baseline)
 	if err != nil || scopePublication.project().Violations(changes).Reason() != project.DeltaTooLarge {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestScopeCheckLeavesAnInScopeCandidate(t *testing.T) {
 	r := &scopeRun{f: f}
 	before := f.files()
 	first := sccRun{label: "first"}
-	end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run)
+	end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run, f.baseline)
 	if len(r.calls) != 0 || !reflect.DeepEqual(end, first) || steps != 0 || runs != 0 {
 		t.Fatal(len(r.calls), end, steps, runs)
 	}
@@ -324,7 +324,7 @@ func TestScopeCheckStaysWithinTheBudgets(t *testing.T) {
 		f.write("docs/guide.md", "# Guide\nmore\n")
 		r := &scopeRun{f: f}
 		first := sccRun{label: "first"}
-		end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run)
+		end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run, f.baseline)
 		if len(r.calls) != 0 || !reflect.DeepEqual(end, first) || steps != 0 || runs != 0 {
 			t.Fatal(name, len(r.calls), end)
 		}
@@ -345,7 +345,7 @@ func TestScopeCheckContinuationEnds(t *testing.T) {
 		finished := f.files()
 		r := &scopeRun{f: f, end: sccRun{err: failed}, edit: func() { f.write("src/Half.java", "class") }}
 		first := sccRun{label: "first"}
-		end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run)
+		end, steps, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), first, r.run, f.baseline)
 		if len(r.calls) != 1 || !end.salvage || end.err == nil || steps != 10 || runs != 1 {
 			t.Fatal(len(r.calls), end, steps, runs)
 		}
@@ -365,7 +365,7 @@ func TestScopeCheckContinuationEnds(t *testing.T) {
 		finished := f.files()
 		runCtx, cancel := context.WithCancel(f.ctx)
 		r := &scopeRun{f: f, end: sccRun{err: ErrProcess}, edit: func() { f.write("src/Half.java", "class"); cancel() }}
-		end, _, runs := scopeCheck(f.ctx, runCtx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run)
+		end, _, runs := scopeCheck(f.ctx, runCtx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{label: "first"}, r.run, f.baseline)
 		if len(r.calls) != 1 || !end.salvage || runs != 1 {
 			t.Fatal(end)
 		}
@@ -380,7 +380,7 @@ func TestScopeCheckContinuationEnds(t *testing.T) {
 		f := newScopeFixture(t, 10)
 		f.write("docs/guide.md", "# Guide\nmore\n")
 		r := &scopeRun{f: f, end: sccRun{byCallBudget: true, err: failed}, edit: func() { f.write("docs/guide.md", scopeBaseline["docs/guide.md"]) }}
-		end, _, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, r.run)
+		end, _, runs := scopeCheck(f.ctx, f.ctx, f.parent, scopeAssignment(), buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, r.run, f.baseline)
 		if len(r.calls) != 1 || !end.byCallBudget || end.salvage || runs != 1 {
 			t.Fatal(end)
 		}
@@ -399,7 +399,7 @@ func TestBuildCheckCountsTheScopeContinuation(t *testing.T) {
 	f.write("src/A.java", "class A { int x; }\n")
 	r := &scopeRun{f: f}
 	a := Assignment{Tools: &generatortools.Spec{Tools: []generatortools.Tool{{Name: "build_test", Kind: "maven-build-test", Targets: []string{"src"}}}}}
-	end := buildCheck(f.ctx, f.ctx, f.parent, a, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 17, 1, r.run)
+	end := buildCheck(f.ctx, f.ctx, f.parent, a, buildCheckProfile(), f.parent+"/run/prompt.md", time.Now(), sccRun{}, 17, 1, r.run, f.baseline)
 	if len(r.calls) != 1 {
 		t.Fatal("continuations", len(r.calls))
 	}
@@ -415,7 +415,7 @@ func TestBuildCheckCountsTheScopeContinuation(t *testing.T) {
 	g := newScopeFixture(t, 10)
 	g.write("src/A.java", "class A { int x; }\n")
 	r = &scopeRun{f: g}
-	buildCheck(g.ctx, g.ctx, g.parent, a, buildCheckProfile(), g.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run)
+	buildCheck(g.ctx, g.ctx, g.parent, a, buildCheckProfile(), g.parent+"/run/prompt.md", time.Now(), sccRun{}, 0, 0, r.run, g.baseline)
 	if len(r.calls) == 0 || r.calls[0][slices.Index(r.calls[0], "--max-steps")+1] != "21" {
 		t.Fatal(r.calls)
 	}
