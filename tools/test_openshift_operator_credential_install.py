@@ -631,6 +631,27 @@ class ActivationTests(Base):
         self.assertEqual(len(self.api.objects), 5)
         self.assert_no_secret(err.getvalue())
 
+    def test_open_publications_refuse_before_the_first_up_bootstraps(self):
+        # #1508: the stranding guard runs before the operator credential
+        # bootstrap, so its refusal really changes nothing.
+        self.logs = []
+        path = self.write_config({}, install=dict(json.loads(EXAMPLE.read_text())['install'], merge=True,
+                                                   repository='example/project'))
+        config = up.load(path, 'up')
+        state = install.state_dir(config['cluster'])
+        state.mkdir(parents=True, exist_ok=True)
+        (state / up.openshift_install.MARKER).write_text(json.dumps({'clusterUID': 'kube-system-uid-1'}))
+        with patch.object(up.github_client, 'from_gh', return_value='x' * 40), \
+                patch.object(up.github_client, 'open_publication_pulls', return_value=[{'pullRequest': 7, 'issue': 5}]), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, 'Nothing was changed'):
+            up.main(['up', '--config', str(path)], binaries={'kubectl': 'kubectl', 'oc': 'oc', 'helm': 'helm'},
+                    runner=self.api, sleep=lambda s: None)
+        self.assertEqual(self.api.objects, {})
+        self.assertEqual(self.api.calls, [])
+        self.assertIn('operatorCredential', path.read_text())
+        self.assertEqual(json.loads(path.read_text())['operatorCredential'], {})
+
     def test_without_the_block_nothing_changes(self):
         config = up.load(self.write_config(), 'status')
         self.assertIs(up.activate_operator_credential(config, SimpleNamespace(action='up'), {'kubectl': 'kubectl'},

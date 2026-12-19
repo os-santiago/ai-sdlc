@@ -49,7 +49,9 @@ func (c Collector) Poll(ctx context.Context, now time.Time) (int, error) {
 	// waitedMs, a release closes it. Refresh them every poll so a page sees
 	// the current hold instead of its first copy (Publish keeps an id's
 	// first content), even after the capacity bound evicted it.
-	c.Hub.Refresh(events, intakeHold)
+	// A stranded publication's blocked event changes in place when its
+	// recorded reason changes (issue #1508).
+	c.Hub.Refresh(events, func(e flowevent.Event) bool { return intakeHold(e) || strandingEvent(e) })
 	added := c.Hub.Publish(events)
 	current := make(map[string]bool, len(events))
 	for _, e := range events {
