@@ -19,7 +19,7 @@
 -- (a send whose outcome is unknown, final). A send that stopped before any
 -- forge request returns to stranded. An intent is never sent again.
 --
--- The intake reads only the publication, state and finish time: a stranded
+-- The intake reads only the publication, issue, generation and state: a stranded
 -- publication no longer keeps its repository busy, and a superseded one
 -- lets the intake deliver its issue again as a new generation. The table
 -- is created empty and no migration fills it.
@@ -27,19 +27,30 @@ CREATE TABLE merge_strandings (
     publication_id text PRIMARY KEY REFERENCES publication_requests(id),
     repository text NOT NULL CHECK (repository ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'),
     issue_number integer NOT NULL CHECK (issue_number BETWEEN 1 AND 2147483647),
+    -- The intake generation the publication was generated for: a
+    -- supersession authorizes exactly one new generation, the one after it.
+    generation bigint NOT NULL CHECK (generation >= 1),
     pull_request integer NOT NULL CHECK (pull_request BETWEEN 1 AND 2147483647),
     branch text NOT NULL CHECK (branch ~ '^ai-sdlc/issue-[1-9][0-9]{0,9}-[a-f0-9]{32}$'),
     reason text NOT NULL CHECK (reason IN ('authority', 'intake', 'execution-profile', 'review-profile', 'review-configuration', 'recipe')),
+    -- The reason last reported (logged and counted): a row whose reason
+    -- differs is reported by a later observation, in bounded batches.
+    reported_reason text CHECK (reported_reason IN ('authority', 'intake', 'execution-profile', 'review-profile', 'review-configuration', 'recipe')),
     state text NOT NULL DEFAULT 'stranded' CHECK (state IN ('stranded', 'intent', 'superseded', 'merged', 'uncertain')),
     comment_id bigint CHECK (comment_id > 0),
     first_observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     started_at timestamptz,
     finished_at timestamptz,
+    -- A supersession that sent nothing (for example the pull request's head
+    -- moved) is tried again no earlier than this, so it never starves the
+    -- other stranded publications.
+    retry_at timestamptz,
     CHECK (observed_at >= first_observed_at),
     CHECK (comment_id IS NULL OR state = 'superseded'),
     CHECK ((started_at IS NULL) = (state = 'stranded')),
-    CHECK ((finished_at IS NOT NULL) = (state IN ('superseded', 'merged', 'uncertain')))
+    CHECK ((finished_at IS NOT NULL) = (state IN ('superseded', 'merged', 'uncertain'))),
+    CHECK (retry_at IS NULL OR state = 'stranded')
 );
 CREATE INDEX merge_strandings_stranded ON merge_strandings(first_observed_at) WHERE state = 'stranded';
 

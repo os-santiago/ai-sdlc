@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergewriter"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -24,11 +25,42 @@ type StrandingJournal interface {
 	BeginMergeSupersession(context.Context, store.MergeSelection) (store.MergeStranding, bool, error)
 	MergeSupersessionLive(context.Context, store.MergeSelection, store.MergeStranding) (bool, error)
 	FinishMergeSupersession(context.Context, store.MergeStranding, string, int64) error
+	ReadPublishedRecord(context.Context, string) (store.PublishedRecord, error)
+	ExternalReviewMergeTarget(context.Context, string, string, string) (store.ExternalReviewMergeTarget, error)
 }
 
 // Superseder is the supersession forge effect (*mergewriter.Writer).
 type Superseder interface {
-	Supersede(context.Context, int, string, string, mergewriter.SupersedeFence) (string, int64, error)
+	Supersede(context.Context, mergewriter.SupersedeTarget, string, mergewriter.SupersedeFence) (string, int64, error)
+}
+
+// SupersedeBase is the only base branch a publication targets (the merge
+// gate requires it, mergegate.Client.Collect).
+const SupersedeBase = "main"
+
+// supersessionTarget is the pull request a supersession may close: the
+// stranding's pull request and branch, which must be the publication
+// proof's, and the last head the journal proved for it, as the merge
+// expectation derives it (the published commit, or the last external
+// review round's pushed result). It reads the recorded proof without
+// re-checking it against the current configuration, which by definition
+// no longer admits a stranded publication.
+func supersessionTarget(ctx context.Context, journal StrandingJournal, s store.MergeStranding) (mergewriter.SupersedeTarget, error) {
+	f, e := journal.ReadPublishedRecord(ctx, s.PublicationID)
+	if e != nil {
+		return mergewriter.SupersedeTarget{}, ErrMerge
+	}
+	var proof store.PublicationProof
+	var effects []store.PublicationEvidence
+	if authority.DecodeStrict(f.Proof, &proof) != nil || authority.DecodeStrict(f.Effects, &effects) != nil || len(effects) != 4 ||
+		proof.PublicationID != s.PublicationID || proof.PullRequest != s.PullRequest || proof.Branch != s.Branch {
+		return mergewriter.SupersedeTarget{}, ErrMerge
+	}
+	target, e := journal.ExternalReviewMergeTarget(ctx, s.PublicationID, proof.CommitSHA, effects[0].Receipt.SHA)
+	if e != nil {
+		return mergewriter.SupersedeTarget{}, ErrMerge
+	}
+	return mergewriter.SupersedeTarget{PullRequest: s.PullRequest, Branch: s.Branch, HeadSHA: target.Head, BaseRef: SupersedeBase}, nil
 }
 
 // Supersession states Strandings returns.
@@ -111,6 +143,15 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 	}
 	send, cancel := context.WithTimeout(ctx, SupersessionTimeout)
 	defer cancel()
+	finish, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer done()
+	target, e := supersessionTarget(send, journal, s)
+	if e != nil {
+		if journal.FinishMergeSupersession(finish, s, store.SupersessionNotSent, 0) != nil {
+			return StrandingSupersessionNotSent, ErrMerge
+		}
+		return StrandingSupersessionNotSent, nil
+	}
 	fence := func(ctx context.Context) error {
 		live, e := journal.MergeSupersessionLive(ctx, selection, s)
 		if e != nil {
@@ -121,11 +162,9 @@ func (r Runtime) Strandings(ctx context.Context, journal StrandingJournal, write
 		}
 		return nil
 	}
-	outcome, comment, e := writer.Supersede(send, s.PullRequest, s.Branch, SupersessionBody(s), fence)
-	// The outcome is recorded with its own bound, even when the send used
-	// up the poll's context.
-	finish, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer done()
+	outcome, comment, e := writer.Supersede(send, target, SupersessionBody(s), fence)
+	// The outcome is recorded with its own bound (finish), even when the
+	// send used up the poll's context.
 	switch {
 	case errors.Is(e, mergewriter.ErrSupersedeNotSent):
 		if journal.FinishMergeSupersession(finish, s, store.SupersessionNotSent, 0) != nil {

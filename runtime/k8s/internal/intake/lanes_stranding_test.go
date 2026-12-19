@@ -1,9 +1,11 @@
 package intake
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -13,18 +15,25 @@ import (
 // through the provisioned intake role (migration 0084's policy and the
 // intake's column grant).
 
-// strand records publication as the release manager does: stranded, or in
-// a later supersession state finished at finished (an SQL time).
+// strand records publication as the release manager does, for the issue's
+// current intake generation (1 when none is recorded): stranded, or in a
+// later supersession state finished at finished (an SQL time).
 func (f laneFixture) strand(t *testing.T, publication string, issue int, state, finished string) {
+	t.Helper()
+	f.strandFor(t, publication, issue, fmt.Sprintf(`COALESCE((SELECT generation FROM intake_heads WHERE repository='%s' AND issue_number=%d),1)`, f.poller.Config.Repository, issue), state, finished)
+}
+
+// strandFor is strand for an explicit generation (an SQL expression).
+func (f laneFixture) strandFor(t *testing.T, publication string, issue int, generation, state, finished string) {
 	t.Helper()
 	started := "clock_timestamp()-interval '1 minute'"
 	if state == "stranded" {
 		started, finished = "NULL", "NULL"
 	}
-	f.seed(t, fmt.Sprintf(`INSERT INTO merge_strandings(publication_id,repository,issue_number,pull_request,branch,reason,state,first_observed_at,observed_at,started_at,finished_at)
- VALUES('%s','%s',%d,17,'ai-sdlc/issue-%d-%s','review-configuration','%s',clock_timestamp()-interval '40 minutes',clock_timestamp()-interval '40 minutes',%s,%s)
- ON CONFLICT(publication_id) DO UPDATE SET state=EXCLUDED.state,started_at=EXCLUDED.started_at,finished_at=EXCLUDED.finished_at`,
-		publication, f.poller.Config.Repository, issue, issue, strings.Repeat("b", 32), state, started, finished))
+	f.seed(t, fmt.Sprintf(`INSERT INTO merge_strandings(publication_id,repository,issue_number,generation,pull_request,branch,reason,state,first_observed_at,observed_at,started_at,finished_at)
+ VALUES('%s','%s',%d,%s,17,'ai-sdlc/issue-%d-%s','review-configuration','%s',clock_timestamp()-interval '40 minutes',clock_timestamp()-interval '40 minutes',%s,%s)
+ ON CONFLICT(publication_id) DO UPDATE SET generation=EXCLUDED.generation,state=EXCLUDED.state,started_at=EXCLUDED.started_at,finished_at=EXCLUDED.finished_at`,
+		publication, f.poller.Config.Repository, issue, generation, issue, strings.Repeat("b", 32), state, started, finished))
 }
 
 // publishedLane plans issue's work item with a published pull request the
@@ -76,8 +85,8 @@ func TestStrandedPublicationReleasesTheRepositoryAtOnce(t *testing.T) {
 // Once the release manager superseded the stranded pull request, the next
 // scan records the unchanged issue again as a new generation, under the
 // current configuration, exactly once. A publication only stranded (not
-// yet superseded), one superseded before the issue's current revision was
-// recorded, a withdrawn work item and a merged lane are not delivered again.
+// yet superseded), one of another generation than the issue's current one,
+// a withdrawn work item and a merged lane are not delivered again.
 func TestSupersededStrandedIssueIsDeliveredAgainOnce(t *testing.T) {
 	f := laneSetup(t, 180)
 	first := f.scan(t)
@@ -97,11 +106,10 @@ func TestSupersededStrandedIssueIsDeliveredAgainOnce(t *testing.T) {
 	if r := f.scan(t); r.Recorded != 0 || len(r.Redelivered) != 0 || generation() != 1 {
 		t.Fatalf("a stranded, not superseded issue was delivered again %+v", r)
 	}
-	// Superseded before the current revision was recorded: not this
-	// generation's pull request.
-	f.strand(t, publication, 180, "superseded", "clock_timestamp()-interval '2 hours'")
+	// Another generation's publication: not this generation's pull request.
+	f.strandFor(t, publication, 180, "2", "superseded", "clock_timestamp()")
 	if r := f.scan(t); r.Recorded != 0 || generation() != 1 {
-		t.Fatalf("an older supersession delivered the issue again %+v", r)
+		t.Fatalf("another generation's supersession delivered the issue again %+v", r)
 	}
 	// Withdrawn work item: planning already moved on.
 	f.strand(t, publication, 180, "superseded", "clock_timestamp()")
@@ -163,5 +171,68 @@ func TestRedeliveredIssueWaitsForAnotherLane(t *testing.T) {
 	}
 	if r.Holds[0].Reason != store.LaneHoldReason {
 		t.Fatal("hold reason", r.Holds[0].Reason)
+	}
+}
+
+// One supersession authorizes exactly one re-delivery, whatever timestamps
+// concurrent transactions record (issue #1508 audit). Under READ COMMITTED
+// an intake transaction that started before the release manager committed
+// the supersession (in another session) still sees it, and records the new
+// generation with its own, earlier, transaction time. A time comparison
+// would then authorize another generation on the next unchanged scan; the
+// generation binding does not.
+func TestOneSupersessionAuthorizesExactlyOneRedeliveryAcrossSessions(t *testing.T) {
+	f := laneSetup(t, 210)
+	f.scan(t)
+	_, publication := f.publishedLane(t, 210, 45)
+	f.strand(t, publication, 210, "stranded", "")
+	generation := func() int64 {
+		var g int64
+		if err := f.admin.Pool.QueryRow(`SELECT generation FROM intake_heads WHERE repository=$1 AND issue_number=210`, f.poller.Config.Repository).Scan(&g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	ctx := context.Background()
+	// Session A: the intake's recording transaction starts (its now() is
+	// fixed here) before the supersession commits.
+	intakeTx, err := f.poller.DB.Pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer intakeTx.Rollback()
+	var started time.Time
+	if err := intakeTx.QueryRow(`SELECT now()`).Scan(&started); err != nil {
+		t.Fatal(err)
+	}
+	if superseded, err := store.StrandedIssueSuperseded(ctx, intakeTx, f.poller.Config.Repository, 210); err != nil || superseded {
+		t.Fatal("a stranding not yet superseded authorized a re-delivery", superseded, err)
+	}
+	// Session B: the release manager commits the supersession later.
+	f.exec(t, `UPDATE merge_strandings SET state='superseded',started_at=clock_timestamp(),finished_at=clock_timestamp()+interval '1 second' WHERE publication_id=$1`, publication)
+	// Session A sees the committed supersession (READ COMMITTED) although
+	// its transaction time is earlier than the finish.
+	if superseded, err := store.StrandedIssueSuperseded(ctx, intakeTx, f.poller.Config.Repository, 210); err != nil || !superseded {
+		t.Fatal("the intake transaction did not see the committed supersession", superseded, err)
+	}
+	if err := intakeTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	// The scan records the next generation once...
+	if r := f.scan(t); r.Recorded != 1 || generation() != 2 {
+		t.Fatalf("the superseded issue was not delivered again %+v", r)
+	}
+	// ...stamped, as session A's transaction would have, before the finish.
+	f.exec(t, `UPDATE intake_revisions SET observed_at=$3 WHERE repository=$1 AND issue_number=210 AND generation=$2`, f.poller.Config.Repository, generation(), started)
+	var before bool
+	if err := f.admin.Pool.QueryRow(`SELECT r.observed_at<s.finished_at FROM intake_revisions r, merge_strandings s WHERE r.repository=$1 AND r.issue_number=210 AND r.generation=2 AND s.publication_id=$2`,
+		f.poller.Config.Repository, publication).Scan(&before); err != nil || !before {
+		t.Fatal("the race was not reproduced", before, err)
+	}
+	// The same supersession never authorizes a third generation.
+	for range 2 {
+		if r := f.scan(t); r.Recorded != 0 || len(r.Redelivered) != 0 || generation() != 2 {
+			t.Fatalf("one supersession delivered the issue again twice %+v", r)
+		}
 	}
 }

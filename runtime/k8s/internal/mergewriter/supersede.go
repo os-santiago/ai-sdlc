@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -39,17 +40,41 @@ const MaxSupersedeBody = 2048
 // error stops the supersession before anything is sent.
 type SupersedeFence func(context.Context) error
 
+// SupersedeTarget is the pull request a supersession may close: its number,
+// publication branch, the last head the journal proved for it (the
+// published commit or the last external review round's pushed result) and
+// its base branch.
+type SupersedeTarget struct {
+	PullRequest     int
+	Branch, HeadSHA string
+	BaseRef         string
+}
+
+var (
+	supersedeHead    = regexp.MustCompile(`^[a-f0-9]{40}$`)
+	supersedeBaseRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$`)
+)
+
+func (t SupersedeTarget) valid() bool {
+	return t.PullRequest >= 1 && branch.MatchString(t.Branch) && supersedeHead.MatchString(t.HeadSHA) && supersedeBaseRef.MatchString(t.BaseRef)
+}
+
 // Supersede closes one stranded ai-sdlc pull request of the credential's
 // repository with one explanatory comment (issue #1508). It first reads the
 // pull request: it must come from the expected publication branch of the
 // same repository. A merged or already closed one is reported without any
-// write. Otherwise, after the fence, it posts body as a comment and then
-// closes the pull request: two requests, never retried; any failure after
-// the first was sent is uncertain. It returns the outcome and the comment
+// write. An open one is written to only while its head is still the proven
+// head and its base the expected branch: a head someone moved is not the
+// work the journal proved, so nothing is sent. Otherwise, after the fence,
+// it posts body as a comment and then closes the pull request: two
+// requests, never retried; any failure after the first was sent is
+// uncertain, and a close the forge answers as merged is reported merged
+// (merged must be explicitly false for a supersession). It returns the outcome and the comment
 // ID (0 when nothing was written). It never reopens, edits, merges or
 // deletes anything, and never touches the branch.
-func (w *Writer) Supersede(ctx context.Context, pullRequest int, branchName, body string, fence SupersedeFence) (string, int64, error) {
-	if w == nil || w.http == nil || fence == nil || pullRequest < 1 || !branch.MatchString(branchName) || len(body) == 0 || len(body) > MaxSupersedeBody || !utf8.ValidString(body) {
+func (w *Writer) Supersede(ctx context.Context, target SupersedeTarget, body string, fence SupersedeFence) (string, int64, error) {
+	pullRequest, branchName := target.PullRequest, target.Branch
+	if w == nil || w.http == nil || fence == nil || !target.valid() || len(body) == 0 || len(body) > MaxSupersedeBody || !utf8.ValidString(body) {
 		return "", 0, ErrSupersedeNotSent
 	}
 	deadline, ok := ctx.Deadline()
@@ -63,11 +88,13 @@ func (w *Writer) Supersede(ctx context.Context, pullRequest int, branchName, bod
 		Merged *bool  `json:"merged"`
 		Head   struct {
 			Ref  string `json:"ref"`
+			SHA  string `json:"sha"`
 			Repo *struct {
 				FullName string `json:"full_name"`
 			} `json:"repo"`
 		} `json:"head"`
 		Base struct {
+			Ref  string `json:"ref"`
 			Repo *struct {
 				FullName string `json:"full_name"`
 			} `json:"repo"`
@@ -82,7 +109,7 @@ func (w *Writer) Supersede(ctx context.Context, pullRequest int, branchName, bod
 		return SupersedeMergedOutside, 0, nil
 	case observed.State == "closed":
 		return SupersedeAlreadyClosed, 0, nil
-	case observed.State != "open":
+	case observed.State != "open" || observed.Head.SHA != target.HeadSHA || observed.Base.Ref != target.BaseRef:
 		return "", 0, ErrSupersedeNotSent
 	}
 	if ctx.Err() != nil || fence(ctx) != nil {
@@ -98,12 +125,21 @@ func (w *Writer) Supersede(ctx context.Context, pullRequest int, branchName, bod
 		return "", 0, ErrSupersedeUncertain
 	}
 	var closed struct {
-		State string `json:"state"`
+		State  string `json:"state"`
+		Merged *bool  `json:"merged"`
 	}
-	if w.supersedeRequest(ctx, http.MethodPatch, path, []byte(`{"state":"closed"}`), http.StatusOK, &closed) != nil || closed.State != "closed" {
+	if w.supersedeRequest(ctx, http.MethodPatch, path, []byte(`{"state":"closed"}`), http.StatusOK, &closed) != nil {
 		return "", comment.ID, ErrSupersedeUncertain
 	}
-	return SupersedeClosed, comment.ID, nil
+	switch {
+	case closed.Merged != nil && *closed.Merged:
+		// Merged meanwhile: the work is done, whatever the comment says.
+		return SupersedeMergedOutside, 0, nil
+	case closed.Merged != nil && closed.State == "closed":
+		return SupersedeClosed, comment.ID, nil
+	default:
+		return "", comment.ID, ErrSupersedeUncertain
+	}
 }
 
 // supersedeRequest sends one request and decodes a JSON object answered

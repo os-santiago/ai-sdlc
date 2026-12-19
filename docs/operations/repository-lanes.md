@@ -133,10 +133,11 @@ those without the signed payloads, which it is not granted. The release
 manager, which evaluates them, records each published pull request that
 matches on everything but those (an upgrade changed the images, a profile or
 the recipe while it was published) in `merge_strandings` (issue #1508), and
-the intake reads only that record's publication, state and finish time: a
-stranded pull request stops holding the repository at once, and once the
-release manager supersedes it the issue is recorded again as a new
-generation ([stranded publications](merge-controller.md#stranded-publications)).
+the intake reads only that record's publication, issue, generation and
+state: a stranded pull request stops holding the repository at once, and
+once the release manager supersedes it the issue is recorded again as a new
+generation, exactly once, because only the superseded publication's own
+generation, while it is the issue's current one, is delivered again ([stranded publications](merge-controller.md#stranded-publications)).
 A pull request a person closed is still never selected again, and the intake
 cannot tell it apart from one whose merge gate waits. While the gate waits (required checks, a required review,
 an external review round) the merge loop keeps its state in memory and

@@ -81,7 +81,7 @@ every stranded one in `merge_strandings` with the first unmet part as its
 reason, in this order: `authority`, `intake`, `execution-profile`,
 `review-profile`, `review-configuration`, `recipe`. A newly stranded
 publication, or one stranded for a new reason, is reported once, not on every
-poll:
+poll (at most 16 per poll, oldest first; the rest on the next polls):
 
 ```text
 merge reconciliation: merge-stranded pull_request=7 reason=review-configuration
@@ -97,15 +97,21 @@ A stranded publication no longer keeps its repository busy for the intake
 (see [repository lanes](repository-lanes.md#when-a-lane-is-terminal)). After
 `store.StrandingSettle` (30 minutes, time to roll back an accidental upgrade)
 the release manager supersedes its pull request: it reads the pull request,
-which must come from the publication branch of the same repository, then
-posts one fixed comment naming the reason and closes it. The comment is
+which must come from the publication branch of the same repository, still
+have the head the journal proved (the published commit, or the last external
+review round's pushed result) and target `main`, then posts one fixed comment
+naming the reason and closes it. A pull request whose head someone moved is
+not the proven work and is left open. The comment is
 rendered only from the reason and the issue number. The record goes through
 `intent` before the first write and the write fence checks that the
 publication is still stranded. A pull request merged outside is recorded
 `merged` and gets nothing; one a person already closed is recorded
-`superseded` without a comment. A failure before the first write returns the
-record to `stranded`; a failure after it is recorded `uncertain` and never
-sent again. A frozen authority records and reports, but never writes. The
+`superseded` without a comment; a close the forge answers as merged is
+recorded `merged`, and one that does not say it was not merged is
+`uncertain`. A failure before the first write returns the record to
+`stranded` and it is tried again after `store.SupersessionRetry` (10
+minutes), so it never holds up the other stranded publications; a failure
+after it is recorded `uncertain` and never sent again. A frozen authority records and reports, but never writes. The
 release manager logs `merge reconciliation: stranding-superseded` (or
 `stranding-merged-outside`, `stranding-supersession-not-sent`,
 `stranding-supersession-uncertain`), and the flow console shows a
@@ -113,7 +119,9 @@ stopped-safely merge with diagnostic `merge-superseded` (or
 `merge-supersession-uncertain`).
 
 Once its pull request is superseded, the intake records the unchanged issue
-again as a new generation under the current configuration, once, and
+again as a new generation under the current configuration, once (the record
+carries the publication's intake generation, and only that generation, while
+it is the issue's current one, is delivered again), and
 planning withdraws the old work item. The new generation publishes on its own
 branch, so it never collides with the closed pull request. An issue whose work
 merged is not delivered again. To keep a stranded pull request instead, merge

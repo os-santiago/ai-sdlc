@@ -830,8 +830,8 @@ func mergeStrandingFenceAt(t *testing.T, db *DB, source []MigrationIdentity, tab
 		default:
 			finished = "clock_timestamp()"
 		}
-		if _, err = tx.Exec(`INSERT INTO merge_strandings(publication_id,repository,issue_number,pull_request,branch,reason,state,first_observed_at,observed_at,started_at,finished_at)
- VALUES('publication-`+strings.Repeat("a", 64)+`','o/r',3,7,'ai-sdlc/issue-3-`+strings.Repeat("b", 32)+`','review-configuration',$1,clock_timestamp()-interval '1 hour',clock_timestamp(),`+started+`,`+finished+`)`, row); err != nil {
+		if _, err = tx.Exec(`INSERT INTO merge_strandings(publication_id,repository,issue_number,generation,pull_request,branch,reason,state,first_observed_at,observed_at,started_at,finished_at)
+ VALUES('publication-`+strings.Repeat("a", 64)+`','o/r',3,1,7,'ai-sdlc/issue-3-`+strings.Repeat("b", 32)+`','review-configuration',$1,clock_timestamp()-interval '1 hour',clock_timestamp(),`+started+`,`+finished+`)`, row); err != nil {
 			tx.Rollback()
 			t.Fatal(state, err)
 		}

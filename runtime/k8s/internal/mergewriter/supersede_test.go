@@ -10,12 +10,22 @@ import (
 	"testing"
 )
 
-var supersedeBranch = "ai-sdlc/issue-3-" + strings.Repeat("d", 32)
+var (
+	supersedeBranch = "ai-sdlc/issue-3-" + strings.Repeat("d", 32)
+	provenHead      = strings.Repeat("a", 40)
+	target          = SupersedeTarget{PullRequest: 42, Branch: supersedeBranch, HeadSHA: provenHead, BaseRef: "main"}
+)
 
 func pullRequestObject(state string, merged bool, ref string) map[string]any {
 	return map[string]any{"number": 42, "state": state, "merged": merged,
-		"head": map[string]any{"ref": ref, "repo": map[string]any{"full_name": repository}},
+		"head": map[string]any{"ref": ref, "sha": provenHead, "repo": map[string]any{"full_name": repository}},
 		"base": map[string]any{"ref": "main", "repo": map[string]any{"full_name": repository}}}
+}
+
+func withTarget(branch string) SupersedeTarget {
+	t := target
+	t.Branch = branch
+	return t
 }
 
 // supersedeServer answers the pull request read with pr and records every
@@ -25,6 +35,8 @@ type supersedeServer struct {
 	calls                 []string
 	pr                    map[string]any
 	commentStatus, closed int
+	// closedObject answers the close; nil answers {"state":"closed","merged":false}.
+	closedObject map[string]any
 }
 
 func (s *supersedeServer) handler(t *testing.T) http.HandlerFunc {
@@ -51,7 +63,11 @@ func (s *supersedeServer) handler(t *testing.T) http.HandlerFunc {
 				t.Error("close request changes more than the state")
 			}
 			out.WriteHeader(s.closed)
-			json.NewEncoder(out).Encode(map[string]any{"state": "closed"})
+			answer := s.closedObject
+			if answer == nil {
+				answer = map[string]any{"state": "closed", "merged": false}
+			}
+			json.NewEncoder(out).Encode(answer)
 		default:
 			t.Error("unexpected request", r.Method, r.URL.Path)
 			out.WriteHeader(http.StatusNotFound)
@@ -66,7 +82,7 @@ func allow(context.Context) error { return nil }
 func TestSupersedeCommentsThenClosesTheExpectedPullRequest(t *testing.T) {
 	s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK}
 	w, ctx := fixture(t, s.handler(t))
-	outcome, comment, e := w.Supersede(ctx, 42, supersedeBranch, "superseded", allow)
+	outcome, comment, e := w.Supersede(ctx, target, "superseded", allow)
 	if e != nil || outcome != SupersedeClosed || comment != 9001 {
 		t.Fatal(outcome, comment, e)
 	}
@@ -83,6 +99,12 @@ func TestSupersedeWritesNothingUnlessTheExpectedPullRequestIsOpen(t *testing.T) 
 	refuse := func(context.Context) error { return errors.New("stale") }
 	foreign := pullRequestObject("open", false, supersedeBranch)
 	foreign["head"].(map[string]any)["repo"] = map[string]any{"full_name": "someone/fork"}
+	moved := pullRequestObject("open", false, supersedeBranch)
+	moved["head"].(map[string]any)["sha"] = strings.Repeat("b", 40)
+	headless := pullRequestObject("open", false, supersedeBranch)
+	delete(headless["head"].(map[string]any), "sha")
+	rebased := pullRequestObject("open", false, supersedeBranch)
+	rebased["base"].(map[string]any)["ref"] = "release"
 	for _, c := range []struct {
 		name    string
 		pr      map[string]any
@@ -95,6 +117,9 @@ func TestSupersedeWritesNothingUnlessTheExpectedPullRequestIsOpen(t *testing.T) 
 		{"fence refused", pullRequestObject("open", false, supersedeBranch), refuse, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
 		{"other branch", pullRequestObject("open", false, "ai-sdlc/issue-3-"+strings.Repeat("e", 32)), allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
 		{"fork head", foreign, allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
+		{"head moved since the proof", moved, allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
+		{"head without a commit", headless, allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
+		{"other base branch", rebased, allow, supersedeBranch, "superseded", "", ErrSupersedeNotSent},
 		{"merged outside", pullRequestObject("closed", true, supersedeBranch), allow, supersedeBranch, "superseded", SupersedeMergedOutside, nil},
 		{"closed by a person", pullRequestObject("closed", false, supersedeBranch), allow, supersedeBranch, "superseded", SupersedeAlreadyClosed, nil},
 		{"invalid branch", pullRequestObject("open", false, supersedeBranch), allow, "main", "superseded", "", ErrSupersedeNotSent},
@@ -103,7 +128,7 @@ func TestSupersedeWritesNothingUnlessTheExpectedPullRequestIsOpen(t *testing.T) 
 	} {
 		s := &supersedeServer{pr: c.pr, commentStatus: http.StatusCreated, closed: http.StatusOK}
 		w, ctx := fixture(t, s.handler(t))
-		outcome, comment, e := w.Supersede(ctx, 42, c.branch, c.body, c.fence)
+		outcome, comment, e := w.Supersede(ctx, withTarget(c.branch), c.body, c.fence)
 		if outcome != c.outcome || comment != 0 || !errors.Is(e, c.err) && !(c.err == nil && e == nil) {
 			t.Fatal(c.name, outcome, comment, e)
 		}
@@ -120,12 +145,55 @@ func TestSupersedeWritesNothingUnlessTheExpectedPullRequestIsOpen(t *testing.T) 
 func TestSupersedeFailureAfterTheFirstWriteIsUncertain(t *testing.T) {
 	s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusBadGateway, closed: http.StatusOK}
 	w, ctx := fixture(t, s.handler(t))
-	if _, comment, e := w.Supersede(ctx, 42, supersedeBranch, "superseded", allow); !errors.Is(e, ErrSupersedeUncertain) || comment != 0 || len(s.calls) != 2 {
+	if _, comment, e := w.Supersede(ctx, target, "superseded", allow); !errors.Is(e, ErrSupersedeUncertain) || comment != 0 || len(s.calls) != 2 {
 		t.Fatal("failed comment", comment, e, s.calls)
 	}
 	s = &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusUnprocessableEntity}
 	w, ctx = fixture(t, s.handler(t))
-	if _, comment, e := w.Supersede(ctx, 42, supersedeBranch, "superseded", allow); !errors.Is(e, ErrSupersedeUncertain) || comment != 9001 || len(s.calls) != 3 {
+	if _, comment, e := w.Supersede(ctx, target, "superseded", allow); !errors.Is(e, ErrSupersedeUncertain) || comment != 9001 || len(s.calls) != 3 {
 		t.Fatal("failed close", comment, e, s.calls)
+	}
+}
+
+// A close the forge answers as merged is reported merged (the work is done:
+// the intake must not deliver it again); one that does not say whether it
+// merged, or is not closed, is uncertain.
+func TestSupersedeCloseAnswerMustSayNotMerged(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		answer  map[string]any
+		outcome string
+		comment int64
+		err     error
+	}{
+		{"merged", map[string]any{"state": "closed", "merged": true}, SupersedeMergedOutside, 0, nil},
+		{"merged without state", map[string]any{"merged": true}, SupersedeMergedOutside, 0, nil},
+		{"merged unknown", map[string]any{"state": "closed"}, "", 9001, ErrSupersedeUncertain},
+		{"merged null", map[string]any{"state": "closed", "merged": nil}, "", 9001, ErrSupersedeUncertain},
+		{"still open", map[string]any{"state": "open", "merged": false}, "", 9001, ErrSupersedeUncertain},
+		{"closed, not merged", map[string]any{"state": "closed", "merged": false}, SupersedeClosed, 9001, nil},
+	} {
+		s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK, closedObject: c.answer}
+		w, ctx := fixture(t, s.handler(t))
+		outcome, comment, e := w.Supersede(ctx, target, "superseded", allow)
+		if outcome != c.outcome || comment != c.comment || !errors.Is(e, c.err) && !(c.err == nil && e == nil) || len(s.calls) != 3 {
+			t.Fatal(c.name, outcome, comment, e, s.calls)
+		}
+	}
+}
+
+// An invalid target (no proven head, another base) sends nothing at all.
+func TestSupersedeRefusesAnInvalidTarget(t *testing.T) {
+	for _, bad := range []SupersedeTarget{
+		{PullRequest: 42, Branch: supersedeBranch, BaseRef: "main"},
+		{PullRequest: 42, Branch: supersedeBranch, HeadSHA: strings.Repeat("A", 40), BaseRef: "main"},
+		{PullRequest: 42, Branch: supersedeBranch, HeadSHA: provenHead},
+		{PullRequest: 0, Branch: supersedeBranch, HeadSHA: provenHead, BaseRef: "main"},
+	} {
+		s := &supersedeServer{pr: pullRequestObject("open", false, supersedeBranch), commentStatus: http.StatusCreated, closed: http.StatusOK}
+		w, ctx := fixture(t, s.handler(t))
+		if _, _, e := w.Supersede(ctx, bad, "superseded", allow); !errors.Is(e, ErrSupersedeNotSent) || len(s.calls) != 0 {
+			t.Fatal("invalid target", bad, e, s.calls)
+		}
 	}
 }

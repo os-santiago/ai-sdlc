@@ -13,8 +13,8 @@ var mergePrivileges = []string{
 	// manager records, reports and supersedes them; it may remove a row only
 	// while it never reached intent (row security).
 	`GRANT SELECT,DELETE ON merge_strandings TO aisdlc_release_manager`,
-	`GRANT INSERT(publication_id,repository,issue_number,pull_request,branch,reason) ON merge_strandings TO aisdlc_release_manager`,
-	`GRANT UPDATE(reason,state,comment_id,observed_at,started_at,finished_at) ON merge_strandings TO aisdlc_release_manager`,
+	`GRANT INSERT(publication_id,repository,issue_number,generation,pull_request,branch,reason) ON merge_strandings TO aisdlc_release_manager`,
+	`GRANT UPDATE(reason,reported_reason,state,comment_id,observed_at,started_at,finished_at,retry_at) ON merge_strandings TO aisdlc_release_manager`,
 	// External review repair journals (only an enabled installation writes
 	// them; see externalreview.Config).
 	`GRANT SELECT ON external_review_rounds,external_review_replies TO aisdlc_release_manager`,

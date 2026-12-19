@@ -32,6 +32,7 @@ type strandingHarness struct {
 	supersede       func(context.Context, mergewriter.SupersedeFence) (string, int64, error)
 	pullRequest     int
 	branch, body    string
+	target          mergewriter.SupersedeTarget
 }
 
 func newStrandingHarness(t *testing.T) *strandingHarness {
@@ -49,10 +50,20 @@ func (h *strandingHarness) runtime() mergeflow.Runtime {
 		}}
 }
 
-func (h *strandingHarness) Supersede(ctx context.Context, pullRequest int, branch, body string, fence mergewriter.SupersedeFence) (string, int64, error) {
+func (h *strandingHarness) Supersede(ctx context.Context, target mergewriter.SupersedeTarget, body string, fence mergewriter.SupersedeFence) (string, int64, error) {
 	h.writes++
-	h.pullRequest, h.branch, h.body = pullRequest, branch, body
+	h.target, h.pullRequest, h.branch, h.body = target, target.PullRequest, target.Branch, body
 	return h.supersede(ctx, fence)
+}
+
+// publishedHead is the fixture publication's published commit.
+func (h *strandingHarness) publishedHead(t *testing.T) string {
+	t.Helper()
+	var head string
+	if e := h.f.Admin.Pool.QueryRow(`SELECT convert_from(proof,'UTF8')::jsonb->>'commitSHA' FROM published_records WHERE publication_id=$1`, h.f.PublicationID).Scan(&head); e != nil || len(head) != 40 {
+		t.Fatal("published head", head, e)
+	}
+	return head
 }
 
 // step runs one stranding step with the harness as the forge writer when
@@ -196,6 +207,10 @@ func TestStrandedPullRequestIsSupersededOnceAfterSettle(t *testing.T) {
 	if h.pullRequest != 17 || h.branch != "ai-sdlc/issue-3-"+strings.Repeat("b", 32) || !strings.Contains(h.body, "worker and model mailbox images") || !strings.Contains(h.body, "Issue #3") {
 		t.Fatal("supersession sent to the wrong pull request or without its explanation", h.pullRequest, h.branch, h.body)
 	}
+	// The forge write is bound to the head the journal proved and the base.
+	if h.target.HeadSHA != h.publishedHead(t) || h.target.BaseRef != "main" {
+		t.Fatal("supersession not bound to the proven head and base", h.target)
+	}
 	if reason, state, comment := h.row(t); reason != store.StrandedReviewConfiguration || state != store.SupersessionSuperseded || comment != 77 {
 		t.Fatal("supersession outcome not recorded", reason, state, comment)
 	}
@@ -230,6 +245,13 @@ func TestSupersessionOutcomesAreRecordedAtMostOnce(t *testing.T) {
 	}
 	if _, state, _ := h.row(t); state != "stranded" {
 		t.Fatal("a supersession that sent nothing did not return to stranded", state)
+	}
+	// Not before SupersessionRetry: then it is tried again.
+	if h.step(t, true); h.writes != 1 {
+		t.Fatal("a supersession that sent nothing was tried again before its retry time", h.writes)
+	}
+	if _, e := h.f.Admin.Pool.Exec(`UPDATE merge_strandings SET retry_at=clock_timestamp()-interval '1 second'`); e != nil {
+		t.Fatal(e)
 	}
 	h.supersede = func(context.Context, mergewriter.SupersedeFence) (string, int64, error) {
 		return "", 5, mergewriter.ErrSupersedeUncertain
@@ -325,6 +347,48 @@ func (h *strandingHarness) reportsOrFail(t *testing.T) store.MergeStranding {
 	return h.reports[0]
 }
 
+// A publication whose head cannot be proven (here an external review round
+// whose recorded lineage does not match its digest) is not sent: no
+// target, the row returns to stranded and waits SupersessionRetry, so
+// other strandings are not starved.
+func TestSupersessionWithoutAProvenHeadSendsNothingAndBacksOff(t *testing.T) {
+	h := newStrandingHarness(t)
+	h.review = strings.Repeat("d", 64)
+	h.supersede = func(context.Context, mergewriter.SupersedeFence) (string, int64, error) {
+		return mergewriter.SupersedeClosed, 1, nil
+	}
+	h.step(t, true)
+	h.settle(t)
+	h.round(t, []byte(`{}`), strings.Repeat("1", 64), "stopped")
+	if state := h.step(t, true); state != mergeflow.StrandingSupersessionNotSent || h.writes != 0 {
+		t.Fatal("a supersession without a proven target was sent", state, h.writes)
+	}
+	var waiting bool
+	if e := h.f.Admin.Pool.QueryRow(`SELECT state='stranded' AND retry_at>clock_timestamp() FROM merge_strandings`).Scan(&waiting); e != nil || !waiting {
+		t.Fatal("a supersession that sent nothing did not back off", e)
+	}
+	// The next poll does not pick it again before the retry time.
+	if state := h.step(t, true); state != mergeflow.StrandingIdle || h.writes != 0 {
+		t.Fatal("a backed-off supersession was tried again at once", state)
+	}
+}
+
+// A stranding left over by one observation (more than its report bound)
+// is reported by a later one, exactly once.
+func TestUnreportedStrandingIsReportedByALaterObservation(t *testing.T) {
+	h := newStrandingHarness(t)
+	h.review = strings.Repeat("d", 64)
+	h.step(t, false)
+	if _, e := h.f.Admin.Pool.Exec(`UPDATE merge_strandings SET reported_reason=NULL`); e != nil {
+		t.Fatal(e)
+	}
+	h.step(t, false)
+	h.step(t, false)
+	if len(h.reports) != 2 || h.reports[1].PublicationID != h.f.PublicationID {
+		t.Fatal("a left-over stranding was not reported exactly once more", h.reports)
+	}
+}
+
 // A planned external review round may still push to the pull request: the
 // stranding is not superseded while it is open.
 func TestOpenExternalReviewRoundDefersSupersession(t *testing.T) {
@@ -335,11 +399,8 @@ func TestOpenExternalReviewRoundDefersSupersession(t *testing.T) {
 	}
 	h.step(t, true)
 	h.settle(t)
-	round := "external-repair-" + strings.Repeat("e", 64)
-	if _, e := h.f.Admin.Pool.Exec(`INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,state,deadline_at)
- VALUES($1,$2,1,'{}',$3,'[]',$4,'planned',clock_timestamp()+interval '1 hour')`, round, h.f.PublicationID, strings.Repeat("1", 64), strings.Repeat("2", 64)); e != nil {
-		t.Fatal(e)
-	}
+	lineage := []byte(`{"publicationID":"` + h.f.PublicationID + `","round":1,"parentHeadSHA":"` + h.publishedHead(t) + `"}`)
+	h.round(t, lineage, authority.Digest(lineage), "planned")
 	h.step(t, true)
 	if h.writes != 0 {
 		t.Fatal("a stranding with an open external review round was superseded")
@@ -348,7 +409,20 @@ func TestOpenExternalReviewRoundDefersSupersession(t *testing.T) {
 		t.Fatal(e)
 	}
 	h.step(t, true)
-	if h.writes != 1 {
-		t.Fatal("a stranding was not superseded after its round ended", h.writes)
+	if h.writes != 1 || h.target.HeadSHA != h.publishedHead(t) {
+		t.Fatal("a stranding was not superseded at the published head after its unpushed round ended", h.writes, h.target)
+	}
+}
+
+// round records external review round 1 of the fixture publication.
+func (h *strandingHarness) round(t *testing.T, lineage []byte, digest, state string) {
+	t.Helper()
+	finished := "NULL"
+	if state != "planned" {
+		finished = "clock_timestamp()"
+	}
+	if _, e := h.f.Admin.Pool.Exec(`INSERT INTO external_review_rounds(id,publication_id,round,lineage,lineage_sha256,items,feedback_sha256,state,deadline_at,finished_at)
+ VALUES($1,$2,1,$3,$4,'[]',$5,$6,clock_timestamp()+interval '1 hour',`+finished+`)`, "external-repair-"+strings.Repeat("e", 64), h.f.PublicationID, lineage, digest, strings.Repeat("2", 64), state); e != nil {
+		t.Fatal(e)
 	}
 }
