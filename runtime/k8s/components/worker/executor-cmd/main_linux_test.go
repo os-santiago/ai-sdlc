@@ -10,18 +10,37 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 )
 
 const toolSpec = `{"tools":[{"name":"build_test","kind":"maven-build-test","targets":["rest-villains"]}]}`
 
+// testBaseline is a baseline commit id as the launcher sets it in SCC's
+// environment for the tools server (generatortools.BaselineCommitEnv).
+const testBaseline = "0123456789abcdef0123456789abcdef01234567"
+
 func toolArgs(done string) []string {
 	return []string{"--spec", toolSpec, "--wait-seconds", "300", "--done-file", done}
+}
+
+// The tools server never reads the baseline ref the generation could
+// repoint (issue #894): without a valid baseline commit in its environment
+// it refuses to run.
+func TestToolsMCPRefusesABaselineItWasNotGiven(t *testing.T) {
+	workspace := t.TempDir()
+	for _, value := range []string{"", "HEAD", "refs/ai-sdlc/baseline", "not-hex", testBaseline + "~1"} {
+		t.Setenv(generatortools.BaselineCommitEnv, value)
+		if code := toolsMCP(toolArgs(executor.SummaryFile(workspace)), workspace, strings.NewReader(""), io.Discard); code != 2 {
+			t.Fatalf("accepted baseline %q: %d", value, code)
+		}
+	}
 }
 
 // tools-mcp refuses any done file but SCC's summary in its workspace, so it
 // cannot be pointed at a file that never appears (and SCC never exits).
 func TestToolsMCPRefusesAnotherDoneFile(t *testing.T) {
 	workspace := t.TempDir()
+	t.Setenv(generatortools.BaselineCommitEnv, testBaseline)
 	for _, args := range [][]string{
 		toolArgs(filepath.Join(workspace, "run", "other.json")),
 		toolArgs(executor.SummaryFile(executor.WorkspaceDirectory)),
@@ -39,6 +58,7 @@ func TestToolsMCPRefusesAnotherDoneFile(t *testing.T) {
 func TestToolsMCPExitsCleanlyOnceSCCWritesItsSummary(t *testing.T) {
 	for _, withCall := range []bool{false, true} {
 		workspace := t.TempDir()
+		t.Setenv(generatortools.BaselineCommitEnv, testBaseline)
 		if err := os.Mkdir(filepath.Join(workspace, "run"), 0o700); err != nil {
 			t.Fatal(err)
 		}

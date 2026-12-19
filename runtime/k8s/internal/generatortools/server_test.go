@@ -151,6 +151,17 @@ func TestSpecValidation(t *testing.T) {
 	}
 }
 
+// headCommit returns the repository's HEAD commit id, the baseline the
+// fixtures pass to GitCandidate as the launcher passes it (issue #894).
+func headCommit(t *testing.T, git, repo string) string {
+	t.Helper()
+	out, err := exec.Command(git, "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func TestGitCandidateDiffsAgainstTheBaselineWithoutTouchingTheIndex(t *testing.T) {
 	git, err := exec.LookPath("git")
 	if err != nil {
@@ -170,9 +181,10 @@ func TestGitCandidateDiffsAgainstTheBaselineWithoutTouchingTheIndex(t *testing.T
 	run("add", "-A")
 	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
 	run("update-ref", BaselineRef, "HEAD")
+	baseline := headCommit(t, git, repo)
 	os.WriteFile(filepath.Join(repo, "A.java"), []byte("class A { int x; }\n"), 0o644)
 	os.WriteFile(filepath.Join(repo, "B.java"), []byte("class B {}\n"), 0o644)
-	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, baseline)(context.Background())
 	if err != nil || !strings.Contains(diff, "+class A { int x; }") || !strings.Contains(diff, "+++ b/B.java") {
 		t.Fatal("candidate diff", err, diff)
 	}
@@ -186,13 +198,59 @@ func TestGitCandidateDiffsAgainstTheBaselineWithoutTouchingTheIndex(t *testing.T
 	// committed change is still a change against the baseline.
 	run("add", "-A")
 	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "generator work")
-	diff, err = GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
+	diff, err = GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, baseline)(context.Background())
 	if err != nil || !strings.Contains(diff, "+class A { int x; }") || !strings.Contains(diff, "+++ b/B.java") {
 		t.Fatal("a commit emptied the candidate diff", err, diff)
 	}
 	os.WriteFile(filepath.Join(repo, "C.txt"), bytes.Repeat([]byte("x\n"), MaxDiffBytes), 0o644)
-	if _, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background()); err == nil {
+	if _, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, baseline)(context.Background()); err == nil {
 		t.Fatal("accepted an oversized candidate")
+	}
+}
+
+// The baseline a candidate is diffed against is the commit the launcher
+// resolved before the generation ran, not the baseline ref it could repoint
+// (issue #894).
+func TestGitCandidateDiffsAgainstThePassedBaselineNotTheRef(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	repo, scratch := t.TempDir(), t.TempDir()
+	run := func(args ...string) {
+		command := exec.Command(git, args...)
+		command.Dir = repo
+		command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+scratch)
+		if out, err := command.CombinedOutput(); err != nil {
+			t.Fatal(args, string(out))
+		}
+	}
+	os.WriteFile(filepath.Join(repo, "A.java"), []byte("class A {}\n"), 0o644)
+	run("init", "-q", "--initial-branch=ai-sdlc-baseline")
+	run("add", "-A")
+	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
+	run("update-ref", BaselineRef, "HEAD")
+	baseline := headCommit(t, git, repo)
+	// A generator that can run git repoints the baseline ref at a commit
+	// holding the change it wants hidden from the candidate.
+	os.WriteFile(filepath.Join(repo, "A.java"), []byte("class A { int x; }\n"), 0o644)
+	run("add", "-A")
+	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "generator work")
+	run("update-ref", BaselineRef, "HEAD")
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, baseline)(context.Background())
+	if err != nil || !strings.Contains(diff, "+class A { int x; }") {
+		t.Fatal("the repointed baseline ref hid the change", err, diff)
+	}
+	// The same staged tree against the repointed ref is an empty diff: the
+	// check is not vacuous.
+	if raw, err := exec.Command(git, "-C", repo, "diff", "--cached", BaselineRef).Output(); err != nil || len(raw) != 0 {
+		t.Fatal("fixture: the repointed ref does not hide the change", string(raw), err)
+	}
+	// A baseline that is not a commit id is refused rather than resolved.
+	for _, bad := range []string{"", "HEAD", "main", "deadbeef", strings.Repeat("0", 40) + "~1", "-c"} {
+		if _, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, bad)(context.Background()); err == nil {
+			t.Fatalf("accepted baseline %q", bad)
+		}
 	}
 }
 
@@ -219,10 +277,11 @@ func TestGitCandidateSendsRenamesAsDeleteAndAdd(t *testing.T) {
 	run("add", "-A")
 	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
 	run("update-ref", BaselineRef, "HEAD")
+	baseline := headCommit(t, git, repo)
 	if err := os.Rename(filepath.Join(repo, "A.java"), filepath.Join(repo, "Moved.java")); err != nil {
 		t.Fatal(err)
 	}
-	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, baseline)(context.Background())
 	if err != nil || strings.Contains(diff, "rename from") || !strings.Contains(diff, "deleted file mode 100644") ||
 		!strings.Contains(diff, "new file mode 100644") || !strings.Contains(diff, "+++ b/Moved.java") {
 		t.Fatal("rename not sent as delete and add", err, diff)
@@ -254,12 +313,13 @@ func TestGitCandidateIgnoresAPlantedGitDirectory(t *testing.T) {
 	run(repo, "add", "-A")
 	run(repo, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
 	run(repo, "update-ref", BaselineRef, "HEAD")
+	baseline := headCommit(t, git, repo)
 	run(parent, "init", "-q", evil)
 	run(evil, "config", "filter.evil.clean", "touch "+marker+"; cat")
 	run(evil, "config", "filter.evil.required", "true")
 	os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* filter=evil\n"), 0o644)
 	os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: "+filepath.Join(evil, ".git")+"\n"), 0o644)
-	diff, err := GitCandidate(git, gitDir, repo, scratch)(context.Background())
+	diff, err := GitCandidate(git, gitDir, repo, scratch, baseline)(context.Background())
 	if _, statErr := os.Stat(marker); statErr == nil {
 		t.Fatal("the planted clean filter ran")
 	}

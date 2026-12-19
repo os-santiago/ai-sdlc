@@ -8,14 +8,41 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // BaselineRef is the commit the executor records over the imported source
 // before generation (internal/executor InitializeBaseline). It is a ref
 // outside the checked-out branch, so a generator commit does not move it and
-// committed changes stay in the candidate diff.
+// committed changes stay in the candidate diff. A generation with a shell
+// can still repoint the ref (the Git directory is its own), so no trusted
+// call reads it: the launcher resolves the baseline commit once, before SCC
+// starts, and passes the object id to every caller (issue #894).
 const BaselineRef = "refs/ai-sdlc/baseline"
+
+// BaselineCommitEnv is the environment variable that carries the resolved
+// baseline commit to the tools server: the launcher sets it in SCC's
+// environment (resolved by InitializeBaseline before SCC starts), and SCC's
+// shell allowlist (launchEnvironment's run_shell allowedEnvVars) keeps it
+// from the generation's commands. The tools server refuses to run without a
+// valid one rather than falling back to the generator-writable BaselineRef.
+const BaselineCommitEnv = "AI_SDLC_BASELINE_COMMIT"
+
+// CommitID reports whether s names a commit the way a trusted git call may
+// receive it: 40 (SHA-1) or 64 (SHA-256) lowercase hexadecimal digits, never
+// a ref, a search expression or an option.
+func CommitID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // EmptyTree is Git's empty tree object. Passed as --attr-source, it makes Git
 // read no .gitattributes from the repository, so no filter, textconv or diff
@@ -29,38 +56,97 @@ const EmptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 // (SectionPath), and path, line-ending and mode handling that the
 // generation's Git config cannot change (core.ignorecase=true would hide a
 // case-variant file from the staged view while the export still ships it).
+// core.excludesFile=/dev/null keeps the global ignore file from changing what
+// a candidate stages or the prune lists: only the work tree's own .gitignore
+// files apply.
 var GitHardening = []string{"--attr-source=" + EmptyTree, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
 	"-c", "core.attributesFile=/dev/null", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
-	"-c", "core.ignorecase=false", "-c", "core.autocrlf=false", "-c", "core.fileMode=true"}
+	"-c", "core.ignorecase=false", "-c", "core.autocrlf=false", "-c", "core.fileMode=true", "-c", "core.excludesFile=/dev/null"}
 
 // ErrGitAttributes refuses a candidate while the Git directory holds an
-// info/attributes file: Git always reads it (--attr-source and
-// core.attributesFile do not replace it), so a generation with a shell could
-// name a filter there that changes what is staged. The baseline's Git
-// directory is created from an empty template, so the file exists only when
-// the generation wrote it.
+// info/attributes file. Trusted calls run against a fresh per-call Git
+// directory (FreshGitDir), so the file cannot reach them; the refusal stands
+// because the baseline's Git directory is created from an empty template, and
+// the file exists only when the generation wrote it.
 var ErrGitAttributes = errors.New("the generation's Git directory holds info/attributes")
 
 // MaxDiffBytes bounds a candidate diff (the catalog's apply-candidate limit).
 const MaxDiffBytes = 768 * 1024
 
+// FreshGitDir creates a per-call Git directory under scratch through which
+// every trusted git call sees the generation's objects but nothing else it
+// controls (issue #894): an empty configuration file, so no filter, textconv,
+// diff driver, include.path, fsmonitor or hook the generation wrote in
+// gitDir's config can apply (per-key overrides cannot cover drivers with
+// arbitrary names), an objects directory whose info/alternates names the
+// generation's own objects for reads (newly written objects go to the fresh
+// directory, which the caller removes), and no refs or info files at all, so
+// its info/attributes and info/exclude never apply. The directory is a Git
+// directory only by its shape (HEAD, config, objects, refs): a call needs
+// the baseline's object id, passed in, never a ref the generation can write.
+func FreshGitDir(scratch, gitDir string) (string, error) {
+	dir, err := os.MkdirTemp(scratch, "ai-sdlc-git-")
+	if err != nil {
+		return "", err
+	}
+	objects := filepath.Join(gitDir, "objects")
+	absolute, err := filepath.Abs(objects)
+	if err != nil || strings.ContainsAny(absolute, "\n") {
+		os.RemoveAll(dir)
+		return "", errors.New("the generation's objects path is unusable")
+	}
+	failed := func(err error) (string, error) {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "objects", "info"), 0700); err != nil {
+		return failed(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "objects", "pack"), 0700); err != nil {
+		return failed(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "refs", "heads"), 0700); err != nil {
+		return failed(err)
+	}
+	for name, body := range map[string][]byte{
+		"HEAD":   []byte("ref: refs/heads/ai-sdlc\n"),
+		"config": {},
+		filepath.Join("objects", "info", "alternates"): append([]byte(absolute), '\n'),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0600); err != nil {
+			return failed(err)
+		}
+	}
+	return dir, nil
+}
+
 // GitCandidate returns a Candidate that diffs the working tree, including new
-// files, against the baseline commit. It stages into a private index file so
-// the generator's own index is untouched, and refuses a diff over the bound.
-// gitDir is the generation's Git directory: Git never discovers one from the
-// repository, so a .git file or directory the generator planted there (which
-// could name a configuration with a clean filter or other program) is ignored.
-func GitCandidate(gitPath, gitDir, repository, scratch string) Candidate {
+// files, against baseline, the baseline commit's object id resolved before
+// the generation ran (InitializeBaseline). It stages into a private index
+// file so the generator's own index is untouched, and refuses a diff over the
+// bound. gitDir is the generation's Git directory: every call runs against a
+// fresh directory built from it (FreshGitDir), so Git never reads a
+// configuration, attributes or excludes file the generator wrote, and a .git
+// file or directory planted in the repository is ignored too.
+func GitCandidate(gitPath, gitDir, repository, scratch, baseline string) Candidate {
 	return func(ctx context.Context) (string, error) {
 		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
+		if !CommitID(baseline) {
+			return "", errors.New("baseline unavailable")
+		}
 		if _, err := os.Lstat(filepath.Join(gitDir, "info", "attributes")); !errors.Is(err, os.ErrNotExist) {
 			return "", ErrGitAttributes
 		}
+		fresh, err := FreshGitDir(scratch, gitDir)
+		if err != nil {
+			return "", errors.New("baseline unavailable")
+		}
+		defer os.RemoveAll(fresh)
 		index := filepath.Join(scratch, "ai-sdlc-tool-index")
 		defer os.Remove(index)
 		env := append(os.Environ(), "GIT_INDEX_FILE="+index, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1",
-			"GIT_TERMINAL_PROMPT=0", "GIT_DIR="+gitDir, "GIT_WORK_TREE="+repository)
+			"GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_DIR="+fresh, "GIT_WORK_TREE="+repository)
 		git := func(args ...string) ([]byte, error) {
 			command := exec.CommandContext(ctx, gitPath, append(append(append([]string{}, GitHardening...), "-c", "core.quotePath=false"), args...)...)
 			command.Dir, command.Env = repository, env
@@ -69,13 +155,13 @@ func GitCandidate(gitPath, gitDir, repository, scratch string) Candidate {
 			err := command.Run()
 			return out.Bytes(), err
 		}
-		if _, err := git("read-tree", BaselineRef); err != nil {
+		if _, err := git("read-tree", baseline); err != nil {
 			return "", errors.New("baseline unavailable")
 		}
 		if _, err := git("add", "-A", "--", "."); err != nil {
 			return "", errors.New("cannot stage the candidate")
 		}
-		diff, err := git("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", BaselineRef)
+		diff, err := git("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", baseline)
 		if err != nil && len(diff) <= MaxDiffBytes {
 			return "", errors.New("cannot diff the candidate")
 		}

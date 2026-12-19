@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/generatortools"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/workspacebundle"
 )
@@ -27,18 +26,20 @@ var maxScopeCheckBytes = MaxSnapshotBytes
 var errScopeCheck = errors.New("scope check unavailable")
 
 // workspaceScopeChanges lists the workspace's changes against the baseline
-// commit as the publication scope rules see them. The paths are the ones
+// commit baseline (resolved before the generation ran, never a ref it can
+// repoint) as the publication scope rules see them. The paths are the ones
 // GitCandidate stages (baseline files whatever the ignore rules say, and the
 // new files they do not ignore), which is exactly what the exported
 // workspace holds once alignExport prunes the ignored ones (issue #1099), so
 // the changes are the delta verification builds from the export. Git only
 // lists the changed paths and their baseline modes, against a private index
-// (no attributes, filters or hooks apply: GitHardening); each new file's mode
+// and a fresh Git directory (no attributes, filters or hooks apply:
+// GitHardening and generatortools.FreshGitDir); each new file's mode
 // and content are read from the repository as the export reads them,
 // through an os.Root that never follows a link. A Git directory with an
-// info/attributes file, which Git always reads, cannot be trusted to list
-// every changed path, so the check cannot tell.
-func workspaceScopeChanges(ctx context.Context, parent string) ([]project.ScopeChange, error) {
+// info/attributes file still marks a generation tampering with Git's
+// internals, so the check cannot tell.
+func workspaceScopeChanges(ctx context.Context, parent, baseline string) ([]project.ScopeChange, error) {
 	ctx, cancel := context.WithTimeout(ctx, scopeCheckBound)
 	defer cancel()
 	if _, err := os.Lstat(filepath.Join(parent, "git", "info", "attributes")); !errors.Is(err, os.ErrNotExist) {
@@ -49,13 +50,13 @@ func workspaceScopeChanges(ctx context.Context, parent string) ([]project.ScopeC
 	if err := os.Remove(index); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, errScopeCheck
 	}
-	if _, err := workspaceGit(ctx, parent, index, 0, nil, "read-tree", generatortools.BaselineRef); err != nil {
+	if _, err := workspaceGit(ctx, parent, index, 0, nil, "read-tree", baseline); err != nil {
 		return nil, errScopeCheck
 	}
 	if _, err := workspaceGit(ctx, parent, index, 0, nil, "add", "-A", "--", "."); err != nil {
 		return nil, errScopeCheck
 	}
-	raw, err := workspaceGit(ctx, parent, index, maxListingBytes, nil, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", generatortools.BaselineRef)
+	raw, err := workspaceGit(ctx, parent, index, maxListingBytes, nil, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", baseline)
 	if err != nil {
 		return nil, errScopeCheck
 	}
@@ -163,9 +164,9 @@ func changedPaths(changes []project.ScopeChange) []string {
 // on the generation's workspace, with SCC's continuation run by
 // runGeneration under the generation's ends (the controller's stop and the
 // mailbox's call budget).
-func scopeChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun) (sccRun, int, int) {
+func scopeChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop ends, env []string, prompt string, started time.Time, tail *stderrTail, end sccRun, baseline string) (sccRun, int, int) {
 	run := func(args []string) sccRun { return runGeneration(runCtx, p, stop, env, args, tail) }
-	return scopeCheck(ctx, runCtx, WorkspaceDirectory, a, p, prompt, started, end, run)
+	return scopeCheck(ctx, runCtx, WorkspaceDirectory, a, p, prompt, started, end, run, baseline)
 }
 
 // scopeCheck is the scope check of the workspace under parent. While the
@@ -178,13 +179,13 @@ func scopeChecked(ctx, runCtx context.Context, a Assignment, p Profile, stop end
 // on its own, or that the run's own time cuts, gets the finished candidate
 // restored and is salvaged (exit 28), exactly as the build check's, so no
 // build check runs after it.
-func scopeCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, run func(args []string) sccRun) (sccRun, int, int) {
+func scopeCheck(ctx, runCtx context.Context, parent string, a Assignment, p Profile, prompt string, started time.Time, end sccRun, run func(args []string) sccRun, baseline string) (sccRun, int, int) {
 	summary := SummaryFile(parent)
 	steps, readable := summarySteps(summary)
 	if !readable {
 		return end, 0, 0
 	}
-	changes, err := workspaceScopeChanges(runCtx, parent)
+	changes, err := workspaceScopeChanges(runCtx, parent, baseline)
 	if err != nil {
 		return end, 0, 0
 	}
@@ -202,7 +203,7 @@ func scopeCheck(ctx, runCtx context.Context, parent string, a Assignment, p Prof
 	if err != nil || os.WriteFile(continued, append(original, ScopeCheckNote(violations, changedPaths(changes))...), 0600) != nil {
 		return end, 0, 0
 	}
-	finished, err := snapshotWorkspace(runCtx, parent)
+	finished, err := snapshotWorkspace(runCtx, parent, baseline)
 	// The snapshot takes time of its own: the budget is measured again.
 	plan, fits := buildNudge(p, 0, 1, steps, 0, time.Since(started))
 	if err != nil || !fits || os.Rename(summary, parent+"/run/summary-scope.json") != nil {

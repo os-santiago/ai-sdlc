@@ -163,11 +163,27 @@ def narrow_tools(request, allowed):
     return narrowed, len(request["tools"]) - len(kept)
 
 
+# SCC's ACTION_MARKUP_RE (sc-agent-cli src/utils/embedded-tool-calls.ts at the
+# pinned revision, the gate modelmailbox's embeddedMarkup mirrors): content it
+# matches is parsed for tool calls, so when the request offers a tool surface
+# the gateway refuses it exactly as the mailbox does (issue #894). Python's \s
+# matches Unicode spaces and its case folding is a superset of the JavaScript
+# non-Unicode /i, so this matches at least what SCC matches.
+EMBEDDED_MARKUP = re.compile(
+    r"<\|channel\||</?(?:[a-zA-Z][\w-]*:)?(?:tool_call|invoke|function_calls|function_call)\b"
+    r"|<function[\s\x0b\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff=>]",
+    re.IGNORECASE)
+
+
 def assistant_message(content, proposed, names):
     """Shared, bounded OpenAI assistant message; proposals are never executed here."""
     if (not isinstance(content, str) or len(content.encode()) > 64 * 1024
             or not isinstance(proposed, list) or len(proposed) > 8):
         raise ValueError("invalid completion")
+    if names and EMBEDDED_MARKUP.search(content):
+        # The request offers tools: SCC would recover calls embedded in this
+        # content as markup, bypassing the exact-name check on proposed calls.
+        raise ValueError("tool-call markup in content")
     calls = []
     call_prefix = uuid.uuid4().hex
     for index, call in enumerate(proposed):
