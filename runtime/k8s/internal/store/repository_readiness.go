@@ -533,6 +533,100 @@ func (db *DB) YieldReadiness(ctx context.Context, claim ReadinessClaim) (bool, e
 	return true, nil
 }
 
+// DeferReadiness gives up a claimed attempt while the CI cache fill of its
+// base revision has not finished (issue #1511): the record returns to
+// pending, the attempt is not counted, and it is due again after delay. It
+// keeps started_at, so the gate holds the record as checking (claimed) rather
+// than failing open as unclaimed; its hold bound still runs from the
+// request. It reports false when the lease was lost.
+func (db *DB) DeferReadiness(ctx context.Context, claim ReadinessClaim, delay time.Duration) (bool, error) {
+	if !validReadinessKey(claim.Repository, claim.BaseRevision) || claim.Token == "" || delay < time.Second || delay > time.Hour {
+		return false, ErrReadiness
+	}
+	if AssertComponent(ctx, db.Pool, "worker") != nil {
+		return false, ErrReadiness
+	}
+	var state string
+	err := db.Pool.QueryRowContext(ctx, `UPDATE repository_readiness SET state='pending',attempts=GREATEST(attempts-1,0),lease_token=NULL,lease_until=NULL,
+  next_attempt_at=clock_timestamp()+$4::bigint*interval '1 second'
+ WHERE repository=$1 AND base_revision=$2 AND lease_token=$3 AND state='running' RETURNING state`,
+		claim.Repository, claim.BaseRevision, claim.Token, int64(delay/time.Second)).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, ErrReadiness
+	}
+	return true, nil
+}
+
+// CacheIncompleteAttempt is the repository's current record whose effective
+// result is cache-incomplete (not-ready, or an error that kept it), as the
+// worker reads it to re-check after the CI cache fill completes.
+type CacheIncompleteAttempt struct {
+	BaseRevision string
+	// StartedAt is when the attempt that recorded the result was claimed.
+	StartedAt  time.Time
+	FinishedAt time.Time
+}
+
+// CacheIncompleteReadiness returns the repository's newest record (by
+// request, superseded ones aside) when its effective result is
+// cache-incomplete and it finished within window, or false.
+func (db *DB) CacheIncompleteReadiness(ctx context.Context, repository string, window time.Duration) (CacheIncompleteAttempt, bool, error) {
+	if !laneRepository.MatchString(repository) || window < time.Minute || window > 24*time.Hour {
+		return CacheIncompleteAttempt{}, false, ErrReadiness
+	}
+	if AssertComponent(ctx, db.Pool, "worker") != nil {
+		return CacheIncompleteAttempt{}, false, ErrReadiness
+	}
+	var a CacheIncompleteAttempt
+	err := db.Pool.QueryRowContext(ctx, `SELECT base_revision,started_at,finished_at FROM repository_readiness r
+ WHERE r.repository=$1 AND r.state IN ('not-ready','error') AND r.effective_result='`+CauseCacheIncomplete+`' AND r.started_at IS NOT NULL
+  AND r.finished_at>clock_timestamp()-$2::bigint*interval '1 second'
+  AND NOT EXISTS (SELECT 1 FROM repository_readiness n WHERE n.repository=$1 AND n.requested_at>r.requested_at AND n.state<>'superseded')
+ ORDER BY r.requested_at DESC LIMIT 1`, repository, int64(window/time.Second)).Scan(&a.BaseRevision, &a.StartedAt, &a.FinishedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CacheIncompleteAttempt{}, false, nil
+	}
+	if err != nil {
+		return CacheIncompleteAttempt{}, false, ErrReadiness
+	}
+	return a, true, nil
+}
+
+// RecheckReadinessAfterFill is the worker's automatic re-check of a
+// cache-incomplete result once the CI cache fill of its base revision
+// completed (issue #1511): the record returns to pending with no attempts,
+// only when it is the repository's newest record, its effective result is
+// cache-incomplete and the attempt that recorded it was claimed before the
+// fill completed (completed). The re-check's own attempt is claimed after
+// completed, so one fill completion re-checks a record at most once; a later
+// completion of the revision's fill may re-check it again. The effective
+// result is kept: issues stay held under cache-incomplete until the re-check
+// records another result. It reports whether the record was returned to
+// pending.
+func (db *DB) RecheckReadinessAfterFill(ctx context.Context, repository, base string, completed time.Time) (bool, error) {
+	if !validReadinessKey(repository, base) || completed.IsZero() {
+		return false, ErrReadiness
+	}
+	if AssertComponent(ctx, db.Pool, "worker") != nil {
+		return false, ErrReadiness
+	}
+	var state string
+	err := db.Pool.QueryRowContext(ctx, `UPDATE repository_readiness r SET state='pending',cause='',attempts=0,next_attempt_at=clock_timestamp(),started_at=NULL,finished_at=NULL
+ WHERE r.repository=$1 AND r.base_revision=$2 AND r.state IN ('not-ready','error') AND r.effective_result='`+CauseCacheIncomplete+`' AND r.started_at<$3
+  AND NOT EXISTS (SELECT 1 FROM repository_readiness n WHERE n.repository=$1 AND n.requested_at>r.requested_at AND n.state<>'superseded')
+ RETURNING r.state`, repository, base, completed).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, ErrReadiness
+	}
+	return true, nil
+}
+
 // FinishReadiness records an attempt's outcome under its lease, exactly once:
 // a named result (ready or not-ready), or an infrastructure error, which
 // returns the record to pending after ReadinessBackoff while attempts remain
