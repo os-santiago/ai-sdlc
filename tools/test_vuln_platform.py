@@ -1289,5 +1289,101 @@ class ManagementKeyTests(unittest.TestCase):
         self.assertNotIn(by_name(doc, GUAVA)['fingerprint'], platform_issues(result)[0]['findings'])
 
 
+# ------------------------------------------------------------- presence, not truthiness (#1498 audit round 6)
+
+DEMO_POM = ('<?xml version="1.0" encoding="UTF-8"?><project xmlns="http://maven.apache.org/POM/4.0.0">'
+            '<modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>demo</artifactId>'
+            '<version>1</version><packaging>pom</packaging><dependencyManagement><dependencies>'
+            '<dependency><groupId>io.quarkus.platform</groupId><artifactId>quarkus-bom</artifactId>'
+            '<version>3.32.1</version><type>pom</type><scope>import</scope></dependency>'
+            '<dependency><groupId>org.example</groupId><artifactId>a-bom</artifactId><version>1.0</version>'
+            '<type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement>'
+            '<dependencies>{dependency}</dependencies></project>')
+DEMO_GUAVA = '<dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>{extra}</dependency>'
+
+
+def two_import_files(candidate_extra):
+    """quarkus-bom (3.40.2.1 with candidate_extra after Guava's artifactId) and org.example:a-bom:1.0
+    managing the default Guava key at 33.5.0-jre (metadata lists only 1.0)."""
+    files = recorded_files()
+    path = BOM_PATH.format(v='3.40.2.1')
+    if candidate_extra:
+        files[path] = files[path].replace(b'<artifactId>guava</artifactId>',
+                                          b'<artifactId>guava</artifactId>' + candidate_extra.encode(), 1)
+    files['org/example/a-bom/maven-metadata.xml'] = (
+        b'<?xml version="1.0" encoding="UTF-8"?><metadata><groupId>org.example</groupId><artifactId>a-bom</artifactId>'
+        b'<versioning><versions><version>1.0</version></versions></versioning></metadata>')
+    files['org/example/a-bom/1.0/a-bom-1.0.pom'] = EARLIER_BOM.format(
+        v='1.0', managed=managed_entry('com.google.guava', 'guava', '33.5.0-jre')).encode()
+    return files
+
+
+class PresenceTests(unittest.TestCase):
+    """An element that is present but empty or blank is a value Maven keeps, never the default."""
+
+    def plan(self, files, extra=''):
+        doc = document()
+        guava = by_name(doc, GUAVA)
+        guava['component']['relationship'] = 'direct'
+        doc['findings'] = [guava]
+        manifest = DEMO_POM.format(dependency=DEMO_GUAVA.format(extra=extra)).encode()
+        return run_plan(manifest=manifest, repository=memory_repository(files), doc=doc)[0]
+
+    def assert_refused(self, result):
+        self.assertEqual(platform_issues(result), [])
+        self.assertFalse(any(i['armed'] for i in result['issues']))
+        self.assertTrue(any(GUAVA in w and 'non-default type or classifier' in w and 'coverage cannot be proven' in w
+                            for w in result['warnings']), result['warnings'])
+
+    def test_the_auditor_probe_an_empty_classifier_in_the_candidate(self):
+        self.assert_refused(self.plan(two_import_files('<classifier/>')))
+
+    def test_the_absent_element_control(self):
+        upgrades = platform_issues(self.plan(two_import_files('')))
+        self.assertEqual([(i['armed'], i['title']) for i in upgrades],
+                         [(True, 'chore(deps): upgrade quarkus-bom from 3.32.1 to 3.40.2.1 (fixes 1 advisory)')])
+        self.assertTrue(any(line.startswith('| `com.google.guava:guava` | high | 33.5.0-jre | 33.7.2-android | '
+                                            '33.5.0-jre | 33.7.2-jre |') for line in coverage_table(upgrades[0])))
+        # An explicit default type is the default key too.
+        self.assertTrue(platform_issues(self.plan(two_import_files('<type>jar</type>')))[0]['armed'])
+        self.assertTrue(platform_issues(self.plan(two_import_files(''), '<type> jar </type>'))[0]['armed'])
+
+    def test_empty_and_blank_forms_on_either_side(self):
+        for extra in ('<classifier></classifier>', '<classifier>  </classifier>', '<classifier>\n</classifier>',
+                      '<type/>', '<type>  </type>', '<type>test-jar</type>'):
+            with self.subTest(side='candidate BOM', extra=extra):
+                self.assert_refused(self.plan(two_import_files(extra)))
+            with self.subTest(side='module', extra=extra):
+                self.assert_refused(self.plan(two_import_files(''), extra))
+
+    def test_structured_or_empty_bom_coordinates_refuse_the_bom(self):
+        cases = {'structured classifier': ('<artifactId>guava</artifactId>',
+                                           '<artifactId>guava</artifactId><classifier><x/></classifier>',
+                                           'structured coordinates'),
+                 'empty groupId': ('<groupId>com.google.guava</groupId>', '<groupId/>', 'without literal coordinates'),
+                 'missing artifactId': ('<artifactId>guava</artifactId>', '', 'without literal coordinates')}
+        for name, (old, new, reason) in cases.items():
+            with self.subTest(case=name):
+                files = two_import_files('')
+                path = BOM_PATH.format(v='3.40.2.1')
+                files[path] = files[path].replace(old.encode(), new.encode(), 1)
+                result = self.plan(files)
+                self.assertEqual(platform_issues(result), [])
+                self.assertTrue(any(reason in w and 'platform upgrade not planned' in w for w in result['warnings']),
+                                result['warnings'])
+
+    def test_an_empty_plugin_or_extension_group_is_not_the_default_group(self):
+        text = pom().decode().replace('<groupId>${quarkus.platform.group-id}</groupId>', '<groupId></groupId>', 1)
+        self.assertNotEqual(text, pom().decode())
+        result = run_plan(text.encode())[0]
+        self.assertEqual(platform_issues(result), [])
+        self.assertTrue(any('also read outside the import' in w for w in result['warnings']), result['warnings'])
+        extension = module_with('<extensions><extension><groupId/><artifactId>guava</artifactId>'
+                                '<version>1</version></extension></extensions>', '<build>')
+        result = run_plan(extension)[0]
+        self.assertEqual(platform_issues(result), [])
+        self.assertTrue(any('build extension with interpolated, structured or empty' in w for w in result['warnings']))
+
+
 if __name__ == '__main__':
     unittest.main()

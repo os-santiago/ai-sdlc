@@ -195,6 +195,11 @@ def _text(node):
     return (node.text or '').strip()
 
 
+def _default(text, default):
+    """Maven's default for an absent element only: an empty element keeps its (empty) value."""
+    return default if text is None else text
+
+
 def _leaf(node, name, where):
     return _text(_one(node, name, where))
 
@@ -275,7 +280,7 @@ def analyze_pom(raw):
     for dependency in root.iter():
         if _local(dependency.tag) != 'dependency':
             continue
-        values = {}
+        values, nodes = {}, {}
         for field in DEPENDENCY_FIELDS:
             node = _one(dependency, field, where)
             value = _text(node)
@@ -285,14 +290,14 @@ def analyze_pom(raw):
                     continue
                 raise PlatformError('The manifest declares a dependency with interpolated or structured coordinates; '
                                     'unknown coordinates cannot establish that a package is not pinned')
-            values[field] = value
+            values[field], nodes[field] = value, node
         package = f'{values.get("groupId")}:{values.get("artifactId")}'
         if _one(dependency, 'version', where) is not None:
             declared.add(package)
         elif id(dependency) in top_managed:
             # A management entry of the module without a version: the module, not the BOM, owns the key.
             refused.setdefault(package, f'{package} is managed without a version in the manifest')
-        if (values.get('type') or 'jar') != 'jar' or values.get('classifier'):
+        if not default_key(nodes, values):
             # Another management key of the same groupId:artifactId (type aliases such as test-jar or
             # ejb-client included): a finding names only groupId:artifactId, so it cannot be told apart.
             refused.setdefault(package, f'{package} has a variant with a non-default type or classifier in the manifest')
@@ -300,11 +305,12 @@ def analyze_pom(raw):
     # A build extension is resolved with its own version, outside dependencyManagement.
     for extension in root.iter():
         if _local(extension.tag) == 'extension' and _one(extension, 'artifactId', where) is not None:
-            pair = [_leaf(extension, f, where) for f in ('groupId', 'artifactId')]
-            if any(v is not None and '$' in v for v in pair):
-                raise PlatformError('The manifest declares a build extension with interpolated coordinates; '
-                                    'unknown coordinates cannot establish what it resolves')
-            package = f'{pair[0] or "org.apache.maven.plugins"}:{pair[1]}'
+            pair = [_default(_leaf(extension, 'groupId', where), 'org.apache.maven.plugins'),
+                    _leaf(extension, 'artifactId', where)]
+            if any(v is None or not COORDINATE.fullmatch(v) for v in pair):
+                raise PlatformError('The manifest declares a build extension with interpolated, structured or empty '
+                                    'coordinates; unknown coordinates cannot establish what it resolves')
+            package = f'{pair[0]}:{pair[1]}'
             refused.setdefault(package, f'{package} is a build extension in the manifest, outside dependencyManagement')
 
     # Exclusions remove a package from a path, so the module, not the BOM, decides whether and where it
@@ -400,7 +406,7 @@ def _property_readers(root, prop, bom, group, resolve):
             if parent is bom:
                 pass
             elif (depth in (5, 6) and list(prefix[:-1]) in plugin_parents
-                  and resolve(_leaf(parent, 'groupId', where) or 'org.apache.maven.plugins') == group):
+                  and resolve(_default(_leaf(parent, 'groupId', where), 'org.apache.maven.plugins')) == group):
                 artifact = resolve(_leaf(parent, 'artifactId', where))
                 if artifact is None:
                     return False
@@ -485,6 +491,12 @@ def check_bom_model(root, what):
 
 # ---------------------------------------------------------------- BOM and metadata
 
+def default_key(nodes, texts):
+    """Whether a dependency element has Maven's default management key: no type element or exactly
+    "jar", and no classifier element at all (an empty or blank classifier is the distinct key "jar:")."""
+    return (nodes['type'] is None or texts['type'] == 'jar') and nodes['classifier'] is None
+
+
 class Managed(dict):
     """group:artifact -> version for the default management key (type jar, no classifier), plus
     variants: the group:artifact pairs the BOM also manages under another type or classifier."""
@@ -509,24 +521,30 @@ def managed_versions(raw, what):
     managed = Managed()
     section = _path(root, what, 'dependencyManagement', 'dependencies')
     for dependency in _children(section, 'dependency') if section is not None else []:
-        group, artifact, version = (_leaf(dependency, 'groupId', what), _leaf(dependency, 'artifactId', what),
-                                    _leaf(dependency, 'version', what))
-        if any('$' in (_leaf(dependency, f, what) or '')
-               for f in ('groupId', 'artifactId', 'type', 'classifier', 'scope')):
-            # An interpolated coordinate could be any package, including one listed literally, and an
-            # interpolated scope could be import: it cannot establish what the BOM manages, so the
-            # BOM is refused.
-            raise PlatformError(f'{what} manages a package with interpolated coordinates')
-        if _leaf(dependency, 'scope', what) == 'import':
+        # Presence, not truthiness: an empty element is a value Maven keeps (an empty classifier makes the
+        # key "jar:", not "jar"), so absent and empty are never merged.
+        nodes = {f: _one(dependency, f, what) for f in DEPENDENCY_FIELDS}
+        texts = {f: _text(n) for f, n in nodes.items()}
+        for field in ('groupId', 'artifactId', 'type', 'classifier', 'scope'):
+            if nodes[field] is not None and texts[field] is None:
+                raise PlatformError(f'{what} manages a package with structured coordinates')
+            if '$' in (texts[field] or ''):
+                # An interpolated coordinate could be any package, including one listed literally, and an
+                # interpolated scope could be import: it cannot establish what the BOM manages, so the
+                # BOM is refused.
+                raise PlatformError(f'{what} manages a package with interpolated coordinates')
+        if texts['scope'] == 'import':
             # A nested BOM import manages packages this list does not show, and it is not walked.
             raise PlatformError(f'{what} imports another BOM, which is not read; coverage cannot be proven')
-        if _leaf(dependency, 'classifier', what) or (_leaf(dependency, 'type', what) or 'jar') != 'jar':
+        group, artifact, version = texts['groupId'], texts['artifactId'], texts['version']
+        if not (group is not None and artifact is not None and COORDINATE.fullmatch(group)
+                and COORDINATE.fullmatch(artifact)):
+            # An entry whose package cannot be named could be any package: it cannot establish absence.
+            raise PlatformError(f'{what} manages a package without literal coordinates')
+        if not default_key(nodes, texts):
             # Another management key of the package (groupId:artifactId:type:classifier): recorded, so a
             # finding that names only groupId:artifactId is never claimed for it.
-            if group and artifact:
-                managed.variants.add(f'{group}:{artifact}')
-            continue
-        if not (group and artifact and COORDINATE.fullmatch(group) and COORDINATE.fullmatch(artifact)):
+            managed.variants.add(f'{group}:{artifact}')
             continue
         # Interpolation is not resolved: an interpolated version is unknown (never a fix, never shown).
         version = version if valid_version(version) else None
