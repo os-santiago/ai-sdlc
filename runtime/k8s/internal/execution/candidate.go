@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidateformat"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/executor"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
@@ -142,6 +143,21 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 			return refuse(candidate.RefusalNoChange)
 		}
 	}
+	// The format step's attempt (format.go) decides here, on the exact tree
+	// the formatter ran on: the candidate is the formatted tree only when
+	// candidateformat.Apply accepts it, and the delta below binds that tree.
+	var format []byte
+	if l.format != nil {
+		if manifest, ok := project.Bound(assignment.Repository, l.prepared.projectSHA256); ok {
+			formatted, evidence := l.format.apply(manifest, source, result)
+			if assignment.Repair != nil && evidence.Outcome == candidateformat.Applied && evidence.OutputTreeSHA256 == assignment.Repair.Reference.ParentTreeSHA256 {
+				// A repair whose only difference from the rejected
+				// candidate was formatting addressed nothing.
+				return refuse(candidate.RefusalRepairUnchangedTree)
+			}
+			result, format = formatted, evidence.Encode()
+		}
+	}
 	delta, err := candidate.Build(source, result)
 	if err != nil {
 		return refuse(candidate.RefusalDeltaBuild)
@@ -170,6 +186,7 @@ func (l *Lifecycle) CaptureCandidateTraced(ctx context.Context, exported []byte,
 		return refuse(l.authorityRefusal(ctx))
 	}
 	l.captured = true
+	record.Format = string(format)
 	return record, nil
 }
 

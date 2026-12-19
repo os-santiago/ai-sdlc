@@ -80,6 +80,11 @@ type Verification struct {
 	// loopback (see Service). Omitted when absent, so manifests without
 	// them keep their canonical form, digest and verifier settings.
 	Services []Service `json:"services,omitempty"`
+	// Format is an optional deterministic formatter the runtime runs on a
+	// candidate before verification (see format.go). Omitted when absent,
+	// so manifests without it keep their canonical form, digest and
+	// verifier settings.
+	Format *Format `json:"format,omitempty"`
 }
 
 // Analysis declares static analysis commands (for example go vet ./...) that
@@ -631,6 +636,9 @@ func (m Manifest) Validate() error {
 	if m.Delivery != nil && m.Delivery.validate(m) != nil {
 		return ErrManifest
 	}
+	if m.Verification != nil && m.Verification.Format != nil && !m.Verification.Format.validFormatScope(m.Publication) {
+		return ErrManifest
+	}
 	if m.Publication.validate() != nil || m.Merge.validate() != nil || len(m.Recipes) > 8 {
 		return ErrManifest
 	}
@@ -686,6 +694,9 @@ func (v Verification) validate() error {
 		return ErrManifest
 	}
 	if v.Dependencies != nil && v.Dependencies.validate() != nil {
+		return ErrManifest
+	}
+	if v.Format != nil && v.Format.validate(v.WorkingDir) != nil {
 		return ErrManifest
 	}
 	if v.Dependencies != nil {
