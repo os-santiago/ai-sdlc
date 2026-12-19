@@ -3331,6 +3331,14 @@ class ProductionBootstrapTests(Base):
             'catalog': 'runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json',
             'modules': [{'name': 'otel-example-quarkus', 'path': '.', 'port': 8080, 'smoke': '/api/users', 'page': ''}]}
 
+    def test_schema_refuses_a_module_name_with_a_trailing_newline(self):
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        name_schema = schema['properties']['production']['properties']['modules']['items']['properties']['name']
+        validator = jsonschema.Draft202012Validator(name_schema)
+        self.assertTrue(validator.is_valid('otel-example'))
+        self.assertFalse(validator.is_valid('otel-example\n'))
+
     def test_another_repository_selects_the_roles_modules(self):
         """production.repository, catalog and modules select another
         repository's database-free modules for the role (#otel-example-quarkus)."""
