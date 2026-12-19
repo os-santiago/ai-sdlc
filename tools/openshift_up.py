@@ -260,6 +260,25 @@ PRODUCTION_EXPOSURES = ('nodeport', 'route')
 _DNS_SUBDOMAIN = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+')
 # The production role's module name grammar (roles/production/tasks/main.yml).
 _MODULE = re.compile(r'[a-z0-9]+([._-][a-z0-9]+)*')
+# production.repository, production.catalog and production.modules: another
+# repository's modules for the production role (roles/production/defaults:
+# ai_sdlc_production_repository, ai_sdlc_production_project and
+# ai_sdlc_production_modules). Modules without a database only: the
+# installer identity reads the production role's database Secrets by name
+# (installer_identity.PRODUCTION_SECRETS), which name the default modules.
+PRODUCTION_SOURCE_FIELDS = ('repository', 'catalog', 'modules')
+PRODUCTION_MODULE_REQUIRED = ('name', 'port', 'smoke')
+PRODUCTION_MODULE_OPTIONAL = ('path', 'page', 'nodePort')
+_PRODUCTION_REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}')
+# production.modules[].name (at most 63 characters): an RFC 1035 label, as it
+# names a Service, and a maven-image --image name (tekton_ci_run.IMAGE_NAME),
+# so no consecutive hyphens.
+_PRODUCTION_MODULE_NAME = re.compile(r'[a-z][a-z0-9]*(-[a-z0-9]+)*')
+# The production role's system label: the repository name, lowercased.
+_LABEL_VALUE = re.compile(r'[a-z0-9]([-a-z0-9_.]{0,61}[a-z0-9])?')
+_PRODUCTION_CATALOG = re.compile(r'runtime/k8s/deploy/tekton-ci/projects/[a-z0-9][a-z0-9._-]{0,99}\.json')
+_MODULE_PATH = re.compile(r'[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*')
+_REQUEST_PATH = re.compile(r'/[A-Za-z0-9/_.-]*')
 
 
 def flag_enabled(spec, key):
@@ -705,7 +724,7 @@ def validate_production(config):
     if 'production' not in config:
         return
     production = config['production']
-    _fields(production, 'production', ('exposure',), ('appsDomain', 'linkModule', 'bootstrap'))
+    _fields(production, 'production', ('exposure',), ('appsDomain', 'linkModule', 'bootstrap') + PRODUCTION_SOURCE_FIELDS)
     if production['exposure'] not in PRODUCTION_EXPOSURES:
         raise ValueError('production.exposure must be route or nodeport')
     if 'appsDomain' in production:
@@ -718,7 +737,81 @@ def validate_production(config):
             raise ValueError('production.' + extra[0] + ' applies to exposure route only')
     if production.get('linkModule') and not config['install'].get('flowConsole'):
         raise ValueError('production.linkModule requires install.flowConsole')
+    validate_production_source(production, config['install'].get('environment', 'ai-sdlc-production'))
     validate_production_bootstrap(config)
+
+
+def validate_production_source(production, namespace='ai-sdlc-production'):
+    """production.repository, catalog and modules: all three or none. The
+    catalog is a committed Tekton CI catalog of that repository; each module
+    names its image, Deployment and Service, its directory (path, a catalog
+    module key, "." for a root module; default the name), its port, its API
+    smoke path, its page (a path whose answer contains <html, default /;
+    empty: none) and, for nodeport exposure, its NodePort. No database."""
+    present = [k for k in PRODUCTION_SOURCE_FIELDS if k in production]
+    if not present:
+        return
+    if len(present) != len(PRODUCTION_SOURCE_FIELDS):
+        raise ValueError('production.repository, production.catalog and production.modules are set together')
+    repository = _string(production['repository'], 'production.repository', _PRODUCTION_REPOSITORY, 201)
+    if any(part in ('.', '..') for part in repository.split('/')):
+        raise ValueError('production.repository is invalid: ' + repository)
+    if not _LABEL_VALUE.fullmatch(repository.split('/')[-1].lower()):
+        raise ValueError('production.repository names the system label: its name, lowercased, must be a Kubernetes'
+                         ' label value (up to 63 characters, beginning and ending with a letter or digit)')
+    catalog = _string(production['catalog'], 'production.catalog', _PRODUCTION_CATALOG, 200)
+    import tekton_ci_run
+    try:
+        project = tekton_ci_run.load_project(install.ROOT / catalog)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError('production.catalog is not a valid Tekton CI catalog: ' + catalog + ' (' + str(error) + ')') from None
+    if project['repository'] != repository:
+        raise ValueError('production.catalog lists ' + project['repository'] + ', not production.repository')
+    modules = production['modules']
+    if not isinstance(modules, list) or not 1 <= len(modules) <= 8:
+        raise ValueError('production.modules must list 1 to 8 modules')
+    names, paths, ports = set(), set(), set()
+    for index, module in enumerate(modules):
+        where = 'production.modules[%d]' % index
+        _fields(module, where, PRODUCTION_MODULE_REQUIRED, PRODUCTION_MODULE_OPTIONAL)
+        name = _string(module['name'], where + '.name', _PRODUCTION_MODULE_NAME, 63)
+        if production['exposure'] == 'route' and (
+                len(name + '-' + namespace) > 63
+                or len(name + '-' + namespace + '.' + production.get('appsDomain', '')) > 253):
+            raise ValueError(where + '.name and the production namespace make a Route host label over 63'
+                             ' characters (<name>-<namespace>) or a host over 253')
+        path = module.get('path', name)
+        _string(path, where + '.path', None, 200)
+        if path != '.' and (not _MODULE_PATH.fullmatch(path) or any(part in ('.', '..') for part in path.split('/'))):
+            raise ValueError(where + '.path must be "." or a relative directory without dot segments')
+        entry = project['modules'].get(path)
+        if entry is None or entry['status'] != 'supported':
+            raise ValueError(where + ' builds ' + path + ', which is not a supported module of ' + catalog)
+        _integer(module['port'], where + '.port', 1, 65535)
+        _string(module['smoke'], where + '.smoke', _REQUEST_PATH, 256)
+        if 'page' in module and module['page'] != '':
+            _string(module['page'], where + '.page', _REQUEST_PATH, 256)
+        if production['exposure'] == 'nodeport':
+            if 'nodePort' not in module:
+                raise ValueError(where + '.nodePort is required with production.exposure nodeport')
+            ports.add(_integer(module['nodePort'], where + '.nodePort', 30000, 32767))
+        elif 'nodePort' in module:
+            raise ValueError(where + '.nodePort applies to production.exposure nodeport only')
+        if name in names or path in paths:
+            raise ValueError(where + ' repeats a module name or directory')
+        names.add(name)
+        paths.add(path)
+    if production['exposure'] == 'nodeport' and len(ports) != len(modules):
+        raise ValueError('production.modules must use distinct nodePort values')
+
+
+def production_modules(config):
+    """The module names the production role deploys: production.modules', or
+    the role's defaults (installer_identity.PRODUCTION_MODULES)."""
+    modules = config.get('production', {}).get('modules')
+    if modules is None:
+        return installer_identity.PRODUCTION_MODULES
+    return tuple(m['name'] for m in modules)
 
 
 def validate_storage(config):
@@ -752,6 +845,14 @@ def production_role_vars(config):
         values['ai_sdlc_production_database_storage_class'] = config['storage']['storageClass']
     if production['exposure'] == 'route':
         values['ai_sdlc_production_apps_domain'] = production.get('appsDomain', '')
+    if 'modules' in production:
+        values['ai_sdlc_production_repository'] = production['repository']
+        values['ai_sdlc_production_project'] = production['catalog']
+        values['ai_sdlc_production_modules'] = [
+            dict({'name': m['name'], 'port': m['port'], 'smoke': m['smoke']},
+                 **{key: m[field] for field, key in (('path', 'path'), ('page', 'page'), ('nodePort', 'node_port'))
+                    if field in m})
+            for m in production['modules']]
     return values
 
 
@@ -1785,9 +1886,10 @@ def production_plan(config):
         if (predicted is None and 'productionUrl' not in config['install'] and 'bootstrap' in config['production']
                 and config['production'].get('appsDomain')):
             module, origin = link_module_candidate(config)
-            if module is not None and module not in installer_identity.PRODUCTION_MODULES:
+            if module is not None and module not in production_modules(config):
                 plan['warning'] = (origin + ' names ' + module + ', which the production role does not deploy '
-                                   '(ai_sdlc_production_modules of roles/production/defaults/main.yml), so no '
+                                   '(production.modules, or ai_sdlc_production_modules of '
+                                   'roles/production/defaults/main.yml), so no '
                                    'link is predicted: the console waits for an admitted production Route and '
                                    'a rerun of up links it')
     return plan
@@ -3517,7 +3619,7 @@ def predicted_production_link(config):
     host is deterministic (#1217): production.bootstrap with route exposure
     and production.appsDomain, and the module production.linkModule names or
     the project manifest's only delivery module — provided the production
-    role deploys that module (installer_identity.PRODUCTION_MODULES, the
+    role deploys that module (production_modules: production.modules, or the
     role's ai_sdlc_production_modules; a module it does not deploy never gets
     a Route, #1225). {'module', 'host', 'url', 'from'} in the shape
     production_route_shape enforces and the role's module.yaml.j2 renders
@@ -3526,7 +3628,7 @@ def predicted_production_link(config):
     if not ('bootstrap' in production and production_exposure(config) == 'route' and production.get('appsDomain')):
         return None
     module, origin = link_module_candidate(config)
-    if module is None or module not in installer_identity.PRODUCTION_MODULES:
+    if module is None or module not in production_modules(config):
         return None
     namespace = config['install'].get('environment', 'ai-sdlc-production')
     host = module + '-' + namespace + '.' + production['appsDomain']

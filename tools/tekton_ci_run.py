@@ -9,7 +9,9 @@ Pipelines (installed by `./install.sh local --tekton-ci`, docs/operations/tekton
   npm-lock-update     update an npm lockfile with scripts disabled
   dependency-audit    known vulnerabilities of an npm lockfile or Maven module
   maven-image         package one module offline and push its runtime image to
-                      the delivery registry by digest (cluster administrators)
+                      the delivery registry by digest (cluster administrators);
+                      --module names the catalog module (its directory, "."
+                      for a root module), --image the image repository
 
 A catalog module with "browser": true runs maven-build-test in its -browser
 pipeline, whose maven step uses the pinned Playwright Java image (Chromium for
@@ -250,12 +252,15 @@ def image_selection(mode='zot', namespace='ai-sdlc-production', platform='kind')
     return delivery_registry.select(mode, platform=platform, namespace=namespace)
 
 
-def maven_image(repository, revision, module, base_image, registry_address, runtime_class=None, selection=None):
-    """selection None is zot: a base image there and the registry Service's
-    IPv4:port. internal: a base image under the delivery namespace's
-    integrated registry and registry-address equal to its host."""
+def maven_image(repository, revision, module, base_image, registry_address, runtime_class=None, selection=None, path=None):
+    """module is the image repository name; path the module directory it is
+    built from (None: module), "." for a root module. selection None is zot:
+    a base image there and the registry Service's IPv4:port. internal: a base
+    image under the delivery namespace's integrated registry and
+    registry-address equal to its host."""
     if not IMAGE_MODULE.fullmatch(module):
         raise ValueError('maven-image modules are one lowercase path segment (the image repository name)')
+    path = validate_path(module if path is None else path)
     if selection is None or selection['mode'] == 'zot':
         if not BASE_IMAGE.fullmatch(base_image):
             raise ValueError('Base image must be a delivery registry image pinned by digest: ' + DELIVERY_REGISTRY + '/<name>@sha256:<digest>')
@@ -272,6 +277,7 @@ def maven_image(repository, revision, module, base_image, registry_address, runt
         raise ValueError('maven-image pushes to the zot or the internal registry only')
     return pipeline_run('ai-sdlc-maven-image', repository, revision,
                         [{'name': 'module', 'value': module},
+                         {'name': 'path', 'value': path},
                          {'name': 'base-image', 'value': base_image},
                          {'name': 'registry-address', 'value': address}],
                         [{'name': 'maven-cache', 'persistentVolumeClaim': {'claimName': tekton_ci_install.cache_claim(repository.lower()), 'readOnly': True}}],
@@ -356,15 +362,17 @@ def base_head(repository, branch):
     return lines[0]
 
 
-def passed(observed, revision, registry=DELIVERY_REGISTRY):
+def passed(observed, revision, registry=DELIVERY_REGISTRY, image_name=None):
     """A run passes only when the pipeline succeeded, checked out the requested
     commit and its tool reported exit code 0. The tasks publish a summary even
     when the tool fails, so the pipeline's own verdict is not enough. An image
-    run must report its module's image in registry (the zot by default)."""
+    run must report its module's image in registry (the zot by default):
+    image_name, the requested image repository, or else the module the build
+    summary names."""
     summary = observed.get('summary') or {}
     if 'image' in observed:
         # An image run passes only with the pushed image of its own module.
-        module = summary.get('module')
+        module = summary.get('module') if image_name is None else image_name
         image = observed.get('image')
         built = (type(module) is str and IMAGE_MODULE.fullmatch(module) is not None and isinstance(image, str)
                  and re.fullmatch(re.escape(registry + '/' + module) + r'@sha256:[0-9a-f]{64}', image) is not None)
@@ -533,8 +541,8 @@ def render_from_args(args, project, browser=None):
         address = args.registry_address
         if address is None and selection['mode'] == 'internal':
             address = selection['host']
-        return maven_image(repository, args.revision, args.module, args.base_image or '', address or '',
-                           runtime_class, selection)
+        return maven_image(repository, args.revision, image_name(args), args.base_image or '', address or '',
+                           runtime_class, selection, args.module)
     return maven_dependencies(repository, args.revision, args.module, services, maven_args, args.maven_mirror_url, browser,
                               resolution=getattr(args, 'resolution', 'verify'))
 
@@ -574,6 +582,8 @@ def main(argv=None):
     parser.add_argument('--package', action='append', help='npm-lock-update update mode: a package name (npm update takes no versions)')
     parser.add_argument('--registry-url', default='', help='npm-lock-update: registry or proxy URL')
     parser.add_argument('--allow-unverified', action='store_true', help='Run a catalog module whose status is unverified')
+    parser.add_argument('--image', help='maven-image: the image repository name, one lowercase path segment; '
+                                        'defaults to --module, and is required for a root module (--module .)')
     parser.add_argument('--base-image', help='maven-image: runtime base, ' + DELIVERY_REGISTRY + '/<name>@sha256:<digest>')
     parser.add_argument('--registry-address', help='maven-image: delivery registry Service cluster IP and port (IPv4:port); '
                                                    'internal: the integrated registry host (the default)')
@@ -596,8 +606,9 @@ def main(argv=None):
         args.revision = args.revision or head
         if args.revision != head:
             raise ValueError('maven-dependencies must use the current base-branch head')
-    if args.pipeline != 'maven-image' and (args.delivery_registry != 'zot' or args.delivery_namespace != 'ai-sdlc-production'):
-        raise ValueError('--delivery-registry and --delivery-namespace apply to maven-image only')
+    if args.pipeline != 'maven-image' and (args.delivery_registry != 'zot' or args.delivery_namespace != 'ai-sdlc-production'
+                                           or args.image is not None):
+        raise ValueError('--image, --delivery-registry and --delivery-namespace apply to maven-image only')
     if args.pipeline == 'maven-image' and not args.revision:
         if project is None:
             raise ValueError('maven-image needs --revision or the project catalog to name its base branch')
@@ -651,6 +662,11 @@ def create(kubectl, rendered):
     return created
 
 
+def image_name(args):
+    """maven-image: the image repository, --image or else the module."""
+    return getattr(args, 'image', None) or args.module
+
+
 def image_registry(args):
     """The registry an image run must report its image in."""
     if getattr(args, 'pipeline', None) != 'maven-image':
@@ -661,7 +677,8 @@ def image_registry(args):
 
 def create_and_wait(kubectl, rendered, args):
     observed = wait(kubectl, create(kubectl, rendered)['metadata']['name'], args.wait)
-    observed['passed'] = passed(observed, args.revision, image_registry(args))
+    observed['passed'] = passed(observed, args.revision, image_registry(args),
+                                image_name(args) if getattr(args, 'pipeline', None) == 'maven-image' else None)
     return observed
 
 

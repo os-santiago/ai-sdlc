@@ -299,7 +299,9 @@ def htpasswd(s):
 
 def python3(s):
     if ARGS[:1] == ['tools/tekton_ci_run.py']:
-        module = option('--module')
+        # maven-image names the image with --image (its module directory
+        # with --module); the other pipelines name the module with --module.
+        module = option('--image') or option('--module')
         builds = s.setdefault('imageBuilds', [])
         builds.append(ARGS)
         save(s)

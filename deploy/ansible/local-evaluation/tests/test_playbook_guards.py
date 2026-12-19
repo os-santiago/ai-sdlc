@@ -1006,6 +1006,7 @@ class PlaybookGuards(unittest.TestCase):
                 self.end_headers()
 
             def do_GET(self):
+                test.served_paths.append(self.path)
                 body = b'<html>{"status":"UP"}</html>'
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(body)))
@@ -1025,6 +1026,7 @@ class PlaybookGuards(unittest.TestCase):
 
     def production(self, **variables):
         self.served_digest = ''
+        self.served_paths = []
         ports = [self.serve(), self.serve()]
         self.scenario.update({
             'productionNode': {'metadata': {'name': CLUSTER + '-control-plane'}, 'spec': {},
@@ -1040,6 +1042,92 @@ class PlaybookGuards(unittest.TestCase):
                        'smoke': PRODUCTION_SMOKE['rest-heroes']}]}
         values.update(variables)
         return values
+
+    def test_production_deploys_a_root_module_without_a_database(self):
+        """Another repository (#otel-example-quarkus): the catalog's root module
+        "." built into the image its name names, no database objects, Secret,
+        wait or datasource environment, and no page check."""
+        values = self.production(
+            ai_sdlc_production_repository='os-santiago/otel-example-quarkus',
+            ai_sdlc_production_project='runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json')
+        port = values['ai_sdlc_production_modules'][0]['node_port']
+        values['ai_sdlc_production_modules'] = [
+            {'name': 'otel-example-quarkus', 'path': '.', 'port': 8080, 'node_port': port, 'smoke': '/api/users', 'page': ''}]
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        (build,) = self.scenario['imageBuilds']
+        value = lambda flag: build[build.index(flag) + 1]
+        self.assertEqual((value('--module'), value('--image'), value('--repository'), value('--project')),
+                         ('.', 'otel-example-quarkus', 'os-santiago/otel-example-quarkus',
+                          'runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json'))
+        objects = self.applied_objects()
+        production = sorted((k[0], k[2]) for k in objects if k[1] == 'ai-sdlc-production')
+        self.assertEqual(production, [('Deployment', 'otel-example-quarkus'), ('NetworkPolicy', 'default-deny'),
+                                      ('NetworkPolicy', 'otel-example-quarkus'), ('Service', 'otel-example-quarkus')])
+        deployment = objects[('Deployment', 'ai-sdlc-production', 'otel-example-quarkus')]
+        self.assertEqual(deployment['metadata']['labels']['system'], 'otel-example-quarkus')
+        pod = deployment['spec']['template']['spec']
+        self.assertNotIn('initContainers', pod)
+        (container,) = pod['containers']
+        self.assertEqual(container['image'], 'registry.ai-sdlc-delivery.svc.cluster.local:5000/otel-example-quarkus@sha256:%064x' % 1)
+        self.assertEqual([e['name'] for e in container['env']], ['KUBERNETES_NAMESPACE', 'QUARKUS_OTEL_SDK_DISABLED'])
+        self.assertEqual(container['livenessProbe']['httpGet']['path'], '/api/users')
+        policy = objects[('NetworkPolicy', 'ai-sdlc-production', 'otel-example-quarkus')]['spec']
+        self.assertEqual(policy['ingress'], [{'ports': [{'protocol': 'TCP', 'port': 8080}]}])
+        self.assertEqual([rule['ports'][0]['port'] for rule in policy['egress']], [53], 'cluster DNS only')
+        # No database Secret is read or written, and only the application is waited for.
+        self.assertEqual(sorted(self.scenario['secrets']), ['ai-sdlc-ci/ai-sdlc-registry-push', 'ai-sdlc-delivery/registry-htpasswd'])
+        kubectl = [c['argv'] for c in self.calls if c['tool'] == 'kubectl']
+        self.assertFalse([a for a in kubectl if 'pvc' in a or ('secret' in a and 'get' in a and 'ai-sdlc-production' in a)])
+        production_rollouts = [a[a.index('status') + 1] for a in kubectl
+                               if 'rollout' in a and 'status' in a and a[a.index('-n') + 1] == 'ai-sdlc-production']
+        self.assertEqual(production_rollouts, ['deployment/otel-example-quarkus'])
+        self.assertEqual(sorted(set(self.served_paths)), ['/api/users', '/q/health/ready'], 'no page check')
+
+    def test_production_keeps_yaml_ambiguous_names_and_labels_strings(self):
+        """A module named "true" and the system label "123" stay strings in
+        every rendered object: the template quotes each interpolation."""
+        values = self.production(
+            ai_sdlc_production_repository='os-santiago/otel-example-quarkus', ai_sdlc_production_system='123',
+            ai_sdlc_production_project='runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json')
+        port = values['ai_sdlc_production_modules'][0]['node_port']
+        values['ai_sdlc_production_modules'] = [
+            {'name': 'true', 'path': '.', 'port': 8080, 'node_port': port, 'smoke': '/api/users', 'page': ''}]
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        objects = self.applied_objects()
+        self.assertEqual(sorted((k[0], k[2]) for k in objects if k[1] == 'ai-sdlc-production'),
+                         [('Deployment', 'true'), ('NetworkPolicy', 'default-deny'), ('NetworkPolicy', 'true'),
+                          ('Service', 'true')])
+        deployment = objects[('Deployment', 'ai-sdlc-production', 'true')]
+        for labels in (deployment['metadata']['labels'], deployment['spec']['template']['metadata']['labels'],
+                       objects[('Service', 'ai-sdlc-production', 'true')]['metadata']['labels']):
+            self.assertEqual((labels['system'], labels['app.kubernetes.io/name']), ('123', 'true'))
+        self.assertEqual(deployment['spec']['template']['spec']['containers'][0]['name'], 'true')
+
+    def test_production_refuses_partial_databases_and_unsafe_module_paths(self):
+        module = {'name': 'otel-example-quarkus', 'port': 8080, 'node_port': 30080, 'smoke': '/api/users'}
+        for bad in (dict(path='..'), dict(path='../x'), dict(path='a/../b'), dict(path='./a'), dict(path='/srv'),
+                    dict(path=''), dict(database='x'), dict(datasource='jdbc'), dict(database_user='u'),
+                    dict(database_service='otel-db'), dict(database_service='otel-db', database='x', database_user='u',
+                                                           datasource='h2'),
+                    dict(page='index.html')):
+            values = self.production()
+            values['ai_sdlc_production_modules'] = [dict(module, **bad)]
+            self.assertNotEqual(self.run_production(values), 0, bad)
+            self.assertIn('Invalid production module otel-example-quarkus', self.output, bad)
+            self.assert_no_production_write()
+        # The name is an RFC 1035 label (it names the Service) without
+        # consecutive hyphens (the maven-image --image name), and the system
+        # label a Kubernetes label value.
+        for name in ('otel_example', 'otel.example', '1otel', 'a--b', '-otel', 'otel-', 'a' * 64):
+            values = self.production()
+            values['ai_sdlc_production_modules'] = [dict(module, name=name)]
+            self.assertNotEqual(self.run_production(values), 0, name)
+            self.assertIn('Invalid production module ' + name, self.output, name)
+            self.assert_no_production_write()
+        for system in ('_app', 'app.', 'a' * 64):
+            self.assertNotEqual(self.run_production(self.production(ai_sdlc_production_system=system)), 0, system)
+            self.assertIn('Invalid production inputs', self.output, system)
+            self.assert_no_production_write()
 
     def run_production(self, values, check=False, verbose=False):
         code = self.run_playbook('production.yml', check=check, verbose=verbose, **values)

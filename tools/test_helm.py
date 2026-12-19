@@ -1614,6 +1614,32 @@ class ProjectManifestChartTests(unittest.TestCase):
         api = next(e for e in egress if e['to'][0].get('ipBlock', {}).get('cidr') == '10.96.0.1/32')
         self.assertEqual(sorted(p['port'] for p in api['ports']), [443, 6443])
 
+    def test_delivery_root_module_builds_its_own_directory(self):
+        """A root module (delivery.modules[].path "."): the image run names the
+        module and builds ".", and a refresh fills "." (CEL-tested in
+        internal/tektontasks/delivery_image_cel_test.go); the Deployment
+        policy keeps naming the image by the module name."""
+        section = dict(self.DELIVERY_SECTION, modules=[
+            {'name': 'otel-example-quarkus', 'path': '.', 'paths': ['src/main/java/**'], 'deployment': 'otel-example-quarkus',
+             'container': 'otel-example-quarkus', 'port': 8080, 'smoke': ['/q/health/ready', '/api/users']},
+            self.DELIVERY_SECTION['modules'][0]])
+        manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': section,
+                               'tekton': {'modules': {'.': {'services': ['none']}, 'rest-villains': {'services': ['postgres']}}}},
+                              separators=(',', ':'))
+        rendered = self.render_values(self.delivery_values({'enabled': True, 'dependencyRefresh': True}, manifest_json=manifest))
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        docs = [d for d in yaml.safe_load_all(rendered.stdout) if d]
+        policy = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-pipelineruns')
+        text = ' '.join(v['expression'] for v in policy['spec']['validations'])
+        self.assertNotIn('__', text)
+        self.assertIn('["otel-example-quarkus",".","rest-villains"]', text)
+        self.assertIn("m.value in {'otel-example-quarkus': '.', 'rest-villains': 'rest-villains'}", text)
+        self.assertIn("p.value == {'otel-example-quarkus': '.', 'rest-villains': 'rest-villains'}[m.value]", text)
+        self.assertIn("s.value == {'.': 'none', 'rest-villains': 'postgres'}[m.value]", text)
+        deployments = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-deployments')
+        self.assertIn("{'otel-example-quarkus': 'otel-example-quarkus', 'rest-villains': 'rest-villains'}",
+                      ' '.join(v['expression'] for v in deployments['spec']['validations']))
+
     def test_delivery_dependency_refresh_admits_only_reviewed_fills(self):
         manifest = json.dumps({'version': 'ai-sdlc.project/v1', 'repository': 'example/service', 'delivery': self.DELIVERY_SECTION,
                                'tekton': {'modules': {'rest-villains': {'services': ['postgres'], 'mavenArgs': ['-DskipITs=true', '-Dtest=!UI*']},

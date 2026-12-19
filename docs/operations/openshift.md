@@ -2092,6 +2092,35 @@ With `ai_sdlc_production_exposure: route`:
 The default, `nodeport`, renders the module manifests byte for byte as
 before.
 
+The role deploys quarkus-super-heroes' modules by default. `./install.sh
+openshift up` selects another repository's modules with three `production`
+fields, set together ([another repository](production-delivery.md#another-repository)):
+
+```json
+"production": {
+  "exposure": "route", "appsDomain": "apps.beta.example.net",
+  "linkModule": "otel-example-quarkus",
+  "repository": "os-santiago/otel-example-quarkus",
+  "catalog": "runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json",
+  "modules": [{"name": "otel-example-quarkus", "path": ".", "port": 8080,
+               "smoke": "/api/users", "page": ""}],
+  "bootstrap": {}
+}
+```
+
+up checks them before any change and passes them as
+`ai_sdlc_production_repository`, `ai_sdlc_production_project` and
+`ai_sdlc_production_modules` (it prints them among the role's variables).
+`catalog` must be a committed catalog of `repository`, and each module's
+`path` (default its `name`; `"."` for a root module) one of its `supported`
+modules. A module takes `name` (its Route, Service, Deployment and image),
+`port`, `smoke` (its API path), optionally `page` (a path whose answer
+contains `<html`, default `/`, empty for none) and, with `nodeport` exposure
+only, `nodePort`. These modules have no database: up's installer identity
+reads only the default modules' database Secrets. The project manifest's
+delivery module must use the same name (and `path`), so up predicts the
+console link for it.
+
 With the default platform, `kind`, the rest of the role is unchanged: it
 maps the zot registry on the production node's containerd, builds the base
 image with podman, and pins the database (UID 70) and application (UID 185)

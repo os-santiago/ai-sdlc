@@ -480,3 +480,9 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
   (`uses:` steps) is chosen by its name.
 - At most 512 test cases per report, a 600-second command timeout, a 1 GiB
   workspace for the tree and build output, and the publication limits above.
+- Production delivery (`--delivery`) builds Quarkus JVM fast-jars only, on
+  the reviewed JDK 25 runtime base, and the production role provisions no
+  database other than PostgreSQL. A single-module repository with `pom.xml`
+  at the root delivers through `delivery.modules[].path: "."`; its `%prod`
+  profile must start without other external services
+  ([production-delivery.md](operations/production-delivery.md#another-repository)).
