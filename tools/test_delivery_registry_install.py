@@ -436,6 +436,132 @@ class PushTaskTests(unittest.TestCase):
         result, calls, output, _ = self.run_attach(external(), [mismatch])
         self.assertEqual((result.returncode, len(calls), output), (1, 1, None))
 
+    def run_internal_attach(self, platform='linux amd64', attached=None, index_status=0):
+        """Run the internal (OpenShift integrated registry) attach step with a
+        stub oras that logs its calls, keeps the index the step pushes and
+        otherwise behaves as the registry observed on OpenShift 4.21."""
+        spec = self.task(registry.push_task(catalog_items(), internal()))['spec']
+        script = next(s for s in spec['steps'] if s['name'] == 'attach')['script']
+        image = IMAGE_DIGEST
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory, 'work')
+            work.mkdir()
+            document = b'{"bomFormat": "CycloneDX"}\n'
+            work.joinpath('sbom.cdx.json').write_bytes(document)
+            work.joinpath('image.digest').write_text(image)
+            work.joinpath('sbom.created').write_text('2024-12-20T02:00:00Z')
+            if platform is not None:
+                work.joinpath('image.platform').write_text(platform)
+            work.joinpath('oci/blobs/sha256').mkdir(parents=True)
+            work.joinpath('oci/blobs/sha256', image.split(':')[1]).write_bytes(IMAGE_MANIFEST)
+            work.joinpath('oci/index.json').write_text(oci_index(image))
+            Path(directory, 'token').write_text('stub-token')
+            sha = 'sha256:' + hashlib.sha256(document).hexdigest()
+            Path(directory, 'sha256').write_text(sha)
+            manifest = referrer_manifest(sha, len(document), image)
+            referrer = 'sha256:' + hashlib.sha256(manifest.encode()).hexdigest()
+            Path(directory, 'manifest').write_text(manifest)
+            Path(directory, 'attached').write_text(referrer if attached is None else attached)
+            log = Path(directory, 'oras.log')
+            Path(directory, 'oras').write_text(
+                '#!/bin/sh\ncase "$*" in *--oci-layout*) exec python3 "%(stub)s" "$@";; esac\n'
+                'printf \'%%s\\n\' "$*" >> "%(log)s"\n'
+                'case "$1 $2" in "login "*) cat > /dev/null;;'
+                ' "attach "*) cat "%(d)s/attached";;'
+                ' "manifest push") cp referrers.json "%(d)s/index.json"; exit %(is)d;;'
+                ' "discover "*) echo %(ref)s;;'
+                ' "manifest fetch") cat "%(d)s/manifest";;'
+                ' *) exit 3;; esac\n'
+                % {'log': log, 'd': directory, 'ref': referrer, 'stub': STUB_LAYOUT, 'is': index_status})
+            Path(directory, 'oras').chmod(0o755)
+            env = {'HOME': directory, 'MODULE': 'rest-villains', 'DOCKER_CONFIG': directory + '/config',
+                   'SHA256_RESULT': directory + '/sha256', 'RESULT': directory + '/result',
+                   'PATH': directory + ':/usr/bin:/bin'}
+            text = script.replace('/work', str(work)).replace('/registry-token/token', directory + '/token')
+            result = subprocess.run(['sh', '-c', text], env=env, capture_output=True, text=True, timeout=60)
+            output = Path(directory, 'result').read_text() if Path(directory, 'result').exists() else None
+            index = Path(directory, 'index.json').read_text() if Path(directory, 'index.json').exists() else None
+            calls = [c.replace(directory, '$HOME') for c in log.read_text().splitlines()]
+            return result, calls, output, index, referrer, len(manifest)
+
+    def test_internal_attach_indexes_the_referrer_with_the_image_platform(self):
+        """The integrated registry refuses the referrers index oras writes
+        (no platform on its entry; observed on OpenShift 4.21), so oras
+        pushes the referrer alone and the step writes the tag scheme's index
+        with the image's own platform; zot and external keep oras's own."""
+        reference = INTERNAL + '/rest-villains'
+        client = ' --registry-config $HOME/config/config.json'
+        for platform, expected in (('linux amd64', {'architecture': 'amd64', 'os': 'linux'}),
+                                   ('linux arm64 v8', {'architecture': 'arm64', 'os': 'linux', 'variant': 'v8'})):
+            with self.subTest(platform=platform):
+                result, calls, output, index, referrer, size = self.run_internal_attach(platform)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, reference + '@' + referrer)
+                self.assertEqual([c.split(' --', 1)[0] for c in calls], [
+                    'login image-registry.openshift-image-registry.svc:5000', 'attach', 'manifest push', 'discover',
+                    'manifest fetch ' + reference + '@' + referrer])
+                self.assertTrue(calls[1].startswith('attach --no-tty --distribution-spec v1.1-referrers-api '
+                                                    '--artifact-type application/vnd.cyclonedx+json '), calls[1])
+                self.assertEqual(calls[2], 'manifest push --media-type application/vnd.oci.image.index.v1+json '
+                                 + reference + ':sha256-' + IMAGE_DIGEST.split(':')[1] + ' referrers.json' + client)
+                self.assertEqual(json.loads(index), {
+                    'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.index.v1+json',
+                    'manifests': [{'mediaType': 'application/vnd.oci.image.manifest.v1+json', 'digest': referrer,
+                                   'size': size, 'platform': expected, 'artifactType': 'application/vnd.cyclonedx+json',
+                                   'annotations': {'org.opencontainers.image.created': '2024-12-20T02:00:00Z'}}]})
+                self.assertIn('Indexed %s under the referrers tag sha256-%s' % (referrer, IMAGE_DIGEST.split(':')[1]),
+                              result.stdout)
+        # Refused before the index is written: no platform, a malformed one,
+        # or a referrer that is not exactly this SBOM's.
+        for label, platform, attached, message in (
+                ('no platform file', None, None, 'names no os and architecture'),
+                ('empty platform', '', None, 'names no os and architecture'),
+                ('os only', 'linux', None, 'names no os and architecture'),
+                ('upper case', 'Linux amd64', None, 'names no os and architecture'),
+                ('four words', 'linux arm64 v8 x', None, 'names no os and architecture'),
+                ('a quote', 'linux amd64"', None, 'names no os and architecture'),
+                ('a line feed', 'linux amd64\nlinux', None, 'names no os and architecture'),
+                ('a tab', 'linux\tamd64', None, 'names no os and architecture'),
+                ('two spaces', 'linux  amd64', None, 'names no os and architecture'),
+                ('a leading space', ' linux amd64', None, 'names no os and architecture'),
+                ('a trailing space', 'linux amd64 ', None, 'names no os and architecture'),
+                ('a long word', 'linux ' + 'a' * 33, None, 'names no os and architecture'),
+                ('a glob', 'linux *', None, 'names no os and architecture'),
+                ('another referrer', 'linux amd64', 'sha256:' + '0' * 64, 'is not exactly the CycloneDX referrer')):
+            with self.subTest(label=label):
+                result, calls, output, index, _, _ = self.run_internal_attach(platform, attached=attached)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertEqual((output, index), (None, None))
+                self.assertEqual([c.split(' ', 1)[0] for c in calls], ['login', 'attach'])
+        # A refused index fails the step: no result, nothing read back.
+        result, calls, output, _, _, _ = self.run_internal_attach(index_status=1)
+        self.assertEqual((result.returncode, output), (1, None))
+        self.assertIn('the integrated registry refused the referrers index', result.stderr)
+        self.assertEqual([c.split(' ', 1)[0] for c in calls], ['login', 'attach', 'manifest'])
+        # zot and external registries keep oras's own referrer handling.
+        for selection in (registry.select(), external(), external(insecure=True)):
+            spec = self.task(registry.push_task(catalog_items(), selection))['spec']
+            script = next(s for s in spec['steps'] if s['name'] == 'attach')['script']
+            self.assertNotIn('--distribution-spec', script, selection['mode'])
+            self.assertNotIn('referrers.json', script, selection['mode'])
+
+    def test_an_internal_attach_with_another_index_call_is_refused(self):
+        def edited(old, new):
+            items = catalog_items()
+            task = self.task(items)
+            step = next(s for s in task['spec']['steps'] if s['name'] == 'attach')
+            self.assertIn(old, step['script'])
+            step['script'] = step['script'].replace(old, new)
+            return items
+        registry.push_task(catalog_items(), internal())
+        for label, items in (
+                ('the committed task already asks for the API', edited('registry attach --no-tty ',
+                                                                       'registry attach --no-tty --distribution-spec v1.1-referrers-api ')),
+                ('an extra manifest push', edited('# Read back:', 'registry manifest push "$image" x.json\n# Read back:'))):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                registry.push_task(items, internal())
+
     def test_tekton_credential_initialization_stays_disabled(self):
         # The internal push never relies on it: enabled, it would write
         # ServiceAccount credentials into every TaskRun, candidate builds

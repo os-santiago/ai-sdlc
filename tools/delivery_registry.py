@@ -255,6 +255,67 @@ _ATTACH_IMAGE = 'image="$REGISTRY_ADDRESS/$MODULE@$digest"'
 _ATTACH_REFERRER = '"$REGISTRY_ADDRESS/$MODULE@$referrer"'
 _ATTACH_CLIENT = ('# The registry speaks plain HTTP inside the cluster.\n'
                   'registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }\n')
+# The attach call and its digest check (internal: the referrers index is
+# written by the step, below).
+_ATTACH_CALL = 'referrer="$(registry attach --no-tty --artifact-type "$type" '
+_ATTACH_CALL_INTERNAL = 'referrer="$(registry attach --no-tty --distribution-spec v1.1-referrers-api --artifact-type "$type" '
+_ATTACH_CHECKED = ("printf '%s' \"$referrer\" | grep -Eqx 'sha256:[0-9a-f]{64}' "
+                   "|| { echo 'the attach reported no referrer digest' >&2; exit 1; }\n")
+# The integrated registry's referrers index push (the only call the internal
+# rewrite adds).
+_INDEX_PUSH = ('registry manifest push --media-type application/vnd.oci.image.index.v1+json '
+               '"$host/$MODULE:sha256-${digest#sha256:}" referrers.json > /dev/null \\\n'
+               "  || { echo 'the integrated registry refused the referrers index' >&2; exit 1; }\n")
+# The OpenShift integrated registry has no referrers API, and it turns every
+# manifest pushed under a tag into an Image object whose index entries each
+# need an os and an architecture. The referrers tag scheme index oras writes
+# carries no platform, so the registry refuses it (HTTP 500,
+# "dockerImageManifests[0].architecture: Required value"); a referrer pushed
+# by digest alone is accepted but served only once a tagged manifest names
+# it. Observed on OpenShift 4.21
+# (docs/operations/tekton-ci.md#sbom-on-the-openshift-integrated-registry).
+# oras attach is therefore told the registry indexes referrers itself
+# (--distribution-spec v1.1-referrers-api: it pushes the referrer and no
+# index), and the step writes the tag scheme's index with the image's own
+# platform on the referrer's entry. oras discover reads that index (the
+# registry answers the referrers API as unsupported), so the read-back that
+# follows is the same in every mode.
+_INTERNAL_INDEX = (
+    '# The integrated registry has no referrers API and keeps every tagged\n'
+    '# manifest as an Image object, whose index entries each need an os and an\n'
+    '# architecture: it refuses the referrers index oras writes (no platform).\n'
+    '# oras pushed the referrer alone; this step writes the referrers tag\n'
+    '# scheme index (sha256-<image hex>) itself, the referrer\'s descriptor with\n'
+    '# the image\'s own platform (normalize step) on its one entry. It replaces\n'
+    '# any earlier index of this image: the tag names this SBOM\'s referrer.\n'
+    '# Two or three words (os, architecture, variant) of lowercase letters\n'
+    '# and digits, at most 32 each, single spaces between them and nothing\n'
+    '# else (no line feed: the words go into JSON as they are).\n'
+    'platform=\n'
+    'if [ -f image.platform ]; then platform="$(cat image.platform)"; fi\n'
+    'case "$platform" in\n'
+    "  '' | ' '* | *' ' | *'  '* | *[!abcdefghijklmnopqrstuvwxyz0123456789\\ ]*) platform=;;\n"
+    'esac\n'
+    'os="${platform%% *}"\n'
+    'rest="${platform#* }"\n'
+    'architecture="${rest%% *}"\n'
+    'variant=\n'
+    'if [ "$rest" != "$architecture" ]; then variant="${rest#* }"; fi\n'
+    '[ -n "$platform" ] && [ "$os" != "$platform" ] && [ "${#os}" -le 32 ] && [ "${#architecture}" -le 32 ] \\\n'
+    '  && [ "${#variant}" -le 32 ] && [ "$variant" = "${variant%% *}" ] \\\n'
+    "  || { echo 'the image config names no os and architecture, which the integrated registry needs on the referrers index' >&2; exit 1; }\n"
+    'if [ -n "$variant" ]; then variant=",\\"variant\\":\\"$variant\\""; fi\n'
+    '# The entry describes exactly the referrer oras pushed.\n'
+    "printf '%s' \"$head$pushed$tail\" > referrer.json\n"
+    '[ "sha256:$(sha256sum referrer.json | cut -d\' \' -f1)" = "$referrer" ] \\\n'
+    '  || { echo "the referrer $referrer is not exactly the CycloneDX referrer of this SBOM and image" >&2; exit 1; }\n'
+    'referrer_size="$(($(wc -c < referrer.json)))"\n'
+    'entry="{\\"mediaType\\":\\"application/vnd.oci.image.manifest.v1+json\\",\\"digest\\":\\"$referrer\\",\\"size\\":$referrer_size,"\n'
+    'entry="$entry\\"platform\\":{\\"architecture\\":\\"$architecture\\",\\"os\\":\\"$os\\"$variant},\\"artifactType\\":\\"$type\\","\n'
+    'entry="$entry\\"annotations\\":{\\"org.opencontainers.image.created\\":\\"$created\\"}}"\n'
+    "printf '%s' \"{\\\"schemaVersion\\\":2,\\\"mediaType\\\":\\\"application/vnd.oci.image.index.v1+json\\\",\\\"manifests\\\":[$entry]}\" > referrers.json\n"
+    + _INDEX_PUSH +
+    'echo "Indexed $referrer under the referrers tag sha256-${digest#sha256:} (platform ${platform})"\n')
 # The steps the reviewed Task holds, in order: only push and attach mount the
 # push credential.
 PUSH_TASK_STEPS = ('layer', 'push', 'sbom', 'normalize', 'attach')
@@ -399,6 +460,8 @@ def _reviewed_calls(selection):
     client = _call_sites(_attach_client(selection), _data_lines(selection))
     login = []
     if selection['mode'] == 'internal':
+        attach[0] = attach[0].replace(_ATTACH_CALL, _ATTACH_CALL_INTERNAL, 1)
+        attach[1:1] = _call_sites(_INTERNAL_INDEX, set())
         push.insert(0, "crane auth login '" + selection['host'] + "' --username " + PUSHER + ' --password-stdin < '
                     + REGISTRY_TOKEN_DIR + '/token > /dev/null')
         login = ["oras login '" + selection['host'] + "' --username " + PUSHER + ' --password-stdin --registry-config '
@@ -501,7 +564,10 @@ def push_task(items, selection):
       registry grant), log crane and oras in with it on standard input into
       a docker config on a memory-backed emptyDir that only those two steps
       mount (the token never lands on node disk), and verify TLS against
-      the namespace's openshift-service-ca.crt ConfigMap;
+      the namespace's openshift-service-ca.crt ConfigMap; the attach step
+      has oras push the SBOM referrer alone and writes the referrers tag
+      scheme index itself, with the image's platform on its entry, which
+      the integrated registry requires (_INTERNAL_INDEX);
     - external: mounts the operator's push Secret by name (never read here)
       and verifies TLS unless the selection is explicitly insecure.
     The sbom and normalize steps never hold a credential in any mode. Credential isolation
@@ -549,6 +615,12 @@ def push_task(items, selection):
     script = _replace_once(script, _ATTACH_CLIENT, _attach_client(selection))
     if script.count('--plain-http') != (1 if selection['tls'] == 'insecure' else 0):
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
+    if selection['mode'] == 'internal':
+        # The integrated registry refuses the referrers index oras writes
+        # (_INTERNAL_INDEX): oras pushes the referrer alone, and the step
+        # indexes it with the image's platform.
+        script = _replace_once(script, _ATTACH_CALL, _ATTACH_CALL_INTERNAL)
+        script = _replace_once(script, _ATTACH_CHECKED, _ATTACH_CHECKED + _INTERNAL_INDEX)
     attach['script'] = script
     # Only the credential steps mount the push Secret, each once, exactly as
     # reviewed, and read their docker config from that mount.

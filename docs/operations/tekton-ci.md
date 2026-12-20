@@ -351,8 +351,97 @@ read the SBOM yet; a later slice verifies it at the release stage.
    with `cmp`, not through a command substitution, which drops trailing
    line feeds). Structured data is never read with line counters. Anything else, an extra layer included, fails the step. oras
    uses the registry's referrers API, or the referrers tag scheme
-   (`sha256-<hex>`) where the registry lacks it. A failed attach fails the
-   task, so the image run never reports an image without its SBOM.
+   (`sha256-<hex>`) where the registry lacks it. On the OpenShift
+   integrated registry (`--delivery-registry internal`) the step writes that
+   index itself ([Integrated registry](#sbom-on-the-openshift-integrated-registry)).
+   A failed attach fails the task, so the image run never reports an image
+   without its SBOM.
+
+The normalize step also records the image's platform (`os`, `architecture`
+and `variant` from its config) in `/work/image.platform`. It reads the
+manifest and the config by digest from the pulled layout, checks each blob
+against its digest, and decodes them strictly (no repeated key, no
+`NaN`). Only lowercase letters and digits are accepted, at most 32 per
+word. The file is advisory: an image whose config names no such platform
+gets no file, and the SBOM is still produced. Only the integrated
+registry's attach needs the file, and it refuses to run without one.
+
+##### SBOM on the OpenShift integrated registry
+
+The integrated registry has no referrers API, and it stores every tagged
+manifest as an `Image` object. For an image index, each entry must name an
+`os` and an `architecture`. The referrers tag scheme index that oras writes
+has no `platform` on its entries, so the registry refuses it with HTTP 500:
+
+```text
+CreateImageStreamMapping ... Image.image.openshift.io "sha256:..." is invalid:
+[dockerImageManifests[0].architecture: Required value, dockerImageManifests[0].os: Required value]
+```
+
+oras then reports `Error response from registry: unknown: unknown error:
+map[]`, and the delivery stops as `image-push-failed`. Every OpenShift
+delivery with `internal` ended that way from #1534 until the fix for #1583.
+
+Observed on OpenShift 4.21 with the pinned crane and oras, in a scratch
+namespace:
+
+- The referrer manifest itself (empty config, `subject` set) is accepted
+  (201).
+- A manifest pushed by digest alone is served only after a tagged
+  manifest names it.
+- The same index with `"platform":{"architecture":"amd64","os":"linux"}` on
+  its entry is accepted. `oras discover`, automatic or tag scheme, then
+  lists the referrer, and the referrer and the document read back byte for
+  byte.
+
+With `--delivery-registry internal`, the installer's rewrite of the Task
+(`tools/delivery_registry.py`) therefore changes only the attach step, and
+the other modes keep the committed Task:
+
+1. `oras attach --distribution-spec v1.1-referrers-api` pushes the referrer
+   and writes no index (the flag tells oras the registry indexes referrers
+   itself). The arguments are otherwise the same, so the manifest and its
+   digest are the same.
+2. The step rebuilds the referrer's exact bytes (the same head, image
+   descriptor and tail as the read-back below) and checks that they hash to
+   the digest oras reported. It refuses an `image.platform` that is not two
+   or three plain words.
+3. It pushes the OCI 1.1 referrers tag scheme index under
+   `<module>:sha256-<image hex>`: one entry, the referrer's descriptor with
+   its `artifactType`, its creation annotation, and the image's own
+   platform. It replaces any earlier index of the image, so the tag names
+   the SBOM referrer of the latest attach. Re-running the step for the same
+   image and document is idempotent (same referrer, same index).
+4. The read-back runs unchanged: `oras discover` must list the referrer, and
+   the served manifest must be exactly the expected one.
+
+The SBOM therefore stays bound to the image as in the other modes. The
+referrer's `subject` is the image digest, its only layer is the document
+whose SHA-256 the `sbom-sha256` result carries, and any OCI 1.1 client
+discovers it from the image digest through the tag scheme. The step's log
+records the mode, for example `Indexed sha256:<referrer> under the
+referrers tag sha256-<image hex> (platform linux amd64)`. The
+`sha256-<hex>` tag shows up in the ImageStream next to `<commit>`.
+
+Alternatives considered:
+
+- **A cosign attestation in the `sha256-<digest>.att` layout.** It needs a
+  signing key in the push Task, and no pinned task image ships cosign.
+  Tekton Chains signs TaskRuns and images with its own key, which is a
+  separate concern.
+- **Skipping the attach where the registry lacks the referrers API.** It
+  would leave the integrated registry with an image whose SBOM no reader
+  can find from the digest.
+- **A separate OCI-artifact registry for SBOMs.** Supported today by
+  selecting it as the whole delivery registry (`--delivery-registry
+  external`, for example Quay or distribution with the referrers API, or
+  zot). Keeping images and SBOMs in different registries would split the
+  binding.
+
+An `external` registry that lacks the referrers API and also refuses an
+index entry without a platform (another OpenShift registry exposed through
+a Route, for example) is not supported. Select `internal` on that cluster
+instead.
 
 New results, on the task and the `ai-sdlc-maven-image` pipeline (each well
 below the 4 KiB Tekton result bound; the document itself is never a result):
@@ -371,6 +460,19 @@ allows anonymous reads):
 oras discover --plain-http --artifact-type application/vnd.cyclonedx+json \
   10.96.200.50:5000/rest-villains@sha256:<image digest>
 oras pull --plain-http -o . 10.96.200.50:5000/rest-villains@sha256:<referrer digest>
+```
+
+On the OpenShift integrated registry, read it through the registry's
+default route (`oc registry info --public` prints it when the route is
+exposed), as a user who may pull from the delivery namespace. The token
+goes to oras on standard input:
+
+```bash
+registry="$(oc registry info --public)"
+oc whoami -t | oras login "$registry" --username unused --password-stdin
+oras discover --artifact-type application/vnd.cyclonedx+json \
+  "$registry/ai-sdlc-production/rest-villains@sha256:<image digest>"
+oras pull -o . "$registry/ai-sdlc-production/rest-villains@sha256:<referrer digest>"
 ```
 
 Measured locally on 2026-12-20 with the pinned syft over the public
@@ -439,9 +541,13 @@ Limits of this slice:
   `lib/main` or `lib/boot` gets a heuristic purl or none, and the
   Quarkus-generated jars are not packages.
   The document has no Maven scopes or dependency edges.
-- The OpenShift integrated registry (`--delivery-registry internal`) may lack
-  the referrers API; oras then uses the tag scheme. Attaching there has not
-  been run on a live cluster yet.
+- The OpenShift integrated registry (`--delivery-registry internal`) keeps
+  the referrer only through the `sha256-<image hex>` index tag. Image
+  pruning (`oc adm prune images`) keeps what a tag names, so deleting that
+  tag, or the image's `<commit>` tag, makes the referrer prunable.
+  The internal-mode attach was checked against a live 4.21 registry in a
+  scratch namespace (the rendered step run verbatim in the pinned oras
+  image, then run again). It has not yet run as part of a full delivery.
 - zot runs with `gc: true`. A referrer whose subject is a tagged image is kept;
   deleting the image's tag lets garbage collection remove both.
 - The SBOM's OS findings describe the pinned base (`delivery.baseImage`),
@@ -453,6 +559,27 @@ Limits of this slice:
   `<module>:<commit>` without a referrer. Readers outside the delivery flow
   must not take a tagged image as inventoried; the controller's SBOM check at
   release (a later slice of #1533) is what enforces it for deliveries.
+
+##### Re-deliver a merge stopped at image-push-failed
+
+The delivery controller records one run per (merge, module), and
+`image-push-failed` is final: the controller never retries the run or
+re-enqueues the merge ([Delivery controller](delivery-controller.md#what-it-does)).
+The runtime has no command that delivers an already-merged commit again.
+The supported path:
+
+1. Install the fixed catalog (`./install.sh local ... --tekton-ci`, or
+   `openshift up`) while no `ai-sdlc-maven-image` run is pending (see
+   Rollout below).
+2. Merge a new change of the module through the normal flow, within
+   `delivery.windowHours` of its merge. The controller builds the merge
+   commit, so the earlier fix is delivered with it. The change must touch a
+   path of the module (its `paths` globs); a change that matches no module
+   path selects every module.
+
+A pipeline run started by hand (`tools/tekton_ci_run.py`) pushes and attaches
+an image but does not update production: only the controller patches the
+Deployment, and it patches only images it built for a recorded merge.
 
 Rollout: `commit-time` is a new required parameter of `oci-image-append`, fed
 by the new `source-checkout` result. Reinstall the catalog

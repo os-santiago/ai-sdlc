@@ -27,9 +27,12 @@
 # The sbom step (pinned syft, no credential, no network use) inventories that
 # layout as a CycloneDX 1.5 JSON document whose serial number and timestamp
 # are derived from the image digest and the commit time, so the same image
-# always yields the same bytes. The attach step (pinned oras) pushes it next
+# always yields the same bytes. The normalize step also records the image's
+# platform from its config. The attach step (pinned oras) pushes the SBOM next
 # to the image as an OCI referrer (artifact type application/vnd.cyclonedx+json,
-# subject: the image) and reads it back. Only push and attach mount the push
+# subject: the image) and reads it back; on the OpenShift integrated registry
+# the installer's rewrite (tools/delivery_registry.py) writes the referrers
+# tag scheme index itself, with that platform. Only push and attach mount the push
 # credential, and attach reads nothing but the validated SBOM. The results
 # carry the referrer, the SBOM's SHA-256 and its component count, never the
 # document (docs/operations/tekton-ci.md#delivery-sbom).
@@ -672,6 +675,70 @@ spec:
           --commit-time "$COMMIT_TIME" --summary /work/normalize/summary /work/sbom.syft.json /work/sbom.cdx.json
         read -r components maven corrected inferred created < /work/normalize/summary
         rm -rf /work/normalize /work/sbom.syft.json
+        # The image's platform (os, architecture and variant, as its config
+        # names them) for the attach step: a registry that keeps referrers
+        # under the tag scheme as Image objects (the OpenShift integrated
+        # registry) needs it on the referrer's index entry. Read by digest from
+        # the layout the push step pulled, each blob checked against its digest
+        # and decoded strictly. Advisory here: an image whose config names no
+        # such platform gets no file, and only an attach that needs one refuses.
+        rm -f /work/image.platform
+        python3 -I - /work/oci "$digest" > /work/image.platform.new <<'PLATFORM' || rm -f /work/image.platform.new
+        import hashlib
+        import json
+        import re
+        import sys
+
+        DIGEST = re.compile('sha256:[0-9a-f]{64}')
+        WORD = re.compile('[a-z0-9]{1,32}')
+
+
+        def pairs(items):
+            keys = [key for key, _ in items]
+            if len(keys) != len(set(keys)):
+                raise ValueError('a repeated key')
+            return dict(items)
+
+
+        def constant(name):
+            raise ValueError('a non-finite number')
+
+
+        def blob(layout, digest):
+            if not isinstance(digest, str) or DIGEST.fullmatch(digest) is None:
+                raise ValueError('a malformed digest')
+            with open(layout + '/blobs/sha256/' + digest[7:], 'rb') as handle:
+                data = handle.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024 or 'sha256:' + hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError('a blob that is not its digest')
+            value = json.loads(data.decode('utf-8'), object_pairs_hook=pairs, parse_constant=constant)
+            if not isinstance(value, dict):
+                raise ValueError('a blob that is not a JSON object')
+            return value
+
+
+        def main():
+            layout, digest = sys.argv[1:]
+            try:
+                manifest = blob(layout, digest)
+                config = manifest.get('config')
+                config = blob(layout, config.get('digest') if isinstance(config, dict) else None)
+            except (OSError, ValueError, UnicodeDecodeError) as error:
+                print('No image platform: the pulled image holds %s' % error, file=sys.stderr)
+                return 1
+            words = [config.get('os'), config.get('architecture')]
+            if config.get('variant') is not None:
+                words.append(config.get('variant'))
+            if not all(isinstance(word, str) and WORD.fullmatch(word) for word in words):
+                print('No image platform: the image config names no plain os and architecture', file=sys.stderr)
+                return 1
+            sys.stdout.write(' '.join(words))
+            return 0
+
+
+        sys.exit(main())
+        PLATFORM
+        if [ -f /work/image.platform.new ]; then mv /work/image.platform.new /work/image.platform; fi
         size="$(wc -c < /work/sbom.cdx.json)"
         sha="sha256:$(sha256sum /work/sbom.cdx.json | cut -d' ' -f1)"
         printf '%s' "$created" > /work/sbom.created
@@ -681,7 +748,11 @@ spec:
     # oras pushes the SBOM as an OCI 1.1 referrer of the image (the referrers
     # API, or the referrers tag scheme where the registry lacks it) and reads
     # it back. The creation annotation is the commit time, so the referrer's
-    # digest is reproducible too.
+    # digest is reproducible too. The OpenShift integrated registry refuses
+    # the tag scheme index oras writes (no platform on its entry), so the
+    # installer's internal-registry rewrite has oras push the referrer alone
+    # and writes that index with the image's platform
+    # (docs/operations/tekton-ci.md#delivery-sbom).
     - name: attach
       image: ghcr.io/oras-project/oras:v1.5.0@sha256:c5ae490bc6a3a095a6400107134433414bce6bf7f95610eaff1b82d8c935d4d4
       computeResources:
@@ -758,6 +829,15 @@ spec:
         # The registry speaks plain HTTP inside the cluster.
         registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }
         type=application/vnd.cyclonedx+json
+        # The referrer oras attach writes: this document as its only layer,
+        # the image as its subject, the commit time as its creation. Its
+        # subject, the pushed image's descriptor read above, goes between
+        # head and tail.
+        empty='{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2,"data":"e30="}'
+        head="{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"$type\",\"config\":$empty,"
+        head="$head\"layers\":[{\"mediaType\":\"$type\",\"digest\":\"$sha\",\"size\":$size,"
+        head="$head\"annotations\":{\"org.opencontainers.image.title\":\"sbom.cdx.json\"}}],\"subject\":{\"mediaType\":\""
+        tail=",\"annotations\":{\"org.opencontainers.image.created\":\"$created\"}}"
         referrer="$(registry attach --no-tty --artifact-type "$type" --annotation "org.opencontainers.image.created=$created" \
           --format go-template --template '{{.digest}}' "$image" "sbom.cdx.json:$type")"
         printf '%s' "$referrer" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'the attach reported no referrer digest' >&2; exit 1; }
@@ -768,18 +848,12 @@ spec:
           || { echo 'could not list the referrers of the image' >&2; exit 1; }
         printf '%s\n' "$listed" | grep -Fqx "$referrer" \
           || { echo "the registry does not list $referrer as a referrer of the image" >&2; exit 1; }
-        # The referrer is exactly the manifest oras attach writes, served
-        # compact under its digest: this document as its only layer, the
-        # image as its subject, the commit time as its creation.
+        # The referrer is exactly the manifest oras attach writes (head, the
+        # image's descriptor, tail), served compact under its digest.
         manifest="$(registry manifest fetch "$REGISTRY_ADDRESS/$MODULE@$referrer")" \
           || { echo "could not read the referrer $referrer" >&2; exit 1; }
         [ "sha256:$(printf '%s' "$manifest" | sha256sum | cut -d' ' -f1)" = "$referrer" ] \
           || { echo "the registry served what is not the manifest of $referrer" >&2; exit 1; }
-        empty='{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2,"data":"e30="}'
-        head="{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"$type\",\"config\":$empty,"
-        head="$head\"layers\":[{\"mediaType\":\"$type\",\"digest\":\"$sha\",\"size\":$size,"
-        head="$head\"annotations\":{\"org.opencontainers.image.title\":\"sbom.cdx.json\"}}],\"subject\":{\"mediaType\":\""
-        tail=",\"annotations\":{\"org.opencontainers.image.created\":\"$created\"}}"
         # Between them exactly the pushed image's descriptor read above.
         subject=
         case "$manifest" in
