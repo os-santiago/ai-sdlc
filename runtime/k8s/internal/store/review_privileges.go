@@ -12,4 +12,8 @@ var reviewPrivileges = []string{
 	`GRANT UPDATE(resource_uid,digest,not_sent_at,completed_at) ON review_effects TO aisdlc_verifier`,
 	`GRANT INSERT(run_id,sequence,token,pod_uid,request_digest,input_bytes) ON review_model_calls TO aisdlc_verifier`,
 	`GRANT UPDATE(state,response_digest,output_bytes,observation,handed_off_at) ON review_model_calls TO aisdlc_verifier`,
+	// The enumerated findings of a rejection (migration 0086, issue #1504),
+	// written in the rejection's own transaction.
+	`GRANT SELECT ON review_findings TO aisdlc_verifier`,
+	`GRANT INSERT(review_id,ordinal,criterion,category,severity) ON review_findings TO aisdlc_verifier`,
 }

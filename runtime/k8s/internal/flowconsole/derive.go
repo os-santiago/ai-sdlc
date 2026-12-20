@@ -8,8 +8,10 @@
 package flowconsole
 
 import (
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
@@ -17,6 +19,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/project"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/repair"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
@@ -752,6 +755,61 @@ func successors(rows []store.FlowVerdict) map[string]time.Time {
 	return out
 }
 
+// reviewFindingAttributes renders a review's enumerated findings as the
+// criteria and findings attributes (issue #1504): the distinct failed
+// acceptance criterion indexes (0, a finding naming no criterion, is not
+// one), ascending and joined by ":"; and the distinct category.severity
+// pairs, most severe first and then in reviewresult.FindingCategories
+// order, joined by ":". A findings value that would exceed the attribute
+// bound keeps the leading pairs and ends with ":more". Both are "" without
+// findings, so the attribute is omitted.
+func reviewFindingAttributes(list []reviewresult.Finding) (string, string) {
+	var criteria []int
+	type pair struct{ severity, category int }
+	var pairs []pair
+	for _, f := range list {
+		severity, category := slices.Index(reviewresult.FindingSeverities, f.Severity), slices.Index(reviewresult.FindingCategories, f.Category)
+		if !f.Valid() || severity < 0 || category < 0 {
+			continue
+		}
+		if f.Criterion > 0 && !slices.Contains(criteria, f.Criterion) {
+			criteria = append(criteria, f.Criterion)
+		}
+		if p := (pair{severity, category}); !slices.Contains(pairs, p) {
+			pairs = append(pairs, p)
+		}
+	}
+	slices.Sort(criteria)
+	slices.SortFunc(pairs, func(a, b pair) int {
+		if a.severity != b.severity {
+			return a.severity - b.severity
+		}
+		return a.category - b.category
+	})
+	indexes := make([]string, len(criteria))
+	for i, c := range criteria {
+		indexes[i] = strconv.Itoa(c)
+	}
+	const limit, more = 64, ":more"
+	value := ""
+	for i, p := range pairs {
+		next := reviewresult.FindingCategories[p.category] + "." + reviewresult.FindingSeverities[p.severity]
+		if value != "" {
+			next = ":" + next
+		}
+		room := limit
+		if i < len(pairs)-1 {
+			room -= len(more)
+		}
+		if len(value)+len(next) > room {
+			value += more
+			break
+		}
+		value += next
+	}
+	return strings.Join(indexes, ":"), value
+}
+
 func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[string][]store.FlowEffect, calls map[string][]store.FlowModelCall, next map[string]time.Time) {
 	success := map[string]string{"verification": "passed", "review": "passed", "publication": "published", "merge": "merged"}[stage]
 	for _, r := range rows {
@@ -859,8 +917,12 @@ func (d *deriver) verdicts(stage string, rows []store.FlowVerdict, effects map[s
 					end = r.CreatedAt
 				}
 			}
+			// A review's request for changes carries its enumerated findings
+			// (review_findings, issue #1504): the failed criterion indexes and
+			// the category.severity pairs, never the reviewer's text.
+			criteria, findings := reviewFindingAttributes(r.Findings)
 			d.emitWithID(idKind, "verdict", l, stage, "verdict", kind, r.Reason, end, ms(end.Sub(start)), 0,
-				attrs("reason", r.Reason, "decision", r.Decision, "effects", strconv.Itoa(len(list))), key)
+				attrs("reason", r.Reason, "decision", r.Decision, "effects", strconv.Itoa(len(list)), "criteria", criteria, "findings", findings), key)
 			// An effect that was neither acknowledged nor sealed as not sent
 			// blocks the release manager: the same predicate as
 			// PublicationBlocked and MergeBlocked.

@@ -3,6 +3,7 @@ package executor
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/contextpack"
@@ -574,7 +575,7 @@ The candidate is mounted read-only. No Git metadata is available. Use read_file,
 list_dir, search_text or code_query only. Do not run tests, commands, changes,
 commits or network actions. Deterministic validation is recorded separately.
 Check correctness, regressions, scope and security. Missing context or uncertainty
-requires request_changes. `+ReviewExecutedCoverageRule+ReviewLevelSubstitutionRule+ReviewCriterionConflictRule+ReviewAbsenceRule+`End with exactly one standalone line:
+requires request_changes. `+ReviewExecutedCoverageRule+ReviewLevelSubstitutionRule+ReviewCriterionConflictRule+ReviewAbsenceRule+ReviewFindingRule+`End with exactly one standalone line:
 VERDICT: approve
 or
 VERDICT: request_changes
@@ -666,6 +667,22 @@ the line
 on its own, as the line right before the verdict line, with the request
 changes verdict. Use it only for criteria no candidate could satisfy, never
 for a defect this candidate could fix, and never with an approval.
+`
+
+// ReviewFindingRule is the review prompt's fixed rule for enumerated
+// findings (issue #1504): a request for changes lists each problem as one
+// reviewresult.FindingLine, so the controller can record which criteria
+// failed and what kind of problem the review found
+// (reviewresult.Findings) without keeping any of the reviewer's text
+// outside its private feedback.
+var ReviewFindingRule = `When you request changes, first write one line per problem, at most ` + strconv.Itoa(reviewresult.MaxFindings) + `,
+each exactly in this form:
+` + reviewresult.FindingLine + `
+where <n> is the number of the acceptance criterion it fails (1 for the
+first in acceptanceCriteria) or 0 when it fails none, <category> is one of
+` + strings.Join(reviewresult.FindingCategories, ", ") + `, and <severity> is one of
+` + strings.Join(reviewresult.FindingSeverities, ", ") + `. Then explain each problem. Write no such
+line with an approval.
 `
 
 // ReviewAbsenceRule is the review prompt's fixed rule that a read output's

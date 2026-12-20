@@ -241,6 +241,88 @@ The signed reviewer profile and the review proof are unchanged; the review
 prompt digest changes, so a review prepared under the old worker image does
 not continue under the new one, as on any reviewer image change.
 
+## Enumerated findings
+
+A request for changes is private model text (`review_feedback`, readable
+only by the verifier and the repair stages), and must stay so. Before issue
+#1504 that left the operator unable to tell why a review refused a candidate
+(an underspecified issue, a missed criterion or a wrong reviewer) without
+crossing that boundary. Every review prompt therefore carries a fixed rule
+(`executor.ReviewFindingRule`) that asks a request for changes to list each
+problem first as one line in a fixed form:
+
+```text
+FINDING criterion=<n> category=<category> severity=<severity>
+```
+
+`<n>` is the acceptance criterion the problem fails (1 for the first in the
+assignment's `acceptanceCriteria`) or 0 when it fails none; `<category>` is
+one of `criterion-unmet`, `missing-test`, `test-not-executed`,
+`regression`, `scope`, `security`, `defect` or `other`; `<severity>` is one
+of `blocking`, `major` or `minor` (`reviewresult.FindingCategories` and
+`FindingSeverities`). The controller reads only whole lines in exactly that
+form, outside fenced code blocks (tracked as CommonMark does: a run of at
+least three backticks or tildes after at most three spaces of indentation
+opens a block, and only a run of the same character at least as long, with
+nothing after it, closes it), with values from those closed sets, at most 8
+and without duplicates (`reviewresult.Findings`); a criterion index beyond
+the review's criteria counts as 0. Anything else in the answer, and every
+line of an approval or of the withheld fixed text, is ignored. A missing or
+malformed finding line never changes the verdict, the stop or the repair:
+the review is only shown without findings. File paths are deliberately not
+part of the form: they are candidate content and do not fit the flow event
+contract.
+
+The verifier records the enumerated values in `review_findings` (migration
+0086: review, ordinal, criterion index, category, severity) in the same
+transaction as the rejection (`store.RejectReviewWithFindings`, and
+`RejectReviewCriterionConflictWithFindings` for a criterion conflict). Row
+security admits an insert only in the transaction that turned the run
+`failed` with `request-changes` or `criterion-conflict` and inserted its
+`review_feedback` row: both rows' `xmin` must be the current transaction.
+The run row's `xmin` alone names its latest update, and the verifier may
+later update the run's cleanup fields; the feedback row is insert-only, so
+its `xmin` stays the rejecting transaction. Findings can therefore never be
+added to an older review; the verifier cannot update or delete them. Recording
+them is best effort inside the transaction (a savepoint): a refused insert,
+for example by a verifier whose grants predate the migration, records the
+rejection without findings, logs
+`review findings dropped review_id=... findings=N` and counts
+`ai_sdlc_review_findings_dropped_total`, both only after the rejection
+commits (a rejection rolled back by its final claim check reports nothing).
+The reviewer's text is never
+copied: only the closed values are stored.
+
+The flow console observer is granted exactly those five columns. The failed
+review verdict event carries them as two attributes: `criteria`, the failed
+criterion indexes ascending and joined by `:` (for example `1:3`), and
+`findings`, each distinct `category.severity` pair, most severe first and
+then in category order, joined by `:` (for example
+`criterion-unmet.blocking:missing-test.major`; a value that would exceed the
+64-character attribute bound keeps the leading pairs and ends with `:more`).
+`/api/factory` shows them on a flow refused at review as `reviewFindings`:
+
+```json
+"reviewFindings": {"criteria": [1, 3], "findings": [{"category": "criterion-unmet", "severity": "blocking"}, {"category": "missing-test", "severity": "major"}]}
+```
+
+A review recorded before migration 0086, or whose reviewer wrote no finding
+line, has no findings, and its verdict reads exactly as before. A console
+whose grant predates the column grant reads the journal as partial and, once
+granted, revises the published review verdict with its findings in place.
+With admission feedback enabled, a request for changes that no repair can
+follow also gets the fixed `review-changes-requested`
+[stop comment](admission-feedback.md#stop-feedback), which names no finding.
+
+**Rollout.** The rule is rendered by the worker (the review pod), the
+findings are recorded by the controller and shown by the console. Apply
+migration 0086 (admitted by a configuration upgrade,
+`store.ReviewFindingMigrations`) before or with the new controller; a new
+worker with an old controller adds finding lines that only the private
+feedback keeps (and the review repair forwards, as any request text). The
+review prompt digest changes, so a review prepared under the old worker image
+does not continue under the new one, as on any reviewer image change.
+
 ## Changed regions first
 
 The reviewer reads the candidate with SCC's `read_file`, and the pinned SCC
