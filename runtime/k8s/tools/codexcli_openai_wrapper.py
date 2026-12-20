@@ -163,11 +163,52 @@ def narrow_tools(request, allowed):
     return narrowed, len(request["tools"]) - len(kept)
 
 
+# SCC's ACTION_MARKUP_RE (sc-agent-cli src/utils/embedded-tool-calls.ts at the
+# pinned revision): content it matches is parsed for tool calls, so when the
+# request offers a tool surface the gateway refuses it exactly as the mailbox
+# does (issue #894). The mailbox's embeddedMarkup (Go RE2) is the reference and
+# this must decide identically, which the shared fixture table
+# internal/modelmailbox/testdata/embedded_markup.json checks in both suites.
+# Python's re differs from RE2, so nothing here relies on its Unicode-aware
+# classes or flags:
+#   - RE2's \w is [0-9A-Za-z_] and its \b is a boundary between that ASCII
+#     class and anything else; Python's are Unicode-aware, so both are spelled
+#     out ("<tool_call\u00e9" is markup in Go, not to a Unicode \b).
+#   - RE2's \s is [\t\n\f\r ]; the rest of the class is listed explicitly.
+#   - RE2's (?i) uses Unicode simple case folding, which adds only U+017F (to
+#     s) and U+212A (to k) to ASCII letters; Python's re.IGNORECASE also folds
+#     U+0130 and U+0131 into i. So letters are explicit classes, no flag.
+_GO_FOLDS = {"k": "\u212a", "s": "\u017f"}
+_GO_LETTERS = "a-zA-Z" + "".join(_GO_FOLDS.values())  # (?i)[a-zA-Z] in RE2
+_GO_WORD = "0-9A-Za-z_"  # RE2's \w and \b class, never case folded
+
+
+def _go_fold(literal):
+    """A literal as RE2's (?i) matches it: ASCII letters fold, nothing else."""
+    return "".join(f"[{char.lower()}{char.upper()}{_GO_FOLDS.get(char.lower(), '')}]"
+                   if char.isascii() and char.isalpha() else re.escape(char) for char in literal)
+
+
+_GO_BOUNDARY = (f"(?:(?<=[{_GO_WORD}])(?![{_GO_WORD}])"
+                f"|(?<![{_GO_WORD}])(?=[{_GO_WORD}]))")
+EMBEDDED_MARKUP = re.compile(
+    r"<\|" + _go_fold("channel") + r"\|"
+    + f"|</?(?:[{_GO_LETTERS}][{_GO_LETTERS}0-9_-]*:)?"
+    + "(?:" + "|".join(_go_fold(tag) for tag in ("tool_call", "invoke", "function_calls", "function_call")) + ")"
+    + _GO_BOUNDARY
+    + "|<" + _go_fold("function")
+    + r"[\t\n\f\r \x0b\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff=>]")
+
+
 def assistant_message(content, proposed, names):
     """Shared, bounded OpenAI assistant message; proposals are never executed here."""
     if (not isinstance(content, str) or len(content.encode()) > 64 * 1024
             or not isinstance(proposed, list) or len(proposed) > 8):
         raise ValueError("invalid completion")
+    if names and EMBEDDED_MARKUP.search(content):
+        # The request offers tools: SCC would recover calls embedded in this
+        # content as markup, bypassing the exact-name check on proposed calls.
+        raise ValueError("tool-call markup in content")
     calls = []
     call_prefix = uuid.uuid4().hex
     for index, call in enumerate(proposed):
