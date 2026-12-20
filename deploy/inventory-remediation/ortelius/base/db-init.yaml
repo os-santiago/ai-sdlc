@@ -1,0 +1,64 @@
+# Prepares the Ortelius database (db-init.js): the lazy CVE edge marker and the skipped OSV
+# ecosystems. Retries until the backend has created its collections. Uses the pinned ArangoDB image
+# for arangosh; the root password comes from Secret arangodb by reference and stays in the pod.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ortelius-db-init
+  labels:
+    app.kubernetes.io/part-of: ai-sdlc-inventory-remediation
+spec:
+  backoffLimit: 30
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app: ortelius-db-init
+        app.kubernetes.io/part-of: ai-sdlc-inventory-remediation
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: arangosh
+          image: docker.io/library/arangodb@sha256:c9e1107262f21ebc3b09ac9b3b3dcf70ad99a29f65a3b88ec087bd5d886a2cec
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - >-
+              exec arangosh --quiet --server.endpoint tcp://arangodb:8529 --server.username root
+              --server.password "$ARANGO_ROOT_PASSWORD" --server.database vulnmgt
+              --javascript.execute /opt/ortelius-db-init/db-init.js
+          env:
+            - name: HOME
+              value: /tmp
+            - name: ARANGO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: arangodb
+                  key: DBPassword
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: script
+              mountPath: /opt/ortelius-db-init
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: script
+          configMap:
+            name: ortelius-db-init
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

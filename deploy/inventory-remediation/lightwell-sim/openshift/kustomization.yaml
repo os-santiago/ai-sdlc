@@ -1,0 +1,7 @@
+# The SIMULATED Lightwell service on OpenShift: the example as is (Route with edge TLS, ingress only
+# from the router). The installer sets LIGHTWELL_SIM_PUBLIC_URL to the Route origin it derives from
+# the cluster ingress domain, so the example's placeholder is never edited by hand.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../examples/integrations/lightwell-sim

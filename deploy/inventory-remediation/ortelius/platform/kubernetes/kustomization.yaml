@@ -1,0 +1,20 @@
+# kind and vanilla Kubernetes: the Ortelius, ArangoDB and Python images declare a root user, so
+# restricted Pod Security needs an explicit non-root identity (65532, as the trigger example).
+# Every image ran under an arbitrary UID on OpenShift, so a fixed one works too. DNS egress to kube-dns.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - dns.yaml
+patches:
+  - target:
+      kind: (Deployment|StatefulSet|Job)
+    patch: |-
+      - {"op": "add", "path": "/spec/template/spec/securityContext/runAsUser", "value": 65532}
+      - {"op": "add", "path": "/spec/template/spec/securityContext/runAsGroup", "value": 65532}
+      - {"op": "add", "path": "/spec/template/spec/securityContext/fsGroup", "value": 65532}
+  - target:
+      kind: CronJob
+    patch: |-
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/securityContext/runAsUser", "value": 65532}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/securityContext/runAsGroup", "value": 65532}
+      - {"op": "add", "path": "/spec/jobTemplate/spec/template/spec/securityContext/fsGroup", "value": 65532}

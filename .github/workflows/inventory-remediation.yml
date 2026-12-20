@@ -51,11 +51,12 @@ jobs:
         run: python3 -m unittest discover -s tools -p test_remediation_trigger.py -v
       - name: Inventory publication (release + SBOM + sync to Ortelius)
         run: python3 -m unittest discover -s tools -p test_inventory_publish.py -v
-      - name: Remediation trigger overlays and components (kubectl kustomize, restricted-v2)
+      - name: Demo stack as code (trigger overlays, installer, committed Ortelius render vs the pinned chart)
         env:
           INVENTORY_REMEDIATION_REQUIRE_KUBECTL: "1"
+          INVENTORY_REMEDIATION_REQUIRE_RENDER: "1"
         run: python3 -m unittest discover -s tools -p 'test_inventory_remediation*.py' -v
       - name: The trigger and publisher run on the standard library only
         run: |
-          /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "tools"); import remediation_trigger, inventory_publish'
+          /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "tools"); import remediation_trigger, inventory_publish, inventory_remediation_install'
           /usr/bin/python3 -I examples/integrations/lightwell-sim/lightwell_sim.py --help > /dev/null
