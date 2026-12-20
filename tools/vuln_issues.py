@@ -1248,13 +1248,21 @@ def existing_platform_upgrades(issues, login=None):
 
 
 def label_names(issue):
-    """The label names of a GitHub issue object (label objects or plain names)."""
+    """The label names of a GitHub issue object, or None when its labels cannot all be read.
+
+    Strict, because the re-plan replaces an issue's labels: every element must be a label object
+    with a non-empty string name. A missing or non-list labels field, or any other element (null,
+    an object without a name, a non-string or empty name, a plain string), makes the whole list
+    unreadable instead of being dropped, so no label whose identity was not verified is ever
+    discarded by an update."""
     labels = issue.get('labels') if isinstance(issue, dict) else None
+    if not isinstance(labels, list):
+        return None
     names = []
-    for label in labels if isinstance(labels, list) else []:
-        name = label.get('name') if isinstance(label, dict) else label
-        if isinstance(name, str):
-            names.append(name)
+    for label in labels:
+        if not isinstance(label, dict) or not isinstance(label.get('name'), str) or not label['name']:
+            return None
+        names.append(label['name'])
     return names
 
 
@@ -1290,7 +1298,10 @@ def replannable(issue, policy):
     login = policy['intakeLogin']
     if not login or not _trusted(issue, login) or issue.get('state') != 'open':
         return False
-    labels = set(label_names(issue))
+    names = label_names(issue)
+    if names is None:
+        return False
+    labels = set(names)
     unarmed = {policy['labels']['dependency'], policy['labels']['triage']}
     return policy['triggerLabel'] not in labels and bool(labels & unarmed) and bool(issue_markers(issue))
 
@@ -1543,6 +1554,8 @@ def label_history_refusal(events, issue, policy):
                 return 'the label history is inconsistent (a label removed without being added)'
             in_effect.discard(name)
     current = label_names(issue)
+    if current is None:
+        return 'the issue labels are unreadable (an element without a non-empty string name)'
     if len(set(current)) != len(current) or set(current) != in_effect:
         return 'the label history does not account for the current labels'
     unarmed = {policy['labels']['dependency'], policy['labels']['triage']}
@@ -1553,6 +1566,8 @@ def label_history_refusal(events, issue, policy):
 
 def _update_refusal(current, item, policy, number):
     """Why the issue as read now no longer qualifies for its planned update, or None."""
+    if isinstance(current, dict) and label_names(current) is None:
+        return 'the issue labels are unreadable (an element without a non-empty string name)'
     if not (replannable(current, policy) and current.get('number') == number):
         return 'the issue is no longer open, unarmed and the intake account\'s'
     if snapshot(current) != item.get('snapshot'):
@@ -1598,7 +1613,10 @@ def update(client, repository, issue_plan, policy):
                 if reason is not None:
                     reason = 'changed while its history was read: ' + reason
         if reason is None:
-            labels = merged_labels(label_names(current), item['labels'], policy)
+            names = label_names(current)
+            if names is None:  # unreachable after the checks above; never merge an unverified list
+                raise RuntimeError('Issue update failed')
+            labels = merged_labels(names, item['labels'], policy)
             status, value = client.patch_json(path, {'title': item['title'], 'body': item['body'], 'labels': labels})
             if status != 200 or not isinstance(value, dict) or value.get('number') != number:
                 raise RuntimeError('Issue update failed')

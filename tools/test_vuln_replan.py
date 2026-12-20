@@ -102,6 +102,17 @@ class Replan(RecordedRepository, unittest.TestCase):
                     self.assertEqual(result['issues'], [])
                     self.assertTrue(result['skipped'][0]['reason'].startswith(f'already filed as #{NUMBER}'))
 
+    def test_a_listed_issue_with_unreadable_labels_is_never_replanned(self):
+        for element in (None, {}, {'name': 123}, {'name': ''}, 'needs-triage'):
+            with self.subTest(element=element):
+                listed = as_issue(self.unarmed)
+                listed['labels'].append(element)
+                result, _ = run(ENABLED, [listed])
+                self.assertEqual((result['issues'], result['updates']), ([], []))
+        self.assertIsNone(issues.label_names({'labels': [{'name': 'a'}, None]}))
+        self.assertIsNone(issues.label_names({}))
+        self.assertEqual(issues.label_names({'labels': [{'name': 'a'}, {'name': 'b', 'color': 'fff'}]}), ['a', 'b'])
+
     def test_a_marker_another_intake_issue_carries_is_never_replanned(self):
         for state in ('open', 'closed'):
             with self.subTest(state=state):
@@ -278,6 +289,33 @@ class Update(RecordedRepository, unittest.TestCase):
                 self.assertFalse(done['updated'])
                 self.assertTrue(done['reason'].startswith('changed while its history was read: '), done['reason'])
                 self.assertEqual([c[0] for c in client.calls], ['GET', 'PAGES', 'GET'])
+
+    def test_unreadable_labels_on_either_read_are_refused(self):
+        """A label element without a non-empty string name is never dropped silently: the update replaces
+        the labels, so a label whose identity was not verified must not be discarded."""
+        bad = {'null': None, 'empty object': {}, 'non-string name': {'name': 123}, 'empty name': {'name': ''},
+               'plain string': 'security'}
+        for name, element in bad.items():
+            mixed = lambda issue, element=element: dict(issue, labels=issue['labels'] + [element])
+            with self.subTest(name, read='initial'):
+                done, client = self.apply(mixed(self.listed))
+                self.assertFalse(done['updated'])
+                self.assertIn('labels are unreadable', done['reason'])
+                self.assertEqual([c[0] for c in client.calls], ['GET'])
+            with self.subTest(name, read='final'):
+                done, client = self.apply(self.listed, during=mixed)
+                self.assertFalse(done['updated'])
+                self.assertIn('labels are unreadable', done['reason'])
+                self.assertEqual([c[0] for c in client.calls], ['GET', 'PAGES', 'GET'])
+        for labels in (None, 'security', {'name': 'security'}):
+            with self.subTest(labels=labels):
+                done, client = self.apply(dict(self.listed, labels=labels))
+                self.assertFalse(done['updated'])
+                self.assertNotIn('PATCH', [c[0] for c in client.calls])
+        missing = {k: v for k, v in self.listed.items() if k != 'labels'}
+        done, client = self.apply(missing)
+        self.assertFalse(done['updated'])
+        self.assertNotIn('PATCH', [c[0] for c in client.calls])
 
     def test_a_history_that_cannot_be_read_is_refused(self):
         for error in (RuntimeError('GitHub listing exceeded the page bound'), OSError('reset'), ValueError('json')):
