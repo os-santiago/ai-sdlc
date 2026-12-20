@@ -56,6 +56,7 @@ import tempfile
 import urllib.parse
 
 import ortelius_client
+import vuln_exploitation as exploitation
 import vuln_fetch as fetch
 import vuln_issues as issues
 import vuln_parsers as parsers
@@ -90,6 +91,8 @@ REPOSITORY_PATH = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?')
 COMMIT = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 SNAPSHOT_NAME = 'advisory.json'
+# Exploitation signal snapshots handed to the intake by file, as read once by the trigger (issue #1569).
+SIGNAL_NAMES = {'epss': 'epss-snapshot', 'kev': 'kev-snapshot.json'}
 
 
 class TriggerError(RuntimeError):
@@ -501,16 +504,19 @@ def already_filed(github, repository, document, policy_path, intake_login, proje
 
 # ---------------------------------------------------------------- intake handoff
 
-def intake_command(settings, snapshot, target, mode, output_dir):
+def intake_command(settings, snapshot, target, mode, output_dir, signals=None):
     """The vulnerability_intake.py argv for one advisory and one mapped repository. Paths only, no secrets.
     The intake reads the advisory snapshot the trigger evaluated (--report), never the feed again: a
     revision published between the two reads cannot change what is filed, and the intake never receives
-    the feed token."""
+    the feed token. signals ({'epss'|'kev': path}) are the exploitation snapshots the trigger read, copied
+    byte for byte, so the intake orders its plan by the same scores."""
     argv = [sys.executable, '-B', str(TOOLS / 'vulnerability_intake.py'), 'run',
             '--repository', target['repository'], '--provider', 'lightwell', '--report', snapshot,
             '--project-manifest', target['projectManifest']]
     if target.get('policy'):
         argv += ['--policy', target['policy']]
+    for kind, path in sorted((signals or {}).items()):
+        argv += [f'--{kind}-file', path]
     if settings.get('intakeLogin'):
         argv += ['--intake-login', settings['intakeLogin']]
     if settings.get('tokenFile'):
@@ -570,6 +576,13 @@ def plan_summary(output_dir, repository):
                     for u in updated if isinstance(u, dict) and type(u.get('number')) is int],
         # A split stopped after its PATCH (vuln_issues.SplitWriteError): what was patched and what the response showed.
         **({'error': clean(plan['error'], 400)} if isinstance(plan.get('error'), str) else {}),
+        # Exploitation signals (issue #1569): each planned issue's priority and exploitation gate, in plan order.
+        **({'priorities': [{'title': clean(i.get('title'), 200), 'armed': bool(i.get('armed')),
+                            'reason': clean((i.get('priority') or {}).get('reason'), 300),
+                            **({'gate': clean(i['priority']['gate'], 300)}
+                               if isinstance((i.get('priority') or {}).get('gate'), str) else {})}
+                           for i in plan.get('issues') or [] if isinstance(i, dict) and isinstance(i.get('priority'), dict)]}
+           if isinstance(plan.get('signals'), dict) else {}),
         # Planned splits (vuln_issues.plan splits, #1547): the new armed issue's title per old issue.
         'splits': [{'number': d['number'], 'title': clean((d.get('issue') or {}).get('title'), 200), 'armed': True}
                    for d in plan.get('splits') or [] if isinstance(d, dict) and type(d.get('number')) is int
@@ -616,6 +629,10 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
     log['inventory']['endpointsInScope'] = sum(1 for _, environment in endpoints if environment in environments)
     minimum = settings.get('minSeverity') or mapping['minSeverity']
     log['minSeverity'] = minimum
+    signals = settings.get('signals') or {}
+    if signals:
+        log['signals'] = exploitation.describe(*(signals[k][1] if k in signals else None for k in ('epss', 'kev')))
+    pending = []
     for entry in entries:
         try:
             raw, document, advisory = read_advisory(entry['url'], token, lightwell_opener)
@@ -631,6 +648,8 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
         record['ignored'] = [dict(e, reason='not synced to any endpoint' if not e['endpoint'] else
                                   f'environment {e["environment"] or "unset"} is not in scope')
                              for e in found if not (e['endpoint'] and e['environment'] in environments)]
+        if signals:
+            record['priority'] = advisory_priority(advisory, signals, len(record['exposures']))
         if not advisory['packages']:
             record['decisions'].append({'decision': 'skip', 'reason': 'the advisory states no known_affected Maven package'})
             continue
@@ -665,8 +684,16 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
             group['releases'].add(label)
             group['endpoints'].add(f'{exposure["endpoint"]} ({exposure["environment"]})')
             group['evidence'][label] = evidence
+        pending.append((record, advisory, raw, document, targets))
+    if signals:
+        # Priority order (issue #1569): KEV, EPSS percentile, severity, deployed instances; then the advisory id.
+        pending.sort(key=lambda item: (issues.priority_key(item[0]['priority']), item[0]['id']))
+        log['advisories'].sort(key=lambda a: (0, issues.priority_key(a['priority']), a['id']) if a.get('priority')
+                               else (1,))
+    for record, advisory, raw, document, targets in pending:
         for (repository, _, _), group in sorted(targets.items()):
-            record['decisions'].append(decide(settings, advisory, raw, document, group, github, runner))
+            record['decisions'].append(decide(settings, advisory, raw, document, group, github, runner,
+                                              record.get('priority')))
     log['summary'] = {
         'advisories': len(log['advisories']),
         'exposedAdvisories': sum(1 for a in log['advisories'] if a.get('exposures')),
@@ -675,6 +702,17 @@ def evaluate(settings, mapping, ortelius, github=None, lightwell_opener=None, ru
                       for k in sorted({d['decision'] for a in log['advisories'] for d in a['decisions']})},
     }
     return log
+
+
+def advisory_priority(advisory, signals, instances):
+    """The priority of one advisory (vuln_issues.priority): its CVE identifiers' KEV listing and EPSS score,
+    its severity, and the number of in-scope deployed instances that carry it."""
+    cves = sorted(i for i in advisory['ids'] if schema.CVE.fullmatch(i))
+    block = exploitation.signals_for({'identifiers': {'cve': cves}},
+                                     signals['epss'][1] if 'epss' in signals else None,
+                                     signals['kev'][1] if 'kev' in signals else None)
+    value = issues.priority([{'exploitation': block, 'severity': advisory['severity']}], instances)
+    return dict(value, epssReason=block['epssReason'], kevReason=block['kevReason'])
 
 
 def canonical_repository(value):
@@ -729,7 +767,7 @@ def check_release(release, name, version, target):
     return None, evidence
 
 
-def decide(settings, advisory, raw, document, group, github, runner):
+def decide(settings, advisory, raw, document, group, github, runner, priority=None):
     target = group['target']
     decision = {'decision': None, 'reason': None, 'repository': target['repository'], 'module': target['module'],
                 'projectManifest': Path(target['projectManifest']).name,
@@ -752,18 +790,25 @@ def decide(settings, advisory, raw, document, group, github, runner):
     fixed = ', '.join(f'{p["name"]} {"/".join(p["affected"])} -> {"/".join(p["fixed"])}' for p in advisory['packages'] if p['fixed'])
     reason = (f'{advisory["id"]} ({", ".join(advisory["ids"])}, {advisory["severity"]}) is deployed in '
               f'{", ".join(sorted(group["endpoints"]))}; fix: {fixed}')
+    if priority:
+        reason += f'; priority: {priority["reason"]}'
+    signals = settings.get('signals') or {}
     with tempfile.TemporaryDirectory(prefix='remediation-trigger-') as tmp:  # private: mode 0700
         snapshot = Path(tmp) / SNAPSHOT_NAME
         output_dir = Path(tmp) / 'out'
         output_dir.mkdir(mode=0o700)
-        argv = intake_command(settings, str(snapshot), target, settings['mode'], str(output_dir))
-        shown = [{str(output_dir): '<output-dir>', str(snapshot): '<advisory-snapshot>'}.get(a, a) for a in argv]
+        signal_paths = {kind: str(Path(tmp) / SIGNAL_NAMES[kind]) for kind in signals}
+        argv = intake_command(settings, str(snapshot), target, settings['mode'], str(output_dir), signal_paths)
+        placeholders = {str(output_dir): '<output-dir>', str(snapshot): '<advisory-snapshot>',
+                        **{path: f'<{kind}-snapshot>' for kind, path in signal_paths.items()}}
+        shown = [placeholders.get(a, a) for a in argv]
         if settings['mode'] == 'plan':
             decision.update(decision='would-run-intake', reason=reason, command=shown)
             return decision
-        fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(raw)
+        for path, data in [(snapshot, raw)] + [(Path(signal_paths[k]), signals[k][0]) for k in sorted(signals)]:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(data)
         code, last = runner(argv)
         decision.update(command=shown, intakeExitCode=code, intake=plan_summary(output_dir, target['repository']))
         if code != 0:
@@ -797,6 +842,10 @@ def parser():
                      'installer-managed credential.json), passed to the intake')
     run.add_argument('--intake-login', help='account that files intake issues; only its markers are trusted')
     run.add_argument('--decision-log', help='write the decision log here (default: stdout)')
+    run.add_argument('--epss-file', help='pinned FIRST EPSS snapshot (daily CSV, plain or gzip, or an EPSS API response): '
+                     'orders advisories and is handed to the intake')
+    run.add_argument('--kev-file', help='pinned CISA KEV catalog snapshot (JSON): orders advisories and is handed to '
+                     'the intake')
     return p
 
 
@@ -825,6 +874,19 @@ def check_credentials(args, mapping):
     return validated
 
 
+def load_signals(args):
+    """{'epss'|'kev': (raw bytes, parsed snapshot)}: each snapshot is read once, validated (fail closed) and
+    handed to the intake byte for byte."""
+    signals = {}
+    if args.epss_file:
+        raw = exploitation.read_snapshot(args.epss_file, exploitation.MAX_EPSS_BYTES)
+        signals['epss'] = (raw, exploitation.parse_epss(raw))
+    if args.kev_file:
+        raw = exploitation.read_snapshot(args.kev_file, exploitation.MAX_KEV_BYTES)
+        signals['kev'] = (raw, exploitation.parse_kev(raw))
+    return signals
+
+
 def main(argv=None, ortelius_opener=None, lightwell_opener=None, github=None, runner=run_intake):
     args = parser().parse_args(argv)
     if args.mode == 'create' and not args.intake_login:
@@ -846,6 +908,11 @@ def main(argv=None, ortelius_opener=None, lightwell_opener=None, github=None, ru
                 'advisory': args.advisory, 'minSeverity': args.min_severity, 'environments': sorted(set(args.environment)) if args.environment else None,
                 'tokenFile': args.token_file, 'gh': args.gh, 'issuesTokenFile': args.issues_token_file,
                 'intakeLogin': args.intake_login}
+    try:
+        settings['signals'] = load_signals(args)
+    except exploitation.SignalError as error:
+        print(f'remediation-trigger: {error}', file=sys.stderr)
+        return 1
     try:
         mapping = load_mapping(args.mapping)
         read_credential = check_credentials(args, mapping) if (args.token_file or args.issues_token_file) else None

@@ -401,7 +401,7 @@ def download_report(url, token=None, opener=None, what='Report', max_bytes=None,
         raise
     except urllib.error.HTTPError as error:
         error.close()
-        raise FetchError(f'{what} from {host} failed with HTTP {error.code}') from None
+        raise FetchError(f'{what} from {host} failed with HTTP {error.code}', status=error.code) from None
     except (OSError, ValueError, http.client.HTTPException):
         raise FetchError(f'{what} from {host} could not be read') from None
     if len(raw) > max_bytes:

@@ -102,6 +102,12 @@ DEFAULT_POLICY = {
     'advisedOverride': {'enabled': False, 'allowedSources': [], 'minSeverity': 'high',
                         'boms': dict(platform_bom.DEFAULT_OVERRIDE_BOMS),
                         'dependents': copy.deepcopy(platform_bom.DEFAULT_OVERRIDE_DEPENDENTS), 'compatible': []},
+    # Exploitation gate (off by default; issue #1569). Enabled, a finding of these categories arms only when
+    # it is in the CISA KEV catalog (kev) or its FIRST EPSS score or percentile reaches minEpss or
+    # minEpssPercentile (vuln_exploitation). It only ever tightens arming: an issue it holds is filed
+    # unarmed with the reason. missing decides a finding whose signals are absent: hold (unarmed) or allow.
+    'exploitationGate': {'enabled': False, 'kev': True, 'minEpss': None, 'minEpssPercentile': None,
+                         'categories': ['dependency'], 'missing': 'hold'},
     'labels': {'base': ['security', 'vulnerability-intake'], 'triage': 'needs-triage',
                'dependency': 'dependency-update'},
     # The npm lockfile-update task accepts at most 16 packages per run.
@@ -219,6 +225,16 @@ def _validate_policy(policy):
             or not all(compatibility_entry(e) for e in override['compatible'])):
         raise PolicyError('Policy advisedOverride.compatible entries must be {platform, platformVersion, bom, '
                           'version, evidence} with literal coordinates and release versions')
+    gate = policy['exploitationGate']
+    thresholds = [gate['minEpss'], gate['minEpssPercentile']]
+    if (type(gate['enabled']) is not bool or type(gate['kev']) is not bool
+            or not all(v is None or (type(v) in (int, float) and 0 <= v <= 1) for v in thresholds)
+            or not isinstance(gate['categories'], list) or not gate['categories']
+            or len(set(gate['categories'])) != len(gate['categories'])
+            or not set(gate['categories']) <= set(schema.CATEGORIES) or gate['missing'] not in ('hold', 'allow')):
+        raise PolicyError('Policy exploitationGate values are out of range')
+    if gate['enabled'] and not gate['kev'] and all(v is None for v in thresholds):
+        raise PolicyError('Policy exploitationGate needs kev, minEpss or minEpssPercentile when enabled')
     if override['enabled'] and not upgrade['enabled']:
         raise PolicyError('Policy advisedOverride needs platformUpgrade (the same module and BOM analysis)')
     if (policy['minSeverity'] not in schema.SEVERITIES or trigger['minSeverity'] not in schema.SEVERITIES
@@ -254,7 +270,58 @@ def triggers(finding, policy):
             and finding['disposition'] in rule['dispositions']
             and finding['confidence'] >= rule['minConfidence']
             and (finding['correlation']['pathExists'] is True or not rule['requirePathExists'])
-            and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in finding['sources']))
+            and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in finding['sources'])
+            and exploitation_gate([finding], policy) is None)
+
+
+def _gate_verdict(finding, rule):
+    """True when one finding meets the exploitation gate, False when its signals show it does not, None when
+    a criterion cannot be decided because its signal is missing."""
+    block = finding.get('exploitation') or {}
+    epss, kev = block.get('epss'), block.get('kev')
+    unknown = False
+    if rule['kev']:
+        if kev is None:
+            unknown = True
+        elif kev['inCatalog']:
+            return True
+    for key, field in (('minEpss', 'score'), ('minEpssPercentile', 'percentile')):
+        if rule[key] is None:
+            continue
+        if epss is None:
+            unknown = True
+        elif epss[field] >= rule[key]:
+            return True
+    return None if unknown else False
+
+
+def gate_criteria(rule):
+    parts = (['in the CISA KEV catalog'] if rule['kev'] else []) + (
+        [f'an EPSS score of at least {rule["minEpss"]:g}'] if rule['minEpss'] is not None else []) + (
+        [f'an EPSS percentile of at least {rule["minEpssPercentile"]:g}'] if rule['minEpssPercentile'] is not None else [])
+    return ' or '.join(parts)
+
+
+def exploitation_gate(findings, policy):
+    """None when the exploitation gate lets these findings arm (disabled, out of its categories, or one
+    finding meets it), else the reason it holds them unarmed. It only ever tightens arming (strategic
+    principle P2: a predictive signal never relaxes a gate)."""
+    rule = policy['exploitationGate']
+    if not rule['enabled']:
+        return None
+    scoped = [f for f in findings if f['category'] in rule['categories']]
+    if not scoped:
+        return None
+    verdicts = [_gate_verdict(f, rule) for f in scoped]
+    if any(v is True for v in verdicts):
+        return None
+    missing = sum(1 for v in verdicts if v is None)
+    if missing and rule['missing'] == 'allow':
+        return None
+    reason = f'exploitation gate not met: no finding is {gate_criteria(rule)}'
+    if missing:
+        reason += (f' (signals missing for {missing} of {len(scoped)} finding(s); exploitationGate.missing is hold)')
+    return reason
 
 
 def dependency_triggers(finding, policy):
@@ -277,7 +344,8 @@ def dependency_triggers(finding, policy):
             and manifest is not None and finding['correlation']['pathExists'] is True
             and manifest.rsplit('/', 1)[-1] == MANIFEST_UPGRADE[component['ecosystem']]
             and finding['module'] is not None and manifest == f'{finding["module"]}/{MANIFEST_UPGRADE[component["ecosystem"]]}'
-            and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in finding['sources']))
+            and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in finding['sources'])
+            and exploitation_gate([finding], policy) is None)
 
 
 PROJECT_SCHEMA = 'ai-sdlc.project/v1'
@@ -702,7 +770,8 @@ def platform_gates(findings, policy, min_severity=None):
                                          min_severity or rule['minSeverity'])
             and all(f['disposition'] in base['dispositions'] and f['confidence'] >= base['minConfidence']
                     and all(f'{s["provider"]}/{s["tool"]}' in rule['allowedSources'] for s in f['sources'])
-                    for f in findings))
+                    for f in findings)
+            and exploitation_gate(findings, policy) is None)
 
 
 def _advisories(findings):
@@ -1464,6 +1533,100 @@ def merged_labels(current, rendered, policy):
     return list(dict.fromkeys(list(rendered) + [n for n in current if n not in dropped]))
 
 
+def priority(findings, instances=None):
+    """The remediation priority of an issue or advisory from its findings' exploitation signals (issue #1569).
+
+    The order, documented in docs/architecture/vulnerability-intake.md, is: in the CISA KEV catalog first,
+    then the highest FIRST EPSS percentile (a missing score ranks below every known one), then the highest
+    severity, then the deployed instance count where it is known (the remediation trigger's exposures).
+    Findings without signals rank as not listed and unscored, so without snapshots the order is the
+    severity order the intake always used."""
+    listed = sorted({f['exploitation']['kev']['cve'] for f in findings
+                     if (f.get('exploitation') or {}).get('kev') and f['exploitation']['kev']['inCatalog']})
+    scored = [f['exploitation']['epss'] for f in findings if (f.get('exploitation') or {}).get('epss')]
+    top = min(scored, key=lambda e: (-e['percentile'], -e['score'], e['cve'])) if scored else None
+    severity = schema.severity_max(f['severity'] for f in findings)
+    parts = ([f'in the CISA KEV catalog ({", ".join(listed[:3])})'] if listed else ['not in the CISA KEV catalog']) + (
+        [f'EPSS percentile {top["percentile"]:.5f} (score {top["score"]:.5f}, {top["cve"]})'] if top else ['no EPSS score'])
+    parts.append(f'severity {severity}')
+    if instances is not None:
+        parts.append(f'{instances} deployed instance(s)')
+    return {'kev': bool(listed), 'kevCves': listed[:10], 'epss': top['score'] if top else None,
+            'epssPercentile': top['percentile'] if top else None, 'epssCve': top['cve'] if top else None,
+            'severity': severity, 'instances': instances, 'reason': '; '.join(parts)}
+
+
+def priority_key(value):
+    """The sort key of a priority (ascending is most urgent first)."""
+    return (not value['kev'], -(value['epssPercentile'] if value['epssPercentile'] is not None else -1.0),
+            -schema.SEVERITY_RANK[value['severity']], -(value['instances'] or 0))
+
+
+def _signal_line(finding):
+    block = finding['exploitation']
+    name = finding['component'].get('name') or finding['component'].get('path')
+    kev, epss = block['kev'], block['epss']
+    if kev is None:
+        kev_text = f'CISA KEV unknown ({block["kevReason"]})'
+    elif kev['inCatalog']:
+        kev_text = (f'CISA KEV lists {kev["cve"]} since {kev["dateAdded"]}, remediation due {kev["dueDate"]}, '
+                    f'known ransomware campaign use {kev["knownRansomwareCampaignUse"]}')
+    else:
+        kev_text = 'not in the CISA KEV catalog'
+    if epss is None:
+        epss_text = f'FIRST EPSS unknown ({block["epssReason"]})'
+    else:
+        epss_text = f'FIRST EPSS {epss["score"]:.5f}, percentile {epss["percentile"]:.5f} ({epss["cve"]})'
+    return f'- {_code(name)}: {kev_text}; {epss_text}.'
+
+
+def exploitation_section(findings, signals, policy):
+    """The issue body section on exploitation signals: priority, per-finding scores, the snapshots, and the
+    exploitation gate's result when it is enabled. Only validated numbers, dates, identifiers and fixed
+    text: no snapshot text reaches an issue."""
+    enriched = [f for f in findings if 'exploitation' in f]
+    rule = policy['exploitationGate']
+    if not enriched and not rule['enabled']:
+        return []
+    lines = ['## Exploitation signals', '']
+    if enriched:
+        lines.append(f'- Priority: {priority(enriched)["reason"]}.')
+        for finding in enriched[:16]:
+            lines.append(_signal_line(finding))
+        if len(enriched) > 16:
+            lines.append(f'- … and {len(enriched) - 16} more findings in the triage artifact.')
+    if signals:
+        snapshots = []
+        if signals['epss']:
+            model = f'model {signals["epss"]["modelVersion"]}, ' if signals['epss']['modelVersion'] else ''
+            snapshots.append(f'FIRST EPSS {model}scores of {signals["epss"]["scoreDate"]}')
+        if signals['kev']:
+            snapshots.append(f'CISA KEV catalog {signals["kev"]["catalogVersion"]}')
+        lines.append(f'- Snapshots: {"; ".join(snapshots)}.')
+    if rule['enabled']:
+        held = exploitation_gate(findings, policy)
+        lines.append(f'- Exploitation gate: {held}; an issue that does not meet it is never armed.' if held else
+                     f'- Exploitation gate: met (arming requires a finding {gate_criteria(rule)}).')
+    return lines + ['']
+
+
+def _with_section(body, section):
+    """The body with the exploitation section placed before its acceptance criteria."""
+    if not section:
+        return body
+    marker = '## Acceptance criteria\n'
+    head, found, tail = body.partition(marker)
+    if not found:
+        return body
+    text = head + '\n'.join(section) + '\n' + marker + tail
+    if len(text) > MAX_BODY:
+        # A body near the bound (a large platform upgrade) keeps the priority, snapshots and gate lines only.
+        section = [line for line in section if not line.startswith(('- `', '- …'))]
+        section.insert(-1, '- Per-finding scores are in the findings artifact.')
+        text = head + '\n'.join(section) + '\n' + marker + tail
+    return text
+
+
 def plan(document, existing_issues, policy, project=None, platform=None):
     """The issues to create, the issues to update, in priority order, and what was skipped and why.
 
@@ -1658,22 +1821,38 @@ def _plan(document, existing_issues, policy, project=None, platform=None):
     issues = ([render_code(f, policy) for f in code] + [render_dependency_upgrade(f, policy) for f in upgrades]
               + platform_issues)
     for (ecosystem, manifest, fixable), members in sorted(deps.items()):
-        members.sort(key=lambda f: (-schema.SEVERITY_RANK[f['severity']], f['component']['name']))
+        members.sort(key=lambda f: (priority_key(priority([f]))[:3], f['component']['name']))
         if not fixable:
             issues.append(render_unfixable(manifest, ecosystem, members, policy))
             continue
         size = policy['dependencyGroupSize']
         for start in range(0, len(members), size):
             issues.append(render_dependencies(manifest, ecosystem, members[start:start + size], policy))
-    issues.sort(key=lambda i: (not i['armed'], -schema.SEVERITY_RANK[i['severity']], i['kind'], i['title']))
+    # Priority order (issue #1569): armed first, then KEV, EPSS percentile and severity (priority_key). Without
+    # exploitation signals this is the armed-then-severity order the intake always used.
+    by_fingerprint = {f['fingerprint']: f for f in document['findings']}
+    signals = document.get('signals')
+    for issue in issues:
+        members = [by_fingerprint[fp] for fp in issue['findings'] if fp in by_fingerprint]
+        issue['body'] = _with_section(issue['body'], exploitation_section(members, signals, policy))
+        if signals:
+            issue['priority'] = dict(priority(members), severity=issue['severity'])
+            held = exploitation_gate(members, policy)
+            if held:
+                issue['priority']['gate'] = held
+    issues.sort(key=lambda i: (not i['armed'], *priority_key(i.get('priority') or priority([], None) | {
+        'severity': i['severity']}), i['kind'], i['title']))
     deferred = issues[policy['maxIssuesPerRun']:]
     issues = issues[:policy['maxIssuesPerRun']]
     for issue in issues:
         if len(issue['body']) > MAX_BODY:
             raise PolicyError('Rendered issue body exceeds the bound')
-    return {'schema': PLAN_SCHEMA, 'repository': document['repository'], 'issues': issues,
-            'deferred': [{'title': i['title'], 'findings': i['findings']} for i in deferred], 'skipped': skipped,
-            'warnings': warnings, 'platform': platform_summary, 'overrides': override_summary}
+    result = {'schema': PLAN_SCHEMA, 'repository': document['repository'], 'issues': issues,
+              'deferred': [{'title': i['title'], 'findings': i['findings']} for i in deferred], 'skipped': skipped,
+              'warnings': warnings, 'platform': platform_summary, 'overrides': override_summary}
+    if signals:
+        result['signals'] = signals
+    return result
 
 
 def list_intake_issues(client, repository, policy):

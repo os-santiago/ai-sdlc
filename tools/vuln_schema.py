@@ -282,9 +282,85 @@ FINDING_KEYS = ('schema', 'id', 'fingerprint', 'repository', 'revision', 'catego
                 'correlation', 'confidence', 'triage')
 
 
+DATE = re.compile(r'[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])')
+EPSS_MODEL = re.compile(r'v[0-9]{4}\.[0-9]{2}\.[0-9]{2}')
+KEV_VERSION = re.compile(r'[0-9]{4}\.[0-9]{2}\.[0-9]{2}')
+TIMESTAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+SHA256 = re.compile(r'[0-9a-f]{64}')
+EPSS_FORMATS = ('epss-csv', 'epss-csv-gzip', 'epss-api')
+KEV_FORMATS = ('cisa-kev-json',)
+RANSOMWARE_USE = ('Known', 'Unknown')
+
+
+def _probability(where, value):
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        _fail(where, 'must be a number from 0 to 1')
+
+
+def _reason(where, value, signal):
+    """A null signal carries its reason; a present one carries none."""
+    if signal is None:
+        _string(where, value, None, 200)
+    elif value is not None:
+        _fail(where, 'must be null when the signal is present')
+
+
+def validate_exploitation(where, block):
+    """The optional exploitation signals of a finding (vuln_exploitation.signals_for): FIRST EPSS and CISA KEV,
+    matched by the finding's CVE identifiers. A null signal carries the reason it is missing."""
+    _exact_keys(where, block, ('epss', 'epssReason', 'kev', 'kevReason'))
+    epss, kev = block['epss'], block['kev']
+    if epss is not None:
+        _exact_keys(f'{where}.epss', epss, ('cve', 'score', 'percentile', 'modelVersion', 'scoreDate'))
+        _string(f'{where}.epss.cve', epss['cve'], CVE, 20)
+        _probability(f'{where}.epss.score', epss['score'])
+        _probability(f'{where}.epss.percentile', epss['percentile'])
+        _optional(f'{where}.epss.modelVersion', epss['modelVersion'], EPSS_MODEL, 16)
+        _string(f'{where}.epss.scoreDate', epss['scoreDate'], DATE, 10)
+    _reason(f'{where}.epssReason', block['epssReason'], epss)
+    if kev is not None:
+        _exact_keys(f'{where}.kev', kev, ('inCatalog', 'cve', 'dateAdded', 'dueDate', 'knownRansomwareCampaignUse',
+                                          'catalogVersion'))
+        if type(kev['inCatalog']) is not bool:
+            _fail(f'{where}.kev.inCatalog', 'must be true or false')
+        _string(f'{where}.kev.catalogVersion', kev['catalogVersion'], KEV_VERSION, 10)
+        if kev['inCatalog']:
+            _string(f'{where}.kev.cve', kev['cve'], CVE, 20)
+            _string(f'{where}.kev.dateAdded', kev['dateAdded'], DATE, 10)
+            _string(f'{where}.kev.dueDate', kev['dueDate'], DATE, 10)
+            _enum(f'{where}.kev.knownRansomwareCampaignUse', kev['knownRansomwareCampaignUse'], RANSOMWARE_USE)
+        elif any(kev[k] is not None for k in ('cve', 'dateAdded', 'dueDate', 'knownRansomwareCampaignUse')):
+            _fail(f'{where}.kev', 'a CVE not in the catalog carries no listing fields')
+    _reason(f'{where}.kevReason', block['kevReason'], kev)
+
+
+def validate_signals(where, signals):
+    """The snapshots a findings document was enriched from (vuln_exploitation.describe)."""
+    _exact_keys(where, signals, ('epss', 'kev'))
+    if signals['epss'] is None and signals['kev'] is None:
+        _fail(where, 'must record at least one snapshot')
+    epss, kev = signals['epss'], signals['kev']
+    if epss is not None:
+        _exact_keys(f'{where}.epss', epss, ('format', 'sha256', 'modelVersion', 'scoreDate', 'count'))
+        _enum(f'{where}.epss.format', epss['format'], EPSS_FORMATS)
+        _string(f'{where}.epss.sha256', epss['sha256'], SHA256, 64)
+        _optional(f'{where}.epss.modelVersion', epss['modelVersion'], EPSS_MODEL, 16)
+        _string(f'{where}.epss.scoreDate', epss['scoreDate'], DATE, 10)
+        _int(f'{where}.epss.count', epss['count'], 1, 2_000_000)
+    if kev is not None:
+        _exact_keys(f'{where}.kev', kev, ('format', 'sha256', 'catalogVersion', 'dateReleased', 'count'))
+        _enum(f'{where}.kev.format', kev['format'], KEV_FORMATS)
+        _string(f'{where}.kev.sha256', kev['sha256'], SHA256, 64)
+        _string(f'{where}.kev.catalogVersion', kev['catalogVersion'], KEV_VERSION, 10)
+        _string(f'{where}.kev.dateReleased', kev['dateReleased'], TIMESTAMP, 40)
+        _int(f'{where}.kev.count', kev['count'], 0, 100_000)
+
+
 def validate_finding(finding, where='finding'):
     """Validate one canonical finding. Returns it unchanged or raises SchemaError."""
-    _exact_keys(where, finding, FINDING_KEYS)
+    _exact_keys(where, finding, FINDING_KEYS, ('exploitation',))
+    if 'exploitation' in finding:
+        validate_exploitation(f'{where}.exploitation', finding['exploitation'])
     if finding['schema'] != FINDING_SCHEMA:
         _fail(f'{where}.schema', f'must be {FINDING_SCHEMA}')
     _string(f'{where}.repository', finding['repository'], REPOSITORY, 201)
@@ -354,9 +430,11 @@ def finding_key(finding):
 
 def validate_document(document):
     """Validate a findings document: the triage stage's output artifact."""
-    _exact_keys('document', document, ('schema', 'repository', 'revision', 'findings', 'rejected'))
+    _exact_keys('document', document, ('schema', 'repository', 'revision', 'findings', 'rejected'), ('signals',))
     if document['schema'] != FINDINGS_DOCUMENT:
         _fail('document.schema', f'must be {FINDINGS_DOCUMENT}')
+    if 'signals' in document:
+        validate_signals('document.signals', document['signals'])
     _string('document.repository', document['repository'], REPOSITORY, 201)
     _optional('document.revision', document['revision'], REVISION, 40)
     findings = document['findings']
@@ -370,6 +448,9 @@ def validate_document(document):
         if finding['fingerprint'] in seen:
             _fail(f'document.findings[{i}].fingerprint', 'is duplicated')
         seen.add(finding['fingerprint'])
+        if ('exploitation' in finding) != ('signals' in document):
+            _fail(f'document.findings[{i}].exploitation', 'every finding of an enriched document carries signals, '
+                  'and only an enriched document')
     rejected = document['rejected']
     if not isinstance(rejected, list) or len(rejected) > 2000:
         _fail('document.rejected', 'must be a list')
