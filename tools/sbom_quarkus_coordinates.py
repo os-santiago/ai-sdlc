@@ -15,7 +15,8 @@ and so is one without a Maven package (a purl
 pkg:maven/<groupId>/<artifactId>@<version>, each part non-empty, with
 optional key=value qualifiers and a subpath; every part, raw and
 percent-decoded, free of whitespace, control characters and lone
-surrogates, with no raw # ? @ & = inside a part). A component is rewritten only when all of
+surrogates, with no raw # ? @ & = inside a part, unique qualifier keys,
+and no "/" in the groupId or artifactId even percent-encoded). A component is rewritten only when all of
 these hold; anything that does not match exactly is left as syft wrote it:
 
 - syft's java-archive-cataloger found it at exactly one
@@ -179,8 +180,10 @@ def _segment(raw):
 
 def maven_purl(purl):
     """Whether purl is pkg:maven/<groupId>/<artifactId>@<version>, with
-    optional ?key=value&... qualifiers and #sub/path, every part non-empty
-    and free of whitespace and control characters, raw and decoded."""
+    optional ?key=value&... qualifiers (keys unique, compared
+    case-insensitively) and #sub/path, every part non-empty and free of
+    whitespace and control characters, raw and decoded; the groupId and
+    artifactId hold no "/" even percent-encoded (as GROUP requires)."""
     if not isinstance(purl, str) or not _clean(purl) or not purl.startswith('pkg:maven/'):
         return False
     rest, _, subpath = purl[len('pkg:maven/'):].partition('#')
@@ -188,15 +191,17 @@ def maven_purl(purl):
         return False
     rest, mark, qualifiers = rest.partition('?')
     if mark:
+        keys = set()
         for pair in qualifiers.split('&'):
             key, equals, value = pair.partition('=')
-            if not (equals and QUALIFIER_KEY.fullmatch(key) and _segment(value) is not None):
+            if not (equals and QUALIFIER_KEY.fullmatch(key) and _segment(value) is not None) or key.lower() in keys:
                 return False
+            keys.add(key.lower())
     path, at, version = rest.rpartition('@')
     if not at or _segment(version) is None or '/' in version:
         return False
-    parts = path.split('/')
-    return len(parts) == 2 and all(_segment(part) is not None for part in parts)
+    parts = [_segment(part) for part in path.split('/')]
+    return len(parts) == 2 and all(part is not None and '/' not in part for part in parts)
 
 
 def correct(component):

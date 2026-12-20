@@ -3330,7 +3330,11 @@ class ImageSBOMTests(unittest.TestCase):
                             'raw = inside a qualifier value': 'pkg:maven/g/a@1?type=a=b',
                             'raw @ in the version': 'pkg:maven/g/a@1@2',
                             'raw ? in the subpath': 'pkg:maven/g/a@1#sub?x',
-                            'raw & in the subpath': 'pkg:maven/g/a@1#sub&x'}.items():
+                            'raw & in the subpath': 'pkg:maven/g/a@1#sub&x',
+                            'repeated qualifier key': 'pkg:maven/io.quarkus/core@1.0?type=jar&type=pom',
+                            'repeated qualifier key in another case': 'pkg:maven/io.quarkus/core@1.0?type=jar&TYPE=pom',
+                            'encoded / in the namespace': 'pkg:maven/g%2Fx/core@1.0',
+                            'encoded / in the name': 'pkg:maven/io.quarkus/co%2fre@1.0'}.items():
             cases['maven purl %s only' % field] = dict(document=with_purls(purl))
         # Lone surrogates: valid JSON escapes that no UTF-8 can carry.
         for field, purl in {'high surrogate in the version': 'pkg:maven/g/a@\\ud800',
