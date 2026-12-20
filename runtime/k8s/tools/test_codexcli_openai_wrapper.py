@@ -66,6 +66,29 @@ class AdapterTests(unittest.TestCase):
                         ""]:
             self.assertEqual(wrapper.assistant_message(content, [], names)["content"], content)
 
+    def test_markup_gate_matches_mailbox_fixtures(self):
+        # One decision table shared with the mailbox's Go test
+        # (TestEmbeddedMarkupSharedFixtures), so the two regex engines cannot
+        # drift: RE2's ASCII \w, \b and \s and its simple case folding differ
+        # from Python's Unicode-aware defaults.
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                            "internal", "modelmailbox", "testdata", "embedded_markup.json")
+        with open(path, encoding="utf-8") as fixture:
+            cases = json.load(fixture)["cases"]
+        self.assertTrue(cases)
+        names = {"read_file"}
+        for case in cases:
+            content = case["content"]
+            with self.subTest(content=ascii(content), why=case["why"]):
+                self.assertEqual(bool(wrapper.EMBEDDED_MARKUP.search(content)), case["markup"])
+                if case["markup"]:
+                    with self.assertRaises(ValueError):
+                        wrapper.assistant_message(content, [], names)
+                else:
+                    self.assertEqual(wrapper.assistant_message(content, [], names)["content"], content)
+                # Without a tool surface no content is refused as markup.
+                self.assertEqual(wrapper.assistant_message(content, [], set())["content"], content)
+
     def test_http_auth_streaming_and_sanitized_failure(self):
         server = wrapper.HTTPServer(("127.0.0.1", 0), wrapper.Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
