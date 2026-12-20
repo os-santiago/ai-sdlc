@@ -2,13 +2,16 @@ package stopfeedback
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/admissionfeedback"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/failuresummary"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -175,6 +178,19 @@ type fakeJournal struct {
 	liveErr    error
 	releaseErr error
 	released   []store.StopFeedback
+	// summaries maps a work item to its failure record; summaryErr fails
+	// every summary read; summaryReads counts them.
+	summaries    map[string][]byte
+	summaryErr   error
+	summaryReads int
+}
+
+func (j *fakeJournal) StopFeedbackFailureSummary(_ context.Context, f store.StopFeedback) ([]byte, error) {
+	j.summaryReads++
+	if j.summaryErr != nil {
+		return nil, j.summaryErr
+	}
+	return j.summaries[f.WorkItem], nil
 }
 
 func (j *fakeJournal) StopFeedbackCandidates(context.Context, string) ([]store.StopCandidate, error) {
@@ -378,9 +394,9 @@ func TestSenderPostsTheAlreadySatisfiedTemplateOnce(t *testing.T) {
 
 // Issue #1504 (otel-example-quarkus#5): a terminal request for changes,
 // whose review repair was spent, is recorded as review-changes-requested at
-// the review stage and posted exactly once with its fixed template. The
-// comment is the template's bytes and nothing else: no reviewer text, no
-// finding line, no issue text.
+// the review stage and posted exactly once with its fixed template and the
+// lane's flow identity, and nothing else: no reviewer text, no finding line,
+// no issue text.
 func TestSenderPostsTheReviewChangesRequestedTemplateOnce(t *testing.T) {
 	on := func() bool { return true }
 	refused := store.StopCandidate{Repository: "o/r", IssueNumber: 5, WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 2, IntakeGeneration: 4,
@@ -395,13 +411,203 @@ func TestSenderPostsTheReviewChangesRequestedTemplateOnce(t *testing.T) {
 		journal.recorded[0].Attempt != 2 || journal.recorded[0].IssueNumber != 5 {
 		t.Fatal("recorded", journal.recorded)
 	}
-	want, err := Body(ReviewChangesRequested)
-	if err != nil || writer.number != 5 || writer.body != want {
+	want, err := Render(journal.recorded[0], nil)
+	if err != nil || writer.number != 5 || writer.body != want || !strings.Contains(want, "attempt 2, issue revision 4") {
 		t.Fatalf("comment %d %q", writer.number, writer.body)
 	}
 	// The candidate is journaled now: a second step posts nothing.
 	journal.candidates = nil
 	if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
 		t.Fatal("posted twice", outcome, err, writer.calls)
+	}
+}
+
+// quarkusRecord is the failure record of the observed demo run (issue
+// #1552): the repaired candidate's application did not start, so every
+// test failed with Quarkus's start-up error.
+func quarkusRecord(t *testing.T, mutate func(*failuresummary.Summary)) []byte {
+	t.Helper()
+	s := failuresummary.Summary{
+		FailingTests:   []string{"org.acme.GreetingResourceTest#testHelloEndpoint", "org.acme.TraceResourceTest#testTrace"},
+		CompilerErrors: []failuresummary.Location{},
+		FailureMessages: []failuresummary.TestFailure{
+			{Test: "org.acme.GreetingResourceTest#testHelloEndpoint", Type: "java.lang.RuntimeException", Message: "Failed to start quarkus\nat org.acme.GreetingResourceTest.testHelloEndpoint(GreetingResourceTest.java:14)"},
+		},
+	}
+	if mutate != nil {
+		mutate(&s)
+	}
+	raw, err := json.Marshal(map[string]any{"version": "test", "verificationId": "verification-x", "reason": "candidate-failed", "summary": s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func refusedRepair(issue int, work string, attempt int) store.StopCandidate {
+	return store.StopCandidate{Repository: "o/r", IssueNumber: issue, WorkItem: work, Attempt: attempt, IntakeGeneration: 7,
+		Stage: store.StopStageVerification, StopReason: "candidate-captured", VerificationReason: "comparison-failed",
+		VerificationDecision: "candidate-failed", StoppedAt: time.Date(2026, 12, 20, 20, 23, 37, 0, time.UTC)}
+}
+
+// Issue #1552, repair-refused: the verification repair child's candidate
+// was refused again, so the verifier ended the lane at terminal-rejection.
+// The stop is posted once as verification-refused with the lane's flow
+// identity and the refusal's bounded failure summary, fenced.
+func TestSenderPostsARepairRefusedStopWithIdentityAndSummary(t *testing.T) {
+	work := "0b5e3c1a-2d4f-4a6b-9c8d-7e6f5a4b3c2d"
+	journal := &fakeJournal{candidates: []store.StopCandidate{refusedRepair(12, work, 2)}, live: true, summaries: map[string][]byte{work: quarkusRecord(t, nil)}}
+	writer := &fakeCommenter{id: 9}
+	sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+	outcome, err := sender.Step(context.Background())
+	if err != nil || outcome != "sent" || writer.calls != 1 || writer.number != 12 || len(journal.recorded) != 1 || journal.recorded[0].Stop != VerificationRefused {
+		t.Fatal(outcome, err, writer.calls, journal.recorded)
+	}
+	for _, want := range []string{
+		"Stop: `verification-refused`.",
+		"Flow: work item `" + work + "`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z.",
+		"it replaces any earlier ai-sdlc stop comment here",
+		"```text\nfailing test: org.acme.GreetingResourceTest#testHelloEndpoint\n  java.lang.RuntimeException: Failed to start quarkus\n  at org.acme.GreetingResourceTest.testHelloEndpoint(GreetingResourceTest.java:14)\nfailing test: org.acme.TraceResourceTest#testTrace\n```\n",
+		"Apart from the bounded verification summary, it contains no generated content.",
+	} {
+		if !strings.Contains(writer.body, want) {
+			t.Fatalf("missing %q in\n%s", want, writer.body)
+		}
+	}
+	if len(writer.body) > admissionfeedback.MaxBody || strings.Count(writer.body, "```") != 2 {
+		t.Fatal("unbounded or unfenced", len(writer.body))
+	}
+	journal.candidates = nil
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
+		t.Fatal("posted twice", outcome, err, writer.calls)
+	}
+}
+
+// Issue #1552, terminal-rejection without a summary: a terminal repair
+// hand-off whose refusal recorded no failure summary, or whose summary
+// cannot be read (a role provisioned before its grant), is still posted,
+// with the identity and without a summary section.
+func TestSenderPostsATerminalRejectionWithoutASummary(t *testing.T) {
+	work := "1c6f4d2b-3e5a-4b7c-8d9e-0f1a2b3c4d5e"
+	for name, journal := range map[string]*fakeJournal{
+		"no record":   {candidates: []store.StopCandidate{refusedRepair(13, work, 1)}, live: true},
+		"read failed": {candidates: []store.StopCandidate{refusedRepair(13, work, 1)}, live: true, summaryErr: errors.New("permission denied")},
+		"invalid":     {candidates: []store.StopCandidate{refusedRepair(13, work, 1)}, live: true, summaries: map[string][]byte{work: []byte(`{"summary":{"failingTests":["has space"],"compilerErrors":[]}}`)}},
+	} {
+		writer := &fakeCommenter{id: 3}
+		outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}.Step(context.Background())
+		if err != nil || outcome != "sent" || writer.calls != 1 || journal.summaryReads != 1 {
+			t.Fatal(name, outcome, err, writer.calls, journal.summaryReads)
+		}
+		if !strings.Contains(writer.body, "attempt 1, issue revision 7") || strings.Contains(writer.body, "```") || strings.Contains(writer.body, "What verification reported") ||
+			!strings.Contains(writer.body, "It contains no generated content.") {
+			t.Fatal(name, writer.body)
+		}
+	}
+}
+
+// Issue #1552, the observed relabel: the first lane stopped at generation
+// and its comment was posted; the relabeled issue's second lane ended at a
+// terminal verification refusal. The second lane gets its own comment with
+// its current reason and identity, which replaces the stale one for the
+// reader; the first lane's comment is never posted again.
+func TestSenderPostsTheSecondLaneStopWithItsCurrentReason(t *testing.T) {
+	first, second := "2d7a5e3c-4f6b-4c8d-9e0f-1a2b3c4d5e6f", "3e8b6f4d-5a7c-4d9e-8f0a-2b3c4d5e6f7a"
+	generation := store.StopCandidate{Repository: "o/r", IssueNumber: 12, WorkItem: first, Attempt: 1, IntakeGeneration: 6,
+		Stage: store.StopStageGeneration, StopReason: "uncertain", StoppedAt: time.Date(2026, 12, 20, 19, 40, 0, 0, time.UTC)}
+	journal := &fakeJournal{candidates: []store.StopCandidate{generation}, live: true, summaries: map[string][]byte{second: quarkusRecord(t, nil)}}
+	writer := &fakeCommenter{id: 1}
+	sender := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: func() bool { return true }}
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "sent" || !strings.Contains(writer.body, "Stop: `generation-stopped`.") {
+		t.Fatal(outcome, err, writer.body)
+	}
+	stale := writer.body
+	// The relabel: the first lane's stop is journaled, the second lane's
+	// terminal refusal is the only new candidate.
+	journal.candidates = []store.StopCandidate{refusedRepair(12, second, 2)}
+	writer.id = 2
+	if outcome, err := sender.Step(context.Background()); err != nil || outcome != "sent" || writer.calls != 2 {
+		t.Fatal(outcome, err, writer.calls)
+	}
+	if writer.body == stale || !strings.Contains(writer.body, "Stop: `verification-refused`.") || !strings.Contains(writer.body, "work item `"+second+"`, attempt 2, issue revision 7") ||
+		strings.Contains(writer.body, first) || !strings.Contains(writer.body, "replaces any earlier ai-sdlc stop comment") || !strings.Contains(writer.body, "Failed to start quarkus") {
+		t.Fatal(writer.body)
+	}
+	if len(journal.recorded) != 2 || journal.recorded[1].WorkItem != second || journal.recorded[1].Stop != VerificationRefused {
+		t.Fatal(journal.recorded)
+	}
+	// A generation stop never reads a summary into its comment.
+	row := journal.recorded[0]
+	if body, err := Render(row, quarkusRecord(t, nil)); err != nil || strings.Contains(body, "```") {
+		t.Fatal("summary on a generation stop", body, err)
+	}
+}
+
+// The summary block is bounded, fenced and validated again at render: a
+// credential-shaped entry, a byte outside the charsets or an empty summary
+// leaves it out; many entries are cut with a fixed note.
+func TestSummaryBlockIsBoundedFencedAndRevalidated(t *testing.T) {
+	if SummaryBlock(nil) != "" || SummaryBlock([]byte("not json")) != "" || SummaryBlock([]byte(`{"summary":null}`)) != "" {
+		t.Fatal("rendered a missing summary")
+	}
+	empty, _ := json.Marshal(map[string]any{"summary": failuresummary.Empty()})
+	if SummaryBlock(empty) != "" {
+		t.Fatal("rendered an empty summary")
+	}
+	// Built at run time so no scanner sees a token-shaped literal.
+	token := "gh" + "p_" + strings.Repeat("Zq8Xv3Lm9T", 4)[:36]
+	for name, mutate := range map[string]func(*failuresummary.Summary){
+		"credential": func(s *failuresummary.Summary) { s.FailureMessages[0].Message = "token " + token },
+		"backtick":   func(s *failuresummary.Summary) { s.FailureMessages[0].Message = "```\n@everyone" },
+		"bad name":   func(s *failuresummary.Summary) { s.FailingTests[1] = "<img src=x>" },
+		"unsorted": func(s *failuresummary.Summary) {
+			s.FailingTests[0], s.FailingTests[1] = s.FailingTests[1], s.FailingTests[0]
+		},
+		"compiler ws": func(s *failuresummary.Summary) {
+			s.CompilerErrors = []failuresummary.Location{{Path: "../etc/passwd", Line: 1}}
+		},
+	} {
+		if block := SummaryBlock(quarkusRecord(t, mutate)); block != "" {
+			t.Fatal(name, "rendered", block)
+		}
+	}
+	// Every bound at once: the block stays within MaxSummary and says it
+	// was cut.
+	full := quarkusRecord(t, func(s *failuresummary.Summary) {
+		s.FailingTests, s.FailureMessages = nil, nil
+		for i := 0; i < failuresummary.MaxFailingTests; i++ {
+			name := "org.acme.T" + strconv.Itoa(i) + "#test"
+			s.FailingTests = append(s.FailingTests, name)
+			s.FailureMessages = append(s.FailureMessages, failuresummary.TestFailure{Test: name, Message: strings.TrimSpace(strings.Repeat("expected 1 but was 2 ", 8))})
+		}
+		for i := 1; i <= failuresummary.MaxCompilerErrors; i++ {
+			s.CompilerErrors = append(s.CompilerErrors, failuresummary.Location{Path: "src/main/java/A.java", Line: i, Column: 3, Message: "cannot find symbol"})
+		}
+		s.MissingDependencies = true
+	})
+	block := SummaryBlock(full)
+	if block == "" || len(block) > MaxSummary || !strings.HasSuffix(block, summaryOmitted+"\n```\n") || !strings.HasPrefix(block, "```text\nfailing test: org.acme.T0#test\n") {
+		t.Fatalf("%d %q", len(block), block)
+	}
+	// A summary truncated when it was recorded says so too; compiler
+	// errors and the missing-dependency flag render.
+	small := quarkusRecord(t, func(s *failuresummary.Summary) {
+		s.FailingTests, s.FailureMessages, s.Truncated, s.MissingDependencies = []string{}, nil, true, true
+		s.CompilerErrors = []failuresummary.Location{{Path: "src/main/java/A.java", Line: 12, Column: 5, Message: "cannot find symbol"}}
+	})
+	if got := SummaryBlock(small); got != "```text\ncompiler error: src/main/java/A.java:12:5 cannot find symbol\na dependency was missing from the offline cache\n"+summaryOmitted+"\n```\n" {
+		t.Fatalf("%q", got)
+	}
+	// The longest template with the largest summary fits the comment.
+	row := store.StopFeedback{Repository: "o/r", IssueNumber: 1, WorkItem: "4f9c7a5e-6b8d-4e0f-9a1b-3c4d5e6f7a8b", Attempt: 16, IntakeGeneration: 1 << 40,
+		Stage: store.StopStageVerification, Stop: ModuleMismatch, StoppedAt: time.Unix(1_800_000_000, 0)}
+	body, err := Render(row, full)
+	if err != nil || len(body) > admissionfeedback.MaxBody || !strings.Contains(body, block) {
+		t.Fatal(len(body), err)
+	}
+	// A row without a valid identity never renders.
+	row.WorkItem = "not-a-uuid"
+	if _, err := Render(row, nil); err == nil {
+		t.Fatal("rendered without an identity")
 	}
 }

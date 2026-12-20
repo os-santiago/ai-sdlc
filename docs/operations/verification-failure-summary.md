@@ -186,10 +186,19 @@ are untrusted. They are restricted, not sanitized:
   proven), and it is never logged, counted in a metric or added to a stop
   line, `DiagnosticStage`, `RefusalDetail` or `StopDetail`.
 - It is stored in `verification_failures` (migration `0048`). The verifier
-  may only insert rows, and no role may update or delete a row. The only
-  reader is the orchestrator of an installation that enables verification
-  repair, and only for a refusal the verifier forwarded for repair (policy
-  and grant in `0049`; [verification-repair](verification-repair.md)).
+  may only insert rows, and no role may update or delete a row. It has two
+  readers. The orchestrator of an installation that enables verification
+  repair reads it only for a refusal the verifier forwarded for repair
+  (policy and grant in `0049`; [verification-repair](verification-repair.md)).
+  The release manager of an installation that enables admission feedback
+  reads only the `summary` column, only of a verification that failed on its
+  comparison (policy in `0088`, issue #1552). It shows the summary in the
+  issue's [stop comment](admission-feedback.md#verification-failure-summary)
+  after validating it again (`failuresummary.Valid`), bounded to 1600 bytes
+  and fenced as untrusted data. The verifier already filtered the summary
+  with the manifest's secret literals when it recorded it; the release
+  manager re-runs the secret scanner through `Valid` and shows nothing when
+  an entry is credential-shaped.
 
 ### Obligations of a consumer
 

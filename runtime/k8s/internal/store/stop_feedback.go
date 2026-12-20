@@ -108,7 +108,11 @@ const StopFeedbackHistory = 24 * time.Hour
 // cannot see. StopFeedbackVerificationSettle is the verification
 // equivalent (LaneMaxIdle): a refused verification may still be forwarded to
 // a verification repair, whose derivation can wait for a whole signed
-// hand-off before execution_repairs records it.
+// hand-off before execution_repairs records it. A refusal that is already
+// decided terminal (the refused candidate is itself a repair child, or the
+// verifier recorded a terminal repair hand-off outcome for it; issue #1552)
+// can be forwarded to nothing, so it waits only
+// StopFeedbackGenerationSettle.
 const (
 	StopFeedbackGenerationSettle   = LaneSettle
 	StopFeedbackVerificationSettle = LaneMaxIdle
@@ -175,10 +179,14 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     one (verification_stops, migration 0079), it has
 //     no repair derived from it and none can be derived any more (the
 //     candidate is itself a repair child, and a work item has one repair at
-//     most, or the original attempt's request expired: a verification repair
-//     is derived only before then, as repairUnreachable), and its last
-//     activity (creation or lease) is older than
-//     StopFeedbackVerificationSettle ($3); or
+//     most, or the verifier recorded a terminal repair hand-off outcome for
+//     the refusal, such as terminal-rejection or not-authorized (migration
+//     0088, issue #1552), or the original attempt's request expired: a
+//     verification repair is derived only before then, as
+//     repairUnreachable), and its last activity (creation or lease) is older
+//     than StopFeedbackGenerationSettle ($2) when the refusal is decided
+//     terminal (a repair child or a terminal hand-off) and
+//     StopFeedbackVerificationSettle ($3) otherwise; or
 //   - a review stop: the candidate's review stopped as
 //     ReviewCriterionConflict (issue #1022), or as a request for changes
 //     (issue #1504) that no review repair was derived from and none can be
@@ -214,9 +222,10 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
  WHERE r.repository=$1 AND p.repository=$1 AND r.state='stopped' AND r.stop_reason='candidate-captured' AND v.state='failed' AND v.reason<>'revoked'
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_verification_id=v.id)
-  AND (EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
+  AND (` + stopFeedbackVerificationDecided + `
    OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())
-  AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$3::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
+  AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-(CASE WHEN ` + stopFeedbackVerificationDecided + ` THEN $2 ELSE $3 END)::bigint*interval '1 second'
+  AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
  UNION ALL
  SELECT r.repository, i.value::int, r.work_item_uuid, r.id, r.attempt, r.created_at,
   'review', '', NULL, '', '', '', '', '', v.reason, GREATEST(v.created_at,v.claim_until)
@@ -236,6 +245,15 @@ WHERE s.issue>0 AND NOT EXISTS(SELECT 1 FROM stop_feedback e WHERE e.repository=
  AND (SELECT count(*) FROM stop_feedback c WHERE c.repository=s.repository AND c.issue_number=s.issue AND c.state<>'superseded')<` + strconv.Itoa(StopFeedbackPerIssue) + `
  AND ` + stopFeedbackPredicate("s.repository", "s.issue", "s.work", "s.attempt", "s.stopped_at", "h.generation") + `
 ORDER BY s.stopped_at DESC, s.issue LIMIT ` + strconv.Itoa(stopFeedbackBatch)
+
+// stopFeedbackVerificationDecided holds for a refused verification (alias v)
+// of a candidate (alias r) when no repair can ever be derived from it: the
+// candidate is itself a repair child (a work item has one repair at most,
+// and VerificationHandoff refuses a repaired candidate as
+// terminal-rejection), or the verifier already recorded a terminal outcome
+// for its repair hand-off (one decision per refusal, migration 0049).
+const stopFeedbackVerificationDecided = `(EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
+   OR EXISTS(SELECT 1 FROM verification_repair_handoffs vh WHERE vh.verification_id=v.id AND vh.outcome<>'forwarded'))`
 
 func stopSeconds(d time.Duration) int64 { return int64(d / time.Second) }
 
@@ -279,6 +297,41 @@ func (db *DB) StopFeedbackCandidates(ctx context.Context, repository string) ([]
 		return nil, ErrStopFeedback
 	}
 	return out, nil
+}
+
+// StopFeedbackFailureSummary returns the failure record
+// (verification_failures.summary, at most MaxVerificationFailureBytes) of
+// the newest refused verification of the stopped attempt a verification
+// stop row reports, or nil when the row is not a verification stop or that
+// verification recorded none (a refusal whose installation does not record
+// summaries, an uncertain or expired verification). The caller renders only
+// the record's bounded, validated summary (internal/stopfeedback); a failed
+// read never blocks the comment, which is then sent without it.
+func (db *DB) StopFeedbackFailureSummary(ctx context.Context, f StopFeedback) ([]byte, error) {
+	if !f.valid() {
+		return nil, ErrStopFeedback
+	}
+	if f.Stage != StopStageVerification {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if AssertComponent(ctx, db.Pool, "release-manager") != nil {
+		return nil, ErrStopFeedback
+	}
+	var record []byte
+	err := db.Pool.QueryRowContext(ctx, `SELECT vf.summary FROM execution_requests r
+ JOIN verification_requests v ON v.candidate_id=r.id
+ JOIN verification_failures vf ON vf.verification_id=v.id
+ WHERE r.repository=$1 AND r.work_item_uuid=$2 AND r.attempt=$3 AND v.state='failed' AND v.reason='comparison-failed'
+ ORDER BY v.created_at DESC, v.id DESC LIMIT 1`, f.Repository, f.WorkItem, f.Attempt).Scan(&record)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil || len(record) < 1 || len(record) > MaxVerificationFailureBytes {
+		return nil, ErrStopFeedback
+	}
+	return record, nil
 }
 
 // RecordStopFeedback journals a pending comment for a terminal stop. It
