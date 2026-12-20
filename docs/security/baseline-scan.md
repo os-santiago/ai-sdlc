@@ -63,7 +63,7 @@ full 40-char commit SHAs.)
 
 CodeQL (`.github/workflows/codeql.yml`) reads `.github/codeql/codeql-config.yml`,
 which excludes test-only code: `test_*.py`, `*_test.py`, `conftest.py`,
-`tools/fake_ortelius.py` (a test-only fake server), the Ansible evaluation `tests/` tree, the flow-console web
+the Ansible evaluation `tests/` tree, the flow-console web
 `src/test/` tree and `*.test.js`/`*.test.ts`. Go tests are never compiled by
 the extraction build.
 
@@ -78,7 +78,7 @@ credential ones, so a test that, for example, prints a runtime environment
 credential is no longer flagged by dataflow analysis.
 
 What still covers tests: they remain in scope for gitleaks, which scans
-incoming commits on pull requests and pushes and the full history on its
+incoming commits on pull requests and on pushes to `main`, and the full history on its
 schedule, and fails the job on any unsuppressed finding or scanner error (the
 suppressed fingerprints are listed above). gitleaks only detects literal secret
 shapes; it does not see credentials that exist only at runtime.

@@ -20,7 +20,6 @@ paths-ignore:
   - '**/test_*.py'
   - '**/*_test.py'
   - '**/conftest.py'
-  - 'tools/fake_ortelius.py'
   - 'deploy/ansible/local-evaluation/tests/**'
   - 'runtime/k8s/internal/flowconsole/web/src/test/**'
   - '**/*.test.js'
