@@ -244,10 +244,11 @@ whether one bounded repair round may start (`mergeflow.Runtime.RequiredCheckFail
 at most 10 seconds, before the refusal is signed). It logs, for example,
 `ci failure repair: plan-ready pull_request=84 checks=1 annotations=1 summaries=0 truncated=false`.
 The journal still decides: `RefuseMerge` records the stop unless a repair
-round of the publication is open. The current stage records no round, so
-the stop above is still the outcome; running the round is stage 2 of
-issue #966. With the feature off, nothing is read and the stop is recorded
-exactly as before.
+round of the publication is open. With a signing identity installed the
+step records and hands off the round (`ci failure repair: derived`), and
+the refusal waits for it; a round journaled late — after a stop is already
+recorded — is refused by `PlanCIFailureRound`. With the feature off,
+nothing is read and the stop is recorded exactly as before.
 
 ### Infrastructure retry
 

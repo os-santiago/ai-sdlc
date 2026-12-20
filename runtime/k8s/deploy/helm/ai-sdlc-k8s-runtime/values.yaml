@@ -540,7 +540,9 @@ merge:
   externalReviewJSON: ""
   # CI-failure repair policy JSON (ai-sdlc.ci-failure-repair/v1); empty
   # (the default) renders nothing and leaves the feature off
-  # (docs/operations/ci-failure-repair.md).
+  # (docs/operations/ci-failure-repair.md). Setting it also enables the
+  # shared signed repair derivation (AI_SDLC_EXTERNAL_REVIEW and the
+  # repair-external-review relay route), which derives CI-failure rounds.
   ciFailureRepairJSON: ""
 
 build:

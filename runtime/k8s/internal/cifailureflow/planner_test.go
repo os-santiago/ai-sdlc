@@ -60,17 +60,23 @@ func buildFailure() *fakeChecks {
 		Annotations: []cifailure.RawAnnotation{{Path: ".github", StartLine: 2245, Level: "failure", Message: "Process completed with exit code 1."}}}}}
 }
 
-// round is a recorded repair round of the subject's publication.
-func round(t *testing.T, n int, parent, state, result string, deadline time.Time) store.ExternalRepairRound {
+// round is a recorded repair round of the subject's publication: a review
+// round (check=false) or a CI-failure round (check=true), discriminated by
+// its items' thread IDs.
+func round(t *testing.T, n int, parent, state, result string, deadline time.Time, check ...bool) store.ExternalRepairRound {
 	t.Helper()
 	s := subject()
 	items := []externalreview.Item{{Thread: "PRRT_x" + strings.Repeat("y", n), Path: "src/A.java", Text: "finding"}}
+	if len(check) > 0 && check[0] {
+		items = []externalreview.Item{{Thread: "CHECK_" + strings.Repeat("a", 23) + string(rune('b'+n)), Text: `Required check "build" concluded "failure".`}}
+	}
 	digest, _ := externalreview.FeedbackDigest(items)
+	encoded, _ := externalreview.EncodeItems(items)
 	l := externalreview.Lineage{Version: externalreview.LineageVersion, PublicationID: s.PublicationID, ParentCandidateID: s.CandidateID, Round: n,
 		BaseSHA: s.Expected.BaseSHA, ParentHeadSHA: parent, FeedbackSHA256: digest, StartedAt: now.Add(-time.Hour).UnixMilli(), DeadlineAt: deadline.UnixMilli()}
 	raw, _ := json.Marshal(l)
 	r := store.ExternalRepairRound{}
-	r.ID, r.PublicationID, r.Round, r.Lineage, r.FeedbackSHA256, r.DeadlineAt = l.ID(), s.PublicationID, n, raw, digest, deadline
+	r.ID, r.PublicationID, r.Round, r.Lineage, r.Items, r.FeedbackSHA256, r.DeadlineAt = l.ID(), s.PublicationID, n, raw, encoded, digest, deadline
 	r.State, r.ResultHead = state, result
 	return r
 }
@@ -134,6 +140,34 @@ func TestOpenRoundAndBudget(t *testing.T) {
 	checks = buildFailure()
 	if out, e := planner(enabled(), full, checks).Step(context.Background(), s); e != nil || out.State != "budget-exhausted" || checks.reads != 0 {
 		t.Fatal("full lineage", out, e)
+	}
+}
+
+// A pushed CI-failure round spends the publication's one CI round: the item
+// kind discriminates it from a pushed review round, which leaves the CI
+// budget open, both decided before any forge read.
+func TestOneCIRoundPerPublication(t *testing.T) {
+	checks := buildFailure()
+	ci := &fakeRounds{rounds: []store.ExternalRepairRound{round(t, 1, published, "pushed", pushed, now.Add(-time.Minute), true)}}
+	s := subject()
+	s.Expected.HeadSHA = pushed
+	if out, e := planner(enabled(), ci, checks).Step(context.Background(), s); e != nil || out.State != "budget-exhausted" || checks.reads != 0 {
+		t.Fatal("spent CI round", out, e, checks.reads)
+	}
+	checks = buildFailure()
+	review := &fakeRounds{rounds: []store.ExternalRepairRound{round(t, 1, published, "pushed", pushed, now.Add(-time.Minute))}}
+	if out, e := planner(enabled(), review, checks).Step(context.Background(), s); e != nil || out.State != "plan-ready" || checks.reads != 1 {
+		t.Fatal("review round leaves the CI budget", out, e, checks.reads)
+	}
+}
+
+// A recorded round whose items cannot be decoded refuses the step rather
+// than misreading the budget.
+func TestUndecodableRoundItemsRefuse(t *testing.T) {
+	r := round(t, 1, published, "pushed", pushed, now.Add(-time.Hour))
+	r.Items = []byte(`{`)
+	if _, e := planner(enabled(), &fakeRounds{rounds: []store.ExternalRepairRound{r}}, buildFailure()).Step(context.Background(), subject()); !errors.Is(e, ErrPlanner) {
+		t.Fatal(e)
 	}
 }
 

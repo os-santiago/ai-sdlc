@@ -301,6 +301,40 @@ func TestCheckResponseToolsRefusesToolCallsInContent(t *testing.T) {
 	}
 }
 
+// embeddedMarkup and the gateway's Python mirror
+// (tools/codexcli_openai_wrapper.py EMBEDDED_MARKUP) read one shared decision
+// table, so the two engines cannot drift apart: RE2's ASCII \w, \b and \s and
+// its simple case folding differ from Python's Unicode defaults.
+func TestEmbeddedMarkupSharedFixtures(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "embedded_markup.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Cases []struct {
+			Content string `json:"content"`
+			Markup  bool   `json:"markup"`
+			Why     string `json:"why"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &table); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.Cases) == 0 {
+		t.Fatal("no fixtures")
+	}
+	for _, c := range table.Cases {
+		if got := embeddedMarkup.MatchString(c.Content); got != c.Markup {
+			t.Errorf("embeddedMarkup(%+q) = %v, want %v (%s)", c.Content, got, c.Markup, c.Why)
+		}
+		encoded, _ := json.Marshal(c.Content)
+		refused := checkResponseTools(answer(`{"role":"assistant","content":`+string(encoded)+`}`), SurfaceCI) != nil
+		if refused != c.Markup {
+			t.Errorf("checkResponseTools refused %+q = %v, want %v (%s)", c.Content, refused, c.Markup, c.Why)
+		}
+	}
+}
+
 // On the ci surface an answer proposing mcp_validate never reaches SCC: the
 // client gets a retryable 502, never the answer. Every other answer, and every
 // non-200 answer, is delivered byte for byte.

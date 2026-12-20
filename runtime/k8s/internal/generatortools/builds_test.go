@@ -239,9 +239,12 @@ func TestServerRecordsEachRelayedCall(t *testing.T) {
 }
 
 // A filter or diff driver, or diff prefix settings, that a generator writes
-// into the repository's attributes and configuration change nothing in the
-// candidate diff (issue #1097): no driver runs and every section header
-// names a/ and b/, so the build check can read each path.
+// into the repository's attributes and the Git directory's configuration
+// change nothing in the candidate diff (issues #1097, #894): no driver runs
+// and every section header names a/ and b/, so the build check can read each
+// path. The fixture is live: the same configuration does run the drivers
+// when git reads the generation's Git directory the way the candidate used
+// to.
 func TestGitCandidateRunsNoGeneratorDriversAndKeepsPrefixes(t *testing.T) {
 	git, err := exec.LookPath("git")
 	if err != nil {
@@ -261,6 +264,7 @@ func TestGitCandidateRunsNoGeneratorDriversAndKeepsPrefixes(t *testing.T) {
 	run("add", "-A")
 	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
 	run("update-ref", BaselineRef, "HEAD")
+	baseline := headCommit(t, git, repo)
 	marker := filepath.Join(scratch, "driver-ran")
 	for _, kv := range [][2]string{{"filter.x.clean", "touch " + marker + "; cat"}, {"diff.x.textconv", "touch " + marker + "; cat"},
 		{"diff.noprefix", "true"}, {"diff.mnemonicPrefix", "true"}} {
@@ -268,7 +272,30 @@ func TestGitCandidateRunsNoGeneratorDriversAndKeepsPrefixes(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("* filter=x diff=x\n"), 0o644)
 	os.WriteFile(filepath.Join(repo, "A.java"), []byte("class A { int x; }\n"), 0o644)
-	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
+	// With the generation's Git directory read plainly (the candidate's
+	// earlier layout), the clean filter runs during add and the textconv
+	// during diff --cached.
+	command := exec.Command(git, "add", "-A", "--", ".")
+	command.Dir = repo
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+scratch,
+		"GIT_DIR="+filepath.Join(repo, ".git"), "GIT_WORK_TREE="+repo, "GIT_INDEX_FILE="+filepath.Join(scratch, "proof-index"))
+	if err := command.Run(); err != nil {
+		t.Fatal("fixture: staging through the generation's Git directory", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("fixture: the clean filter did not run without the fresh directory")
+	}
+	os.Remove(marker)
+	command = exec.Command(git, "diff", "--cached", "HEAD")
+	command.Dir = repo
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+scratch,
+		"GIT_DIR="+filepath.Join(repo, ".git"), "GIT_WORK_TREE="+repo, "GIT_INDEX_FILE="+filepath.Join(scratch, "proof-index"))
+	_ = command.Run()
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("fixture: the textconv did not run without the fresh directory")
+	}
+	os.Remove(marker)
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, baseline)(context.Background())
 	if err != nil || !strings.Contains(diff, "+class A { int x; }") {
 		t.Fatal(err, diff)
 	}
@@ -282,11 +309,12 @@ func TestGitCandidateRunsNoGeneratorDriversAndKeepsPrefixes(t *testing.T) {
 	}
 	if !strings.Contains(diff, "diff --git a/A.java b/A.java") {
 		t.Fatal(diff)
-	}	// Git always reads the Git directory's info/attributes, so a candidate
-	// is refused while the generation has written one.
+	}
+
+	// A Git directory holding an info/attributes file is refused.
 	os.MkdirAll(filepath.Join(repo, ".git", "info"), 0o755)
 	os.WriteFile(filepath.Join(repo, ".git", "info", "attributes"), []byte("* filter=x\n"), 0o644)
-	if _, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background()); !errors.Is(err, ErrGitAttributes) {
+	if _, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, baseline)(context.Background()); !errors.Is(err, ErrGitAttributes) {
 		t.Fatal("candidate with info/attributes", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -316,13 +344,14 @@ func TestGitCandidateSeesCaseVariantsDespiteIgnoreCaseConfig(t *testing.T) {
 	run("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "baseline")
 	run("update-ref", BaselineRef, "HEAD")
 	run("config", "core.ignorecase", "true")
+	baseline := headCommit(t, git, repo)
 	if err := os.WriteFile(filepath.Join(repo, "readme.md"), []byte("variant\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(repo, "README.md")); err != nil {
 		t.Skip("case-insensitive filesystem")
 	}
-	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch)(context.Background())
+	diff, err := GitCandidate(git, filepath.Join(repo, ".git"), repo, scratch, baseline)(context.Background())
 	if err != nil || !strings.Contains(diff, "diff --git a/readme.md b/readme.md") {
 		t.Fatal("case-variant new file missing from the staged view", err, diff)
 	}
