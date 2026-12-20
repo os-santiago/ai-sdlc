@@ -323,33 +323,44 @@ database. Each step is recorded before and after its remote effect, and a
 retry resumes from the last completed step:
 
 1. **upload**: send the content, or find it by content hash;
-2. **bind**: set the release-identity labels (digest, component, version)
+2. **reserve**: durably record an in-flight reservation of (release,
+   adapter document), with a lease, under the document's lock (see
+   [Document retirement](#document-retirement-is-serialized-against-reservations)).
+   It is refused when the document is `retiring` or `deleted`;
+3. **bind**: set the release-identity labels (digest, component, version)
    with `PATCH`;
-3. **verify**: read the SBOM back by content hash. Check its subject digest
+4. **verify**: read the SBOM back by content hash. Check its subject digest
    and that every identity label holds the expected value;
-4. **commit**: record the verified binding (adapter reference, content
-   SHA-256, digest) as the release's current binding.
+5. **commit**: under the same document lock, check that the reservation is
+   still held and the document is not `retiring` or `deleted`. Then, in one
+   transaction, record the verified binding (adapter reference, content
+   SHA-256, digest) as the release's current binding and release the
+   reservation.
 
-`already-present` is returned only when step 4 is already recorded and a
+`already-present` is returned only when step 5 is already recorded and a
 fresh read still verifies. A content hit without a committed binding resumes
-at step 2 and returns `resumed`. A binding that no longer verifies, for
+at step 2 and returns `resumed`. A publisher whose reservation lease expired,
+or whose commit check fails, starts again at step 1. After a deletion, that
+re-upload yields a new document. It never commits a binding it verified
+under a lost reservation. A binding that no longer verifies, for
 example because labels were removed out of band, is re-bound and
 re-verified, never trusted.
 
 **Replacement** of a release's SBOM (for example after a coordinate
 correction) on a product without a replace operation:
 
-1. publish the new SBOM through steps 1–4 above, as a *candidate* binding;
+1. publish the new SBOM through steps 1–5 above, as a *candidate* binding;
 2. commit the candidate as the current binding, in one AI-SDLC transaction
    that keeps the old binding as `superseded`;
 3. remove from the old SBOM only the identity labels that no other
-   committed or superseded binding needs. The binding of record lives in
+   committed or superseded binding, and no live reservation, needs. The binding of record lives in
    AI-SDLC's journal, and labels are only a locator. Each binding verifies
    the labels it needs, so a shared document keeps the labels of every
    binding that still references it;
-4. delete the old SBOM only when no other committed or superseded binding in
-   AI-SDLC references the same adapter document, and after a retention
-   window during which the replacement can be rolled back.
+4. delete the old SBOM only through
+   [document retirement](#document-retirement-is-serialized-against-reservations),
+   after a retention window during which the replacement can be rolled
+   back.
 
 The old SBOM is never touched before the new binding is verified and
 committed. Rollback within the retention window restores the old binding,
@@ -357,9 +368,40 @@ re-binding its labels if needed. A shared document, such as a Konflux SBOM
 that another release also references, is never deleted by one release's
 replacement.
 
+#### Document retirement is serialized against reservations
+
+Each adapter document has a row in AI-SDLC's database, and its lock
+serializes three things: reservations (step 2), commits (step 5) and
+retirement. Retirement of a document (removing labels, deleting it) works
+like this:
+
+1. under the document's lock, check that no committed or superseded
+   binding and no live reservation references it, then mark it `retiring`.
+   From then on, reservations and commits for it are refused;
+2. perform the remote label removal or delete;
+3. mark it `deleted`.
+
+**Crash recovery:**
+
+- A `retiring` document resumes at step 2 and stays closed to reservations
+  until it is `deleted`.
+- An expired reservation is released only after its lease, and the
+  publisher that held it must start again.
+- A crashed publisher therefore cannot commit against a document that
+  retirement has since closed. Retirement cannot delete a document that a
+  live reservation or a binding still references.
+
+**Invariant:** no committed binding ever points to a `retiring` or `deleted`
+document.
+
 **Interruption tests.** For each operation, the contract tests interrupt
-after every remote mutation: after upload, after bind, after verify, after
-commit, after unbinding the old SBOM, after delete. They then retry, and
+after every remote mutation: after upload, after reserve, after bind, after
+verify, after commit, after unbinding the old SBOM, after delete. One test
+pauses a publisher after **verify** while retirement of the same document
+runs, then resumes the publisher. It asserts two outcomes: retirement
+either waits for, or is refused by, the reservation; or the publisher's
+commit is refused and it restarts. A committed binding to a deleted
+document never occurs. They then retry, and
 assert that the operation converges to exactly one verified, committed
 binding, and that no release is left without a verified SBOM at any point.
 The Ortelius adapter keeps its own guarded sequence
@@ -598,11 +640,31 @@ The observer therefore resolves each container's manifest digest with
 **runtime-specific rules, each verified by its contract tests** (containerd
 and CRI-O first):
 
-1. take a repository digest from `imageID` when the runtime's recorded format
-   carries one;
-2. otherwise take it from the pod's `image` field when that is pinned by
-   digest;
+1. take a repository digest from `status.containerStatuses[].imageID` when
+   the runtime's recorded format carries one;
+2. otherwise, when the recorded format is an image configuration ID, map it
+   to a release only through the configuration digests the resolver records
+   at publication. Each published platform manifest names its configuration
+   digest, so the mapping is exact. An ID that matches no release, or more
+   than one, leaves the container `unresolved`;
 3. otherwise the container is `unresolved`.
+
+Only runtime evidence tied to the running container counts.
+`spec.containers[].image` is never used as observed truth, even when it is
+pinned by digest. Kubernetes allows updating that field on a live pod
+([Pod update and replacement](https://kubernetes.io/docs/concepts/workloads/pods/#pod-update-and-replacement)),
+so the spec can already request a fixed image B while the vulnerable image A
+still runs. The spec may be reported next to the observed digest as the
+*requested* image, never in its place.
+
+**Transition test.** A container runs image A, and its `imageID` is a
+configuration ID. The spec has been updated to B, pinned by digest. The
+result must be one of two:
+- A is reported, when A's configuration digest is recorded;
+- the container is `unresolved`, so its namespace is a coverage gap.
+
+B is never counted as observed, and no negative decision is made for that
+environment.
 
 A tag is never resolved against the registry at observation time, because
 the tag may have moved since the pull. An `unresolved` or ambiguous
@@ -729,7 +791,7 @@ This record replaces the framing "AI-SDLC owns the deployment inventory".
   digest, source, builder, Conforma policy). `publish_release` then finds
   the content by its SHA-256 (`GET /api/v2/sbom/sha256:<hex>`) or by the
   `digest` label, never through a digest version range. It resumes at
-  **bind**: it adds any missing identity labels with `PATCH`, verifies them
+  **reserve**, then **bind**: it adds any missing identity labels with `PATCH`, verifies them
   and commits the binding
   ([Publication](#publication-is-a-resumable-journaled-operation)).
   Mobster's labelling on upload is to be checked in #1562. A document that
