@@ -322,3 +322,55 @@ func TestOverlayRequestCarriesThePlatformDependencies(t *testing.T) {
 		t.Fatal("literal bump carried a dependency list", ok)
 	}
 }
+
+// An advised dependency override (issue #1531) resolves the added BOM's POM
+// and the candidate's BOM imports in order, the override first.
+func TestOverlayRequestCoversAnAdvisedOverride(t *testing.T) {
+	v := overlayVerification()
+	pom, err := os.ReadFile("../project/testdata/otel-example-quarkus-pom.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform := "<dependency>\n                <groupId>io.quarkus.platform</groupId>"
+	entry := "<dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-bom</artifactId><version>1.67.0</version><type>pom</type><scope>import</scope></dependency>\n            "
+	moved := []byte(strings.Replace(string(pom), platform, entry+platform, 1))
+	source := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("c", 40), Files: []workspacebundle.File{{Path: "pom.xml", Mode: 0o644, Data: pom}}}
+	candidate := source
+	candidate.Files = []workspacebundle.File{{Path: "pom.xml", Mode: 0o644, Data: moved}}
+	d, err := delta.Build(source, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	override, ok := project.ParseAdvisedOverride("<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->")
+	if !ok {
+		t.Fatal("marker")
+	}
+	trees, err := repositorytests.BuildTreesWith(source, d, v, &override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, ok := overlayRequest(overlayResolution(), v, trees)
+	if !ok || request.Artifacts != "io.opentelemetry:opentelemetry-bom:1.67.0:pom" ||
+		!strings.HasPrefix(request.PlatformDependencies, "bom:io.opentelemetry:opentelemetry-bom:1.67.0\nbom:io.quarkus.platform:quarkus-bom:3.32.1\n") {
+		t.Fatal(request, ok)
+	}
+	// Without the marker the change is no version update: no request.
+	if trees, err = repositorytests.BuildTrees(source, d, v); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := overlayRequest(overlayResolution(), v, trees); ok {
+		t.Fatal("requested without the override")
+	}
+}
+
+func TestIssueOverrideReadsOnlyOneExactMarker(t *testing.T) {
+	line := "<!-- ai-sdlc-advised-override: pom.xml io.opentelemetry:opentelemetry-bom:1.67.0 -->"
+	if o := issueOverride("Fix it.\n\n" + line + "\n"); o == nil || *o != (project.AdvisedOverride{Manifest: "pom.xml", GroupID: "io.opentelemetry", ArtifactID: "opentelemetry-bom", Version: "1.67.0"}) {
+		t.Fatal(o)
+	}
+	for _, body := range []string{"", "Fix it.", line + "\n" + line, "`" + line + "`"} {
+		if o := issueOverride(body); o != nil {
+			t.Fatal(body, o)
+		}
+	}
+}

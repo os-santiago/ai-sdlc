@@ -1071,7 +1071,7 @@ class ReviewThreadTests(unittest.TestCase):
         policy = issues.load_policy(POLICY)
         bound = len(platform_issues(run_plan(doc=doc)[0])[0]['body']) - 1
         with mock.patch.object(issues, 'MAX_BODY', bound):
-            planned, covered, summary, warnings = issues.plan_platform(
+            planned, covered, summary, warnings, _ = issues.plan_platform(
                 [f for f in doc['findings'] if f['category'] == 'dependency'], context(doc), policy, CONTRACT)
         self.assertEqual((planned, covered), ([], set()))  # nothing covered: every finding keeps its path
         self.assertTrue(any(f'body would exceed {bound} characters' in w for w in warnings), warnings)
