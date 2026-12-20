@@ -10,8 +10,9 @@ permissions:
 jobs:
   local-evaluation:
     runs-on: ubuntu-latest
-    # The playbook guard tests run the real playbooks against stub tools (about 11 minutes).
-    timeout-minutes: 20
+    # The playbook guard tests run the real playbooks against stub tools
+    # (about 21 minutes on a hosted runner); the cap leaves headroom.
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: deploy/ansible/local-evaluation

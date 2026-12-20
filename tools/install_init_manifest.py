@@ -44,7 +44,8 @@ Functions for the quickstart wizard (Q1):
     checkout(repository, path=None) -> context manager yielding a Path
     init_manifest(repository, path=None, output=None, force=False, ecosystem=None,
                   modules=None, check=None) -> dict
-    write_proposal(repository, output, path=None, force=False, keep_existing_form=False) -> Path   (quickstart seam)
+    write_proposal(repository, output, path=None, force=False, keep_existing_form=False) -> Path
+    prepare_proposal(...) -> deferred writer (quickstart seam)
     issue_form(repository, modules=()) -> str      (the target repository's issue form, #1340)
 
 Beside the manifest it also writes `<manifest>.issue-form.yml`, a GitHub
@@ -59,6 +60,7 @@ what is out of scope.
 import argparse
 from contextlib import contextmanager
 import fnmatch
+from functools import partial
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -446,9 +448,13 @@ def _workflow_jobs(root):
 
         {'id', 'workflow', 'contexts': [...check contexts...], 'runs': [...run commands...],
          'versions': {'java': ..., 'node': ...}, 'filtered': None or why,
+         'unsupported': syntax that requires an explicit check even without a matrix,
+         'hasMatrix': whether a matrix is possible, 'runners': {context: runs-on},
          'matrix': 'none'|'expanded'|'unresolved', 'unresolved': None or why,
          'anonymousPulls': whether neither the workflow's environment nor the
-         job names an image-name override or a registry login}
+         job names an image-name override or a registry login (never for a
+         job that calls a reusable workflow, which this scan does not read),
+         'reusable': whether the job calls a reusable workflow}
 
     A job reports one check per matrix combination: "<name> (<values>)", or
     its name with ${{ matrix.<axis> }} replaced when the name uses them. When
@@ -487,7 +493,10 @@ def _workflow_jobs(root):
         for job_id, block in _job_blocks(text):
             job = _job(job_id, block)
             job.update(workflow=workflow.name, filtered=filtered)
-            job['anonymousPulls'] = _anonymous_pulls(environment + block)
+            # A job that calls a reusable workflow pulls what the called
+            # workflow pulls, and this scan does not read it: no advice
+            # rather than a false alarm (#1433).
+            job['anonymousPulls'] = not job['reusable'] and _anonymous_pulls(environment + block)
             jobs.append(job)
     return jobs
 
@@ -546,6 +555,70 @@ def _scalar(value):
         end = value.find(value[0], 1)
         return value[1:end] if end > 0 else value[1:]
     return _uncomment(value)
+
+
+def _flow_has_matrix(value):
+    """Whether an inline `strategy:` flow mapping has a top-level `matrix` key:
+    True, False, or None when the text can't be read with certainty (an
+    unclosed quote, expression or bracket, or a mapping continued on later
+    lines). Quoted scalars (with their escapes) and `${{ }}` expressions are
+    skipped, so text such as `fail-fast: "${{ contains(x, 'matrix:') }}"` is
+    not mistaken for a key. Comments count only outside quotes."""
+    depth, key, i, n = 0, None, 0, len(value)
+    while i < n:
+        char = value[i]
+        if value.startswith('${{', i):
+            end = value.find('}}', i + 3)
+            if end < 0:
+                return None
+            if key is not None:
+                key += value[i:end + 2]
+            i = end + 2
+            continue
+        if char in ('"', "'"):
+            j = i + 1
+            while j < n:
+                if char == '"' and value[j] == '\\':
+                    j += 2
+                    continue
+                if value[j] == char:
+                    if char == "'" and value[j + 1:j + 2] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None
+            if depth == 1 and key is not None and not key.strip():
+                key = value[i + 1:j].replace("''", "'") if char == "'" else value[i + 1:j]
+                if char == '"' and '\\' in key:
+                    return None  # an escape this scan does not decode
+                if key == 'matrix' and value[j + 1:].lstrip().startswith(':'):
+                    return True
+                key = 'quoted'
+            i = j + 1
+            continue
+        if char == '#' and (i == 0 or value[i - 1].isspace()):
+            break
+        if char in '{[':
+            depth += 1
+            key = '' if depth == 1 and char == '{' else (key if depth > 1 else None)
+        elif char in '}]':
+            depth -= 1
+            if depth < 0:
+                return None
+        elif depth == 1 and char == ',':
+            key = ''
+        elif depth == 1 and char == ':' and key is not None:
+            if key.strip() == 'matrix':
+                return True
+            key = None
+        elif depth == 1 and key is not None:
+            if char == '?' and not key.strip():
+                return None  # an explicit key indicator
+            key += char
+        i += 1
+    return False if depth == 0 else None
 
 
 def _level(block):
@@ -629,12 +702,21 @@ def _matrix(block):
     strategy = _child(block, 'strategy')
     if not strategy:
         level = _level(block)
-        inline = [l for i, l in _significant(block) if i == level and re.match(r'\s*strategy:\s*[^\s#]', l)]
-        return (None, 'a strategy written on one line') if inline else (None, None)
+        for indent, line in _significant(block):
+            if indent == level and line.lstrip().startswith('strategy:'):
+                value = line.lstrip()[len('strategy:'):]
+                if _flow_has_matrix(value) is not False:
+                    return None, 'a strategy written on one line'
+        return None, None
+    # _child also returns flow mappings that start after a line break.
+    if strategy[0].lstrip().startswith('{'):
+        return None, 'a flow mapping under strategy'
     matrix = _child(strategy, 'matrix')
     if not matrix:
         inline = [l for l in strategy if re.match(r'\s*matrix:\s*\S', l)]
         return (None, 'a computed matrix') if inline else (None, None)
+    if matrix[0].lstrip().startswith('{'):
+        return None, 'a flow mapping under matrix'
     lines = list(_significant(matrix))
     axis_indent = lines[0][0]
     axes, current = [], None
@@ -654,9 +736,13 @@ def _matrix(block):
             elif value:
                 return None, 'a matrix this scan cannot read'
             else:
+                item_indent = None
                 current = (match.group(1), [])
                 axes.append(current)
         elif current is not None and re.match(r'\s*-\s+\S', line) and indent > axis_indent:
+            if item_indent is not None and indent != item_indent:
+                return None, 'inconsistent list indentation in a matrix axis'
+            item_indent = indent
             value = _matrix_value(re.sub(r'^\s*-\s+', '', line))
             if value is None:
                 return None, 'a matrix value GitHub may render differently (quote it as a string)'
@@ -675,6 +761,55 @@ def _check_text_ok(text):
     return bool(text) and _visible(text) == text.strip() and len(text.encode()) <= 128
 
 
+def _runner(block):
+    """Best-effort display label only. Never affect check expansion."""
+    level = _level(block)
+    lines = list(_significant(block))
+    for index, (indent, line) in enumerate(lines):
+        match = re.fullmatch(r'\s*runs-on:\s*(.*)', line)
+        if indent != level or not match:
+            continue
+        value = match.group(1)
+        if _uncomment(value):
+            if index + 1 < len(lines) and lines[index + 1][0] > level:
+                return ''
+            return '' if _escaped(value) else _scalar(value)
+        labels = _child(block, 'runs-on')
+        if all(item.strip().startswith('- ') for item in labels):
+            return ', '.join(_scalar(item.strip()[2:]) for item in labels)
+    return ''
+
+
+def _unsupported_check_syntax(block):
+    """Guard the keys used to derive contexts at their own mapping level.
+    Step names, script text and nested action inputs are unrelated."""
+    for lines, keys in ((block, ('strategy', 'name')), (_child(block, 'strategy'), ('matrix',))):
+        level = _level(lines)
+        for index, line in enumerate(lines):
+            if len(line) - len(line.lstrip(' ')) != level:
+                continue
+            if re.match(r'\s*\?(?:\s|$)', line):
+                return 'an explicit mapping key in the job or strategy'
+            raw, colon, value = line.lstrip().partition(':')
+            key = raw.rstrip()
+            if len(key) >= 2 and key[0] in ('"', "'") and key[-1] == key[0]:
+                key = key[1:-1]
+                # Only ASCII escapes can spell one of the three keys.
+                if raw.startswith('"') and '\\' in key:
+                    key = re.sub(r'\\(?:x|u00|U000000)([0-7][0-9a-fA-F])',
+                                 lambda m: chr(int(m[1], 16)), key)
+            if not colon or key not in keys:
+                continue
+            if raw != key:
+                return 'a quoted or spaced %s key' % key
+            if key == 'name':
+                # Job blocks already omit blank lines and comments.
+                following = lines[index + 1] if index + 1 < len(lines) else ''
+                if value.lstrip().startswith(('>', '|')) or len(following) - len(following.lstrip(' ')) > level:
+                    return 'a multiline job name (plain or block scalar)'
+    return None
+
+
 def _job(job_id, block):
     level = _level(block)
     name, reusable, escaped_name = None, False, False
@@ -689,8 +824,22 @@ def _job(job_id, block):
         if re.fullmatch(r'\s*uses:\s*\S.*', line):
             reusable = True
     axes, why = _matrix(block)
+    unsupported = _unsupported_check_syntax(block)
+    # The scanner flags every inline strategy, even one with only fail-fast.
+    # Keep its contexts and diagnostics, but reserve refusal for matrices.
+    has_matrix = bool(axes or why)
+    if why and not _child(block, 'strategy'):
+        has_matrix = any(
+            indent == level and line.lstrip().startswith('strategy:')
+            and _flow_has_matrix(line.lstrip()[len('strategy:'):]) is not False
+            for indent, line in _significant(block))
+    runner = _runner(block)
+    runner_axis = re.fullmatch(r'\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}', runner)
+    runners = {}
     contexts, state = [], 'expanded' if axes else ('unresolved' if why else 'none')
-    if escaped_name:
+    if unsupported:
+        why = unsupported
+    elif escaped_name:
         why = 'its name uses a YAML escape'
     elif reusable:
         why = 'it calls a reusable workflow, whose checks GitHub reports as "<caller> / <called job>"'
@@ -709,6 +858,7 @@ def _job(job_id, block):
                 contexts.append(expanded)
             else:
                 contexts.append('%s (%s)' % (name or job_id, ', '.join(v for _, v in combination)))
+            runners[contexts[-1]] = values.get(runner_axis.group(1), '') if runner_axis else runner
         if not why and len(contexts) > MAX_CHECKS:
             why = 'its matrix has more than %d combinations' % MAX_CHECKS
         elif not why and len(set(contexts)) < len(contexts):
@@ -759,8 +909,9 @@ def _job(job_id, block):
     runs = [_visible(r)[:MAX_RUN_TEXT] for r in runs if _visible(r)][:MAX_RUNS]
     versions = {k: _visible(v)[:64] for k, v in versions.items() if _visible(v)}
     return {'id': job_id, 'contexts': contexts, 'runs': runs, 'commands': commands, 'versions': versions,
-            'matrix': state,
-            'unresolved': why}
+            'matrix': state, 'hasMatrix': has_matrix, 'unsupported': unsupported,
+            'runners': runners if state == 'expanded' else {contexts[0]: runner},
+            'unresolved': why, 'reusable': reusable}
 
 
 def _visible(text):
@@ -1083,6 +1234,49 @@ def _choose_job(jobs, ecosystem, notes):
             if any(word in context.lower() for context in job['contexts']):
                 return job
     return candidates[0] if candidates else None
+
+
+PARITY_WARNING = (
+    'WARNING: OS parity gap possible. The runner OS could not be determined as Linux. Please confirm OS parity. '
+    'Keep native CI as a merge requirement. For the kind baseline, set verification.image to a compatible '
+    'Linux image and verification.command to run the portable tests offline. Confirm they pass on the base branch.')
+
+
+def _linux_runner(runner):
+    return re.fullmatch(r'ubuntu-(?:latest|[0-9]{2}\.[0-9]{2})(?:-arm)?', runner, re.I)
+
+
+def _matrix_choice(job, jobs):
+    message = ('Cannot determine the checks for %s (%s): %s. '
+               'Run init-manifest --check <context> with the exact name shown on a pull request. '
+               'For quickstart, review the proposal and pass --project-manifest FILE.'
+               % (job['id'], _visible(job['workflow']), job['unresolved']))
+    if not all(_linux_runner(runner) for runner in job['runners'].values()):
+        message += ' ' + PARITY_WARNING
+    choices = []
+    for candidate in jobs:
+        if candidate['unresolved'] or candidate['filtered']:
+            continue
+        for context, runner in candidate['runners'].items():
+            label = _visible(runner)[:128] if runner and '${{' not in runner else 'runner unknown'
+            choices.append('%s (%s, %s)' % (context, _visible(candidate['workflow']), label))
+    if choices:
+        message += '\nChecks derived from pull request workflows:\n  ' + '\n  '.join(choices)
+    return ValueError(message)
+
+
+def _runner_notes(jobs, contexts, notes):
+    # A job without a matrix keeps its single context even when its inline
+    # strategy is flagged, so its runner is still evidence.
+    matches = [(context, job, runner) for job in jobs if not job['unresolved'] or not job['hasMatrix']
+               for context, runner in job['runners'].items() if context in contexts]
+    if not matches:
+        notes.append(PARITY_WARNING)
+        return
+    for context, job, runner in matches:
+        if not _linux_runner(runner):
+            label = _visible(runner)[:128] if runner and '${{' not in runner else 'runner unknown'
+            notes.append('%s (%s, %s). %s' % (_visible(context), _visible(job['workflow']), label, PARITY_WARNING))
 
 
 def _required_checks(found, ecosystem, notes):
@@ -2032,10 +2226,11 @@ def _compose_notes(images, services, notes):
                          % image)
 
 
-def propose_manifest(repository, root, ecosystem=None, modules=None, check=None):
+def propose_manifest(repository, root, ecosystem=None, modules=None, check=None, *, require_choice=False):
     """(manifest, notes) for the checkout at root. ecosystem forces one of
     ECOSYSTEMS; modules restricts Maven/Gradle modules (paths relative to
-    the root, '.' for the root); check names the required CI check."""
+    the root, '.' for the root); check names the required CI check.
+    In-memory previews may show placeholders. Require a choice before writing."""
     repository = repository.lower()
     if not project_install.REPOSITORY.fullmatch(repository) or repository in project_install.REFERENCES:
         raise ValueError('A project manifest needs OWNER/REPO that is not a built-in reference')
@@ -2082,8 +2277,13 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None)
     outside_note = len(notes)
     if check:
         contexts, job = [check], None
+        _runner_notes(found['workflowJobs'], contexts, notes)
     else:
         contexts, job = _required_checks(found, ecosystem, notes)
+        if job:
+            if require_choice and job['unresolved'] and (job['hasMatrix'] or job['unsupported']):
+                raise _matrix_choice(job, found['workflowJobs'])
+            _runner_notes([job], contexts, notes)
     _anonymous_pull_note(job, containers, notes)
     manifest = {'version': VERSION, 'repository': repository, 'baseBranch': 'main', 'verification': verification,
                 'publication': publication,
@@ -2464,6 +2664,13 @@ def init_manifest(repository, path=None, output=None, force=False, ecosystem=Non
     """Inspect, propose, validate and write. Returns
     {'manifest': path, 'review': path, 'notes': [...], 'document': manifest,
      'issueForm': path or None, 'issueFormInstructions': [...]}."""
+    write = _prepare_manifest(repository, path, output, force, ecosystem, modules, check,
+                              issue_form_file, keep_existing_form)
+    return write()
+
+
+def _prepare_manifest(repository, path, output, force, ecosystem, modules, check, issue_form_file, keep_existing_form):
+    """Inspect once and defer publication until quickstart's other generators succeed."""
     if not isinstance(repository, str) or not project_install.REPOSITORY.fullmatch(repository.lower()):
         raise ValueError('Repository must be OWNER/REPO')
     output = Path(output) if output else Path(repository.lower().split('/', 1)[1] + '.project.json')
@@ -2474,8 +2681,15 @@ def init_manifest(repository, path=None, output=None, force=False, ecosystem=Non
         # Checked before anything is written, so a refusal writes nothing.
         _check_target(form_path, force)
     with checkout(repository, path) as root:
-        manifest, notes = propose_manifest(repository, root, ecosystem=ecosystem, modules=modules, check=check)
+        manifest, notes = propose_manifest(repository, root, ecosystem=ecosystem, modules=modules, check=check,
+                                           require_choice=True)
         found = inspect_repository(root)['modules'] if form_path is not None and not keep_form else {}
+
+    detected = modules or [m for ecosystem_modules in found.values() for m in ecosystem_modules]
+    return partial(_publish_manifest, manifest, notes, output, force, form_path, keep_form, detected, path)
+
+
+def _publish_manifest(manifest, notes, output, force, form_path, keep_form, detected, path):
     # The form is written before the manifest is published: a manifest on
     # disk (which quickstart reuses without a new review stop) always has its
     # form beside it. A form this run created is removed if the manifest
@@ -2484,7 +2698,6 @@ def init_manifest(repository, path=None, output=None, force=False, ecosystem=Non
     if form_path is not None and not keep_form:
         for target in (output, output.with_name(output.name + '.review.md')):
             _check_target(target, force)
-        detected = modules or [m for ecosystem_modules in found.values() for m in ecosystem_modules]
         existed = form_path.exists()
         write_issue_form(form_path, issue_form(manifest['repository'], detected), force=force)
         created_form = not existed
@@ -2507,7 +2720,16 @@ def write_proposal(repository, output, path=None, force=False, keep_existing_for
     clone unless path names a checkout) to output, print its REVIEW BEFORE
     USE notes on standard error, and return the manifest path. With
     keep_existing_form, an issue form already beside output is kept."""
-    summary = init_manifest(repository, path=path, output=output, force=force, keep_existing_form=keep_existing_form)
+    return prepare_proposal(repository, output, path, force, keep_existing_form)()
+
+
+def prepare_proposal(repository, output, path=None, force=False, keep_existing_form=False):
+    """Return a writer bound to the validated proposal, without writing any files."""
+    write = _prepare_manifest(repository, path, output, force, None, None, None, True, keep_existing_form)
+    return lambda: _review_proposal(write())
+
+
+def _review_proposal(summary):
     review = Path(summary['review'])
     print('REVIEW BEFORE USE: ' + summary['manifest'] + ' is a proposal; read ' + str(review), file=sys.stderr)
     print(review.read_text(), file=sys.stderr)

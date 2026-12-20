@@ -403,35 +403,58 @@ without a model call:
   (`Module: the UI home page`) are no single declaration, and nothing is
   judged. A name is a clean relative path of one to four segments of
   letters, digits, `.`, `_` and `-`.
+  The scope estimator deliberately does not treat `/ X` qualifiers as list
+  terminators. In `Modules: frontend / UI`, `UI` may name a module allowed
+  by a wildcard, so an unresolved `UI` prevents an early refusal based on
+  `frontend` alone.
 - **The module.** The verifier confirms the name against the pinned source
   tree. The declaration must name a *module root*: a directory below the
   repository root that holds its own build file (`pom.xml`,
   `build.gradle(.kts)`, `package.json`, `go.mod`, `pyproject.toml`,
-  `setup.py`, `setup.cfg`, `Cargo.toml`, the files init-manifest reads
-  modules from). It matches the directory at exactly that path when that is
-  a module root, or a deeper module root whose path ends with it (a nested
-  module named by its last segments). A `Module:` line or form field that
-  names a directory inside a module root is anchored at the nearest one
-  (`Module: rest-villains/src/main/resources` is judged as
-  `rest-villains`). A title scope alone counts only when it names a module
-  root itself: scopes such as `fix(config)`, `fix(api)`, `fix(cli)` or
+  `setup.py`, `setup.cfg`, `Cargo.toml` — init-manifest's
+  `MODULE_BUILD_FILES` plus `setup.cfg`; init-manifest also counts the root
+  pom's `<module>` entries and Gradle `settings.gradle(.kts)` includes as
+  modules, which verification does not: only a directory with a build file
+  of its own is a module root). It matches the directory at exactly that
+  path when that is a module root, or a deeper module root whose path ends
+  with it (a nested module named by its last segments). A `Module:` line or
+  form field that names a directory inside a module root is anchored at the
+  nearest one (`Module: rest-villains/src/main/resources` is judged as
+  `rest-villains`), and one that names a directory no module root anchors
+  is judged by the exact directory itself beside any nested module root of
+  the same last segment (a plain `config/` and a nested `services/config`
+  module both answer to `Module: config`): a change inside either is
+  inside. A title scope alone counts only when it names a module root
+  itself: scopes such as `fix(config)`, `fix(api)`, `fix(cli)` or
   `feat(ui)` usually name a plain directory or a category, and are never
-  judged unless that directory has its own build file. A name in no module
-  root below the repository root (a category such as `security`, a plain
-  directory of a single-module repository) is not judged. When a `Module:`
-  line declares the module and the title's scope names something else that
-  is also a directory of the tree, the declaration is ambiguous and is not
-  judged either; a category title scope (`fix(security)`) is ignored.
+  judged unless that directory has its own build file — a plain directory
+  they name wins over a nested module root of the same last segment, and a
+  build file under an asset source root (`src/main/webui/package.json`,
+  Quinoa, or one under `src/main/resources`) is a module's asset tooling,
+  not a module a title scope names. A name in no module root below the
+  repository root (a category such as `security`, a plain directory of a
+  single-module repository) is not judged. When a `Module:` line declares
+  the module and the title's scope names something else that is also a
+  directory of the tree, the declaration is ambiguous and is not judged
+  either; a category title scope (`fix(security)`) is ignored.
 - **The rule.** After the publication scope check and before any pod
   exists, the verifier refuses a candidate (`comparison-failed`, decision
   `module-mismatch`) when no changed path is inside the declared module and
   at least one changed file is code in some other directory. Tests (by
   directory, by a conventional test file name, so tests beside the code
-  such as `api/count_test.go`, `CountTest.java`, `test_count.py` or
+  such as `api/count_test.go`, `test_count.py` or
   `count.spec.ts` count too, or matched by the manifest's
   `verification.testGlobs`) and
   documentation accompany a change wherever they live, and root files (a
   root build file, a README) name no module, so neither refuses on its own.
+  Neither does an ancestor build file of the declared module: a nested
+  module's parent or aggregator build file (`services/pom.xml` for
+  `services/rest-narration`) accompanies the change like a root file does.
+  Test-name detection is a heuristic, not an authorization boundary.
+  Publication allow globs still apply to every changed path.
+  Java `*Test.java` and `*IT.java`, Scala `*Spec.scala`, PHP `*Test.php`,
+  and Python `test_utils.py` need a test directory (such as `src/test/`,
+  `tests/` or `spec/`) or a matching test glob.
   A candidate that changes the declared module, also beside other modules,
   is never refused. The decision names the class only, never a path or the
   module. It applies only to a repository with a bound manifest and no
@@ -475,7 +498,9 @@ declared module and lets the repair keep the other module's change it needs
 there, so a repair that also touches the declared module passes this rule.
 With verification repair off (the default) the refusal is terminal and the
 stop comment asks the author to correct the declaration. Declare the module the
-change belongs in, or none.
+change belongs in, or none. Declaration names are also case-sensitive:
+`Module: UI-Super-Heroes` matches no directory named `ui-super-heroes`, so
+nothing is judged — a missed catch, never a false refusal.
 
 A verifier running against a schema without 0081 has the failure record and
 the stop decision refused and records a plain `comparison-failed` refusal,

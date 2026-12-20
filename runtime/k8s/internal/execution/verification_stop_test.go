@@ -1,10 +1,14 @@
 package execution
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -374,5 +378,77 @@ func TestVerificationRefusalRecordsTheAlreadySatisfiedDetail(t *testing.T) {
 	}
 	if d, rv, e := record(t, f, r.ID); d != "no-failing-test" || rv != "" || e != "" {
 		t.Fatal("old-grant stop record", d, rv, e)
+	}
+}
+
+func TestStopDetailWarningRequiresCommittedFallback(t *testing.T) {
+	for _, path := range []string{"direct", "failure"} {
+		for _, tc := range []struct {
+			name                    string
+			grant, failCommit, warn bool
+		}{
+			{"both refused", false, false, false},
+			{"commit rejected", true, true, false},
+			{"fallback committed", true, false, true},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				f, db, r := verificationClaimFixture(t)
+				if path == "failure" {
+					for _, grant := range []string{store.VerificationFailureGrant,
+						`GRANT INSERT(verification_id,payload_digest,failure_digest) ON verification_refusals TO aisdlc_verifier`} {
+						if _, err := f.Admin.Pool.Exec(grant); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if tc.grant {
+					if _, err := f.Admin.Pool.Exec(`GRANT INSERT(verification_id,decision) ON verification_stops TO aisdlc_verifier`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.failCommit {
+					if _, err := f.Admin.Pool.Exec(`CREATE FUNCTION reject_stop() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'reject stop commit'; END$$;
+ CREATE CONSTRAINT TRIGGER reject_stop AFTER INSERT ON verification_stops DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_stop()`); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						if _, err := f.Admin.Pool.Exec(`DROP TRIGGER reject_stop ON verification_stops; DROP FUNCTION reject_stop()`); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+				ctx := context.Background()
+				claim, err := db.ClaimVerification(ctx, r.ID, r.PayloadDigest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				const counter = "ai_sdlc_verification_stop_detail_dropped_total"
+				before, _ := metrics.Default.Sample(counter, "no-failing-test")
+				var buf bytes.Buffer
+				defer log.SetOutput(log.Writer())
+				log.SetOutput(&buf)
+				detail := store.VerificationStopDetail{Review: "disagreed", Evidence: "modified-files"}
+				if path == "failure" {
+					failure := []byte(`{"version":"ai-sdlc.verification-failure/v1","reason":"no-failing-test","summary":{}}`)
+					err = db.StopVerificationWithFailureDetail(ctx, claim, r.PayloadDigest, failure, true, detail)
+				} else {
+					err = db.StopVerificationWithDetail(ctx, claim, "comparison-failed", "no-failing-test", detail)
+				}
+				if (err != nil) != tc.failCommit || (tc.failCommit && !strings.Contains(err.Error(), "reject stop commit")) {
+					t.Fatal("unexpected stop result", err)
+				}
+				after, _ := metrics.Default.Sample(counter, "no-failing-test")
+				want := before
+				if tc.warn {
+					want++
+				}
+				if after != want {
+					t.Errorf("dropped detail counter = %v, want %v", after, want)
+				}
+				if got := strings.Contains(buf.String(), "verification stop detail dropped verification_id="+r.ID); got != tc.warn {
+					t.Fatalf("warning present = %v, want %v", got, tc.warn)
+				}
+			})
+		}
 	}
 }

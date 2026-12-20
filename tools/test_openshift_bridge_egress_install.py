@@ -668,14 +668,14 @@ class MultiConsumerTests(Base):
         state = bridge.read_state(self.env.read_text())
         self.assertEqual(state[self.OTHER]['entries'], ['192.0.2.50/32'])
 
-    def test_exact_mode_owns_the_whole_value(self):
+    def test_exact_mode_refuses_other_owners(self):
         session, cluster, _, _ = self.admit(nodes={'b-0': '192.0.2.50'}, admitInstallerHost=False)
         session.admit(cluster, self.OTHER)
         session, cluster, _, _ = self.admit(admitInstallerHost=False, allowlist='exact')
-        report = session.admit(cluster, UID)
-        self.assertEqual(self.allowlist(), ['203.0.113.10/32', '203.0.113.11/32'])
-        self.assertEqual(report['allowlist']['removed'], ['192.0.2.50/32', '203.0.113.99/32'])
-        self.assertEqual(list(bridge.read_state(self.env.read_text())), [UID])
+        before = self.env.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'other owners'):
+            session.admit(cluster, UID)
+        self.assertEqual(self.env.read_bytes(), before)
 
     def test_release_never_removes_a_host_address_up_did_not_add(self):
         self.env.write_text(ENV.replace('203.0.113.99/32', '203.0.113.99/32 ' + HOST + '/32'))
@@ -700,11 +700,11 @@ class MultiConsumerTests(Base):
     def test_a_damaged_state_line_keeps_every_entry(self):
         self.env.write_text(bridge.STATE_PREFIX + '{not json\n' + ENV)
         self.assertEqual(bridge.read_state(self.env.read_text()), {})
-        session, cluster, _, _ = self.admit(admitInstallerHost=False)
-        session.admit(cluster, UID)
-        self.assertIn('203.0.113.99/32', self.allowlist())
-        self.assertEqual(sum(line.startswith(bridge.STATE_PREFIX) for line in self.env.read_text().splitlines()), 1)
-
+        before = self.env.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'unreadable'):
+            session, cluster, _, _ = self.admit(admitInstallerHost=False)
+            session.admit(cluster, UID)
+        self.assertEqual(self.env.read_bytes(), before)
 
     def test_a_tampered_node_address_is_normalised_or_dropped(self):
         # Only single-host networks survive as a skipped node's kept address;
@@ -1127,6 +1127,8 @@ class ConfigTests(up_tests.Base):
 
 
 class FakeBridge:
+    owners = {}
+
     def __init__(self, events):
         self.events = events
 
@@ -1288,7 +1290,9 @@ class BridgeSyncTests(up_tests.Base):
 
     def test_down_holds_the_lock_and_its_plan_does_not_wait(self):
         self.record()
-        path = self.write(modelBridge={'mode': 'local-caddy'})
+        env = self.dir / 'bridge.env'
+        env.write_text(ENV)
+        path = self.write(modelBridge={'mode': 'local-caddy', 'envFile': str(env)})
         config = up.load(path, 'down')
         held = []
 
@@ -1391,6 +1395,182 @@ class AddressTests(unittest.TestCase):
         self.assertTrue(bridge.covered('203.0.113.10', ['203.0.113.0/24']))
         self.assertFalse(bridge.covered('203.0.113.10', ['198.51.100.0/24']))
         self.assertIsInstance(ipaddress.ip_network(bridge.host_network('203.0.113.10')), ipaddress.IPv4Network)
+
+
+class ForgetBridgeTests(up_tests.Base):
+    def setUp(self):
+        super().setUp()
+        self.state = self.record()
+        self.env = self.dir / 'bridge.env'
+        self.entries = ['192.0.2.1/32', '192.0.2.2/32', '198.51.100.0/24', '203.0.113.99/32']
+        self.other = {'cluster': 'other', 'entries': self.entries[1:2], 'nodes': {}}
+        self.owners = {UID: {'cluster': self.state.name, 'entries': self.entries[:3], 'nodes': {}}, 'other': self.other}
+        self.env.write_text(bridge.render_env(ENV, self.entries, self.owners))
+        self.path = self.write(modelBridge={'mode': 'local-caddy', 'envFile': str(self.env),
+                                            'additionalCIDRs': [self.entries[2]]})
+        self.args = ['down', '--config', str(self.path), '--forget-state']
+        self.fake = ready_cluster()
+        self.events = []
+        for obj, method in [(bridge, '_atomic_write'), (up.shutil, 'rmtree'), (up, 'session_lock'), (bridge, 'env_lock')]:
+            original = getattr(obj, method)
+
+            def trace(*args, name=method, run=original, **kwargs):
+                self.events.append(name)
+                return run(*args, **kwargs)
+
+            self.enterContext(patch.object(obj, method, trace))
+        self.restart = self.enterContext(patch.object(bridge.Host, 'restart', side_effect=lambda unit: self.events.append('restart')))
+
+    def test_plan_apply_repeat(self):
+        before = self.env.read_bytes()
+        _, out = self.main(self.args + ['--plan'], self.fake)
+        self.assertEqual(json.loads(out)['modelBridge']['removed'], self.entries[:1])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.env.read_bytes(), before)
+        self.assertTrue(self.state.exists())
+        self.main(self.args + ['--yes'], self.fake)
+        self.assertEqual(bridge.read_env(self.env)[1], self.entries[1:])
+        self.assertEqual(bridge.read_state(self.env.read_text()), {'other': self.other})
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.events, ['session_lock', 'env_lock'] + ['_atomic_write'] * 3 + ['restart', 'rmtree'])
+        self.events.clear()
+        self.main(self.args + ['--yes'], self.fake)
+        self.assertEqual(self.events, ['session_lock'])
+        self.assertFalse(self.fake.calls)
+
+    def test_refuse_before_writes(self):
+        valid = self.env.read_text()
+        marker = self.state / up.openshift_install.MARKER
+        recorded = marker.read_bytes()
+        bad_last = {**self.owners, 'last': {'cluster': 'last', 'entries': ['bad']}}
+        cases = {
+            'invalid JSON': bridge.STATE_PREFIX + '{\n' + ENV,
+            'invalid owners': bridge.STATE_PREFIX + '{"version":1,"owners":[]}\n' + ENV,
+            'duplicate owners': bridge.STATE_PREFIX + '{"version":1,"owners":{},"owners":{}}\n' + ENV,
+            'bad last entry': bridge.STATE_PREFIX + json.dumps({'version': 1, 'owners': bad_last}) + '\n' + ENV,
+            'missing version': valid.replace(',"version":1', ''),
+            'boolean version': valid.replace('"version":1', '"version":true'),
+            'float version': valid.replace('"version":1', '"version":1.0'),
+            'unsupported version': valid.replace('"version":1', '"version":2'),
+            'damaged prefix': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER_EGRESS broken'),
+            'tab after marker': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER_EGRESS\tentries'),
+            'space removed after marker': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER_EGRESSentries'),
+            'doubled space in marker': valid.replace('ai-sdlc-up managed', 'ai-sdlc-up  managed'),
+            'lowercased marker': valid.replace('managed CLUSTER_EGRESS', 'managed cluster_egress'),
+            'space inside marker token': valid.replace('managed CLUSTER_EGRESS', 'managed CLUSTER_ EGRESS'),
+            'separator changed in token': valid.replace('CLUSTER_EGRESS entries', 'CLUSTER-EGRESS entries'),
+            'installer name split': valid.replace('ai-sdlc-up managed', 'ai-sdlc - up managed'),
+            'installer name dropped': valid.replace('# ai-sdlc-up managed', '# managed'),
+            'byte order mark before header': '\ufeff' + bridge.render_env('', self.entries, self.owners),
+            'header without comment sign': valid.replace('# ai-sdlc-up managed', 'ai-sdlc-up managed'),
+            'header joined to a commented assignment': valid.replace(bridge.STATE_PREFIX, '#OLD_DIR=/var/log' + bridge.STATE_PREFIX),
+            'header joined to an assignment': valid.replace(bridge.STATE_PREFIX, 'LOG_DIR=/var/log' + bridge.STATE_PREFIX),
+            'reserved phrase in operator prose': '# Ansible manages CLUSTER_EGRESS entries. Do not edit by hand.\n' + valid,
+        }
+        for name, text in cases.items():
+            self.env.write_text(text)
+            for flag in ('--plan', '--yes'):
+                with self.subTest(case=name, flag=flag):
+                    with self.assertRaisesRegex(ValueError, 'unreadable'):
+                        self.main(self.args + [flag], self.fake)
+                    self.assertEqual(self.events, [])
+                    self.assertEqual(self.env.read_text(), text)
+                    self.assertEqual(marker.read_bytes(), recorded)
+                    self.assertFalse(self.fake.calls)
+
+    def test_operator_comment_naming_cluster_egress_is_not_state(self):
+        text = '# CLUSTER_EGRESS lists the cluster node addresses\n' + self.env.read_text()
+        self.env.write_text(text)
+        self.main(self.args + ['--plan'], self.fake)
+        self.assertNotIn('_atomic_write', self.events)
+        self.assertEqual(self.env.read_text(), text)
+
+    def test_unrelated_assignments_are_not_state(self):
+        lines = ('LOG_DIR=/var/log/ai-sdlc-up', 'export NOTE=do-not-edit', '#OLD_DIR=/var/log/ai-sdlc-up',
+                 'MANAGED_CLUSTER_EGRESS_HINT=1', 'AI_SDLC_UP_MODE=managed',
+                 '# /etc/ai-sdlc-remote-caddy/caddy.env', '# Do not edit MODEL_HOST by hand',
+                 '# Only with acme-email.caddy installed (step 8): the ACME account contact.',
+                 '#ACME_EMAIL=you@example.net', '# CLUSTER_EGRESS entries are managed below',
+                 '# Ansible manages these entries. Do not edit by hand.')
+        for flag in ('--plan', '--yes'):
+            with self.subTest(flag=flag):
+                self.setUp()
+                text = '\n'.join(lines) + '\n' + self.env.read_text()
+                self.env.write_text(text)
+                self.main(self.args + [flag], self.fake)
+                after = self.env.read_text()
+                for line in lines:
+                    self.assertIn(line + '\n', after)
+                if flag == '--plan':
+                    self.assertEqual(after, text)
+
+    def test_unknown_uid_preserves_the_entire_file(self):
+        self.record(uid='gone')
+        before = self.env.read_bytes()
+        self.main(self.args + ['--yes'], self.fake)
+        self.assertEqual(self.env.read_bytes(), before)
+        self.assertEqual(self.events, ['session_lock', 'env_lock', 'rmtree'])
+        self.assertFalse(self.fake.calls)
+
+    def test_failed_restart_keeps_record_for_retry(self):
+        self.restart.side_effect = ValueError('restart failed')
+        with self.assertRaisesRegex(ValueError, 'restart failed'):
+            self.main(self.args + ['--yes'], self.fake)
+        self.assertTrue(self.state.exists())
+        self.restart.side_effect = None
+        self.main(self.args + ['--yes'], self.fake)
+        self.assertEqual(self.restart.call_count, 2)
+        self.assertFalse(self.state.exists())
+
+    def test_down_retires_the_same_owner(self):
+        self.main(['down', '--config', str(self.path), '--yes'], up_tests.installed_cluster())
+        self.assertEqual(bridge.read_env(self.env)[1], self.entries[1:])
+        self.restart.assert_called_once()
+
+    def test_exact_up_refuses_before_cluster_or_bridge_changes(self):
+        prepared = FakeBridge([])
+        prepared.owners = self.owners
+        path = self.write(modelBridge={'mode': 'local-caddy', 'envFile': str(self.env), 'allowlist': 'exact'})
+        before = self.env.read_bytes()
+        with patch.object(bridge, 'prepare', return_value=prepared), self.assertRaisesRegex(ValueError, 'other owners'):
+            self.main(['up', '--config', str(path)], self.fake)
+        self.assertIn('model-bridge-stale-owners', self.stderr)
+        self.assertEqual(self.fake.mutations, [])
+        self.assertEqual(prepared.events, [])
+        self.assertEqual(self.events, ['session_lock'])
+        self.assertEqual(self.env.read_bytes(), before)
+
+    def test_up_warns_without_pruning(self):
+        prepared = FakeBridge([])
+        prepared.owners = self.owners.copy()
+        for name in ('healthy', 'replacement', 'offline'):
+            state = self.state.parent / name
+            state.mkdir()
+            (state / up.openshift_install.MARKER).write_text(json.dumps({'clusterUID': name, 'context': 'admin'}))
+            (state / 'kubeconfig').touch()
+            prepared.owners[name] = {'cluster': name, 'entries': [], 'nodes': {}}
+        before = self.env.read_bytes()
+
+        class ProbeCluster(up_tests.FakeCluster):
+            def __call__(self, argv, **options):
+                if '--request-timeout=4s' in argv:
+                    name = Path(argv[2]).parent.name
+                    return {'healthy': completed('healthy'), 'replacement': completed('new'),
+                            'offline': completed(returncode=1)}[name]
+                return super().__call__(argv, **options)
+
+        fake = ProbeCluster()
+        fake.add({'kind': 'Config', 'metadata': {'name': 'cluster'},
+                  'spec': {'managementState': 'Managed', 'storage': {'pvc': {}}}},
+                 resource='configs.imageregistry.operator.openshift.io')
+        with patch.object(bridge, 'prepare', return_value=prepared):
+            _, out = self.main(['up', '--config', str(self.path)], fake)
+        warnings = json.loads(out)['model-bridge-stale-owners']
+        self.assertEqual({w['cluster']: w['reason'] for w in warnings},
+                         {'replacement': 'UID mismatch', 'offline': 'unreachable', 'other': 'unreachable'})
+        self.assertTrue(all('down --config FILE --forget-state' in w['command'] for w in warnings))
+        self.assertEqual(self.env.read_bytes(), before)
+        self.restart.assert_not_called()
 
 
 if __name__ == '__main__':

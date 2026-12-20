@@ -3,34 +3,33 @@ package podtransport
 import (
 	"context"
 	"encoding/json"
-	"encoding/pem"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/building"
-	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/buildworkload"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/building"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/buildworkload"
 )
 
 func buildResourceFixture(t *testing.T, handler func(*BuildResources, http.ResponseWriter, *http.Request)) (*BuildResources, *atomic.Int32, *buildworkload.Profile) {
 	t.Helper()
+	return loopback.buildResourceFixture(t, handler)
+}
+
+func (network fixtureNetwork) buildResourceFixture(t *testing.T, handler func(*BuildResources, http.ResponseWriter, *http.Request)) (*BuildResources, *atomic.Int32, *buildworkload.Profile) {
+	t.Helper()
 	var resources *BuildResources
 	calls := &atomic.Int32{}
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := network.client(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("x", 32) {
 			t.Error("missing explicit credential")
 		}
 		handler(resources, w, r)
-	}))
-	t.Cleanup(server.Close)
-	client, e := NewClient(Config{APIServer: server.URL, CA: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), BearerToken: strings.Repeat("x", 32)})
-	if e != nil {
-		t.Fatal(e)
-	}
+	}), Config{BearerToken: strings.Repeat("x", 32)})
 	m, e := authority.Bootstrap("os-santiago/saferus", "ai-sdlc-production")
 	if e != nil {
 		t.Fatal(e)

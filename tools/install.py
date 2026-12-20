@@ -1780,8 +1780,9 @@ def _main(argv, stack):
                     shared_storage.ensure_host_dir(shared_dir)
                 config = state / 'kind-cluster.yaml'
                 config.write_text(kind_nodes.cluster_config(args.workers, shared_dir))
-            run([kind, 'create', 'cluster', '--name', args.cluster, '--config', config,
-                 '--kubeconfig', kubeconfig, '--wait', args.timeout], env=env)
+            with kind_nodes.create_env(env, provider, node_resources) as create_env:
+                run([kind, 'create', 'cluster', '--name', args.cluster, '--config', config,
+                     '--kubeconfig', kubeconfig, '--wait', args.timeout], env=create_env)
         run([kind, 'export', 'kubeconfig', '--name', args.cluster, '--kubeconfig', kubeconfig], env=env)
         kubeconfig.chmod(0o600)
         kubectl = [binaries['kubectl'], '--kubeconfig', kubeconfig, '--context', kube_context]

@@ -28,11 +28,19 @@ job contributes one check per combination (`build (17)`, or its name with
 `${{ matrix.* }}` expanded), and a workflow whose `pull_request` trigger has a
 `paths` filter, or a `branches` filter without `main`, is not required unless
 no other pull request job exists (then a note asks you to choose or add a
-check that runs on every pull request). When
-the exact check names cannot be derived (a computed matrix, a matrix value
-GitHub renders differently, colliding names, an expression in the name, a
-reusable workflow), the job id stands in and a warning asks for the real
-names. The notes list the commands that job runs and
+check that runs on every pull request). Use block mappings with
+unquoted keys for static matrices. Axis values may be simple inline or block
+lists. Use simple keys such as `name: Unit`. Explicit mapping keys (`? key`)
+in a job or strategy and flow mappings on the next line under `strategy:`
+or `matrix:` require an explicit `--check`. Quoted keys and computed values
+can also prevent exact detection. If the runner OS is unknown, confirm OS parity manually.
+If the selected matrix cannot be expanded exactly (including computed values,
+include/exclude or colliding names), generation stops before writing files.
+Run `./install.sh init-manifest --repository OWNER/REPO --check 'build (17)'`
+with the exact context from a pull request. After review, pass the manifest
+to quickstart with `--project-manifest FILE`. Quickstart's own `--check`
+only checks prerequisites. For unresolved non-matrix jobs, the job id
+stands in and a warning asks for the real names. The notes list the commands that job runs and
 its toolchain version, to compare with `verification.command` and the image,
 and warn when the checkout's branch is not `main`. Maven tests that need
 Docker, which the verifier lacks, are excluded by name, skipped with
@@ -62,6 +70,7 @@ Start from [`examples/ai-sdlc-sample.project.json`](../../examples/ai-sdlc-sampl
 | `verification.dependencies` | Optional read-only dependency cache: `cachePath` (absolute; not under `/workspaces`, `/tmp`, `/runner`, `/etc`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/var/tmp` or a system binary or library directory) and 1–32 `keyGlobs` naming the dependency-defining files (for Maven `**/pom.xml`, `.mvn/**`, `mvnw`), and an optional `overlayPath` for a candidate's sealed dependency overlay. Key files are harness files, except that a `pom.xml` change limited to dependency version updates is accepted (it must also be within `publication.allow`, for example `rest-villains/pom.xml`, or publication refuses it first); see [dependency version updates](dependency-cache.md#dependency-version-updates). With it, a command that runs Maven with a reactor selection (`-pl`/`--projects`) is refused, and so is a command whose program the check cannot read (a shell expansion such as `$MVN`, a command substitution, `env -S`, `xargs`): the cache is filled per module, so run `mvn -f <module>/pom.xml` per module. Omitted when absent, so existing digests do not change. See [the dependency cache](dependency-cache.md) and [`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json) |
 | `verification.services` | Optional backing services (databases, brokers) that the tests reach on `localhost`, in place of Quarkus Dev Services or Testcontainers. See [backing services](#optional-backing-services-for-the-tests) |
 | `verification.analysis` | Optional static analysis: up to 4 argv `commands` and one `timeoutSeconds` (10–300, at most 600 in total), for example `{"commands": [["go", "vet", "./..."]], "timeoutSeconds": 120}`. They run offline in `verification.image`, on the baseline and on the candidate. A command that passes on the baseline and fails on the candidate refuses it (`refused-candidate-analysis`). See the [candidate baseline](../architecture/candidate-quality-baseline.md#static-analysis) |
+| `verification.format` | Optional deterministic formatter: an argv `command`, one `timeoutSeconds` (10–300) and optional `paths` (up to 16 globs, each within a `publication.allow` pattern), for example `{"command": ["mvn", "-B", "-o", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps", "spotless:apply"], "timeoutSeconds": 180}`. After generation and before capture, the execution controller runs it on the exported candidate in one offline pod in `ai-sdlc-verifiers`: `verification.image`, `workingDir` and `env`, the sealed dependency cache (and an empty `overlayPath`), the verification CPU, memory and storage bounds, no network and the sandbox RuntimeClass. Its output is kept only when every file it changed is one the candidate already changed, matches `paths`, no harness glob and the publication rules, a second run changes nothing, and the formatted candidate fits the publication limits; otherwise the candidate is captured unformatted with the reason. See [the format step](#the-format-step). Omitted when absent, so existing digests do not change |
 | `publication` | The paths a candidate may change, and the file and size limits |
 | `publication.commitIdentity` | Optional `name` and `email` of the author, committer and `Signed-off-by` of every published commit. Defaults to `ai-sdlc[bot] <noreply@ai-sdlc.invalid>`; omitted when absent, so existing digests do not change. Images older than this field refuse a manifest that sets it, so reinstall the manifest without it before rolling back (see [rollback](publication-writer.md#rollback)). See [commit identity](publication-writer.md#commit-identity) |
 | `publication.outOfScopeModules` | Optional list (at most 64) of the repository's other module directories, which publication never takes, for example `["ui-super-heroes"]`. Admission's scope fit refuses an issue whose module declaration names only these modules (`scope-out-of-bounds`); an entry the `allow` list reaches, a test path (by directory, file name or `verification.testGlobs`), or one holding a Tekton module or npm directory, is ignored. It grants and denies no path. `init-manifest` writes it, keeping the longest leading part of the sorted list that fits the 16 KiB manifest bound and naming any modules left out in its review notes. Omitted when absent, so existing digests do not change; images older than this field refuse a manifest that sets it, so reinstall the manifest without it before rolling back. See [scope fit](admission-feedback.md#scope-fit-1338) |
@@ -823,8 +832,8 @@ it with `--delivery` (see [Install](#2-install)). Images older than this
 section refuse a manifest that sets it, so install the manifest with it only
 on images that include it, and remove it before rolling back. The same holds
 for `soakSeconds` on its own: images before it (migration 0063) refuse a
-manifest that sets it, and for `modules[].nodePort`: images before it refuse
-a manifest that sets it.
+manifest that sets it, and for `modules[].nodePort` and `modules[].path`:
+images before them refuse a manifest that sets them.
 
 [`examples/quarkus-super-heroes-rest-villains.project.json`](../../examples/quarkus-super-heroes-rest-villains.project.json)
 declares one module:
@@ -847,6 +856,12 @@ declares one module:
 The example's base digest is a placeholder (all zeros): replace it with the
 digest of the base image you pushed to the registry.
 
+[`examples/otel-example-quarkus.project.json`](../../examples/otel-example-quarkus.project.json)
+delivers a single-module repository: its `tekton.modules` entry is the root,
+`"."`, and its delivery module names the image `otel-example-quarkus` and
+builds the root with `"path": "."`. Its `paths` are root globs such as
+`src/main/java/**`, within its `publication.allow`.
+
 | Field | Rule |
 |---|---|
 | `namespace` | A DNS label: the production namespace. It must equal the installation's `--environment` (the authority policy environment) and differ from the chart's runtime namespace. It cannot be a cluster, platform or runtime namespace: `default`, `openshift`, `konflux`, `cert-manager`, `local-path-storage`, `kind-registry`, `build-service`, `integration-service`, `release-service`, any `kube-*`, `openshift-*`, `tekton-*` or `konflux-*` namespace, or one of the runtime's own (`ai-sdlc-runtime`, `ai-sdlc-ci`, `ai-sdlc-delivery`, `ai-sdlc-dependencies`, `ai-sdlc-executors`, `ai-sdlc-verifiers`, `ai-sdlc-reviewers`, `ai-sdlc-builds`, `ai-sdlc-browser`, `ai-sdlc-vuln-intake`, `ai-sdlc-platform`) |
@@ -855,8 +870,9 @@ digest of the base image you pushed to the registry.
 | `rolloutSeconds` | How long a rollout may take: 30–1800 |
 | `smokeSeconds` | How long the smoke checks may take: 10–600 |
 | `soakSeconds` | Optional, 0–900 (default 0, omitted from the canonical form). After the first passing smoke round, how long every smoke round must keep passing and the module's pods must neither restart a container nor leave readiness; any failure rolls the release back (`soak-smoke-failed`, `soak-restart`, `soak-unready`). 0 certifies on the first passing round. See [soak window](delivery-controller.md#soak-window) |
-| `modules` | 1–8 modules, with distinct names and distinct Deployments |
-| `modules[].name` | A `tekton.modules` entry (the Maven module the reviewed catalog builds) that is also a DNS label: it names the module's image repository. A manifest with `delivery` therefore needs a `tekton` section |
+| `modules` | 1–8 modules, with distinct names, distinct module directories and distinct Deployments |
+| `modules[].name` | A DNS label: it names the module's image repository. Without `path` it is also the `tekton.modules` entry (the Maven module the reviewed catalog builds). A manifest with `delivery` therefore needs a `tekton` section |
+| `modules[].path` | Optional (default: `name`, omitted from the canonical form): the module directory the image is built from, another `tekton.modules` key, for a module whose directory cannot be a DNS label. A single-module repository whose `pom.xml` is at the root declares `tekton.modules["."]` and `"path": "."`. It must be a relative directory without dot segments or `.`, differ from `name`, and belong to one module only. The image pipeline builds this directory and pushes the image under `name`; a dependency refresh fills it ([production-delivery.md](production-delivery.md#another-repository)) |
 | `modules[].paths` | 1–16 distinct globs that select the module for a merge. Each must be within one `publication.allow` pattern: every path it matches, that pattern matches. The check is conservative: `rest-villains/src/main/java/**` is within `rest-villains/src/main/java/**` or `rest-villains/**`, while `rest-villains/**` is not within `rest-villains/src/main/java/**`, and a segment with a wildcard is within only the same segment, `*` or `**`. A glob that a `publication.deny` pattern or the always-denied repository automation (`.github/**`, `**/.gitmodules`, `**/.gitattributes`, `**/CODEOWNERS`) fully covers is refused: it could never select its module |
 | `modules[].deployment`, `modules[].container` | DNS labels: the Deployment in `namespace` and the container whose image is replaced |
 | `modules[].port` | The container port the smoke checks reach: 1–65535 |
@@ -923,3 +939,62 @@ reconfiguration.
 
 File an issue in the repository. No marker is needed: the installed manifest
 selects verification with the repository's own tests (`repository-tests/v1`).
+
+## The format step
+
+A formatting gate in `verification.command` (for example Spotless's
+`spotless:check`, bound to `verify`) refuses a candidate whose behaviour is
+correct but whose layout is not, and that refusal spends a verification
+repair. `verification.format` solves it with a tool instead of a model
+attempt (issue #1512):
+
+1. The generation ends and its workspace is exported, as before.
+2. When the bound manifest declares `verification.format`, the execution
+   controller runs the formatter on the exported tree in one pod in
+   `ai-sdlc-verifiers` (`format-<id>`): the runner imports the tree, runs the
+   formatter once and, when it changed tracked files, once more on a fresh
+   copy of its output, and writes one bounded result line with the changed
+   files. Build output the formatter writes is never read.
+3. Capture keeps the formatted tree only when all of these hold: the
+   formatter exited 0 within its timeout; the second run changed nothing
+   (idempotent); no tracked file was removed; every changed file is one the
+   candidate itself added or changed, matches `paths` (when set), matches no
+   harness glob and is allowed by `publication`; the formatted candidate is
+   not the base tree and fits `maxChangedFiles`, `maxFileBytes` and
+   `maxChangedBytes`. The candidate delta is then built from the formatted
+   tree, so verification, the independent review and publication all see
+   exactly that tree, and the published tree is the verified tree. The raw
+   export stays recorded by its digest.
+4. Otherwise the candidate is captured exactly as generated, never silently
+   rewritten, and verification decides it as before.
+
+The worker's capture line names the outcome, for example
+`candidate-captured format=applied formatFiles=2` or
+`format=refused/untouched-path`. Outcomes: `applied`, `unchanged`,
+`failed` (`formatter-exit`, `formatter-timeout`, `result-invalid`),
+`refused` (`not-idempotent`, `removed-file`, `truncated`, `unknown-path`,
+`untouched-path`, `outside-paths`, `harness`, `publication-scope`,
+`publication-limits`, `reverts-candidate`) and `skipped` (`installation`,
+`time`, `dependencies-unavailable`, `external-review`, `infrastructure`,
+`candidate-invalid`). A repair whose only difference from the refused
+candidate was formatting is refused as `repair-no-change`.
+
+The step never stops a run and calls no model. It needs both formatter
+timeouts, two minutes and its 25-second cleanup bound of the attempt's
+claim before capture; a generation that used its whole budget is captured
+unformatted (`skipped/time`). The pod and its ConfigMap are deleted before
+capture's margin starts; a deletion that fails is retried after the
+controller's later format runs. External review repairs are not
+reformatted.
+
+Installation: in verification mode, when the installed manifest declares a
+formatter, the chart binds the execution controller to the
+`execution-format` Role in `ai-sdlc-verifiers` (create, get and delete its
+pod and settings ConfigMap, exec into the transfer sidecar, read the pod's
+log, read the sealed cache claim, list network policies) and sets
+`AI_SDLC_CANDIDATE_FORMAT=pods` on the worker. `candidate.formatStep:
+false` opts out; the step is then `skipped/installation`. The pod counts
+against the verifier namespace quota; when a verification holds it, the
+create is refused and the candidate is captured unformatted
+(`skipped/infrastructure`).
+

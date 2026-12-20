@@ -1,0 +1,47 @@
+---
+# Bind database reads to the verified installation before bootstrap.
+- name: Read the OpenShift installation record
+  ansible.builtin.slurp:
+    src: "{{ ai_sdlc_state_dir }}/openshift-ownership.json"
+  register: ai_sdlc_production_openshift_record_raw
+  failed_when: false
+
+- name: Record the OpenShift installation
+  ansible.builtin.set_fact:
+    ai_sdlc_production_openshift_record: >-
+      {{ (ai_sdlc_production_openshift_record_raw.content | b64decode | from_json)
+         if ai_sdlc_production_openshift_record_raw.content is defined else {} }}
+
+- name: Require the OpenShift installation record of this cluster
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_production_openshift_record.cluster | default('') == ai_sdlc_cluster
+      - ai_sdlc_production_openshift_record.platform | default('') == 'openshift'
+      - ai_sdlc_production_openshift_record.context | default('') is match('^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,252}$')
+      - ai_sdlc_production_openshift_record.clusterUID | default('') != ''
+    fail_msg: >-
+      {{ ai_sdlc_state_dir }}/openshift-ownership.json is missing or is not the OpenShift installation of
+      {{ ai_sdlc_cluster }}; install it with ./install.sh local --platform openshift (or openshift up) first.
+    quiet: true
+
+# The context the installer recorded, never the kind default.
+- name: Bind kubectl to the recorded context
+  ansible.builtin.set_fact:
+    ai_sdlc_kube_context: "{{ ai_sdlc_production_openshift_record.context }}"
+    ai_sdlc_kubectl: >-
+      {{ ['bash', playbook_dir + '/roles/common/files/kubectl-read-retry.sh',
+          ai_sdlc_tools.kubectl, '--kubeconfig', ai_sdlc_kubeconfig, '--context', ai_sdlc_production_openshift_record.context,
+          '--request-timeout=30s'] }}
+
+- name: Read the live cluster identity
+  ansible.builtin.command:
+    argv: "{{ ai_sdlc_kubectl + ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'] }}"
+  register: ai_sdlc_production_openshift_uid
+  changed_when: false
+  check_mode: false
+
+- name: Refuse a cluster other than the recorded one
+  ansible.builtin.assert:
+    that: ai_sdlc_production_openshift_uid.stdout == ai_sdlc_production_openshift_record.clusterUID
+    fail_msg: "{{ ai_sdlc_cluster }} is not the cluster its OpenShift installation record names; refusing to touch it."
+    quiet: true

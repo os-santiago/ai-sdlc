@@ -61,6 +61,8 @@ type testsCluster struct {
 	run      string // the fixture pod's run; "" is the candidate
 	// edit, when set, rewrites the served pod's status last.
 	edit func(pod *core.Pod)
+	// plan, when set, rewrites the fixture pod before it is planned.
+	plan func(p *repositorytests.Pod)
 }
 
 // testsFinishedAt is when the fixture's tests container ends; sidecars the
@@ -173,6 +175,9 @@ func testsServer(t *testing.T, c *testsCluster) *TestsRun {
 	p.Verification.Services = c.services
 	if c.run != "" {
 		p.Run = c.run
+	}
+	if c.plan != nil {
+		c.plan(&p)
 	}
 	var run *TestsRun
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -87,10 +87,10 @@ PATHS = ('images', 'modelUpstream', 'modelCredentialFile', 'projectManifest', 'b
 #   Q2: resolve_image_lock(revision_or_tag_or_None, include_console, output_dir[, include_delivery]) -> Path of images.lock.json
 #       (None: the installer checkout's own commit, the default without --images or --release)
 #   Q4: install_model_presets.write_preset(preset, output_dir) -> {'modelUpstream': Path, 'modelCredentialFile': Path or None, ...}
-#   Q5: install_init_manifest.write_proposal(repository, output) -> Path of the proposed manifest
+#   Q5: install_init_manifest.prepare_proposal(repository, output) -> writer returning the proposed path
 SEAMS = {'images': ('install_images*', 'resolve_image_lock'),
          'model': ('install_model_presets', 'write_preset'),
-         'manifest': ('install_init_manifest', 'write_proposal')}
+         'manifest': ('install_init_manifest', 'prepare_proposal')}
 
 
 def seam(name):
@@ -732,10 +732,30 @@ def write_json(path, document):
     Path(output.name).replace(path)
 
 
-def materialize(answers, workdir, notes=None):
+def materialize(answers, workdir, notes=None, *, mark_outputs=False):
     """Run the optional generators and return the concrete input files.
     notes, when a list, receives the model preset's next steps (paths and
     flags only, never a credential value)."""
+    # Resolve matrix choices before claiming the workdir or invoking generators.
+    write_proposal = None
+    if answers.get('generateManifest'):
+        proposed = workdir / 'project-manifest.proposed.json'
+        review = proposed.with_name(proposed.name + '.review.md')
+        # Only a complete pair (manifest and its notes) counts as proposed. A
+        # manifest whose notes are gone may hold the user's edits: never
+        # regenerate over it.
+        if (proposed.exists() or proposed.is_symlink()) and not review.is_file():
+            raise ValueError('The proposed project manifest ' + str(proposed) + ' exists but its review notes ' + str(review)
+                             + ' are gone; it may hold your edits, so it is not regenerated. Restore the notes to use it, '
+                             'or remove the manifest to generate a new proposal')
+        if not proposed.is_file():
+            # A form already there may hold the operator's edits: keep it.
+            write_proposal = seam('manifest')(answers['repository'], output=proposed,
+                                              force=True, keep_existing_form=True)
+    if mark_outputs:
+        workdir.mkdir(parents=True, exist_ok=True)
+        write_json(workdir / MARKER, {'writtenBy': 'install.sh quickstart', 'files': list(OUTPUTS)})
+
     files = {key: Path(answers[key]) for key in PATHS if answers.get(key)}
     if checkout_images(answers):
         # The installer checkout's own commit (#1123): the resolver verifies it
@@ -784,18 +804,8 @@ def materialize(answers, workdir, notes=None):
         if generated.get('modelCredentialFile'):
             files['modelCredentialFile'] = Path(generated['modelCredentialFile'])
     if answers.get('generateManifest'):
-        proposed = workdir / 'project-manifest.proposed.json'
-        review = proposed.with_name(proposed.name + '.review.md')
-        # Only a complete pair (manifest and its notes) counts as proposed. A
-        # manifest whose notes are gone may hold the user's edits: never
-        # regenerate over it.
-        if (proposed.exists() or proposed.is_symlink()) and not review.is_file():
-            raise ValueError('The proposed project manifest ' + str(proposed) + ' exists but its review notes ' + str(review)
-                             + ' are gone; it may hold your edits, so it is not regenerated. Restore the notes to use it, '
-                             'or remove the manifest to generate a new proposal')
-        if not proposed.is_file():
-            # A form already there may hold the operator's edits: keep it.
-            proposed = Path(seam('manifest')(answers['repository'], output=proposed, force=True, keep_existing_form=True))
+        if write_proposal is not None:
+            proposed = Path(write_proposal())
             # A generated manifest is a proposal: stop so it is reviewed before
             # anything is installed; the rerun reuses the (edited) proposal.
             # The generator also proposes the target repository's issue form
@@ -1158,11 +1168,9 @@ def main(argv, prompt=input, interactive=None):
     if not args.yes and not interactive and not args.plan_only:
         raise ValueError('Confirmation needed: rerun with --yes to install non-interactively (or --plan-only)')
 
-    workdir.mkdir(parents=True, exist_ok=True)
-    write_json(workdir / MARKER, {'writtenBy': 'install.sh quickstart', 'files': list(OUTPUTS)})
     model_notes = []
     try:
-        files = materialize(answers, workdir, notes=model_notes)
+        files = materialize(answers, workdir, notes=model_notes, mark_outputs=True)
     except ValueError as error:
         if not (checkout_images(answers) and hasattr(error, 'reason')):
             raise

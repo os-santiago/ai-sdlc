@@ -214,7 +214,7 @@ def read_meminfo(path=Path('/proc/meminfo')):
 
 
 def _existing(path):
-    """The nearest readable ancestor: walk up only while the path does not
+    """The nearest existing ancestor: walk up only while the path does not
     exist (ENOENT). A path the user cannot stat, for example a storage root
     under a directory they cannot traverse, raises so the caller reports it
     instead of silently substituting a readable ancestor."""

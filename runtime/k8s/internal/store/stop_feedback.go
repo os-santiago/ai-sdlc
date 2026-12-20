@@ -15,7 +15,9 @@ var ErrStopFeedback = errors.New("stop feedback journal denied")
 
 // Stop feedback stages and stops (migration 0075; 0077 adds the review stage
 // and its criterion-conflict stop, 0079 the already-satisfied-unconfirmed
-// verification stop, 0081 the module-mismatch verification stop). The stops are the closed set
+// verification stop, 0081 the module-mismatch verification stop, and 0082
+// the already-satisfied-unconfirmed-modified verification stop of the
+// modified-files evidence). The stops are the closed set
 // internal/stopfeedback renders; the store only checks membership.
 const (
 	StopStageGeneration   = "generation"
@@ -26,8 +28,9 @@ const (
 var stopFeedbackStops = map[string]string{
 	"generation-no-change": StopStageGeneration, "repair-no-change": StopStageGeneration, "generation-stopped": StopStageGeneration,
 	"verification-refused": StopStageVerification, "verification-stopped": StopStageVerification, "already-satisfied-unconfirmed": StopStageVerification,
-	"module-mismatch":       StopStageVerification,
-	ReviewCriterionConflict: StopStageReview,
+	"already-satisfied-unconfirmed-modified": StopStageVerification,
+	"module-mismatch":                        StopStageVerification,
+	ReviewCriterionConflict:                  StopStageReview,
 }
 
 // StopCandidate is the terminal stop of a work item's newest attempt that

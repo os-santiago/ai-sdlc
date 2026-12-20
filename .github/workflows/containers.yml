@@ -55,14 +55,14 @@ jobs:
           buildkitd-config: .github/buildkitd.toml
       - name: Authenticate to Quay for trusted publication
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/build/'))
-        uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: quay.io
           username: ${{ secrets.QUAY_ROBOT_USERNAME }}
           password: ${{ secrets.QUAY_ROBOT_TOKEN }}
       - name: Build component
         id: build
-        uses: docker/build-push-action@562e51947939164e4fe808a6eab5101977e509e0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: runtime/k8s
           file: runtime/k8s/components/${{ matrix.component }}/Containerfile
@@ -81,7 +81,7 @@ jobs:
       # loaded locally (never pushed), launched as the verifier pod runs them.
       - name: Load the toolchain image for its smoke test
         if: matrix.component == 'playwright-java'
-        uses: docker/build-push-action@562e51947939164e4fe808a6eab5101977e509e0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: runtime/k8s
           file: runtime/k8s/components/playwright-java/Containerfile
@@ -95,7 +95,7 @@ jobs:
           cache-from: type=gha,scope=playwright-java
       - name: Load the toolchain smoke target
         if: matrix.component == 'playwright-java'
-        uses: docker/build-push-action@562e51947939164e4fe808a6eab5101977e509e0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: runtime/k8s
           file: runtime/k8s/components/playwright-java/Containerfile

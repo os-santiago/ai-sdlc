@@ -20,6 +20,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/mergegate"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
 // Only a claimed publication or merge attempt is a delivery; idle and
@@ -91,6 +92,12 @@ func TestMergeStopLineNamesTheStage(t *testing.T) {
 		{"merge-stopped", errors.New("forge body"), "merge reconciliation stopped safely: merge-stopped stage=unknown"},
 		{"merge-stopped", mergeflow.StopError{Stage: "gate-unavailable", Exhausted: true}, "merge reconciliation stopped safely: merge-stopped stage=gate-unavailable attempts=exhausted"},
 		{"merge-quarantined", mergeflow.ErrMerge, "merge reconciliation stopped safely: merge-quarantined"},
+		// A gate that refused the pull request names the check (issue #1505).
+		{"merge-observation-unavailable", mergeflow.ObservationError{PullRequest: 7, Gate: "head-parent-mismatch"}, "merge reconciliation stopped safely: merge-observation-unavailable pull_request=7 gate=head-parent-mismatch"},
+		{"merge-observation-unavailable", mergeflow.ObservationError{PullRequest: 7, Gate: "unavailable"}, "merge reconciliation stopped safely: merge-observation-unavailable pull_request=7 gate=unavailable"},
+		{"merge-observation-unavailable", mergeflow.ObservationError{PullRequest: 7, Gate: "forge body"}, "merge reconciliation stopped safely: merge-observation-unavailable pull_request=7 gate=unknown"},
+		{"merge-observation-unavailable", mergeflow.ErrMerge, "merge reconciliation stopped safely: merge-observation-unavailable"},
+		{"merge-stopped", mergeflow.StopError{Stage: "gate-unavailable", Gate: "checks-changed"}, "merge reconciliation stopped safely: merge-stopped stage=gate-unavailable gate=checks-changed"},
 	} {
 		if got := mergeStopLine(c.state, c.err); got != c.want {
 			t.Errorf("mergeStopLine(%q) = %q, want %q", c.state, got, c.want)
@@ -392,5 +399,13 @@ func TestCIFailureGateCountsDisabledOncePerObservation(t *testing.T) {
 	ciFailureGate(context.Background(), mergeflow.Wait{}, func() (cifailure.Config, error) { return cifailure.Config{}, errors.New("invalid") }, func(context.Context, mergeflow.Wait) {})
 	if after := ciFailureDisabledCount(t); after != before {
 		t.Fatal("enabled or invalid policy counted disabled", before, after)
+	}
+}
+
+// The stranded publication metric's closed label set is the journal's
+// closed reason set (issue #1508), so every recorded reason is counted.
+func TestMergeStrandedReasonsMatchTheJournal(t *testing.T) {
+	if strings.Join(metrics.MergeStrandedReasons, ",") != strings.Join(store.StrandingReasons, ",") {
+		t.Fatal("stranded reasons drifted", metrics.MergeStrandedReasons, store.StrandingReasons)
 	}
 }

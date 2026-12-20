@@ -195,26 +195,30 @@ func documentation(p string) bool {
 	return first == "docs" || first == "doc" || docExtension.MatchString(p)
 }
 
-// testFileName is a conventional test file name, wherever the file lives
-// (tests beside the code): Go, Python, Ruby, Elixir and C/C++ "_test"
-// files, pytest "test_" files, RSpec "_spec" files, JavaScript/TypeScript
-// ".test"/".spec" files and JVM/.NET "Test", "Tests", "TestCase", "IT" and
-// "ITCase" classes. It is case-sensitive, and "IT"/"ITCase" must follow a
-// lowercase letter or digit, so "Latest.java", "contest.py" and "AUDIT.java"
-// are code. Prefix forms ("TestCount", "ITCount") are not matched: names
-// such as "TestDataLoader" or "TestUtils" are often production code, and
-// under a test source root the directory already marks the file a test.
+// testFileName recognizes tests beside code. Ambiguous Java *Test and
+// *IT classes, Scala *Spec, PHP *Test and Python test_utils.py require
+// a test directory or glob.
+// IT suffixes elsewhere require a lowercase letter or digit before IT.
 var testFileName = regexp.MustCompile(`^(?:test_[^/]+\.py|[^/]+_test\.(?:go|py|rb|exs?|c|cc|cpp)|[^/]+_spec\.rb|` +
-	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|(?:[^/]+(?:Test|Tests|TestCase)|[^/]*[a-z0-9](?:IT|ITCase))\.(?:java|kt|kts|scala|groovy|cs))$`)
+	`[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)|(?:[^/]+(?:Test|Tests|TestCase)|[^/]*[a-z0-9](?:IT|ITCase))\.(?:kt|kts|groovy|cs)|` +
+	`(?:[^/]+(?:Tests|TestCase)|[^/]*[a-z0-9]ITCase)\.(?:java|scala)|[^/]*[a-z0-9]IT\.scala|conftest\.py|tests\.py|[^/]+_tests\.py|[^/]+\.cy\.(?:js|jsx|ts|tsx|mjs|cjs))$`)
+
+// Scala *Test names can also describe production code under src/main.
+var scalaTestName = regexp.MustCompile(`[a-z0-9]Test\.scala$`)
 
 // testPath reports a path in a test directory or a file named as a test
 // (testFileName): tests accompany a change and never count as a surface of
 // their own.
 func testPath(p string) bool {
-	if testFileName.MatchString(path.Base(p)) {
+	name := path.Base(p)
+	if name != "test_utils.py" && testFileName.MatchString(name) {
 		return true
 	}
-	for _, part := range strings.Split(strings.ToLower(p), "/") {
+	lower := strings.ToLower(p)
+	if scalaTestName.MatchString(name) && !strings.Contains("/"+lower, "/src/main/") {
+		return true
+	}
+	for _, part := range strings.Split(lower, "/") {
 		switch part {
 		case "test", "tests", "__tests__", "testdata", "e2e", "spec", "it":
 			return true

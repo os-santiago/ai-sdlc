@@ -1,4 +1,4 @@
-FROM docker.io/library/golang@sha256:36cfc34f83827376c65008785f9be4be7928cfc9ac6c211f891b5380c15e4f5c AS build
+FROM docker.io/library/golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -6,7 +6,7 @@ COPY internal ./internal
 COPY components/deployer ./components/deployer
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/component ./components/deployer/cmd
 
-FROM gcr.io/distroless/static-debian12@sha256:52dcfbabb7457ea47c82f6e13af8c8a4a1d9f7b0145142b3ecab20f2b888411d
+FROM gcr.io/distroless/static-debian12@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
 COPY --from=build /out/component /component
 USER 1000:1000
 ENTRYPOINT ["/component"]

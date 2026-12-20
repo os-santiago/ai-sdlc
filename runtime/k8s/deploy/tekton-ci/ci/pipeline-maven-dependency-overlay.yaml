@@ -1,7 +1,8 @@
 # Fill and seal one candidate's dependency overlay (epic #1035 step 2,
 # docs/operations/dependency-cache.md#candidate-overlays). The only pipeline
-# that checks out nothing: its inputs are release coordinates, never a
-# repository. Only cluster administrators and the verifier may run it
+# that checks out nothing: its inputs are release coordinates and, for a BOM
+# or platform version move (issue #1499), the candidate POM's BOM imports and
+# dependencies as coordinates; never a repository or a repository file. Only cluster administrators and the verifier may run it
 # (admission-policy.yaml); the verifier's runs are pinned field by field by
 # the chart's ai-sdlc-verifier-dependency-overlay-runs policy. prepare and
 # seal run as ai-sdlc-ci-overlay-sealer; resolve runs as the token-free
@@ -20,6 +21,10 @@ spec:
       type: string
     - name: artifacts
       type: string
+    # A BOM or platform version move's dependency list (issue #1499), or "".
+    - name: platform-dependencies
+      type: string
+      default: ""
     - name: claim-size
       type: string
       default: 2Gi
@@ -64,6 +69,8 @@ spec:
           value: $(params.overlay-key)
         - name: artifacts
           value: $(params.artifacts)
+        - name: platform-dependencies
+          value: $(params.platform-dependencies)
       workspaces:
         - name: overlay
           workspace: overlay

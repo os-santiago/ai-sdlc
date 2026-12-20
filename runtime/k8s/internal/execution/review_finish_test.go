@@ -44,8 +44,8 @@ func reviewProofFixture(t *testing.T, installed bool, configure ...func(*fixture
 		if kind == "import" {
 			digest = tree
 		}
-		if db.AcknowledgeReviewEffect(ctx, e, uid, digest) != nil {
-			t.Fatal("effect")
+		if err := db.AcknowledgeReviewEffect(ctx, e, uid, digest); err != nil {
+			t.Fatalf("acknowledge %s effect: %v", kind, err)
 		}
 	}
 	for sequence := 1; sequence <= 2; sequence++ {
@@ -81,8 +81,11 @@ func reviewProofFixture(t *testing.T, installed bool, configure ...func(*fixture
 		t.Fatal("accepted without export/cleanup")
 	}
 	effect, e := db.BeginReviewEffect(ctx, c, "export")
-	if e != nil || db.AcknowledgeReviewEffect(ctx, effect, pod, tree) != nil {
-		t.Fatal("export")
+	if e != nil {
+		t.Fatalf("begin export effect: %v", e)
+	}
+	if err := db.AcknowledgeReviewEffect(ctx, effect, pod, tree); err != nil {
+		t.Fatalf("acknowledge export effect: %v", err)
 	}
 	if db.FinishReview(ctx, c, encode()) == nil {
 		t.Fatal("accepted without confirmed cleanup")

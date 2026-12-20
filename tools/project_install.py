@@ -145,8 +145,7 @@ def poms_protected(manifest):
     """project.Manifest.ProtectsPOMs: the manifest's verification guards every
     pom.xml a merge can carry and every file the repository root's .mvn
     directory can hold — Maven reads extensions.xml, maven.config and
-    jvm.config there, and the refresh pins MAVEN_BASEDIR and
-    maven.multiModuleProjectDirectory to the checkout root in
+    jvm.config there, and the refresh exports MAVEN_BASEDIR as the checkout root in
     task-maven-dependencies.yaml, so a module's .mvn is never read. One glob
     of verification.harnessGlobs or verification.dependencies.keyGlobs must
     match every one of POM_PROBES (see pomProbes in

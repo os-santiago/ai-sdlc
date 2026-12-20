@@ -519,7 +519,7 @@ var RepositoryReadinessMigrations = []string{"0078_repository_readiness.sql"}
 // source missing it by the same reviewed arguments as the no-change
 // diagnostic (0076), which added columns to a stage-written table, and the
 // criterion-conflict relaxation (0077), which admitted a stop the same way:
-//   - both columns default to '' for every existing stop record, which is
+//   - both columns default to ” for every existing stop record, which is
 //     what such a record is: no earlier release records the detail, and a
 //     record without it reads as before everywhere (stop feedback renders
 //     the generic verification-refused comment for it);
@@ -533,7 +533,39 @@ var RepositoryReadinessMigrations = []string{"0078_repository_readiness.sql"}
 //   - a stop record written across the upgrade belongs to a claimed
 //     verification, in-flight work the fence already refuses; a verifier
 //     whose grant predates the columns records the stop without them.
-var StopFeedbackDetailMigrations = []string{"0079_verification_stop_review.sql"}
+//
+// 0082 extends the same detail (issue #1374), by the same argument: it only
+// replaces the record's review decision check by one that admits
+// 'confirmed' only with 'already-satisfied' — a pairing the flow never
+// writes, so the new check holds for every existing row, as 0077's pairing
+// check did — and admits one more stop in the stop feedback journal's stop
+// check (already-satisfied-unconfirmed-modified, the modified-files wording
+// of the same unconfirmed refusal), which the replaced check admitted no row
+// for. It adds no table, column, role, grant or row, so the same argument
+// admits a source missing it.
+var StopFeedbackDetailMigrations = []string{"0079_verification_stop_review.sql", "0082_stop_feedback_detail_followups.sql", "0083_validate_stop_feedback_detail.sql"}
+
+// MergeStrandingMigrations is NOT a relaxation either: 0084 adds the
+// merge_strandings journal (issue #1508), its owner policies, SELECT-only
+// policies for the intake and the flow console observer, and (through role
+// provisioning) the release manager's, intake's and observer's grants. The
+// configuration fence admits a source missing it by the same reviewed
+// argument as the stop feedback journal:
+//   - the table is created empty and no migration fills it; only the
+//     release manager's merge loop writes it, so no historical record gains
+//     or loses meaning;
+//   - the policies only admit reads (and the owner's writes), and grant
+//     nothing until role provisioning grants the columns; no existing policy
+//     is replaced;
+//   - a source without 0084 has no such table: the fence locks and
+//     inventories only the source tables (it is excluded below for sources
+//     older than 84), and the upgrade's own migrator Job creates it;
+//   - on a source that has it, a supersession whose outcome is not recorded
+//     yet (intent, started within SupersessionIntentAge) is in-flight work
+//     that the fence refuses. An older intent is history (uncertain once
+//     swept), and a stranded row is not in flight: nothing was sent, and the
+//     restarted release manager re-evaluates it under its own selection.
+var MergeStrandingMigrations = []string{"0084_merge_strandings.sql"}
 
 var repositoryReadinessTables = []string{"readiness_feedback", "repository_readiness"}
 
@@ -552,11 +584,11 @@ var externalRepairTables = []string{"external_repair_executions", "external_repa
 // reviewed tool journal and external review additions.
 func configurationSource(source []MigrationIdentity) bool {
 	catalog, err := MigrationCatalog()
-	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations) {
+	if err != nil || ValidateMigrationSource(source) != nil || len(source) < len(catalog)-len(RelaxationMigrations)-len(ToolJournalMigrations)-len(ExternalReviewMigrations)-len(AdmissionFeedbackMigrations)-len(VerificationFailureMigrations)-len(VerificationRepairMigrations)-len(VerificationStopMigrations)-len(DeliveryJournalMigrations)-len(GenerationTraceMigrations)-len(DeliveryQuarantineMigrations)-len(DeliveryApprovalMigrations)-len(DeliveryDrillMigrations)-len(IntakeBackoffMigrations)-len(IntakeLaneMigrations)-len(StopFeedbackMigrations)-len(NoChangeDiagnosticMigrations)-len(RepositoryReadinessMigrations)-len(StopFeedbackDetailMigrations)-len(MergeStrandingMigrations) {
 		return false
 	}
 	for _, migration := range catalog[len(source):] {
-		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) && !slices.Contains(GenerationTraceMigrations, migration.Filename) && !slices.Contains(DeliveryQuarantineMigrations, migration.Filename) && !slices.Contains(DeliveryApprovalMigrations, migration.Filename) && !slices.Contains(DeliveryDrillMigrations, migration.Filename) && !slices.Contains(IntakeBackoffMigrations, migration.Filename) && !slices.Contains(IntakeLaneMigrations, migration.Filename) && !slices.Contains(StopFeedbackMigrations, migration.Filename) && !slices.Contains(NoChangeDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryReadinessMigrations, migration.Filename) && !slices.Contains(StopFeedbackDetailMigrations, migration.Filename) {
+		if !slices.Contains(RelaxationMigrations, migration.Filename) && !slices.Contains(ToolJournalMigrations, migration.Filename) && !slices.Contains(ExternalReviewMigrations, migration.Filename) && !slices.Contains(AdmissionFeedbackMigrations, migration.Filename) && !slices.Contains(VerificationFailureMigrations, migration.Filename) && !slices.Contains(VerificationRepairMigrations, migration.Filename) && !slices.Contains(VerificationStopMigrations, migration.Filename) && !slices.Contains(DeliveryJournalMigrations, migration.Filename) && !slices.Contains(GenerationTraceMigrations, migration.Filename) && !slices.Contains(DeliveryQuarantineMigrations, migration.Filename) && !slices.Contains(DeliveryApprovalMigrations, migration.Filename) && !slices.Contains(DeliveryDrillMigrations, migration.Filename) && !slices.Contains(IntakeBackoffMigrations, migration.Filename) && !slices.Contains(IntakeLaneMigrations, migration.Filename) && !slices.Contains(StopFeedbackMigrations, migration.Filename) && !slices.Contains(NoChangeDiagnosticMigrations, migration.Filename) && !slices.Contains(RepositoryReadinessMigrations, migration.Filename) && !slices.Contains(StopFeedbackDetailMigrations, migration.Filename) && !slices.Contains(MergeStrandingMigrations, migration.Filename) {
 			return false
 		}
 	}
@@ -577,12 +609,12 @@ func scopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback bool
 
 func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedback, repair bool) ([]string, error) {
 	catalog, err := MigrationCatalog()
-	if err != nil || len(catalog) != 81 || catalog[80].Filename != "0081_module_mismatch_decision.sql" || catalog[79].Filename != "0080_required_check_infra_retry.sql" || catalog[78].Filename != "0079_verification_stop_review.sql" || catalog[77].Filename != "0078_repository_readiness.sql" || catalog[76].Filename != "0077_review_criterion_conflict.sql" || catalog[75].Filename != "0076_no_change_diagnostic.sql" || catalog[74].Filename != "0075_stop_feedback.sql" || catalog[73].Filename != "0074_verification_kill_stop_decisions.sql" || catalog[72].Filename != "0073_delivery_policy_frozen.sql" || catalog[71].Filename != "0072_intake_repository_lanes.sql" || catalog[70].Filename != "0071_publication_base_moved.sql" || catalog[69].Filename != "0070_tool_call_timeout.sql" || catalog[68].Filename != "0069_infrastructure_stop_decision.sql" || catalog[67].Filename != "0068_intake_backoff_resets.sql" || catalog[66].Filename != "0067_already_satisfied_decision.sql" || catalog[65].Filename != "0066_delivery_drills.sql" || catalog[64].Filename != "0065_delivery_approvals.sql" || catalog[63].Filename != "0064_delivery_quarantine_clears.sql" || catalog[62].Filename != "0063_delivery_production_soak.sql" || catalog[61].Filename != "0062_delivery_dependency_refresh.sql" || catalog[60].Filename != "0061_publication_lookup_retry.sql" || catalog[59].Filename != "0060_model_call_cap_64.sql" || catalog[58].Filename != "0059_capture_refusal_reasons.sql" || catalog[57].Filename != "0058_publication_scope_refusals.sql" || catalog[56].Filename != "0057_review_budget_exhausted.sql" || catalog[55].Filename != "0056_generation_trace.sql" || catalog[54].Filename != "0055_verification_repair_missing_tests.sql" || catalog[53].Filename != "0054_merge_required_check_failed.sql" || catalog[52].Filename != "0053_model_call_cap_48.sql" || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
+	if err != nil || len(catalog) != 84 || catalog[83].Filename != "0084_merge_strandings.sql" || catalog[82].Filename != "0083_validate_stop_feedback_detail.sql" || catalog[81].Filename != "0082_stop_feedback_detail_followups.sql" || catalog[80].Filename != "0081_module_mismatch_decision.sql" || catalog[79].Filename != "0080_required_check_infra_retry.sql" || catalog[78].Filename != "0079_verification_stop_review.sql" || catalog[77].Filename != "0078_repository_readiness.sql" || catalog[76].Filename != "0077_review_criterion_conflict.sql" || catalog[75].Filename != "0076_no_change_diagnostic.sql" || catalog[74].Filename != "0075_stop_feedback.sql" || catalog[73].Filename != "0074_verification_kill_stop_decisions.sql" || catalog[72].Filename != "0073_delivery_policy_frozen.sql" || catalog[71].Filename != "0072_intake_repository_lanes.sql" || catalog[70].Filename != "0071_publication_base_moved.sql" || catalog[69].Filename != "0070_tool_call_timeout.sql" || catalog[68].Filename != "0069_infrastructure_stop_decision.sql" || catalog[67].Filename != "0068_intake_backoff_resets.sql" || catalog[66].Filename != "0067_already_satisfied_decision.sql" || catalog[65].Filename != "0066_delivery_drills.sql" || catalog[64].Filename != "0065_delivery_approvals.sql" || catalog[63].Filename != "0064_delivery_quarantine_clears.sql" || catalog[62].Filename != "0063_delivery_production_soak.sql" || catalog[61].Filename != "0062_delivery_dependency_refresh.sql" || catalog[60].Filename != "0061_publication_lookup_retry.sql" || catalog[59].Filename != "0060_model_call_cap_64.sql" || catalog[58].Filename != "0059_capture_refusal_reasons.sql" || catalog[57].Filename != "0058_publication_scope_refusals.sql" || catalog[56].Filename != "0057_review_budget_exhausted.sql" || catalog[55].Filename != "0056_generation_trace.sql" || catalog[54].Filename != "0055_verification_repair_missing_tests.sql" || catalog[53].Filename != "0054_merge_required_check_failed.sql" || catalog[52].Filename != "0053_model_call_cap_48.sql" || catalog[51].Filename != "0052_delivery_journal.sql" || catalog[50].Filename != "0051_verification_stop_writer.sql" || catalog[49].Filename != "0050_verification_stops.sql" || catalog[48].Filename != "0049_verification_repair.sql" || catalog[47].Filename != "0048_verification_failure.sql" || catalog[46].Filename != "0047_flow_console_work_reader.sql" || catalog[45].Filename != "0046_external_review_declaration.sql" || catalog[44].Filename != "0045_admission_feedback.sql" || catalog[43].Filename != "0044_external_review_repair.sql" || catalog[42].Filename != "0043_external_review.sql" || catalog[41].Filename != "0042_generator_tool_calls.sql" || catalog[40].Filename != "0041_large_workspace_bounds.sql" || catalog[39].Filename != "0040_merge_retry_before_send.sql" || catalog[38].Filename != "0039_flow_console_reader.sql" || catalog[37].Filename != "0038_generic_publication_scope.sql" || catalog[36].Filename != "0037_review_repair.sql" || catalog[35].Filename != "0036_review_feedback.sql" || catalog[34].Filename != "0035_deployment_browser.sql" || catalog[32].Filename != "0033_production_completion.sql" || catalog[33].Filename != "0034_execution_failures.sql" || ValidateMigrationSource(source) != nil || (browser && feedback) || (repair && (browser || feedback)) {
 		return nil, ErrUpgradeFence
 	}
 	// The repair-scoped selection serves the 36-to-37 repair bridge and the
-	// configuration protocol (sources 37 to 81; see configurationSource).
-	if (repair && (len(source) < 36 || len(source) > 81)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
+	// configuration protocol (sources 37 to 84; see configurationSource).
+	if (repair && (len(source) < 36 || len(source) > 84)) || (!repair && ((feedback && len(source) != 35 && len(source) != 36) || (!feedback && ((!browser && len(source) != 33 && len(source) != 34) || (browser && len(source) != 34 && len(source) != 35))))) {
 		return nil, ErrUpgradeFence
 	}
 	// Historical bridges never admit the new feedback schema or its rows.
@@ -646,6 +678,10 @@ func repairScopedUpgradeFenceTables(source []MigrationIdentity, browser, feedbac
 	// Sources older than 0078 have no readiness record or feedback journal.
 	if len(source) < 78 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return slices.Contains(repositoryReadinessTables, s) })
+	}
+	// Sources older than 0084 have no stranded publication journal.
+	if len(source) < 84 {
+		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "merge_strandings" })
 	}
 	if len(source) < 36 {
 		tables = slices.DeleteFunc(tables, func(s string) bool { return s == "review_feedback" })
@@ -850,6 +886,16 @@ func (f *UpgradeFence) inspectHistory(ctx context.Context) error {
 		// fences it.
 		if slices.Contains(f.tables, "readiness_feedback") {
 			if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.readiness_feedback WHERE state='intent' AND started_at>clock_timestamp()-interval '`+strconv.Itoa(int(ReadinessFeedbackIntentAge/time.Second))+` seconds')`).Scan(&blocked) != nil {
+				return ErrUpgradeFence
+			}
+			if blocked {
+				return ErrUpgradeFenceHistory
+			}
+		}
+		// A supersession whose outcome is not recorded is in flight by the
+		// same rule; only a source that has the journal (84) fences it.
+		if slices.Contains(f.tables, "merge_strandings") {
+			if f.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.merge_strandings WHERE state='intent' AND started_at>clock_timestamp()-interval '`+strconv.Itoa(int(SupersessionIntentAge/time.Second))+` seconds')`).Scan(&blocked) != nil {
 				return ErrUpgradeFence
 			}
 			if blocked {

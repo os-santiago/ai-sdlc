@@ -1,4 +1,5 @@
 """Explicit local GitHub client bootstrap. Never used by generated workloads."""
+import http.client
 import json
 import re
 import subprocess
@@ -33,6 +34,10 @@ def from_gh():
 
 def request(token, path, headers=False):
     """GET path; with headers=True also return the response headers."""
+    return _get(token, path, dict, headers)
+
+
+def _get(token, path, shape, headers=False):
     opener = urllib.request.build_opener(NoRedirect())
     req = urllib.request.Request('https://api.github.com' + path, headers={
         'Authorization': 'Bearer ' + token,
@@ -46,12 +51,46 @@ def request(token, path, headers=False):
         if len(raw) > 1024 * 1024:
             raise ValueError('response size')
         value = json.loads(raw)
-        if not isinstance(value, dict):
+        if not isinstance(value, shape):
             raise ValueError('response shape')
         return (value, received) if headers else value
-    except (OSError, ValueError):
-        # API bodies, redirects and credentials never enter diagnostic output.
+    except (OSError, ValueError, http.client.HTTPException):
+        # API bodies, redirects and credentials never enter diagnostic output;
+        # a truncated response (IncompleteRead) is the same refusal.
         raise ValueError('GitHub client validation failed; check authentication and repository access') from None
+
+
+# The only branch a publication pushes to (internal/publication.BranchName).
+PUBLICATION_BRANCH = re.compile(r'ai-sdlc/issue-([1-9][0-9]{0,9})-[a-f0-9]{32}')
+# 100 open pull requests per page; a repository with more open pull requests
+# than this bound is refused rather than read partially.
+MAX_PULL_PAGES = 10
+
+
+def open_publication_pulls(token, repository):
+    """The open pull requests of repository that ai-sdlc published (head on a
+    publication branch of the same repository), oldest first, as
+    {'pullRequest': N, 'issue': M}. Read-only; titles, bodies and authors are
+    never returned."""
+    validate_token(token)
+    if (not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository)
+            or any(part in ('.', '..') for part in repository.split('/'))):
+        raise ValueError('Invalid GitHub repository scope')
+    found = []
+    for page in range(1, MAX_PULL_PAGES + 1):
+        pulls = _get(token, '/repos/' + repository + '/pulls?state=open&sort=created&direction=asc&per_page=100&page='
+                     + str(page), list)
+        for pull in pulls:
+            head = pull.get('head') if isinstance(pull, dict) else None
+            repo = (head or {}).get('repo') or {}
+            match = PUBLICATION_BRANCH.fullmatch(str((head or {}).get('ref', '')))
+            number = pull.get('number') if isinstance(pull, dict) else None
+            if (match and type(number) is int and number > 0
+                    and str(repo.get('full_name', '')).lower() == repository.lower()):
+                found.append({'pullRequest': number, 'issue': int(match.group(1))})
+        if len(pulls) < 100:
+            return found
+    raise ValueError('More open pull requests than the installer reads; check them on GitHub before upgrading')
 
 
 def inspect(token, repository):

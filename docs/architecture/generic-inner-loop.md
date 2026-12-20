@@ -312,12 +312,73 @@ the property's base value to its new value, with `property` set to its name.
 The overlay therefore resolves exactly those coordinates through the
 repository manager, and the reviewer sees each one
 (`pom.xml g:a via property name 1.9 -> 1.10.0`). A property read by a plugin
-version stays harness, like a literal plugin version.
+version stays harness, like a literal plugin version, except in a platform
+version move.
+
+<a id="platform-version-moves"></a>
+*Platform version moves* (issue #1499). A platform such as Quarkus is
+upgraded through one property that both its BOM import and its build plugin
+read:
+
+```xml
+<quarkus.version>3.32.1</quarkus.version>
+...
+<dependency><groupId>io.quarkus.platform</groupId><artifactId>quarkus-bom</artifactId>
+  <version>${quarkus.version}</version><type>pom</type><scope>import</scope></dependency>
+...
+<plugin><groupId>${quarkus.platform.group-id}</groupId><artifactId>quarkus-maven-plugin</artifactId>
+  <version>${quarkus.version}</version></plugin>
+```
+
+Moving the BOM alone does not build: the old plugin cannot read the new
+platform's model. So the property moves the BOM and the plugin together.
+Such a change is accepted (`project/pomplatform.go`) when all of these hold:
+
+- exactly one property changes, from coordinate text to a literal release,
+  and nothing else in the POM changes, not even a literal dependency version;
+- its name is a plain version property, as above, or ends in `.version` in a
+  namespace plugins read as parameters: `surefire.`, `failsafe.`, `jacoco.`,
+  `sonar.`, `quarkus.` or `kotlin.` (so `quarkus.version` qualifies, and
+  `quarkus.package.type` does not). Maven's and the JVM's own namespaces
+  (`project.`, `maven.`, `java.` and the rest of the list above) and the
+  reserved names stay refused;
+- in both POMs the property is defined exactly once, in `project/properties`,
+  and every mention of its name is exactly `${name}`, the whole `version`
+  leaf of either at least one BOM import (a dependency of
+  `project/dependencyManagement/dependencies` with one `scope` `import` and
+  one `type` `pom`) or at least one plugin of `project/build/plugins` or
+  `project/build/pluginManagement/plugins`. A plain dependency, a profile,
+  another property, a plugin configuration or any other reader refuses it;
+- every such BOM and plugin has one `groupId` and one `artifactId`, each a
+  literal or `${p}` for a property `p` defined exactly once in the whole POM,
+  in `project/properties`, with a literal value (not built-in, reserved or
+  the moved property). All of them share the BOMs' `groupId`, so a plugin
+  without a `groupId` (`org.apache.maven.plugins`) or of another group refuses
+  it;
+- no other file of the candidate tree reads the property, as above.
+
+Relaxing the reserved namespaces is safe for this shape only. They are
+reserved because a plugin may read a project property by name, without any
+`${...}` in the POM, as a parameter or, for Quarkus, as build configuration.
+A name that ends in `.version`, holds a release and is read only as the
+version of the platform's own BOM and plugins can only select a release of
+that platform, which is what the reviewer is shown. A property only BOM
+imports read is a plain property version update and keeps refusing these
+namespaces.
+
+Each BOM is recorded as a managed `bom` change and each plugin as a change
+with `plugin` set, all with `property`. The reviewer sees
+`pom.xml io.quarkus.platform:quarkus-maven-plugin ... via property
+quarkus.version 3.32.1 -> 3.33.5`, and the overlay resolves the candidate's
+dependencies under the new BOM from coordinates, without running the
+candidate's plugin
+([candidate overlays](../operations/dependency-cache.md#candidate-overlays)).
 
 The decision summary lists every change as `dependencyVersionChanges`
 (`path`, `groupId`, `artifactId`, `managed`, `bom`, `from`, `to`, which
-is empty for a removal, and `property` for a property version update; it is
-omitted otherwise, so literal changes and their digests are unchanged). `bom` marks a managed dependency with scope
+is empty for a removal, `property` for a property version update, and
+`plugin` for the plugin of a platform version move; each is omitted otherwise,
+so literal changes and their digests are unchanged). `bom` marks a managed dependency with scope
 `import`: moving it moves every version the BOM manages, and the reviewer's
 note says so. The field is omitted otherwise, so other summaries and their
 digests are unchanged. The reviewer gets an optional note (at most about

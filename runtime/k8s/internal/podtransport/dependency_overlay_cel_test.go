@@ -242,6 +242,26 @@ func TestOverlayRunAdmissionPinsTheVerifiersRun(t *testing.T) {
 			runParam(r, "artifacts")["value"] = strings.TrimSuffix(strings.Repeat("a:b:1:jar\n", 33), "\n")
 		}, true},
 		"key": {func(r map[string]any) { runParam(r, "overlay-key")["value"] = strings.Repeat("A", 64) }, true},
+		"platform list grammar": {func(r map[string]any) {
+			runSpec(r)["params"] = append(runSpec(r)["params"].([]any), map[string]any{"name": "platform-dependencies", "value": "bom:g:a:1\nplugin:g:p:1"})
+		}, true},
+		"platform list snapshot": {func(r map[string]any) {
+			runSpec(r)["params"] = append(runSpec(r)["params"].([]any), map[string]any{"name": "platform-dependencies", "value": "bom:g:a:1-SNAPSHOT"})
+		}, true},
+		"platform list too long": {func(r map[string]any) {
+			runSpec(r)["params"] = append(runSpec(r)["params"].([]any), map[string]any{"name": "platform-dependencies",
+				"value": "bom:g:a:1" + strings.Repeat("\ndep:g:b:jar:-:compile:-", 256)})
+		}, true},
+		// Every occurrence counts: a valid list does not cover a malformed
+		// second one.
+		"platform list twice, one malformed": {func(r map[string]any) {
+			runSpec(r)["params"] = append(runSpec(r)["params"].([]any), map[string]any{"name": "platform-dependencies", "value": "bom:g:a:1"},
+				map[string]any{"name": "platform-dependencies", "value": "<project/>"})
+		}, true},
+		"platform list twice, both valid": {func(r map[string]any) {
+			runSpec(r)["params"] = append(runSpec(r)["params"].([]any), map[string]any{"name": "platform-dependencies", "value": "bom:g:a:1"},
+				map[string]any{"name": "platform-dependencies", "value": "bom:g:a:1"})
+		}, true},
 		"other claim": {func(r map[string]any) {
 			runSpec(r)["workspaces"].([]any)[0].(map[string]any)["persistentVolumeClaim"] = map[string]any{"claimName": "deps-overlay-" + strings.Repeat("c", 64)}
 		}, true},
@@ -297,6 +317,12 @@ func TestOverlayRunAdmissionPinsTheVerifiersRun(t *testing.T) {
 		if (c.catalog && catalogVerdict != "deny") || (!c.catalog && chartVerdict != "deny") {
 			t.Errorf("%s admitted: catalog %s, chart %s", name, catalogVerdict, chartVerdict)
 		}
+	}
+	// A platform move's run (issue #1499) carries its dependency list.
+	platform := overlayRequestFixture()
+	platform.PlatformDependencies = "bom:io.quarkus.platform:quarkus-bom:3.33.5\ndep:io.quarkus:quarkus-arc:jar:-:compile:-\ndep:org.assertj:assertj-core:jar:-:test:3.27.7"
+	if c, v := create(asPlain(t, DependencyOverlayRun(platform, "deps-overlay-"+platform.Key[:32]+"-0a1b2c")), verifierSA); c != "admit" || v != "admit" {
+		t.Fatal("the verifier's platform run is refused", c, v)
 	}
 	// The chart's settings are the installation's: a shared-storage
 	// installation admits its own class and mode only.

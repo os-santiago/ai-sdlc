@@ -70,8 +70,8 @@ func coversEveryPOM(g string) bool {
 // every file the repository root's .mvn directory can hold — the
 // extensions.xml, maven.config and jvm.config Maven reads there, and
 // anything below. The refresh's Maven sees the root .mvn alone:
-// task-maven-dependencies.yaml pins MAVEN_BASEDIR and
-// maven.multiModuleProjectDirectory to the checkout root, so a module's
+// task-maven-dependencies.yaml exports MAVEN_BASEDIR as the checkout
+// root, so a module's
 // .mvn is never read. As for the POMs the union needs a member that covers
 // .mvn/<anything> alone (coversEveryMavenConfig).
 func (v Verification) ProtectsMavenConfig() bool {

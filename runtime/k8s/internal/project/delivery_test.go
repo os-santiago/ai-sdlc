@@ -565,3 +565,92 @@ func TestQuarkusExampleDeclaresDelivery(t *testing.T) {
 		t.Fatalf("unexpected delivery module: %+v", module)
 	}
 }
+
+// A module whose directory cannot name an image (a root module, ".") builds
+// from delivery.modules[].path, another tekton.modules key; the name stays
+// the image repository. An empty path is not encoded, so existing sections
+// keep their canonical bytes and digest; a declared path is bound into it.
+func TestDeliveryModulePathMapsANameToAModuleDirectory(t *testing.T) {
+	m := withDelivery()
+	if strings.Contains(string(m.Canonical()), `"path"`) {
+		t.Fatal("an empty module path is encoded")
+	}
+	explicit := strings.Replace(string(m.Canonical()), `"port":8084`, `"path":"","port":8084`, 1)
+	if parsed, err := ParseManifest([]byte(explicit)); err != nil || parsed.Digest() != m.Digest() {
+		t.Fatal("an explicit empty module path changed the digest", err)
+	}
+	if source := m.Delivery.Modules[0].Source(); source != "rest-villains" {
+		t.Fatal("a module without a path builds from", source)
+	}
+	root := func() Manifest {
+		m := withDelivery()
+		m.Publication.Allow = append(m.Publication.Allow, "src/main/java/**")
+		m.Tekton.Modules["."] = TektonModule{Services: []string{"none"}}
+		m.Delivery.Modules = append(m.Delivery.Modules, DeliveryModule{Name: "otel-example-quarkus", Path: ".",
+			Paths: []string{"src/main/java/**"}, Deployment: "otel-example-quarkus", Container: "otel-example-quarkus",
+			Port: 8080, Smoke: []string{"/q/health/ready", "/api/users"}})
+		return m
+	}
+	good := root()
+	raw := good.Canonical()
+	parsed, err := ParseManifest(raw)
+	if err != nil || !strings.Contains(string(raw), `"path":"."`) || good.Digest() == withDelivery().Digest() {
+		t.Fatal("a root module path is refused or not bound", err)
+	}
+	section, _ := parsed.DeliverySection()
+	if module, ok := section.Module("otel-example-quarkus"); !ok || module.Path != "." || module.Source() != "." {
+		t.Fatalf("the delivery section copy lost the module path: %+v", module)
+	}
+	for name, mutate := range map[string]func(*Manifest){
+		"undeclared directory": func(m *Manifest) { m.Delivery.Modules[2].Path = "otel" },
+		"path equal to name": func(m *Manifest) {
+			m.Tekton.Modules["otel-example-quarkus"] = TektonModule{Services: []string{"none"}}
+			m.Delivery.Modules[2].Path = "otel-example-quarkus"
+		},
+		"parent directory": func(m *Manifest) { m.Delivery.Modules[2].Path = ".." },
+		"traversal": func(m *Manifest) {
+			m.Delivery.Modules[2].Path = "a/../b"
+		},
+		"absolute":          func(m *Manifest) { m.Delivery.Modules[2].Path = "/srv" },
+		"dot segment":       func(m *Manifest) { m.Delivery.Modules[2].Path = "./src" },
+		"shared directory":  func(m *Manifest) { m.Delivery.Modules[2].Path = "rest-villains" },
+		"name not an image": func(m *Manifest) { m.Delivery.Modules[2].Name = "." },
+	} {
+		bad := root()
+		mutate(&bad)
+		if err := parsesDelivery(t, bad); err == nil {
+			t.Fatal("an invalid module path is accepted:", name)
+		}
+	}
+	// A traversal key cannot be declared in tekton.modules either.
+	traversal := root()
+	traversal.Tekton.Modules["a/../b"] = TektonModule{Services: []string{"none"}}
+	traversal.Delivery.Modules[2].Path = "a/../b"
+	if err := parsesDelivery(t, traversal); err == nil {
+		t.Fatal("a traversal module directory is accepted")
+	}
+}
+
+func TestOtelExampleDeclaresARootModuleDelivery(t *testing.T) {
+	raw, err := os.ReadFile("../../../../examples/otel-example-quarkus.project.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, ok := m.DeliverySection()
+	if !ok || d.RequireEnvironment("ai-sdlc-production") != nil || len(d.Modules) != 1 {
+		t.Fatalf("unexpected delivery example: %+v", d)
+	}
+	module, ok := d.Module("otel-example-quarkus")
+	if !ok || module.Source() != "." || module.Port != 8080 || module.NodePort != 30080 ||
+		!slices.Equal(module.Smoke, []string{"/q/health/ready", "/api/users"}) ||
+		len(d.SelectModules([]string{"src/main/java/br/com/arquivolivre/otelquarkus/resource/UserResource.java"})) != 1 {
+		t.Fatalf("unexpected delivery module: %+v", module)
+	}
+	if _, ok := m.Tekton.Modules["."]; !ok {
+		t.Fatal("the root module is not a tekton.modules entry")
+	}
+}

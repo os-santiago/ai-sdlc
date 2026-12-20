@@ -282,9 +282,10 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, reason s
 		}
 		// The head is the published commit, or the result of the last pushed
 		// external review round whose parent chain leads back to it; the
-		// tree is that commit's tree. No other head is accepted.
+		// tree is that commit's tree and the lineage that recorded chain. No
+		// other head or parentage is accepted.
 		chain, e := externalReviewChain(ctx, tx, r.PublicationID, proof.CommitSHA, effects[0].Receipt.SHA)
-		if e != nil || command.HeadSHA != chain.head || command.TreeSHA != chain.tree {
+		if e != nil || command.HeadSHA != chain.head || command.TreeSHA != chain.tree || command.Lineage != chain.lineage() {
 			return ErrExecution
 		}
 
@@ -310,7 +311,7 @@ func (j *MergeJournal) insertMerge(ctx context.Context, r MergeRequest, reason s
 				return ErrMergeRoundOpen
 			}
 			current, e := externalReviewChain(ctx, tx, r.PublicationID, proof.CommitSHA, effects[0].Receipt.SHA)
-			if e != nil || command.HeadSHA != current.head || command.TreeSHA != current.tree {
+			if e != nil || command.HeadSHA != current.head || command.TreeSHA != current.tree || command.Lineage != current.lineage() {
 				return ErrExecution
 			}
 			// One infrastructure re-run per head.

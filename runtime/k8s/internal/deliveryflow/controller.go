@@ -547,7 +547,7 @@ func (c *Controller) build(ctx context.Context, inst Installed, module project.D
 		}
 		address = resolved
 	}
-	request := ImageRequest{Name: PipelineRunName(run.ID), RunID: run.ID, Repository: run.Repository, Revision: run.SourceSHA, Module: module.Name,
+	request := ImageRequest{Name: PipelineRunName(run.ID), RunID: run.ID, Repository: run.Repository, Revision: run.SourceSHA, Module: module.Name, Path: module.Source(),
 		BaseImage: inst.Delivery.BaseImage, Registry: s.Registry, RegistryMode: s.RegistryMode, RegistryAddress: address, RuntimeClass: s.RuntimeClass}
 	object, err := request.PipelineRun()
 	if err != nil {

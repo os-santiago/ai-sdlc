@@ -1,0 +1,28 @@
+---
+- name: Check the database Secret of {{ ai_sdlc_production_module.name }}
+  ansible.builtin.include_tasks: secret.yml
+  vars:
+    ai_sdlc_production_secret_namespace: "{{ ai_sdlc_production_namespace }}"
+    ai_sdlc_production_secret_name: "{{ ai_sdlc_production_module.name }}-database"
+
+# The role creates the Secret before the claim. Even an orphaned claim
+# may contain PG_VERSION, so PostgreSQL could ignore a new password.
+- name: Check for retained storage before generating a database password
+  ansible.builtin.command:
+    argv: >-
+      {{ ai_sdlc_kubectl + ['get', 'pvc', ai_sdlc_production_module.database_service + '-data',
+                            '-n', ai_sdlc_production_namespace, '--ignore-not-found', '-o', 'name'] }}
+  register: ai_sdlc_production_database_claim
+  changed_when: false
+  when: not ai_sdlc_production_secret_exists
+
+- name: Protect the password of a potentially initialized database
+  ansible.builtin.assert:
+    that:
+      - ai_sdlc_production_database_claim.stdout | trim == ''
+    fail_msg: >-
+      Claim {{ ai_sdlc_production_module.database_service }}-data exists in {{ ai_sdlc_production_namespace }}
+      but its database Secret is missing. PostgreSQL ignores a new password on initialized storage.
+      Restore {{ ai_sdlc_production_module.name }}-database from backup or change the password
+      inside PostgreSQL and recreate the Secret with the matching password key before retrying.
+  when: not ai_sdlc_production_secret_exists

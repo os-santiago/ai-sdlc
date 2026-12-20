@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -25,8 +26,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[2]
-TOOLS = ('podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3', 'htpasswd', 'skopeo')
+TOOLS = ('oc', 'podman', 'kind', 'kubectl', 'systemctl', 'gh', 'rm', 'python3', 'htpasswd', 'skopeo')
 CLUSTER = 'stub-test'
+PRODUCTION_SMOKE = {'rest-villains': '/api/villains/random', 'rest-heroes': '/api/heroes/random'}
 REPOSITORY = 'Example/App'
 TEKTON_CLAIM = 'ai-sdlc-ci-maven-cache-' + hashlib.sha256(REPOSITORY.lower().encode()).hexdigest()[:16]
 DEPS_CLAIM = 'deps-' + 'a' * 64
@@ -1004,6 +1006,7 @@ class PlaybookGuards(unittest.TestCase):
                 self.end_headers()
 
             def do_GET(self):
+                test.served_paths.append(self.path)
                 body = b'<html>{"status":"UP"}</html>'
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(body)))
@@ -1023,6 +1026,7 @@ class PlaybookGuards(unittest.TestCase):
 
     def production(self, **variables):
         self.served_digest = ''
+        self.served_paths = []
         ports = [self.serve(), self.serve()]
         self.scenario.update({
             'productionNode': {'metadata': {'name': CLUSTER + '-control-plane'}, 'spec': {},
@@ -1032,12 +1036,98 @@ class PlaybookGuards(unittest.TestCase):
                   'ai_sdlc_production_modules': [
                       {'name': 'rest-villains', 'port': 8084, 'node_port': ports[0], 'database_service': 'villains-db',
                        'database': 'villains_database', 'database_user': 'superbad', 'datasource': 'jdbc',
-                       'smoke': '/api/villains/random'},
+                       'smoke': PRODUCTION_SMOKE['rest-villains']},
                       {'name': 'rest-heroes', 'port': 8083, 'node_port': ports[1], 'database_service': 'heroes-db',
                        'database': 'heroes_database', 'database_user': 'superman', 'datasource': 'reactive',
-                       'smoke': '/api/heroes/random'}]}
+                       'smoke': PRODUCTION_SMOKE['rest-heroes']}]}
         values.update(variables)
         return values
+
+    def test_production_deploys_a_root_module_without_a_database(self):
+        """Another repository (#otel-example-quarkus): the catalog's root module
+        "." built into the image its name names, no database objects, Secret,
+        wait or datasource environment, and no page check."""
+        values = self.production(
+            ai_sdlc_production_repository='os-santiago/otel-example-quarkus',
+            ai_sdlc_production_project='runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json')
+        port = values['ai_sdlc_production_modules'][0]['node_port']
+        values['ai_sdlc_production_modules'] = [
+            {'name': 'otel-example-quarkus', 'path': '.', 'port': 8080, 'node_port': port, 'smoke': '/api/users', 'page': ''}]
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        (build,) = self.scenario['imageBuilds']
+        value = lambda flag: build[build.index(flag) + 1]
+        self.assertEqual((value('--module'), value('--image'), value('--repository'), value('--project')),
+                         ('.', 'otel-example-quarkus', 'os-santiago/otel-example-quarkus',
+                          'runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json'))
+        objects = self.applied_objects()
+        production = sorted((k[0], k[2]) for k in objects if k[1] == 'ai-sdlc-production')
+        self.assertEqual(production, [('Deployment', 'otel-example-quarkus'), ('NetworkPolicy', 'default-deny'),
+                                      ('NetworkPolicy', 'otel-example-quarkus'), ('Service', 'otel-example-quarkus')])
+        deployment = objects[('Deployment', 'ai-sdlc-production', 'otel-example-quarkus')]
+        self.assertEqual(deployment['metadata']['labels']['system'], 'otel-example-quarkus')
+        pod = deployment['spec']['template']['spec']
+        self.assertNotIn('initContainers', pod)
+        (container,) = pod['containers']
+        self.assertEqual(container['image'], 'registry.ai-sdlc-delivery.svc.cluster.local:5000/otel-example-quarkus@sha256:%064x' % 1)
+        self.assertEqual([e['name'] for e in container['env']], ['KUBERNETES_NAMESPACE', 'QUARKUS_OTEL_SDK_DISABLED'])
+        self.assertEqual(container['livenessProbe']['httpGet']['path'], '/api/users')
+        policy = objects[('NetworkPolicy', 'ai-sdlc-production', 'otel-example-quarkus')]['spec']
+        self.assertEqual(policy['ingress'], [{'ports': [{'protocol': 'TCP', 'port': 8080}]}])
+        self.assertEqual([rule['ports'][0]['port'] for rule in policy['egress']], [53], 'cluster DNS only')
+        # No database Secret is read or written, and only the application is waited for.
+        self.assertEqual(sorted(self.scenario['secrets']), ['ai-sdlc-ci/ai-sdlc-registry-push', 'ai-sdlc-delivery/registry-htpasswd'])
+        kubectl = [c['argv'] for c in self.calls if c['tool'] == 'kubectl']
+        self.assertFalse([a for a in kubectl if 'pvc' in a or ('secret' in a and 'get' in a and 'ai-sdlc-production' in a)])
+        production_rollouts = [a[a.index('status') + 1] for a in kubectl
+                               if 'rollout' in a and 'status' in a and a[a.index('-n') + 1] == 'ai-sdlc-production']
+        self.assertEqual(production_rollouts, ['deployment/otel-example-quarkus'])
+        self.assertEqual(sorted(set(self.served_paths)), ['/api/users', '/q/health/ready'], 'no page check')
+
+    def test_production_keeps_yaml_ambiguous_names_and_labels_strings(self):
+        """A module named "true" and the system label "123" stay strings in
+        every rendered object: the template quotes each interpolation."""
+        values = self.production(
+            ai_sdlc_production_repository='os-santiago/otel-example-quarkus', ai_sdlc_production_system='123',
+            ai_sdlc_production_project='runtime/k8s/deploy/tekton-ci/projects/otel-example-quarkus.json')
+        port = values['ai_sdlc_production_modules'][0]['node_port']
+        values['ai_sdlc_production_modules'] = [
+            {'name': 'true', 'path': '.', 'port': 8080, 'node_port': port, 'smoke': '/api/users', 'page': ''}]
+        self.assertEqual(self.run_production(values), 0, self.output[-3000:])
+        objects = self.applied_objects()
+        self.assertEqual(sorted((k[0], k[2]) for k in objects if k[1] == 'ai-sdlc-production'),
+                         [('Deployment', 'true'), ('NetworkPolicy', 'default-deny'), ('NetworkPolicy', 'true'),
+                          ('Service', 'true')])
+        deployment = objects[('Deployment', 'ai-sdlc-production', 'true')]
+        for labels in (deployment['metadata']['labels'], deployment['spec']['template']['metadata']['labels'],
+                       objects[('Service', 'ai-sdlc-production', 'true')]['metadata']['labels']):
+            self.assertEqual((labels['system'], labels['app.kubernetes.io/name']), ('123', 'true'))
+        self.assertEqual(deployment['spec']['template']['spec']['containers'][0]['name'], 'true')
+
+    def test_production_refuses_partial_databases_and_unsafe_module_paths(self):
+        module = {'name': 'otel-example-quarkus', 'port': 8080, 'node_port': 30080, 'smoke': '/api/users'}
+        for bad in (dict(path='..'), dict(path='../x'), dict(path='a/../b'), dict(path='./a'), dict(path='/srv'),
+                    dict(path=''), dict(database='x'), dict(datasource='jdbc'), dict(database_user='u'),
+                    dict(database_service='otel-db'), dict(database_service='otel-db', database='x', database_user='u',
+                                                           datasource='h2'),
+                    dict(page='index.html')):
+            values = self.production()
+            values['ai_sdlc_production_modules'] = [dict(module, **bad)]
+            self.assertNotEqual(self.run_production(values), 0, bad)
+            self.assertIn('Invalid production module otel-example-quarkus', self.output, bad)
+            self.assert_no_production_write()
+        # The name is an RFC 1035 label (it names the Service) without
+        # consecutive hyphens (the maven-image --image name), and the system
+        # label a Kubernetes label value.
+        for name in ('otel_example', 'otel.example', '1otel', 'a--b', '-otel', 'otel-', 'a' * 64, 'otel\n'):
+            values = self.production()
+            values['ai_sdlc_production_modules'] = [dict(module, name=name)]
+            self.assertNotEqual(self.run_production(values), 0, name)
+            self.assertIn('Invalid production module ' + name, self.output, name)
+            self.assert_no_production_write()
+        for system in ('_app', 'app.', 'a' * 64, 'app\n'):
+            self.assertNotEqual(self.run_production(self.production(ai_sdlc_production_system=system)), 0, system)
+            self.assertIn('Invalid production inputs', self.output, system)
+            self.assert_no_production_write()
 
     def run_production(self, values, check=False, verbose=False):
         code = self.run_playbook('production.yml', check=check, verbose=verbose, **values)
@@ -1098,6 +1188,90 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(self.kubectl_stdin('apply') + self.kubectl_stdin('create'), [])
         self.assertEqual([c for c in self.called('podman', 'exec') if 'sh' in c['argv']], [])
         self.assertEqual(self.scenario.get('imageBuilds', []), [])
+
+    def assert_legacy_refusal_before_bootstrap(self, values):
+        self.scenario['databaseVolumes'] = {
+            'villains-db': {'name': 'data', 'persistentVolumeClaim': {'claimName': 'villains-db-data'}},
+            'heroes-db': {'name': 'data', 'emptyDir': {}},
+        }
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('heroes-db uses emptyDir', self.output)
+        self.assert_read_only_preflight(values)
+
+    def assert_orphan_refusal_before_bootstrap(self, values):
+        self.scenario['pvcs'] = {'ai-sdlc-production/heroes-db-data': {'status': {'phase': 'Bound'}}}
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('Restore rest-heroes-database', self.output)
+        self.assertIn('heroes-db-data', self.output)
+        self.assert_read_only_preflight(values, check_claims=True)
+
+    def test_production_kind_refuses_second_module_orphan_before_bootstrap(self):
+        self.assert_orphan_refusal_before_bootstrap(self.production())
+
+    def test_production_openshift_refuses_second_module_orphan_before_bootstrap(self):
+        self.assert_orphan_refusal_before_bootstrap(self.openshift())
+
+    def assert_read_only_preflight(self, values, check_claims=False):
+        # Ignore only Ansible module cleanup and kubectl-read-retry.sh's EXIT trap.
+        def cleanup(tool, argv):
+            return tool == 'rm' and (
+                (len(argv) == 3 and argv[:2] == ['-f', '-r']
+                 and re.fullmatch(r'/.*/ansible-tmp-[0-9]+\.[0-9]+-[0-9]+-[0-9]+/', argv[2]))
+                or (len(argv) == 2 and argv[0] == '-rf'
+                    and re.fullmatch(r'/dev/shm/tmp\.[a-zA-Z0-9]{10}', argv[1])))
+
+        openshift = values.get('ai_sdlc_production_platform') == 'openshift'
+        context = 'admin' if openshift else 'kind-' + CLUSTER
+        get = ['--kubeconfig', str(self.state / 'kubeconfig'), '--context', context, '--request-timeout=30s', 'get']
+        expected = [] if openshift else [('kind', ['get', 'clusters'])]
+        expected.append(('kubectl', get + ['namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}']))
+        for database in ('villains-db', 'heroes-db'):
+            expected.append(('kubectl', get + [
+                'deployment', database, '-n', 'ai-sdlc-production', '--ignore-not-found',
+                '-o', 'jsonpath={.spec.template.spec.volumes[?(@.name=="data")]}']))
+        if check_claims:
+            for module in ('villains', 'heroes'):
+                expected.append(('kubectl', get + [
+                    'secret', f'rest-{module}-database', '-n', 'ai-sdlc-production', '--ignore-not-found',
+                    '--no-headers', '-L', 'ai-sdlc.io/credential-revision']))
+                expected.append(('kubectl', get + [
+                    'pvc', f'{module}-db-data', '-n', 'ai-sdlc-production', '--ignore-not-found', '-o', 'name']))
+        calls = [(c['tool'], c['argv']) for c in self.calls]
+        self.assertEqual([call for call in calls if not cleanup(*call)], expected)
+        for key in ('builds', 'copies', 'imageBuilds'):
+            self.assertFalse(self.scenario.get(key), key)
+        self.assertFalse((self.state / 'production/project-manifest.openshift.json').exists())
+        self.assertFalse((self.state / 'production').exists())
+
+    def test_production_openshift_refuses_legacy_database_before_bootstrap(self):
+        self.assert_legacy_refusal_before_bootstrap(self.openshift())
+
+    def test_production_requires_explicit_reset_before_replacing_legacy_database(self):
+        values = self.production()
+        self.assert_legacy_refusal_before_bootstrap(values)
+        values['ai_sdlc_production_db_legacy_reset'] = True
+        self.assertEqual(self.run_production(values), 0)
+        self.assertEqual(len(self.scenario['imageBuilds']), 2)
+
+    def test_production_refuses_missing_database_secret_with_retained_claim(self):
+        values = self.production()
+        self.scenario['pvcs'] = {'ai-sdlc-production/villains-db-data': {'status': {'phase': 'Bound'}}}
+        self.assertNotEqual(self.run_production(values), 0)
+        self.assertIn('Restore rest-villains-database', self.output)
+        self.assertIn('villains-db-data', self.output)
+        self.assertNotIn('ai-sdlc-production/rest-villains-database', self.scenario.get('secrets', {}))
+        self.assertFalse(self.scenario.get('imageBuilds'))
+
+    def test_production_accepts_existing_database_claim(self):
+        self.scenario['pvcs'] = {'ai-sdlc-production/heroes-db-data': {'status': {'phase': 'Bound'}}}
+        self.scenario['secrets'] = {'ai-sdlc-production/rest-heroes-database': True}
+        values = self.production()
+        self.scenario['databaseVolumes'] = {
+            'heroes-db': {'name': 'data', 'persistentVolumeClaim': {'claimName': 'heroes-db-data'}}}
+        self.assertEqual(self.run_production(values), 0)
+        # The other module has neither a claim nor a Secret on first install.
+        self.assertIn('ai-sdlc-production/rest-villains-database', self.scenario['secrets'])
+        self.assertEqual(len(self.scenario['imageBuilds']), 2)
 
     def test_production_bootstraps_once_without_printing_the_credential(self):
         values = self.production()
@@ -1191,6 +1365,15 @@ class PlaybookGuards(unittest.TestCase):
         # kind keeps the fixed identities and the production node (the OpenShift mode drops them).
         for module, db in (('rest-villains', 'villains-db'), ('rest-heroes', 'heroes-db')):
             database = objects[('Deployment', 'ai-sdlc-production', db)]['spec']['template']['spec']
+            # #1258: the database's data lives on a claim, so the schema and
+            # data survive a recreated pod; kind binds the local-path class.
+            claim = objects[('PersistentVolumeClaim', 'ai-sdlc-production', db + '-data')]
+            self.assertEqual(claim['spec'], {'accessModes': ['ReadWriteOnce'], 'storageClassName': 'standard',
+                                             'resources': {'requests': {'storage': '1Gi'}}})
+            volumes = {v['name']: v for v in database['volumes']}
+            self.assertEqual(volumes['data'], {'name': 'data', 'persistentVolumeClaim': {'claimName': db + '-data'}})
+            self.assertEqual(volumes['run']['emptyDir'], {'sizeLimit': '16Mi'})
+            self.assertEqual(volumes['tmp']['emptyDir'], {'sizeLimit': '64Mi'})
             self.assertEqual(database['securityContext'], {'runAsNonRoot': True, 'runAsUser': 70, 'runAsGroup': 70, 'fsGroup': 70,
                                                            'seccompProfile': {'type': 'RuntimeDefault'}})
             self.assertRegex(database['containers'][0]['image'], r'^docker\.io/library/postgres:18-alpine@sha256:')
@@ -1354,6 +1537,11 @@ class PlaybookGuards(unittest.TestCase):
         self.assertEqual(self.scenario.get('copies', []), [])
         self.assertEqual(self.called('kubectl', 'create'), [])
 
+    def test_production_openshift_uses_the_selected_database_storage_class(self):
+        objects = self.route_attempt(self.openshift(ai_sdlc_production_database_storage_class='gp3-csi'))
+        claim = objects[('PersistentVolumeClaim', 'ai-sdlc-production', 'villains-db-data')]
+        self.assertEqual(claim['spec']['storageClassName'], 'gp3-csi')
+
     def test_production_openshift_seeds_the_base_and_renders_no_fixed_identity(self):
         values = self.openshift()
         # The token controller fills the pusher's token Secret one poll late.
@@ -1433,6 +1621,13 @@ class PlaybookGuards(unittest.TestCase):
                                        r'^docker\.io/library/postgres:18-trixie@sha256:[0-9a-f]{64}$')
         for word in ('runAsUser', 'runAsGroup', 'fsGroup', 'nodeSelector', 'NodePort', 'nodePort'):
             self.assertNotIn(word, applied)
+        # #1258: the database's claim names no class, so the cluster's
+        # default StorageClass binds it.
+        claim = objects[('PersistentVolumeClaim', 'ai-sdlc-production', 'villains-db-data')]
+        self.assertEqual(claim['spec'], {'accessModes': ['ReadWriteOnce'],
+                                         'resources': {'requests': {'storage': '1Gi'}}})
+        volumes = {v['name']: v for v in objects[('Deployment', 'ai-sdlc-production', 'villains-db')]['spec']['template']['spec']['volumes']}
+        self.assertEqual(volumes['data'], {'name': 'data', 'persistentVolumeClaim': {'claimName': 'villains-db-data'}})
         database = objects[('Deployment', 'ai-sdlc-production', 'villains-db')]['spec']['template']['spec']['containers'][0]
         self.assertRegex(database['image'], r'^docker\.io/library/postgres:18-trixie@sha256:[0-9a-f]{64}$')
         application = objects[('Deployment', 'ai-sdlc-production', 'rest-villains')]['spec']['template']['spec']['containers'][0]
@@ -1730,6 +1925,31 @@ class PlaybookGuards(unittest.TestCase):
         self.assertNotEqual(self.run_production(values), 0)
         self.assertIn('Pull the base image on the production node', self.output)
         self.assertEqual(self.scenario.get('imageBuilds', []), [])
+
+class ProductionDeliveryManifestTests(unittest.TestCase):
+    def assert_smoke_coverage(self, modules, expected):
+        self.assertCountEqual([m['deployment'] for m in modules], expected.keys())
+        for module in modules:
+            self.assertIn(expected[module['deployment']], module['smoke'], module['name'])
+
+    def test_delivery_smoke_lists_cover_the_production_role(self):
+        # Readiness can stay green after the database loses its schema (#1258).
+        import yaml
+        role = {m['name']: m['smoke'] for m in yaml.safe_load(
+            (ROOT / 'roles/production/defaults/main.yml').read_text())['ai_sdlc_production_modules']}
+        self.assertEqual(role, PRODUCTION_SMOKE)
+        fixture = ROOT / 'tests/fixtures/production-delivery.json'
+        modules = json.loads(fixture.read_text())['delivery']['modules']
+        self.assert_smoke_coverage(modules, role)
+        for incomplete in ([], [m for m in modules if m['deployment'] != 'rest-heroes']):
+            with self.subTest(modules=incomplete), self.assertRaises(AssertionError):
+                self.assert_smoke_coverage(incomplete, role)
+
+    def test_villains_only_example_smokes_villains(self):
+        example = REPO / 'examples/quarkus-super-heroes-rest-villains.project.json'
+        self.assert_smoke_coverage(json.loads(example.read_text())['delivery']['modules'],
+                                   {'rest-villains': PRODUCTION_SMOKE['rest-villains']})
+
 
 if __name__ == '__main__':
     unittest.main()
