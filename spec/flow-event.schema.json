@@ -9,8 +9,8 @@
   "anyOf": [{"required": ["issue"]}, {"required": ["workItem"]}],
   "allOf": [
     {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v3"}}}, "then": {"required": ["work"]}},
-    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v2"}}}, "then": {"required": ["work"], "properties": {"stage": {"not": {"enum": ["build", "release", "deploy", "production-verify"]}}, "attributes": {"propertyNames": {"not": {"enum": ["module", "revision", "image", "rollout", "rollback", "modules", "moduleCount", "trace", "generationEnded", "run", "noChange", "noChangeCounts"]}}}}}},
-    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v1"}}}, "then": {"not": {"required": ["work"]}, "properties": {"stage": {"not": {"enum": ["external-review", "build", "release", "deploy", "production-verify"]}}, "attributes": {"propertyNames": {"not": {"enum": ["round", "childAttempt", "reply", "repair", "module", "revision", "image", "rollout", "rollback", "modules", "moduleCount", "trace", "generationEnded", "run", "noChange", "noChangeCounts"]}}}}}},
+    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v2"}}}, "then": {"required": ["work"], "properties": {"stage": {"not": {"enum": ["build", "release", "deploy", "production-verify"]}}, "attributes": {"propertyNames": {"not": {"enum": ["module", "revision", "image", "rollout", "rollback", "modules", "moduleCount", "trace", "generationEnded", "run", "noChange", "noChangeCounts", "criteria", "findings"]}}}}}},
+    {"if": {"properties": {"version": {"const": "ai-sdlc.flow-event/v1"}}}, "then": {"not": {"required": ["work"]}, "properties": {"stage": {"not": {"enum": ["external-review", "build", "release", "deploy", "production-verify"]}}, "attributes": {"propertyNames": {"not": {"enum": ["round", "childAttempt", "reply", "repair", "module", "revision", "image", "rollout", "rollback", "modules", "moduleCount", "trace", "generationEnded", "run", "noChange", "noChangeCounts", "criteria", "findings"]}}}}}},
     {"if": {"properties": {"stage": {"enum": ["build", "release", "deploy", "production-verify"]}}}, "then": {"properties": {"component": {"const": "delivery-controller"}}}},
     {"if": {"required": ["work"], "properties": {"work": {"const": "generative"}}}, "then": {"$ref": "#/$defs/generativeStep"}},
     {"if": {"required": ["work"], "properties": {"work": {"const": "automated"}}}, "then": {"not": {"$ref": "#/$defs/generativeStep"}}}
@@ -34,7 +34,7 @@
     "attributes": {
       "type": "object",
       "maxProperties": 8,
-      "propertyNames": {"enum": ["phase", "exitCode", "reason", "decision", "risk", "status", "changes", "modelCalls", "sequence", "inputBytes", "outputBytes", "responseStatus", "cleanup", "cleanupAttempts", "generation", "previousAttempt", "waitedMs", "effects", "source", "effect", "round", "childAttempt", "reply", "repair", "module", "revision", "image", "rollout", "rollback", "modules", "moduleCount", "trace", "generationEnded", "run", "noChange", "noChangeCounts"]},
+      "propertyNames": {"enum": ["phase", "exitCode", "reason", "decision", "risk", "status", "changes", "modelCalls", "sequence", "inputBytes", "outputBytes", "responseStatus", "cleanup", "cleanupAttempts", "generation", "previousAttempt", "waitedMs", "effects", "source", "effect", "round", "childAttempt", "reply", "repair", "module", "revision", "image", "rollout", "rollback", "modules", "moduleCount", "trace", "generationEnded", "run", "noChange", "noChangeCounts", "criteria", "findings"]},
       "additionalProperties": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"}
     }
   },

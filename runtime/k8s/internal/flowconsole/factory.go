@@ -3,6 +3,7 @@ package flowconsole
 import (
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/candidate"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/nochange"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/steptrace"
 )
 
@@ -147,6 +149,25 @@ type FactoryNoChange struct {
 	Summary string `json:"summary"`
 }
 
+// FactoryReviewFindings is what a review's request for changes found, in
+// enumerated form only (issue #1504): the failed acceptance criterion
+// indexes (1 for the first criterion) and each distinct category and
+// severity, from the closed sets of reviewresult. The reviewer's text stays
+// in the verifier's private feedback; nothing here comes from it except
+// these values. More says the review recorded further pairs than the event
+// attribute could hold.
+type FactoryReviewFindings struct {
+	Criteria []int            `json:"criteria"`
+	Findings []FactoryFinding `json:"findings"`
+	More     bool             `json:"more,omitempty"`
+}
+
+// FactoryFinding is one category and severity of a review's findings.
+type FactoryFinding struct {
+	Category string `json:"category"`
+	Severity string `json:"severity"`
+}
+
 // FactoryCause is a station and the cause it recorded.
 type FactoryCause struct {
 	Station string `json:"station"`
@@ -206,6 +227,10 @@ type FactoryFlow struct {
 	// failed as generation-no-change, when the stop recorded one (issue
 	// #1331).
 	NoChange *FactoryNoChange `json:"noChange,omitempty"`
+	// ReviewFindings is the enumerated findings of the request for changes
+	// that refused a flow at review, when the review recorded any (issue
+	// #1504).
+	ReviewFindings *FactoryReviewFindings `json:"reviewFindings,omitempty"`
 
 	// block is the event that blocks a flow in progress (State blocked).
 	block *flowevent.Event
@@ -1655,6 +1680,56 @@ func noChangeOf(f FactoryFlow, lane []flowevent.Event) *FactoryNoChange {
 	return nil
 }
 
+// reviewFindingsOf is the enumerated findings of a flow refused at review:
+// the criteria and findings attributes of the review verdict that decided
+// it, or nil when it carries none or they do not parse.
+func reviewFindingsOf(f FactoryFlow, lane []flowevent.Event) *FactoryReviewFindings {
+	if f.Outcome != OutcomeFailed || f.Station != "review" {
+		return nil
+	}
+	for _, e := range lane {
+		if e.ID != f.Decided.ID || e.Stage != "review" || e.Step != "verdict" || e.Kind != flowevent.KindFailed {
+			continue
+		}
+		return parseReviewFindings(e.Attributes["criteria"], e.Attributes["findings"])
+	}
+	return nil
+}
+
+// parseReviewFindings reads the criteria and findings attributes
+// (reviewFindingAttributes); any value outside their form or the closed
+// sets makes the whole reading nil.
+func parseReviewFindings(criteria, findings string) *FactoryReviewFindings {
+	if criteria == "" && findings == "" {
+		return nil
+	}
+	out := FactoryReviewFindings{Criteria: []int{}, Findings: []FactoryFinding{}}
+	if criteria != "" {
+		for _, part := range strings.Split(criteria, ":") {
+			n, err := strconv.Atoi(part)
+			if err != nil || n < 1 || n > reviewresult.MaxFindingCriterion || strconv.Itoa(n) != part {
+				return nil
+			}
+			out.Criteria = append(out.Criteria, n)
+		}
+	}
+	if findings != "" {
+		parts := strings.Split(findings, ":")
+		for i, part := range parts {
+			if part == "more" && i == len(parts)-1 && i > 0 {
+				out.More = true
+				continue
+			}
+			category, severity, ok := strings.Cut(part, ".")
+			if !ok || !slices.Contains(reviewresult.FindingCategories, category) || !slices.Contains(reviewresult.FindingSeverities, severity) {
+				return nil
+			}
+			out.Findings = append(out.Findings, FactoryFinding{Category: category, Severity: severity})
+		}
+	}
+	return &out
+}
+
 // Factory computes the factory document over events (any order), read at
 // now, with the source's status and DefaultStaleWait.
 func Factory(events []flowevent.Event, status Status, now time.Time) FactoryDocument {
@@ -1706,6 +1781,7 @@ func FactoryFor(events []flowevent.Event, status Status, now time.Time, options 
 		lane := byLane[k]
 		f := classify(k, lane)
 		f.Milestones, f.Progress, f.Modules = progress(f, lane, options.OuterLoop)
+		f.ReviewFindings = reviewFindingsOf(f, lane)
 		if f.NoChange = noChangeOf(f, lane); f.NoChange != nil {
 			// The generating milestone, where the flow stopped, reads why.
 			for i := range f.Milestones {

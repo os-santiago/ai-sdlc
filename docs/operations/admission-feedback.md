@@ -381,7 +381,9 @@ issue #1327 the author saw nothing on the issue and could not tell a refusal
 from a hang. With admission feedback enabled, the release manager also posts
 **one comment** on the issue when its lane stops **terminally at generation
 or verification**, or at review because the acceptance criteria cannot all
-be met (`criterion-conflict`, issue #1022). There is no separate option: `--admission-feedback`
+be met (`criterion-conflict`, issue #1022) or because the review requested
+changes and no repair is left (`review-changes-requested`, issue #1504).
+There is no separate option: `--admission-feedback`
 (`admissionFeedback.enabled`) enables both, and disabling it stops both. Stop
 comments therefore follow the same defaults: on for `./install.sh openshift
 up` and the quickstart's `delivery` profile when publication is on, off for a
@@ -421,6 +423,7 @@ The stops, all derived from enumerated journal values only:
 | `already-satisfied-unconfirmed-modified` | verification | A `verification-refused` stop like `already-satisfied-unconfirmed`, except the candidate only updated existing test files (`evidence=modified-files`): the comment says the existing tests updated for the criteria already passed on the current code, not that tests were written for them (issue #1374) | Close the issue if the behavior already works; otherwise add a criterion that fails today (an input and the expected result that the current code gets wrong) |
 | `verification-stopped` | verification | Verification failed for an infrastructure reason (`uncertain`, `expired`), or a queued verification was `rejected` because its authority proof no longer held | Retry later; ask the operator if it repeats |
 | `criterion-conflict` | review | The independent review found that two acceptance criteria contradict each other, or that one cannot be met under the project's verification (for example it names a test level verification never runs, or one that cannot observe the behavior), and stopped without a repair ([criterion conflicts](independent-review-controller.md#criterion-conflicts)) | Reconcile the criteria: remove or reword the conflicting ones so that each can be shown by a test verification runs; ask for a behavior and its result rather than a test level |
+| `review-changes-requested` | review | The independent review requested changes (`request-changes`) and no review repair can follow: the reviewed candidate is itself a repair child (the one repair was already spent, for example on verification) or the original attempt's request expired (issue #1504). The comment says the review found the change incomplete or incorrect against the acceptance criteria; it names no finding and carries none of the reviewer's text | Make the criteria cover the edge cases and error paths the change must handle, each as an input and an expected result; the operator can see the enumerated findings in the flow console ([enumerated findings](independent-review-controller.md#enumerated-findings)) |
 
 ### Already satisfied, but unconfirmed
 
@@ -476,8 +479,8 @@ its columns, and the comment text does not depend on it.
 
 A stop caused by a withdrawn authority (generation `authority-revoked`,
 verification `revoked`: the label or authorization was removed, or the issue
-closed) is never commented. Other review stops (a request for changes, which
-a repair follows, or an uncertain or expired review), and publication and
+closed) is never commented. Other review stops (a request for changes that a
+repair can still follow, or an uncertain or expired review), and publication and
 merge stops, are not covered, and neither is any stop of an
 [external review repair](external-review-repair.md) child (attempts 2 to 5)
 or of a work item that reached publication: such a lane still has a pull
@@ -504,6 +507,15 @@ each work item:
   counts once its last activity (creation or lease) is 5 minutes old (the
   same settle window as a generation stop): no repair or later stage
   follows it;
+- a review stopped as `request-changes`, with its cleanup complete, counts
+  as `review-changes-requested` by the same settle window once no review
+  repair was derived from it and none can be any more: the reviewed
+  candidate is itself a repair child, or the original attempt's request has
+  expired (the verifier's repair hand-off records `terminal-rejection` or
+  `expired` then). A request for changes that a repair follows is not
+  commented; the repair's own stop is. When review repair is not
+  authorized at all, the stop is commented only once the original
+  request expires;
 - stops older than 24 hours are never commented, so enabling the option
   does not comment on old work.
 
@@ -518,7 +530,9 @@ while its other work items continue.
 **At most once.** The release manager records a row in the `stop_feedback`
 journal (migration 0075; migration 0077 admits the `review` stage and its
 `criterion-conflict` stop, and only together; migration 0079 admits the
-`already-satisfied-unconfirmed` stop, at the `verification` stage only) and sends it through the same states as admission
+`already-satisfied-unconfirmed` stop, at the `verification` stage only;
+migration 0085 admits the `review-changes-requested` stop, at the `review`
+stage only) and sends it through the same states as admission
 feedback: `pending`, `intent` before the forge call, then `sent`,
 `uncertain` (final, never retried) or `superseded`. There is at most one row
 per issue and work item, so repeated scans never add a second comment for the
@@ -559,6 +573,16 @@ verifier's role provisioning extends its insert grant to the two columns. A
 verifier whose grant predates them records the stop and its decision without
 the detail, so the author gets the generic `verification-refused` comment, as
 before.
+
+Migration 0085 admits the `review-changes-requested` stop and pairs the
+`review` stage with it and `criterion-conflict` only; with it comes the
+review findings record of the [enumerated findings](independent-review-controller.md#enumerated-findings)
+(`store.ReviewFindingMigrations`). The release manager needs no new grant:
+it already reads the review runs and the repair lineage for publication.
+Apply the migration before or with the new release manager (the migrator
+Job runs first in an upgrade): against a schema without it, recording the
+new stop is refused and the feedback step fails, counted and logged, until
+the migration is applied.
 
 The comment is posted by the same writer, with the same publication
 credential and the same single effect (create one comment), as admission

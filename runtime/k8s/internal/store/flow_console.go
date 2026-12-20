@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
 // FlowConsoleComponent is the optional read-only observer of the journal
@@ -93,13 +95,18 @@ var flowConsoleColumns = map[string][]string{
 	// longer selects, the closed reason, its supersession state and times.
 	// The pull request, branch and comment ID are never granted.
 	"merge_strandings": {"publication_id", "repository", "issue_number", "reason", "state", "first_observed_at", "observed_at", "finished_at"},
+	// Review findings (0085): the enumerated findings of a request for
+	// changes, each an acceptance criterion index, a category and a
+	// severity from closed sets. The reviewer's text (review_feedback) is
+	// never granted.
+	"review_findings": {"review_id", "ordinal", "criterion", "category", "severity"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -336,6 +343,11 @@ type FlowVerdict struct {
 	// recorded before 0050, an expiry, a rejection or a passed request.
 	StoppedAt *time.Time
 	Decision  string
+	// Review only, from review_findings (0085) when readable: the
+	// enumerated findings of a request for changes, in the reviewer's
+	// order (issue #1504). Nil for any other verdict and for a review
+	// recorded before 0085 or whose reviewer wrote no finding line.
+	Findings []reviewresult.Finding
 }
 
 // FlowStranding is a publication the merge loop no longer selects because
@@ -480,6 +492,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	}
 	if readable["merge_strandings"] {
 		r.strandings(&j)
+	}
+	if readable["review_findings"] {
+		r.reviewFindings(&j)
 	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables)
 	if r.err != nil {
@@ -878,6 +893,28 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 		if i, ok := index[id]; ok {
 			stopped = stopped.UTC()
 			j.Verifications[i].StoppedAt, j.Verifications[i].Decision = &stopped, knownVerificationDecision(j.Verifications[i].Reason, decision)
+		}
+		return nil
+	})
+}
+
+// reviewFindings attaches each listed review's enumerated findings
+// (review_findings, 0085) to its verdict, in ordinal order. A row outside
+// the closed sets (never written by the verifier) is skipped.
+func (r *flowReader) reviewFindings(j *FlowJournal) {
+	index := make(map[string]int, len(j.Reviews))
+	for i, v := range j.Reviews {
+		index[v.ID] = i
+	}
+	r.query(`SELECT f.review_id,f.criterion,f.category,f.severity FROM review_findings f JOIN review_runs v ON v.id=f.review_id
+ WHERE v.created_at>=$1 ORDER BY v.created_at DESC,f.review_id,f.ordinal LIMIT $2`, func(rows *sql.Rows) error {
+		var id string
+		var f reviewresult.Finding
+		if err := rows.Scan(&id, &f.Criterion, &f.Category, &f.Severity); err != nil {
+			return err
+		}
+		if i, ok := index[id]; ok && f.Valid() {
+			j.Reviews[i].Findings = append(j.Reviews[i].Findings, f)
 		}
 		return nil
 	})

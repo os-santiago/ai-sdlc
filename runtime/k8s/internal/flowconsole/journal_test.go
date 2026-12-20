@@ -612,3 +612,36 @@ func TestJournalDerivesTheNoChangeDiagnostic(t *testing.T) {
 		t.Fatalf("stop without the diagnostic grant %+v", stop)
 	}
 }
+
+// Issue #1504: the console reads a request for changes' enumerated findings
+// (review_findings, 0085) and shows them on the review verdict; the
+// reviewer's text (review_feedback) stays unreadable to it.
+func TestJournalDerivesReviewFindings(t *testing.T) {
+	f := newJournalFixture(t)
+	ctx := context.Background()
+	item := f.workItem(t, 551, "running")
+	id, rows := split(t, f.execution(t, item, 2, "stopped", "candidate-captured", -58, ""))
+	verification, review := "verification-"+digest("v", item), "review-"+digest("r", item)
+	rows = append(rows,
+		fmt.Sprintf(`INSERT INTO verification_requests(id,candidate_id,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,cleanup_state,proof,created_at)
+ VALUES('%s','%s','%s','\x01','\x01',%s,'passed','%s',%s,'complete','\x01',%s)`, verification, id, digest(31), f.at(30), store.NewID(), f.at(0), f.at(-40)),
+		fmt.Sprintf(`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,claim_token,claim_until,reason,cleanup_state,created_at)
+ VALUES('%s','%s','%s','%s','%s','%s','%s','%s',%s,'failed','%s',%s,'request-changes','complete',%s)`, review, verification, id, item, digest(33), digest(34), digest(35), digest(36), f.at(30), store.NewID(), f.at(0), f.at(-34)),
+		fmt.Sprintf(`INSERT INTO review_effects(run_id,kind,token,resource_name,resource_uid,created_at,completed_at) VALUES('%s','pod','%s','review-pod','%s',%s,%s)`, review, store.NewID(), store.NewID(), f.at(-33), f.at(-32.5)),
+		fmt.Sprintf(`INSERT INTO review_feedback(review_id,decision,digest) VALUES('%s',convert_to('{"finalMessage":"private reviewer prose"}','UTF8'),'%s')`, review, digest(37)),
+		fmt.Sprintf(`INSERT INTO review_findings(review_id,ordinal,criterion,category,severity) VALUES('%s',1,2,'missing-test','blocking'),('%s',2,0,'regression','major')`, review, review))
+	f.seed(t, rows...)
+	events := f.derive(t)
+	v := must(t, events["review"], flowevent.KindFailed, "verdict", "request-changes")
+	if v.Issue != 551 || v.Attributes["criteria"] != "2" || v.Attributes["findings"] != "missing-test.blocking:regression.major" {
+		t.Fatalf("review verdict %+v", v)
+	}
+	if _, err := f.console.Pool.ExecContext(ctx, `SELECT decision FROM review_feedback LIMIT 1`); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatal("console read the reviewer's text", err)
+	}
+	for _, statement := range []string{`INSERT INTO review_findings(review_id,ordinal,criterion,category,severity) VALUES('x',1,0,'other','minor')`, `DELETE FROM review_findings`} {
+		if _, err := f.console.Pool.ExecContext(ctx, statement); err == nil {
+			t.Fatal("console wrote review findings", statement)
+		}
+	}
+}
