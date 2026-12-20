@@ -15,6 +15,7 @@ components with the pinned kubectl (AI_SDLC_TEST_KUBECTL, from
 Without kubectl the tests skip, unless INVENTORY_REMEDIATION_REQUIRE_KUBECTL=1
 (set in CI) turns the skip into a failure.
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -162,6 +163,20 @@ class TriggerOverlayTests(unittest.TestCase):
                     self.assertIsNone(parsed.issues_token_file)
                     self.assertNotIn('github-issues', volumes)
                     self.assertEqual(secrets, {'remediation-trigger-lightwell', 'ai-sdlc-github-client'})
+                    [container] = pod['containers']
+                    self.assertNotIn('--issues-token-file', container['args'])
+                    self.assertNotIn('github-issues', {m['name'] for m in container['volumeMounts']})
+                    self.assertNotIn('ai-sdlc-publication-client', json.dumps(docs))
+                markers = [d for d in docs if d['kind'] == 'ConfigMap' and d['metadata']['name'] == 'remediation-trigger-mode']
+                self.assertEqual([m['data']['mode'] for m in markers], [] if mode == 'plan' else [mode])
+
+    def test_conflicting_modes_fail_the_build_in_either_order(self):
+        for components in (('create-mode', 'dry-run-mode'), ('dry-run-mode', 'create-mode')):
+            for platform in ('kubernetes', 'openshift'):
+                with self.subTest(components=components, platform=platform):
+                    with self.assertRaises(AssertionError) as raised:
+                        render(platform, components)
+                    self.assertIn('remediation-trigger-mode', str(raised.exception))
 
     def test_ortelius_login_is_opt_in(self):
         anonymous = render('openshift')
@@ -189,6 +204,9 @@ class TriggerOverlayTests(unittest.TestCase):
             'volume order': original.replace('            - name: ortelius\n              secret:\n',
                                              '            - name: inventory\n              secret:\n', 1),
             'dns rule': original.replace('          port: 53\n', '          port: 1053\n', 1),
+            # A narrower rule in front of the broad one: the overlay must not replace it and keep the broad rule.
+            'dns rule prepended': original.replace('  egress:\n    - ports:\n', '  egress:\n    - ports:\n        '
+                                                   '- protocol: TCP\n          port: 53\n    - ports:\n', 1),
         }
         for what, text in mutations.items():
             with self.subTest(what=what):
@@ -198,7 +216,7 @@ class TriggerOverlayTests(unittest.TestCase):
                     shutil.copytree(TRIGGER, root / 'deploy' / 'inventory-remediation' / 'trigger')
                     shutil.copytree(EXAMPLE, root / 'examples' / 'integrations' / 'remediation-trigger')
                     (root / 'examples' / 'integrations' / 'remediation-trigger' / 'cronjob.yaml').write_text(text)
-                    platform = 'openshift' if what in ('fixed identity', 'dns rule') else 'kubernetes'
+                    platform = 'openshift' if what in ('fixed identity', 'dns rule', 'dns rule prepended') else 'kubernetes'
                     done = kustomize(root / 'deploy' / 'inventory-remediation' / 'trigger' / platform)
                     self.assertNotEqual(done.returncode, 0, what)
                     self.assertIn('test', done.stderr.lower())
