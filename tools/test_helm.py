@@ -1634,7 +1634,7 @@ class ProjectManifestChartTests(unittest.TestCase):
         deployments = next(d for d in docs if d['kind'] == 'ValidatingAdmissionPolicy' and d['metadata']['name'] == 'ai-sdlc-delivery-controller-deployments')
         self.assertEqual(deployments['spec']['failurePolicy'], 'Fail')
         self.assertEqual(deployments['spec']['matchConstraints']['resourceRules'],
-                         [{'apiGroups': ['apps'], 'apiVersions': ['*'], 'operations': ['UPDATE'], 'resources': ['deployments']}])
+                         [{'apiGroups': ['apps'], 'apiVersions': ['v1'], 'operations': ['UPDATE'], 'resources': ['deployments']}])
         self.assertEqual(deployments['spec']['matchConditions'][0]['expression'],
                          'request.userInfo.username == "system:serviceaccount:ai-sdlc-runtime:ai-sdlc-delivery-controller"')
         rendered = ' '.join(v['expression'] for v in deployments['spec']['validations'])

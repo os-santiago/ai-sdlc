@@ -17,10 +17,8 @@ checking needs none, and nothing is enforced):
   (``migrator build-admission`` on a synthetic, credential-free input);
 * the delivery Deployment policy, built from
   deploy/helm/ai-sdlc-k8s-runtime/files/delivery-deployment-validations.yaml
-  as templates/delivery.yaml renders it, except that it matches apps/v1
-  instead of apps/*: the API server type-checks no policy whose match
-  constraints hold a wildcard group or version, and Deployments are served
-  only as apps/v1, so this is the same match, made type-checkable;
+  as templates/delivery.yaml renders it, on the same apps/v1 match the
+  chart installs (narrowed from the untype-checkable apps/* in #1429);
 * one canary per match (Pods, Deployments) that reads an unknown PodSpec
   field, which must be warned about, so a server that did not type-check a
   match cannot pass the gate.

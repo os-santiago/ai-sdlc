@@ -70,3 +70,36 @@ func TestReviewPromptPinsCriterionConflictEscalation(t *testing.T) {
 		}
 	}
 }
+
+// The review prompt asks a request for changes to list each problem as one
+// enumerated finding line (issue #1504), names every category and severity
+// of the closed sets, places the rule as trusted text before the task data,
+// and quotes no verdict marker. A line written exactly as instructed is a
+// finding the controller records.
+func TestReviewPromptAsksForEnumeratedFindings(t *testing.T) {
+	if !strings.Contains(ReviewFindingRule, "\n"+reviewresult.FindingLine+"\n") {
+		t.Fatal("the finding form is not on its own line")
+	}
+	for _, value := range append(append([]string{}, reviewresult.FindingCategories...), reviewresult.FindingSeverities...) {
+		if !strings.Contains(ReviewFindingRule, value) {
+			t.Fatalf("finding rule lacks %q", value)
+		}
+	}
+	for _, phrase := range []string{"When you request changes, first write one line per problem, at most 8,", "(1 for the first in acceptanceCriteria) or 0 when it fails none", "Write no such line with an approval."} {
+		if !strings.Contains(flatText(ReviewFindingRule), phrase) {
+			t.Fatalf("finding rule lacks %q", phrase)
+		}
+	}
+	if strings.Contains(strings.ToLower(ReviewFindingRule), "verdict:") {
+		t.Fatal("the finding rule quotes a verdict marker")
+	}
+	review := BuildReviewPrompt(assignmentFixture(time.Now()), "reviewed-policy", 8)
+	at := strings.Index(review, ReviewFindingRule)
+	if strings.Count(review, ReviewFindingRule) != 1 || at < strings.Index(review, ReviewAbsenceRule) || at > strings.Index(review, "<untrusted-review-data>") {
+		t.Fatal("review prompt lacks the finding rule as trusted text")
+	}
+	example := reviewresult.Result{Verdict: "request_changes", FinalMessage: "FINDING criterion=1 category=missing-test severity=blocking\nNo test covers the first criterion.\nVERDICT: request_changes"}
+	if got := reviewresult.Findings(example, 1); len(got) != 1 || got[0] != (reviewresult.Finding{Criterion: 1, Category: "missing-test", Severity: "blocking"}) {
+		t.Fatalf("%+v", got)
+	}
+}

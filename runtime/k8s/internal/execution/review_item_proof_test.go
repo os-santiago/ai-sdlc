@@ -127,7 +127,7 @@ func TestReviewProofBindsThePerItemSection(t *testing.T) {
 }
 
 // A CI-failure repair round's candidate journals its declaration of check
-// items (CHECK_ IDs, migration 0085), and the independent review's per-item
+// items (CHECK_ IDs, migration 0087), and the independent review's per-item
 // section binds them exactly as it binds review threads: only the round's
 // items and that declaration, with approved items declared ones.
 func TestReviewProofBindsCheckItems(t *testing.T) {

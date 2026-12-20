@@ -10,8 +10,8 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/externalreview"
 )
 
-// Migration 0085 (issue #964) upgrades a database at the schema before it
-// (0084): the candidate's external review declaration check admits the
+// Migration 0087 (issue #964) upgrades a database at the schema before it
+// (0086): the candidate's external review declaration check admits the
 // CI-failure check item IDs (CHECK_ and 24 lowercase hex digits) besides the
 // review thread IDs 0046 admitted, keeps the 10-ID bound, and accepts exactly
 // what it accepted before for every other ID. Over generated mutations of
@@ -19,9 +19,9 @@ import (
 // (externalreview.ItemsKind) before and after: no false accept or reject
 // beyond the intended CHECK_ IDs.
 func TestCIFailureCheckItemsMigrationWidensOnlyTheDeclarationCheck(t *testing.T) {
-	db, _, source := upgradeFenceFixture(t, 84)
-	if source[len(source)-1].Filename != "0084_merge_strandings.sql" {
-		t.Fatal("fixture is not the schema before 0085")
+	db, _, source := upgradeFenceFixture(t, 86)
+	if source[len(source)-1].Filename != "0086_review_findings.sql" {
+		t.Fatal("fixture is not the schema before 0087")
 	}
 	ctx := context.Background()
 	check := "CHECK_" + strings.Repeat("0123456789abcdef", 2)[:24]
@@ -76,11 +76,11 @@ func TestCIFailureCheckItemsMigrationWidensOnlyTheDeclarationCheck(t *testing.T)
 	for _, id := range ids {
 		before[id] = accepts(`["` + id + `"]`)
 		if want := externalreview.ItemsKind([]externalreview.Item{{Thread: id}}) == "review"; before[id] != want {
-			t.Errorf("before 0085, %q accepted=%v, Go review ID=%v", id, before[id], want)
+			t.Errorf("before 0087, %q accepted=%v, Go review ID=%v", id, before[id], want)
 		}
 	}
 	if !accepts(`[]`) || !accepts(list(10, "PRRT_a")) || accepts(list(11, "PRRT_a")) || accepts(list(1, check)) {
-		t.Fatal("schema before 0085 changed")
+		t.Fatal("schema before 0087 changed")
 	}
 	if err := db.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -90,7 +90,7 @@ func TestCIFailureCheckItemsMigrationWidensOnlyTheDeclarationCheck(t *testing.T)
 		after := accepts(`["` + id + `"]`)
 		kind := externalreview.ItemsKind([]externalreview.Item{{Thread: id}})
 		if after != (kind != "") || (after != before[id] && kind != "check") {
-			t.Errorf("after 0085, %q accepted=%v (before %v), Go kind=%q", id, after, before[id], kind)
+			t.Errorf("after 0087, %q accepted=%v (before %v), Go kind=%q", id, after, before[id], kind)
 		}
 		if after {
 			accepted++

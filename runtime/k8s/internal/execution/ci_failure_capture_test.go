@@ -12,8 +12,8 @@ import (
 
 // A CI-failure repair round's child captures its repaired candidate when its
 // generator declares the failed check addressed (issue #964): the journaled
-// declaration names the round's CHECK_ item (migration 0085), exactly as an
-// external review child's names its PRRT_ threads. Before 0085 the
+// declaration names the round's CHECK_ item (migration 0087), exactly as an
+// external review child's names its PRRT_ threads. Before 0087 the
 // execution_candidates check admitted only PRRT_ IDs, the capture failed and
 // the round expired as required-check-failed.
 func TestCIFailureRoundCapturesADeclaredCheckItem(t *testing.T) {
