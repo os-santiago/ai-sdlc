@@ -31,7 +31,7 @@ inventory. The coupling is direct:
 | Code | Coupling to Ortelius |
 | --- | --- |
 | `tools/ortelius_client.py` | The only HTTP client: cookie login, `releases/exists`, `releases`, `sync`, GraphQL. Pinned to the behaviour of v12.0.556. |
-| `tools/remediation_trigger.py` | Imports `ortelius_client`. `inventory()` and `_inventory()` enumerate `syncedEndpoints` and `affectedReleases` per severity, read `release(name, version)`, and validate Ortelius's GraphQL row shapes. `exposures()` matches on Ortelius's `vulnerabilities` rows. `evaluate()` writes `inventory.source: "ortelius"` and takes deployment truth from Ortelius sync records. The CLI takes `--ortelius-*` flags only. |
+| `tools/remediation_trigger.py` | Imports `ortelius_client`. `inventory()` and `_inventory()` enumerate `syncedEndpoints` once and `affectedReleases` once per severity, read `release(name, version)`, and validate Ortelius's GraphQL row shapes. `exposures()` matches on Ortelius's `vulnerabilities` rows. `evaluate()` writes `inventory.source: "ortelius"` and takes deployment truth from Ortelius sync records. For its inventory backend, the CLI takes `--ortelius-*` flags only. |
 | `tools/inventory_publish.py` | Builds Ortelius release and sync payloads. Works around Ortelius write behaviours: an identical re-post wipes the SBOM; a sync without `gitcommit`/`dockersha` duplicates the release. |
 | `tools/fake_ortelius.py`, `tools/test_*` | Model the Ortelius behaviours the code relies on. |
 | `examples/integrations/remediation-trigger/` | CronJob and NetworkPolicy address the Ortelius Service. |
@@ -241,7 +241,7 @@ instance source port.
 
 | Operation | Input | Output |
 | --- | --- | --- |
-| `publish_release` | `release`: component name (`owner/repo[/module]`), version, image digest (`sha256:`; index and platform digests when both exist), commit (40 hex), repository. `sbom`: the document bytes, format (CycloneDX 1.4–1.6 or SPDX 2.3), SHA-256, subject digest. Optional `provenance`: an OCI referrer of a SLSA/in-toto attestation. | `status` `created`, `already-present` or `replaced`; the adapter's reference; the SBOM SHA-256 it holds |
+| `publish_release` | `release`: component name (`owner/repo[/module]`), version, image digest (`sha256:`; index and platform digests when both exist), commit (40 hex), repository. `sbom`: the document bytes, format (CycloneDX 1.4–1.6 or SPDX 2.3), SHA-256, subject digest. Optional `provenance`: an OCI referrer of a SLSA/in-toto attestation. | `status` `created`, `already-present`, `resumed` or `replaced`; the adapter's reference; the SBOM SHA-256 it holds. `already-present` means a **verified binding** (see [Publication](#publication-is-a-resumable-journaled-operation)), not only that the content exists. |
 | `record_promotion` | A promotion event from AI-SDLC: image digest, environment, cluster, namespace, workload, event id (delivery run and effect), kind (`deployed`, `rolled-back`, `retired`), time | `recorded` or `already-recorded` |
 | `affected_components` | `advisory`: ids (CVE, GHSA, vendor ids), packages (purl, vers range or exact versions, VEX statuses, fixed versions), severity. Optional component filter. | Level 1 answer (below) |
 | `affected_instances` | an `affected_components` answer, or an advisory; environments in scope | Level 2 answer (below) |
@@ -258,9 +258,11 @@ statement or qualifier check that removed them.
 
 **Level 2 answer: affected instances.** Per environment, the instances:
 cluster, namespace, workload kind and name, container, running digest,
-replica count, the sources that saw it (`observed` or `pushed`), and
-`observedAt`. Also a `coverage` block per environment: which sources cover
-which clusters and namespaces, their freshness, and the gaps. An instance
+replica count, the sources that saw it (`observed`, `declared` or
+`pushed`), and `observedAt`. Also a `coverage` block per environment: which
+observed sources cover which clusters and namespaces, their last complete
+read, their freshness, and the gaps (see
+[Observed coverage](#observed-coverage)). An instance
 that only a pushed record names, in a namespace an observer covers and did
 not see, is listed as `recorded-not-observed` (likely stale). It is not
 dropped.
@@ -271,8 +273,9 @@ instances to move from the exposed digest to the fixed digest, the instance
 count, the owners (from the reviewed mapping, then namespace or GitOps
 project metadata), the executor (the AI-SDLC delivery controller, an Argo CD
 Application, or `manual`) and the gates that executor applies. The plan
-also lists blockers: coverage gaps, unowned instances, and instances whose
-executor is unknown. **The plan is a document. The planner never deploys.**
+also lists blockers: coverage gaps, unowned instances, instances whose
+executor is unknown, and an unresolved clearance of the target release (fail-closed
+rule 5). **The plan is a document. The planner never deploys.**
 Each wave is executed by the component that owns promotion for that
 environment, through its own authority (P1).
 
@@ -303,13 +306,61 @@ credentials or response bodies.
   an identical re-post wipes the SBOM. A different SBOM for the same digest is
   `refused` unless replacement is requested explicitly. A replacement is then
   read back and verified, as `inventory_publish.py --replace-sbom` does today.
-  On TPA, the key maps to `GET /api/v2/sbom/sha256:<hex>`. A byte-identical
+  On TPA, content lookup uses `GET /api/v2/sbom/sha256:<hex>`. A byte-identical
   re-upload returns the same server id, but ignores the labels sent with it,
-  so labels are always set with `PATCH`. TPA has no replace operation. The
-  adapter composes one: upload the new SBOM, move the labels to it, delete
-  the old SBOM, then read back.
+  so labels are always set with `PATCH`. A content hit alone is not
+  `already-present`: see the next section.
 - `record_promotion` is keyed by event id. A repeat returns
   `already-recorded`.
+
+### Publication is a resumable, journaled operation
+
+Content presence is not a committed binding. A crash between an upload and
+its label `PATCH` leaves a content-hash hit without the identity labels. A
+retry that stopped at "content exists" would skip the label repair and the
+verification. So `publish_release` is a journaled sequence in AI-SDLC's
+database. Each step is recorded before and after its remote effect, and a
+retry resumes from the last completed step:
+
+1. **upload**: send the content, or find it by content hash;
+2. **bind**: set the release-identity labels (digest, component, version)
+   with `PATCH`;
+3. **verify**: read the SBOM back by content hash. Check its subject digest
+   and that every identity label holds the expected value;
+4. **commit**: record the verified binding (adapter reference, content
+   SHA-256, digest) as the release's current binding.
+
+`already-present` is returned only when step 4 is already recorded and a
+fresh read still verifies. A content hit without a committed binding resumes
+at step 2 and returns `resumed`. A binding that no longer verifies, for
+example because labels were removed out of band, is re-bound and
+re-verified, never trusted.
+
+**Replacement** of a release's SBOM (for example after a coordinate
+correction) on a product without a replace operation:
+
+1. publish the new SBOM through steps 1–4 above, as a *candidate* binding;
+2. commit the candidate as the current binding, in one AI-SDLC transaction
+   that keeps the old binding as `superseded`;
+3. remove the identity labels from the old SBOM;
+4. delete the old SBOM only when no other committed or superseded binding in
+   AI-SDLC references the same adapter document, and after a retention
+   window during which the replacement can be rolled back.
+
+The old SBOM is never touched before the new binding is verified and
+committed. Rollback within the retention window restores the old binding,
+re-binding its labels if needed. A shared document, such as a Konflux SBOM
+that another release also references, is never deleted by one release's
+replacement.
+
+**Interruption tests.** For each operation, the contract tests interrupt
+after every remote mutation: after upload, after bind, after verify, after
+commit, after unbinding the old SBOM, after delete. They then retry, and
+assert that the operation converges to exactly one verified, committed
+binding, and that no release is left without a verified SBOM at any point.
+The Ortelius adapter keeps its own guarded sequence
+(`inventory_publish.py`, including `--replace-sbom` from #1546) and gets the
+same interruption tests.
 - Queries have no effects. Two queries over the same snapshot give the same
   answer, sorted deterministically.
 
@@ -327,22 +378,54 @@ credentials or response bodies.
    So does an advisory that names a package the core's normalizer cannot
    read. The trigger exits 1 for a partial result, and no `no-exposure`
    decision is written for that advisory.
-3. The matches a partial result carries are still reported and handed off
-   to the intake, in the same decision log entry that records the gaps. An
-   incomplete answer can add work, never hide it.
-4. `affected_instances` reports "no instances in environment E" only when
-   the instance sources cover every cluster and namespace mapped to E and
-   are within their freshness bound. Otherwise E is reported with its gaps.
-5. `plan_redeploy` refuses when the fixed release has no accepted SBOM, has
-   no resolved component, or is itself exposed to the same advisory.
+3. The matches a partial result carries are still reported, in the same
+   decision log entry that records the gaps. An incomplete answer can add
+   work, never hide it. A match is handed off to the intake only for a
+   package ecosystem the intake can remediate (Maven today). Any other match
+   is recorded as `exposed-unsupported` in the decision log and the impact
+   report, for a human owner. It is never dropped and never counted as
+   clear.
+4. `affected_instances` reports "no instances in environment E" only with
+   **complete, fresh, observed coverage** of every namespace mapped to E (see
+   [Observed coverage](#observed-coverage)). Pushed and declared sources can
+   add instances; they can never satisfy coverage. Otherwise E is reported
+   as `unobserved` or with its gaps, and no negative answer is given for it.
+5. `plan_redeploy` plans a wave only after an **affirmative, complete
+   clearance** of the target release for that advisory: an accepted and
+   verified SBOM binding, a resolved component, and an `affected_components`
+   answer for that digest with `complete: true` and no remaining match
+   after VEX and qualifier processing. Zero matches with `complete: false`
+   do not clear: an unsupported package, a timed-out check or a missing
+   capability leave the clearance `unresolved`. An `unresolved` clearance
+   blocks every wave of that plan, with the reason. A target that is itself
+   exposed is refused.
 6. Product labels come in two kinds:
    - **Release-identity labels** that AI-SDLC writes at publication (image
      digest, component, version) may be read to locate an SBOM. The SBOM
      found is then verified against its content SHA-256 and its subject
      digest.
-   - **Labels that mirror deployment facts** (environment, cluster) are
-     written fail-open and never read for a decision. Exposure per
-     environment always comes from the instance sources.
+   - **Mirrors** are labels or records AI-SDLC writes into a product only
+     for people using that product's console. An example is a TPA
+     `env=production` label. Mirrors are written fail-open and never read
+     by AI-SDLC.
+
+   **Pushed evidence** is different from a mirror. Ortelius sync records
+   and AI-SDLC promotion records are read through an instance source of kind
+   `pushed`. They can add instances and history, never clear (rule 4).
+7. **Legacy compatibility mode is outside these guarantees.** Today's
+   trigger writes `no-exposure` when no release synced to an in-scope
+   environment in Ortelius carries the advisory
+   (`tools/remediation_trigger.py`, `evaluate()`). That is a statement about
+   a pushed inventory, not about what runs. Migration steps 1 and 2 keep it
+   unchanged, byte for byte, as **legacy mode**, and the documentation says
+   so. The v1 guarantees of this record (rules 2–5, observed coverage)
+   apply only in **v1 mode**, which requires an observed instance source.
+   The default switch (step 7) is gated on an end-to-end test of this case:
+   an empty pushed inventory, a vulnerable workload deployed by hand, and
+   then:
+   - with no observer, v1 mode reports `unobserved` and writes no
+     `no-exposure`;
+   - with the Kubernetes observer, it reports the workload as exposed.
 
 ### Adapter capabilities
 
@@ -350,27 +433,39 @@ Each correlation adapter declares capabilities, and its contract tests
 prove them. The core compensates for a missing capability or reports
 `incomplete`. It never assumes a capability.
 
-The TPA column was observed on Trustify 0.4.21 (see
-[what the TPA spike found](#what-the-tpa-spike-found)).
+The TPA column records what the spike observed on **upstream Trustify
+0.4.21**; it is not a claim about the TPA 2.2 product build (see
+[what the TPA spike found](#what-the-tpa-spike-found)). The "known issue"
+marks refer to Red Hat's TPA 2.2 release notes.
 
-| Capability | TPA 2.2 (Trustify 0.4.21) | Ortelius v12.0.556 | Core compensation when false |
+| Capability | Upstream Trustify 0.4.21 (observed) | Ortelius v12.0.556 | Core compensation when false |
 | --- | --- | --- | --- |
 | `advisory-ingest` (custom CSAF) | yes | no (OSV only) | the reference matcher checks stored SBOMs against the advisory's exact versions |
 | `query-by-package` | yes (`sbom/by-package`, exact stored purl, qualifiers included) | no | a bounded enumeration (today's behaviour) |
 | `vex-not-affected-suppression` | **no** (known issue, confirmed) | no | the core applies VEX statements itself |
 | `vex-product-scope` | **no**: product-scoped statements are flattened to the component purl | no | the core scopes VEX statements by product itself |
 | `purl-qualifier-match` | **no** (known issue, confirmed for `analyze` and `purl`) | not recorded | the core re-checks each match against the SBOM's full purl |
-| `digest-identified-advisories` | exact digest statuses only; ranges over digests over-match (known issue) | not recorded | the core never relies on digest ranges and matches image advisories by exact digest |
+| `digest-identified-advisories` | exact digest statuses only; ranges over digests over-match. Red Hat documents failures to match for digest-identified images (known issue). | not recorded | the core never relies on digest ranges and matches image advisories by exact digest |
 | `fixed-status-in-analyze` | **no**: `analyze` omits `fixed` and `not_affected` purls | not recorded | per-purl statuses are read with `GET /api/v2/purl/{purl}` |
 | `sbom-replace` | **no** | yes (guarded, #1546) | upload the new SBOM, move its labels, delete the old one |
-| `cvss-v4` | **no** (known issue) | not recorded | severity always comes from the core's own parse of the advisory |
+| `cvss-v4` | not exercised; Red Hat documents it as unsupported (known issue) | not recorded | severity always comes from the core's own parse of the advisory |
 
 ## Port 2: Advisory source
 
 | Operation | Input | Output |
 | --- | --- | --- |
-| `list` | cursor (the last `updated` seen), bounds | entries: id, document URL, hash link, `updated` |
+| `list` | cursor, bounds | entries: id, document URL, hash link, `updated`; `complete` (false when a bound truncated the listing) |
 | `fetch` | an entry | an immutable **snapshot**: raw bytes, SHA-256, format (`csaf-2.0`, `osv-1.6`), and the normalized advisory (below) |
+
+**Cursor.** Entries are ordered by (`updated`, id), a stable order. The
+cursor is the (`updated`, id) pair of the last entry that was **durably
+handled**, meaning its decision is recorded. Each listing resumes with an
+overlap: it starts at the cursor's `updated`, inclusive. Entries are
+de-duplicated by (id, document SHA-256), so a revised document under the
+same id is handled again. Two entries with equal `updated` times across a
+page or bound edge are therefore neither skipped nor looped on. A listing
+truncated by a bound is `complete: false`. The run is partial, and the cursor
+advances only through the entries actually handled.
 
 **The advisory normalizer** is new core code. Today's
 `vuln_parsers.parse_csaf_vex` is not enough for this port, for two reasons.
@@ -380,15 +475,19 @@ normalizer must:
 
 - read every purl type (Maven, npm, PyPI, RPM, OCI and others), keeping
   qualifiers;
-- keep every product status (`known_affected`, `fixed`, `first_fixed`,
-  `known_not_affected` with its justification, `under_investigation`) with
-  its product scope, meaning the `default_component_of` relationships;
+- keep every product status: `known_affected`, `first_affected`,
+  `last_affected`, `fixed`, `first_fixed`, `recommended`,
+  `known_not_affected` with its justification, and `under_investigation`.
+  These are the statuses `vuln_parsers.CSAF_STATUSES` already recognizes.
+  Each keeps its product scope, meaning the `default_component_of`
+  relationships;
 - keep fixed versions, the CVSS v3.1 and v4 vectors, and the rating.
 
 A package the normalizer cannot read is listed in the advisory's
 `unsupported` set. Any exposure answer for that advisory is then partial
 (`complete: false`), never silently narrower. The intake keeps using its own
-parser for the issues it files.
+parser for the issues it files. A matched package outside the ecosystems the
+intake supports is recorded as `exposed-unsupported` (fail-closed rule 3).
 
 Rules carried over from today's trigger:
 
@@ -439,9 +538,26 @@ executor:
 - An `observed` source decides what runs now.
 - A `declared` source (GitOps) contributes the desired digest and the
   executor.
-- A `pushed` source (AI-SDLC promotion records, Ortelius sync records)
-  contributes history and owners. Where no observer covers its namespace, it
-  also contributes presence, marked `pushed-only`.
+- A `pushed` source (AI-SDLC promotion records, Ortelius sync records) is
+  **evidence**: it contributes history, owners and possible instances. Where
+  no observer covers its namespace, it contributes presence, marked
+  `pushed-only`. It never satisfies coverage and never clears.
+
+#### Observed coverage
+
+A namespace mapped to an environment is **covered** only when all of these
+hold:
+
+- an `observed` source lists the namespace in `coverage`;
+- that source's latest `images` **and** `instances` reads for the namespace
+  both succeeded with `complete: true`, within its freshness bound;
+- every container the source saw there has a resolved image digest (see
+  [Digests](#digests)).
+
+An environment is covered when every mapped namespace is covered. Pushed
+and declared sources never count toward coverage. An environment covered
+only by them, or by nothing, is `unobserved`. An empty answer from a pushed
+source therefore means nothing about what runs.
 
 **Environments.** A reviewed environment map assigns cluster and namespace
 pairs to environments and orders the environments into promotion waves. A
@@ -449,9 +565,37 @@ source's hint (an `ai-sdlc.io/environment` label, an Argo CD destination)
 may fill a gap only when the map allows it. An instance in no mapped
 environment is reported as `unmapped`, never ignored silently.
 
-**Digests.** Pods report the platform manifest digest (`imageID`). An SBOM
-subject or provenance may name the index digest. The resolver records both
-for every published release, so either one resolves to the release.
+#### Digests
+
+Kubernetes does not guarantee the format of a container's `imageID`: it is
+whatever the container runtime reports
+([ContainerStatus](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#ContainerStatus)).
+Depending on the runtime and how the image was pulled, it may be:
+
+- a repository digest (`repo@sha256:…`);
+- an image configuration ID;
+- something else.
+
+The observer therefore resolves each container's manifest digest with
+**runtime-specific rules, each verified by its contract tests** (containerd
+and CRI-O first):
+
+1. take a repository digest from `imageID` when the runtime's recorded format
+   carries one;
+2. otherwise take it from the pod's `image` field when that is pinned by
+   digest;
+3. otherwise the container is `unresolved`.
+
+A tag is never resolved against the registry at observation time, because
+the tag may have moved since the pull. An `unresolved` or ambiguous
+container makes its namespace a coverage gap. That holds even when no
+digest could be enumerated for it, so an unknown image can never produce a
+clean answer.
+
+An SBOM subject or provenance may name the index digest, while a resolved
+container digest may be the platform manifest digest. The resolver records
+both for every published release, from the registry's index manifest, so
+either one resolves to the release.
 
 Adapters, in priority order:
 
@@ -504,8 +648,8 @@ An adapter does not:
 
 1. **Pin.** Each adapter declares one supported product version range and
    the source revision its behaviour was read from. Example: Ortelius
-   v12.0.556, source `5df74bad`. TPA starts at Trustify 0.4.21, the
-   maintenance line aligned with TPA 2.2. The adapter gates on
+   v12.0.556, source `5df74bad`. The TPA adapter's first pin is upstream
+   Trustify 0.4.21, the maintenance line believed to align with TPA 2.2. The adapter gates on
    `GET /.well-known/trustify` `version` against an allowlist, fails closed
    on an unknown minor version, and validates the responses it uses against
    that version's `/openapi.json`. Whether 0.4.21 is the exact build inside
@@ -546,13 +690,16 @@ This record replaces the framing "AI-SDLC owns the deployment inventory".
   AI-SDLC did, not for what runs.
 - **Correlation truth comes from the correlation engine** (TPA), checked by
   the core's reference matcher.
-- **Mirrors are optional and fail-open.** Examples: TPA SBOM labels naming an
+- **Mirrors are optional and fail-open.** Example: TPA SBOM labels naming an
   environment (`labels.env=production`, queryable as
-  `q=labels:env=production`, useful to people working in the TPA console),
-  and Ortelius sync records. The decision path never reads them. The
-  release-identity labels AI-SDLC writes (digest, component, version) are
-  different: they locate an SBOM, and the SBOM is then verified (fail-closed
-  rule 6).
+  `q=labels:env=production`, useful to people working in the TPA console).
+  AI-SDLC never reads them.
+- **Pushed evidence is not a mirror.** Ortelius sync records and AI-SDLC
+  promotion records are read as `pushed` instance sources. They can add
+  instances, never satisfy coverage (fail-closed rules 4 and 6).
+- **Release-identity labels** (digest, component, version) locate an SBOM.
+  The SBOM found is then verified, and only a committed binding counts
+  ([Publication](#publication-is-a-resumable-journaled-operation)).
 
 ## How Konflux and Mobster fit
 
@@ -562,11 +709,14 @@ This record replaces the framing "AI-SDLC owns the deployment inventory".
   pipeline. AI-SDLC does not upload it again. When it promotes such an
   image, the component resolver verifies the provenance attestation (#455:
   digest, source, builder, Conforma policy). `publish_release` then finds
-  the SBOM `already-present`. The adapter locates it by its content
-  SHA-256 (`GET /api/v2/sbom/sha256:<hex>`) or by the `digest` label, never
-  through a digest version range. Mobster's labelling on upload is to be
-  checked in #1562. A Konflux SBOM without the label gets it through
-  `PATCH`.
+  the content by its SHA-256 (`GET /api/v2/sbom/sha256:<hex>`) or by the
+  `digest` label, never through a digest version range. It resumes at
+  **bind**: it adds any missing identity labels with `PATCH`, verifies them
+  and commits the binding
+  ([Publication](#publication-is-a-resumable-journaled-operation)).
+  Mobster's labelling on upload is to be checked in #1562. A document that
+  Konflux uploaded is shared and is never deleted by an AI-SDLC
+  replacement.
 - **AI-SDLC-built images.** The `oci-image-append` task already attaches a
   CycloneDX 1.5 SBOM as an OCI referrer of the pushed digest (#1534, #1543).
   The upload to TPA goes through `publish_release` with the TPA adapter. It
@@ -587,13 +737,13 @@ flipping it. The child issues are listed under [Tracking](#tracking).
 
 | Step | Change | Behaviour change | Exit check |
 | --- | --- | --- | --- |
-| 1 | Define the three ports. Move `ortelius_client` behind an Ortelius correlation adapter and an Ortelius instance source. The trigger and the publisher call the ports. | None. Decision logs are byte-identical on the existing fixtures. | Every existing test passes unchanged; the port conformance suite passes against the Ortelius fake |
-| 2 | Instance source port: Kubernetes observer, AI-SDLC promotion records, the environment map, coverage | Opt-in (`--instance-sources`); with Ortelius only, step 1's output | Shadow mode logs observed-versus-Ortelius differences without changing decisions |
+| 1 | Define the three ports. Move `ortelius_client` behind an Ortelius correlation adapter and an Ortelius instance source (`pushed`). The trigger and the publisher call the ports. | None: this is **legacy mode** (fail-closed rule 7). Decision logs are byte-identical on the existing fixtures. | Every existing test passes unchanged; the port conformance suite passes against the Ortelius fake |
+| 2 | Instance source port: Kubernetes observer with runtime-specific digest resolution, AI-SDLC promotion records, the environment map, observed coverage | Opt-in **v1 mode** (`--instance-sources`). With Ortelius only, still legacy mode and step 1's output. | Shadow mode logs observed-versus-Ortelius differences without changing decisions |
 | 3 | Component resolver: AI-SDLC release records, then SLSA attestations | Level 1 answers name the repository and commit with their resolution grade | A tampered or mismatched attestation yields `label-unverified`, never `provenance-verified` |
 | 4 | Advisory normalizer (every purl type, every VEX status with product scope). TPA correlation adapter, pinned, with the core compensations. | Opt-in (`--correlation tpa`) | Conformance suite and the 13 recorded behaviours (including the known-issue canaries) pass against the pinned Trustify |
-| 5 | SBOM publication from the AI-SDLC Tekton CI through the port; Konflux interop documented | Opt-in | A delivered image's SBOM is `created` once and `already-present` on retry |
-| 6 | Redeploy planner, the impact report in the flow console and decision log, Argo CD declared source | Report only; nothing executes | Plans are deterministic and list every gap |
-| 7 | Defaults: TPA correlation and the Kubernetes observer. Ortelius optional. | Default switch, documented in the upgrade notes | The demo v3 run recorded |
+| 5 | SBOM publication from the AI-SDLC Tekton CI through the port, as the journaled operation; Konflux interop documented | Opt-in | Interrupted after each remote mutation, a retry converges to one verified, committed binding; `already-present` only for a committed binding |
+| 6 | Redeploy planner with affirmative clearance, the impact report in the flow console and decision log, Argo CD declared source | Report only; nothing executes | Plans are deterministic; an unresolved clearance blocks every wave; every gap is listed |
+| 7 | Defaults: v1 mode with TPA correlation and the Kubernetes observer. Ortelius optional, as pushed evidence. | Default switch, documented in the upgrade notes | The legacy-mode cutover test (fail-closed rule 7) passes, and the demo v3 run is recorded |
 
 ## What the TPA spike found
 
@@ -653,14 +803,16 @@ contract job's canaries in #1559.
 TPA 2.2 known issues, from the
 [TPA release notes, known issues](https://docs.redhat.com/en/documentation/red_hat_trusted_profile_analyzer/2/html/release_notes/known-issues):
 
-| Known issue | Effect on this design | Mitigation |
-| --- | --- | --- |
-| Known issue | Observed on Trustify 0.4.21 | Effect on this design | Mitigation |
+The first column is Red Hat's statement for the TPA 2.2 product. The second
+is what the spike observed on upstream Trustify 0.4.21, which is not
+verified to be the product build.
+
+| Known issue (Red Hat, TPA 2.2) | Observed on upstream Trustify 0.4.21 | Effect on this design | Mitigation |
 | --- | --- | --- | --- |
 | CSAF VEX ingestion does not suppress vulnerabilities for `known_not_affected` product statuses (upstream discussion: [trustify#2636](https://github.com/guacsec/trustify/issues/2636)) | Confirmed at component and product level. `GET /api/v2/purl/{purl}` shows `not_affected` next to `affected`; the SBOM advisory view and `analyze` still report `affected`. Product-scoped statements are also flattened to the component purl, so they over-match across products. | False positives, including across products | **VEX policy lives in AI-SDLC.** The core applies VEX from the advisory snapshot, through the new normalizer, which keeps `known_not_affected` and the product scope. It suppresses a match only when the snapshot's statement names the exact product and version. Every suppression is logged with the statement. Any doubt keeps the exposure. |
 | Package correlation ignores purl qualifiers | Confirmed for `analyze` and `purl`. `sbom/by-package` needs the exact stored purl, qualifiers included. The production SBOM had no qualified purls. | False positives across classifier, architecture, distribution or registry variants | The core re-checks each match against the full purl in the stored SBOM, and drops only matches the qualifiers rule out (logged). Reverse queries send purls exactly as stored. SBOM normalization adds the product CPE to `metadata.component`, the documented workaround. |
-| Advisory matching fails for container images identified by `sha256` digest | Exact `pkg:oci` digest statuses match only that digest. A range over digests (`vers:generic/<sha256:…`) matched every digest, because digests are compared as ordered versions. | False positives from any range or "fixed in" semantics over digests | Exposure is computed on the packages inside the SBOM. Image identity is joined in the core by exact digest. The digest is carried as a `digest` label. Only exact statuses are used for `pkg:oci`, never ranges. |
-| No CVSS v4 (also: with several advisories, the first CVSS score is used rather than the highest) | Not exercised | Missing or understated severity | Severity always comes from the core's own parse of the advisory snapshot, never from TPA. The normalizer reads v4 vectors. |
+| Advisory matching fails for container images identified by `sha256` digest: digests are taken as ordered versions | Exact `pkg:oci` digest statuses match only that digest. A range over digests (`vers:generic/<sha256:…`) matched every digest. | Both directions: false negatives (documented) and false positives from any range or "fixed in" semantics over digests (observed) | Exposure is computed on the packages inside the SBOM. Image identity is joined in the core by exact digest. The digest is carried as a `digest` label. Only exact statuses are used for `pkg:oci`, never ranges. |
+| No CVSS v4 (also: with several advisories, the first CVSS score is used rather than the highest) | Not exercised by the spike | Missing or understated severity | Severity always comes from the core's own parse of the advisory snapshot, never from TPA. The normalizer reads v4 vectors. |
 
 Other risks:
 
@@ -671,8 +823,14 @@ Other risks:
 - **Stale or partial instance data.** Freshness bounds, per-environment
   coverage, `recorded-not-observed` and `pushed-only` markers, and no
   negative answer without full coverage.
-- **Index versus platform digests.** The resolver records both. An
-  uninventoried running digest is reported, never ignored.
+- **Index versus platform digests, and runtime image IDs.** The resolver
+  records both digests. Image IDs are resolved with per-runtime rules, and an
+  unresolved container is a coverage gap. An uninventoried running digest is
+  reported, never ignored.
+- **Legacy mode answers look like v1 answers.** Until the default switch,
+  the legacy `no-exposure` decision describes Ortelius's pushed inventory
+  only. The operations documentation says so, and step 7 is gated on the
+  cutover test.
 - **Un-normalized SBOMs do not match.** syft's guessed Maven groupId
   (`pkg:maven/io.opentelemetry.api/...`) got zero matches. Normalization
   (`tools/sbom_quarkus_coordinates.py` today) stays mandatory before upload.
