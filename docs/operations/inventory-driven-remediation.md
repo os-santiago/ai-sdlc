@@ -187,8 +187,22 @@ reach it through `kubectl -n ortelius port-forward svc/ortelius 3000:8080`.
 The client accepts plain `http://` only for loopback and in-cluster Service
 names.
 
+syft guesses the groupId of a jar without `pom.properties` (every
+OpenTelemetry and gRPC jar), and Ortelius matches on purl, so correct the
+coordinates from the Quarkus fast-jar file names with the same program the
+Tekton `normalize` step runs
+([Maven coordinates](tekton-ci.md#maven-coordinates)). It refuses a document
+that is not complete JSON and writes nothing then. The commands are chained
+with `&&` after removing any earlier output, so a failed scan or a refusal
+stops the run: the publisher never sends an SBOM left over from another image
+with this image's digest (the publisher does not compare the SBOM's subject
+with `--image-digest`; see #1546):
+
 ```bash
-syft registry.example/ns/otel-example-quarkus@sha256:<digest> -o cyclonedx-json@1.5=sbom.cdx.json
+rm -f sbom.raw.json sbom.cdx.json &&
+SYFT_JAVA_USE_NETWORK=false SYFT_CHECK_FOR_APP_UPDATE=false \
+  syft registry.example/ns/otel-example-quarkus@sha256:<digest> -o cyclonedx-json@1.5=sbom.raw.json &&
+python3 -I tools/sbom_quarkus_coordinates.py sbom.raw.json sbom.cdx.json &&
 python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
   --ortelius-user publisher --ortelius-password-file ~/.config/ai-sdlc/ortelius.password \
   --sbom sbom.cdx.json --name os-santiago/otel-example-quarkus --version 1.0.3 \
@@ -218,6 +232,16 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
   that is a bool, float or string, and a non-object or non-JSON body.
 - **Exit codes.** It exits 1 when Ortelius reports an error. That includes a
   sync answered with 207 and a per-release error.
+- **Releases published before the correction.** The existence check is by
+  image digest. A release whose SBOM was published with syft's guessed
+  coordinates keeps that SBOM: publishing the corrected file for the same
+  digest skips the ingest (the output says so) and changes nothing that
+  Ortelius matches. Re-posting would wipe the release's CVE links, so the
+  publisher never does it. The corrected coordinates reach Ortelius with the
+  next delivered version, which has a new digest. Until then, treat a
+  no-exposure answer for that release as unverified for jars without
+  `pom.properties`. The publisher has no way to replace a release's SBOM in
+  place.
 
 After a successful delivery, publish the new version and sync it to the same
 endpoint. Ortelius marks the old version's lifecycle record

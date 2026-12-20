@@ -281,10 +281,11 @@ class PushTaskTests(unittest.TestCase):
         self.assertNotIn('--insecure', attach['script'])
         self.assertIn('host=' + INTERNAL + '\n', attach['script'])
         self.assertNotIn('REGISTRY_ADDRESS', attach['script'])
-        sbom = next(s for s in spec['steps'] if s['name'] == 'sbom')
-        self.assertIn('host=' + INTERNAL + '\n', sbom['script'])
-        self.assertNotIn('volumeMounts', sbom)
-        self.assertNotIn('DOCKER_CONFIG', json.dumps(sbom))
+        for name in ('sbom', 'normalize'):
+            current = next(s for s in spec['steps'] if s['name'] == name)
+            self.assertIn('host=' + INTERNAL + '\n', current['script'], name)
+            self.assertNotIn('volumeMounts', current, name)
+            self.assertNotIn('DOCKER_CONFIG', json.dumps(current), name)
         layer = next(s for s in spec['steps'] if s['name'] == 'layer')['script']
         self.assertIn("registry='image-registry\\.openshift-image-registry\\.svc:5000/ai-sdlc-production'", layer)
         self.assertIn('[ "$REGISTRY_ADDRESS" = \'image-registry.openshift-image-registry.svc:5000\' ]', layer)
@@ -325,7 +326,8 @@ class PushTaskTests(unittest.TestCase):
         self.assertNotIn('--insecure', attach['script'])
         self.assertIn('host=' + EXTERNAL + '\n', attach['script'])
         self.assertNotIn('REGISTRY_ADDRESS', attach['script'])
-        self.assertIn('host=' + EXTERNAL + '\n', next(s for s in spec['steps'] if s['name'] == 'sbom')['script'])
+        for name in ('sbom', 'normalize'):
+            self.assertIn('host=' + EXTERNAL + '\n', next(s for s in spec['steps'] if s['name'] == name)['script'], name)
 
     def run_attach(self, selection, errors):
         """Run the rewritten attach step with a stub oras whose first calls
@@ -459,6 +461,8 @@ class PushTaskTests(unittest.TestCase):
 
         mutations = {
             'sbom mounts the credential': lambda task: mounts_auth(by_name(task, 'sbom')),
+            'normalize mounts the credential': lambda task: mounts_auth(by_name(task, 'normalize')),
+            'normalize removed': lambda task: task['spec']['steps'].remove(by_name(task, 'normalize')),
             'layer mounts the credential': lambda task: mounts_auth(by_name(task, 'layer')),
             'the template mounts the credential': lambda task: task['spec']['stepTemplate']['volumeMounts'].append(
                 {'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}),
@@ -484,6 +488,8 @@ class PushTaskTests(unittest.TestCase):
                 'script', by_name(task, 'attach')['script'].replace('image="$REGISTRY_ADDRESS/$MODULE@$digest"', 'image="x"')),
             'sbom names another registry': lambda task: by_name(task, 'sbom').__setitem__(
                 'script', by_name(task, 'sbom')['script'].replace('host=registry.', 'host=other.')),
+            'normalize checks another registry': lambda task: by_name(task, 'normalize').__setitem__(
+                'script', by_name(task, 'normalize')['script'].replace('host=registry.', 'host=other.')),
             'one more crane call': lambda task: by_name(task, 'push').__setitem__(
                 'script', by_name(task, 'push')['script'] + 'crane --insecure ls "$REGISTRY_ADDRESS/$MODULE"\n'),
             'pull of another image': lambda task: by_name(task, 'push').__setitem__(
