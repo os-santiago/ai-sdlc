@@ -1854,7 +1854,7 @@ class OutputTests(unittest.TestCase):
         valid = 'test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./...'
         for job in (r'"b\u0075ild": ' + flow, r'"b\u0075ild":' + '\n    ' + flow,
                     'build: &ci ' + flow, 'build: !!map ' + flow, '? build\n  : ' + flow,
-                    'build: *x', 'build:\n    &ci ' + flow, '"build":\n    name: Unit',
+                    'build: *x', 'build:\n    &ci ' + flow,
                     'build:', 'build: false', 'build:\n    - name: Unit', '1build:\n    name: Unit'):
             for body in (job, valid + '\n  ' + job):
                 workflow = 'on: [pull_request]\nx: &x ' + flow + '\njobs:\n  ' + body
@@ -1862,6 +1862,81 @@ class OutputTests(unittest.TestCase):
                     self.check_writers(next(iter(FIXTURES)), workflow, 'unsupported job syntax')
         self.check_writers(next(iter(FIXTURES)), 'on: [pull_request]\njobs: {build: ' + flow + '}',
                            'unsupported job syntax')
+
+    def test_equivalent_jobs_keys_stop_all_writers(self):
+        # #1483: a quoted or escaped parent key is still the jobs mapping.
+        flow = ' {name: Unit, runs-on: ubuntu-latest, steps: [{run: echo ok}]}'
+        for parent in ('"jobs"', "'jobs'", r'"j\u006fbs"', r'"j\x6fbs"', '"jobs" ', '&j jobs', '!!str jobs',
+                       '? jobs\n'):
+            workflow = f'on: [pull_request]\n{parent}:\n  build:{flow}\n'
+            with self.subTest(parent=parent):
+                self.check_writers(next(iter(FIXTURES)), workflow, 'unsupported job syntax')
+
+    def test_block_job_spellings_are_scanned(self):
+        # #1483: valid block-style job IDs, quoted or spaced, keep working.
+        body = '\n    name: Unit\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n'
+        for parent in ('jobs', 'jobs ', '"jobs"', "'jobs'", r'"j\u006fbs"'):
+            for job in ('build', 'build ', 'build\t', '"build"', "'build'", r'"b\u0075ild"', '"build" '):
+                workflow = f'on: [pull_request]\n{parent}:\n  {job}:{body}'
+                with self.subTest(parent=parent, job=job):
+                    self.check_writers(next(iter(FIXTURES)), workflow, None, ['Unit'])
+
+    @unittest.skipUnless(yaml, 'PyYAML needed for the differential oracle')
+    def test_job_scan_matches_yaml_or_refuses(self):
+        # Every job PyYAML sees is either scanned or the workflow is refused
+        # (fail closed); valid block-style jobs are never refused.
+        on = 'on: [pull_request]\n'
+        parents = ('jobs', 'jobs ', 'jobs\t', '"jobs"', "'jobs'", r'"j\u006fbs"', r'"j\x6fbs"', "'jo''bs'",
+                   '"jobs" ', '&j jobs', '!!str jobs', '? jobs\n')
+        ids = ('build', 'build ', 'build\t', '"build"', "'build'", r'"b\u0075ild"', "'build' ", '&b build',
+               '!!str build', '"bu ild"')
+        fields = 'name: Unit, runs-on: ubuntu-latest, steps: [{run: echo ok}]'
+        bodies = {'block': '\n    name: Unit\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok',
+                  'flow': ' {' + fields + '}', 'flow-spaced': '   { ' + fields + ' }',
+                  'flow-next-line': '\n    {' + fields + '}', 'flow-multiline': ' {name: Unit,\n    runs-on: x}',
+                  'flow-anchor': ' &a {' + fields + '}', 'flow-tag': ' !!map {' + fields + '}'}
+        leaders = ('', 'test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./...\n  ')
+        cases = [(f'{on}{parent}:\n  {leader}{job_id}:{body}\n',
+                  style == 'block' and parent[0] not in '&!?' and job_id[0] not in '&!' and job_id != '"bu ild"')
+                 for parent in parents for job_id in ids for style, body in bodies.items() for leader in leaders]
+        block = 'build:' + bodies['block'] + '\n'
+        cases += [('---\n' + on + 'jobs:\n  ' + block + '...\n', True),
+                  ('"on": [pull_request]\njobs: # all\n  ' + block, True),
+                  ('on: [push,\n  pull_request]\njobs:\n  ' + block, True),
+                  (on + 'jobs:\n  ' + leaders[1] + 'test:\n    runs-on: x\n  ' + block, False),
+                  (on + 'jobs:\n  ' + leaders[1][:-2] + 'jobs:\n  ' + block, False),
+                  (on + '--- \njobs:\n  ' + block, False),
+                  (on + '? jobs\n: {build: {name: Unit}}\n', False)]
+        stats = {'scanned': 0, 'refused': 0, 'invalid': 0, 'no jobs': 0}
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize({'pyproject.toml': '[project]\n', '.github/workflows/test.yml': ''},
+                               Path(directory, 'repo'))
+            workflow_file = root / '.github' / 'workflows' / 'test.yml'
+            for workflow, must_scan in cases:
+                try:
+                    document = yaml.safe_load(workflow)
+                except yaml.YAMLError:
+                    stats['invalid'] += 1
+                    continue
+                expected = sorted(document.get('jobs') or ())
+                stats['no jobs'] += not expected
+                workflow_file.write_text(workflow)
+                with self.subTest(workflow=workflow):
+                    lenient = sorted(job['id'] for job in init._workflow_jobs(root))
+                    self.assertIn(lenient, ([], expected))
+                    try:
+                        scanned = init._workflow_jobs(root, require_job_syntax=True)
+                    except ValueError as error:
+                        self.assertIn('unsupported job syntax', str(error))
+                        self.assertFalse(must_scan, 'a valid block-style workflow was refused')
+                        stats['refused'] += 1
+                        continue
+                    stats['scanned'] += 1
+                    self.assertEqual(sorted(job['id'] for job in scanned), expected)
+                    for job in scanned:
+                        self.assertEqual(job['contexts'], ['test' if job['id'] == 'test' else 'Unit'])
+        self.assertGreater(stats['scanned'], 100)
+        self.assertGreater(stats['refused'], 100)
 
     def test_explicit_check_bypasses_unsupported_job_syntax(self):
         workflow = 'on: [pull_request]\njobs: {build: {name: Unit}}'

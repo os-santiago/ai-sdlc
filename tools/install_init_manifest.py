@@ -520,10 +520,44 @@ def _significant(lines):
             yield len(line) - len(line.lstrip(' ')), line
 
 
+# One-line implicit mapping keys as YAML reads them: plain, 'single' or
+# "double" quoted, with optional blanks before the colon (#1483).
+_PLAIN_KEY = re.compile(r'''([^\s'"#?&!*{}\[\],|>%@`-][^\s:#]*(?:[ \t]+[^\s:#]+)*)[ \t]*:(?:[ \t]+(.*)|$)''')
+_SINGLE_KEY = re.compile(r"""'((?:[^']|'')*)'[ \t]*:(?:[ \t]+(.*)|$)""")
+_DOUBLE_KEY = re.compile(r'''"((?:[^"\\]|\\.)*)"[ \t]*:(?:[ \t]+(.*)|$)''')
+_DOUBLE_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f',
+                   'r': '\r', 'e': '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', 'N': '\x85',
+                   '_': '\xa0', 'L': ' ', 'P': ' '}
+_DOUBLE_ESCAPE = re.compile(r'\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)')
+
+
+def _mapping_key(line):
+    """(key, value text) of a one-line `key: value` entry, the key decoded as
+    YAML would (quotes and escapes), or None for any other syntax."""
+    match = _PLAIN_KEY.fullmatch(line)
+    if match:
+        return match[1], match[2] or ''
+    match = _SINGLE_KEY.fullmatch(line)
+    if match:
+        return match[1].replace("''", "'"), match[2] or ''
+    match = _DOUBLE_KEY.fullmatch(line)
+    if not match:
+        return None
+    escape = match[1]
+    if any(len(code) > 1 and not 0 <= int(code[1:], 16) <= 0x10FFFF or len(code) == 1 and code not in _DOUBLE_ESCAPES
+           for code in _DOUBLE_ESCAPE.findall(escape)):
+        return None
+    key = _DOUBLE_ESCAPE.sub(lambda m: chr(int(m[1][1:], 16)) if len(m[1]) > 1 else _DOUBLE_ESCAPES[m[1]], escape)
+    return key, match[2] or ''
+
+
 def _job_blocks(text):
-    """Return all job blocks, or None if any job could escape the scan."""
+    """Return all job blocks, or None if any job could escape the scan: a
+    top-level line or job entry this scan cannot read as a plain mapping key
+    may hide or rename jobs, so the whole workflow is refused rather than
+    read partially."""
     blocks = []
-    in_jobs = False
+    in_jobs = seen_jobs = False
     job_indent = current = None
     for indent, line in _significant(text.splitlines()):
         if in_jobs and indent == 0 and line[0].isspace():
@@ -531,10 +565,20 @@ def _job_blocks(text):
         if indent == 0:
             if in_jobs and not current:
                 return None
-            in_jobs = bool(re.match(r'jobs\s*:', line))
-            if in_jobs and not re.fullmatch(r'jobs\s*:\s*(#.*)?', line):
-                return None
             job_indent = current = None
+            entry = _mapping_key(line)
+            if entry is None:
+                # A document marker, or a flow scalar or collection running on
+                # from the previous key, defines no key; anything else could.
+                if re.fullmatch(r'(---|\.\.\.)([ \t]+#.*)?', line) or ':' not in line and line[0] not in '?&!':
+                    in_jobs = False
+                    continue
+                return None
+            in_jobs = entry[0] == 'jobs'
+            if in_jobs:
+                if seen_jobs or entry[1] and not entry[1].startswith('#'):
+                    return None
+                seen_jobs = True
             continue
         if not in_jobs:
             continue
@@ -543,14 +587,15 @@ def _job_blocks(text):
         if indent < job_indent:
             return None
         if indent == job_indent:
-            header = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_-]*):\s*(#.*)?', line[indent:])
-            if not header or current == []:
+            entry = _mapping_key(line[indent:])
+            if (entry is None or current == [] or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', entry[0])
+                    or entry[1] and not entry[1].startswith('#') or entry[0] in (job for job, _ in blocks)):
                 return None
             current = []
-            blocks.append((header.group(1), current))
+            blocks.append((entry[0], current))
         else:
             # The first child must start a block mapping, even after comments.
-            if not current and not re.match(r"""(?:[\w-]+|'[\w-]+'|"[\w-]+")\s*:(?:\s|$)""", line[indent:]):
+            if not current and _mapping_key(line[indent:]) is None:
                 return None
             current.append(line)
     return None if in_jobs and not current else blocks
