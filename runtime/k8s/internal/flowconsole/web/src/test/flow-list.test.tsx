@@ -15,7 +15,7 @@ vi.mock('@patternfly/react-core', async () => {
     DescriptionListDescription: passthrough('dd'),
     DescriptionListGroup: passthrough('div'),
     DescriptionListTerm: passthrough('dt'),
-    Label: passthrough('span')
+    Label: ({ children, color }: any) => createElement('span', { 'data-color': color }, children)
   };
 });
 
@@ -80,5 +80,62 @@ describe('FlowList accessibility', () => {
     expect(english).not.toContain('aria-label="Details"');
     const spanish = renderToStaticMarkup(<FlowList flows={[flow()]} totalFlows={1} t={es} />);
     expect(spanish).toContain('aria-label="Expandir flujo example-org/app#42"');
+  });
+});
+
+function refused(): FactoryFlow {
+  return {
+    ...flow(),
+    outcome: 'failed',
+    category: 'review-refused',
+    station: 'review',
+    cause: 'request-changes',
+    path: ['intake', 'generation', 'verification', 'review'],
+    decided: { id: 'event-9', time: '2026-12-01T10:00:00Z', stage: 'review', step: 'verdict', kind: 'failed', diagnostic: 'request-changes' },
+    reviewFindings: {
+      criteria: [1, 3],
+      findings: [
+        { category: 'criterion-unmet', severity: 'blocking' },
+        { category: 'missing-test', severity: 'major' },
+        { category: 'other', severity: 'minor' }
+      ],
+      more: true
+    }
+  };
+}
+
+describe('FlowList review findings', () => {
+  it('lists the failed criteria and a category and severity chip per finding', () => {
+    const html = renderToStaticMarkup(<FlowList flows={[refused()]} totalFlows={1} t={en} />);
+    expect(html).toContain('<dt>Review findings</dt>');
+    expect(html).toContain('Failed acceptance criteria: 1, 3');
+    expect(html).toContain('<span data-color="red">Criterion not met · blocking</span>');
+    expect(html).toContain('<span data-color="orange">Missing test · major</span>');
+    expect(html).toContain('<span data-color="grey">Other · minor</span>');
+    expect(html).toContain('More findings were recorded than shown.');
+    const spanish = renderToStaticMarkup(<FlowList flows={[refused()]} totalFlows={1} t={es} />);
+    expect(spanish).toContain('<dt>Hallazgos de la revisión</dt>');
+    expect(spanish).toContain('Criterios de aceptación fallidos: 1, 3');
+    expect(spanish).toContain('Falta una prueba · mayor');
+  });
+
+  it('says when no criterion was named and shows nothing for a flow without findings', () => {
+    const none = refused();
+    none.reviewFindings = { criteria: [], findings: [{ category: 'regression', severity: 'blocking' }] };
+    const html = renderToStaticMarkup(<FlowList flows={[none]} totalFlows={1} t={en} />);
+    expect(html).toContain('No acceptance criterion named');
+    expect(html).toContain('Regression · blocking');
+    expect(html).not.toContain('More findings were recorded');
+    const plain = renderToStaticMarkup(<FlowList flows={[flow()]} totalFlows={1} t={en} />);
+    expect(plain).not.toContain('Review findings');
+  });
+
+  it('never renders a value outside the closed sets', () => {
+    const odd = refused();
+    odd.reviewFindings = { criteria: [2], findings: [{ category: '<b>free text</b>', severity: 'blocking' }, { category: 'defect', severity: 'urgent' }] };
+    const html = renderToStaticMarkup(<FlowList flows={[odd]} totalFlows={1} t={en} />);
+    expect(html).toContain('Failed acceptance criteria: 2');
+    expect(html).not.toContain('free text');
+    expect(html).not.toContain('urgent');
   });
 });

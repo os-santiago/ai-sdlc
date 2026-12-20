@@ -288,7 +288,9 @@ them is best effort inside the transaction (a savepoint): a refused insert,
 for example by a verifier whose grants predate the migration, records the
 rejection without findings, logs
 `review findings dropped review_id=... findings=N` and counts
-`ai_sdlc_review_findings_dropped_total`. The reviewer's text is never
+`ai_sdlc_review_findings_dropped_total`, both only after the rejection
+commits (a rejection rolled back by its final claim check reports nothing).
+The reviewer's text is never
 copied: only the closed values are stored.
 
 The flow console observer is granted exactly those five columns. The failed

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/store"
 )
 
@@ -647,6 +648,56 @@ func TestJournalDerivesReviewFindings(t *testing.T) {
 	for _, statement := range []string{`INSERT INTO review_findings(review_id,ordinal,criterion,category,severity) VALUES('x',1,0,'other','minor')`, `DELETE FROM review_findings`} {
 		if _, err := f.console.Pool.ExecContext(ctx, statement); err == nil {
 			t.Fatal("console wrote review findings", statement)
+		}
+	}
+}
+
+// The findings read is bounded by the listed reviews, never by the row
+// limit: at a limit that just holds the reviews, each still carries every
+// finding it recorded (up to reviewresult.MaxFindings), so the verdict's
+// findings attribute never silently drops part of one review's findings.
+func TestJournalReadsEveryFindingOfTheListedReviewsAtTheLimit(t *testing.T) {
+	f := newJournalFixture(t)
+	ctx := context.Background()
+	review := func(issue int, created float64, findings int) string {
+		item := f.workItem(t, issue, "running")
+		id, rows := split(t, f.execution(t, item, 1, "stopped", "candidate-captured", created-6, ""))
+		verification, review := "verification-"+digest("v", item), "review-"+digest("r", item)
+		rows = append(rows,
+			fmt.Sprintf(`INSERT INTO verification_requests(id,candidate_id,payload_digest,payload,receipt,expires_at,state,claim_token,claim_until,cleanup_state,proof,created_at)
+ VALUES('%s','%s','%s','\x01','\x01',%s,'passed','%s',%s,'complete','\x01',%s)`, verification, id, digest(31, item), f.at(30), store.NewID(), f.at(0), f.at(created-1)),
+			fmt.Sprintf(`INSERT INTO review_runs(id,verification_id,candidate_id,work_item_uuid,behavior_digest,profile_digest,configuration_digest,assignment_digest,expires_at,state,claim_token,claim_until,reason,cleanup_state,created_at)
+ VALUES('%s','%s','%s','%s','%s','%s','%s','%s',%s,'failed','%s',%s,'request-changes','complete',%s)`, review, verification, id, item, digest(33), digest(34), digest(35), digest(36), f.at(30), store.NewID(), f.at(0), f.at(created)),
+			fmt.Sprintf(`INSERT INTO review_feedback(review_id,decision,digest) VALUES('%s',convert_to('{"finalMessage":"private reviewer prose"}','UTF8'),'%s')`, review, digest(37, item)))
+		for n := 1; n <= findings; n++ {
+			rows = append(rows, fmt.Sprintf(`INSERT INTO review_findings(review_id,ordinal,criterion,category,severity) VALUES('%s',%d,%d,'%s','%s')`,
+				review, n, n, reviewresult.FindingCategories[n%len(reviewresult.FindingCategories)], reviewresult.FindingSeverities[n%len(reviewresult.FindingSeverities)]))
+		}
+		f.seed(t, rows...)
+		return review
+	}
+	older := review(561, -0.2, 3)
+	newer := review(562, -0.1, reviewresult.MaxFindings)
+	j, err := store.ReadFlowJournal(ctx, f.console, f.now.Add(-time.Minute), 2)
+	if err != nil {
+		t.Fatal("console read failed", err)
+	}
+	got := map[string][]reviewresult.Finding{}
+	for _, v := range j.Reviews {
+		got[v.ID] = v.Findings
+	}
+	for id, want := range map[string]int{newer: reviewresult.MaxFindings, older: 3} {
+		list, ok := got[id]
+		if !ok {
+			t.Fatalf("review %s not listed: %+v", id, j.Reviews)
+		}
+		if len(list) != want {
+			t.Fatalf("review %s carries %d findings, want %d: %+v", id, len(list), want, list)
+		}
+		for i, finding := range list {
+			if finding.Criterion != i+1 {
+				t.Fatalf("review %s findings out of order: %+v", id, list)
+			}
 		}
 	}
 }

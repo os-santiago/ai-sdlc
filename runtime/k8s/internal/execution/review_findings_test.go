@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
@@ -105,5 +106,63 @@ func TestRefusedReviewFindingsNeverBlockTheRejection(t *testing.T) {
 	}
 	if record, err := db.ReadReviewFeedback(ctx, r.ID); err != nil || record.Decision.FinalMessage != summary.FinalMessage {
 		t.Fatal("feedback not recorded", err)
+	}
+}
+
+// droppedFindings reads ai_sdlc_review_findings_dropped_total.
+func droppedFindings() float64 {
+	v, _ := metrics.Default.Sample("ai_sdlc_review_findings_dropped_total")
+	return v
+}
+
+// A refused findings insert counts as dropped only once the rejection
+// commits: a rejection that rolls back after the refusal (its claim lapsed
+// before commit) emits nothing, and a committed one emits exactly once.
+func TestDroppedReviewFindingsCountOnlyCommittedRejections(t *testing.T) {
+	findings := []reviewresult.Finding{{Criterion: 1, Category: "defect", Severity: "major"}}
+	summary := reviewresult.Result{Verdict: "request_changes", FinalMessage: "Add a boundary regression test.\nVERDICT: request_changes", Iterations: 2, ReadCalls: 1}
+	ctx := context.Background()
+
+	f, db, r, c, _ := reviewFeedbackFixture(t)
+	// The claim lapses when the run is stopped, so the final claim check
+	// after the refused findings insert rolls the rejection back.
+	for _, statement := range []string{
+		`REVOKE INSERT ON review_findings FROM aisdlc_verifier`,
+		`CREATE FUNCTION test_lapse_review_claim() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.claim_until := clock_timestamp() - interval '1 second'; RETURN NEW; END $$`,
+		`CREATE TRIGGER test_lapse_review_claim BEFORE UPDATE OF state ON review_runs FOR EACH ROW WHEN (NEW.state = 'failed') EXECUTE FUNCTION test_lapse_review_claim()`,
+	} {
+		if _, err := f.Admin.Pool.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dropTrigger := func() {
+		_, _ = f.Admin.Pool.Exec(`DROP TRIGGER IF EXISTS test_lapse_review_claim ON review_runs`)
+		_, _ = f.Admin.Pool.Exec(`DROP FUNCTION IF EXISTS test_lapse_review_claim()`)
+	}
+	t.Cleanup(dropTrigger)
+	before := droppedFindings()
+	err := db.RejectReviewWithFindings(ctx, c, summary, findings)
+	dropTrigger()
+	if err == nil {
+		t.Fatal("rejection committed after its claim lapsed")
+	}
+	var state string
+	if f.Admin.Pool.QueryRow(`SELECT state FROM review_runs WHERE id=$1`, r.ID).Scan(&state) != nil || state == "failed" {
+		t.Fatal("rolled back rejection recorded", state)
+	}
+	if got := droppedFindings(); got != before {
+		t.Fatalf("rolled back rejection counted dropped findings: %v -> %v", before, got)
+	}
+
+	f, db, _, c, _ = reviewFeedbackFixture(t)
+	if _, err := f.Admin.Pool.Exec(`REVOKE INSERT ON review_findings FROM aisdlc_verifier`); err != nil {
+		t.Fatal(err)
+	}
+	before = droppedFindings()
+	if err := db.RejectReviewWithFindings(ctx, c, summary, findings); err != nil {
+		t.Fatal("rejection blocked by refused findings", err)
+	}
+	if got := droppedFindings(); got != before+1 {
+		t.Fatalf("committed rejection counted %v dropped findings, want 1", got-before)
 	}
 }

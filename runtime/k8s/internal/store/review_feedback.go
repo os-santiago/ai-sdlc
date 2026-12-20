@@ -167,7 +167,12 @@ func (db *DB) rejectReview(ctx context.Context, c ReviewClaim, summary reviewres
 	defer c.revoke()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return db.WithTx(ctx, func(tx *sql.Tx) error {
+	// dropped is the number of findings the transaction attempt refused; it
+	// is reported only once the rejection commits, never for a rolled back
+	// attempt.
+	dropped := 0
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		dropped = 0
 		if lockReview(ctx, tx, c) != nil {
 			return ErrExecution
 		}
@@ -189,11 +194,16 @@ func (db *DB) rejectReview(ctx context.Context, c ReviewClaim, summary reviewres
 		if _, err = tx.ExecContext(ctx, `UPDATE review_runs SET state='failed',reason=$2 WHERE id=$1`, c.ID, reason); err != nil {
 			return ErrExecution
 		}
-		if err = recordReviewFindings(ctx, tx, c.ID, findings); err != nil {
+		if dropped, err = recordReviewFindings(ctx, tx, c.ID, findings); err != nil {
 			return err
 		}
 		return checkReviewTime(ctx, tx, c)
 	})
+	if err == nil && dropped > 0 {
+		reviewFindingsDropped.Inc()
+		log.Printf("review findings dropped review_id=%s findings=%d: the findings insert was refused; the rejection is recorded without them", c.ID, dropped)
+	}
+	return err
 }
 
 // recordReviewFindings inserts a rejection's enumerated findings (migration
@@ -203,8 +213,9 @@ func (db *DB) rejectReview(ctx context.Context, c ReviewClaim, summary reviewres
 // or a verifier whose grants predate it) rolls back only the findings and
 // never blocks the rejection, which the flow console then shows without
 // findings. Findings outside the closed sets, beyond MaxFindings, or
-// repeated are not recorded.
-func recordReviewFindings(ctx context.Context, tx *sql.Tx, review string, findings []reviewresult.Finding) error {
+// repeated are not recorded. It returns the number of findings a refused
+// insert dropped; the caller reports them only after the rejection commits.
+func recordReviewFindings(ctx context.Context, tx *sql.Tx, review string, findings []reviewresult.Finding) (int, error) {
 	var keep []reviewresult.Finding
 	for _, f := range findings {
 		if f.Valid() && !slices.Contains(keep, f) && len(keep) < reviewresult.MaxFindings {
@@ -212,22 +223,20 @@ func recordReviewFindings(ctx context.Context, tx *sql.Tx, review string, findin
 		}
 	}
 	if len(keep) == 0 {
-		return nil
+		return 0, nil
 	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT review_findings`); err != nil {
-		return ErrExecution
+		return 0, ErrExecution
 	}
 	for i, f := range keep {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO review_findings(review_id,ordinal,criterion,category,severity) VALUES($1,$2,$3,$4,$5)`, review, i+1, f.Criterion, f.Category, f.Severity); err != nil {
 			if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT review_findings`); err != nil {
-				return ErrExecution
+				return 0, ErrExecution
 			}
-			reviewFindingsDropped.Inc()
-			log.Printf("review findings dropped review_id=%s findings=%d: the findings insert was refused; the rejection is recorded without them", review, len(keep))
-			return nil
+			return len(keep), nil
 		}
 	}
-	return nil
+	return 0, nil
 }
 
 // reviewFindingsDropped counts rejections recorded without their enumerated

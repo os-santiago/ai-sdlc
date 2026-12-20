@@ -103,6 +103,23 @@ export interface FactoryFlow {
   milestones: FactoryMilestone[];
   progress: FactoryProgress;
   modules?: FactoryModule[];
+  reviewFindings?: FactoryReviewFindings;
+}
+
+// The enumerated findings of the request for changes that refused a flow at
+// review (issue #1504): failed acceptance criterion indexes (1 is the first
+// criterion) and each distinct category and severity from closed sets. The
+// reviewer's text is never part of it. `more` says further pairs were
+// recorded than the event attribute could hold.
+export interface FactoryReviewFindings {
+  criteria: number[];
+  findings: FactoryFinding[];
+  more?: boolean;
+}
+
+export interface FactoryFinding {
+  category: string;
+  severity: string;
 }
 
 export interface FactoryStation {

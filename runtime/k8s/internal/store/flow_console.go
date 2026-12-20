@@ -939,25 +939,41 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 }
 
 // reviewFindings attaches each listed review's enumerated findings
-// (review_findings, 0086) to its verdict, in ordinal order. A row outside
-// the closed sets (never written by the verifier) is skipped.
+// (review_findings, 0086) to its verdict, in ordinal order. It reads every
+// finding of the listed reviews, never cut by the row limit: the schema
+// holds at most reviewresult.MaxFindings per review, so the read is bounded
+// by the listed reviews alone and a review never shows part of its
+// findings. A row outside the closed sets (never written by the verifier)
+// is skipped.
 func (r *flowReader) reviewFindings(j *FlowJournal) {
+	if r.err != nil || len(j.Reviews) == 0 {
+		return
+	}
 	index := make(map[string]int, len(j.Reviews))
+	ids := make([]string, 0, len(j.Reviews))
 	for i, v := range j.Reviews {
 		index[v.ID] = i
+		ids = append(ids, v.ID)
 	}
-	r.query(`SELECT f.review_id,f.criterion,f.category,f.severity FROM review_findings f JOIN review_runs v ON v.id=f.review_id
- WHERE v.created_at>=$1 ORDER BY v.created_at DESC,f.review_id,f.ordinal LIMIT $2`, func(rows *sql.Rows) error {
+	rows, err := r.tx.QueryContext(r.ctx, `SELECT f.review_id,f.criterion,f.category,f.severity FROM review_findings f
+ WHERE f.review_id=ANY($1::text[]) ORDER BY f.review_id,f.ordinal LIMIT $2`, ids, len(ids)*reviewresult.MaxFindings)
+	if err != nil {
+		r.err = err
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
 		var id string
 		var f reviewresult.Finding
 		if err := rows.Scan(&id, &f.Criterion, &f.Category, &f.Severity); err != nil {
-			return err
+			r.err = err
+			return
 		}
 		if i, ok := index[id]; ok && f.Valid() {
 			j.Reviews[i].Findings = append(j.Reviews[i].Findings, f)
 		}
-		return nil
-	})
+	}
+	r.err = rows.Err()
 }
 
 // deliveries reads the delivery journal: runs created since the window
