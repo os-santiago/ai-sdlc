@@ -1923,7 +1923,8 @@ class OutputTests(unittest.TestCase):
                 workflow_file.write_text(workflow)
                 with self.subTest(workflow=workflow):
                     lenient = sorted(job['id'] for job in init._workflow_jobs(root))
-                    self.assertIn(lenient, ([], expected))
+                    # Without a choice to make, the jobs read stay usable.
+                    self.assertLessEqual(set(lenient), set(expected))
                     try:
                         scanned = init._workflow_jobs(root, require_job_syntax=True)
                     except ValueError as error:
@@ -1937,6 +1938,23 @@ class OutputTests(unittest.TestCase):
                         self.assertEqual(job['contexts'], ['test' if job['id'] == 'test' else 'Unit'])
         self.assertGreater(stats['scanned'], 100)
         self.assertGreater(stats['refused'], 100)
+
+    def test_explicit_check_keeps_the_readable_jobs(self):
+        # Only a writer that must choose refuses; with --check the block job
+        # still gives its runner evidence (no false parity warning).
+        workflow = ('on: [pull_request]\njobs:\n  unit:\n    name: Unit\n    runs-on: ubuntu-latest\n'
+                    '    steps:\n      - run: go test ./...\n  lint: {name: Lint, runs-on: ubuntu-latest}\n')
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize({'go.mod': 'module example.com/service\n', '.github/workflows/test.yml': workflow},
+                               Path(directory, 'repo'))
+            [job] = init._workflow_jobs(root)
+            self.assertEqual((job['id'], job['runners']), ('unit', {'Unit': 'ubuntu-latest'}))
+            with self.assertRaisesRegex(ValueError, 'unsupported job syntax'):
+                init._workflow_jobs(root, require_job_syntax=True)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                init.init_manifest('example/service', output=Path(directory, 'out.json'), path=root, check='Unit')
+            self.assertNotIn('parity', stderr.getvalue())
 
     def test_explicit_check_bypasses_unsupported_job_syntax(self):
         workflow = 'on: [pull_request]\njobs: {build: {name: Unit}}'

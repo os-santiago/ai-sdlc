@@ -489,15 +489,13 @@ def _workflow_jobs(root, *, require_job_syntax=False):
         if not runs:
             # A push-only workflow never reports a check on a pull request.
             continue
-        blocks = _job_blocks(text)
-        if blocks is None:
-            if require_job_syntax:
-                raise ValueError(
-                    'Cannot determine the checks for %s: unsupported job syntax. '
-                    'Run init-manifest --check <context> with the exact name shown on a pull request. '
-                    'For quickstart, review the proposal and pass --project-manifest FILE.'
-                    % _visible(workflow.name))
-            continue
+        blocks, complete = _job_blocks(text)
+        if not complete and require_job_syntax:
+            raise ValueError(
+                'Cannot determine the checks for %s: unsupported job syntax. '
+                'Run init-manifest --check <context> with the exact name shown on a pull request. '
+                'For quickstart, review the proposal and pass --project-manifest FILE.'
+                % _visible(workflow.name))
         environment = _child(text.splitlines(), 'env')
         for job_id, block in blocks:
             job = _job(job_id, block)
@@ -552,32 +550,45 @@ def _mapping_key(line):
 
 
 def _job_blocks(text):
-    """Return all job blocks, or None if any job could escape the scan: a
-    top-level line or job entry this scan cannot read as a plain mapping key
-    may hide or rename jobs, so the whole workflow is refused rather than
-    read partially."""
+    """(job blocks, complete): the (job id, body lines) of each job this scan
+    reads, and whether it read every job. A top-level line or job entry it
+    cannot read as a plain mapping key may hide or rename jobs: that job, or
+    the rest of the jobs section, is skipped and the scan is incomplete, so a
+    caller that must choose a check refuses the workflow instead of choosing
+    from a partial list (#1483)."""
     blocks = []
+    complete = True
     in_jobs = seen_jobs = False
     job_indent = current = None
+
+    def close():
+        # A job id with no block body is not a job this scan can read.
+        nonlocal complete, current
+        if current == []:
+            blocks.pop()
+            complete = False
+        current = None
+
     for indent, line in _significant(text.splitlines()):
-        if in_jobs and indent == 0 and line[0].isspace():
-            return None
         if indent == 0:
-            if in_jobs and not current:
-                return None
-            job_indent = current = None
-            entry = _mapping_key(line)
+            close()
+            if in_jobs and job_indent is None:
+                complete = False  # an empty jobs section
+            in_jobs, job_indent = False, None
+            entry = None if line[0].isspace() else _mapping_key(line)
             if entry is None:
                 # A document marker, or a flow scalar or collection running on
                 # from the previous key, defines no key; anything else could.
-                if re.fullmatch(r'(---|\.\.\.)([ \t]+#.*)?', line) or ':' not in line and line[0] not in '?&!':
-                    in_jobs = False
-                    continue
-                return None
-            in_jobs = entry[0] == 'jobs'
-            if in_jobs:
+                if line[0].isspace() or not (re.fullmatch(r'(---|\.\.\.)([ \t]+#.*)?', line)
+                                             or ':' not in line and line[0] not in '?&!'):
+                    complete = False
+            elif entry[0] == 'jobs':
                 if seen_jobs or entry[1] and not entry[1].startswith('#'):
-                    return None
+                    # A repeated jobs key replaces the jobs read so far.
+                    complete = False
+                    blocks.clear()
+                else:
+                    in_jobs = True
                 seen_jobs = True
             continue
         if not in_jobs:
@@ -585,20 +596,28 @@ def _job_blocks(text):
         if job_indent is None:
             job_indent = indent
         if indent < job_indent:
-            return None
-        if indent == job_indent:
+            close()
+            complete = in_jobs = False
+        elif indent == job_indent:
+            close()
             entry = _mapping_key(line[indent:])
-            if (entry is None or current == [] or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', entry[0])
+            if (entry is None or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', entry[0])
                     or entry[1] and not entry[1].startswith('#') or entry[0] in (job for job, _ in blocks)):
-                return None
+                complete = False
+                continue
             current = []
             blocks.append((entry[0], current))
-        else:
+        elif current is not None:
             # The first child must start a block mapping, even after comments.
             if not current and _mapping_key(line[indent:]) is None:
-                return None
+                blocks.pop()
+                complete, current = False, None
+                continue
             current.append(line)
-    return None if in_jobs and not current else blocks
+    close()
+    if in_jobs and job_indent is None:
+        complete = False
+    return blocks, complete
 
 
 def _uncomment(value):
