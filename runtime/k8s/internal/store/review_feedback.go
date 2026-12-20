@@ -197,9 +197,9 @@ func (db *DB) rejectReview(ctx context.Context, c ReviewClaim, summary reviewres
 }
 
 // recordReviewFindings inserts a rejection's enumerated findings (migration
-// 0085, issue #1504) in the transaction that just stopped its review run.
+// 0086, issue #1504) in the transaction that just stopped its review run.
 // Recording them is best effort inside the transaction (a savepoint), as
-// for the verification stop record: a refused insert (a schema before 0085,
+// for the verification stop record: a refused insert (a schema before 0086,
 // or a verifier whose grants predate it) rolls back only the findings and
 // never blocks the rejection, which the flow console then shows without
 // findings. Findings outside the closed sets, beyond MaxFindings, or

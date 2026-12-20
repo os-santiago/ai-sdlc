@@ -17,7 +17,7 @@ var ErrStopFeedback = errors.New("stop feedback journal denied")
 // and its criterion-conflict stop, 0079 the already-satisfied-unconfirmed
 // verification stop, 0081 the module-mismatch verification stop, and 0082
 // the already-satisfied-unconfirmed-modified verification stop of the
-// modified-files evidence, and 0085 the review-changes-requested review
+// modified-files evidence, and 0086 the review-changes-requested review
 // stop of a terminal request for changes). The stops are the closed set
 // internal/stopfeedback renders; the store only checks membership.
 const (

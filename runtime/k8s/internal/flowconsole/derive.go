@@ -83,7 +83,7 @@ func Derive(j store.FlowJournal, options DeriveOptions) []flowevent.Event {
 		d.issues[w.UUID] = w
 	}
 	d.intake(j.Intake)
-	d.intakeHolds(j.IntakeHolds, j.Admissions)
+	d.intakeHolds(j.IntakeHolds)
 	d.workItems(j.WorkItems)
 	d.executions(j.Executions, group(j.ExecutionEffects), groupCalls(j.ModelCalls), groupTools(j.ToolCalls), repairKinds(j.Repairs))
 	d.verdicts("verification", j.Verifications, group(j.VerificationEffects), nil, successors(j.Reviews))
@@ -236,19 +236,22 @@ func (d *deriver) intake(rows []store.FlowIntake) {
 // wait close without a second event.
 //
 // A held issue is recorded admission-only (issue #1355), so admission
-// decides it while it waits: a hold whose issue admission accepted since the
-// hold began carries the attribute decision=accepted, and a lane hold (repository-busy)
+// decides it while it waits: a hold whose held revision admission accepted
+// carries the attribute decision=accepted, and a lane hold (repository-busy)
 // is then shown as DiagnosticAdmittedWaitingForLane. A refused issue's hold
 // ends at once. Once the lane is free the intake records the accepted issue
 // for dispatch and the hold ends.
-func (d *deriver) intakeHolds(rows []store.FlowIntakeHold, admissions []store.FlowAdmission) {
-	latest := map[link]store.FlowAdmission{}
-	for _, a := range admissions {
-		l := link{repository: a.Repository, issue: a.Issue}
-		if prior, ok := latest[l]; !ok || a.UpdatedAt.After(prior.UpdatedAt) {
-			latest[l] = a
-		}
-	}
+//
+// The acceptance must decide the held content (issue #1384): an issue edited
+// while still held is recorded again, and until admission decides the new
+// revision the earlier acceptance is stale — the hold stays a plain hold.
+// Admission's head advances independently of the intake's, so it may decide
+// the earlier revision after the newer one was recorded: neither the newest
+// admission nor its timing names the held revision. The journal therefore
+// carries the held revision's own decision (FlowIntakeHold.HeldDecision),
+// matched in the database by its exact revision and generation; a console
+// that cannot read it shows a plain hold (the journal is then partial).
+func (d *deriver) intakeHolds(rows []store.FlowIntakeHold) {
 	for _, h := range rows {
 		if !flowevent.IsName(h.Reason) || h.ObservedAt.Before(h.HeldSince) {
 			continue
@@ -263,8 +266,8 @@ func (d *deriver) intakeHolds(rows []store.FlowIntakeHold, admissions []store.Fl
 		}
 		decision := ""
 		diagnostic := h.Reason
-		if a, ok := latest[l]; ok && a.Decision == "accepted" && !a.UpdatedAt.Before(h.HeldSince) {
-			decision = a.Decision
+		if h.HeldDecision == "accepted" {
+			decision = h.HeldDecision
 			if h.Reason == store.LaneHoldReason {
 				diagnostic = DiagnosticAdmittedWaitingForLane
 			}

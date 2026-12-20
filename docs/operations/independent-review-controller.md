@@ -274,7 +274,7 @@ part of the form: they are candidate content and do not fit the flow event
 contract.
 
 The verifier records the enumerated values in `review_findings` (migration
-0085: review, ordinal, criterion index, category, severity) in the same
+0086: review, ordinal, criterion index, category, severity) in the same
 transaction as the rejection (`store.RejectReviewWithFindings`, and
 `RejectReviewCriterionConflictWithFindings` for a criterion conflict). Row
 security admits an insert only in the transaction that turned the run
@@ -304,7 +304,7 @@ then in category order, joined by `:` (for example
 "reviewFindings": {"criteria": [1, 3], "findings": [{"category": "criterion-unmet", "severity": "blocking"}, {"category": "missing-test", "severity": "major"}]}
 ```
 
-A review recorded before migration 0085, or whose reviewer wrote no finding
+A review recorded before migration 0086, or whose reviewer wrote no finding
 line, has no findings, and its verdict reads exactly as before. A console
 whose grant predates the column grant reads the journal as partial and, once
 granted, revises the published review verdict with its findings in place.
@@ -314,7 +314,7 @@ follow also gets the fixed `review-changes-requested`
 
 **Rollout.** The rule is rendered by the worker (the review pod), the
 findings are recorded by the controller and shown by the console. Apply
-migration 0085 (admitted by a configuration upgrade,
+migration 0086 (admitted by a configuration upgrade,
 `store.ReviewFindingMigrations`) before or with the new controller; a new
 worker with an old controller adds finding lines that only the private
 feedback keeps (and the review repair forwards, as any request text). The

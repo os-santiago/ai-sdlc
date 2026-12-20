@@ -88,7 +88,7 @@ func TestReviewFindingsCommitWithTheRejectionOnly(t *testing.T) {
 }
 
 // A findings insert the database refuses (a verifier whose grants predate
-// migration 0085) never blocks the rejection: it is recorded without
+// migration 0086) never blocks the rejection: it is recorded without
 // findings, so stop feedback and review repair work exactly as before.
 func TestRefusedReviewFindingsNeverBlockTheRejection(t *testing.T) {
 	f, db, r, c, _ := reviewFeedbackFixture(t)

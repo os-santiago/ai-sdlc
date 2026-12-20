@@ -52,7 +52,7 @@ credentials or error text.
 | `ai_sdlc_merge_attempts_exhausted_total` | counter | none | Publications whose last allowed merge attempt stopped before any send (at most once each; see below) |
 | `ai_sdlc_already_satisfied_reviews_total` | counter | `outcome` | Each independent reviewer confirmation of an already-satisfied verification decision (verifier; see below) |
 | `ai_sdlc_verification_stop_detail_dropped_total` | counter | `decision` | Each verification stop record written without its already-satisfied review/evidence detail because the detail insert was refused (a verifier role provisioned before the 0079 grants; see below) |
-| `ai_sdlc_review_findings_dropped_total` | counter | none | Each review rejection recorded without its [enumerated findings](independent-review-controller.md#enumerated-findings) because the findings insert was refused (a verifier role provisioned before the 0085 grants) |
+| `ai_sdlc_review_findings_dropped_total` | counter | none | Each review rejection recorded without its [enumerated findings](independent-review-controller.md#enumerated-findings) because the findings insert was refused (a verifier role provisioned before the 0086 grants) |
 | `ai_sdlc_merge_waiting` | gauge | `reason` | Published pull requests whose latest gate observation (within 30 minutes) waits on each blocker |
 | `ai_sdlc_merge_unresolved_review_threads` | gauge | none | Known unresolved review threads on those pull requests |
 | `ai_sdlc_merge_stranded_total` | counter | `reason` | Published pull requests the merge loop no longer selects because an upgrade changed what they were recorded under, counted once each by the first unmet part: `authority`, `intake`, `execution-profile`, `review-profile`, `review-configuration`, `recipe` ([stranded publications](merge-controller.md#stranded-publications)) |
@@ -460,7 +460,7 @@ Expected series per component:
 | `ai_sdlc_merge_stranded_total` | 6 | 0; 1 after an upgrade that changed images (`review-configuration`) while pull requests waited (release manager only) |
 | `ai_sdlc_already_satisfied_reviews_total` | 3 | Fewer than 3 (verifier only) |
 | `ai_sdlc_verification_stop_detail_dropped_total` | 2 | 0: a verifier still on pre-0079 grants is a provisioning bug, not steady state (verifier only) |
-| `ai_sdlc_review_findings_dropped_total` | 1 | 0: a verifier still on pre-0085 grants is a provisioning bug, not steady state (verifier only) |
+| `ai_sdlc_review_findings_dropped_total` | 1 | 0: a verifier still on pre-0086 grants is a provisioning bug, not steady state (verifier only) |
 | `ai_sdlc_quarantined` | 2 | 2 (release manager only) |
 | `ai_sdlc_intake_held` | 2 | 2 (intake only) |
 | `ai_sdlc_intake_readiness_fail_open_total` | 4 | 4 (intake only) |

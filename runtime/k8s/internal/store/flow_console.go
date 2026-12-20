@@ -95,7 +95,7 @@ var flowConsoleColumns = map[string][]string{
 	// longer selects, the closed reason, its supersession state and times.
 	// The pull request, branch and comment ID are never granted.
 	"merge_strandings": {"publication_id", "repository", "issue_number", "reason", "state", "first_observed_at", "observed_at", "finished_at"},
-	// Review findings (0085): the enumerated findings of a request for
+	// Review findings (0086): the enumerated findings of a request for
 	// changes, each an acceptance criterion index, a category and a
 	// severity from closed sets. The reviewer's text (review_feedback) is
 	// never granted.
@@ -119,7 +119,9 @@ func FlowConsoleGrants() []string {
 	for _, table := range tables {
 		grants = append(grants, `GRANT SELECT (`+strings.Join(flowConsoleColumns[table], ",")+`) ON `+table+` TO `+FlowConsoleRole)
 	}
-	return grants
+	// The held revision's admission decision (0085): one decision, never
+	// the revision, payload or digest it is matched by.
+	return append(grants, `GRANT EXECUTE ON FUNCTION `+flowConsoleHeldDecision+` TO `+FlowConsoleRole)
 }
 
 // AssertFlowConsole refuses any identity other than the dedicated, unelevated
@@ -168,6 +170,12 @@ type FlowIntakeHold struct {
 	// ReleasedAt is set once the hold ended (the issue was recorded, or a
 	// complete scan no longer held it).
 	ReleasedAt *time.Time
+	// HeldDecision is admission's decision of the held revision itself
+	// (migration 0085, issue #1384): the admission whose issue revision
+	// names the issue's newest admission-only intake revision. It is empty
+	// while that revision is undecided, and when the console cannot read it
+	// (roles provisioned before its grant; FlowJournal.Partial says so).
+	HeldDecision string
 }
 
 type FlowAdmission struct {
@@ -343,10 +351,10 @@ type FlowVerdict struct {
 	// recorded before 0050, an expiry, a rejection or a passed request.
 	StoppedAt *time.Time
 	Decision  string
-	// Review only, from review_findings (0085) when readable: the
+	// Review only, from review_findings (0086) when readable: the
 	// enumerated findings of a request for changes, in the reviewer's
 	// order (issue #1504). Nil for any other verdict and for a review
-	// recorded before 0085 or whose reviewer wrote no finding line.
+	// recorded before 0086 or whose reviewer wrote no finding line.
 	Findings []reviewresult.Finding
 }
 
@@ -487,8 +495,10 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["delivery_runs"] && readable["delivery_effects"] {
 		r.deliveries(&j, readable["delivery_quarantine_clears"])
 	}
+	heldDecision := false
 	if readable["intake_lane_holds"] {
-		r.intakeHolds(&j)
+		heldDecision = r.heldDecisionReadable()
+		r.intakeHolds(&j, heldDecision)
 	}
 	if readable["merge_strandings"] {
 		r.strandings(&j)
@@ -496,7 +506,7 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	if readable["review_findings"] {
 		r.reviewFindings(&j)
 	}
-	j.Partial = len(readable) < len(flowConsoleOptionalTables)
+	j.Partial = len(readable) < len(flowConsoleOptionalTables) || (readable["intake_lane_holds"] && !heldDecision)
 	if r.err != nil {
 		return FlowJournal{}, ErrFlowJournal
 	}
@@ -594,20 +604,50 @@ func (r *flowReader) strandings(j *FlowJournal) {
 // (renewed by every scan that still holds the issue), not on held_since: a
 // held issue has no other row, so a hold that began long ago but still waits
 // stays visible. A released hold is read so the console closes its wait.
-func (r *flowReader) intakeHolds(j *FlowJournal) {
-	r.query(`SELECT repository,issue_number,reason,cause,held_since,observed_at,released_at FROM intake_lane_holds
+//
+// With decision, each hold also carries admission's decision of its held
+// revision, matched in the database by the exact revision and generation
+// (flowConsoleHeldDecision): never by timing, since admission may decide an
+// earlier revision after a newer one was recorded.
+func (r *flowReader) intakeHolds(j *FlowJournal, decision bool) {
+	held := `NULL::text`
+	if decision {
+		held = `public.flow_console_held_decision(repository,issue_number)`
+	}
+	r.query(`SELECT repository,issue_number,reason,cause,held_since,observed_at,released_at,`+held+` FROM intake_lane_holds
  WHERE (released_at IS NULL AND observed_at>=$1) OR released_at>=$1 ORDER BY held_since DESC LIMIT $2`, func(rows *sql.Rows) error {
 		var v FlowIntakeHold
 		var released sql.NullTime
-		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.Cause, &v.HeldSince, &v.ObservedAt, &released); err != nil {
+		var decided sql.NullString
+		if err := rows.Scan(&v.Repository, &v.Issue, &v.Reason, &v.Cause, &v.HeldSince, &v.ObservedAt, &released, &decided); err != nil {
 			return err
 		}
 		if released.Valid {
 			v.ReleasedAt = &released.Time
 		}
+		v.HeldDecision = decided.String
 		j.IntakeHolds = append(j.IntakeHolds, v)
 		return nil
 	})
+}
+
+// flowConsoleHeldDecision is migration 0085's helper: the decision of one
+// issue's held (newest admission-only) revision, and nothing else.
+const flowConsoleHeldDecision = "public.flow_console_held_decision(text,integer)"
+
+// heldDecisionReadable reports whether the console may call the held
+// revision's decision helper: a schema before 0085 or roles provisioned
+// before its grant read the holds without it.
+func (r *flowReader) heldDecisionReadable() bool {
+	if r.err != nil {
+		return false
+	}
+	var ok bool
+	if err := r.tx.QueryRowContext(r.ctx, `SELECT COALESCE(has_function_privilege(to_regprocedure($1),'EXECUTE'),false)`, flowConsoleHeldDecision).Scan(&ok); err != nil {
+		r.err = err
+		return false
+	}
+	return ok
 }
 
 func (r *flowReader) admissions(j *FlowJournal) {
@@ -899,7 +939,7 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 }
 
 // reviewFindings attaches each listed review's enumerated findings
-// (review_findings, 0085) to its verdict, in ordinal order. A row outside
+// (review_findings, 0086) to its verdict, in ordinal order. A row outside
 // the closed sets (never written by the verifier) is skipped.
 func (r *flowReader) reviewFindings(j *FlowJournal) {
 	index := make(map[string]int, len(j.Reviews))

@@ -17,7 +17,7 @@ import (
 const FindingLine = "FINDING criterion=<n> category=<category> severity=<severity>"
 
 // FindingCategories and FindingSeverities are the closed sets of a finding,
-// in the order the flow console lists them. The schema (migration 0085)
+// in the order the flow console lists them. The schema (migration 0086)
 // keeps the same values and a test holds them equal.
 var (
 	FindingCategories = []string{"criterion-unmet", "missing-test", "test-not-executed", "regression", "scope", "security", "defect", "other"}

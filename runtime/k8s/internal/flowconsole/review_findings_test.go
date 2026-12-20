@@ -99,7 +99,7 @@ func TestReviewVerdictShowsEnumeratedFindingsOnly(t *testing.T) {
 	}
 }
 
-// A review without findings (recorded before migration 0085, a reviewer
+// A review without findings (recorded before migration 0086, a reviewer
 // that wrote no finding line, or a console without the review_findings
 // grant) reads exactly as before: no criteria or findings attribute and no
 // reviewFindings on the flow.

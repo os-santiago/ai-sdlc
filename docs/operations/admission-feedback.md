@@ -531,7 +531,7 @@ while its other work items continue.
 journal (migration 0075; migration 0077 admits the `review` stage and its
 `criterion-conflict` stop, and only together; migration 0079 admits the
 `already-satisfied-unconfirmed` stop, at the `verification` stage only;
-migration 0085 admits the `review-changes-requested` stop, at the `review`
+migration 0086 admits the `review-changes-requested` stop, at the `review`
 stage only) and sends it through the same states as admission
 feedback: `pending`, `intent` before the forge call, then `sent`,
 `uncertain` (final, never retried) or `superseded`. There is at most one row
@@ -574,7 +574,7 @@ verifier whose grant predates them records the stop and its decision without
 the detail, so the author gets the generic `verification-refused` comment, as
 before.
 
-Migration 0085 admits the `review-changes-requested` stop and pairs the
+Migration 0086 admits the `review-changes-requested` stop and pairs the
 `review` stage with it and `criterion-conflict` only; with it comes the
 review findings record of the [enumerated findings](independent-review-controller.md#enumerated-findings)
 (`store.ReviewFindingMigrations`). The release manager needs no new grant:

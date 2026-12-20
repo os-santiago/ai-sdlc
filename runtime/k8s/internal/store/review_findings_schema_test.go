@@ -9,11 +9,11 @@ import (
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
-// The review findings record (migration 0085, issue #1504) admits exactly
+// The review findings record (migration 0086, issue #1504) admits exactly
 // the closed category and severity sets the controller parses, and the
 // criterion and ordinal bounds it records.
 func TestReviewFindingsSchemaMatchesTheClosedSets(t *testing.T) {
-	raw, err := migrationsFS.ReadFile("migrations/0085_review_findings.sql")
+	raw, err := migrationsFS.ReadFile("migrations/0086_review_findings.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
