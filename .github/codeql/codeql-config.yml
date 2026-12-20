@@ -1,0 +1,25 @@
+# CodeQL configuration shared by every job in .github/workflows/codeql.yml.
+#
+# Test-only code is excluded from analysis. Unit tests, fixtures and fake
+# services deliberately handle fake credentials (for example a password file
+# for an in-process fake server in a temporary directory), which the
+# clear-text-storage/logging queries report as true positives in form but not
+# in fact. Each one previously needed a manual dismissal.
+#
+# This file does not exclude any shipped code path. Real secrets committed in
+# tests are still caught by gitleaks (.github/workflows/secret-scan.yml), which
+# scans every file. Alerts in production code still need a real fix or a
+# documented human dismissal; see docs/security/baseline-scan.md.
+#
+# paths-ignore applies to interpreted languages (Python, JavaScript/TypeScript).
+# The Go job builds with `go build ./...`, which never compiles *_test.go files.
+name: ai-sdlc codeql
+paths-ignore:
+  - '**/test_*.py'
+  - '**/*_test.py'
+  - '**/conftest.py'
+  - 'tools/fake_*.py'
+  - 'deploy/ansible/local-evaluation/tests/**'
+  - 'runtime/k8s/internal/flowconsole/web/src/test/**'
+  - '**/*.test.js'
+  - '**/*.test.ts'
