@@ -72,6 +72,7 @@ import tempfile
 import unicodedata
 import xml.etree.ElementTree as ElementTree
 
+import ci_text
 import project_install
 
 VERSION = 'ai-sdlc.project/v1'
@@ -102,6 +103,11 @@ MERGE_FLOOR = {'strictChecks': True, 'resolveThreads': True, 'humanApprovals': 0
 SKIP_DIRS = {'.git', 'node_modules', 'target', 'build', 'dist', 'out', '.venv', 'venv', '.tox', '.gradle',
              '.idea', '.mvn', '__pycache__', 'vendor', '.next', 'coverage'}
 MAX_READ = 256 * 1024
+# How deep a reusable workflow's own local calls are followed (bounds cycles).
+MAX_CALL_DEPTH = 3
+# How many called jobs one run analyses in all: each (file, remaining depth)
+# is analysed once, and past this bound a call is treated as uncovered.
+MAX_CALLED_JOBS = 256
 # package-lock.json is read whole to check every package's resolved/integrity.
 MAX_LOCKFILE = 32 * 1024 * 1024
 MAX_ENTRIES = 20000
@@ -451,10 +457,15 @@ def _workflow_jobs(root, *, require_job_syntax=False):
          'unsupported': syntax that requires an explicit check even without a matrix,
          'hasMatrix': whether a matrix is possible, 'runners': {context: runs-on},
          'matrix': 'none'|'expanded'|'unresolved', 'unresolved': None or why,
-         'anonymousPulls': whether neither the workflow's environment nor the
-         job names an image-name override or a registry login (never for a
-         job that calls a reusable workflow, which this scan does not read),
-         'reusable': whether the job calls a reusable workflow}
+         'reusable': whether the job calls a reusable workflow,
+         'uses': the reusable workflow a `uses` job calls, or None,
+         'name': the job's `name:` scalar, or None,
+         'pullOverrides': None when the job's image pulls are covered by a
+         registry login or a *_HUB_IMAGE_NAME_PREFIX; otherwise the distinct
+         *_DEVSERVICES_IMAGE_NAME variables it defines,
+         'calledPullOverrides': for a job calling a readable local reusable
+         workflow, each called job's own pullOverrides keyed by its id and by
+         its name (the "<caller> / <called job>" context names one); else {}}
 
     A job reports one check per matrix combination: "<name> (<values>)", or
     its name with ${{ matrix.<axis> }} replaced when the name uses them. When
@@ -480,6 +491,11 @@ def _workflow_jobs(root, *, require_job_syntax=False):
     except OSError:
         return jobs
     budget = MAX_WORKFLOW_BYTES
+    # Called workflows are read for advice only (the anonymous-pull note):
+    # their own budget and a per-file cache keep those reads from ever
+    # hiding a workflow from discovery, so they cannot change the required
+    # check (#1516).
+    called = _CalledWorkflows(root)
     for workflow in sorted(workflows)[:MAX_WORKFLOWS]:
         text = _read_workflow(workflow)[:budget]
         budget -= len(text)
@@ -496,14 +512,28 @@ def _workflow_jobs(root, *, require_job_syntax=False):
                 'Run init-manifest --check <context> with the exact name shown on a pull request. '
                 'For quickstart, review the proposal and pass --project-manifest FILE.'
                 % _visible(workflow.name))
-        environment = _child(text.splitlines(), 'env')
+        environment = _child(text.splitlines(), 'env', raw=True)
         for job_id, block in blocks:
             job = _job(job_id, block)
             job.update(workflow=workflow.name, filtered=filtered)
-            # A job that calls a reusable workflow pulls what the called
-            # workflow pulls, and this scan does not read it: no advice
-            # rather than a false alarm (#1433).
-            job['anonymousPulls'] = not job['reusable'] and _anonymous_pulls(environment + block)
+            uses = job['uses'] or ''
+            if uses:
+                # A job that calls a reusable workflow has no steps of its
+                # own, and the caller's environment does not reach the call:
+                # the pulls happen inside the called workflow. A local
+                # `uses: ./path` is read inside the checkout; a call
+                # elsewhere cannot be read here, and the block alone proves
+                # no coverage (only its per-service variables count).
+                result = called.pull_overrides(uses)
+                if result is not None:
+                    job['pullOverrides'], job['calledPullOverrides'], _ = result
+                else:
+                    # The caller's own block proves no coverage of pulls
+                    # that run on the called jobs' runners (fail closed).
+                    job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block.raw) or set(), {}
+            else:
+                job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(
+                    environment, block.raw, posix=ci_text.posix_shells(text.splitlines())), {}
             jobs.append(job)
     return jobs
 
@@ -514,6 +544,131 @@ def _read_workflow(path):
     key, so both the trigger scan and the job scan must not see it (#1483).
     Other checkout files keep _read's text unchanged."""
     return _read(path).removeprefix('\ufeff')
+
+
+class _CalledWorkflowBudget(Exception):
+    """The run analysed MAX_CALLED_JOBS called jobs: the call is uncovered."""
+
+
+class _CalledWorkflows:
+    """The local reusable workflows a run's `uses` jobs call, read for advice
+    only (the anonymous-pull note). Each file is read once (keyed by its real
+    path) and charged to its own byte budget, separate from discovery's, so
+    these reads never hide a workflow from discovery nor change the required
+    check (#1516). Each analysis is memoized per (real path, remaining depth),
+    and the called jobs analysed in all are bounded by MAX_CALLED_JOBS: a
+    call the bound cuts short is treated as uncovered (fail closed)."""
+
+    def __init__(self, root):
+        self.root = root
+        self.texts, self.results = {}, {}
+        self.budget = MAX_WORKFLOW_BYTES
+        self.jobs = 0
+
+    def read(self, uses):
+        """(real path, text) of the local reusable workflow a job-level
+        `uses: ./path` names, or None (a call outside the checkout, an
+        unreadable file, one larger than MAX_READ or the remaining budget: a
+        cut text would hide the jobs after the cut)."""
+        if not uses or not uses.startswith('./'):
+            return None
+        target = os.path.realpath(self.root / uses[2:].split('@', 1)[0])
+        if not target.startswith(os.path.realpath(self.root) + os.sep):
+            return None
+        if target not in self.texts:
+            try:
+                whole = os.stat(target).st_size <= MAX_READ
+            except OSError:
+                whole = False
+            text = _read_workflow(Path(target)) if whole and self.budget > 0 else None
+            if text is not None:
+                if len(text) > self.budget:
+                    text = None
+                self.budget -= min(len(text or ''), self.budget)
+            self.texts[target] = text
+        text = self.texts[target]
+        return None if text is None else (target, text)
+
+    def pull_overrides(self, uses):
+        """_called_pull_overrides of the workflow a caller's `uses` names, or
+        None when it cannot be read. Past MAX_CALLED_JOBS the call is
+        uncovered (fail closed): no override and no per-job keys, so every
+        check it reports keeps the warning."""
+        called = self.read(uses)
+        if called is None:
+            return None
+        try:
+            return self.analyse(*called, MAX_CALL_DEPTH)
+        except _CalledWorkflowBudget:
+            return set(), {}, True
+
+    def analyse(self, target, text, remaining):
+        key = (target, remaining)
+        if key not in self.results:
+            self.results[key] = _called_pull_overrides(text, self, remaining)
+        return self.results[key]
+
+    def count_job(self):
+        self.jobs += 1
+        if self.jobs > MAX_CALLED_JOBS:
+            raise _CalledWorkflowBudget()
+
+
+def _called_pull_overrides(text, called, remaining):
+    """(pullOverrides (see _anonymous_pulls) of a call to the reusable
+    workflow text, each called job's own pullOverrides keyed by the contexts
+    it reports then its name and id, whether any called job runs tests).
+    Every called job runs on its own runner with the called workflow's env
+    and its own block, so each is judged separately; for the call as a whole
+    the jobs that run tests decide (every job when none visibly does), and
+    it is covered only as far as all of them are. A called job that itself
+    calls a local workflow is judged inside it (while remaining levels of
+    MAX_CALL_DEPTH are left, through the same _CalledWorkflows); one that
+    cannot be read stays uncovered, and so does a call whose job section the
+    scan cannot read completely."""
+    lines = text.splitlines()
+    environment = _child(lines, 'env', raw=True)
+    judged, aliases = [], []
+    blocks, complete = _job_blocks(text)
+    for job_id, block in blocks:
+        called.count_job()
+        job = _job(job_id, block)
+        tests = max((_test_score(job, ecosystem) for ecosystem in set(_BUILD_TOOLS) | set(_TEST_STEP)), default=0)
+        nested = called.read(job['uses']) if job['uses'] and remaining > 0 else None
+        if nested is not None:
+            overrides, _, nested_tests = called.analyse(*nested, remaining - 1)
+            tests = tests or nested_tests
+        elif job['uses']:
+            # A call this scan cannot read: its jobs run on their own
+            # runners, so the caller's block proves no coverage, and the
+            # call may run the tests.
+            overrides, tests = _anonymous_pulls(block.raw) or set(), 1
+        else:
+            overrides = _anonymous_pulls(environment, block.raw, posix=ci_text.posix_shells(text.splitlines()))
+        judged.append((tests > 0, overrides))
+        aliases.append((job, overrides))
+    # The contexts a called job reports (its name or id, each matrix
+    # combination) are keyed first, so an id alias never shadows another
+    # job's real context; the ids and names come after, as fallbacks.
+    by_called = {}
+    for job, overrides in aliases:
+        for key in job['contexts']:
+            by_called.setdefault(key, overrides)
+    for job, overrides in aliases:
+        for key in (job['name'], job['id']):
+            if key is not None:
+                by_called.setdefault(key, overrides)
+    # A job the scan could not read (#1483) may run tests and pull
+    # anonymously: an incomplete scan never proves the call covered, not
+    # even for one service, and counts as possibly running tests.
+    runs_tests = any(t for t, _ in judged) or not complete
+    relevant = [o for t, o in judged if t] or [o for _, o in judged]
+    uncovered = [o for o in relevant if o is not None]
+    if not relevant or not complete:
+        return set(), by_called, runs_tests
+    if not uncovered:
+        return None, by_called, runs_tests
+    return set.intersection(*uncovered), by_called, runs_tests
 
 
 def _significant(lines):
@@ -568,6 +723,7 @@ def _job_blocks(text):
     complete = True
     in_jobs = seen_jobs = False
     job_indent = current = None
+    lines = text.splitlines()
 
     def close():
         # A job id with no block body is not a job this scan can read.
@@ -577,7 +733,11 @@ def _job_blocks(text):
             complete = False
         current = None
 
-    for indent, line in _significant(text.splitlines()):
+    for index, line in enumerate(lines):
+        line = line.rstrip()
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue  # what _significant skips; the raw lines keep it
+        indent = len(line) - len(line.lstrip(' '))
         if indent == 0:
             close()
             if in_jobs and job_indent is None:
@@ -613,7 +773,8 @@ def _job_blocks(text):
                     or entry[1] and not entry[1].startswith('#') or entry[0] in (job for job, _ in blocks)):
                 complete = False
                 continue
-            current = []
+            current = _JobBlock()
+            current.raw = range(index + 1, index + 1)
             blocks.append((entry[0], current))
         elif current is not None:
             # The first child must start a block mapping, even after comments.
@@ -622,10 +783,19 @@ def _job_blocks(text):
                 complete, current = False, None
                 continue
             current.append(line)
+            current.raw = range(current.raw.start, index + 1)
     close()
     if in_jobs and job_indent is None:
         complete = False
+    for _, block in blocks:
+        block.raw = lines[block.raw.start:block.raw.stop]
     return blocks, complete
+
+
+class _JobBlock(list):
+    """A job's significant lines (what _significant yields), with .raw: its
+    lines as written, blank and comment lines included, which a YAML scalar
+    needs to be decoded (a folded scalar's blank line is a line break)."""
 
 
 def _uncomment(value):
@@ -722,15 +892,23 @@ def _level(block):
     return min((indent for indent, _ in _significant(block)), default=0)
 
 
-def _child(block, key):
+def _child(block, key, raw=False):
     """The lines of the mapping under `key:` at the block's top level (a key
-    of the same name deeper down, such as a step's `with:`, is not it), or []."""
+    of the same name deeper down, such as a step's `with:`, is not it), or [].
+    raw keeps the blank and comment lines among them, as written."""
     level = _level(block)
     for index, line in enumerate(block):
         indent = len(line) - len(line.lstrip(' '))
         if indent != level or not re.fullmatch(r'\s*%s:\s*(#.*)?' % re.escape(key), line):
             continue
         body = []
+        if raw:
+            for item in block[index + 1:]:
+                if (item.strip() and not item.lstrip().startswith('#')
+                        and len(item) - len(item.lstrip(' ')) <= indent):
+                    break
+                body.append(item)
+            return body
         for deeper, item in _significant(block[index + 1:]):
             if deeper <= indent:
                 break
@@ -928,6 +1106,7 @@ def _unsupported_check_syntax(block):
 def _job(job_id, block):
     level = _level(block)
     name, reusable, escaped_name = None, False, False
+    uses = None
     for indent, line in _significant(block):
         if indent != level:
             continue
@@ -936,8 +1115,10 @@ def _job(job_id, block):
             name = _scalar(match.group(1)) or None
             if _escaped(match.group(1)):
                 escaped_name = True
-        if re.fullmatch(r'\s*uses:\s*\S.*', line):
+        match = re.fullmatch(r'\s*uses:\s*(\S.*)', line)
+        if match:
             reusable = True
+            uses = _scalar(match.group(1))
     axes, why = _matrix(block)
     unsupported = _unsupported_check_syntax(block)
     # The scanner flags every inline strategy, even one with only fail-fast.
@@ -1026,7 +1207,7 @@ def _job(job_id, block):
     return {'id': job_id, 'contexts': contexts, 'runs': runs, 'commands': commands, 'versions': versions,
             'matrix': state, 'hasMatrix': has_matrix, 'unsupported': unsupported,
             'runners': runners if state == 'expanded' else {contexts[0]: runner},
-            'unresolved': why, 'reusable': reusable}
+            'unresolved': why, 'reusable': reusable, 'uses': uses, 'name': name}
 
 
 def _visible(text):
@@ -1034,21 +1215,70 @@ def _visible(text):
 
 
 # What keeps a CI job's container image pulls off anonymous Docker Hub
-# (issue #1376): an image-name override in the workflow's or the job's
-# environment (Testcontainers' prefix, or a framework's per-service image
-# variable such as QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME), or a registry
-# login step in the job itself.
-_IMAGE_NAME_OVERRIDE = re.compile(r'\b[A-Z][A-Z0-9_]*_HUB_IMAGE_NAME_PREFIX\b'
-                                  r'|\b[A-Z][A-Z0-9_]*_DEVSERVICES_IMAGE_NAME\b')
-_REGISTRY_LOGIN = re.compile(r'\bdocker/login-action\b|\bdocker\s+login\b')
+# (issue #1376): a registry login step in the job itself, Testcontainers'
+# prefix in the environment that reaches it (which covers every pull), or a
+# *_DEVSERVICES_IMAGE_NAME variable — one service's pulls each, so the
+# caller matches each variable's service with the services the tests pull.
+_HUB_IMAGE_NAME_PREFIX = re.compile(r'\b[A-Z][A-Z0-9_]*_HUB_IMAGE_NAME_PREFIX\b')
+_DEVSERVICES_IMAGE_NAME = re.compile(r'\b[A-Z][A-Z0-9_]*_DEVSERVICES_IMAGE_NAME\b')
+# The service a framework's per-service image variable renames: a Quarkus
+# Dev Services variable covers only the pulls of that service's identity.
+_DEVSERVICES_IDENTITY = ((re.compile(r'QUARKUS_DATASOURCE(?:_[A-Z0-9_]+)?_DEVSERVICES_IMAGE_NAME'), 'datasource'),
+                         (re.compile(r'QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME'), 'kafka'),
+                         (re.compile(r'QUARKUS_MONGODB_DEVSERVICES_IMAGE_NAME'), 'mongodb'))
+# The identity of each Quarkus Dev Services pull the module scan reports.
+_SERVICE_IDENTITY = {'Quarkus Dev Services': 'datasource', 'a MySQL service': 'datasource',
+                     'a MariaDB service': 'datasource', 'a Kafka service': 'kafka', 'a MongoDB service': 'mongodb'}
+_LOGIN_ACTION = re.compile(r'docker/login-action(?:@|$)')
 
 
-def _anonymous_pulls(lines):
-    """Whether the lines (a job's block plus the workflow's own env) name no
-    image-name override and no registry login: the images the job pulls then
-    go to Docker Hub anonymously."""
-    text = '\n'.join(lines)
-    return not (_IMAGE_NAME_OVERRIDE.search(text) or _REGISTRY_LOGIN.search(text))
+def _anonymous_pulls(*groups, posix=True):
+    """How the line groups (a job's raw block, and the raw env block that
+    reaches it) cover container image pulls: None when a registry login or a
+    *_HUB_IMAGE_NAME_PREFIX covers every pull; otherwise the set of the
+    distinct per-service *_DEVSERVICES_IMAGE_NAME variables they define,
+    possibly empty — each one covers only its own service's pulls.
+
+    Only what the runner receives counts (#1516). Each group's YAML is
+    decoded first (ci_text.decode_yaml: quotes, escapes, comments, literal
+    and folded scalars), then the shell reads each value: a login is a
+    `docker login` command the allowlist of ci_text.runs proves every
+    successful run runs, in a step's own `run:` value, so `run: "echo # docker login"`, `run: echo "docker"
+    "login"`, `name: docker login` and a `run:` key under `env:` or `with:`
+    log nothing in; or a step's own `uses: docker/login-action`. A node outside the decoder's strict subset
+    proves nothing, so it never silences the warning (fail closed). A
+    `shell:` other than bash or sh (a step's, or `defaults.run.shell` of the
+    job or, through posix, of the workflow; ci_text.posix_shells) leaves
+    every `run:` value without credit: it may not run the script as written
+    (`bash -n {0}`). A step with `if:` or `continue-on-error:` may be
+    skipped or fail on: its login counts for nothing (#1516 round 11)."""
+    texts, login = [], False
+    posix = posix and ci_text.posix_shells([line for lines in groups for line in lines])
+    for lines in groups:
+        steps = []  # per step, its own (key, value) nodes
+        for node in ci_text.decode_yaml(lines):
+            if node.path == ('steps', '-'):
+                if node.raw and node.raw[0].lstrip().startswith('-') or not steps:
+                    steps.append([])
+                steps[-1].append(node)
+            if node.value is not None:
+                texts.append('%s: %s' % (node.key or '', ci_text.strip_shell_comments(node.value)))
+        for step in steps:
+            # Only a step's own `run:` or `uses:` runs (a job block's steps
+            # sit at ('steps', '-')); the same key under `env:` or `with:`
+            # is data.
+            keys = {node.key for node in step}
+            if keys & {'if', 'continue-on-error'}:
+                continue
+            for node in step:
+                if node.value is None:
+                    continue
+                login = (login or node.key == 'uses' and bool(_LOGIN_ACTION.match(node.value.strip()))
+                         or posix and node.key == 'run' and ci_text.runs(node.value, ('docker', 'login')))
+    text = '\n'.join(texts)
+    if login or _HUB_IMAGE_NAME_PREFIX.search(text):
+        return None
+    return set(_DEVSERVICES_IMAGE_NAME.findall(text))
 
 
 def _runs_on_pull_requests(text):
@@ -1422,23 +1652,87 @@ def _required_checks(found, ecosystem, notes):
     return job['contexts'], job
 
 
+def _check_job(jobs, check):
+    """The scanned job an explicit --check context names, or None: a job
+    that reports exactly that context first, then a job with that id, then a
+    job calling a reusable workflow whose "<caller> / <called job>" context
+    it is (the caller being the job's name, or its id). A caller match
+    carries the named called job's own pullOverrides when that job is known:
+    only its runner reports the check."""
+    exact = next((j for j in jobs if check in j['contexts']), None)
+    if exact is not None:
+        return exact
+    by_id = next((j for j in jobs if check == j['id']), None)
+    if by_id is not None:
+        return by_id
+    if ' / ' not in check:
+        # A plain context that no job reports names no reusable caller: an
+        # unnamed caller's name (None) must not match it.
+        return None
+    # The caller's own context is its name (which may contain " / ") or,
+    # without one, its id. A prefix whose remainder is a called context that
+    # caller knows wins, effective names before ids; otherwise the longest
+    # matching prefix keeps that caller's aggregate.
+    callers = [j for j in jobs if j['uses']]
+    keyings = ((lambda j: j['name'] or j['id']), (lambda j: j['id']))
+    for key_of in keyings:
+        for job in callers:
+            key = key_of(job)
+            if check.startswith(key + ' / ') and check[len(key) + 3:] in job.get('calledPullOverrides', {}):
+                return dict(job, pullOverrides=job['calledPullOverrides'][check[len(key) + 3:]])
+    for key_of in keyings:
+        matching = [(len(key_of(j)), j) for j in callers if check.startswith(key_of(j) + ' / ')]
+        if matching:
+            return max(matching, key=lambda item: item[0])[1]
+    return None
+
+
 def _anonymous_pull_note(job, containers, notes):
     """A review note (issue #1376) when the required CI job's tests likely
     pull container images from Docker Hub anonymously: a verified module's
     tests start containers or use a framework's container services, and the
-    job's workflow names no image-name override and runs no registry login.
-    It is advice only: the manifest is still proposed, and the merge
-    controller's infrastructure retry still applies."""
-    if not containers or job is None or not job['anonymousPulls']:
+    job's workflow names no image-name override that covers them and runs no
+    registry login. Each containers entry is (text, service identities,
+    other pulls) for one module: a *_DEVSERVICES_IMAGE_NAME variable covers
+    only the pulls of its own service (_DEVSERVICES_IDENTITY), so every
+    module's service identities need a variable each, matched by identity
+    rather than counted; a service of unknown identity (None) and the pulls
+    no variable can reach (Testcontainers, a container image build) stay
+    uncovered. It is advice only: the manifest is still proposed, and the
+    merge controller's infrastructure retry still applies."""
+    if not containers or job is None:
         return
+    overrides = job['pullOverrides']
+    if overrides is None:
+        return
+    provided = {}
+    for variable in overrides:
+        for pattern, identity in _DEVSERVICES_IDENTITY:
+            if pattern.fullmatch(variable):
+                provided[identity] = provided.get(identity, 0) + 1
+
+    def covered(services, other):
+        if other or None in services:
+            return False
+        return all(services.count(identity) <= provided.get(identity, 0) for identity in set(services))
+
+    if all(covered(item[1], item[2]) for item in containers):
+        return
+    if overrides:
+        missing = ('names only the per-service override%s %s, which do not cover every pull'
+                   % ('s' if len(overrides) > 1 else '', ', '.join(sorted(overrides))))
+    else:
+        missing = 'names no image-name override'
     notes.append('WARNING: the required CI job %s (%s) runs tests that pull container images (%s), and the workflow '
-                 'names no image-name override (TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX or a *_DEVSERVICES_IMAGE_NAME '
-                 'variable) and has no registry login step (docker/login-action or docker login), so it pulls from '
+                 '%s (a *_DEVSERVICES_IMAGE_NAME variable covers one service each; '
+                 'TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX covers them all) and has no registry login step '
+                 '(docker/login-action or docker login), so it pulls from '
                  'Docker Hub anonymously. On a shared GitHub-hosted runner anonymous pulls can hit Docker Hub\'s '
                  'per-IP rate limit and fail the check with 429 Too Many Requests before the candidate\'s code '
                  'runs. Point the job at a mirror or log in: '
                  'docs/bring-your-own-repository.md#avoid-anonymous-docker-hub-pulls-in-required-ci'
-                 % (_visible(job['id']), _visible(job['workflow']), ', '.join(containers)))
+                 % (_visible(job['id']), _visible(job['workflow']),
+                    ', '.join(item[0] for item in containers), missing))
 
 
 # ------------------------------------------------------------- ecosystems ---
@@ -2001,10 +2295,13 @@ def _fit_modules(ecosystem, root, modules, notes, plan=None):
 
 def _jvm(ecosystem, root, modules, notes, containers=None):
     """verification, publication and testGlobs of a Maven or Gradle
-    repository. containers, when a list, receives '<module> (<what>)' for
-    each verified module whose tests pull container images in CI: the Docker
-    scan's findings, a framework's container services (Quarkus Dev Services)
-    and the service backends the proposal declares no service for."""
+    repository. containers, when a list, receives ('<module> (<what>)',
+    service identities, other pulls) for each verified module whose tests
+    pull container images in CI: the Docker scan's findings, a framework's
+    container services (Quarkus Dev Services) and the service backends the
+    proposal declares no service for. The identities (None when unknown) let
+    the anonymous-pull note match the per-service image variables that cover
+    them; the other pulls no such variable can reach."""
     detected = {}
     if ecosystem == 'maven':
         plan, docker_notes, sources = _docker_plan(root, modules, detected)
@@ -2031,12 +2328,14 @@ def _jvm(ecosystem, root, modules, notes, containers=None):
     quarkus = False
     verified = []
     marks = {}
+    quarkus_modules = set()
     for module in modules:
         verified.append(module)
         build = 'pom.xml' if ecosystem == 'maven' else ('build.gradle.kts' if (root / _prefix(module) / 'build.gradle.kts').is_file() else 'build.gradle')
         text = _read(root / _prefix(module) / build)
         if 'io.quarkus' in text:
             quarkus = True
+            quarkus_modules.add(module)
             if 'quarkus-opentelemetry' in text:
                 env['QUARKUS_OTEL_SDK_DISABLED'] = 'true'
         for marker, what in (('quarkus-jdbc-mysql', 'MySQL'), ('quarkus-jdbc-mariadb', 'MariaDB'),
@@ -2110,7 +2409,13 @@ def _jvm(ecosystem, root, modules, notes, containers=None):
         for module in modules:
             found = ([detected[module]] if module in detected else []) + marks.get(module, [])
             if found:
-                containers.append('%s (%s)' % (_visible(module), '; '.join(found)))
+                # Only Quarkus Dev Services pulls have a per-service image
+                # variable; a service of another framework has no known
+                # identity, so no such variable covers it.
+                identities = [_SERVICE_IDENTITY.get(item) if module in quarkus_modules else None
+                              for item in found if item in _SERVICE_IDENTITY or item.endswith(' service')]
+                containers.append(('%s (%s)' % (_visible(module), '; '.join(found)),
+                                   identities, len(found) - len(identities)))
     for module in modules:
         notes.extend(docker_notes.get(module, []))
     _case_notes(sum(_planned_cases(sources[m], plan.get(m)) for m in modules), modules, notes)
@@ -2391,7 +2696,10 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None,
         publication['outOfScopeModules'] = outside
     outside_note = len(notes)
     if check:
-        contexts, job = [check], None
+        contexts = [check]
+        # Attribute the job an explicit --check names so its pull overrides
+        # are judged like any required check's; an unknown name cannot be.
+        job = _check_job(found['workflowJobs'], check)
         _runner_notes(found['workflowJobs'], contexts, notes)
     else:
         contexts, job = _required_checks(found, ecosystem, notes)

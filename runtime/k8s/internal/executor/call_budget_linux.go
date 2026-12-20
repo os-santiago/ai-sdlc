@@ -48,34 +48,48 @@ const callPublishAttempts = 3
 // variable only for tests.
 var callPublishPause = 250 * time.Millisecond
 
-// callPublishSleep is how PublishCallBudget pauses between tries; a variable
-// only for tests.
-var callPublishSleep = time.Sleep
+// callBudgetPublish links the marker; a variable only so the retry's tests
+// substitute it.
+var callBudgetPublish = publishControl
 
 // PublishCallBudget links the call budget marker exclusively, like
-// PublishStop: a second marker, or one already present, is refused.
-func PublishCallBudget(parent string, c CallBudget) error {
+// PublishStop: a second marker, or one already present, is refused. The
+// retry's pause runs under the refused request's context, so a cancelled
+// request cuts the wait short.
+func PublishCallBudget(ctx context.Context, parent string, c CallBudget) error {
 	if !c.valid() {
 		return ErrInvalid
 	}
 	raw, _ := json.Marshal(c)
-	return publishRetried(callPublishAttempts, callPublishPause, func() error {
-		return publishControl(parent, "call-budget", raw)
+	return publishRetried(ctx, callPublishAttempts, callPublishPause, func() error {
+		return callBudgetPublish(parent, "call-budget", raw)
 	})
 }
 
 // publishRetried calls publish at most attempts times, pausing between
 // tries: a marker publication that fails transiently inside a request gets
 // a few tries there rather than only on the agent's next request, which may
-// never come. The last error is returned, so a permanent failure is refused
-// after the same bound.
-func publishRetried(attempts int, pause time.Duration, publish func() error) error {
+// never come. The pause ends early when ctx does — the request the retry
+// runs inside may be cancelled — and the publication then gets one last
+// immediate try instead of the remaining pauses, so a cancelled request
+// still leaves the marker when it can. The last error is returned, so a
+// permanent failure is refused after the same bound.
+func publishRetried(ctx context.Context, attempts int, pause time.Duration, publish func() error) error {
 	for n := 1; ; n++ {
 		err := publish()
 		if err == nil || n >= attempts {
 			return err
 		}
-		callPublishSleep(pause)
+		timer := time.NewTimer(pause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if publish() == nil {
+				return nil
+			}
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
