@@ -278,8 +278,11 @@ To find the pulls, search the required workflow's last log for `Pulling docker
 image`, `Pulling from` or `docker.io/`. `init-manifest`'s review notes warn
 when a verified module's tests pull container images (Testcontainers, or a
 framework's container services such as Quarkus Dev Services) and the required
-check's workflow names no image-name override and runs no registry login
-step. The warning is advice only: onboarding still proposes the manifest,
+check's job names no image-name override that covers them and runs no
+registry login step. A `*_DEVSERVICES_IMAGE_NAME` variable counts only for
+its own service (the datasource, Kafka or MongoDB), and for a job that calls a
+local reusable workflow the called jobs that run the tests are checked, each
+with its own environment. The warning is advice only: onboarding still proposes the manifest,
 and the merge controller's infrastructure retry still applies.
 
 ## 4. Check it locally before installing

@@ -1641,6 +1641,85 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         _, notes = self.propose(self.base(), check='some-other-check')
         self.assertFalse(self.warning(notes))
 
+    def test_called_workflow_reads_never_change_the_required_check(self):
+        # Reading a `uses` job's called workflow is advice: it has its own
+        # budget and reads each file once, so a large called workflow, even
+        # called by many jobs, never hides a later workflow from discovery
+        # nor changes merge.required (#1516 audit).
+        jobs = ''.join('  job%d:\n    uses: ./.github/workflows/reusable.yml\n' % i for i in range(10))
+        files = self.base('name: ci\non: [pull_request]\njobs:\n' + jobs)
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n  hi:\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: echo hi\n# ' + 'x' * 220000 + '\n')
+        files['.github/workflows/z.yml'] = self.CI
+        manifest, notes = self.propose(files)
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
+        self.assertIn('build (z.yml)', self.warning(notes))
+        _, notes = self.propose(files, check='build')
+        self.assertIn('build (z.yml)', self.warning(notes))
+        # Distinct called files are charged to the advisory budget, never to
+        # discovery: ten 150 kB called workflows fit discovery's budget, and
+        # reading each again for advice must not push z.yml out of it.
+        del files['.github/workflows/reusable.yml']
+        for i in range(10):
+            files['.github/workflows/reusable%d.yml' % i] = (
+                'name: reusable\non: [workflow_call]\njobs:\n  hi:\n    runs-on: ubuntu-latest\n'
+                '    steps:\n      - run: echo hi\n# ' + 'x' * 150000 + '\n')
+        files['.github/workflows/ci.yml'] = 'name: ci\non: [pull_request]\njobs:\n' + ''.join(
+            '  job%d:\n    uses: ./.github/workflows/reusable%d.yml\n' % (i, i) for i in range(10))
+        manifest, notes = self.propose(files)
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
+        self.assertIn('build (z.yml)', self.warning(notes))
+
+    def test_a_called_test_job_is_judged_on_its_own_effective_environment(self):
+        # Only the called jobs that run tests decide, each with the called
+        # workflow's env plus its own block; comments, and a sibling job's
+        # login or prefix, cover nothing (#1516 audit).
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        test_job = '  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./mvnw -B verify\n'
+        variants = [
+            test_job + '# docker login\n',
+            test_job + '      # TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n',
+            test_job + '      - run: echo hi  # docker login\n',
+            test_job + '  publish:\n    runs-on: ubuntu-latest\n    steps:\n'
+                       '      - uses: docker/login-action@v3\n      - run: docker push example/orders\n',
+            test_job + '  publish:\n    runs-on: ubuntu-latest\n'
+                       '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+                       '    steps:\n      - run: echo publish\n',
+        ]
+        for jobs in variants:
+            files['.github/workflows/reusable.yml'] = 'name: reusable\non: [workflow_call]\njobs:\n' + jobs
+            _, notes = self.propose(files)
+            self.assertIn('build (ci.yml)', self.warning(notes), jobs)
+        # The test job's own login, or the called workflow's env, still covers it.
+        for jobs, env in ((test_job.replace('    steps:\n', '    steps:\n      - uses: docker/login-action@v3\n'), ''),
+                          (test_job, 'env:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n')):
+            files['.github/workflows/reusable.yml'] = 'name: reusable\non: [workflow_call]\n' + env + 'jobs:\n' + jobs
+            _, notes = self.propose(files)
+            self.assertFalse(self.warning(notes), jobs)
+        # A trailing comment never counts in the caller's own job either.
+        _, notes = self.propose(self.base(self.CI + '# docker login\n'))
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
+    def test_devservices_overrides_match_service_identities_not_counts(self):
+        # A variable for an unrelated service (Redis) does not cover Kafka,
+        # even when the number of variables equals the number of services.
+        quarkus = {'pom.xml': pom('orders', QUARKUS + ['io.quarkus:quarkus-jdbc-postgresql',
+                                                       'io.quarkus:quarkus-messaging-kafka']),
+                   'src/main/java/org/example/Orders.java': 'package org.example;\nclass Orders {}\n',
+                   self.TESTS + 'OrdersTest.java': 'package org.example;\nclass OrdersTest { @Test void a() {} }\n'}
+        env = ('    env:\n      QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/postgres:18\n'
+               '      QUARKUS_REDIS_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/redis:7\n')
+        files = dict(quarkus, **{'.github/workflows/ci.yml': self.CI.replace('    steps:', env + '    steps:')})
+        _, notes = self.propose(files)
+        self.assertIn('a Kafka service', self.warning(notes))
+        # Kafka's own variable, without PostgreSQL's, leaves the datasource uncovered.
+        env = '    env:\n      QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/kafka:7\n' \
+              '      QUARKUS_REDIS_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/redis:7\n'
+        files['.github/workflows/ci.yml'] = self.CI.replace('    steps:', env + '    steps:')
+        self.assertTrue(self.warning(self.propose(files)[1]))
+
     def test_an_override_in_another_job_does_not_silence_the_required_one(self):
         # Jobs run on separate runners: the required job's pulls stay
         # anonymous whatever another job logs into or prefixes.

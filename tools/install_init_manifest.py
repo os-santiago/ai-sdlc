@@ -481,6 +481,11 @@ def _workflow_jobs(root):
     except OSError:
         return jobs
     budget = MAX_WORKFLOW_BYTES
+    # Called workflows are read for advice only (the anonymous-pull note):
+    # their own budget and a per-file cache keep those reads from ever
+    # hiding a workflow from discovery, so they cannot change the required
+    # check (#1516).
+    called_cache, called_budget = {}, [MAX_WORKFLOW_BYTES]
     for workflow in sorted(workflows)[:MAX_WORKFLOWS]:
         text = _read(workflow)[:budget]
         budget -= len(text)
@@ -499,21 +504,56 @@ def _workflow_jobs(root):
                 # A job that calls a reusable workflow has no steps of its
                 # own, and the caller's environment does not reach the call:
                 # the pulls happen inside the called workflow. A local
-                # `uses: ./path` is read inside the checkout, within the same
-                # workflow budget; a call elsewhere cannot be read here, so
-                # the block alone decides.
-                scan = list(block)
-                if uses.startswith('./') and budget > 0:
-                    target = root / uses[2:].split('@', 1)[0]
-                    if os.path.realpath(target).startswith(os.path.realpath(root) + os.sep):
-                        called = _read(target)[:budget]
-                        budget -= len(called)
-                        scan += called.splitlines()
-                job['pullOverrides'] = _anonymous_pulls(scan)
+                # `uses: ./path` is read inside the checkout; a call
+                # elsewhere cannot be read here, so the block alone decides.
+                called = _called_workflow(root, uses, called_cache, called_budget)
+                job['pullOverrides'] = (_called_pull_overrides(called) if called is not None
+                                        else _anonymous_pulls(block))
             else:
                 job['pullOverrides'] = _anonymous_pulls(environment + block)
             jobs.append(job)
     return jobs
+
+
+def _called_workflow(root, uses, cache, budget):
+    """The text of the local reusable workflow a job-level `uses: ./path`
+    names, or None (a call outside the checkout, an unreadable file, an
+    exhausted budget). Each file is read once (cache, keyed by its real
+    path) and charged to budget, a one-item list separate from discovery's."""
+    if not uses.startswith('./'):
+        return None
+    target = os.path.realpath(root / uses[2:].split('@', 1)[0])
+    if not target.startswith(os.path.realpath(root) + os.sep):
+        return None
+    if target not in cache:
+        text = _read(Path(target))[:budget[0]] if budget[0] > 0 else None
+        if text is not None:
+            budget[0] -= len(text)
+        cache[target] = text
+    return cache[target]
+
+
+def _called_pull_overrides(text):
+    """pullOverrides (see _anonymous_pulls) of a call to the reusable
+    workflow text. Every called job runs on its own runner with the called
+    workflow's env and its own block, so each is judged separately; the jobs
+    that run tests decide (every job when none visibly does), and the call
+    is covered only as far as all of them are."""
+    lines = text.splitlines()
+    environment = _child(lines, 'env')
+    judged = []
+    for job_id, block in _job_blocks(text):
+        job = _job(job_id, block)
+        overrides = _anonymous_pulls(block if job['uses'] else environment + block)
+        tests = max((_test_score(job, ecosystem) for ecosystem in set(_BUILD_TOOLS) | set(_TEST_STEP)), default=0)
+        judged.append((tests > 0, overrides))
+    relevant = [o for runs_tests, o in judged if runs_tests] or [o for _, o in judged]
+    uncovered = [o for o in relevant if o is not None]
+    if not relevant:
+        return set()
+    if not uncovered:
+        return None
+    return set.intersection(*uncovered)
 
 
 def _significant(lines):
@@ -940,9 +980,17 @@ def _visible(text):
 # (issue #1376): a registry login step in the job itself, Testcontainers'
 # prefix in the environment that reaches it (which covers every pull), or a
 # *_DEVSERVICES_IMAGE_NAME variable — one service's pulls each, so the
-# caller compares their count with the pulls the job makes.
+# caller matches each variable's service with the services the tests pull.
 _HUB_IMAGE_NAME_PREFIX = re.compile(r'\b[A-Z][A-Z0-9_]*_HUB_IMAGE_NAME_PREFIX\b')
 _DEVSERVICES_IMAGE_NAME = re.compile(r'\b[A-Z][A-Z0-9_]*_DEVSERVICES_IMAGE_NAME\b')
+# The service a framework's per-service image variable renames: a Quarkus
+# Dev Services variable covers only the pulls of that service's identity.
+_DEVSERVICES_IDENTITY = ((re.compile(r'QUARKUS_DATASOURCE(?:_[A-Z0-9_]+)?_DEVSERVICES_IMAGE_NAME'), 'datasource'),
+                         (re.compile(r'QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME'), 'kafka'),
+                         (re.compile(r'QUARKUS_MONGODB_DEVSERVICES_IMAGE_NAME'), 'mongodb'))
+# The identity of each Quarkus Dev Services pull the module scan reports.
+_SERVICE_IDENTITY = {'Quarkus Dev Services': 'datasource', 'a MySQL service': 'datasource',
+                     'a MariaDB service': 'datasource', 'a Kafka service': 'kafka', 'a MongoDB service': 'mongodb'}
 _REGISTRY_LOGIN = re.compile(r'\bdocker/login-action\b|\bdocker\s+login\b')
 
 
@@ -952,7 +1000,8 @@ def _anonymous_pulls(lines):
     *_HUB_IMAGE_NAME_PREFIX covers every pull; otherwise the set of the
     distinct per-service *_DEVSERVICES_IMAGE_NAME variables they define,
     possibly empty — each one covers only its own service's pulls."""
-    text = '\n'.join(lines)
+    # Comments name nothing the runner sees: a `# docker login` covers no pull.
+    text = '\n'.join(_uncomment(line) for line in lines)
     if _HUB_IMAGE_NAME_PREFIX.search(text) or _REGISTRY_LOGIN.search(text):
         return None
     return set(_DEVSERVICES_IMAGE_NAME.findall(text))
@@ -1334,19 +1383,31 @@ def _anonymous_pull_note(job, containers, notes):
     pull container images from Docker Hub anonymously: a verified module's
     tests start containers or use a framework's container services, and the
     job's workflow names no image-name override that covers them and runs no
-    registry login. Each containers entry is (text, service pulls, other
-    pulls): a *_DEVSERVICES_IMAGE_NAME variable covers only its own
-    service's pulls, so the job's variables must cover every service pull
-    and no pull they cannot reach (Testcontainers, a container image build)
-    may remain. It is advice only: the manifest is still proposed, and the
+    registry login. Each containers entry is (text, service identities,
+    other pulls) for one module: a *_DEVSERVICES_IMAGE_NAME variable covers
+    only the pulls of its own service (_DEVSERVICES_IDENTITY), so every
+    module's service identities need a variable each, matched by identity
+    rather than counted; a service of unknown identity (None) and the pulls
+    no variable can reach (Testcontainers, a container image build) stay
+    uncovered. It is advice only: the manifest is still proposed, and the
     merge controller's infrastructure retry still applies."""
     if not containers or job is None:
         return
     overrides = job['pullOverrides']
     if overrides is None:
         return
-    service_pulls = sum(item[1] for item in containers)
-    if not any(item[2] for item in containers) and len(overrides) >= service_pulls:
+    provided = {}
+    for variable in overrides:
+        for pattern, identity in _DEVSERVICES_IDENTITY:
+            if pattern.fullmatch(variable):
+                provided[identity] = provided.get(identity, 0) + 1
+
+    def covered(services, other):
+        if other or None in services:
+            return False
+        return all(services.count(identity) <= provided.get(identity, 0) for identity in set(services))
+
+    if all(covered(item[1], item[2]) for item in containers):
         return
     if overrides:
         missing = ('names only the per-service override%s %s, which do not cover every pull'
@@ -1926,11 +1987,12 @@ def _fit_modules(ecosystem, root, modules, notes, plan=None):
 def _jvm(ecosystem, root, modules, notes, containers=None):
     """verification, publication and testGlobs of a Maven or Gradle
     repository. containers, when a list, receives ('<module> (<what>)',
-    service pulls, other pulls) for each verified module whose tests pull
-    container images in CI: the Docker scan's findings, a framework's
+    service identities, other pulls) for each verified module whose tests
+    pull container images in CI: the Docker scan's findings, a framework's
     container services (Quarkus Dev Services) and the service backends the
-    proposal declares no service for. The count lets the anonymous-pull note
-    tell pulls a per-service image variable can cover from the rest."""
+    proposal declares no service for. The identities (None when unknown) let
+    the anonymous-pull note match the per-service image variables that cover
+    them; the other pulls no such variable can reach."""
     detected = {}
     if ecosystem == 'maven':
         plan, docker_notes, sources = _docker_plan(root, modules, detected)
@@ -1957,12 +2019,14 @@ def _jvm(ecosystem, root, modules, notes, containers=None):
     quarkus = False
     verified = []
     marks = {}
+    quarkus_modules = set()
     for module in modules:
         verified.append(module)
         build = 'pom.xml' if ecosystem == 'maven' else ('build.gradle.kts' if (root / _prefix(module) / 'build.gradle.kts').is_file() else 'build.gradle')
         text = _read(root / _prefix(module) / build)
         if 'io.quarkus' in text:
             quarkus = True
+            quarkus_modules.add(module)
             if 'quarkus-opentelemetry' in text:
                 env['QUARKUS_OTEL_SDK_DISABLED'] = 'true'
         for marker, what in (('quarkus-jdbc-mysql', 'MySQL'), ('quarkus-jdbc-mariadb', 'MariaDB'),
@@ -2036,10 +2100,13 @@ def _jvm(ecosystem, root, modules, notes, containers=None):
         for module in modules:
             found = ([detected[module]] if module in detected else []) + marks.get(module, [])
             if found:
-                service_pulls = sum(1 for item in found
-                                    if item == 'Quarkus Dev Services' or item.endswith(' service'))
+                # Only Quarkus Dev Services pulls have a per-service image
+                # variable; a service of another framework has no known
+                # identity, so no such variable covers it.
+                identities = [_SERVICE_IDENTITY.get(item) if module in quarkus_modules else None
+                              for item in found if item in _SERVICE_IDENTITY or item.endswith(' service')]
                 containers.append(('%s (%s)' % (_visible(module), '; '.join(found)),
-                                   service_pulls, len(found) - service_pulls))
+                                   identities, len(found) - len(identities)))
     for module in modules:
         notes.extend(docker_notes.get(module, []))
     _case_notes(sum(_planned_cases(sources[m], plan.get(m)) for m in modules), modules, notes)
