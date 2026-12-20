@@ -191,7 +191,7 @@ class Server(unittest.TestCase):
         self.assertEqual(vulnerability['scores'][0]['cvss_v3']['vectorString'],
                          'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L')
         self.assertEqual(vulnerability['scores'][0]['cvss_v3']['baseScore'], 5.3)
-        self.assertEqual(vulnerability['product_status'], {'known_affected': ['opentelemetry-api-1.62.0'],
+        self.assertEqual(vulnerability['product_status'], {'known_affected': ['opentelemetry-api-1.57.0'],
                                                            'fixed': ['opentelemetry-api-1.67.0']})
         self.assertEqual(vulnerability['remediations'][0]['category'], 'vendor_fix')
         self.assertEqual(vulnerability['remediations'][0]['details'], 'Upgrade to 1.67.0.')
@@ -215,7 +215,7 @@ class Server(unittest.TestCase):
         [obs] = vuln_parsers.parse_envelope(envelope)
         self.assertEqual((obs['provider'], obs['tool'], obs['severity']), ('lightwell', 'csaf-vex', 'medium'))
         self.assertEqual(obs['package']['name'], 'io.opentelemetry:opentelemetry-api')
-        self.assertEqual((obs['package']['versions'], obs['package']['fixedVersion']), (['1.62.0'], '1.67.0'))
+        self.assertEqual((obs['package']['versions'], obs['package']['fixedVersion']), (['1.57.0'], '1.67.0'))
         self.assertEqual((obs['cve'], obs['ghsa'], obs['cwe']), (['CVE-2026-118259'], ['GHSA-ccrj-gw8r-854m'], ['CWE-1333']))
 
     # ------------------------------------------------------------ official schemas
@@ -278,7 +278,7 @@ class Documents(unittest.TestCase):
                 self.assertTrue(vulnerability.get('cve') or vulnerability.get('ids'))  # 6.1.27.8
                 observations = vuln_parsers.parse_csaf_vex(document)
                 self.assertEqual([(o['package']['versions'], o['package']['fixedVersion']) for o in observations],
-                                 [(['1.62.0'], '1.67.0')])
+                                 [(['1.57.0'], '1.67.0')])
 
     def test_documents_are_deterministic(self):
         first = sim.Site(sim.validate_catalog(catalog()), PUBLIC).documents

@@ -1262,7 +1262,7 @@ cover them.
   --runtime-class kata --tekton-ci \
   [--tekton-ci-node-selector KEY=VALUE] [--tekton-ci-pipelines-operator-user USER] \
   [--admin-group NAME] [--configure-openshift-pipelines] \
-  [--vulnerability-intake --vulnerability-intake-login BOT]
+  [--vulnerability-intake --vulnerability-intake-login BOT [--vulnerability-intake-policy POLICY.json]]
 ```
 
 On OpenShift:
@@ -1445,8 +1445,12 @@ suspended. Unsuspend it with `kubectl patch` once the Secrets exist; a later
 `local` keeps whatever suspend value it finds. The API addresses are read only
 at install time: if the control plane's addresses change, run `local` again
 to refresh the egress policy. Triage stays
-rule-based: model triage and policy documents remain options of the render
-command. The operator still creates the `vulnerability-intake-github-read`
+rule-based: model triage remains an option of the render command. The issue
+policy is the default one with the login, or the
+`ai-sdlc.vulnerability-intake-policy/v1` file of
+`--vulnerability-intake-policy` (`install.vulnerabilityIntake.policy` in an up
+configuration, relative to that file). It is validated before any change, and
+its `intakeLogin` must be unset or equal the login. The operator still creates the `vulnerability-intake-github-read`
 and `vulnerability-intake-issues` Secrets
 ([vulnerability-intake.md](../architecture/vulnerability-intake.md)). The
 installer never creates or reads them.

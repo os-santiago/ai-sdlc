@@ -755,6 +755,34 @@ class ConfigTests(Base):
         self.assertEqual(up.installer_args(config, 'status')[0], 'status')
         self.assertNotIn('--profile', up.installer_args(config, 'status'))
 
+    def test_vulnerability_intake_policy_is_a_path_relative_to_the_configuration(self):
+        """#1542: install.vulnerabilityIntake.policy names the installed pipeline's issue policy file; up
+        resolves it against the configuration's directory and passes it to the installer, which validates
+        its content offline before any change (vulnerability_intake_install.installer_policy)."""
+        import jsonschema
+        schema = json.loads(up.SCHEMA.read_text())
+        path = self.write(install={'vulnerabilityIntake': {'login': 'intake-bot', 'policy': 'intake-policy.json'}})
+        jsonschema.validate(json.loads(path.read_text()), schema)
+        config = up.load(path)
+        resolved = str((self.dir / 'intake-policy.json').resolve())
+        self.assertEqual(config['install']['vulnerabilityIntake']['policy'], resolved)
+        for command in ('local', 'plan'):
+            argv = up.installer_args(config, command)
+            self.assertEqual(argv[argv.index('--vulnerability-intake-policy') + 1], resolved)
+            self.assertEqual(argv[argv.index('--vulnerability-intake-login') + 1], 'intake-bot')
+        self.assertNotIn('--vulnerability-intake-policy',
+                         up.installer_args(up.load(self.write(install={'vulnerabilityIntake': {'login': 'intake-bot'}}))))
+        for intake, message in (({'login': 'intake-bot', 'policy': ''}, 'must be a non-empty string'),
+                                ({'login': 'intake-bot', 'policy': 7}, 'must be a non-empty string'),
+                                ({'login': 'intake-bot', 'policyDocument': {}}, 'unknown fields: policyDocument')):
+            config = json.loads(EXAMPLE.read_text())
+            config['install']['vulnerabilityIntake'] = intake
+            with self.subTest(intake=intake):
+                with self.assertRaisesRegex(ValueError, message):
+                    up.validate(config)
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(config, schema)
+
     def test_admission_feedback_is_on_with_publication_unless_opted_out(self):
         # The example enables it explicitly; an absent field defaults to
         # install.publication; false opts out (docs/operations/admission-feedback.md).
@@ -817,7 +845,8 @@ class ConfigTests(Base):
         config = up.load(self.write(install={'deliveryRegistry': {'mode': 'external', 'host': 'r.example.net',
                                                                     'pushSecret': 'push', 'egressCIDRs': ['203.0.113.0/24'],
                                                                     'insecure': True},
-                                             'vulnerabilityIntake': {'login': 'bot'}, 'codexAuthFile': 'kubeconfig',
+                                             'vulnerabilityIntake': {'login': 'bot', 'policy': 'kubeconfig'},
+                                             'codexAuthFile': 'kubeconfig',
                                              'generationSteps': 48, 'tektonCINodeSelector': {'k': 'v'},
                                              'productionUrl': 'https://p.example/', 'skipModelProbe': True}))
         captured = {}

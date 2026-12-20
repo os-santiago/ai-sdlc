@@ -38,8 +38,11 @@ advisory -> exposed releases -> endpoints/environments -> decision and reason.
 
 Credentials are files: the Lightwell bearer token (sent only to the feed
 host), the Ortelius password (sent only in the login body to the Ortelius
-origin) and the GitHub tokens (passed to the intake by path). None is logged
-or written to the decision log.
+origin) and the GitHub credentials (passed to the intake by path). A GitHub
+credential file holds a plain token or the installer-managed credential.json
+document (ai-sdlc-github-client, ai-sdlc-publication-client), so the CronJob
+can mount those Secrets by reference. None is logged or written to the
+decision log.
 """
 import argparse
 import datetime
@@ -457,8 +460,14 @@ def already_filed(github, repository, document, policy_path, intake_login, proje
     if intake_login:
         policy_document = dict(policy_document or {'schema': issues.POLICY_SCHEMA}, intakeLogin=intake_login)
     policy = issues.load_policy(policy_document)
-    known = issues.existing_fingerprints(issues.list_intake_issues(github, repository, policy), policy['intakeLogin'])
-    if not findings or not all(f['fingerprint'] in known for f in findings):
+    listed = issues.list_intake_issues(github, repository, policy)
+    known = issues.existing_fingerprints(listed, policy['intakeLogin'])
+    # An open issue the intake filed unarmed does not count as filed when an enabled policy path may
+    # arm its finding now: the intake then re-plans it in place (vuln_issues.plan, issue #1542).
+    replannable = issues.replannable_fingerprints(listed, policy)
+    if not findings or not all(f['fingerprint'] in known and not (f['fingerprint'] in replannable
+                                                                  and issues.may_arm(f, policy))
+                               for f in findings):
         return None
     return sorted({f'#{known[f["fingerprint"]]["number"]} ({known[f["fingerprint"]]["state"]})' for f in findings})
 
@@ -506,6 +515,7 @@ def plan_summary(output_dir, repository):
     except (OSError, ValueError):
         return None
     created = plan.get('created') if isinstance(plan.get('created'), list) else []
+    updated = plan.get('updated') if isinstance(plan.get('updated'), list) else []
     return {
         'issues': [{'title': clean(i.get('title'), 200), 'armed': bool(i.get('armed')), 'kind': clean(i.get('kind'), 40)}
                    for i in plan.get('issues') or [] if isinstance(i, dict)],
@@ -515,6 +525,13 @@ def plan_summary(output_dir, repository):
         'created': [{'number': c['number'], 'title': clean(c.get('title'), 200),
                      'url': f'https://github.com/{repository}/issues/{c["number"]}'}
                     for c in created if isinstance(c, dict) and type(c.get('number')) is int],
+        # Re-planned unarmed issues (vuln_issues.plan updates); vuln_issues.update records whether each was
+        # updated or left alone because it changed since the listing.
+        'replanned': [{'number': u['number'], 'title': clean(u.get('title'), 200), 'armed': bool(u.get('armed'))}
+                      for u in plan.get('updates') or [] if isinstance(u, dict) and type(u.get('number')) is int],
+        'updated': [{'number': u['number'], 'updated': u.get('updated') is True,
+                     'url': f'https://github.com/{repository}/issues/{u["number"]}'}
+                    for u in updated if isinstance(u, dict) and type(u.get('number')) is int],
     }
 
 
@@ -721,12 +738,33 @@ def parser():
     run.add_argument('--min-severity', choices=TRIGGER_SEVERITIES,
                      help='skip advisories below this severity (overrides the mapping minSeverity; default medium)')
     run.add_argument('--advisory', help='only this feed entry id (for example LW-2026-0001)')
-    run.add_argument('--token-file', help='GitHub read credential (de-duplication check and intake reads)')
+    run.add_argument('--token-file', help='GitHub read credential: a token file or an installer-managed credential.json '
+                     '(de-duplication check and intake reads)')
     run.add_argument('--gh', action='store_true', help='local runs only: use the GitHub CLI login for reads')
-    run.add_argument('--issues-token-file', help='--mode create: credential with Issues: write, passed to the intake')
+    run.add_argument('--issues-token-file', help='--mode create: credential with Issues: write (a token file or an '
+                     'installer-managed credential.json), passed to the intake')
     run.add_argument('--intake-login', help='account that files intake issues; only its markers are trusted')
     run.add_argument('--decision-log', help='write the decision log here (default: stdout)')
     return p
+
+
+def check_credentials(args, mapping):
+    """Each GitHub credential file holds a plain token or the installer-managed credential.json
+    document (vuln_fetch.read_github_credential). A document is scoped to one repository, so every
+    mapped repository must be that one; the issues credential's account must be --intake-login, the
+    only account whose markers de-duplicate. Nothing of either file is logged."""
+    for path, what in ((args.token_file, 'the read credential'), (args.issues_token_file, 'the issues credential')):
+        if not path:
+            continue
+        credential = fetch.read_github_credential(path)
+        if credential['repository'] is not None:
+            others = sorted({c['repository'] for c in mapping['components'].values()} - {credential['repository']})
+            if others:
+                raise TriggerError(f'{what} is scoped to {credential["repository"]}, not to the mapped '
+                                   f'repositories {", ".join(others)}')
+        if (path == args.issues_token_file and credential['actorLogin'] and args.intake_login
+                and credential['actorLogin'].lower() != args.intake_login.lower()):
+            raise TriggerError('the issues credential belongs to another account than --intake-login')
 
 
 def main(argv=None, ortelius_opener=None, lightwell_opener=None, github=None, runner=run_intake):
@@ -752,11 +790,14 @@ def main(argv=None, ortelius_opener=None, lightwell_opener=None, github=None, ru
                 'intakeLogin': args.intake_login}
     try:
         mapping = load_mapping(args.mapping)
+        if args.token_file or args.issues_token_file:
+            check_credentials(args, mapping)
         ortelius = ortelius_client.Ortelius(args.ortelius_url, opener=ortelius_opener, user_agent='ai-sdlc-remediation-trigger')
         if args.ortelius_user:
             ortelius.login(args.ortelius_user, ortelius_client.read_password(args.ortelius_password_file))
         if github is None and (args.token_file or args.gh):
-            github = fetch.GitHub(fetch.read_token(args.token_file) if args.token_file else fetch.gh_token())
+            github = fetch.GitHub(fetch.read_github_credential(args.token_file)['token'] if args.token_file
+                                  else fetch.gh_token())
         log = evaluate(settings, mapping, ortelius, github=github, lightwell_opener=lightwell_opener, runner=runner)
     except (TriggerError, ortelius_client.OrteliusError, fetch.FetchError) as error:
         print(f'remediation-trigger: {error}', file=sys.stderr)

@@ -1127,6 +1127,7 @@ def _main(argv, stack):
     parser.add_argument('--configure-openshift-pipelines', action='store_true', default=None, help='local --platform openshift with --tekton-ci: set the reviewed Tekton feature flags in the operator\'s TektonConfig with one idempotent merge patch, after the other preflights and before any change of the installation (off by default: the preflight then names the gaps and prints the patch for the administrator). The patch is cluster-wide: it refuses inline specifications (Pipelines-as-Code), disables the cluster, bundles, git, http and hub resolvers and credential initialization, and makes TaskRun root filesystems read-only; use it only on a cluster dedicated to ai-sdlc. It is not rolled back if a later step fails')
     parser.add_argument('--vulnerability-intake', action='store_true', default=None, help='Apply the vulnerability intake pipeline for --repository into ai-sdlc-vuln-intake after Tekton CI (docs/architecture/vulnerability-intake.md), rendered for the platform; requires plan or local, --tekton-ci and --vulnerability-intake-login; its two operator Secrets are created by the operator, never by the installer')
     parser.add_argument('--vulnerability-intake-login', help='--vulnerability-intake: the account behind the issues credential (de-duplication trusts only its issues)')
+    parser.add_argument('--vulnerability-intake-policy', help='--vulnerability-intake: an ai-sdlc.vulnerability-intake-policy/v1 JSON file for the installed pipeline (default: the built-in policy); validated before any change, its intakeLogin must be unset or equal --vulnerability-intake-login')
     parser.add_argument('--tekton-ci-repository', action='append', help='Repository (owner/name) that gets its own Tekton CI Maven cache; repeatable; default: --repository')
     parser.add_argument('--tekton-ci-candidate-pods', type=int, help='Tekton CI candidate-code (build-test) pods that may run at once (1-32, default 1); checked against the node pid budget')
     parser.add_argument('--tekton-ci-fetch-pods', type=int, help='Tekton CI fetch pods that may run at once (1-32, default 1); checked against the node pid budget')
@@ -1335,7 +1336,7 @@ def _main(argv, stack):
             delivery['approval'] = {'required': True, **({'timeoutHours': args.delivery_approval_timeout_hours}
                                                          if args.delivery_approval_timeout_hours is not None else {})}
     intake_plan = None
-    if args.vulnerability_intake or args.vulnerability_intake_login is not None:
+    if args.vulnerability_intake or args.vulnerability_intake_login is not None or args.vulnerability_intake_policy is not None:
         # Offline and before any effect: the options and the rendering.
         import vulnerability_intake_install
         intake_plan = vulnerability_intake_install.installer_plan(args)
@@ -2204,7 +2205,9 @@ def _main(argv, stack):
                                                                     args.vulnerability_intake_login, args.platform,
                                                                     intake_endpoints,
                                                                     **({'storage_class': args.storage_class}
-                                                                       if args.storage_class else {}))
+                                                                       if args.storage_class else {}),
+                                                                    **({'policy_path': args.vulnerability_intake_policy}
+                                                                       if args.vulnerability_intake_policy else {}))
     if repository_manager:
         # After the chart (the Service's cluster IP) and Tekton CI (the
         # consumer namespace).

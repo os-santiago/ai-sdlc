@@ -38,7 +38,7 @@
         "vendor": "OpenTelemetry",
         "name": "OpenTelemetry Java API"
       },
-      "knownAffected": ["1.62.0"],
+      "knownAffected": ["1.57.0"],
       "fixed": ["1.67.0"],
       "affectedRange": {
         "introduced": "0",
