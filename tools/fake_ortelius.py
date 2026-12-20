@@ -5,11 +5,14 @@ releases, sync, graphql: syncedEndpoints, affectedReleases, release) on
 127.0.0.1 and records every request. It models behaviours verified on Ortelius
 v12.0.556: affectedReleases needs a severity and reports each release name's
 latest version only; a sync whose release omits the content SHA creates a
-second, SBOM-less copy of the release; re-posting an existing release wipes
-its SBOM. LocalOpener lets code under test keep its real https:// URLs
-(and their validation) while the requests go to local plain-HTTP servers; it
+second, SBOM-less copy of the release; re-posting an existing release with
+the identical SBOM (same SHA-256 over the raw sbom.content bytes) wipes its
+SBOM and CVE links, while one with a different SBOM replaces the SBOM
+(restapi/modules/releases/handlers.go, steps 3-6). LocalOpener lets code
+under test keep its real https:// URLs (and their validation) while the requests go to local plain-HTTP servers; it
 refuses redirects like the production openers. Standard library only.
 """
+import hashlib
 import http.server
 import json
 import re
@@ -22,6 +25,32 @@ import urllib.request
 
 def _version_key(version):
     return [int(p) if p.isdigit() else 0 for p in re.split(r'[.-]', version)]
+
+
+def _member_spans(text, start):
+    """{key: (start, end)} of the members of the JSON object at text[start], as raw character spans."""
+    decoder = json.JSONDecoder()
+    spans, i = {}, start + 1
+    while True:
+        while text[i] in ' \t\r\n,':
+            i += 1
+        if text[i] == '}':
+            return spans
+        key, i = decoder.raw_decode(text, i)
+        while text[i] in ' \t\r\n:':
+            i += 1
+        _, end = decoder.raw_decode(text, i)
+        spans[key] = (i, end)
+        i = end
+
+
+def raw_sbom_content(raw):
+    """The raw bytes of sbom.content in a release ingest body, as Ortelius (json.RawMessage) hashes them."""
+    text = raw.decode('utf-8')
+    start = len(text) - len(text.lstrip())
+    sbom_start, _ = _member_spans(text, start)['sbom']
+    content_start, content_end = _member_spans(text, sbom_start)['content']
+    return text[content_start:content_end].encode('utf-8')
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -68,7 +97,8 @@ class FakeOrtelius:
         self.reply_paths = {}  # path -> (HTTP status, raw body bytes) to return instead of the real answer
         self.content_shas = set()   # content SHAs of releases posted through /releases
         self.duplicates = []        # (name, version) copies created by a sync without the content SHA
-        self.wiped = []             # (name, version) whose SBOM a re-post wiped
+        self.wiped = []             # (name, version) whose SBOM an identical re-post wiped
+        self.replaced = []          # (name, version) whose SBOM a re-post with a different SBOM replaced
         self._server = None
 
     # ------------------------------------------------------------ data
@@ -134,10 +164,7 @@ class FakeOrtelius:
                     return self._reply(401, {'error': 'Invalid credentials'})
                 if self.path == '/api/v1/releases':
                     fake.posted_releases.append(body)
-                    sha = body.get('dockersha') if body.get('projecttype') == 'docker' else body.get('gitcommit')
-                    if sha in fake.content_shas:
-                        fake.wiped.append((body.get('name'), body.get('version')))
-                    fake.content_shas.add(sha)
+                    fake.ingest(body, raw)
                     return self._reply(201, {'success': True, 'message': 'Release and SBOM processed successfully'})
                 if self.path == '/api/v1/sync':
                     fake.posted_syncs.append(body)
@@ -160,6 +187,29 @@ class FakeOrtelius:
         self._server.daemon_threads = True
         threading.Thread(target=self._server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
         return self._server.server_address[1]
+
+    def ingest(self, body, raw):
+        """POST /releases: the release (name, version, content SHA) gets this SBOM. The same SBOM again
+        (same SHA-256 over the raw content bytes) wipes the release's SBOM and vulnerabilities."""
+        key = (body.get('name'), body.get('version'))
+        sha = body.get('dockersha') if body.get('projecttype') == 'docker' else body.get('gitcommit')
+        content = raw_sbom_content(raw)
+        sbom = {'contentsha': hashlib.sha256(content).hexdigest(),
+                'content': json.dumps(json.loads(content), separators=(',', ':'))}  # stored, re-serialized
+        existing = self.releases.get(key)
+        stored = existing['record'].get('sbom') if existing else None
+        if sha in self.content_shas and stored is not None and stored['contentsha'] == sbom['contentsha']:
+            self.wiped.append(key)
+            existing['record']['sbom'] = None
+            existing['vulnerabilities'] = []
+            return
+        if sha in self.content_shas:
+            self.replaced.append(key)
+        self.content_shas.add(sha)
+        if existing is None:
+            self.add_release(*key, docker_sha=body.get('dockersha'), git_commit=body.get('gitcommit'), sbom=sbom)
+        else:
+            existing['record']['sbom'] = sbom
 
     def stop(self):
         if self._server:

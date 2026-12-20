@@ -129,7 +129,9 @@ class Publish(unittest.TestCase):
                          ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}', '/api/v1/sync'])
         self.assertEqual(len(self.ortelius.posted_releases), 1)
         self.assertEqual(self.ortelius.wiped, [])
-        self.assertEqual(json.loads(out)['releaseResponse'], {'skipped': 'a release with this image digest already exists'})
+        self.assertEqual(json.loads(out)['releaseResponse'],
+                         {'skipped': 'a release with this image digest already exists '
+                                     '(--replace-sbom replaces its SBOM)'})
         self.assertEqual(self.ortelius.duplicates, [])
 
     def test_exists_lookup_failure_stops_before_any_write(self):
@@ -194,6 +196,208 @@ class Publish(unittest.TestCase):
                 self.ortelius.reply_paths['/api/v1/sync'] = (201, json.dumps({'success': True, 'errors': errors}).encode())
                 code, _, err = self.run_main()
                 self.assertEqual(code, 1, err)
+
+    def test_subject_digest_other_than_image_digest_is_refused_before_any_request(self):
+        """A stale SBOM of another image (syft writes the scanned reference's digest as the subject version)
+        is never published under this digest; a subject without a digest (a directory scan) still is."""
+        stale = json.loads(json.dumps(SBOM))
+        stale['metadata']['component']['version'] = 'sha256:' + 'ab' * 32
+        code, _, err = self.run_main(sbom=stale)
+        self.assertEqual(code, 2, err)
+        self.assertIn('another image digest', err)
+        self.assertEqual(self.ortelius.requests, [])
+        bound = json.loads(json.dumps(SBOM))
+        bound['metadata']['component']['version'] = DIGEST
+        code, out, err = self.run_main(sbom=bound)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['sbom']['subject'], DIGEST)
+
+
+def corrected(document):
+    """The document with the first Maven purl's groupId corrected, as sbom_quarkus_coordinates.py does."""
+    fixed = json.loads(json.dumps(document))
+    fixed['components'][0]['purl'] = 'pkg:maven/io.opentelemetry.fixed/opentelemetry-api@1.62.0'
+    return fixed
+
+
+class ReplaceSbom(unittest.TestCase):
+    """--replace-sbom: read the stored release and SBOM, refuse unless it is this release and the SBOM differs."""
+
+    def setUp(self):
+        Publish.setUp(self)
+        self.published = json.loads(json.dumps(SBOM))
+        self.published['metadata']['component']['version'] = DIGEST
+        self.published['serialNumber'] = 'urn:uuid:00000000-0000-4000-8000-000000000001'
+        self.published['metadata']['timestamp'] = '2026-12-20T10:00:00Z'
+        code, _, err = self.run_main(sbom=self.published)
+        self.assertEqual(code, 0, err)
+        self.ortelius.requests.clear()
+
+    def replace(self, sbom, *extra):
+        return self.run_main('--replace-sbom', *extra, sbom=sbom, base=REPLACE_BASE)
+
+    def run_main(self, *extra, sbom=None, base=None):
+        if base is None:
+            return Publish.run_main(self, *extra, sbom=sbom)
+        if sbom is not None:
+            (self.tmp / 'sbom.json').write_text(sbom if isinstance(sbom, str) else json.dumps(sbom))
+        argv = ['--ortelius-url', 'https://ortelius.test', '--ortelius-user', self.ortelius.username,
+                '--ortelius-password-file', str(self.tmp / 'password'), '--sbom', str(self.tmp / 'sbom.json'),
+                *base, *extra]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = publish.main(argv, opener=self.opener)
+        return code, out.getvalue(), err.getvalue()
+
+    def stored(self):
+        return self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['record']['sbom']
+
+    def assert_nothing_written(self):
+        self.assertEqual(len(self.ortelius.posted_releases), 1)  # the setUp publication only
+        self.assertEqual(self.ortelius.posted_syncs[1:], [])
+        self.assertEqual((self.ortelius.wiped, self.ortelius.replaced), ([], []))
+
+    def test_different_sbom_replaces_the_stored_one(self):
+        before = self.stored()
+        new = corrected(self.published)
+        code, out, err = self.replace(new)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([r['path'] for r in self.ortelius.requests],
+                         ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}', '/api/v1/graphql',
+                          '/api/v1/releases'])
+        self.assertIn('release(name: $name, version: $version)', self.ortelius.requests[2]['body']['query'])
+        self.assertEqual(self.ortelius.requests[2]['body']['variables'],
+                         {'name': 'os-santiago/otel-example-quarkus', 'version': '1.0.3'})
+        self.assertEqual(self.ortelius.replaced, [('os-santiago/otel-example-quarkus', '1.0.3')])
+        self.assertEqual(self.ortelius.wiped, [])
+        self.assertEqual(self.ortelius.posted_releases[-1]['sbom'], {'content': new})
+        self.assertEqual(len(self.ortelius.posted_syncs), 1)  # no sync for a replacement
+        result = json.loads(out)
+        self.assertEqual(result['replace'], {'previousSbomSha256': before['contentsha'],
+                                             'sbomSha256': self.stored()['contentsha']})
+        self.assertNotEqual(before['contentsha'], self.stored()['contentsha'])
+        self.assertEqual(publish.ortelius_client.sbom_content_sha256(new), self.stored()['contentsha'])
+        self.assertNotIn(self.ortelius.password, out + err)
+
+    def test_identical_sbom_is_refused(self):
+        """The identical re-post is the one that wipes the release's SBOM and CVE links."""
+        code, out, err = self.replace(self.published)
+        self.assertEqual(code, 3, err)
+        self.assertIn('identical to the stored one', err)
+        self.assertEqual(out, '')
+        self.assert_nothing_written()
+
+    def test_same_inventory_with_only_volatile_fields_changed_is_refused(self):
+        rerun = json.loads(json.dumps(self.published))
+        rerun['serialNumber'] = 'urn:uuid:00000000-0000-4000-8000-000000000002'
+        rerun['metadata']['timestamp'] = '2026-12-20T11:00:00Z'
+        code, _, err = self.replace(rerun)
+        self.assertEqual(code, 3, err)
+        self.assertIn('same inventory', err)
+        self.assert_nothing_written()
+
+    def test_missing_release_is_refused(self):
+        other = 'sha256:' + '1e' * 32
+        cases = {
+            'no release with this digest': (['--image-digest', other], other),
+            'no release with this name and version': (['--version', '1.0.4'], DIGEST),
+        }
+        for name, (extra, digest) in cases.items():
+            with self.subTest(name):
+                new = corrected(self.published)
+                new['metadata']['component']['version'] = digest
+                code, _, err = self.replace(new, *extra)
+                self.assertEqual(code, 3, err)
+                self.assertIn('publish it without --replace-sbom', err)
+                self.assert_nothing_written()
+
+    def test_read_error_fails_closed(self):
+        cases = {
+            'exists lookup HTTP 500': ('/api/v1/releases/exists', None),
+            'graphql HTTP 500': ('/api/v1/graphql', None),
+            'graphql error': ('/api/v1/graphql', {'data': None, 'errors': [{'message': 'boom'}]}),
+            'no release field': ('/api/v1/graphql', {'data': {}}),
+            'no sbom field': ('/api/v1/graphql', {'data': {'release': {'docker_sha': DIGEST, 'git_commit': COMMIT}}}),
+            'sbom without contentsha': ('/api/v1/graphql', {'data': {'release': {
+                'docker_sha': DIGEST, 'git_commit': COMMIT, 'sbom': {'content': '{}'}}}}),
+            'content not JSON': ('/api/v1/graphql', {'data': {'release': {
+                'docker_sha': DIGEST, 'git_commit': COMMIT, 'sbom': {'contentsha': '0' * 64, 'content': '{'}}}}),
+            'not JSON': ('/api/v1/graphql', b'<html>gateway</html>'),
+        }
+        for name, (path, body) in cases.items():
+            with self.subTest(name):
+                self.ortelius.fail_paths.clear()
+                self.ortelius.reply_paths.clear()
+                if path == '/api/v1/releases/exists':
+                    with unittest.mock.patch.object(publish.ortelius_client.Ortelius, 'release_exists',
+                                                    side_effect=publish.ortelius_client.OrteliusError(
+                                                        'Ortelius release lookup failed with HTTP 500')):
+                        code, _, err = self.replace(corrected(self.published))
+                elif body is None:
+                    self.ortelius.fail_paths[path] = 500
+                    code, _, err = self.replace(corrected(self.published))
+                else:
+                    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+                    self.ortelius.reply_paths[path] = (200, raw)
+                    code, _, err = self.replace(corrected(self.published))
+                self.assertEqual(code, 1, err)
+                self.assertIn('Ortelius', err)
+                self.assert_nothing_written()
+
+    def test_subject_mismatch_is_refused(self):
+        """The SBOM subject and the stored release must both be this image (and this commit)."""
+        unbound = corrected(self.published)
+        del unbound['metadata']['component']['version']
+        stale = corrected(self.published)
+        stale['metadata']['component']['version'] = 'sha256:' + 'ab' * 32
+        for name, sbom in {'SBOM without a subject digest': unbound, 'SBOM of another image': stale}.items():
+            with self.subTest(name):
+                self.ortelius.requests.clear()
+                code, _, err = self.replace(sbom)
+                self.assertEqual(code, 2, err)
+                self.assertIn('metadata.component.version', err)
+                self.assertEqual(self.ortelius.requests, [])
+        record = self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['record']
+        for name, (field, value, message) in {
+                'stored release of another image': ('docker_sha', 'sha256:' + 'cd' * 32, 'another image digest'),
+                'stored release of another commit': ('git_commit', 'f' * 40, 'another commit')}.items():
+            with self.subTest(name):
+                saved = record[field]
+                record[field] = value
+                code, _, err = self.replace(corrected(self.published))
+                record[field] = saved
+                self.assertEqual(code, 3, err)
+                self.assertIn(message, err)
+                self.assert_nothing_written()
+
+    def test_the_fake_wipes_on_an_identical_repost(self):
+        """The hazard the guard prevents, as modelled: the same SBOM posted again wipes SBOM and CVE links."""
+        self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['vulnerabilities'] = [{'cve_id': 'CVE-1'}]
+        client = publish.ortelius_client.Ortelius('https://ortelius.test', opener=self.opener)
+        client.post_release(self.ortelius.posted_releases[0])
+        self.assertEqual(self.ortelius.wiped, [('os-santiago/otel-example-quarkus', '1.0.3')])
+        self.assertIsNone(self.stored())
+        self.assertEqual(self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['vulnerabilities'], [])
+
+    def test_stored_release_without_sbom_is_refused(self):
+        self.ortelius.releases[('os-santiago/otel-example-quarkus', '1.0.3')]['record']['sbom'] = None
+        code, _, err = self.replace(corrected(self.published))
+        self.assertEqual(code, 3, err)
+        self.assertIn('no SBOM to compare with', err)
+        self.assert_nothing_written()
+
+    def test_replace_refuses_an_endpoint_and_dry_run_sends_nothing(self):
+        code, _, err = self.replace(corrected(self.published), '--endpoint', 'ai-sdlc-kind/otel-prod')
+        self.assertEqual(code, 2, err)
+        self.assertIn('drop --endpoint', err)
+        code, out, err = self.replace(corrected(self.published), '--dry-run')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.ortelius.requests, [])
+        self.assertIsNone(json.loads(out)['sync'])
+
+
+REPLACE_BASE = ['--name', 'os-santiago/otel-example-quarkus', '--version', '1.0.3', '--commit', COMMIT,
+                '--image-digest', DIGEST, '--repository', 'os-santiago/otel-example-quarkus']
 
 
 if __name__ == '__main__':

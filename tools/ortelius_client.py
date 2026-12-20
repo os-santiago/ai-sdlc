@@ -8,7 +8,7 @@ OSV vulnerability data. AI-SDLC uses four of its calls:
   GET  /api/v1/releases/exists      ?contentsha=<sha>: 200 exists, 404 absent
   POST /api/v1/releases             a release with an inline CycloneDX SBOM
   POST /api/v1/sync                 the releases deployed on an endpoint (with its environment)
-  POST /api/v1/graphql              syncedEndpoints, affectedReleases, release
+  POST /api/v1/graphql              syncedEndpoints, affectedReleases, release, release { sbom }
 
 Login is best effort, NOT a security boundary: Ortelius v12 signs its JWT with
 a hard-coded key and serves GraphQL reads and release/sync writes to anonymous
@@ -22,6 +22,7 @@ names (*.svc, *.svc.cluster.local) and loopback (a kubectl port-forward).
 Standard library only. Field names follow ortelius/ortelius v12 (graphql/
 modules/*/type.go, model/api.go); see docs/operations/inventory-driven-remediation.md.
 """
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -61,6 +62,16 @@ RELEASE = '''query Release($name: String!, $version: String!) {
     synced_endpoints { endpoint_name environment }
   }
 }'''
+
+# The stored SBOM of one release: contentsha is the SHA-256 (hex) Ortelius computed over the raw
+# sbom.content bytes it received; content is the stored document re-serialized as a JSON string.
+RELEASE_SBOM = '''query ReleaseSbom($name: String!, $version: String!) {
+  release(name: $name, version: $version) {
+    name version git_commit docker_sha
+    sbom { contentsha content }
+  }
+}'''
+SBOM_SHA = re.compile(r'[0-9a-f]{64}')
 
 
 class OrteliusError(RuntimeError):
@@ -111,6 +122,17 @@ def error_count(value):
     return value if type(value) is int and value >= 0 else None
 
 
+def encode_body(body):
+    """The JSON request body as sent. A nested value is serialized exactly as encode_body(value) would be."""
+    return json.dumps(body).encode('utf-8')
+
+
+def sbom_content_sha256(document):
+    """The SHA-256 (hex) Ortelius v12 records as an SBOM's contentsha when this client posts it: it hashes
+    the raw sbom.content bytes it receives (json.RawMessage, sbom.GetSBOMContentHash)."""
+    return hashlib.sha256(encode_body(document)).hexdigest()
+
+
 class Ortelius:
     def __init__(self, base_url, opener=None, seconds=SECONDS, user_agent='ai-sdlc-inventory'):
         self.base = validate_base_url(base_url)
@@ -129,7 +151,7 @@ class Ortelius:
         data = None
         if body is not None:
             headers['Content-Type'] = 'application/json'
-            data = json.dumps(body).encode('utf-8')
+            data = encode_body(body)
         if self._cookie:
             headers['Cookie'] = 'auth_token=' + self._cookie
         request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
@@ -226,6 +248,30 @@ class Ortelius:
         if row is not None and not isinstance(row, dict):
             raise OrteliusError(f'Ortelius release on {self.host} returned release in an unexpected shape')
         return row
+
+    def release_sbom(self, name, version):
+        """(release record, stored SBOM) of one release: (None, None) when Ortelius answers release: null.
+        The SBOM is None when the release has none, else {'contentsha': 64 hex, 'content': decoded JSON
+        object}. Any other shape raises: a caller about to replace the SBOM must fail closed."""
+        what = 'release SBOM read'
+        row = self._field(self.graphql(RELEASE_SBOM, {'name': name, 'version': version}, what), 'release', what)
+        if row is None:
+            return None, None
+        if not isinstance(row, dict) or 'sbom' not in row:
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned release in an unexpected shape')
+        stored = row['sbom']
+        if stored is None:
+            return row, None
+        if not isinstance(stored, dict) or not isinstance(stored.get('contentsha'), str) \
+                or not SBOM_SHA.fullmatch(stored['contentsha']) or not isinstance(stored.get('content'), str):
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned the SBOM in an unexpected shape')
+        try:
+            content = json.loads(stored['content'])
+        except (ValueError, RecursionError):
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned SBOM content that is not JSON') from None
+        if not isinstance(content, dict):
+            raise OrteliusError(f'Ortelius {what} on {self.host} returned SBOM content that is not an object')
+        return row, {'contentsha': stored['contentsha'], 'content': content}
 
     def post_release(self, payload):
         """Ingest a release with its SBOM. Only an answer that states success (success: true and no

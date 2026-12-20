@@ -12,9 +12,30 @@ publication"). Two Ortelius v12 calls:
   POST /api/v1/sync      {endpoint_name, endpoint: {name, endpoint_type, environment, org},
                           releases: [{release: {name, version, projecttype, gitcommit, dockersha}}]}
 
-Two Ortelius v12 behaviours shape this: re-posting an existing release deletes
-its SBOM and CVE links (hence the existence check), and a sync whose release
-lacks the content SHA fields creates a second, SBOM-less copy of the release.
+Two Ortelius v12 behaviours shape this: re-posting an existing release with
+the identical SBOM deletes its SBOM and CVE links (hence the existence check),
+and a sync whose release lacks the content SHA fields creates a second,
+SBOM-less copy of the release.
+
+--replace-sbom replaces the SBOM of a release that is already published (for
+example after correcting its Maven coordinates). Ortelius v12 replaces the
+SBOM link and rebuilds the CVE links when the re-posted SBOM differs, so the
+tool reads the stored SBOM first and posts only when all of this holds:
+
+  GET  /api/v1/releases/exists?contentsha=<image digest>   must answer 200
+  POST /api/v1/graphql  release(name, version) { git_commit docker_sha sbom { contentsha content } }
+       the release exists with this --image-digest and --commit and has an SBOM,
+       and the new SBOM differs from it (its ingest SHA-256 and its document,
+       serialNumber and metadata.timestamp aside)
+
+Anything else, including any read error, stops before the POST. It sends no
+sync (the deployment is already recorded) and exits 3 on a refusal.
+
+The SBOM subject (metadata.component.version) is bound to the image: syft
+v1.58.0 writes the digest of the scanned reference there (verified on a
+registry image by index and by platform manifest digest). A subject that is a
+sha256: digest other than --image-digest is refused; --replace-sbom requires
+the subject to be exactly --image-digest.
 
 The SBOM must be CycloneDX JSON (1.4 to 1.6) whose components carry purls,
 because Ortelius links releases to OSV vulnerabilities by purl only. Inputs
@@ -54,6 +75,14 @@ class PublishError(ValueError):
     """An input is invalid; nothing was sent."""
 
 
+class ReplaceRefused(RuntimeError):
+    """--replace-sbom found a reason not to re-post the release; nothing was written."""
+
+
+# SBOM fields that change on every syft run without changing the inventory.
+VOLATILE_FIELDS = ('serialNumber', 'metadata.timestamp')
+
+
 def read_sbom(path):
     """(CycloneDX document, component count, purl count, SHA-256) of an SBOM file."""
     try:
@@ -78,6 +107,58 @@ def read_sbom(path):
     if not purls:
         raise PublishError('No SBOM component carries a purl; Ortelius links vulnerabilities by purl only')
     return document, len(components), len(purls), hashlib.sha256(raw).hexdigest()
+
+
+def subject_version(document):
+    """metadata.component.version of an SBOM, or None."""
+    metadata = document.get('metadata')
+    component = metadata.get('component') if isinstance(metadata, dict) else None
+    version = component.get('version') if isinstance(component, dict) else None
+    return version if isinstance(version, str) else None
+
+
+def check_subject(document, image_digest, required):
+    """Refuse an SBOM that describes another image: a sha256: subject other than the digest, or, when
+    required (--replace-sbom), any subject other than the digest."""
+    subject = subject_version(document)
+    if subject == image_digest:
+        return subject
+    if subject is not None and subject.startswith('sha256:'):
+        raise PublishError('The SBOM subject (metadata.component.version) is another image digest than '
+                           '--image-digest; regenerate the SBOM from <repository>@<image digest>')
+    if required:
+        raise PublishError('--replace-sbom requires the SBOM subject (metadata.component.version) to be '
+                           '--image-digest; generate the SBOM with syft from <repository>@<image digest>')
+    return subject
+
+
+def _inventory(document):
+    """The document without the fields that change on every syft run."""
+    copy = {k: v for k, v in document.items() if k != 'serialNumber'}
+    if isinstance(copy.get('metadata'), dict):
+        copy['metadata'] = {k: v for k, v in copy['metadata'].items() if k != 'timestamp'}
+    return copy
+
+
+def check_replacement(release, stored_release, stored_sbom):
+    """Refuse to re-post unless the stored release is this one and its SBOM really changes.
+    Returns the stored SBOM's SHA-256."""
+    if stored_release is None:
+        raise ReplaceRefused('Ortelius has no release with this --name and --version; publish it without '
+                             '--replace-sbom')
+    if stored_release.get('docker_sha') != release['dockersha']:
+        raise ReplaceRefused('The stored release has another image digest than --image-digest; nothing replaced')
+    if stored_release.get('git_commit') != release['gitcommit']:
+        raise ReplaceRefused('The stored release has another commit than --commit; nothing replaced')
+    if stored_sbom is None:
+        raise ReplaceRefused('The stored release has no SBOM to compare with; nothing replaced')
+    if stored_sbom['contentsha'] == ortelius_client.sbom_content_sha256(release['sbom']['content']):
+        raise ReplaceRefused('The SBOM is identical to the stored one (same SHA-256); re-posting it would wipe '
+                             "the release's SBOM and CVE links, so nothing was sent")
+    if _inventory(stored_sbom['content']) == _inventory(release['sbom']['content']):
+        raise ReplaceRefused('The SBOM lists the same inventory as the stored one (only '
+                             f'{" and ".join(VOLATILE_FIELDS)} differ); nothing to replace')
+    return stored_sbom['contentsha']
 
 
 def _check(pattern, value, what):
@@ -132,6 +213,9 @@ def parser():
     p.add_argument('--endpoint-type', choices=ENDPOINT_TYPES, default='cluster')
     p.add_argument('--synced-at', help='deployment time, YYYY-MM-DDTHH:MM:SSZ (default now)')
     p.add_argument('--skip-sync', action='store_true', help='publish the release and SBOM only')
+    p.add_argument('--replace-sbom', action='store_true',
+                   help='replace the SBOM of an already-published release; refused unless the stored release has '
+                        'this digest and commit and its SBOM differs; sends no sync')
     p.add_argument('--dry-run', action='store_true', help='validate and print the payload summary; send nothing')
     return p
 
@@ -141,6 +225,10 @@ def main(argv=None, opener=None, now=None):
     try:
         if bool(args.ortelius_user) != bool(args.ortelius_password_file):
             raise PublishError('--ortelius-user and --ortelius-password-file go together')
+        if args.replace_sbom:
+            if args.endpoint:
+                raise PublishError('--replace-sbom sends no sync (the deployment is already recorded); drop --endpoint')
+            args.skip_sync = True
         if not args.skip_sync and not args.endpoint:
             raise PublishError('--endpoint is required unless --skip-sync')
         synced_at = args.synced_at or (now or (lambda: datetime.datetime.now(datetime.timezone.utc)))().strftime(
@@ -150,25 +238,41 @@ def main(argv=None, opener=None, now=None):
         password = ortelius_client.read_password(args.ortelius_password_file) if args.ortelius_password_file else None
         sbom, components, purls, sbom_sha = read_sbom(args.sbom)
         release, sync = payloads(args, sbom, synced_at)
+        subject = check_subject(sbom, release['dockersha'], required=args.replace_sbom)
     except (PublishError, ortelius_client.OrteliusError) as error:
         print(f'inventory-publish: {error}', file=sys.stderr)
         return 2
     result = {'schema': 'ai-sdlc.inventory-publication/v1', 'ortelius': client.base, 'dryRun': args.dry_run,
               'release': {k: v for k, v in release.items() if k != 'sbom'},
-              'sbom': {'specVersion': sbom['specVersion'], 'components': components, 'purls': purls, 'sha256': sbom_sha},
+              'sbom': {'specVersion': sbom['specVersion'], 'components': components, 'purls': purls, 'sha256': sbom_sha,
+                       'subject': subject},
               'sync': {k: v for k, v in sync.items() if k != 'releases'} if sync else None}
     if not args.dry_run:
         try:
             if password is not None:
                 client.login(args.ortelius_user, password)
-            # Re-posting an existing release makes Ortelius v12 delete its SBOM and CVE links, so post
-            # only when no release has this content SHA (the image digest, for projecttype docker).
-            if client.release_exists(release['dockersha']):
-                result['releaseResponse'] = {'skipped': 'a release with this image digest already exists'}
+            if args.replace_sbom:
+                # Read before writing: a re-post with the identical SBOM makes Ortelius v12 delete the
+                # release's SBOM and CVE links, one with a different SBOM replaces both.
+                if not client.release_exists(release['dockersha']):
+                    raise ReplaceRefused('Ortelius has no release with this image digest; publish it without '
+                                         '--replace-sbom')
+                previous = check_replacement(release, *client.release_sbom(release['name'], release['version']))
+                result['replace'] = {'previousSbomSha256': previous,
+                                     'sbomSha256': ortelius_client.sbom_content_sha256(sbom)}
+                result['releaseResponse'] = _summary(client.post_release(release))
+            # Re-posting an existing release with the same SBOM makes Ortelius v12 delete its SBOM and CVE
+            # links, so post only when no release has this content SHA (the image digest, for docker).
+            elif client.release_exists(release['dockersha']):
+                result['releaseResponse'] = {'skipped': 'a release with this image digest already exists '
+                                                        '(--replace-sbom replaces its SBOM)'}
             else:
                 result['releaseResponse'] = _summary(client.post_release(release))
             if sync:
                 result['syncResponse'] = _summary(client.post_sync(sync))
+        except ReplaceRefused as error:
+            print(f'inventory-publish: refused: {error}', file=sys.stderr)
+            return 3
         except ortelius_client.OrteliusError as error:
             print(f'inventory-publish: {error}', file=sys.stderr)
             return 1

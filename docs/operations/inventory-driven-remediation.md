@@ -195,8 +195,13 @@ Tekton `normalize` step runs
 that is not complete JSON and writes nothing then. The commands are chained
 with `&&` after removing any earlier output, so a failed scan or a refusal
 stops the run: the publisher never sends an SBOM left over from another image
-with this image's digest (the publisher does not compare the SBOM's subject
-with `--image-digest`; see #1546):
+with this image's digest. The publisher also binds the SBOM to the image: the
+pinned syft (v1.58.0) writes the digest of the scanned reference as the
+subject (`metadata.component.version`; verified on a registry image scanned
+by index digest and by platform manifest digest), and a subject that is a
+`sha256:` digest other than `--image-digest` is refused before any request.
+A subject without a digest (a directory scan) is accepted, except with
+`--replace-sbom`:
 
 ```bash
 rm -f sbom.raw.json sbom.cdx.json &&
@@ -230,23 +235,67 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
   so a deployment is never recorded without its SBOM. That includes
   `success: false`, a missing or non-boolean `success`, an `errors` counter
   that is a bool, float or string, and a non-object or non-JSON body.
-- **Exit codes.** It exits 1 when Ortelius reports an error. That includes a
-  sync answered with 207 and a per-release error.
+- **Exit codes.** It exits 2 on invalid input (nothing sent) and 1 when
+  Ortelius reports an error. That includes a sync answered with 207 and a
+  per-release error. `--replace-sbom` exits 3 when it refuses (nothing
+  written).
 - **Releases published before the correction.** The existence check is by
   image digest. A release whose SBOM was published with syft's guessed
   coordinates keeps that SBOM: publishing the corrected file for the same
   digest skips the ingest (the output says so) and changes nothing that
-  Ortelius matches. Re-posting would wipe the release's CVE links, so the
-  publisher never does it. The corrected coordinates reach Ortelius with the
-  next delivered version, which has a new digest. Until then, treat a
-  no-exposure answer for that release as unverified for jars without
-  `pom.properties`. The publisher has no way to replace a release's SBOM in
-  place.
+  Ortelius matches. Replace it in place with `--replace-sbom` (below). Until
+  then, treat a no-exposure answer for that release as unverified for jars
+  without `pom.properties`.
 
 After a successful delivery, publish the new version and sync it to the same
 endpoint. Ortelius marks the old version's lifecycle record
 superseded/remediated (`dashboardMTTR`), and the trigger's next run finds no
 exposure.
+
+### Replace the SBOM of a published release
+
+Ortelius v12 handles a re-posted release by its SBOM's SHA-256 (over the raw
+`sbom.content` bytes): a **different** SBOM replaces the release's SBOM link
+and rebuilds its CVE links (`restapi/modules/releases/handlers.go`, steps
+3–6), while the **identical** SBOM deletes them. `--replace-sbom` therefore
+reads before it writes, and posts only when every check passes:
+
+1. `GET /api/v1/releases/exists?contentsha=<image digest>` answers 200.
+2. `release(name, version) { git_commit docker_sha sbom { contentsha content } }`
+   returns the release, with `docker_sha` equal to `--image-digest`,
+   `git_commit` equal to `--commit`, and a stored SBOM.
+3. The new SBOM's subject is exactly `--image-digest`.
+4. The new SBOM differs from the stored one: its ingest SHA-256 differs from
+   `contentsha`, and its document differs once `serialNumber` and
+   `metadata.timestamp` (which change on every syft run) are set aside.
+
+A missing release (publish it without `--replace-sbom`), another digest or
+commit, an identical SBOM, or a stored release without an SBOM is refused
+with exit code 3. A failed or malformed read exits 1. Both stop before the
+POST, so nothing is written. A stored SBOM whose answer exceeds the client's
+8 MiB response bound is a read error. The replacement sends no sync, since
+the deployment is already recorded, so `--endpoint` is refused. The output's
+`replace` block names the previous and the new SBOM SHA-256.
+
+Regenerate, correct and replace in one chain, so that a failed scan or a
+refusal stops the run:
+
+```bash
+rm -f sbom.raw.json sbom.cdx.json &&
+SYFT_JAVA_USE_NETWORK=false SYFT_CHECK_FOR_APP_UPDATE=false \
+  syft registry.example/ns/otel-example-quarkus@sha256:<digest> -o cyclonedx-json@1.5=sbom.raw.json &&
+python3 -I tools/sbom_quarkus_coordinates.py sbom.raw.json sbom.cdx.json &&
+python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
+  --ortelius-user publisher --ortelius-password-file ~/.config/ai-sdlc/ortelius.password \
+  --sbom sbom.cdx.json --name os-santiago/otel-example-quarkus --version 1.0.3 \
+  --commit <40-hex merge sha> --image-digest sha256:<digest> --repository os-santiago/otel-example-quarkus \
+  --replace-sbom [--dry-run]
+```
+
+Use the same `--name`, `--version`, `--commit` and `--image-digest` as the
+original publication. Check the result with
+`release(name, version) { vulnerabilities { cve_id full_purl } }` after the
+CVE links are rebuilt.
 
 ## Remediation trigger
 
@@ -501,6 +550,7 @@ Observed on a demo install of v12.0.556:
 | `affectedReleases` returns nothing unless `severity:` is passed | The trigger queries every severity. |
 | `POST /sync` whose release lacks `gitcommit`/`dockersha` creates a second, SBOM-less release with the same name and version | `inventory_publish.py` repeats `projecttype`, `gitcommit` and `dockersha` in the sync. |
 | Posting an identical release again deletes its SBOM and CVE links | `inventory_publish.py` calls `GET /releases/exists?contentsha=` first and posts only on a 404. |
+| Posting a release again with a different SBOM replaces its SBOM link and rebuilds its CVE links | `inventory_publish.py --replace-sbom` reads the stored release and SBOM first and posts only when the SBOM differs. |
 | A release posted after the OSV load matches CVEs only when `LAZY_CVE_EDGES=true` is set on the **API** (the chart sets it only on the loader) and the `metadata/lazy_cve_edges` marker is ready | An install concern: without it every exposure query is empty and the trigger reports `no-exposure`. |
 | JWT key hard-coded upstream; anonymous GraphQL reads and writes | Login is best effort; network isolation is the control. |
 
@@ -573,5 +623,11 @@ CI job `inventory-remediation / test`
     content SHA fields in the sync
   - a re-publication that skips the POST, so the SBOM is not wiped and no
     duplicate is created
+  - an SBOM whose subject is another image digest, refused before any request
+  - `--replace-sbom` against a fake that hashes the raw `sbom.content` bytes
+    and models the wipe: a different SBOM replaced; refused for an identical
+    SBOM, the same inventory with only volatile fields changed, a missing
+    release, another digest or commit, an unbound subject, and a stored
+    release without an SBOM; any read error fails closed before the POST
   - dry run, and no request on invalid input
   - login failure, and ingest failure before sync
