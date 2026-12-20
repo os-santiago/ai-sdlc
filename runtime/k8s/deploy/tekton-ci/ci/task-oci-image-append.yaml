@@ -262,7 +262,7 @@ spec:
           --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
           --tag "$target")"
         digest="${pushed##*@}"
-        printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'crane reported no digest' >&2; exit 1; }
+        printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'the push reported no digest' >&2; exit 1; }
         # Read back what the registry serves under the tag and the digest.
         served="$(crane --insecure digest "$target")"
         [ "$served" = "$digest" ] || { echo "the registry serves $served under the tag, not $digest" >&2; exit 1; }
@@ -387,35 +387,57 @@ spec:
         #!/bin/sh
         set -eu
         host=registry.ai-sdlc-delivery.svc.cluster.local:5000
-        # The registry speaks plain HTTP inside the cluster.
-        registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }
         cd /work
         digest="$(cat image.digest)"
         printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'no pushed image digest' >&2; exit 1; }
         sha="$(cat "$SHA256_RESULT")"
         [ "sha256:$(sha256sum sbom.cdx.json | cut -d' ' -f1)" = "$sha" ] || { echo 'the SBOM changed after the sbom step' >&2; exit 1; }
+        size="$(($(wc -c < sbom.cdx.json)))"
         created="$(cat sbom.created)"
+        printf '%s' "$created" | grep -Eqx '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z' \
+          || { echo 'no SBOM creation time' >&2; exit 1; }
         image="$REGISTRY_ADDRESS/$MODULE@$digest"
+        # The registry speaks plain HTTP inside the cluster.
+        registry() { oras "$@" --plain-http --registry-config "$DOCKER_CONFIG/config.json"; }
         type=application/vnd.cyclonedx+json
         referrer="$(registry attach --no-tty --artifact-type "$type" --annotation "org.opencontainers.image.created=$created" \
           --format go-template --template '{{.digest}}' "$image" "sbom.cdx.json:$type")"
-        printf '%s' "$referrer" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'oras reported no referrer digest' >&2; exit 1; }
-        # Read back: the image lists the referrer, which carries exactly this
-        # document and names the image as its subject.
-        registry discover --artifact-type "$type" --format go-template --template '{{range .referrers}}{{.digest}}{{"\n"}}{{end}}' "$image" \
-          | grep -Fqx "$referrer" || { echo "the registry does not list $referrer as a referrer of the image" >&2; exit 1; }
-        manifest="$(registry manifest fetch "$REGISTRY_ADDRESS/$MODULE@$referrer")"
+        printf '%s' "$referrer" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo 'the attach reported no referrer digest' >&2; exit 1; }
+        # Read back: the image lists the referrer (a listing that fails is no
+        # evidence, whatever it printed first).
+        listed="$(registry discover --artifact-type "$type" --format go-template \
+          --template '{{range .referrers}}{{.digest}}{{"\n"}}{{end}}' "$image")" \
+          || { echo 'could not list the referrers of the image' >&2; exit 1; }
+        printf '%s\n' "$listed" | grep -Fqx "$referrer" \
+          || { echo "the registry does not list $referrer as a referrer of the image" >&2; exit 1; }
+        # The referrer is exactly the manifest oras attach writes, served
+        # compact under its digest: this document as its only layer, the
+        # image as its subject, the commit time as its creation.
+        manifest="$(registry manifest fetch "$REGISTRY_ADDRESS/$MODULE@$referrer")" \
+          || { echo "could not read the referrer $referrer" >&2; exit 1; }
+        [ "sha256:$(printf '%s' "$manifest" | sha256sum | cut -d' ' -f1)" = "$referrer" ] \
+          || { echo "the registry served what is not the manifest of $referrer" >&2; exit 1; }
+        empty='{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2,"data":"e30="}'
+        head="{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"$type\",\"config\":$empty,"
+        head="$head\"layers\":[{\"mediaType\":\"$type\",\"digest\":\"$sha\",\"size\":$size,"
+        head="$head\"annotations\":{\"org.opencontainers.image.title\":\"sbom.cdx.json\"}}],\"subject\":{\"mediaType\":\""
+        tail=",\"annotations\":{\"org.opencontainers.image.created\":\"$created\"}}"
+        # Between them only the subject's media type (an OCI or Docker image
+        # manifest), the image digest and a decimal size.
+        subject=
         case "$manifest" in
-          *"\"artifactType\":\"$type\""*) ;;
-          *) echo 'the referrer is not a CycloneDX artifact' >&2; exit 1;;
+          "$head"*"$tail") subject="${manifest#"$head"}"; subject="${subject%"$tail"}";;
         esac
-        case "$manifest" in
-          *"\"layers\":[{\"mediaType\":\"$type\",\"digest\":\"$sha\","*) ;;
-          *) echo 'the referrer does not carry this SBOM' >&2; exit 1;;
+        for kind in application/vnd.oci.image.manifest.v1+json application/vnd.docker.distribution.manifest.v2+json; do
+          rest="${subject#"$kind\",\"digest\":\"$digest\",\"size\":"}"
+          [ "$rest" = "$subject" ] || break
+        done
+        case "$rest" in
+          [1-9]*'}') rest="${rest%\}}";;
+          *) rest=x;;
         esac
-        case "$manifest" in
-          *"\"subject\":{\"mediaType\":\""*"\",\"digest\":\"$digest\","*) ;;
-          *) echo 'the referrer does not name the image as its subject' >&2; exit 1;;
+        case "$rest" in
+          *[!0-9]*) echo "the referrer $referrer is not exactly the CycloneDX referrer of this SBOM and image" >&2; exit 1;;
         esac
         printf '%s' "$host/$MODULE@$referrer" > "$RESULT"
         echo "Attached the SBOM to $host/$MODULE@$digest as $host/$MODULE@$referrer"

@@ -3039,8 +3039,28 @@ class ImageSBOMTests(unittest.TestCase):
                 self.assertFalse(Path(directory, 'components').exists(), label)
                 self.assertFalse(Path(directory, 'work/sbom.created').exists(), label)
 
-    def attach(self, directory, attached=None, listed=None, manifest=None, tamper=False):
-        """Run the attach step with a stub oras that logs its arguments."""
+    KIND = 'application/vnd.cyclonedx+json'
+
+    def referrer_manifest(self, sha, size, subject=None, layers=None, **change):
+        """The referrer manifest the pinned oras attach writes, compact as the
+        registry serves it (observed with oras v1.5.0 against the pinned zot)."""
+        fields = {'artifactType': self.KIND, 'subject_type': 'application/vnd.docker.distribution.manifest.v2+json',
+                  'created': '2024-12-20T02:00:00Z'}
+        fields.update(change)
+        layer = ('{"mediaType":"%s","digest":"%s","size":%d,"annotations":{"org.opencontainers.image.title":"sbom.cdx.json"}}'
+                 % (self.KIND, sha, size))
+        return ('{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"%s",'
+                '"config":{"mediaType":"application/vnd.oci.empty.v1+json",'
+                '"digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2,"data":"e30="},'
+                '"layers":[%s],"subject":{"mediaType":"%s","digest":"%s","size":1795},'
+                '"annotations":{"org.opencontainers.image.created":"%s"}}'
+                % (fields['artifactType'], layers if layers is not None else layer, fields['subject_type'],
+                   subject or self.IMAGE_DIGEST, fields['created']))
+
+    def attach(self, directory, attached=None, listed=None, manifest=None, tamper=False, discover_status=0, manifest_status=0,
+               referrer=None):
+        """Run the attach step with a stub oras that logs its arguments. The
+        referrer is the digest of the served manifest unless given."""
         work = Path(directory, 'work')
         work.mkdir(exist_ok=True)
         document = cyclonedx(self.NAME, self.IMAGE_DIGEST).encode()
@@ -3049,22 +3069,23 @@ class ImageSBOMTests(unittest.TestCase):
         (work / 'sbom.created').write_text('2024-12-20T02:00:00Z')
         sha = 'sha256:' + hashlib.sha256(document).hexdigest()
         Path(directory, 'sha256').write_text(sha)
-        kind = 'application/vnd.cyclonedx+json'
         if manifest is None:
-            manifest = ('{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"%s",'
-                        '"config":{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2,"data":"e30="},'
-                        '"layers":[{"mediaType":"%s","digest":"%s","size":%d,"annotations":{"org.opencontainers.image.title":"sbom.cdx.json"}}],'
-                        '"subject":{"mediaType":"application/vnd.docker.distribution.manifest.v2+json","digest":"%s","size":1795},'
-                        '"annotations":{"org.opencontainers.image.created":"2024-12-20T02:00:00Z"}}'
-                        % (kind, kind, sha, len(document), self.IMAGE_DIGEST))
-        for name, value in (('attached', self.REFERRER if attached is None else attached),
-                            ('listed', ('sha256:' + '1' * 64 + '\n' + self.REFERRER + '\n') if listed is None else listed),
+            manifest = self.referrer_manifest(sha, len(document))
+        elif callable(manifest):
+            manifest = manifest(sha, len(document))
+        if referrer is None:
+            referrer = 'sha256:' + hashlib.sha256(manifest.encode()).hexdigest()
+        self.referrer = referrer
+        for name, value in (('attached', referrer if attached is None else attached),
+                            ('listed', ('sha256:' + '1' * 64 + '\n' + referrer + '\n') if listed is None else listed),
                             ('manifest', manifest)):
             Path(directory, name).write_text(value)
         log = Path(directory, 'oras.log')
         Path(directory, 'oras').write_text(
-            '#!/bin/sh\nprintf \'%%s\\n\' "$*" >> "%(log)s"\ncase "$1" in attach) cat "%(d)s/attached";; discover) cat "%(d)s/listed";;'
-            ' manifest) cat "%(d)s/manifest";; *) exit 3;; esac\n' % {'log': log, 'd': directory})
+            '#!/bin/sh\nprintf \'%%s\\n\' "$*" >> "%(log)s"\ncase "$1" in attach) cat "%(d)s/attached";;'
+            ' discover) cat "%(d)s/listed"; exit %(ds)d;;'
+            ' manifest) cat "%(d)s/manifest"; exit %(ms)d;; *) exit 3;; esac\n'
+            % {'log': log, 'd': directory, 'ds': discover_status, 'ms': manifest_status})
         Path(directory, 'oras').chmod(0o755)
         task = step('oci-image-append', 'attach')
         text = task['script'].replace('cd /work', 'cd ' + str(work))
@@ -3074,43 +3095,66 @@ class ImageSBOMTests(unittest.TestCase):
         return result, (log.read_text().splitlines() if log.exists() else [])
 
     def test_attach_pushes_the_sbom_as_a_referrer_of_the_image_and_reads_it_back(self):
-        with tempfile.TemporaryDirectory() as directory:
-            result, calls = self.attach(directory)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(Path(directory, 'result').read_text(), self.NAME + '@' + self.REFERRER)
-            image = '10.96.200.50:5000/rest-villains@' + self.IMAGE_DIGEST
-            client = ' --plain-http --registry-config /registry-auth/config.json'
-            self.assertEqual(calls, [
-                'attach --no-tty --artifact-type application/vnd.cyclonedx+json --annotation '
-                'org.opencontainers.image.created=2024-12-20T02:00:00Z --format go-template --template {{.digest}} '
-                + image + ' sbom.cdx.json:application/vnd.cyclonedx+json' + client,
-                'discover --artifact-type application/vnd.cyclonedx+json --format go-template --template '
-                '{{range .referrers}}{{.digest}}{{"\\n"}}{{end}} ' + image + client,
-                'manifest fetch 10.96.200.50:5000/rest-villains@' + self.REFERRER + client])
+        for subject_type in ('application/vnd.docker.distribution.manifest.v2+json', 'application/vnd.oci.image.manifest.v1+json'):
+            with self.subTest(subject_type=subject_type), tempfile.TemporaryDirectory() as directory:
+                result, calls = self.attach(directory, manifest=lambda sha, size: self.referrer_manifest(
+                    sha, size, subject_type=subject_type))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(Path(directory, 'result').read_text(), self.NAME + '@' + self.referrer)
+                image = '10.96.200.50:5000/rest-villains@' + self.IMAGE_DIGEST
+                client = ' --plain-http --registry-config /registry-auth/config.json'
+                self.assertEqual(calls, [
+                    'attach --no-tty --artifact-type application/vnd.cyclonedx+json --annotation '
+                    'org.opencontainers.image.created=2024-12-20T02:00:00Z --format go-template --template {{.digest}} '
+                    + image + ' sbom.cdx.json:application/vnd.cyclonedx+json' + client,
+                    'discover --artifact-type application/vnd.cyclonedx+json --format go-template --template '
+                    '{{range .referrers}}{{.digest}}{{"\\n"}}{{end}} ' + image + client,
+                    'manifest fetch 10.96.200.50:5000/rest-villains@' + self.referrer + client])
 
     def test_attach_refuses_a_changed_sbom_or_a_referrer_it_cannot_read_back(self):
-        sha = 'sha256:' + hashlib.sha256(cyclonedx(self.NAME, self.IMAGE_DIGEST).encode()).hexdigest()
+        other = 'sha256:' + 'd' * 64
+
+        def layer(sha, size):
+            return ('{"mediaType":"application/vnd.cyclonedx+json","digest":"%s","size":%d,"annotations":'
+                    '{"org.opencontainers.image.title":"sbom.cdx.json"}}' % (sha, size))
+
         cases = {
             'changed after the sbom step': dict(tamper=True),
             'no referrer digest': dict(attached='Uploaded sbom.cdx.json'),
             'not listed': dict(listed='sha256:' + '1' * 64 + '\n'),
             'listed as a prefix only': dict(listed=self.REFERRER + '0\n'),
-            'another artifact type': dict(manifest='{"artifactType":"application/spdx+json","layers":[{"mediaType":'
-                                                   '"application/vnd.cyclonedx+json","digest":"%s",' % sha),
-            'another document': dict(manifest='{"artifactType":"application/vnd.cyclonedx+json","layers":[{"mediaType":'
-                                              '"application/vnd.cyclonedx+json","digest":"sha256:%s","size":1}],"subject":'
-                                              '{"mediaType":"x","digest":"%s","size":1}}' % ('0' * 64, self.IMAGE_DIGEST)),
-            'another subject': dict(manifest='{"artifactType":"application/vnd.cyclonedx+json","layers":[{"mediaType":'
-                                             '"application/vnd.cyclonedx+json","digest":"%s","size":1}],"subject":'
-                                             '{"mediaType":"x","digest":"sha256:%s","size":1}}' % (sha, 'd' * 64)),
+            # discover printed the digest, then failed: its output is not
+            # evidence.
+            'listed by a failing discover': dict(discover_status=1),
+            'a failing manifest fetch': dict(manifest_status=1),
+            'another artifact type': dict(manifest=lambda sha, size: self.referrer_manifest(
+                sha, size, artifactType='application/spdx+json')),
+            'another document': dict(manifest=lambda sha, size: self.referrer_manifest('sha256:' + '0' * 64, size)),
+            'another size': dict(manifest=lambda sha, size: self.referrer_manifest(sha, size + 1)),
+            'another subject': dict(manifest=lambda sha, size: self.referrer_manifest(sha, size, subject=other)),
+            'another subject media type': dict(manifest=lambda sha, size: self.referrer_manifest(
+                sha, size, subject_type='application/vnd.oci.image.index.v1+json')),
+            'another creation time': dict(manifest=lambda sha, size: self.referrer_manifest(sha, size, created='2025-01-01T00:00:00Z')),
+            # The documented condition: the SBOM is the referrer's only layer.
+            'an extra layer after the SBOM': dict(manifest=lambda sha, size: self.referrer_manifest(
+                sha, size, layers=layer(sha, size) + ',' + layer(other, 1))),
+            'an extra layer before the SBOM': dict(manifest=lambda sha, size: self.referrer_manifest(
+                sha, size, layers=layer(other, 1) + ',' + layer(sha, size))),
+            'no layer': dict(manifest=lambda sha, size: self.referrer_manifest(sha, size, layers='')),
+            'pretty printed': dict(manifest=lambda sha, size: json.dumps(json.loads(self.referrer_manifest(sha, size)), indent=2)),
+            'a manifest of another digest': dict(referrer='sha256:' + 'e' * 64),
         }
+        refused = 'is not exactly the CycloneDX referrer of this SBOM and image'
         messages = {'changed after the sbom step': 'SBOM changed', 'no referrer digest': 'no referrer digest',
                     'not listed': 'does not list', 'listed as a prefix only': 'does not list',
-                    'another artifact type': 'not a CycloneDX artifact', 'another document': 'does not carry this SBOM',
-                    'another subject': 'does not name the image'}
+                    'listed by a failing discover': 'could not list the referrers', 'a failing manifest fetch': 'could not read',
+                    'another artifact type': refused, 'another document': refused, 'another size': refused,
+                    'another subject': refused, 'another subject media type': refused, 'another creation time': refused,
+                    'an extra layer after the SBOM': refused, 'an extra layer before the SBOM': refused, 'no layer': refused,
+                    'pretty printed': refused, 'a manifest of another digest': 'is not the manifest of'}
         self.assertEqual(set(messages), set(cases))
         for label, case in cases.items():
-            with tempfile.TemporaryDirectory() as directory:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
                 result, calls = self.attach(directory, **case)
                 self.assertEqual(result.returncode, 1, (label, result.stderr))
                 self.assertIn(messages[label], result.stderr, label)

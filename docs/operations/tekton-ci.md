@@ -310,11 +310,18 @@ read the SBOM yet; a later slice verifies it at the release stage.
    credential): checks the SBOM's SHA-256 against the `sbom-sha256` result,
    runs `oras attach --artifact-type application/vnd.cyclonedx+json` with the
    commit time as `org.opencontainers.image.created` (so the referrer's own
-   digest is reproducible), then reads it back: `oras discover` must list it
-   and its manifest must name the image as `subject` and carry the document as
-   its only layer. oras uses the registry's referrers API, or the referrers tag
-   scheme (`sha256-<hex>`) where the registry lacks it. A failed attach fails
-   the task, so the image run never reports an image without its SBOM.
+   digest is reproducible), then reads it back. `oras discover` must succeed
+   (its exit status is checked before its output: a listing that prints the
+   digest and then fails is no evidence) and list the referrer exactly. The
+   served manifest must hash to the referrer digest and be exactly the
+   manifest the pinned oras writes: artifact type
+   `application/vnd.cyclonedx+json`, the empty config, the document as its
+   one and only layer (media type, digest and size), the image digest as
+   `subject` (an OCI or Docker image manifest) and the commit time as its
+   creation. Anything else, an extra layer included, fails the step. oras
+   uses the registry's referrers API, or the referrers tag scheme
+   (`sha256-<hex>`) where the registry lacks it. A failed attach fails the
+   task, so the image run never reports an image without its SBOM.
 
 New results, on the task and the `ai-sdlc-maven-image` pipeline (each well
 below the 4 KiB Tekton result bound; the document itself is never a result):

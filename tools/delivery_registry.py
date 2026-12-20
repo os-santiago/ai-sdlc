@@ -274,21 +274,170 @@ def _replace_count(text, old, new, count):
 def _attach_client(selection):
     """The attach step's oras invocation for the selection: verified TLS
     (internal: against the service CA in SSL_CERT_FILE), or, explicitly
-    insecure, crane --insecure's behavior: HTTPS without certificate
-    verification, and plain HTTP only when the registry answers HTTPS with
-    HTTP."""
+    insecure, HTTPS without certificate verification, and plain HTTP only
+    when an anonymous probe of the image, made before any credential is used,
+    fails with exactly the transport mismatch the pinned oras reports for the
+    selected endpoint (it answers HTTPS with HTTP). Any other outcome, an HTTP
+    error whatever its body says, a refused or timed-out connection, the
+    mismatch of another endpoint, keeps HTTPS: the decision never reads an
+    error body and never follows an authenticated call."""
     config = '--registry-config "$DOCKER_CONFIG/config.json"'
     if selection['tls'] != 'insecure':
         return ('# The registry is reached over verified TLS.\n'
                 'registry() { oras "$@" ' + config + '; }\n')
+    endpoint = selection['host']
     return ('# The operator chose an insecure registry: HTTPS without certificate\n'
-            '# verification, or plain HTTP when it answers HTTPS with HTTP (as\n'
-            '# crane --insecure does).\n'
-            'registry() {\n'
-            '  oras "$@" --insecure ' + config + ' 2> /work/oras.err && return\n'
-            "  grep -Fq 'server gave HTTP response to HTTPS client' /work/oras.err || { cat /work/oras.err >&2; return 1; }\n"
-            '  oras "$@" --plain-http ' + config + '\n'
-            '}\n')
+            '# verification. Plain HTTP only when an anonymous probe of the image,\n'
+            '# made before any credential is used, fails with exactly the transport\n'
+            '# mismatch of this endpoint (it answers HTTPS with HTTP); any other\n'
+            '# outcome, an HTTP error whatever its body, a refused or timed-out\n'
+            '# connection, keeps HTTPS.\n'
+            'printf \'{}\' > "$HOME/anonymous.json"\n'
+            'repository="${image%@*}"\n'
+            'mismatch="Error: failed to find \\"$image\\": Head \\"https://' + endpoint + '/v2/${repository#' + endpoint
+            + '/}/manifests/$digest\\": http: server gave HTTP response to HTTPS client"\n'
+            'transport=--insecure\n'
+            'if ! timeout 60 ' + PROBE + ' \\\n'
+            '  > /dev/null 2> probe.err && [ "$(cat probe.err)" = "$mismatch" ]; then\n'
+            '  transport=--plain-http\n'
+            'fi\n'
+            'registry() { oras "$@" "$transport" ' + config + '; }\n')
+
+
+# The insecure attach step's anonymous transport probe.
+PROBE = 'oras manifest fetch --descriptor --insecure --registry-config "$HOME/anonymous.json" "$image"'
+# Every command line of the rewritten Task that names crane, oras or the
+# attach step's registry function, per step and in order (continuation lines
+# joined): push_task refuses any other, so no call gains a flag, a target or
+# a sibling the review did not see.
+_PUSH_CALLS = (
+    'pushed="$(crane {tls}mutate "$base" --append /work/layer.tar --label "org.opencontainers.image.revision=$REVISION" '
+    '--label "org.opencontainers.image.source=https://github.com/$REPOSITORY" --tag "$target")"',
+    'served="$(crane {tls}digest "$target")"',
+    'crane {tls}config "$host/$MODULE@$digest" | grep -Fq "\\"org.opencontainers.image.revision\\":\\"$REVISION\\"" '
+    '|| {{ echo \'the pushed image lacks the revision label\' >&2; exit 1; }}',
+    'crane {tls}pull --format=oci "$host/$MODULE@$digest" /work/oci',
+)
+_ATTACH_CALLS = (
+    'referrer="$(registry attach --no-tty --artifact-type "$type" --annotation "org.opencontainers.image.created=$created" '
+    '--format go-template --template \'{{{{.digest}}}}\' "$image" "sbom.cdx.json:$type")"',
+    'listed="$(registry discover --artifact-type "$type" --format go-template '
+    '--template \'{{{{range .referrers}}}}{{{{.digest}}}}{{{{"\\n"}}}}{{{{end}}}}\' "$image")" '
+    '|| {{ echo \'could not list the referrers of the image\' >&2; exit 1; }}',
+    'manifest="$(registry manifest fetch "$host/$MODULE@$referrer")" '
+    '|| {{ echo "could not read the referrer $referrer" >&2; exit 1; }}',
+)
+# A command word (after dropping quotes and backslashes, so o""ras is oras):
+# crane or oras anywhere, the registry function where a command starts, and
+# eval, which would hide one.
+_CALL = re.compile(r'(?<![\w./-])(crane|oras|eval)(?![\w-])|(?:^|[;&|({`]|\$\()\s*!?\s*registry(?![\w.=-])')
+# Flags that turn certificate verification or TLS off, refused anywhere in a
+# verified-TLS Task.
+_INSECURE = re.compile(r'insecure|plain-http|plain_http|skip-tls|tls-verify|(?<![\w-])-k(?![\w-])', re.IGNORECASE)
+
+
+def _logical_lines(script):
+    lines, current = [], None
+    for line in script.split('\n'):
+        line = line.strip()
+        current = line if current is None else current + ' ' + line
+        if current.endswith('\\'):
+            current = current[:-1].rstrip()
+            continue
+        lines.append(current)
+        current = None
+    if current is not None:
+        lines.append(current)
+    return lines
+
+
+def _call_sites(script):
+    return [line for line in _logical_lines(script)
+            if not line.startswith('#') and _CALL.search(re.sub(r'["\'\\]', '', line))]
+
+
+def _reviewed_calls(selection):
+    tls = '--insecure ' if selection['tls'] == 'insecure' else ''
+    push = [c.format(tls=tls) for c in _PUSH_CALLS]
+    attach = [c.format() for c in _ATTACH_CALLS]
+    client = [line for line in _logical_lines(_attach_client(selection)) if not line.startswith('#')
+              and _CALL.search(re.sub(r'["\'\\]', '', line))]
+    login = []
+    if selection['mode'] == 'internal':
+        push.insert(0, "crane auth login '" + selection['host'] + "' --username " + PUSHER + ' --password-stdin < '
+                    + REGISTRY_TOKEN_DIR + '/token > /dev/null')
+        login = ["oras login '" + selection['host'] + "' --username " + PUSHER + ' --password-stdin --registry-config '
+                 '"$DOCKER_CONFIG/config.json" < ' + REGISTRY_TOKEN_DIR + '/token > /dev/null']
+    return {'layer': [], 'push': push, 'sbom': [], 'attach': login + client + attach}
+
+
+def _check_clients(spec, selection):
+    """Every crane and oras call of the rewritten Task is a reviewed one, and
+    a verified-TLS Task carries no flag that turns verification off (a text
+    review: deliberately obfuscated shell is the Task's code review's to
+    catch)."""
+    expected = _reviewed_calls(selection)
+    for step in spec['steps']:
+        script = step.get('script', '')
+        if _call_sites(script) != expected[step['name']]:
+            raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
+        if selection['tls'] != 'insecure' and _INSECURE.search(re.sub(r'["\'\\]', '', script)):
+            raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
+
+
+# The volumes that hold the push credential (registry-auth) or the docker
+# config crane and oras log in to (registry-config, internal only), the
+# public CA volume the internal rewrite adds, and every path they are
+# mounted at.
+CREDENTIAL_VOLUMES = ('registry-auth', 'registry-config')
+GENERATED_VOLUMES = ('registry-ca', 'registry-config')
+_GUARDED_PATHS = ('/registry-auth', REGISTRY_TOKEN_DIR, REGISTRY_CONFIG_DIR, REGISTRY_CA_DIR)
+
+
+def _reviewed_mounts(selection):
+    if selection['mode'] == 'internal':
+        return [{'name': 'registry-auth', 'mountPath': REGISTRY_TOKEN_DIR, 'readOnly': True},
+                {'name': 'registry-ca', 'mountPath': REGISTRY_CA_DIR, 'readOnly': True},
+                {'name': 'registry-config', 'mountPath': REGISTRY_CONFIG_DIR}]
+    return [dict(REVIEWED_AUTH_MOUNT)]
+
+
+def _guarded(mount):
+    path = (mount.get('mountPath') or '').rstrip('/')
+    return mount.get('name') in CREDENTIAL_VOLUMES + GENERATED_VOLUMES or any(
+        path == p or path.startswith(p + '/') for p in _GUARDED_PATHS)
+
+
+def _check_isolation(spec, selection):
+    """Credential isolation, decided on the rewritten Task's final mount
+    graph: the volumes the rewrite generated included, whatever the input
+    declared or referenced ahead of it. Only the push and attach steps mount
+    the credential volumes, exactly as reviewed; no step template, other
+    step, sidecar or workspace reaches them or their paths, and no other
+    volume exposes a Secret."""
+    refuse = ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
+    volumes = spec.get('volumes') or []
+    names = [v.get('name') for v in volumes]
+    if len(names) != len(set(names)) or names.count('registry-auth') != 1:
+        raise refuse
+    generated = sorted(n for n in names if n in GENERATED_VOLUMES)
+    if generated != (sorted(GENERATED_VOLUMES) if selection['mode'] == 'internal' else []):
+        raise refuse
+    if any(v.get('name') != 'registry-auth' and ('secret' in v or 'projected' in v or 'csi' in v) for v in volumes):
+        raise refuse
+    containers = [('template', spec.get('stepTemplate') or {})]
+    containers += [('step', s) for s in spec.get('steps') or []]
+    containers += [('sidecar', s) for s in spec.get('sidecars') or []]
+    reviewed = _reviewed_mounts(selection)
+    for kind, container in containers:
+        if any(d.get('name') in CREDENTIAL_VOLUMES + GENERATED_VOLUMES for d in container.get('volumeDevices') or []):
+            raise refuse
+        mounts = [m for m in container.get('volumeMounts') or [] if _guarded(m)]
+        expected = reviewed if kind == 'step' and container.get('name') in CREDENTIAL_STEPS else []
+        if mounts != expected:
+            raise refuse
+    if any(_guarded({'mountPath': w.get('mountPath')}) for w in spec.get('workspaces') or []):
+        raise refuse
 
 
 def tekton_params(selection, registry_address=None):
@@ -319,7 +468,9 @@ def push_task(items, selection):
       the namespace's openshift-service-ca.crt ConfigMap;
     - external: mounts the operator's push Secret by name (never read here)
       and verifies TLS unless the selection is explicitly insecure.
-    The sbom step never holds a credential in any mode.
+    The sbom step never holds a credential in any mode. Credential isolation
+    and the registry clients are checked on the rewritten Task (its final
+    mount graph and call sites), never only on the input.
     """
     if selection['mode'] == 'zot':
         return items
@@ -411,6 +562,9 @@ def push_task(items, selection):
                                          + '/token > /dev/null\n')
     else:
         volumes[0]['secret']['secretName'] = selection['push']['secret']
+    # Decided on the final Task, generated volumes and mounts included.
+    _check_isolation(spec, selection)
+    _check_clients(spec, selection)
     return items
 
 

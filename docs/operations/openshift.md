@@ -1170,8 +1170,17 @@ is not the case today.
   builds the mode's `oci-image-append` Task: registry prefix, the pusher
   token or the external Secret mounted only into the push and attach steps,
   and TLS (oras verifies it too; an explicitly insecure external registry
-  gets HTTPS without verification, and plain HTTP only when it answers HTTPS
-  with HTTP, as crane `--insecure` does). It
+  gets HTTPS without verification, and plain HTTP only when an anonymous
+  probe of the image, made before any credential is used, fails with exactly
+  the pinned oras's transport mismatch for the selected endpoint: an HTTP
+  error, whatever its body says, a timeout or a refused connection keeps
+  HTTPS). `push_task()` decides credential isolation and the registry
+  clients on the rewritten Task, not on its input: only the push and attach
+  steps may mount the credential volume and the generated docker config, at
+  the reviewed paths (no step template, other step, sidecar, workspace or
+  second Secret volume reaches them), and every crane and oras call must be
+  one of the reviewed calls, with no flag that turns TLS verification off
+  in a verified mode. It
   also builds the `ai-sdlc-ci-registry` egress: DNS plus the integrated
   registry pods, or the external networks. The Tekton CI install applies this
   rewrite when it receives an `internal` or `external` selection
