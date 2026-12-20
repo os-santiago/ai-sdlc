@@ -556,19 +556,90 @@ class ShellDifferentialRules(unittest.TestCase):
 
 
 BASH = shutil.which('bash')
-# The apt-get stub reads the apt config files at the moment it runs.
-# The apt-get stub reads the config as apt does at the moment it runs: the
-# parts directory (names apt loads, in C order), then /etc/apt/apt.conf; the last Acquire::Retries (any case) wins
-# and must start with a positive digit.
-APT_STUB = ('#!/bin/sh\n'
-            'export LC_ALL=C\n'
-            'files=$(for f in "$APT_ROOT"/apt.conf.d/*; do n=${f##*/}\n'
-            '  case "$n" in .*|*[!A-Za-z0-9_.-]*) continue;; *.conf) ;; *.*) continue;; esac\n'
-            '  [ -f "$f" ] && printf \'%s\\n\' "$f"; done)\n'
-            'v=$(for f in $files "$APT_ROOT/apt.conf"; do [ -f "$f" ] && cat "$f" && echo; done 2>/dev/null'
-            ' | grep -oiE \'Acquire::Retries[[:space:]]+"?[^";[:space:]]*\' | tail -n 1)\n'
-            'if printf \'%s\' "$v" | grep -Eq \'[[:space:]]"?[1-9]\'; then\n'
-            '  echo covered >> "$STUB_LOG"\nelse\n  echo bare >> "$STUB_LOG"\nfi\n')
+# The apt-get stub reads the config as apt does at the moment it runs
+# (#1516 round 14): the parts directory (names apt loads, in C order), then
+# /etc/apt/apt.conf, each parsed with apt's strictness (`Name value;` and
+# `Name { ... };` scopes, // and /* */ comments; extra junk after a value,
+# such as `Acquire::Retries 1 "5";`, is a syntax error that stops apt). The
+# last Acquire::Retries (any case) wins and strtol(value, 0) must be positive.
+APT_STUB = r'''#!/usr/bin/env python3
+import os, re, sys
+root = os.environ['APT_ROOT']
+def tokens(text):
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
+    out, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c.isspace():
+            i += 1
+        elif text.startswith('//', i) or c == '#':
+            j = text.find('\n', i)
+            i = len(text) if j < 0 else j
+            if c == '#':
+                raise ValueError('directive')
+        elif c == '"':
+            j = text.find('"', i + 1)
+            if j < 0:
+                raise ValueError('quote')
+            out.append(('s', text[i + 1:j]))
+            i = j + 1
+        elif c in '{};':
+            out.append((c, c))
+            i += 1
+        else:
+            j = i
+            while j < len(text) and not text[j].isspace() and text[j] not in '{};"':
+                j += 1
+            out.append(('w', text[i:j]))
+            i = j
+    return out
+def parse(text, values):
+    toks, scope, i = tokens(text), [], 0
+    while i < len(toks):
+        kind, value = toks[i]
+        if kind == '}':
+            if not scope:
+                raise ValueError('close')
+            scope.pop()
+            i += 1
+            if i < len(toks) and toks[i][0] == ';':
+                i += 1
+            continue
+        if kind != 'w':
+            raise ValueError('name')
+        if i + 1 < len(toks) and toks[i + 1][0] == '{':
+            scope.append(value)
+            i += 2
+            continue
+        if i + 2 >= len(toks) or toks[i + 1][0] not in 'sw' or toks[i + 2][0] != ';':
+            raise ValueError('Extra junk after value')
+        values.append(('::'.join(scope + [value]).lower(), toks[i + 1][1]))
+        i += 3
+    if scope:
+        raise ValueError('open scope')
+def positive(value):
+    m = re.match(r'\s*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)', value)
+    if not m:
+        return False
+    digits = m.group(2)
+    number = int(digits, 16) if digits[:2].lower() == '0x' else int(digits, 8) if digits.startswith('0') else int(digits)
+    return m.group(1) != '-' and number > 0
+parts = os.path.join(root, 'apt.conf.d')
+names = sorted(n for n in os.listdir(parts)
+               if re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', n) and ('.' not in n or n.endswith('.conf')))
+values, state = [], 'covered'
+try:
+    for path in [os.path.join(parts, n) for n in names] + [os.path.join(root, 'apt.conf')]:
+        if os.path.isfile(path):
+            with open(path, encoding='utf-8', errors='replace') as f:
+                parse(f.read(), values)
+    retries = [v for k, v in values if k == 'acquire::retries']
+    state = 'covered' if retries and positive(retries[-1]) else 'bare'
+except ValueError:
+    state = 'bare'  # apt stops on the syntax error: never configured
+with open(os.environ['STUB_LOG'], 'a') as log:
+    log.write(state + '\n')
+'''
 WRITES = ("printf 'Acquire::Retries \"5\";\\n' > /etc/apt/apt.conf.d/80retries",
           "printf 'Acquire::Retries \"5\";\\n' | tee /etc/apt/apt.conf > /dev/null")
 
@@ -617,6 +688,11 @@ def guarded_forms(action):
         'exit-fd-variable-null': '{fd}>/dev/null exit; %s' % action,
         'true-chain-adjacent': '2>&1>/dev/null true; %s' % action,
         'true-fd-variable': '{fd}>/dev/null true; %s' % action,
+        # Round 14: an escaped or empty-quoted descriptor is an argument.
+        'exit-escaped-descriptor': 'exit \\2>/dev/null; %s' % action,
+        'exit-empty-quoted-descriptor': "exit ''2>/dev/null; %s" % action,
+        'true-escaped-descriptor': 'true \\2>/dev/null; %s' % action,
+        'true-empty-quoted-descriptor': "true ''2>/dev/null; %s" % action,
     }
 
 
@@ -624,7 +700,6 @@ ALLOWLIST_FALSE_FINDINGS = {
     'subshell', 'subshell-lines', 'brace', 'brace-lines', 'if-condition',  # a group or compound command
     'bash-c',  # a shell's -c script
     'and-chain', 'and-chain-more',  # after `&&` in a list that is not the last
-    'substitution-suffix', 'backtick-suffix',  # a list with a substitution
     'or-set-n', 'subshell-set-n',  # `set -n` that never runs: the prefix stops at the list
 }
 
@@ -696,12 +771,18 @@ WRITE_AXIS = {
     # wrappers around printf: no credit
     'command-printf': "command printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
     'builtin-printf': "builtin printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
+    # Round 14: an escaped or empty-quoted 1 is an argument, not a
+    # descriptor; bare and double-quoted controls.
+    'echo-escaped-one': "echo Acquire::Retries \\1>/etc/apt/apt.conf '\"5\";'",
+    'echo-empty-quote-one': "echo Acquire::Retries ''1>/etc/apt/apt.conf '\"5\";'",
+    'echo-bare-one': "echo Acquire::Retries '\"5\";' 1>/etc/apt/apt.conf",
+    'echo-quoted-one': "echo Acquire::Retries \"1\">/etc/apt/apt.conf '\"5\";'",
     # Round 13: a variable descriptor takes the file; standard output does not.
     'printf-fd-variable': "printf 'Acquire::Retries \"5\";\\n' {fd}> /etc/apt/apt.conf",
     'printf-fd-variable-joined': "printf 'Acquire::Retries \"5\";\\n' {fd}>/etc/apt/apt.conf",
     'env-printf': "env printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf",
 }
-WRITE_AXIS_CREDITED = {'printf', 'printf-lower-case', 'printf-two-settings', 'echo', 'tee'}
+WRITE_AXIS_CREDITED = {'echo-bare-one', 'printf', 'printf-lower-case', 'printf-two-settings', 'echo', 'tee'}
 # Text between a write and the apt use that may change the file, and
 # controls that leave it alone.
 DISTURB_AXIS = {
@@ -786,8 +867,9 @@ class BashOracleRules(unittest.TestCase):
         # (or in the same `&&` chain as the apt use, or in the script's
         # last `&&` list): a write in a group or compound command, a
         # shell's -c script, after `&&` in a list that is not the last one
-        # (a failing `&&` list there does not stop the script), after a
-        # substitution, or after a `set` the prefix stops at.
+        # (a failing `&&` list there does not stop the script), or after a
+        # `set` the prefix stops at. (A write after a substitution in its
+        # list matches: echo then writes its own words, which apt rejects.)
         self.assertEqual({item[0] for item in wrong}, ALLOWLIST_FALSE_FINDINGS)
 
     def test_overwritten_redirect_writes_nothing(self):
@@ -833,14 +915,19 @@ class BashOracleRules(unittest.TestCase):
             self.assertEqual(lint_covered(case), credited, case)
 
     def test_write_axis_emitted_bytes_and_credit(self):
-        # Round 10: the lint's emitted bytes are exactly what Bash writes,
-        # and only writes on the allowlist earn credit; none falsely.
+        # Round 10: the lint's emitted bytes are exactly what Bash writes
+        # (for every credited writer, echo, printf and tee alike, #1516
+        # round 14), and only writes on the allowlist earn credit; none
+        # falsely.
         for name, write in WRITE_AXIS.items():
             files = {}
             expected = bash_covered(write + '\napt-get update', files=files)
-            text = lint.emitted(_write_command(write))
             command = _write_command(write)
-            if text is not None and '|' not in write and command.redirections[0][0] == '1':
+            text = lint.emitted(command)
+            to_file = '|' in write or command.redirections and command.redirections[0][0] == '1'
+            if name in WRITE_AXIS_CREDITED:
+                self.assertIsNotNone(text, name)
+            if text is not None and to_file:
                 self.assertEqual(files.get('apt.conf', b'').decode(), text, name)
             self.assertEqual(lint_covered(write + '\napt-get update'), name in WRITE_AXIS_CREDITED, name)
             self.assertEqual(image_covered(write, 'apt-get update'), name in WRITE_AXIS_CREDITED, name)
@@ -986,6 +1073,18 @@ class BashOracleRules(unittest.TestCase):
             self.assertTrue(bash_covered(script, 'apt-get update'), prefix)
             self.assertTrue(lint_covered(script, 'apt-get update'), prefix)
             self.assertTrue(image_covered(script, 'apt-get update'), prefix)
+
+    def test_audit_round_14_cases(self):
+        # An escaped or empty-quoted 1 before `>` is an argument: echo then
+        # writes `Acquire::Retries 1 "5";`, which apt rejects. Bare `1>` is
+        # standard output; a quoted "1" is an argument too.
+        for write, credited in (("echo Acquire::Retries \\1>/etc/apt/apt.conf '\"5\";'", False),
+                                ("echo Acquire::Retries ''1>/etc/apt/apt.conf '\"5\";'", False),
+                                ("echo Acquire::Retries '\"5\";' 1>/etc/apt/apt.conf", True),
+                                ("echo Acquire::Retries \"1\">/etc/apt/apt.conf '\"5\";'", False)):
+            self.assertEqual(bash_covered(write, 'apt-get update'), credited, write)
+            self.assertEqual(lint_covered(write, 'apt-get update'), credited, write)
+            self.assertEqual(image_covered(write, 'apt-get update'), credited, write)
 
     def test_audit_round_13_cases(self):
         # Chained adjacent redirections and a variable descriptor before a

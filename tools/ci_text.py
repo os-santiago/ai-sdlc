@@ -638,8 +638,9 @@ def lex(command):
     for a backslash before $ ` " \\ or a newline; an unquoted backslash
     keeps the next character; $( ), backtick and ${ } text stays in its
     word. An unquoted redirection operator (_OPERATORS) ends the word before
-    it, unless that word is its file descriptor (digits or a {name}, written
-    right before it), and the next word is its operand: each redirection is
+    it, unless that word is its file descriptor (digits or a {name}, the
+    whole word so far, unquoted and unescaped: `\\1>` and `''1>` keep 1 as
+    an argument, #1516 round 14), and the next word is its operand: each redirection is
     one (descriptor, operator, target) unit, kept out of words, whatever is
     adjacent (`2>&1>/dev/null exit` is two redirections and `exit`). The
     descriptor is the one written, '&' for `&>`, or the operator's default
@@ -647,11 +648,12 @@ def lex(command):
     the command. words is None when a quote never closes."""
     words, redirections = [], []
     current, started = [], False  # the word being read
+    literal = False  # it holds quoted, escaped or substituted text
     operator = None  # (descriptor, operator) waiting for its operand
     index, length = 0, len(command)
 
     def finish():
-        nonlocal current, started, operator
+        nonlocal current, started, operator, literal
         if not started:
             return
         word = ''.join(current)
@@ -660,7 +662,7 @@ def lex(command):
             operator = None
         else:
             words.append(word)
-        current, started = [], False
+        current, started, literal = [], False, False
 
     while index < length:
         char = command[index]
@@ -669,9 +671,10 @@ def lex(command):
             index += 1
         elif char in '<>' or command.startswith('&>', index):
             op = next(op for op in _OPERATORS if command.startswith(op, index))
-            descriptor = ''.join(current) if started and operator is None else None
-            if descriptor is not None and op[0] != '&' and _DESCRIPTOR.fullmatch(descriptor) \
-                    and command[index - len(descriptor):index] == descriptor:
+            # A descriptor only when the whole word so far is plain digits
+            # or a {name}: `\1>` and `''1>` keep their 1 as an argument.
+            descriptor = ''.join(current) if started and operator is None and not literal else None
+            if descriptor is not None and op[0] != '&' and _DESCRIPTOR.fullmatch(descriptor):
                 current, started = [], False
             else:
                 finish()
@@ -686,7 +689,7 @@ def lex(command):
             if end < 0:
                 return None, ()
             current.append(command[index + 1:end])
-            started, index = True, end + 1
+            started, literal, index = True, True, end + 1
         elif char == '"':
             index += 1
             while index < length and command[index] != '"':
@@ -705,17 +708,17 @@ def lex(command):
                     index += 1
             if index >= length:
                 return None, ()
-            started, index = True, index + 1
+            started, literal, index = True, True, index + 1
         elif char == '\\':
             current.append(command[index + 1:index + 2])
-            started, index = True, index + 2
+            started, literal, index = True, True, index + 2
         elif command.startswith('$(', index) or char == '`' or command.startswith('${', index):
             end = _substitution_end(command, index) if char != '$' or command[index + 1] == '(' \
                 else command.find('}', index)
             if end is None or end < 0:
                 return None, ()
             current.append(command[index:end + 1])
-            started, index = True, end + 1
+            started, literal, index = True, True, end + 1
         else:
             current.append(char)
             started, index = True, index + 1

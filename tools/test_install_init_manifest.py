@@ -1851,6 +1851,14 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
                 '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
         self.assertFalse(self.step_warning('      - run: |\n          true>/dev/null; docker login -u u -p p\n'))
 
+    def test_audit_round_14_logins(self):
+        # `\2>` and `''2>` make 2 an argument of exit (`exit 2`); a bare
+        # 2> before a safe command keeps the credit.
+        for script in ('exit \\2>/dev/null', "exit ''2>/dev/null"):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                "      - run: |\n          %s; docker login -u u -p p\n" % script), script)
+        self.assertFalse(self.step_warning('      - run: |\n          true 2>/dev/null; docker login -u u -p p\n'))
+
     def test_audit_round_13_logins(self):
         # Chained adjacent redirections and a variable descriptor before a
         # builtin: the warning stays; before a safe command the login counts.
@@ -2966,6 +2974,11 @@ def GUARDED_FORMS(action):
         'exit-fd-variable-null': '{fd}>/dev/null exit; %s' % action,
         'true-chain-adjacent': '2>&1>/dev/null true; %s' % action,
         'true-fd-variable': '{fd}>/dev/null true; %s' % action,
+        # Round 14: an escaped or empty-quoted descriptor is an argument.
+        'exit-escaped-descriptor': 'exit \\2>/dev/null; %s' % action,
+        'exit-empty-quoted-descriptor': "exit ''2>/dev/null; %s" % action,
+        'true-escaped-descriptor': 'true \\2>/dev/null; %s' % action,
+        'true-empty-quoted-descriptor': "true ''2>/dev/null; %s" % action,
     }
 
 
