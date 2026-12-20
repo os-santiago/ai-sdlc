@@ -22,11 +22,12 @@ import (
 const BaselineRef = "refs/ai-sdlc/baseline"
 
 // BaselineCommitEnv is the environment variable that carries the resolved
-// baseline commit to the tools server: the launcher sets it in SCC's
-// environment (resolved by InitializeBaseline before SCC starts), and SCC's
-// shell allowlist (launchEnvironment's run_shell allowedEnvVars) keeps it
-// from the generation's commands. The tools server refuses to run without a
-// valid one rather than falling back to the generator-writable BaselineRef.
+// baseline commit to the tools server: the launcher sets it in the tools
+// server's MCP entry of SCC's configuration (resolved by InitializeBaseline
+// before SCC starts). SCC gives an MCP server only its scrubbed base
+// environment plus that entry's env, and never passes the entry's env to the
+// generation's commands. The tools server refuses to run without a valid one
+// rather than falling back to the generator-writable BaselineRef.
 const BaselineCommitEnv = "AI_SDLC_BASELINE_COMMIT"
 
 // CommitID reports whether s names a commit the way a trusted git call may

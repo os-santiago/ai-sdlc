@@ -15,8 +15,8 @@ import (
 
 const toolSpec = `{"tools":[{"name":"build_test","kind":"maven-build-test","targets":["rest-villains"]}]}`
 
-// testBaseline is a baseline commit id as the launcher sets it in SCC's
-// environment for the tools server (generatortools.BaselineCommitEnv).
+// testBaseline is a baseline commit id as the launcher sets it in the tools
+// server's MCP entry env (generatortools.BaselineCommitEnv).
 const testBaseline = "0123456789abcdef0123456789abcdef01234567"
 
 func toolArgs(done string) []string {

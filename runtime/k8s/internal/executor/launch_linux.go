@@ -86,6 +86,18 @@ var gitDenyPaths = []string{"**/.git", "**/.git/**"}
 // clarity. A ShellOmitted generation also denies every command it is given.
 // Every generation denies the file tools Git metadata (gitDenyPaths).
 func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatortools.Spec) []byte {
+	return sccRunConfiguration(p, toolchain, toolSpec, "")
+}
+
+// sccRunConfiguration is SCCToolConfiguration as SCC reads it for one run:
+// with a non-empty baseline, the tools server's entry also sets
+// generatortools.BaselineCommitEnv to the baseline commit the launcher
+// resolved before SCC started (issue #894). SCC spawns MCP servers with its
+// scrubbed base environment plus only the entry's env (sc-agent-cli
+// src/mcp/client.ts at the pinned revision), so a variable set in SCC's own
+// environment never reaches the server; run_shell children never see the
+// entry's env.
+func sccRunConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatortools.Spec, baseline string) []byte {
 	tools := []string{"read_file", "list_dir", "search_text", "memory_read", "write_file", "edit_file", ShellTool, "git", "memory_write", "code_query", "repo_probe"}
 	if p.Version == ReviewProfileVersion {
 		tools = []string{"read_file", "list_dir", "search_text", "code_query"}
@@ -119,11 +131,15 @@ func SCCToolConfiguration(p Profile, toolchain *Toolchain, toolSpec *generatorto
 		spec, _ := json.Marshal(toolSpec)
 		// The server exits once SCC writes its summary (generatortools.WatchDone):
 		// SCC itself never stops it, and would not exit while it runs.
-		config["mcp"] = map[string]any{"servers": map[string]any{ToolServerName: map[string]any{
+		server := map[string]any{
 			"command":   "/executor",
 			"args":      []string{"tools-mcp", "--spec", string(spec), "--wait-seconds", fmt.Sprint(p.Tools.Seconds), "--done-file", SummaryFile(WorkspaceDirectory)},
 			"timeoutMs": (p.Tools.Seconds + 30) * 1000,
-		}}}
+		}
+		if baseline != "" {
+			server["env"] = map[string]string{generatortools.BaselineCommitEnv: baseline}
+		}
+		config["mcp"] = map[string]any{"servers": map[string]any{ToolServerName: server}}
 	}
 	if p.Version != ReviewProfileVersion {
 		// Toolchain variables reach run_shell children the same way; PATH,
@@ -276,8 +292,10 @@ func Run(ctx context.Context, assignmentDigest string) int {
 	// ConfigMap file is world-readable, and any writable-directory copy a
 	// same-UID process could swap between verification and read. The
 	// descriptor is prepared now and re-sealed before every run
-	// (runGeneration), so a continuation never reads a changed copy.
-	sccConfig := &configCopy{want: config}
+	// (runGeneration), so a continuation never reads a changed copy. The
+	// copy is the verified configuration plus the resolved baseline commit
+	// for the tools server (sccRunConfiguration).
+	sccConfig := &configCopy{want: sccRunConfiguration(p, a.Toolchain, a.Tools, baseline)}
 	if sccConfig.refresh() != nil {
 		return 1
 	}
@@ -285,12 +303,6 @@ func Run(ctx context.Context, assignmentDigest string) int {
 		return 1
 	}
 	env := launchEnvironment(p, a.Toolchain, stateDirectory)
-	if baseline != "" {
-		// The tools server reads the baseline commit from SCC's
-		// environment; run_shell children never receive it (its allowed
-		// env list, SCCConfiguration).
-		env = append(env, generatortools.BaselineCommitEnv+"="+baseline)
-	}
 	runCtx, stopRun := context.WithTimeout(ctx, time.Duration(p.MaxSeconds)*time.Second)
 	defer stopRun()
 	args := sccArguments(p, prompt, stateDirectory)

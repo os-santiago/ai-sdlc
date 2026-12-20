@@ -76,7 +76,7 @@ func toolsMCP(args []string, workspace string, in io.Reader, out io.Writer) int 
 	ctx, stopWatch := generatortools.WatchDone(ctx, *doneFile, generatortools.DonePoll)
 	defer stopWatch()
 	// The launcher resolved the baseline commit before SCC started and set it
-	// in SCC's environment (issue #894); without it the server refuses to
+	// in this server's MCP entry env (issue #894); without it the server refuses to
 	// run rather than diffing against a ref the generation could repoint.
 	baseline := os.Getenv(generatortools.BaselineCommitEnv)
 	if !generatortools.CommitID(baseline) {
