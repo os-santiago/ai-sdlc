@@ -10,6 +10,10 @@ import contextlib
 import io
 import json
 import os
+import random
+import re
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 import tempfile
@@ -1519,9 +1523,6 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             # An image-name override on the job.
             'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
             '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n' + steps,
-            # A framework's per-service image variable on the job.
-            'name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
-            '    env:\n      QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/postgres:18\n' + steps,
             # An override in the workflow's own environment.
             'name: ci\non: [pull_request]\nenv:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
             'jobs:\n  build:\n    runs-on: ubuntu-latest\n' + steps,
@@ -1536,18 +1537,9 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             _, notes = self.propose(self.base(workflow))
             self.assertFalse(self.warning(notes), workflow)
 
-    def test_a_job_that_calls_a_reusable_workflow_gets_no_warning(self):
-        # The called workflow may log in or set an override; the scan does
-        # not read it, so it gives no advice rather than a false alarm (#1433).
-        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
-                          '    uses: ./.github/workflows/tests.yml\n')
-        files['.github/workflows/tests.yml'] = ('name: tests\non: workflow_call\njobs:\n  test:\n'
-                                                '    runs-on: ubuntu-latest\n'
-                                                '    steps:\n      - run: ./mvnw -B verify\n')
-        _, notes = self.propose(files)
-        self.assertFalse(self.warning(notes))
-        # The same tests in a job of its own still get the warning, step-level
-        # `uses:` lines included: only a job-level `uses:` calls a workflow.
+    def test_step_level_uses_lines_do_not_call_a_workflow(self):
+        # A job of its own with step-level `uses:` lines still gets the
+        # warning: only a job-level `uses:` calls a reusable workflow.
         plain = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
                  '    steps:\n      - uses: actions/checkout@v4\n      - name: java\n'
                  '        uses: actions/setup-java@v4\n      - run: ./mvnw -B verify\n')
@@ -1556,6 +1548,584 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         flush = ('name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n'
                  '    steps:\n    - uses: actions/checkout@v4\n    - run: ./mvnw -B verify\n')
         self.assertTrue(self.warning(self.propose(self.base(flush))[1]))
+
+    def test_a_devservices_override_covers_only_its_own_services_pulls(self):
+        # A *_DEVSERVICES_IMAGE_NAME variable renames one service's image:
+        # every service pull needs its own variable, and the variables cannot
+        # cover the pulls they do not reach (Testcontainers, a container
+        # image build).
+        quarkus = {'pom.xml': pom('orders', QUARKUS + ['io.quarkus:quarkus-jdbc-postgresql',
+                                                       'io.quarkus:quarkus-messaging-kafka']),
+                   'src/main/java/org/example/Orders.java': 'package org.example;\nclass Orders {}\n',
+                   self.TESTS + 'OrdersTest.java': 'package org.example;\nclass OrdersTest { @Test void a() {} }\n'}
+        one_var = '    env:\n      QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/postgres:18\n'
+        two_vars = one_var + '      QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/kafka:7\n'
+
+        # One variable for two service pulls leaves Kafka's anonymous.
+        files = dict(quarkus, **{'.github/workflows/ci.yml':
+                                 self.CI.replace('    steps:', one_var + '    steps:')})
+        _, notes = self.propose(files)
+        warning = self.warning(notes)
+        self.assertIn('a Kafka service', warning)
+        self.assertIn('QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME', warning)
+
+        # One variable each covers every pull the job makes.
+        files['.github/workflows/ci.yml'] = self.CI.replace('    steps:', two_vars + '    steps:')
+        _, notes = self.propose(files)
+        self.assertFalse(self.warning(notes))
+
+        # On the Testcontainers fixture a per-service variable cannot cover
+        # the container pulls at all.
+        _, notes = self.propose(self.base(self.CI.replace('    steps:', one_var + '    steps:')))
+        self.assertIn('QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME', self.warning(notes))
+
+    def test_a_reusable_workflow_job_is_checked_in_the_called_workflow(self):
+        # A `uses` job has no env or steps of its own, and the caller's
+        # environment does not reach the call: a local `uses: ./` target is
+        # read inside the checkout and decides whether the pulls stay
+        # anonymous.
+        caller = ('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                  '    uses: ./.github/workflows/reusable.yml\n')
+        reusable = ('name: reusable\non: [workflow_call]\njobs:\n  test:\n'
+                    '    runs-on: ubuntu-latest\n    steps:\n'
+                    '      - uses: docker/login-action@v3\n      - run: ./mvnw -B verify\n')
+        files = self.base(caller)
+        files['.github/workflows/reusable.yml'] = reusable
+        _, notes = self.propose(files)
+        self.assertFalse(self.warning(notes))
+
+        # Without the login the call's anonymous pulls are reported on the
+        # `uses` job.
+        files['.github/workflows/reusable.yml'] = \
+            reusable.replace('      - uses: docker/login-action@v3\n', '')
+        _, notes = self.propose(files)
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
+        # An override in the called workflow reaches the job's pulls; one in
+        # the caller's own environment does not — the call never sees it.
+        files['.github/workflows/reusable.yml'] = \
+            ('name: reusable\non: [workflow_call]\n'
+             'env:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+             'jobs:\n  test:\n    runs-on: ubuntu-latest\n'
+             '    steps:\n      - run: ./mvnw -B verify\n')
+        _, notes = self.propose(files)
+        self.assertFalse(self.warning(notes))
+        files['.github/workflows/reusable.yml'] = \
+            ('name: reusable\non: [workflow_call]\njobs:\n  test:\n    runs-on: ubuntu-latest\n'
+             '    steps:\n      - run: ./mvnw -B verify\n')
+        files['.github/workflows/ci.yml'] = \
+            ('name: ci\non: [pull_request]\n'
+             'env:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+             'jobs:\n  build:\n    uses: ./.github/workflows/reusable.yml\n')
+        _, notes = self.propose(files)
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
+        # A call outside the checkout cannot be read, so the `uses` job is
+        # judged on its own block and the warning stays.
+        files['.github/workflows/ci.yml'] = \
+            files['.github/workflows/ci.yml'].replace('./.github/workflows/reusable.yml',
+                                                      'example/actions/.github/workflows/ci.yml@main')
+        del files['.github/workflows/reusable.yml']
+        _, notes = self.propose(files)
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
+    def test_an_explicit_check_keeps_the_warning(self):
+        # --check names the required context the proposal declares; the job
+        # behind it is judged like any detected required check.
+        manifest, notes = self.propose(self.base(), check='build')
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
+        self.assertIn('build (ci.yml)', self.warning(notes))
+        # An override on that job still silences it.
+        with_prefix = self.CI.replace('    steps:',
+                                      '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+                                      '    steps:')
+        _, notes = self.propose(self.base(with_prefix), check='build')
+        self.assertFalse(self.warning(notes))
+        # A check no detected job reports cannot be attributed to one.
+        _, notes = self.propose(self.base(), check='some-other-check')
+        self.assertFalse(self.warning(notes))
+
+    def test_called_workflow_reads_never_change_the_required_check(self):
+        # Reading a `uses` job's called workflow is advice: it has its own
+        # budget and reads each file once, so a large called workflow, even
+        # called by many jobs, never hides a later workflow from discovery
+        # nor changes merge.required (#1516 audit).
+        jobs = ''.join('  job%d:\n    uses: ./.github/workflows/reusable.yml\n' % i for i in range(10))
+        files = self.base('name: ci\non: [pull_request]\njobs:\n' + jobs)
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n  hi:\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: echo hi\n# ' + 'x' * 220000 + '\n')
+        files['.github/workflows/z.yml'] = self.CI
+        manifest, notes = self.propose(files)
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
+        self.assertIn('build (z.yml)', self.warning(notes))
+        _, notes = self.propose(files, check='build')
+        self.assertIn('build (z.yml)', self.warning(notes))
+        # Distinct called files are charged to the advisory budget, never to
+        # discovery: ten 150 kB called workflows fit discovery's budget, and
+        # reading each again for advice must not push z.yml out of it.
+        del files['.github/workflows/reusable.yml']
+        for i in range(10):
+            files['.github/workflows/reusable%d.yml' % i] = (
+                'name: reusable\non: [workflow_call]\njobs:\n  hi:\n    runs-on: ubuntu-latest\n'
+                '    steps:\n      - run: echo hi\n# ' + 'x' * 150000 + '\n')
+        files['.github/workflows/ci.yml'] = 'name: ci\non: [pull_request]\njobs:\n' + ''.join(
+            '  job%d:\n    uses: ./.github/workflows/reusable%d.yml\n' % (i, i) for i in range(10))
+        manifest, notes = self.propose(files)
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build', 'appID': 15368}])
+        self.assertIn('build (z.yml)', self.warning(notes))
+
+    def test_a_called_test_job_is_judged_on_its_own_effective_environment(self):
+        # Only the called jobs that run tests decide, each with the called
+        # workflow's env plus its own block; comments, and a sibling job's
+        # login or prefix, cover nothing (#1516 audit).
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        test_job = '  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./mvnw -B verify\n'
+        variants = [
+            test_job + '# docker login\n',
+            test_job + '      # TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n',
+            test_job + '      - run: echo hi  # docker login\n',
+            test_job + '  publish:\n    runs-on: ubuntu-latest\n    steps:\n'
+                       '      - uses: docker/login-action@v3\n      - run: docker push example/orders\n',
+            test_job + '  publish:\n    runs-on: ubuntu-latest\n'
+                       '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+                       '    steps:\n      - run: echo publish\n',
+        ]
+        for jobs in variants:
+            files['.github/workflows/reusable.yml'] = 'name: reusable\non: [workflow_call]\njobs:\n' + jobs
+            _, notes = self.propose(files)
+            self.assertIn('build (ci.yml)', self.warning(notes), jobs)
+        # The test job's own login, or the called workflow's env, still covers it.
+        for jobs, env in ((test_job.replace('    steps:\n', '    steps:\n      - uses: docker/login-action@v3\n'), ''),
+                          (test_job, 'env:\n  TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n')):
+            files['.github/workflows/reusable.yml'] = 'name: reusable\non: [workflow_call]\n' + env + 'jobs:\n' + jobs
+            _, notes = self.propose(files)
+            self.assertFalse(self.warning(notes), jobs)
+        # A trailing comment never counts in the caller's own job either.
+        _, notes = self.propose(self.base(self.CI + '# docker login\n'))
+        self.assertIn('build (ci.yml)', self.warning(notes))
+        # In a block scalar the shell decides: a quoted or escaped `#` is
+        # text, so the login after it counts.
+        for line in ('echo " # authenticate"; docker login -u "$U" -p "$P"',
+                     "echo '#' && docker login -u \"$U\" -p \"$P\"",
+                     'echo \\ #; docker login -u "$U" -p "$P"'):
+            step = '      - run: |\n          %s\n' % line
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
+            self.assertFalse(self.warning(notes), line)
+        # A quoted YAML scalar is decoded first, then the shell reads it: an
+        # unquoted `#` starting a word still comments out the login.
+        for step in ('      - run: "echo # authenticate; docker login -u u -p p"\n',
+                     "      - run: 'echo # docker login'\n",
+                     '      - run: "echo # docker login"\n',
+                     '      - run: "echo \\x23 x; docker login"\n',
+                     '      - run: "echo\n          # docker login"\n',
+                     '      - run: >\n          echo hi # note\n          docker login -u u -p p\n',
+                     '      - run: echo hi;# note\n'
+                     '          docker login -u u -p p\n'):
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
+            self.assertIn('build (ci.yml)', self.warning(notes), step)
+        # A `#` the shell quotes is text: the login after it runs.
+        for step in ("      - run: echo '#' && docker login -u u -p p\n",
+                     '      - run: "echo \'#\' && docker login -u u -p p"\n',
+                     "      - run: 'echo \"#\" && docker login -u u -p p'\n",
+                     "      - run: 'echo ''#'' && docker login -u u -p p'\n",
+                     '      - run: >\n          echo hi\n          && docker login -u u -p p\n'):
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
+            self.assertFalse(self.warning(notes), step)
+        # An unescaped blank before `#` starts a comment, even after an
+        # escape; and in a plain YAML scalar ` #` always does, quotes and
+        # backslashes notwithstanding: the login never reaches the shell.
+        for step in ('      - run: |\n          echo \\  # docker login\n',
+                     '      - run: echo \\ #; docker login -u u -p p\n',
+                     '      - run: echo " # authenticate"; docker login -u u -p p\n'):
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))
+            self.assertIn('build (ci.yml)', self.warning(notes), step)
+
+    def step_warning(self, step):
+        return self.warning(self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + step)))[1])
+
+    def test_login_words_as_arguments_do_not_log_in(self):
+        # `docker login` must be the command, not words another command
+        # prints (#1516 audit round 5); each control on its own.
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: echo "docker" "login"\n'))
+        self.assertIn('build (ci.yml)', self.step_warning("      - run: printf '%s\\n' docker login\n"))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: echo docker login\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: env "docker" login-helper\n'))
+        # A shell's -c script earns nothing by the allowlist (#1516 round 9).
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: bash -c "docker login -u u -p p"\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: python3 -c "docker login"\n'))
+        # Positive controls: the command after a wrapper or a pipe.
+        self.assertFalse(self.step_warning('      - run: sudo -E docker login -u u -p p\n'))
+        self.assertFalse(self.step_warning('      - run: echo "$P" | docker login -u u --password-stdin\n'))
+
+    def test_lookups_no_execute_shells_and_control_words(self):
+        # Round 6 (#1516 audit), each case on its own, on the final warning:
+        # a lookup or a shell that only reads its script runs no login ...
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: command -v docker login\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: bash -nc "docker login"\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: type docker login\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: sudo --unknown-option docker login\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: echo hi || docker login -u u -p p\n'))
+        # ... and reserved words and grouping earn nothing by the allowlist
+        # (#1516 round 9), though Bash runs the login.
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: if docker login -u u -p p; then true; fi\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: "{ docker login -u u -p p; }"\n'))
+        # A loop body never counts, even one that runs: the warning stays.
+        self.assertIn('build (ci.yml)', self.step_warning(
+            '      - run: |\n          while true; do\n            docker login -u u -p p\n'
+            '            break\n          done\n'))
+
+    def test_audit_round_7_logins_off_every_path(self):
+        # Docker is never called: the warning stays, as `run: |` blocks.
+        for script in ('true || ( docker login -u u -p p )', 'true ||\n          docker login -u u -p p',
+                       'true || { :; docker login -u u -p p; }', 'if false; then docker login -u u -p p; fi'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+        # Positive control: the script's last `&&` list counts. A group
+        # earns nothing by the allowlist (#1516 round 9).
+        self.assertFalse(self.step_warning('      - run: |\n          true && docker login -u u -p p\n'))
+        for script in ('( docker login -u u -p p )', '{\n            docker login -u u -p p\n          }'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+
+    def test_audit_round_8_logins(self):
+        # Docker is never called on a successful run: the warning stays.
+        for script in ('false && docker login -u u -p p || true', 'echo $(true) docker login -u u -p p',
+                       'echo `true` docker login -u u -p p', 'echo $(true) bash -c "docker login -u u -p p"',
+                       'set -n; docker login -u u -p p', 'true || echo nope; ; docker login -u u -p p',
+                       'false && docker login -u u -p p; true'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+        # Positive control: the last list's && item. A substitution's body
+        # earns nothing by the allowlist (#1516 round 9).
+        self.assertFalse(self.step_warning('      - run: |\n          true && docker login -u u -p p\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          echo "$(docker login -u u -p p)"\n'))
+
+    def test_audit_round_9_logins(self):
+        # Docker is never called on a successful run: the warning stays.
+        for script in ('false && { docker login -u u -p p; }; true', 'false && (docker login -u u -p p); true',
+                       'exit 0; docker login -u u -p p', 'echo "$(false && docker login -u u -p p)"'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+        # set -n that never runs (behind `||`, in a subshell): Bash logs in,
+        # but the prefix stops at that list, so the warning stays (failing
+        # closed). `set --` only sets arguments: the login counts.
+        for script in ('true || set -n; docker login -u u -p p', '(set -n); docker login -u u -p p'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+        self.assertFalse(self.step_warning('      - run: |\n          set -- -n; docker login -u u -p p\n'))
+
+    def test_audit_round_10_logins(self):
+        # Builtins before the login: the warning stays.
+        for script in ('command exit 0', 'builtin exit 0', 'X=1 exit 0', 'builtin set -n', 'trap "exit 0" DEBUG'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          true && %s && docker login -u u -p p\n' % script), script)
+        # Positive control: safe builtins and externals first.
+        self.assertFalse(self.step_warning('      - run: cd /; set -eu; mkdir -p d; docker login -u u -p p\n'))
+
+    def test_yaml_placement_axis(self):
+        # Round 10: only a step's own `run:` value logs in, and only in bash
+        # or sh; the login in name:, env: or with: or under another shell
+        # (`bash -n {0}` reads the script without running it) does not.
+        placements = {
+            'name': '      - name: docker login -u u -p p\n        run: echo hi\n',
+            'env': '      - env:\n          LOGIN: docker login -u u -p p\n        run: echo hi\n',
+            'with': '      - uses: actions/checkout@v4\n        with:\n          run: docker login -u u -p p\n',
+            'run': '      - run: docker login -u u -p p\n',
+            'run-bash': '      - shell: bash\n        run: docker login -u u -p p\n',
+            'run-bash-n': '      - shell: bash -n {0}\n        run: docker login -u u -p p\n',
+        }
+        for name, step in placements.items():
+            self.assertEqual(bool(self.step_warning(step)), name not in ('run', 'run-bash'), name)
+
+    def test_audit_round_11_logins(self):
+        # A leading redirection or a dynamic name before the login: the
+        # warning stays.
+        for script in ('>/dev/null exit 0', 'e=exit; $e 0', 'e=exit; ${e} 0'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
+
+    def test_audit_round_12_logins(self):
+        # A builtin behind a joined redirection: the warning stays; the
+        # spaced form too. A safe command behind one keeps the credit.
+        for script in ('exit>/dev/null', 'exit</dev/null', 'exit&>/dev/null', 'exit >/dev/null'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
+        self.assertFalse(self.step_warning('      - run: |\n          true>/dev/null; docker login -u u -p p\n'))
+
+    def test_audit_round_14_logins(self):
+        # `\2>` and `''2>` make 2 an argument of exit (`exit 2`); a bare
+        # 2> before a safe command keeps the credit.
+        for script in ('exit \\2>/dev/null', "exit ''2>/dev/null"):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                "      - run: |\n          %s; docker login -u u -p p\n" % script), script)
+        self.assertFalse(self.step_warning('      - run: |\n          true 2>/dev/null; docker login -u u -p p\n'))
+
+    def test_audit_round_13_logins(self):
+        # Chained adjacent redirections and a variable descriptor before a
+        # builtin: the warning stays; before a safe command the login counts.
+        for script in ('2>&1>/dev/null exit', '{fd}>/dev/null exit', '2>&1 >/dev/null exit',
+                       '>/dev/null 2>&1 exit', '2>&1>x exit', '{fd}>x exit'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
+        for script in ('2>&1>/dev/null true', '{fd}>/dev/null true'):
+            self.assertFalse(self.step_warning('      - run: |\n          %s; docker login -u u -p p\n' % script))
+
+    def test_skippable_steps_and_shell_defaults_axis(self):
+        # Round 11: a login step with `if:` or continue-on-error may not log
+        # in; shell defaults of the job or the workflow, in block or flow
+        # style, other than bash or sh leave every run: without credit.
+        login = '      - run: docker login -u u -p p\n'
+        for key in ('if: false', 'continue-on-error: true'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - %s\n        run: docker login -u u -p p\n' % key), key)
+        for shell, warns in (('bash -n {0}', True), ('bash', False), ('sh', False), ('pwsh', True)):
+            job_block = self.CI.replace('    steps:\n', '    defaults:\n      run:\n        shell: %s\n'
+                                        '    steps:\n%s' % (shell, login))
+            job_flow = self.CI.replace('    steps:\n', '    defaults: {run: {shell: "%s"}}\n    steps:\n%s'
+                                       % (shell, login))
+            workflow_block = self.CI.replace('jobs:\n', 'defaults:\n  run:\n    shell: %s\njobs:\n' % shell) \
+                .replace('    steps:\n', '    steps:\n' + login)
+            workflow_flow = self.CI.replace('jobs:\n', 'defaults: {run: {shell: "%s"}}\njobs:\n' % shell) \
+                .replace('    steps:\n', '    steps:\n' + login)
+            for name, text in (('job-block', job_block), ('job-flow', job_flow),
+                               ('workflow-block', workflow_block), ('workflow-flow', workflow_flow)):
+                notes = self.propose(self.base(text))[1]
+                self.assertEqual(bool(self.warning(notes)), warns, (shell, name))
+
+    def test_run_and_uses_count_only_as_step_keys(self):
+        # A `run:` or `uses:` nested under env: or with: is data (#1516
+        # audit round 5); each control on its own.
+        self.assertIn('build (ci.yml)', self.step_warning(
+            '      - env:\n          run: docker login -u u -p p\n        run: echo hello\n'))
+        self.assertIn('build (ci.yml)', self.step_warning(
+            '      - uses: actions/github-script@v7\n        with:\n          run: docker login -u u -p p\n'))
+        self.assertIn('build (ci.yml)', self.step_warning(
+            '      - run: echo hello\n        with:\n          uses: docker/login-action@v3\n'))
+        # Positive control: the same login as the step's own key.
+        self.assertFalse(self.step_warning('      - env:\n          X: y\n        run: docker login -u u -p p\n'))
+
+    def test_a_called_workflow_read_whole_or_not_at_all(self):
+        # A called workflow larger than MAX_READ is not judged on a cut text:
+        # the jobs after the cut (here the uncovered test job) would vanish
+        # and a login before it would silence the warning.
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n'
+            '  setup:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker/login-action@v3\n'
+            '      - run: ./mvnw -B verify\n'
+            + '#' + ' ' * init.MAX_READ + '\n'
+            '  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./mvnw -B verify\n')
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+
+    def test_an_unreadable_called_job_keeps_the_call_uncovered(self):
+        # A called job written as a flow mapping is skipped by the scan
+        # (#1483): the readable job's login cannot prove the call covered.
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n'
+            '  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker/login-action@v3\n'
+            '      - run: ./mvnw -B verify\n'
+            '  integration: {runs-on: ubuntu-latest, steps: [{run: ./mvnw -B verify}]}\n')
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+
+    def test_a_nested_local_call_is_judged_inside_its_workflow(self):
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/outer.yml\n')
+        files['.github/workflows/outer.yml'] = ('name: outer\non: [workflow_call]\njobs:\n'
+                                                '  inner:\n    uses: ./.github/workflows/inner.yml\n')
+        test_job = '  test:\n    runs-on: ubuntu-latest\n    steps:\n%s      - run: ./mvnw -B verify\n'
+        files['.github/workflows/inner.yml'] = ('name: inner\non: [workflow_call]\njobs:\n'
+                                                + test_job % '      - uses: docker/login-action@v3\n')
+        self.assertFalse(self.warning(self.propose(files)[1]))
+        files['.github/workflows/inner.yml'] = 'name: inner\non: [workflow_call]\njobs:\n' + test_job % ''
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+        # An unreadable nested call stays uncovered.
+        del files['.github/workflows/inner.yml']
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+        # A cycle ends at the depth bound and stays uncovered.
+        files['.github/workflows/outer.yml'] = ('name: outer\non: [workflow_call]\njobs:\n'
+                                                '  again:\n    uses: ./.github/workflows/outer.yml\n')
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+
+    def _wide_chain(self, width, login=True):
+        """build calls a.yml; a, b and c each hold width jobs calling the
+        next file; d holds width test jobs (each with a login when login)."""
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/a.yml\n')
+        for name, nxt in (('a', 'b'), ('b', 'c'), ('c', 'd')):
+            files['.github/workflows/%s.yml' % name] = (
+                'name: %s\non: [workflow_call]\njobs:\n' % name
+                + ''.join('  j%d:\n    uses: ./.github/workflows/%s.yml\n' % (i, nxt) for i in range(width)))
+        step = '      - uses: docker/login-action@v3\n' if login else ''
+        files['.github/workflows/d.yml'] = (
+            'name: d\non: [workflow_call]\njobs:\n'
+            + ''.join('  t%d:\n    runs-on: ubuntu-latest\n    steps:\n%s      - run: ./mvnw -B verify\n'
+                      % (i, step) for i in range(width)))
+        return files
+
+    def _count_analyses(self, files):
+        """propose_manifest's notes and how often each called workflow's job
+        section was scanned, keyed by its `name:` line (#1516 audit)."""
+        counts, real = {}, init._job_blocks
+
+        def counting(text):
+            first = text.split('\n', 1)[0]
+            counts[first] = counts.get(first, 0) + 1
+            return real(text)
+
+        with patch.object(init, '_job_blocks', counting):
+            _, notes = self.propose(files)
+        return notes, counts
+
+    def test_shared_called_workflows_are_analysed_once_per_depth(self):
+        # Eight jobs per level each calling the next file used to analyse d
+        # 8^3 times; the result is memoized per (file, remaining depth).
+        notes, counts = self._count_analyses(self._wide_chain(8))
+        self.assertFalse(self.warning(notes))
+        for name in 'abcd':
+            self.assertEqual(counts.get('name: %s' % name), 1, (name, counts))
+        notes, _ = self._count_analyses(self._wide_chain(8, login=False))
+        self.assertIn('build (ci.yml)', self.warning(notes))
+        # One file reached at two depths is analysed once at each: a calls b
+        # and c, and c calls b again.
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/a.yml\n')
+        test = '  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker/login-action@v3\n' \
+               '      - run: ./mvnw -B verify\n'
+        files['.github/workflows/a.yml'] = ('name: a\non: [workflow_call]\njobs:\n'
+                                            '  x:\n    uses: ./.github/workflows/b.yml\n'
+                                            '  y:\n    uses: ./.github/workflows/c.yml\n')
+        files['.github/workflows/c.yml'] = ('name: c\non: [workflow_call]\njobs:\n'
+                                            + ''.join('  z%d:\n    uses: ./.github/workflows/b.yml\n' % i
+                                                      for i in range(4)))
+        files['.github/workflows/b.yml'] = 'name: b\non: [workflow_call]\njobs:\n' + test
+        notes, counts = self._count_analyses(files)
+        self.assertFalse(self.warning(notes))
+        self.assertEqual(counts.get('name: b'), 2, counts)
+        self.assertEqual(counts.get('name: c'), 1, counts)
+
+    def test_called_workflow_analysis_is_bounded_and_fails_closed(self):
+        # Past the per-run bound on called jobs analysed, the call is not
+        # covered, even though every called test job logs in.
+        files = self._wide_chain(8)
+        with patch.object(init, 'MAX_CALLED_JOBS', 10):
+            notes, _ = self._count_analyses(files)
+        self.assertIn('build (ci.yml)', self.warning(notes))
+        # Within the bound the same tree is covered.
+        with patch.object(init, 'MAX_CALLED_JOBS', 33):
+            notes, _ = self._count_analyses(files)
+        self.assertFalse(self.warning(notes))
+
+    def test_a_check_naming_a_called_job_is_judged_on_that_job(self):
+        # "<caller> / <called job>" is reported by the called job's runner
+        # only: its own coverage decides, not the call's aggregate (#1516).
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n'
+            '  unit:\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - uses: docker/login-action@v3\n      - run: ./mvnw -B verify\n'
+            '  integration:\n    name: Integration\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: ./mvnw -B verify\n')
+        _, notes = self.propose(files, check='build / unit')
+        self.assertFalse(self.warning(notes))
+        # The called job's name names it too, and an uncovered job warns.
+        for check in ('build / integration', 'build / Integration'):
+            _, notes = self.propose(files, check=check)
+            self.assertIn('build (ci.yml)', self.warning(notes), check)
+        # An unknown called job, or the caller's placeholder context, keeps
+        # the call's aggregate: integration is uncovered, so it warns.
+        for check in ('build / other', None):
+            _, notes = self.propose(files, check=check) if check else self.propose(files)
+            self.assertIn('build (ci.yml)', self.warning(notes), check)
+
+    def test_a_called_job_check_uses_real_contexts_before_id_aliases(self):
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n    name: Build / Linux\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        login = '      - uses: docker/login-action@v3\n'
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n'
+            # id "unit", reported as "Prepare": covered.
+            '  unit:\n    name: Prepare\n    runs-on: ubuntu-latest\n'
+            '    steps:\n' + login + '      - run: ./mvnw -B verify\n'
+            # Reported as "unit": not covered; the id alias must not shadow it.
+            '  tests:\n    name: unit\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: ./mvnw -B verify\n'
+            # A matrix job reports one context per combination: covered.
+            '  matrixed:\n    runs-on: ubuntu-latest\n'
+            '    strategy:\n      matrix:\n        java: [17, 21]\n'
+            '    steps:\n' + login + '      - run: ./mvnw -B verify\n')
+        # The caller's name contains the separator: its whole name is the prefix.
+        for check, warns in (('Build / Linux / unit', True), ('Build / Linux / Prepare', False),
+                             ('Build / Linux / matrixed (17)', False), ('Build / Linux / matrixed (21)', False),
+                             ('build / Prepare', False), ('Build / Linux / other', True)):
+            manifest, notes = self.propose(files, check=check)
+            self.assertEqual(manifest['merge']['required'], [{'context': check, 'appID': 15368}])
+            self.assertEqual(bool(self.warning(notes)), warns, check)
+
+    def test_a_known_called_context_beats_a_shorter_caller_prefix(self):
+        # Callers "Build / Linux" (uncovered) and "Build / Linux / arm64"
+        # (its unit job logs in): "Build / Linux / arm64 / unit" is the
+        # second's known context, not the first's unknown "arm64 / unit".
+        files = self.base('name: ci\non: [pull_request]\njobs:\n'
+                          '  linux:\n    name: Build / Linux\n    uses: ./.github/workflows/plain.yml\n'
+                          '  arm:\n    name: Build / Linux / arm64\n    uses: ./.github/workflows/login.yml\n')
+        job = '  unit:\n    runs-on: ubuntu-latest\n    steps:\n%s      - run: ./mvnw -B verify\n'
+        files['.github/workflows/plain.yml'] = 'name: plain\non: [workflow_call]\njobs:\n' + job % ''
+        files['.github/workflows/login.yml'] = ('name: login\non: [workflow_call]\njobs:\n'
+                                                + job % '      - uses: docker/login-action@v3\n')
+        self.assertFalse(self.warning(self.propose(files, check='Build / Linux / arm64 / unit')[1]))
+        self.assertIn('linux (ci.yml)', self.warning(self.propose(files, check='Build / Linux / unit')[1]))
+        # An unknown called job falls back to the longest caller prefix.
+        self.assertFalse(self.warning(self.propose(files, check='Build / Linux / arm64 / other')[1]))
+
+    def test_devservices_overrides_match_service_identities_not_counts(self):
+        # A variable for an unrelated service (Redis) does not cover Kafka,
+        # even when the number of variables equals the number of services.
+        quarkus = {'pom.xml': pom('orders', QUARKUS + ['io.quarkus:quarkus-jdbc-postgresql',
+                                                       'io.quarkus:quarkus-messaging-kafka']),
+                   'src/main/java/org/example/Orders.java': 'package org.example;\nclass Orders {}\n',
+                   self.TESTS + 'OrdersTest.java': 'package org.example;\nclass OrdersTest { @Test void a() {} }\n'}
+        env = ('    env:\n      QUARKUS_DATASOURCE_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/postgres:18\n'
+               '      QUARKUS_REDIS_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/redis:7\n')
+        files = dict(quarkus, **{'.github/workflows/ci.yml': self.CI.replace('    steps:', env + '    steps:')})
+        _, notes = self.propose(files)
+        self.assertIn('a Kafka service', self.warning(notes))
+        # Kafka's own variable, without PostgreSQL's, leaves the datasource uncovered.
+        env = '    env:\n      QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/kafka:7\n' \
+              '      QUARKUS_REDIS_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/library/redis:7\n'
+        files['.github/workflows/ci.yml'] = self.CI.replace('    steps:', env + '    steps:')
+        self.assertTrue(self.warning(self.propose(files)[1]))
+
+    def test_an_explicit_check_prefers_the_exact_context_and_reaches_called_jobs(self):
+        # --check build names the job reporting "build" even when an earlier
+        # job has the id build: only the latter's prefix must not decide.
+        workflow = ('name: ci\non: [pull_request]\njobs:\n'
+                    '  build:\n    name: Prepare\n    runs-on: ubuntu-latest\n'
+                    '    steps:\n      - run: echo prepare\n'
+                    '  tests:\n    name: build\n    runs-on: ubuntu-latest\n'
+                    '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+                    '    steps:\n      - run: ./mvnw -B verify\n')
+        _, notes = self.propose(self.base(workflow), check='build')
+        self.assertFalse(self.warning(notes))
+        # A reusable workflow's "<caller> / <called job>" context is the
+        # caller's: the warning the placeholder got stays with the real name.
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n  test:\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: ./mvnw -B verify\n')
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+        manifest, notes = self.propose(files, check='build / test')
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build / test', 'appID': 15368}])
+        self.assertIn('build (ci.yml)', self.warning(notes))
+        # A context no job reports names no job: neither a plain one (an
+        # unnamed caller has no name to match) nor another caller's.
+        for check in ('external', 'external / test'):
+            manifest, notes = self.propose(files, check=check)
+            self.assertEqual(manifest['merge']['required'], [{'context': check, 'appID': 15368}])
+            self.assertFalse(self.warning(notes))
 
     def test_an_override_in_another_job_does_not_silence_the_required_one(self):
         # Jobs run on separate runners: the required job's pulls stay
@@ -2344,6 +2914,372 @@ jobs:
         with patch.object(init, 'main', return_value=0) as delegated:
             self.assertEqual(install.main(['init-manifest', '--repository', 'example/x']), 0)
         delegated.assert_called_once_with(['--repository', 'example/x'])
+
+
+# ------------------------------------------- run scalars, as the runner reads them (#1516) ---
+
+def GUARDED_FORMS(action):
+    """The same guarded action in simple, multi-line and grouped forms
+    (#1516 audit round 7), by name: the reference run decides which ones
+    execute it."""
+    quoted = shlex.quote(action)
+    return {
+        'simple': action,
+        'after-or': 'true || %s' % action,
+        'or-newline': 'true ||\n%s' % action,
+        'subshell': '( %s )' % action,
+        'subshell-lines': '(\n  %s\n)' % action,
+        'brace': '{ %s; }' % action,
+        'brace-lines': '{\n  %s\n}' % action,
+        'or-subshell': 'true || ( %s )' % action,
+        'or-brace': 'true || { :; %s; }' % action,
+        'if-condition': 'if %s; then true; fi' % action,
+        'then-branch': 'if false; then %s; fi' % action,
+        'then-lines': 'if false; then\n  %s\nfi' % action,
+        'else-branch': 'if true; then true; else %s; fi' % action,
+        'loop-body': 'while false; do %s; done' % action,
+        'and-chain': 'true && %s' % action,
+        'function': 'f() { %s; }' % action,
+        'bash-c': 'bash -c %s' % quoted,
+        'bash-nc': 'bash -nc %s' % quoted,
+        'echo': 'echo %s' % quoted,
+        'and-or-recovered': 'false && %s || true' % action,
+        'and-then-more': 'false && %s; true' % action,
+        'and-chain-more': 'true && %s\ntrue' % action,
+        'substitution-suffix': 'echo $(true) %s' % action,
+        'backtick-suffix': 'echo `true` %s' % action,
+        'set-n': 'set -n; %s' % action,
+        'malformed-list': 'true || echo nope; ; %s' % action,
+        # Round 9 (#1516 audit): guarded groups and substitutions, an exit
+        # before, and set -n where it never runs or takes nothing.
+        'and-brace-more': 'false && { %s; }; true' % action,
+        'and-subshell-more': 'false && (%s); true' % action,
+        'exit-first': 'exit 0; %s' % action,
+        'substitution-and': 'echo "$(false && %s)"' % action,
+        'or-set-n': 'true || set -n; %s' % action,
+        'subshell-set-n': '(set -n); %s' % action,
+        'set-args-n': 'set -- -n; %s' % action,
+        # Round 12: a builtin behind a joined and a spaced redirection.
+        'exit-joined-redirect': 'exit>/dev/null; %s' % action,
+        'exit-spaced-redirect': 'exit >/dev/null; %s' % action,
+        'true-joined-redirect': 'true>/dev/null; %s' % action,
+        'true-spaced-redirect': 'true >/dev/null; %s' % action,
+        # Round 13: chains of adjacent and spaced redirections, and a
+        # variable descriptor, before a builtin and before a safe command.
+        'exit-chain-adjacent': '2>&1>/dev/null exit; %s' % action,
+        'exit-chain-spaced': '2>&1 >/dev/null exit; %s' % action,
+        'exit-chain-null-first': '>/dev/null 2>&1 exit; %s' % action,
+        'exit-chain-file': '2>&1>x exit; %s' % action,
+        'exit-fd-variable': '{fd}>x exit; %s' % action,
+        'exit-fd-variable-null': '{fd}>/dev/null exit; %s' % action,
+        'true-chain-adjacent': '2>&1>/dev/null true; %s' % action,
+        'true-fd-variable': '{fd}>/dev/null true; %s' % action,
+        # Round 14: an escaped or empty-quoted descriptor is an argument.
+        'exit-escaped-descriptor': 'exit \\2>/dev/null; %s' % action,
+        'exit-empty-quoted-descriptor': "exit ''2>/dev/null; %s" % action,
+        'true-escaped-descriptor': 'true \\2>/dev/null; %s' % action,
+        'true-empty-quoted-descriptor': "true ''2>/dev/null; %s" % action,
+    }
+
+
+# Shell content of a `run:` step, one list item per line ('' = blank line).
+RUN_CONTENTS = (
+    ['echo # docker login'],
+    ['echo "#" && docker login -u u -p p'],
+    ["echo '#'; docker login -u u -p p"],
+    ['echo hi;# docker login'],
+    ['echo hi # note', 'docker login -u u -p p'],
+    ['echo hi # note', '', 'docker login -u u -p p'],
+    ['echo "docker login"'],
+    ['echo \\# x; docker login -u u -p p'],
+    ['echo hi', '  # note', 'docker login -u u -p p'],
+    ['echo # note', '  more', 'docker login -u u -p p'],
+    ['docker login -u u -p p # done'],
+    ['echo "a # b"', 'echo # docker login'],
+    ['echo "docker" "login"'],
+    ["printf '%s\\n' docker login"],
+    ['echo docker login'],
+    ['sudo docker login -u u -p p'],
+    ['echo $P | docker login -u u --password-stdin'],
+    # Round 6 (#1516 audit): lookups and no-execute shells run nothing;
+    # reserved words and grouping still run the login.
+    ['command -v docker login'],
+    ['bash -nc "docker login -u u -p p"'],
+    ['if docker login -u u -p p; then true; fi'],
+    ['{ docker login -u u -p p; }'],
+    ['! docker login -u u -p p'],
+    ['sh -c "docker login -u u -p p"'],
+    ['echo hi || docker login -u u -p p'],
+    ['timeout 5 docker login -u u -p p'],
+    ['while false; do echo hi; done', 'docker login -u u -p p'],
+    ["'if' docker login"],
+    # Round 10 (#1516 audit): builtins before the login, as an axis of
+    # their own. Each prefix runs no login on a successful run or is not
+    # an allowlisted command; safe builtins and externals keep it.
+    ['command exit 0; docker login -u u -p p'],
+    ['builtin exit 0; docker login -u u -p p'],
+    ['X=1 exit 0; docker login -u u -p p'],
+    ['builtin set -n; docker login -u u -p p'],
+    ['trap "exit 0" DEBUG; docker login -u u -p p'],
+    ['true && command exit 0 && docker login -u u -p p'],
+    ['set +e; docker login -u u -p p'],
+    ['unset PATH; docker login -u u -p p'],
+    ['cd /; X=1; export Y=2; set -euo pipefail; docker login -u u -p p'],
+    ['mkdir -p d; true && docker login -u u -p p'],
+    # Round 11 (#1516 audit): leading redirections and dynamic command
+    # names before the login.
+    ['>/dev/null exit 0; docker login -u u -p p'],
+    ['2>/dev/null builtin exit 0; docker login -u u -p p'],
+    ['e=exit; $e 0; docker login -u u -p p'],
+    ['e=exit; ${e} 0; docker login -u u -p p'],
+    ['>/dev/null true; docker login -u u -p p'],
+    # Round 12: joined redirections, paired with spaced ones.
+    ['exit</dev/null; docker login -u u -p p'],
+    ['exit </dev/null; docker login -u u -p p'],
+    ['exit&>/dev/null; docker login -u u -p p'],
+    ['exit &>/dev/null; docker login -u u -p p'],
+    ['exit>>/dev/null; docker login -u u -p p'],
+    ['exit<<<x; docker login -u u -p p'],
+    ['true&>/dev/null; docker login -u u -p p'],
+) + tuple(form.split('\n') for form in GUARDED_FORMS('docker login -u u -p p').values())
+
+
+# The logins Bash runs that the allowlist (#1516 round 9) leaves out on
+# purpose: only `docker login` as a simple top-level command (after sudo or
+# env), or in the script's last `&&` list, counts.
+ALLOWLIST_FALSE_WARNINGS = {
+    # a group or compound command, or a compound command before the login
+    'if docker login -u u -p p; then true; fi', '{ docker login -u u -p p; }', '( docker login -u u -p p )',
+    '(\n  docker login -u u -p p\n)', '{\n  docker login -u u -p p\n}',
+    'while false; do echo hi; done\ndocker login -u u -p p',
+    '! docker login -u u -p p',  # a negated pipeline
+    # a shell's -c script or a wrapper other than sudo and env
+    'sh -c "docker login -u u -p p"', "bash -c 'docker login -u u -p p'", 'timeout 5 docker login -u u -p p',
+    'true && docker login -u u -p p\ntrue',  # after `&&` in a list that is not the last
+    # `set -n` that never runs: the prefix stops at its list
+    'true || set -n; docker login -u u -p p', '(set -n); docker login -u u -p p',
+    'set +e; docker login -u u -p p',  # a set the allowlist leaves out
+}
+
+
+def _double(text):
+    return text.replace('\\', '\\\\').replace('"', '\\"')
+
+
+# How a `run:` value is written: (style, YAML text of the step's lines).
+RUN_STYLES = (
+    ('literal', lambda lines: ['- run: |'] + ['    ' + line if line else '' for line in lines]),
+    ('folded', lambda lines: ['- run: >'] + ['    ' + line if line else '' for line in lines]),
+    ('plain', lambda lines: ['- run: ' + lines[0]] + ['    ' + line if line else '' for line in lines[1:]]),
+    ('plain-next-line', lambda lines: ['- run:'] + ['    ' + line if line else '' for line in lines]),
+    ('double', lambda lines: ['- run: "' + _double(lines[0])] + ['    ' + _double(line) for line in lines[1:]]
+                             + ['    "'] if len(lines) > 1 else ['- run: "%s"' % _double(lines[0])]),
+    ('double-escaped-newlines', lambda lines: ['- run: "%s"' % '\\n'.join(_double(line) for line in lines)]),
+    ('single', lambda lines: ["- run: '" + lines[0].replace("'", "''")]
+                             + ['    ' + line.replace("'", "''") for line in lines[1:]] + ["    '"]
+                             if len(lines) > 1 else ["- run: '%s'" % lines[0].replace("'", "''")]),
+    ('quoted-key-double', lambda lines: ['- "run": "%s"' % '\\n'.join(_double(line) for line in lines)]),
+    ('quoted-key-plain', lambda lines: ["- 'run': " + lines[0]] + ['    ' + line if line else '' for line in lines[1:]]),
+)
+
+
+BASH = shutil.which('bash')
+# Stub executables for the reference run: docker records its arguments,
+# sudo drops its options and runs the rest.
+STUBS = {
+    'docker': '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$STUB_LOG/docker.$$"\n',
+    'sudo': ('#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -u|-g|-C|-D) shift 2;; -*) shift;; *) break;; esac; done\n'
+             'exec "$@"\n'),
+}
+
+
+def shell_logs_in(script):
+    """The reference reading, independent of ci_text: Bash really runs the
+    script as a GitHub step does (`bash --noprofile --norc -eo pipefail`)
+    with stub executables first on PATH; the step logs in only when the
+    docker stub ran with `login` as its first argument."""
+    with tempfile.TemporaryDirectory() as directory:
+        stubs, log = Path(directory, 'bin'), Path(directory, 'log')
+        stubs.mkdir()
+        log.mkdir()
+        for name, text in STUBS.items():
+            (stubs / name).write_text(text)
+            (stubs / name).chmod(0o755)
+        Path(directory, 'step.sh').write_text(script + '\n')
+        environment = {'PATH': '%s:/usr/bin:/bin' % stubs, 'STUB_LOG': str(log), 'HOME': directory}
+        subprocess.run([BASH, '--noprofile', '--norc', '-eo', 'pipefail', 'step.sh'], cwd=directory, env=environment,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        return any(path.read_text().split('\n', 1)[0] == 'login' for path in log.iterdir())
+
+
+def run_cases():
+    """(name, step lines, PyYAML's run value) for each generated run step
+    PyYAML accepts; the step sits at a job's `steps:` indentation."""
+    cases = []
+    for number, content in enumerate(RUN_CONTENTS):
+        for style, write in RUN_STYLES:
+            step = ['      ' + line if line else '' for line in write(content)]
+            try:
+                value = yaml.safe_load('\n'.join(['steps:'] + step) + '\n')['steps'][0]['run']
+            except (yaml.YAMLError, TypeError, KeyError):
+                continue  # GitHub would refuse the workflow: nothing to compare
+            if isinstance(value, str):
+                cases.append(('%s/%d' % (style, number), step, value))
+    return cases
+
+
+def differential(cases, covered):
+    """Counts of a coverage reading (step lines -> covered) against the
+    reference: match, false coverage, false warning."""
+    counts = {'match': 0, 'false coverage': [], 'false warning': []}
+    for name, step, value in cases:
+        expected, actual = shell_logs_in(value), covered(step)
+        if expected == actual:
+            counts['match'] += 1
+        else:
+            counts['false coverage' if actual else 'false warning'].append(name)
+    return counts
+
+
+def main_covered(step):
+    """main's reading before #1516: the raw text names a login."""
+    return bool(re.search(r'\bdocker/login-action\b|\bdocker\s+login\b', '\n'.join(step)))
+
+
+@unittest.skipIf(yaml is None or BASH is None, 'PyYAML or bash is not installed')
+class RunScalarDifferentialTests(unittest.TestCase):
+    """Generated run steps (#1516 audit): PyYAML decodes each, Bash runs it
+    with stub executables, and the scan must never call a step covered that
+    does not log in, nor warn more often than main did."""
+
+    @staticmethod
+    def covered(step):
+        return init._anonymous_pulls(['    runs-on: ubuntu-latest', '    steps:'] + step) is None
+
+    def test_no_generated_run_step_is_falsely_covered(self):
+        cases = run_cases()
+        self.assertGreaterEqual(len(cases), 60)
+        counts = differential(cases, self.covered)
+        self.assertEqual(counts['false coverage'], [])
+        # Every false warning is a form the allowlist leaves out on purpose.
+        warned = {'\n'.join(RUN_CONTENTS[int(name.split('/')[1])]) for name in counts['false warning']}
+        self.assertEqual(warned - ALLOWLIST_FALSE_WARNINGS, set())
+
+    def test_no_regression_against_main(self):
+        # Where main's raw-text reading was right, the allowlist is too,
+        # except for the forms it leaves out on purpose, and then only as
+        # an extra warning.
+        for name, step, value in run_cases():
+            if main_covered(step) == shell_logs_in(value):
+                if '\n'.join(RUN_CONTENTS[int(name.split('/')[1])]) in ALLOWLIST_FALSE_WARNINGS:
+                    self.assertFalse(self.covered(step) and not main_covered(step), name)
+                    continue
+                self.assertEqual(self.covered(step), main_covered(step), name)
+
+    def test_audit_findings(self):
+        # A quoted key: its value is decoded on its own (#1516 audit 3).
+        self.assertFalse(self.covered(['      - "run": "echo # docker login"']))
+        self.assertTrue(self.covered(['      - "run": "echo; docker login"']))
+        # A folded scalar keeps YAML's folding: the blank line is a line
+        # break, so the login after `echo # note` runs (#1516 audit 4) ...
+        self.assertTrue(self.covered(['      - run: >', '          echo # note', '',
+                                      '          docker login -u u -p p']))
+        # ... and a more-indented line keeps its breaks, while a single break
+        # between ordinary lines folds into the comment.
+        self.assertTrue(self.covered(['      - run: >', '          echo # note', '            more',
+                                      '          docker login -u u -p p']))
+        self.assertFalse(self.covered(['      - run: >', '          echo # note',
+                                       '          docker login -u u -p p']))
+
+    def test_undecodable_nodes_cover_nothing(self):
+        # Outside the strict subset the scan fails closed: the login is not
+        # proven, so the warning stays.
+        for step in (['      - run: *login'],
+                     ['      - run: !!binary ZG9ja2VyIGxvZ2lu'],
+                     ['      - {run: docker login}'],
+                     ['      - run: |2', '            docker login'],
+                     ['      - run: "docker \\q login"'],
+                     ['      - run: docker login: now'],
+                     ['      - run: echo hi # c', '          docker login']):
+            self.assertFalse(self.covered(step), step)
+        # The anchor is only a name: the value is still read.
+        self.assertTrue(self.covered(['      - run: &login docker login -u u -p p']))
+
+
+    def test_an_escaped_line_break_joins_without_a_blank(self):
+        # YAML drops the backslash, the break and the indentation: the step
+        # prints `dockerlogin` and logs nothing in.
+        self.assertFalse(self.covered(['      - run: "echo docker\\', '          login"']))
+        self.assertTrue(self.covered(['      - run: "echo hi;\\', '          docker login"']))
+
+
+class CalledWorkflowFailClosedTests(unittest.TestCase):
+    """A call or a job the scan cannot read never proves coverage (#1516)."""
+
+    def analyse(self, files, text):
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(files, directory)
+            return init._called_pull_overrides(text, init._CalledWorkflows(root), init.MAX_CALL_DEPTH)
+
+    def test_an_unreadable_call_is_not_covered_by_its_callers_block(self):
+        text = ('name: outer\non: [workflow_call]\njobs:\n  call:\n'
+                '    uses: ./.github/workflows/missing.yml\n    with:\n      run: docker login -u u -p p\n')
+        self.assertEqual(self.analyse({}, text)[0], set())
+
+    def test_a_call_whose_test_jobs_cannot_be_read_counts_as_running_tests(self):
+        inner = ('name: inner\non: [workflow_call]\njobs:\n'
+                 '  test: {runs-on: ubuntu-latest, steps: [{run: ./mvnw -B verify}]}\n')
+        outer = ('name: outer\non: [workflow_call]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n'
+                 '      - uses: docker/login-action@v3\n      - run: ./mvnw -B verify\n'
+                 '  inner:\n    uses: ./.github/workflows/inner.yml\n')
+        overrides, _, runs_tests = self.analyse({'.github/workflows/inner.yml': inner}, outer)
+        self.assertEqual(overrides, set())
+        self.assertTrue(runs_tests)
+
+    def test_an_incomplete_scan_proves_no_service_override(self):
+        text = ('name: outer\non: [workflow_call]\njobs:\n  test:\n    runs-on: ubuntu-latest\n'
+                '    env:\n      QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/apache/kafka\n'
+                '    steps:\n      - run: ./mvnw -B verify\n'
+                '  other: {runs-on: ubuntu-latest, steps: [{run: ./mvnw -B verify}]}\n')
+        self.assertEqual(self.analyse({}, text)[0], set())
+
+
+@unittest.skipIf(yaml is None, 'PyYAML is not installed')
+class YamlDecoderDifferentialTests(unittest.TestCase):
+    """ci_text.decode_yaml against PyYAML on generated scalars: a value it
+    decodes must be PyYAML's (up to trailing blanks, which chomping
+    decides); anything else must be None (#1516)."""
+
+    ATOMS = ('echo', 'docker', 'login', ' ', ' ', '#', ' #', "'", '"', ':', ': ', '\\', '\\n', '\\x23', '\n',
+             '\n\n', '\n  ', '\n      ', '\n          ', '\n            ', 'a', '-', '- ', '|', '>', '&', '!', '*',
+             '{', '[', '\t', "''")
+    HEADS = ('run: ', 'run: |\n          ', 'run: >\n          ', 'run: >-\n          ', 'run: "', "run: '",
+             '"run": ', 'run:\n          ')
+
+    def test_generated_scalars_decode_as_pyyaml_or_not_at_all(self):
+        generator = random.Random(1516)
+        compared = 0
+        for _ in range(4000):
+            head = generator.choice(self.HEADS)
+            body = head + ''.join(generator.choice(self.ATOMS) for _ in range(generator.randint(1, 10)))
+            if head[-1] in '"\'':
+                body += generator.choice(('', head[-1])) + generator.choice(('', ' # c', '\n'))
+            document = 'steps:\n      - ' + body + '\n        shell: bash\n'
+            try:
+                step = yaml.safe_load(document)['steps'][0]
+                expected = step['run']
+            except (yaml.YAMLError, TypeError, KeyError, IndexError):
+                continue
+            if not isinstance(expected, str) or step.get('shell') != 'bash':
+                continue
+            nodes = init.ci_text.decode_yaml(document.splitlines()[1:])
+            run = [node for node in nodes if node.key == 'run']
+            self.assertEqual(len(run), 1, document)
+            self.assertEqual([node.value for node in nodes if node.key == 'shell'], ['bash'], document)
+            if run[0].value is not None:
+                compared += 1
+                self.assertEqual(run[0].value.rstrip(' \t\n'), expected.rstrip(' \t\n'), document)
+        self.assertGreater(compared, 1000)
 
 
 if __name__ == '__main__':

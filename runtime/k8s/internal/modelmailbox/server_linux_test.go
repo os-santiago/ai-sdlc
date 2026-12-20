@@ -2,6 +2,7 @@ package modelmailbox
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -106,7 +107,7 @@ func TestCallLimitEndsTheGenerationInsteadOfPublishing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, bad := range []int{0, -1, MaxRequests + 1} {
-		if handler.LimitCalls(bad, func() error { return nil }) == nil {
+		if handler.LimitCalls(bad, func(context.Context) error { return nil }) == nil {
 			t.Fatal("invalid call limit accepted", bad)
 		}
 	}
@@ -114,7 +115,7 @@ func TestCallLimitEndsTheGenerationInsteadOfPublishing(t *testing.T) {
 		t.Fatal("call limit without an end hook accepted")
 	}
 	ended := 0
-	if err := handler.LimitCalls(2, func() error { ended++; return errors.New("already published") }); err != nil {
+	if err := handler.LimitCalls(2, func(context.Context) error { ended++; return errors.New("already published") }); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(handler)
@@ -157,7 +158,7 @@ func TestCallLimitRetriesAFailedEndPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	ended := 0
-	if err := handler.LimitCalls(1, func() error {
+	if err := handler.LimitCalls(1, func(context.Context) error {
 		ended++
 		if ended < 2 {
 			return errors.New("transient")

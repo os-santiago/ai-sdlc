@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -24,7 +25,7 @@ func TestCallBudgetMarkerBoundExclusiveAndIgnoresOthers(t *testing.T) {
 	t.Cleanup(func() { stopPoll = 100 * time.Millisecond })
 	expected := CallBudget{CallBudgetVersion, callBudgetPod, 48}
 	for _, bad := range []CallBudget{{"ai-sdlc.executor-stop/v1", callBudgetPod, 48}, {CallBudgetVersion, "not-a-uid", 48}, {CallBudgetVersion, callBudgetPod, 0}, {CallBudgetVersion, callBudgetPod, 65}} {
-		if PublishCallBudget(t.TempDir(), bad) == nil {
+		if PublishCallBudget(context.Background(), t.TempDir(), bad) == nil {
 			t.Fatal("invalid marker published", bad)
 		}
 	}
@@ -32,17 +33,17 @@ func TestCallBudgetMarkerBoundExclusiveAndIgnoresOthers(t *testing.T) {
 	if callBudgetPresent(parent, expected) {
 		t.Fatal("missing marker reported")
 	}
-	if PublishCallBudget(parent, CallBudget{CallBudgetVersion, callBudgetPod, 47}) != nil {
+	if PublishCallBudget(context.Background(), parent, CallBudget{CallBudgetVersion, callBudgetPod, 47}) != nil {
 		t.Fatal("publish")
 	}
 	if callBudgetPresent(parent, expected) {
 		t.Fatal("marker for another limit accepted")
 	}
-	if PublishCallBudget(parent, expected) == nil {
+	if PublishCallBudget(context.Background(), parent, expected) == nil {
 		t.Fatal("second marker accepted")
 	}
 	parent = t.TempDir()
-	if PublishCallBudget(parent, expected) != nil || !callBudgetPresent(parent, expected) {
+	if PublishCallBudget(context.Background(), parent, expected) != nil || !callBudgetPresent(parent, expected) {
 		t.Fatal("matching marker not recognized")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -99,7 +100,7 @@ func TestCallBudgetEndsTheRunningGeneration(t *testing.T) {
 	spent := watchCallBudget(sccCtx, Profile{Version: ProfileVersion}, expected, stopSCC)
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		_ = PublishCallBudget(stopDirectory, expected)
+		_ = PublishCallBudget(context.Background(), stopDirectory, expected)
 	}()
 	started := time.Now()
 	_, err := runObserved(sccCtx, "/bin/sleep", t.TempDir(), nil, []string{"20"}, nil, nil)
@@ -112,7 +113,7 @@ func TestCallBudgetEndsTheRunningGeneration(t *testing.T) {
 	stopDirectory = t.TempDir()
 	late := watchCallBudget(context.Background(), Profile{Version: ProfileVersion}, expected, func() {})
 	time.Sleep(20 * time.Millisecond)
-	if PublishCallBudget(stopDirectory, expected) != nil || !late() {
+	if PublishCallBudget(context.Background(), stopDirectory, expected) != nil || !late() {
 		t.Fatal("marker published as SCC exited not seen")
 	}
 }
@@ -184,28 +185,36 @@ func TestWorkloadPassesTheCallLimitToTheMailbox(t *testing.T) {
 
 // The mailbox publishes the marker inside the request it refuses, so a
 // failed link is retried there too (issue #1293): a transient failure, here
-// a control directory that appears during the pause, still ends the
+// a control directory that exists only on the retry, still ends the
 // generation on its call allocation even when the agent never sends another
 // request. A permanent failure is refused after the bounded tries.
 func TestPublishCallBudgetRetriesInsideTheRefusedRequest(t *testing.T) {
+	pause, publish := callPublishPause, callBudgetPublish
+	callPublishPause = time.Millisecond
+	t.Cleanup(func() { callPublishPause, callBudgetPublish = pause, publish })
 	parent := filepath.Join(t.TempDir(), "control")
-	// The directory appears during the first pause; nothing really sleeps,
-	// so the test does not depend on the runner's timing.
-	pauses := 0
-	sleep := callPublishSleep
-	callPublishSleep = func(time.Duration) {
-		pauses++
-		if pauses == 1 {
-			_ = os.Mkdir(parent, 0700)
-		}
-	}
-	t.Cleanup(func() { callPublishSleep = sleep })
 	expected := CallBudget{CallBudgetVersion, callBudgetPod, 10}
-	if err := PublishCallBudget(parent, expected); err != nil || !callBudgetPresent(parent, expected) || pauses != 1 {
-		t.Fatal("transient publication failure was not retried after one pause", err, pauses)
+	// A transient failure — here a control directory the retry itself
+	// creates — is retried inside the request: the marker lands even when
+	// the agent never sends another request.
+	tries := 0
+	callBudgetPublish = func(parent, name string, raw []byte) error {
+		tries++
+		if tries == 1 {
+			if err := os.Mkdir(parent, 0700); err != nil {
+				t.Fatal(err)
+			}
+			return ErrInvalid
+		}
+		return publish(parent, name, raw)
 	}
-	if err := PublishCallBudget(filepath.Join(t.TempDir(), "missing"), expected); err == nil || pauses != callPublishAttempts {
-		t.Fatal("a permanent failure published, or was not retried within its bound", err, pauses)
+	if err := PublishCallBudget(context.Background(), parent, expected); err != nil || tries != 2 || !callBudgetPresent(parent, expected) {
+		t.Fatal("transient publication failure was not retried", tries, err)
+	}
+	tries = 0
+	callBudgetPublish = func(string, string, []byte) error { tries++; return ErrInvalid }
+	if err := PublishCallBudget(context.Background(), filepath.Join(t.TempDir(), "missing"), expected); err == nil || tries != callPublishAttempts {
+		t.Fatal("a permanent failure published", tries, err)
 	}
 }
 
@@ -213,12 +222,13 @@ func TestPublishCallBudgetRetriesInsideTheRefusedRequest(t *testing.T) {
 // after attempts tries, one that succeeds earlier is tried only until it
 // does.
 func TestPublishRetriedIsBounded(t *testing.T) {
+	ctx := context.Background()
 	tries := 0
-	if err := publishRetried(callPublishAttempts, time.Millisecond, func() error { tries++; return ErrInvalid }); err == nil || tries != callPublishAttempts {
+	if err := publishRetried(ctx, callPublishAttempts, time.Millisecond, func() error { tries++; return ErrInvalid }); err == nil || tries != callPublishAttempts {
 		t.Fatal("permanent failure", tries, err)
 	}
 	tries = 0
-	if err := publishRetried(callPublishAttempts, time.Millisecond, func() error {
+	if err := publishRetried(ctx, callPublishAttempts, time.Millisecond, func() error {
 		tries++
 		if tries < 2 {
 			return ErrInvalid
@@ -226,6 +236,32 @@ func TestPublishRetriedIsBounded(t *testing.T) {
 		return nil
 	}); err != nil || tries != 2 {
 		t.Fatal("transient failure", tries, err)
+	}
+}
+
+// A cancelled request cuts the retry's pause short: the publication gets
+// one last immediate try, and when that fails too it is retried on the
+// agent's next request beyond the allocation instead (the mailbox's own
+// bound covers that case), or never, as before.
+func TestPublishRetriedStopsWhenTheRequestIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tries := 0
+	err := publishRetried(ctx, callPublishAttempts, time.Hour, func() error { tries++; return ErrInvalid })
+	if !errors.Is(err, context.Canceled) || tries != 2 {
+		t.Fatal("cancellation", tries, err)
+	}
+	// The last try that succeeds publishes the marker: no error.
+	tries = 0
+	err = publishRetried(ctx, callPublishAttempts, time.Hour, func() error {
+		tries++
+		if tries < 2 {
+			return ErrInvalid
+		}
+		return nil
+	})
+	if err != nil || tries != 2 {
+		t.Fatal("last try after cancellation", tries, err)
 	}
 }
 
@@ -310,7 +346,7 @@ func TestStopWinsWhenBothMarkersAppearBetweenPolls(t *testing.T) {
 		t.Fatal("stop for another assignment won")
 	}
 	stopDirectory = t.TempDir()
-	if PublishStop(stopDirectory, markers.stop) != nil || PublishCallBudget(stopDirectory, markers.calls) != nil {
+	if PublishStop(stopDirectory, markers.stop) != nil || PublishCallBudget(context.Background(), stopDirectory, markers.calls) != nil {
 		t.Fatal("publish")
 	}
 	byStop, byBudget := collectEnds(p, markers, missed, spent)
