@@ -25,8 +25,8 @@ func laneWaitJournal() store.FlowJournal {
 		{Repository: repo, Issue: 101, Generation: 2, ObservedAt: at(20)},
 	}
 	j.IntakeHolds = []store.FlowIntakeHold{
-		{Repository: repo, Issue: 93, Reason: store.LaneHoldReason, HeldSince: at(0), ObservedAt: at(0), ReleasedAt: released(0.5)},
-		{Repository: repo, Issue: 101, Reason: store.LaneHoldReason, HeldSince: at(0), ObservedAt: at(19.5), ReleasedAt: released(20)},
+		{Repository: repo, Issue: 93, Reason: store.LaneHoldReason, HeldSince: at(0), ObservedAt: at(0), ReleasedAt: released(0.5), HeldDecision: "needs-clarification"},
+		{Repository: repo, Issue: 101, Reason: store.LaneHoldReason, HeldSince: at(0), ObservedAt: at(19.5), ReleasedAt: released(20), HeldDecision: "accepted"},
 	}
 	j.Admissions = []store.FlowAdmission{
 		{Repository: repo, Issue: 93, Decision: "needs-clarification", Risk: "low", CreatedAt: at(0.01), UpdatedAt: at(0.02)},
