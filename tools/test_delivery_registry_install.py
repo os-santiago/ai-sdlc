@@ -4,6 +4,7 @@ docs/operations/openshift.md#delivery-registry)."""
 import ast
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -48,6 +49,36 @@ def external(**overrides):
 
 def internal():
     return registry.select('internal', platform='openshift', namespace=NAMESPACE)
+
+
+def referrer_manifest(sha, size, subject, created='2024-12-20T02:00:00Z',
+                      subject_type='application/vnd.oci.image.manifest.v1+json'):
+    """The referrer manifest the pinned oras attach writes (observed with oras
+    v1.5.0 against the pinned zot registry), compact as served."""
+    kind = 'application/vnd.cyclonedx+json'
+    return ('{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"%s",'
+            '"config":{"mediaType":"application/vnd.oci.empty.v1+json",'
+            '"digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2,"data":"e30="},'
+            '"layers":[{"mediaType":"%s","digest":"%s","size":%d,"annotations":{"org.opencontainers.image.title":'
+            '"sbom.cdx.json"}}],"subject":{"mediaType":"%s","digest":"%s","size":%d},'
+            '"annotations":{"org.opencontainers.image.created":"%s"}}' % (kind, kind, sha, size, subject_type, subject, len(IMAGE_MANIFEST), created))
+
+
+# The pushed image manifest and its digest (the attach step reads its
+# descriptor from the pulled layout, verified against this blob).
+IMAGE_MANIFEST = json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+                             'config': {'mediaType': 'application/vnd.oci.image.config.v1+json', 'size': 1469,
+                                        'digest': 'sha256:' + 'a' * 64}, 'layers': []}, separators=(',', ':')).encode()
+IMAGE_DIGEST = 'sha256:' + hashlib.sha256(IMAGE_MANIFEST).hexdigest()
+STUB_LAYOUT = Path(__file__).resolve().parent / 'oci_layout_stub.py'
+
+
+def oci_index(digest, size=len(IMAGE_MANIFEST), media_type='application/vnd.oci.image.manifest.v1+json'):
+    """The OCI layout index crane pull --format=oci writes for the pushed
+    image (observed with the pinned crane against the pinned zot)."""
+    return ('{\n   "schemaVersion": 2,\n   "mediaType": "application/vnd.oci.image.index.v1+json",\n   "manifests": [\n'
+            '      {\n         "mediaType": "%s",\n         "size": %d,\n         "digest": "%s",\n'
+            '         "artifactType": "application/vnd.oci.image.config.v1+json"\n      }\n   ]\n}' % (media_type, size, digest))
 
 
 def catalog_items():
@@ -224,6 +255,7 @@ class PushTaskTests(unittest.TestCase):
         self.assertIn({'name': 'registry-config', 'emptyDir': {'medium': 'Memory', 'sizeLimit': '1Mi'}}, spec['volumes'])
         self.assertIn({'name': 'registry-config', 'mountPath': '/registry-config'}, push['volumeMounts'])
         self.assertNotIn('registry-config', json.dumps([layer_step, spec['stepTemplate']]))
+        self.assertNotIn('registry-', json.dumps(next(s for s in spec['steps'] if s['name'] == 'sbom')))
         self.assertEqual(push['volumeMounts'][0], {'name': 'registry-auth', 'mountPath': '/registry-token', 'readOnly': True})
         self.assertIn("crane auth login 'image-registry.openshift-image-registry.svc:5000' --username ai-sdlc-delivery-pusher "
                       "--password-stdin \\\n  < /registry-token/token > /dev/null\n", push['script'])
@@ -232,6 +264,27 @@ class PushTaskTests(unittest.TestCase):
         self.assertNotIn('--insecure', push['script'])
         self.assertIn('host=' + INTERNAL + '\n', push['script'])
         self.assertNotIn('REGISTRY_ADDRESS', push['script'])
+        # The attach step logs oras in the same way into the same in-memory
+        # config; the sbom step holds nothing.
+        attach = next(s for s in spec['steps'] if s['name'] == 'attach')
+        attach_env = {e['name']: e['value'] for e in attach['env']}
+        self.assertEqual(attach_env['DOCKER_CONFIG'], '/registry-config')
+        self.assertEqual(attach_env['SSL_CERT_FILE'], '/etc/ai-sdlc/registry-ca/ca.crt')
+        self.assertEqual(attach['volumeMounts'], [
+            {'name': 'registry-auth', 'mountPath': '/registry-token', 'readOnly': True},
+            {'name': 'registry-ca', 'mountPath': '/etc/ai-sdlc/registry-ca', 'readOnly': True},
+            {'name': 'registry-config', 'mountPath': '/registry-config'}])
+        self.assertIn("oras login 'image-registry.openshift-image-registry.svc:5000' --username ai-sdlc-delivery-pusher "
+                      '--password-stdin \\\n  --registry-config "$DOCKER_CONFIG/config.json" < /registry-token/token > /dev/null\n',
+                      attach['script'])
+        self.assertNotIn('--plain-http', attach['script'])
+        self.assertNotIn('--insecure', attach['script'])
+        self.assertIn('host=' + INTERNAL + '\n', attach['script'])
+        self.assertNotIn('REGISTRY_ADDRESS', attach['script'])
+        sbom = next(s for s in spec['steps'] if s['name'] == 'sbom')
+        self.assertIn('host=' + INTERNAL + '\n', sbom['script'])
+        self.assertNotIn('volumeMounts', sbom)
+        self.assertNotIn('DOCKER_CONFIG', json.dumps(sbom))
         layer = next(s for s in spec['steps'] if s['name'] == 'layer')['script']
         self.assertIn("registry='image-registry\\.openshift-image-registry\\.svc:5000/ai-sdlc-production'", layer)
         self.assertIn('[ "$REGISTRY_ADDRESS" = \'image-registry.openshift-image-registry.svc:5000\' ]', layer)
@@ -261,7 +314,125 @@ class PushTaskTests(unittest.TestCase):
             {'to': [{'ipBlock': {'cidr': '203.0.113.0/24'}}], 'ports': [{'protocol': 'TCP', 'port': 8443}]}])
         # Plain HTTP only when the operator asks for it explicitly.
         insecure = self.task(registry.push_task(catalog_items(), external(insecure=True)))['spec']
-        self.assertEqual(next(s for s in insecure['steps'] if s['name'] == 'push')['script'].count('crane --insecure '), 3)
+        self.assertEqual(next(s for s in insecure['steps'] if s['name'] == 'push')['script'].count('crane --insecure '), 4)
+        # The attach step: the operator's Secret in the same volume, the
+        # registry by name, verified TLS.
+        attach = next(s for s in spec['steps'] if s['name'] == 'attach')
+        self.assertEqual([m for m in attach['volumeMounts'] if m['name'] == 'registry-auth'],
+                         [{'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}])
+        self.assertIn('registry() { oras "$@" --registry-config "$DOCKER_CONFIG/config.json"; }\n', attach['script'])
+        self.assertNotIn('--plain-http', attach['script'])
+        self.assertNotIn('--insecure', attach['script'])
+        self.assertIn('host=' + EXTERNAL + '\n', attach['script'])
+        self.assertNotIn('REGISTRY_ADDRESS', attach['script'])
+        self.assertIn('host=' + EXTERNAL + '\n', next(s for s in spec['steps'] if s['name'] == 'sbom')['script'])
+
+    def run_attach(self, selection, errors):
+        """Run the rewritten attach step with a stub oras whose first calls
+        fail with the given messages (or (message, exit status) pairs), and
+        which then behaves as a registry."""
+        spec = self.task(registry.push_task(catalog_items(), selection))['spec']
+        script = next(s for s in spec['steps'] if s['name'] == 'attach')['script']
+        image = IMAGE_DIGEST
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory, 'work')
+            work.mkdir()
+            document = b'{"bomFormat": "CycloneDX"}\n'
+            work.joinpath('sbom.cdx.json').write_bytes(document)
+            work.joinpath('image.digest').write_text(image)
+            work.joinpath('sbom.created').write_text('2024-12-20T02:00:00Z')
+            work.joinpath('oci/blobs/sha256').mkdir(parents=True)
+            work.joinpath('oci/blobs/sha256', image.split(':')[1]).write_bytes(IMAGE_MANIFEST)
+            work.joinpath('oci/index.json').write_text(oci_index(image))
+            sha = 'sha256:' + hashlib.sha256(document).hexdigest()
+            Path(directory, 'sha256').write_text(sha)
+            manifest = referrer_manifest(sha, len(document), image)
+            referrer = 'sha256:' + hashlib.sha256(manifest.encode()).hexdigest()
+            Path(directory, 'manifest').write_text(manifest)
+            for n, error in enumerate(errors):
+                message, status = error if isinstance(error, tuple) else (error, 1)
+                Path(directory, 'error%d' % n).write_text(message)
+                Path(directory, 'status%d' % n).write_text(str(status))
+            log = Path(directory, 'oras.log')
+            Path(directory, 'oras').write_text(
+                '#!/bin/sh\ncase "$*" in *--oci-layout*) exec python3 "%(stub)s" "$@";; esac\n'
+                'printf \'%%s\\n\' "$*" >> "%(log)s"\nn=$(wc -l < "%(log)s")\n'
+                'if [ -f "%(d)s/error$((n - 1))" ]; then printf %%s "$(cat "%(d)s/error$((n - 1))")" >&2; '
+                'exit "$(cat "%(d)s/status$((n - 1))")"; fi\n'
+                'case "$1" in attach) echo %(ref)s;; discover) echo %(ref)s;; manifest) printf %%s "$(cat "%(d)s/manifest")";;'
+                ' *) exit 3;; esac\n'
+                % {'log': log, 'd': directory, 'ref': referrer, 'stub': STUB_LAYOUT})
+            Path(directory, 'oras').chmod(0o755)
+            env = {'HOME': directory, 'MODULE': 'rest-villains', 'REGISTRY_ADDRESS': selection['host'],
+                   'DOCKER_CONFIG': '/registry-auth', 'SHA256_RESULT': directory + '/sha256', 'RESULT': directory + '/result',
+                   'PATH': directory + ':/usr/bin:/bin'}
+            result = subprocess.run(['sh', '-c', script.replace('/work', str(work))], env=env, capture_output=True, text=True,
+                                    timeout=60)
+            output = Path(directory, 'result').read_text() if Path(directory, 'result').exists() else None
+            calls = [c.replace(directory, '$HOME') for c in log.read_text().splitlines()]
+            anonymous = Path(directory, 'anonymous.json').read_text() if Path(directory, 'anonymous.json').exists() else None
+            return result, calls, output and output.replace(referrer, 'REFERRER'), anonymous
+
+    def test_insecure_attach_selects_plain_http_only_on_a_probed_transport_mismatch(self):
+        selection = external(insecure=True)
+        reference = EXTERNAL + '/rest-villains@' + IMAGE_DIGEST
+        url = 'https://registry.example.net:8443/v2/delivery/rest-villains/manifests/' + IMAGE_DIGEST
+        # What the pinned oras prints when the endpoint answers HTTPS with
+        # HTTP (observed with oras v1.5.0 against a plain-HTTP server).
+        mismatch = 'Error: failed to find "%s": Head "%s": http: server gave HTTP response to HTTPS client' % (reference, url)
+        probe = 'manifest fetch --descriptor --insecure --registry-config $HOME/anonymous.json ' + reference
+
+        def transports(calls):
+            return [c.split(' ', 1)[0] + (' plain' if '--plain-http' in c else ' insecure' if '--insecure' in c else '')
+                    for c in calls]
+
+        # A genuine HTTP-only endpoint: the anonymous probe, made before any
+        # credential is used, selects plain HTTP for every later call.
+        result, calls, output, anonymous = self.run_attach(selection, [mismatch])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, EXTERNAL + '/rest-villains@REFERRER')
+        self.assertEqual(anonymous, '{}', 'the probe holds no credential')
+        self.assertEqual(calls[0], probe)
+        self.assertEqual(transports(calls), ['manifest insecure', 'attach plain', 'discover plain', 'manifest plain'])
+        self.assertTrue(all('--registry-config /registry-auth/config.json' in c for c in calls[1:]), calls)
+        # Anything else keeps HTTPS: an HTTP error whose body quotes the
+        # mismatch, a timeout, a refused connection, the mismatch of another
+        # endpoint (a redirect) or with more output.
+        for label, error in (
+                ('500 quoting the phrase', 'Error response from registry: unknown: Head "%s": http: server gave HTTP '
+                                           'response to HTTPS client' % url),
+                ('500 quoting the whole line', 'Error response from registry: ' + mismatch),
+                ('timeout', ('', 124)),
+                ('i/o timeout', 'Error: failed to find "%s": Head "%s": dial tcp 203.0.113.7:8443: i/o timeout'
+                                % (reference, url)),
+                ('another endpoint', mismatch.replace('https://registry.example.net:8443/', 'https://other.example:8443/')),
+                ('more output', mismatch + '\nhttp: server gave HTTP response to HTTPS client'),
+                ('anonymous success', ('', 0)),
+                # The exact diagnostic under a status the pinned oras never
+                # gives it (it exits 1): a timeout, a signal, anything else.
+                ('mismatch text, timeout 124', (mismatch, 124)),
+                ('mismatch text, SIGKILL 137', (mismatch, 137)),
+                ('mismatch text, SIGTERM 143', (mismatch, 143)),
+                ('mismatch text, status 2', (mismatch, 2)),
+                ('mismatch text, status 0', (mismatch, 0))):
+            with self.subTest(label=label):
+                result, calls, output, _ = self.run_attach(selection, [error])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(transports(calls), ['manifest insecure', 'attach insecure', 'discover insecure',
+                                                     'manifest insecure'])
+        # The authenticated calls are never retried over plain HTTP.
+        result, calls, output, _ = self.run_attach(selection, [('', 0), mismatch])
+        self.assertEqual((result.returncode, transports(calls), output), (1, ['manifest insecure', 'attach insecure'], None))
+        self.assertIn('server gave HTTP response', result.stderr)
+        # Verified TLS probes nothing and tries nothing else.
+        result, calls, output, anonymous = self.run_attach(external(), [])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, EXTERNAL + '/rest-villains@REFERRER')
+        self.assertEqual([c.split(' ', 1)[0] for c in calls], ['attach', 'discover', 'manifest'])
+        self.assertFalse([c for c in calls if '--insecure' in c or '--plain-http' in c])
+        self.assertIsNone(anonymous)
+        result, calls, output, _ = self.run_attach(external(), [mismatch])
+        self.assertEqual((result.returncode, len(calls), output), (1, 1, None))
 
     def test_tekton_credential_initialization_stays_disabled(self):
         # The internal push never relies on it: enabled, it would write
@@ -278,6 +449,166 @@ class PushTaskTests(unittest.TestCase):
             registry.push_task(items, internal())
         with self.assertRaisesRegex(ValueError, 'exactly one'):
             registry.push_task([], internal())
+
+    def test_a_changed_sbom_or_attach_step_is_refused(self):
+        def mounts_auth(step):
+            step.setdefault('volumeMounts', []).append({'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True})
+
+        def by_name(task, name):
+            return next(s for s in task['spec']['steps'] if s['name'] == name)
+
+        mutations = {
+            'sbom mounts the credential': lambda task: mounts_auth(by_name(task, 'sbom')),
+            'layer mounts the credential': lambda task: mounts_auth(by_name(task, 'layer')),
+            'the template mounts the credential': lambda task: task['spec']['stepTemplate']['volumeMounts'].append(
+                {'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}),
+            'attach mounts it twice': lambda task: mounts_auth(by_name(task, 'attach')),
+            'attach without the credential': lambda task: by_name(task, 'attach').pop('volumeMounts'),
+            'attach mounts it elsewhere': lambda task: by_name(task, 'attach')['volumeMounts'][0].__setitem__('mountPath', '/other'),
+            'attach mounts it writable': lambda task: by_name(task, 'attach')['volumeMounts'][0].__setitem__('readOnly', False),
+            'push mounts it elsewhere': lambda task: by_name(task, 'push')['volumeMounts'][0].__setitem__('mountPath', '/other'),
+            'attach reads another config': lambda task: next(e for e in by_name(task, 'attach')['env']
+                                                             if e['name'] == 'DOCKER_CONFIG').__setitem__('value', '/other'),
+            'push reads another config': lambda task: next(e for e in by_name(task, 'push')['env']
+                                                           if e['name'] == 'DOCKER_CONFIG').__setitem__('value', '/other'),
+            'attach without DOCKER_CONFIG': lambda task: by_name(task, 'attach').__setitem__(
+                'env', [e for e in by_name(task, 'attach')['env'] if e['name'] != 'DOCKER_CONFIG']),
+            'steps reordered': lambda task: task['spec']['steps'].reverse(),
+            'attach removed': lambda task: task['spec']['steps'].pop(),
+            'extra step': lambda task: task['spec']['steps'].append(dict(by_name(task, 'sbom'), name='extra')),
+            'attach client changed': lambda task: by_name(task, 'attach').__setitem__(
+                'script', by_name(task, 'attach')['script'].replace('--plain-http --registry-config', '--registry-config')),
+            'another plain-http call': lambda task: by_name(task, 'attach').__setitem__(
+                'script', by_name(task, 'attach')['script'] + 'oras discover --plain-http "$image"\n'),
+            'attach names another image': lambda task: by_name(task, 'attach').__setitem__(
+                'script', by_name(task, 'attach')['script'].replace('image="$REGISTRY_ADDRESS/$MODULE@$digest"', 'image="x"')),
+            'sbom names another registry': lambda task: by_name(task, 'sbom').__setitem__(
+                'script', by_name(task, 'sbom')['script'].replace('host=registry.', 'host=other.')),
+            'one more crane call': lambda task: by_name(task, 'push').__setitem__(
+                'script', by_name(task, 'push')['script'] + 'crane --insecure ls "$REGISTRY_ADDRESS/$MODULE"\n'),
+            'pull of another image': lambda task: by_name(task, 'push').__setitem__(
+                'script', by_name(task, 'push')['script'].replace('pull --format=oci "$REGISTRY_ADDRESS/$MODULE@$digest"',
+                                                                  'pull --format=oci "$BASE_IMAGE"')),
+        }
+        for label, mutate in mutations.items():
+            for selection in (internal(), external(), external(insecure=True)):
+                items = catalog_items()
+                mutate(self.task(items))
+                with self.subTest(label=label, mode=selection['mode'], tls=selection['tls']), \
+                        self.assertRaisesRegex(ValueError, 'not the reviewed push Task'):
+                    registry.push_task(items, selection)
+
+    def assert_refused(self, mutations, selections):
+        for label, mutate in mutations.items():
+            for selection in selections:
+                items = catalog_items()
+                mutate(self.task(items))
+                with self.subTest(label=label, mode=selection['mode'], tls=selection['tls']), \
+                        self.assertRaisesRegex(ValueError, 'not the reviewed push Task'):
+                    registry.push_task(items, selection)
+
+    def test_credential_isolation_is_checked_on_the_rewritten_task(self):
+        """The final mount graph decides: only push and attach mount the push
+        credential and the docker config the rewrite generates, exactly as
+        reviewed, whatever the input declares ahead of the rewrite."""
+        def by_name(task, name):
+            return next(s for s in task['spec']['steps'] if s['name'] == name)
+
+        def mounts(container, name, path='/extra', **extra):
+            container.setdefault('volumeMounts', []).append(dict({'name': name, 'mountPath': path}, **extra))
+
+        def sidecar(task, name):
+            task['spec'].setdefault('sidecars', []).append(
+                {'name': 'helper', 'image': 'docker.io/library/busybox@sha256:' + 'a' * 64,
+                 'volumeMounts': [{'name': name, 'mountPath': '/extra'}]})
+
+        mutations = {
+            'sbom mounts the generated docker config': lambda task: mounts(by_name(task, 'sbom'), 'registry-config'),
+            'layer mounts the generated docker config': lambda task: mounts(by_name(task, 'layer'), 'registry-config'),
+            'sbom mounts the generated docker config at its path': lambda task: mounts(
+                by_name(task, 'sbom'), 'registry-config', '/registry-config'),
+            'the template mounts the generated docker config': lambda task: mounts(task['spec']['stepTemplate'],
+                                                                                   'registry-config'),
+            'a sidecar mounts the credential': lambda task: sidecar(task, 'registry-auth'),
+            'a sidecar mounts the generated docker config': lambda task: sidecar(task, 'registry-config'),
+            'the template mounts the credential read-only elsewhere': lambda task: mounts(
+                task['spec']['stepTemplate'], 'registry-auth', '/elsewhere', readOnly=True),
+            'sbom mounts the credential through a subPath': lambda task: mounts(by_name(task, 'sbom'), 'registry-auth',
+                                                                                 subPath='config.json'),
+            'push mounts the generated docker config ahead of the rewrite': lambda task: mounts(
+                by_name(task, 'push'), 'registry-config', '/registry-config'),
+            'the input declares the generated docker config': lambda task: task['spec']['volumes'].append(
+                {'name': 'registry-config', 'emptyDir': {}}),
+            'the input declares the generated CA volume': lambda task: task['spec']['volumes'].append(
+                {'name': 'registry-ca', 'emptyDir': {}}),
+            'another volume projects the push Secret': lambda task: task['spec']['volumes'].append(
+                {'name': 'alias', 'projected': {'sources': [{'secret': {'name': 'ai-sdlc-registry-push'}}]}}),
+            'another volume is a Secret': lambda task: task['spec']['volumes'].append(
+                {'name': 'alias', 'secret': {'secretName': 'ai-sdlc-registry-push'}}),
+            'push mounts another volume as its docker config': lambda task: by_name(task, 'push')['volumeMounts'].append(
+                {'name': 'home', 'mountPath': '/registry-config'}),
+        }
+        self.assert_refused(mutations, (internal(), external(), external(insecure=True)))
+
+    def test_registry_names_that_look_like_commands_or_flags_are_data(self):
+        """The registry host and path are generated data, never read as a
+        command word or a flag; the drift cases stay refused around them."""
+        hosts = ('registry.example.org/team', 'oras.example.org/team', 'crane.example.org/team', 'eval.example.org/team',
+                 'registry.example.org/insecure', 'registry.example.org/tls-verify')
+        for host in hosts:
+            for insecure in (False, True):
+                registry_host = host.replace('.org/', '.org:8443/') if insecure else host
+                with self.subTest(host=registry_host):
+                    selection = external(host=registry_host, insecure=insecure)
+                    self.task(registry.push_task(catalog_items(), selection))
+        # A host named like a client keeps every other mention of it a call.
+        for host in ('crane:5000', 'oras:5000', 'eval.example.org/insecure'):
+            selection = external(host=host)
+            for label, line in (('push', 'crane digest "$target"'), ('attach', 'oras discover "$image"'),
+                                ('attach', 'registry discover --insecure "$image"'), ('push', 'eval true')):
+                items = catalog_items()
+                step = next(s for s in self.task(items)['spec']['steps'] if s['name'] == label)
+                step['script'] += line + '\n'
+                with self.subTest(host=host, line=line), self.assertRaisesRegex(ValueError, 'not the reviewed push Task'):
+                    registry.push_task(items, selection)
+
+    def test_every_registry_call_site_is_the_reviewed_one(self):
+        def by_name(task, name):
+            return next(s for s in task['spec']['steps'] if s['name'] == name)
+
+        def edit(name, old, new):
+            def mutate(task):
+                step = by_name(task, name)
+                self.assertEqual(step['script'].count(old), 1, old)
+                step['script'] = step['script'].replace(old, new)
+            return mutate
+
+        def append(name, line):
+            def mutate(task):
+                by_name(task, name)['script'] += line + '\n'
+            return mutate
+
+        mutations = {
+            'discover over insecure TLS': edit('attach', 'registry discover ', 'registry discover --insecure '),
+            'an extra insecure digest call': append('push', 'crane digest --insecure "$target"'),
+            'manifest fetch over plain HTTP': edit('attach', 'registry manifest fetch ', 'registry manifest fetch --plain-http '),
+            'mutate without certificate checks': edit('push', 'mutate "$base"', 'mutate -k "$base"'),
+            'an extra verified digest call': append('push', 'crane digest "$REGISTRY_ADDRESS/$MODULE:$REVISION"'),
+            'an extra discover call': append('attach', 'registry discover "$image"'),
+            'an oras call in the sbom step': append('sbom', 'oras version'),
+            'a crane call in the layer step': append('layer', 'crane version'),
+            'a quote-split insecure call': append('attach', 'o""ras discover --insec\'\'ure "$image"'),
+            'an evaluated call': append('push', 'eval "$(printf %s c r a n e) digest $target"'),
+        }
+        self.assert_refused(mutations, (internal(), external()))
+        # The baseline is accepted in every mode; the verified modes keep no
+        # insecure client anywhere.
+        for selection in (internal(), external(), external(insecure=True)):
+            spec = self.task(registry.push_task(catalog_items(), selection))['spec']
+            scripts = '\n'.join(s['script'] for s in spec['steps'])
+            if selection['tls'] != 'insecure':
+                for flag in ('insecure', 'plain-http', ' -k '):
+                    self.assertNotIn(flag, scripts, (selection['mode'], flag))
 
 
 class InstallerTests(unittest.TestCase):

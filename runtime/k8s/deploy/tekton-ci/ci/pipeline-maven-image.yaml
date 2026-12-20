@@ -6,8 +6,10 @@
 # then append target/quarkus-app to the pinned runtime base and push it to the
 # delivery registry under the module name (oci-image-append: module is the
 # image repository, one lowercase segment). The image result is the pushed
-# reference pinned by digest. Admission allows only cluster administrators to
-# run it, because its last task holds the registry push credential.
+# reference pinned by digest; the sbom results name the image's CycloneDX SBOM,
+# attached to it as an OCI referrer, its SHA-256 and its component count.
+# Admission allows only cluster administrators to run it, because its last
+# task holds the registry push credential.
 apiVersion: tekton.dev/v1
 kind: Pipeline
 metadata:
@@ -81,6 +83,8 @@ spec:
           value: $(params.registry-address)
         - name: build-summary
           value: $(tasks.build-test.results.summary)
+        - name: commit-time
+          value: $(tasks.checkout.results.commit-time)
       workspaces:
         - name: source
           workspace: source
@@ -91,3 +95,9 @@ spec:
       value: $(tasks.build-test.results.summary)
     - name: image
       value: $(tasks.image.results.image)
+    - name: sbom
+      value: $(tasks.image.results.sbom)
+    - name: sbom-sha256
+      value: $(tasks.image.results.sbom-sha256)
+    - name: sbom-components
+      value: $(tasks.image.results.sbom-components)
