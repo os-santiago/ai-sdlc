@@ -388,6 +388,13 @@ class PushTaskTests(unittest.TestCase):
                 {'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}),
             'attach mounts it twice': lambda task: mounts_auth(by_name(task, 'attach')),
             'attach without the credential': lambda task: by_name(task, 'attach').pop('volumeMounts'),
+            'attach mounts it elsewhere': lambda task: by_name(task, 'attach')['volumeMounts'][0].__setitem__('mountPath', '/other'),
+            'attach mounts it writable': lambda task: by_name(task, 'attach')['volumeMounts'][0].__setitem__('readOnly', False),
+            'push mounts it elsewhere': lambda task: by_name(task, 'push')['volumeMounts'][0].__setitem__('mountPath', '/other'),
+            'attach reads another config': lambda task: next(e for e in by_name(task, 'attach')['env']
+                                                             if e['name'] == 'DOCKER_CONFIG').__setitem__('value', '/other'),
+            'push reads another config': lambda task: next(e for e in by_name(task, 'push')['env']
+                                                           if e['name'] == 'DOCKER_CONFIG').__setitem__('value', '/other'),
             'attach without DOCKER_CONFIG': lambda task: by_name(task, 'attach').__setitem__(
                 'env', [e for e in by_name(task, 'attach')['env'] if e['name'] != 'DOCKER_CONFIG']),
             'steps reordered': lambda task: task['spec']['steps'].reverse(),

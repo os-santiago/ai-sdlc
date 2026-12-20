@@ -356,12 +356,27 @@ Limits of this slice:
 - The SBOM's OS findings describe the pinned base (`delivery.baseImage`),
   which an application change cannot fix.
 
+- The image tag is pushed before the SBOM exists. If the pull, syft or the
+  attach fails afterwards, the run fails (the delivery controller and the
+  production role never use the image), but the registry keeps serving
+  `<module>:<commit>` without a referrer. Readers outside the delivery flow
+  must not take a tagged image as inventoried; the controller's SBOM check at
+  release (a later slice of #1533) is what enforces it for deliveries.
+
 Rollout: `commit-time` is a new required parameter of `oci-image-append`, fed
 by the new `source-checkout` result. Reinstall the catalog
 (`./install.sh local ... --tekton-ci`); the delivery controller needs no
 change because it creates runs of the pipeline, whose parameters did not
-change, and it ignores results it does not know. PipelineRuns that started
-before the reinstall finish with the old shape and attach no SBOM.
+change, and it ignores results it does not know. A PipelineRun keeps the
+pipeline specification it resolved when it started, but Tekton resolves the
+`oci-image-append` Task when it creates the image TaskRun. A run that had not
+reached its image task before the reinstall therefore runs the new Task
+without `commit-time` and fails parameter validation: nothing is pushed, and
+its delivery fails at the image build. A run whose image TaskRun already
+existed finishes with the old Task and attaches no SBOM. Reinstall while no
+`ai-sdlc-maven-image` run is pending
+(`kubectl -n ai-sdlc-ci get pipelineruns -l ai-sdlc.io/pipeline=ai-sdlc-maven-image`),
+or deliver again after the reinstall.
 
 **`source-checkout`** accepts `repository` (`owner/name`) and `revision`. The
 revision must be a full lowercase 40-character SHA; branch names and short

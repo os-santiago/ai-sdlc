@@ -257,6 +257,8 @@ _ATTACH_CLIENT = ('# The registry speaks plain HTTP inside the cluster.\n'
 # push credential.
 PUSH_TASK_STEPS = ('layer', 'push', 'sbom', 'attach')
 CREDENTIAL_STEPS = ('push', 'attach')
+REVIEWED_AUTH_MOUNT = {'name': 'registry-auth', 'mountPath': '/registry-auth', 'readOnly': True}
+REVIEWED_DOCKER_CONFIG = {'name': 'DOCKER_CONFIG', 'value': '/registry-auth'}
 
 
 def _replace_once(text, old, new):
@@ -360,16 +362,18 @@ def push_task(items, selection):
     if script.count('--plain-http') != (1 if selection['tls'] == 'insecure' else 0):
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     attach['script'] = script
-    # Only the credential steps mount the push Secret, each once.
+    # Only the credential steps mount the push Secret, each once, exactly as
+    # reviewed, and read their docker config from that mount.
     for name, step in steps.items():
         mounts = [m for m in step.get('volumeMounts', []) if m.get('name') == 'registry-auth']
-        if len(mounts) != (1 if name in CREDENTIAL_STEPS else 0):
+        expected = [REVIEWED_AUTH_MOUNT] if name in CREDENTIAL_STEPS else []
+        if mounts != expected:
             raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     if any(m.get('name') == 'registry-auth' for m in spec.get('stepTemplate', {}).get('volumeMounts', [])):
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     env = [e for e in push.get('env', []) if e.get('name') == 'DOCKER_CONFIG']
     attach_env = [e for e in attach.get('env', []) if e.get('name') == 'DOCKER_CONFIG']
-    if len(env) != 1 or len(attach_env) != 1:
+    if env != [REVIEWED_DOCKER_CONFIG] or attach_env != [REVIEWED_DOCKER_CONFIG]:
         raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
     if selection['mode'] == 'internal':
         volumes[0]['secret']['secretName'] = PUSHER_TOKEN_SECRET
