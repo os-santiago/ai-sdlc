@@ -5,7 +5,7 @@ RUN go mod download
 COPY internal ./internal
 COPY components/artifact-builder ./components/artifact-builder
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/component ./components/artifact-builder/cmd
-FROM gcr.io/distroless/static@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/component /component
 USER 1000:1000
 ENTRYPOINT ["/component"]
