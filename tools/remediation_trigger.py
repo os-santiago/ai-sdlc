@@ -73,7 +73,12 @@ RELEASE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-
 ENVIRONMENT = re.compile(r'[a-z0-9][a-z0-9_.-]{0,31}')
 MODULE = re.compile(r'\.|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}(?:/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}){0,7}')
 ADVISORY_FILTER = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
-PURL = re.compile(r'(pkg:[a-z]+/[^@?#\s]{1,400})(?:@([^?#\s]{1,64}))?(?:[?#].*)?')
+# purl-spec (github.com/package-url/purl-spec): pkg:type/namespace/name@version?qualifiers#subpath.
+PURL_TYPE = re.compile(r'[A-Za-z.+-][A-Za-z0-9.+-]{0,31}')
+PURL_COMPONENT = re.compile(r'(?:[A-Za-z0-9._~:+!$*\'(),;=-]|%[0-9A-Fa-f]{2})+')
+PURL_QUALIFIER_KEY = re.compile(r'[a-z.\-_][a-z0-9.\-_]{0,63}')
+PURL_NAMESPACE_REQUIRED = frozenset({'maven'})
+MAX_PURL = 600
 MAX_FEED_ENTRIES = 200
 MAX_RELEASES = 500
 MAX_FEED_BYTES = 4 * 1024 * 1024
@@ -243,12 +248,56 @@ def read_advisory(url, token, opener=None):
 
 # ---------------------------------------------------------------- inventory
 
+def _purl_part(text):
+    """A percent-encoded purl component, decoded, or None when it is empty or not validly encoded."""
+    if not PURL_COMPONENT.fullmatch(text):
+        return None
+    try:
+        decoded = urllib.parse.unquote(text, errors='strict')
+    except UnicodeDecodeError:
+        return None
+    return decoded if decoded and not any(ord(c) < 32 for c in decoded) else None
+
+
 def split_purl(value):
-    """(base purl without version or qualifiers, version or None), or (None, None)."""
-    match = PURL.fullmatch(value) if isinstance(value, str) and len(value) <= 600 else None
-    if not match:
+    """(base purl pkg:type/namespace/name, decoded version or None), or (None, None) unless the whole
+    string is a valid package URL: a type, non-empty percent-encoded namespace and name segments (Maven
+    needs a namespace), an optional non-empty version, key=value qualifiers with valid unique keys and
+    non-empty values, and an optional subpath without empty, "." or ".." segments."""
+    if not isinstance(value, str) or len(value) > MAX_PURL or not value.startswith('pkg:'):
         return None, None
-    return urllib.parse.unquote(match[1]), urllib.parse.unquote(match[2]) if match[2] else None
+    rest = value[4:]
+    rest, has_subpath, subpath = rest.partition('#')
+    if has_subpath:
+        segments = subpath.strip('/').split('/')
+        if not subpath.strip('/') or any(seg in ('.', '..') or _purl_part(seg) is None for seg in segments):
+            return None, None
+    rest, has_qualifiers, qualifiers = rest.partition('?')
+    if has_qualifiers:
+        keys = set()
+        for pair in qualifiers.split('&'):
+            key, equals, val = pair.partition('=')
+            if not equals or not PURL_QUALIFIER_KEY.fullmatch(key) or key in keys or _purl_part(val) is None:
+                return None, None
+            keys.add(key)
+    rest, has_version, version = rest.rpartition('@') if '@' in rest else (rest, '', '')
+    if has_version:
+        version = _purl_part(version)
+        if version is None:
+            return None, None
+    else:
+        version = None
+    kind, slash, path = rest.partition('/')
+    if not slash or not PURL_TYPE.fullmatch(kind):
+        return None, None
+    kind = kind.lower()
+    segments = path.split('/')
+    if len(segments) > 8 or (kind in PURL_NAMESPACE_REQUIRED and len(segments) < 2):
+        return None, None
+    decoded = [_purl_part(seg) for seg in segments]
+    if any(seg is None or '/' in seg for seg in decoded[:-1]) or decoded[-1] is None or '/' in decoded[-1]:
+        return None, None
+    return f'pkg:{kind}/' + '/'.join(decoded), version
 
 
 def inventory(client, org=''):
@@ -305,7 +354,9 @@ def _check_vulnerability(row, label):
     elif not all(_nullable(row, f, str) for f in ('package', 'affected_version', 'full_purl', 'severity_rating')):
         problem = 'a vulnerability package, affected_version, full_purl or severity_rating that is missing or not a string'
     elif row['full_purl'] is not None and split_purl(row['full_purl']) == (None, None):
-        problem = 'a vulnerability full_purl that is not a package URL'
+        problem = 'a vulnerability full_purl that is not a valid package URL'
+    elif row['full_purl'] is None and row['package'] is not None and split_purl(row['package']) == (None, None):
+        problem = 'a null full_purl and a package that is not a valid package URL'
     if problem:
         raise TriggerError(f'incomplete inventory: release {label} has {problem}')
 
@@ -351,9 +402,11 @@ def exposures(advisory, releases):
     found = {}
     for release in releases:
         for vulnerability in release['vulnerabilities']:
-            base, version = split_purl(vulnerability.get('full_purl'))
-            if base is None:
-                base = split_purl(vulnerability.get('package'))[0]
+            # Rows are validated in _inventory. With full_purl null, the package PURL stands in for it:
+            # both its base and its version (when it carries one) take part in the match.
+            source = vulnerability.get('full_purl') if vulnerability.get('full_purl') is not None \
+                else vulnerability.get('package')
+            base, version = split_purl(source)
             aliases = vulnerability.get('aliases') if isinstance(vulnerability.get('aliases'), list) else []
             known = {vulnerability.get('cve_id')} | {a for a in aliases if isinstance(a, str)}
             for package in advisory['packages']:

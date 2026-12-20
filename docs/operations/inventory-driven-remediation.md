@@ -233,7 +233,13 @@ exposure.
    the match and the scope read is checked in every row, including the last:
    each vulnerability needs a `cve_id` string; `aliases` and `fixed_in` must
    be lists of strings; `package`, `affected_version`, `full_purl` and
-   `severity_rating` must be strings; a `full_purl` must be a package URL;
+   `severity_rating` must be strings; a `full_purl` must be a valid package
+   URL, checked against the whole purl-spec grammar (type; non-empty,
+   percent-encoded namespace and name segments, with a namespace for Maven;
+   optional non-empty version; `key=value` qualifiers with valid, unique keys;
+   optional subpath without `.` or `..`), and when `full_purl` is null a
+   non-null `package` must be one too, because it then stands in for
+   `full_purl`, base and version;
    each synced endpoint needs an `endpoint_name` and an `environment` field.
    Nulls are accepted for every field except `cve_id` and `endpoint_name`.
    An endpoint with a null environment is out of scope. Deciding on part of the

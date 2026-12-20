@@ -494,6 +494,49 @@ class TriggerDecisions(Fixture):
                 self.release_override(change)
                 self.assert_incomplete()
 
+    def test_malformed_purls_are_incomplete_inventory(self):
+        """Probe shape from the audit: an unrelated GHSA without aliases, so only the PURL can match."""
+        unrelated = dict(OTEL_VULN, cve_id='GHSA-xxxx-yyyy-zzzz', aliases=[])
+        for purl in ('pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?bad qualifier', 'pkg:maven//',
+                     'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0#../x'):
+            for where in ('only row', 'last row'):
+                with self.subTest(purl=purl, where=where):
+                    self.setUp()
+                    bad = dict(unrelated, full_purl=purl)
+
+                    def change(r, bad=bad, where=where):
+                        rows = [bad] if where == 'only row' else [unrelated, bad]
+                        return dict(r, vulnerabilities=rows)
+                    self.release_override(change)
+                    self.assert_incomplete(mode='dry-run')
+
+    def test_malformed_package_purl_is_incomplete_inventory(self):
+        def change(r):
+            return dict(r, vulnerabilities=[dict(OTEL_VULN, cve_id='GHSA-xxxx-yyyy-zzzz', aliases=[],
+                                                 full_purl=None, package='pkg:maven//')])
+        self.release_override(change)
+        self.assert_incomplete(mode='dry-run')
+
+    def test_null_full_purl_falls_back_to_the_package_purl(self):
+        """The same versioned PURL matches the same way whether Ortelius puts it in full_purl or, with
+        full_purl null, in package: base and version both come from the fallback."""
+        purl = 'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0'
+        results = {}
+        for name, fields in {'full_purl': {'full_purl': purl, 'package': None},
+                             'package only': {'full_purl': None, 'package': purl}}.items():
+            with self.subTest(name):
+                self.setUp()
+                row = dict(OTEL_VULN, cve_id='GHSA-xxxx-yyyy-zzzz', aliases=[], **fields)
+                self.release_override(lambda r, row=row: dict(r, vulnerabilities=[row]))
+                code, log, output = self.run_main(mode='dry-run')
+                self.assertEqual(code, 0, output)
+                exposure = [e for e in log['advisories'][0]['exposures'] if e['release'] == RELEASE]
+                self.assertEqual([e['matchedBy'] for e in exposure],
+                                 [f'package {purl.split("@")[0]}@1.62.0 (known_affected)'])
+                self.assertEqual(len(self.runs), 1)
+                results[name] = exposure
+        self.assertEqual(results['full_purl'], results['package only'])
+
     def test_valid_nullable_fields_are_accepted(self):
         """Nulls Ortelius may send for optional values are complete answers, not shape errors."""
         def change(r):
@@ -716,6 +759,32 @@ class Matching(unittest.TestCase):
         self.assertEqual(trigger.split_purl('pkg:maven/g/a'), ('pkg:maven/g/a', None))
         self.assertEqual(trigger.split_purl('not a purl'), (None, None))
         self.assertEqual(trigger.split_purl(None), (None, None))
+
+    def test_purl_grammar_is_validated_completely(self):
+        valid = {
+            'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0':
+                ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.62.0'),
+            'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?classifier=sources&type=jar#src/main':
+                ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.62.0'),
+            'pkg:MAVEN/g/a@1': ('pkg:maven/g/a', '1'),
+            'pkg:maven/org.example/na%20me@1.0%2Bb1': ('pkg:maven/org.example/na me', '1.0+b1'),
+            'pkg:npm/%40scope/name@1.0.0': ('pkg:npm/@scope/name', '1.0.0'),
+            'pkg:generic/name': ('pkg:generic/name', None),
+        }
+        for purl, expected in valid.items():
+            with self.subTest(purl=purl):
+                self.assertEqual(trigger.split_purl(purl), expected)
+        invalid = [
+            'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0?bad qualifier',
+            'pkg:maven//', 'pkg:maven/', 'pkg:/g/a', 'pkg:1maven/g/a', 'pkg:maven/g//a', 'pkg:maven/g/a@',
+            'pkg:maven/g/a@1?', 'pkg:maven/g/a@1?type', 'pkg:maven/g/a@1?type=', 'pkg:maven/g/a@1?Type=jar',
+            'pkg:maven/g/a@1?1type=jar', 'pkg:maven/g/a@1?type=jar&type=war', 'pkg:maven/g/a@1#../x',
+            'pkg:maven/g/a@1#', 'pkg:maven/g/a@1%zz', 'pkg:maven/g a/b', 'pkg:maven/a', 'maven/g/a@1',
+            'pkg:maven/g/a@1?type=j ar', 'pkg:maven/g/a@1 ',
+        ]
+        for purl in invalid:
+            with self.subTest(purl=purl):
+                self.assertEqual(trigger.split_purl(purl), (None, None))
 
     def test_same_id_on_another_package_does_not_match(self):
         vulnerability = dict(OTEL_VULN, full_purl='pkg:maven/io.opentelemetry/opentelemetry-sdk@1.62.0')
