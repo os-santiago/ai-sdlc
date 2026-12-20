@@ -79,6 +79,12 @@ RUN_NAME = re.compile(r'deps-cache-[a-f0-9]{32}-[a-f0-9]{6}')
 # resolution (deliveryflow.resolutionNoTests).
 CI_RESOLUTION = 'no-tests'
 CI_RUN_NAME = re.compile(r'maven-dependencies(-browser)?-[a-f0-9]{12}-[a-f0-9]{6}')
+# The fill chain identity (#1511): every maven-dependencies run of one CI
+# fill carries the same random id, so the readiness worker counts only the
+# runs of one fill of the current claim and never combines them with an
+# earlier fill's (a claim recreated in between) or another writer's.
+CHAIN_ANNOTATION = 'ai-sdlc.io/fill-chain'
+CHAIN = re.compile(r'[0-9a-f]{16}')
 CI_MANUAL = ('fill the cache with python3 tools/tekton_ci_run.py maven-dependencies --resolution no-tests for each tekton.modules '
              'entry (docs/operations/dependency-cache.md#warm-at-install); until then generator build_test runs find '
              'no dependencies')
@@ -390,13 +396,16 @@ def seal(run, kubectl, manifest, settings, options, deadline, platform, workspac
                     else 'kubectl failed (' + type(error).__name__ + ')', **({'runs': runs} if runs else {}))
 
 
-def ci_runs(manifest, revision, platform='kind', workspace_class=''):
+def ci_runs(manifest, revision, platform='kind', workspace_class='', chain=''):
     """The runs that fill the repository's Tekton CI cache at revision: for
     each tekton.modules entry in name order, the maven-dependencies run
     tools/tekton_ci_run.py renders (no-tests, the shared cache in its nested
     layout, no mirror URL so the installed Task's repository-manager settings
     apply), then its -browser variant for a browser module (render_runs'
-    order). Each is named from the revision so a rerun finds it."""
+    order). Each is named from the revision so a rerun finds it, and carries
+    chain, when set, as its fill chain identity (CHAIN_ANNOTATION)."""
+    if chain and not CHAIN.fullmatch(chain):
+        raise ValueError('Invalid CI cache fill chain')
     runs = []
     for module in modules(manifest):
         for browser in (False, True) if module['browser'] else (False,):
@@ -409,6 +418,8 @@ def ci_runs(manifest, revision, platform='kind', workspace_class=''):
                 raise ValueError('Invalid CI cache fill run name')
             if workspace_class:
                 item['spec']['workspaces'][0]['volumeClaimTemplate']['spec']['storageClassName'] = workspace_class
+            if chain:
+                meta['annotations'][CHAIN_ANNOTATION] = chain
             runs.append(item)
     return runs
 
@@ -430,7 +441,7 @@ def finished(run):
 
 
 def ci_previous(cluster, item, claim, since):
-    """(name, state) of an earlier run of the same pipeline, repository,
+    """(name, state, chain) of an earlier run of the same pipeline, repository,
     revision and module into the same CI claim (a rerun of the install),
     preferring one that succeeded, then one still pending; None when there is
     none to reuse. A run into another claim (the verifier's deps-<key> work
@@ -439,7 +450,7 @@ def ci_previous(cluster, item, claim, since):
     labels, annotations = item['metadata']['labels'], item['metadata']['annotations']
     selector = ','.join(k + '=' + labels[k] for k in ('ai-sdlc.io/pipeline', 'ai-sdlc.io/repository',
                                                         'ai-sdlc.io/revision', 'ai-sdlc.io/target'))
-    found = {}
+    found, chains = {}, {}
     for previous in cluster.list('pipelinerun.tekton.dev', cache.CI_NAMESPACE, selector):
         meta = previous.get('metadata') or {}
         theirs = meta.get('annotations') or {}
@@ -450,11 +461,28 @@ def ci_previous(cluster, item, claim, since):
         state = finished(previous)
         if state == 'succeeded' and since and (meta.get('creationTimestamp') or '') < since:
             continue
-        found.setdefault(state, meta.get('name', ''))
+        if state in ('succeeded', 'pending') and not found.get(state):
+            found[state] = meta.get('name', '')
+            chain = theirs.get(CHAIN_ANNOTATION, '')
+            chains[state] = chain if CHAIN.fullmatch(chain or '') else ''
     for state in ('succeeded', 'pending'):
         if found.get(state):
-            return found[state], state
+            return found[state], state, chains[state]
     return None
+
+
+def chain_for(previous):
+    """The fill chain identity of this fill: the chain of the runs it reuses
+    when they all carry the same one (a rerun continues that fill; ci_previous
+    reuses only runs into the current claim), otherwise a new one. A fill that
+    reuses runs of no chain or of several chains gets a new identity, so the
+    readiness worker never reads it as one fill."""
+    chains = {p[2] for p in previous if p}
+    if len(chains) == 1:
+        (chain,) = chains
+        if chain:
+            return chain
+    return secrets.token_hex(8)
 
 
 def other_writers(cluster, claim, own):
@@ -496,8 +524,13 @@ def ci_fill(cluster, manifest, revision, deadline, platform='kind', workspace_cl
         if not current:
             return dict(report, state='skipped', reason='the installation has no Tekton CI cache claim')
         since = (current.get('metadata') or {}).get('creationTimestamp') or ''
-        for item in ci_runs(manifest, revision, platform, workspace_class):
-            previous = ci_previous(cluster, item, claim, since)
+        items = ci_runs(manifest, revision, platform, workspace_class)
+        # Every earlier run is looked up once, before the first request: the
+        # chain identity depends on what this fill reuses.
+        previous_runs = [ci_previous(cluster, item, claim, since) for item in items]
+        chain = chain_for(previous_runs)
+        for item, previous in zip(items, previous_runs):
+            item['metadata']['annotations'][CHAIN_ANNOTATION] = chain
             if previous and previous[1] == 'succeeded':
                 reused.append(previous[0])
                 continue

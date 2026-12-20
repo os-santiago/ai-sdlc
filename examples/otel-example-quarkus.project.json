@@ -43,6 +43,18 @@
         "mvnw",
         "mvnw.cmd"
       ]
+    },
+    "format": {
+      "command": [
+        "mvn",
+        "-B",
+        "-o",
+        "-C",
+        "-Dmaven.repo.local=/tmp/m2",
+        "-Dmaven.repo.local.tail=/deps",
+        "spotless:apply"
+      ],
+      "timeoutSeconds": 180
     }
   },
   "publication": {

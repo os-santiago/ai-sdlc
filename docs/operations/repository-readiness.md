@@ -55,22 +55,74 @@ list is reported:
 
 | Cause | Rule | What to do |
 | --- | --- | --- |
-| `cache-incomplete` | A run stopped at dependency resolution (`missingDependencies`). The CI cache is filled from the base revision, so the base revision cannot resolve its own dependencies offline. | Usually none after an install: the CI cache fill runs in background, so the result is re-checked automatically 30 minutes after it was recorded, at most 4 times (also when a re-check ended in `error`: the cause stays the effective result). Otherwise refill the dependency cache ([dependency cache](dependency-cache.md)), then re-check. |
+| `cache-incomplete` | A run stopped at dependency resolution (`missingDependencies`), and the CI cache fill of the base revision is not in progress ([below](#waiting-for-the-ci-cache-fill)). The CI cache is filled from the base revision, so the base revision cannot resolve its own dependencies offline. | Usually none after an install: an attempt waits for the CI cache fill of its base revision, and a result recorded before the fill completed is re-checked once it completes. The result is also re-checked automatically 30 minutes after it was recorded, at most 4 times (also when a re-check ended in `error`: the cause stays the effective result). Otherwise refill the dependency cache ([dependency cache](dependency-cache.md)), then re-check. |
 | `verification-unrunnable` | Both runs of a module failed with no failing test, no compiler error, no test report and no missing dependency: the build cannot run in the offline sandbox at all (a plugin, toolchain or service). | Fix the module's build or the manifest's Tekton module (services, Maven arguments), then re-check. |
 | `baseline-red` | Both runs failed on the base code: compiler errors, failing tests in both runs, or a build step that failed in both runs without a failing test (for example a verify-phase check after green test reports). | Fix the base branch. Merging the fix moves the base revision, and the new revision is checked automatically. |
 
-Before the first run of each attempt, the worker checks for a CI cache
-fill at the claimed base revision. It lists Maven dependency PipelineRuns
-(including the browser variant) in `ai-sdlc-ci`, matching the repository,
-revision and shared Maven claim. A verifier run on a separate claim does
-not delay readiness. If a fill is pending or running, the worker polls every
-10 seconds for up to four minutes within the existing five-minute attempt
-margin. It proceeds immediately if no fill is active. When the wait expires,
-the offline build still determines the result. A list failure ends the
-wait and the runs proceed as they would without it: the check only
-coordinates the wait, so it never blocks a revision that can be tested or
-records a result before the attempt yields to a newer revision. The worker needs `list` on PipelineRuns in that
-namespace for this check.
+### Waiting for the CI cache fill
+
+An attempt never records `cache-incomplete` while the CI cache fill of its
+base revision is still in progress, and a `cache-incomplete` result
+recorded before that fill completed is re-checked automatically once it
+completes (issues #1487 and #1511). On a fresh install the warm fill is a
+chain: first the `deps-cache-*` run of the base revision
+(`ai-sdlc-maven-dependency-cache`), then one `maven-dependencies` run per
+`tekton.modules` entry (and its `-browser` variant for a browser module)
+into the repository's shared CI cache claim at the same revision. The
+delivery controller's dependency refresh runs the same module runs.
+
+The worker reads the fill's own record of the base revision, not only the
+runs that happen to be running: it lists, in `ai-sdlc-ci`, the
+`maven-dependencies` PipelineRuns of the revision that write the shared
+Maven claim (finished ones included) and the `deps-cache-*` runs of the
+revision, and compares them with the module runs the manifest expects. A
+verifier fill of a separate claim is not part of it. The fill is:
+
+| State | Rule |
+| --- | --- |
+| in progress | A run of the chain is unfinished (created less than two hours ago: every fill run is bounded to one hour, so an older one is stuck and ignored), or one finished less than three minutes ago while a module is not filled yet (the next run of the chain is due). |
+| filled | The fill's explicit identity decides, never timing. The warm installer stamps every `maven-dependencies` run of one fill with one chain identity (annotation `ai-sdlc.io/fill-chain`; a rerun of the install continues the chain of the runs it reuses, a new fill gets a new one). The revision is filled only when the newest run of every expected module (a failure wins a tie) carries the identity of the newest stamped fill, succeeded, does not predate the revision's newest `deps-cache-*` run, and the runs were created in the installer's module order. Its completion is the latest completion of those runs. The CI cache claim can be recreated between fills and the worker does not read the claim, so a success of an earlier fill never combines with a later fill's runs, and a newer failure or another writer's newer run always wins. |
+| ended | The chain ended without filling every module (a failed run, or a partial fill). |
+| none | No run of the chain exists for the revision. |
+
+Runs without a chain identity (an older installer, an operator's
+`tools/tekton_ci_run.py` fill, the delivery controller's refresh) are never
+filled: they never trigger the re-check below, and the intake's time-based
+re-check covers them. An unfinished one, or one that just finished, still
+keeps the fill in progress. A rerun that refills an earlier module after a
+later one (created out of the module order) is not filled either.
+
+Before the first run of each attempt, while the fill is in progress, the
+worker polls every 10 seconds for up to four minutes within the existing
+five-minute attempt margin. If the fill is still in progress then, the
+attempt is deferred: the record returns to `pending`, the attempt is not
+counted, and it is claimed again a minute later (the worker line says
+`the attempt was deferred`; the gate keeps holding the issue as checking,
+within its hold bound). An attempt whose runs found missing dependencies
+also checks once more before it records the result: a fill that started
+while the runs read the cache defers it too. A filled, ended or absent fill
+does not delay anything, so a repository without an install-time fill is
+never blocked and a failed fill never loops.
+
+When nothing is due, the worker looks at the repository's current record.
+If its effective result is `cache-incomplete`, recorded within the last
+three hours, and the fill of its base revision is filled with a completion
+after the attempt that recorded the result was claimed, the worker returns
+the record to `pending` (worker line: `re-checking`). The re-check's own
+attempt is claimed after that completion, so one fill completion re-checks a
+record at most once; a later completion of the revision's fill (an operator
+rerun) may re-check it once more. Issues stay held under `cache-incomplete`
+until the re-check records another result. The intake's time-based
+re-check (30 minutes, at most 4 times) still applies on top of it.
+
+The fill observation only coordinates: a list failure ends the wait and the
+runs proceed as they would without it, and it never re-checks anything, so
+the check never blocks a revision that can be tested or records a result
+before the attempt yields to a newer revision. Completion times come from
+the Kubernetes API server and attempt times from the database, so a clock
+difference between them shifts the re-check rule by that difference. The
+worker needs `list` on PipelineRuns in `ai-sdlc-ci` for this check (it
+already has it since #1487).
 
 Each attempt runs every declared Tekton module (sorted, at most 4 modules)
 once, and a second time only when its first run did not pass, offline,
