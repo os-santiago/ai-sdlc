@@ -51,13 +51,19 @@ func enableExternalReviewGrants(t *testing.T, f execution.RepairFixtureForTest) 
 
 func deriveExternalChild(t *testing.T, f execution.RepairFixtureForTest, ttl time.Duration, mutate func(*execution.Command)) externalChild {
 	t.Helper()
+	return deriveExternalChildItems(t, f, ttl, mutate, []externalreview.Item{{Thread: "PRRT_fixture1", Path: externalAllowedPath, Line: 3, Text: "The assertion is vacuous."}})
+}
+
+// deriveExternalChildItems is deriveExternalChild for a round of the given
+// items: review threads, or the CI-failure check items of a check round.
+func deriveExternalChildItems(t *testing.T, f execution.RepairFixtureForTest, ttl time.Duration, mutate func(*execution.Command), items []externalreview.Item) externalChild {
+	t.Helper()
 	ctx := context.Background()
 	enableExternalReviewGrants(t, f)
 	var sourceTree, startTree string
 	if e := f.Admin.Pool.QueryRow(`SELECT source_tree_sha256,candidate_tree_sha256 FROM execution_candidates WHERE request_id=$1`, f.Command.ID()).Scan(&sourceTree, &startTree); e != nil {
 		t.Fatal(e)
 	}
-	items := []externalreview.Item{{Thread: "PRRT_fixture1", Path: externalAllowedPath, Line: 3, Text: "The assertion is vacuous."}}
 	digest, e := externalreview.FeedbackDigest(items)
 	if e != nil {
 		t.Fatal(e)

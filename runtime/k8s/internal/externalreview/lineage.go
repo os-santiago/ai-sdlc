@@ -133,13 +133,14 @@ type Assignment struct {
 }
 
 // Valid reports whether the round is well formed and its items are exactly
-// the ones its lineage binds.
+// the ones its lineage binds. The items are exactly one kind (ItemsKind):
+// forge review threads or CI-failure check evidence, never a mix.
 func (a Assignment) Valid() bool {
-	if !a.Lineage.shape() || a.Lineage.ResultHeadSHA != "" {
+	if !a.Lineage.shape() || a.Lineage.ResultHeadSHA != "" || ItemsKind(a.Items) == "" {
 		return false
 	}
 	for _, it := range a.Items {
-		if !threadID.MatchString(it.Thread) || it.Line < 0 || it.Text == "" || len(it.Text) > MaxCommentBytes {
+		if it.Line < 0 || it.Text == "" || len(it.Text) > MaxCommentBytes {
 			return false
 		}
 	}

@@ -20,6 +20,13 @@ func reviewFeedbackFixture(t *testing.T, ttl ...time.Duration) (*lifecycleFixtur
 
 func reviewFeedbackFixtureConfigured(t *testing.T, configure []func(*fixture), ttl ...time.Duration) (*lifecycleFixture, *store.DB, store.ReviewRun, store.ReviewClaim, reviewresult.Result) {
 	t.Helper()
+	return reviewFeedbackFixtureFinal(t, configure, "Add a boundary regression test.\nVERDICT: request_changes", ttl...)
+}
+
+// reviewFeedbackFixtureFinal is reviewFeedbackFixtureConfigured with the
+// reviewer's final request for changes.
+func reviewFeedbackFixtureFinal(t *testing.T, configure []func(*fixture), final string, ttl ...time.Duration) (*lifecycleFixture, *store.DB, store.ReviewRun, store.ReviewClaim, reviewresult.Result) {
+	t.Helper()
 	f, db, r := reviewJournalFixtureConfigured(t, nil, configure)
 	ctx := context.Background()
 	{
@@ -36,7 +43,7 @@ func reviewFeedbackFixtureConfigured(t *testing.T, configure []func(*fixture), t
 			t.Fatal(err)
 		}
 	}
-	c, result := reviewFeedbackEffects(t, f.Admin, db, r)
+	c, result := reviewFeedbackEffectsFinal(t, f.Admin, db, r, final)
 	return f, db, r, c, result
 }
 

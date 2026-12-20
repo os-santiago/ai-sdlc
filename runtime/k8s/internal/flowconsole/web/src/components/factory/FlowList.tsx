@@ -69,6 +69,36 @@ function metaText(flow: FactoryFlow, t: Translate): string {
   return `${flow.repaired ? `${t('fx.repaired')} · ` : ''}${(flow.attempts || 1) === 1 ? t('fx.attempts.one') : t('fx.attempts', { n: flow.attempts })}`;
 }
 
+// The closed sets of reviewresult (FindingCategories, FindingSeverities);
+// any other value is never rendered, so no free text reaches the page.
+const FINDING_CATEGORIES = ['criterion-unmet', 'missing-test', 'test-not-executed', 'regression', 'scope', 'security', 'defect', 'other'];
+const FINDING_SEVERITIES = ['blocking', 'major', 'minor'];
+const FINDING_SEVERITY_COLORS: Record<string, 'red' | 'orange' | 'grey'> = { blocking: 'red', major: 'orange', minor: 'grey' };
+
+function ReviewFindings({ flow, t }: { flow: FactoryFlow; t: Translate }) {
+  const found = flow.reviewFindings;
+  if (!found) return null;
+  const criteria = (found.criteria || []).filter((n) => Number.isInteger(n) && n > 0);
+  const findings = (found.findings || []).filter((f) => FINDING_CATEGORIES.includes(f.category) && FINDING_SEVERITIES.includes(f.severity));
+  return (
+    <DetailRow term={t('fx.d.findings')}>
+      <span className="aisf-review-findings">
+        <span>{criteria.length ? t('fx.rf.criteria', { list: criteria.join(', ') }) : t('fx.rf.nocriteria')}</span>
+        {findings.length ? (
+          <span className="aisf-review-finding-chips">
+            {findings.map((f) => (
+              <Label key={`${f.category}.${f.severity}`} color={FINDING_SEVERITY_COLORS[f.severity]} isCompact>
+                {t(`fx.rf.cat.${f.category}`)} · {t(`fx.rf.sev.${f.severity}`)}
+              </Label>
+            ))}
+          </span>
+        ) : null}
+        {found.more ? <span className="aisf-muted">{t('fx.rf.more')}</span> : null}
+      </span>
+    </DetailRow>
+  );
+}
+
 function DetailRow({ term, children }: { term: string; children: ReactNode }) {
   return (
     <DescriptionListGroup>
@@ -93,6 +123,7 @@ function FlowDetail({ flow, t }: { flow: FactoryFlow; t: Translate }) {
       {flow.outcome === 'failed' && (
         <DetailRow term={t('fx.d.origin')}>{stationLabel(flow.station, t)} · {causeLabel(flow.cause, t)}</DetailRow>
       )}
+      <ReviewFindings flow={flow} t={t} />
       {flow.trigger && (
         <DetailRow term={t('fx.d.trigger')}>{stationLabel(flow.trigger.station, t)} · {causeLabel(flow.trigger.cause, t)}</DetailRow>
       )}

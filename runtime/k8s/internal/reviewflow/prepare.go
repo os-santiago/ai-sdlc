@@ -100,6 +100,9 @@ type prepared struct {
 	// changes is the verified candidate's changed hunks, which the review
 	// broker puts first in a compressed read of a changed file (#1026).
 	changes reviewview.Changes
+	// criteria is the number of acceptance criteria the review was given
+	// (the bound for a finding's criterion index, issue #1504).
+	criteria int
 }
 
 // reviewItems returns the review context of an external review repair
@@ -274,7 +277,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 		return prepared{}, ErrReview
 	}
 	run := store.ReviewRun{ID: store.ReviewID(id, authority.Digest(raw), a.ProfileSHA256, config.Digest(), authority.Digest(assignment)), VerificationID: id, CandidateID: command.CandidateID, WorkItem: command.WorkItemID, BehaviorDigest: authority.Digest(raw), ProfileDigest: a.ProfileSHA256, ConfigurationDigest: config.Digest(), AssignmentDigest: authority.Digest(assignment), ExpiresAt: time.UnixMilli(command.ExpiresAt)}
-	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items, changes: changes}, nil
+	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items, changes: changes, criteria: len(a.AcceptanceCriteria)}, nil
 }
 
 type currentAuthority struct {

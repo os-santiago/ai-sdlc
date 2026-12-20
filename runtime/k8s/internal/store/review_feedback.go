@@ -5,9 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log"
+	"slices"
 	"time"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/authority"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/platform/metrics"
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
@@ -126,11 +129,18 @@ const ReviewCriterionConflict = reviewresult.CriterionConflict
 // It refuses a request for changes that marks a criterion conflict, which
 // only RejectReviewCriterionConflict records.
 func (db *DB) RejectReviewWithFeedback(ctx context.Context, c ReviewClaim, summary reviewresult.Result) error {
+	return db.RejectReviewWithFindings(ctx, c, summary, nil)
+}
+
+// RejectReviewWithFindings is RejectReviewWithFeedback that also records the
+// request's enumerated findings (reviewresult.Findings, issue #1504) in the
+// same transaction (recordReviewFindings).
+func (db *DB) RejectReviewWithFindings(ctx context.Context, c ReviewClaim, summary reviewresult.Result, findings []reviewresult.Finding) error {
 	if summary.CriterionConflict() {
 		c.revoke()
 		return ErrExecution
 	}
-	return db.rejectReview(ctx, c, summary, "request-changes")
+	return db.rejectReview(ctx, c, summary, "request-changes", findings)
 }
 
 // RejectReviewCriterionConflict records a request for changes that marks a
@@ -139,18 +149,30 @@ func (db *DB) RejectReviewWithFeedback(ctx context.Context, c ReviewClaim, summa
 // ReviewCriterionConflict instead of request-changes. It refuses a summary
 // without the marker.
 func (db *DB) RejectReviewCriterionConflict(ctx context.Context, c ReviewClaim, summary reviewresult.Result) error {
+	return db.RejectReviewCriterionConflictWithFindings(ctx, c, summary, nil)
+}
+
+// RejectReviewCriterionConflictWithFindings is RejectReviewCriterionConflict
+// that also records the request's enumerated findings, as
+// RejectReviewWithFindings does.
+func (db *DB) RejectReviewCriterionConflictWithFindings(ctx context.Context, c ReviewClaim, summary reviewresult.Result, findings []reviewresult.Finding) error {
 	if !summary.CriterionConflict() {
 		c.revoke()
 		return ErrExecution
 	}
-	return db.rejectReview(ctx, c, summary, ReviewCriterionConflict)
+	return db.rejectReview(ctx, c, summary, ReviewCriterionConflict, findings)
 }
 
-func (db *DB) rejectReview(ctx context.Context, c ReviewClaim, summary reviewresult.Result, reason string) error {
+func (db *DB) rejectReview(ctx context.Context, c ReviewClaim, summary reviewresult.Result, reason string, findings []reviewresult.Finding) error {
 	defer c.revoke()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return db.WithTx(ctx, func(tx *sql.Tx) error {
+	// dropped is the number of findings the transaction attempt refused; it
+	// is reported only once the rejection commits, never for a rolled back
+	// attempt.
+	dropped := 0
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		dropped = 0
 		if lockReview(ctx, tx, c) != nil {
 			return ErrExecution
 		}
@@ -172,9 +194,55 @@ func (db *DB) rejectReview(ctx context.Context, c ReviewClaim, summary reviewres
 		if _, err = tx.ExecContext(ctx, `UPDATE review_runs SET state='failed',reason=$2 WHERE id=$1`, c.ID, reason); err != nil {
 			return ErrExecution
 		}
+		if dropped, err = recordReviewFindings(ctx, tx, c.ID, findings); err != nil {
+			return err
+		}
 		return checkReviewTime(ctx, tx, c)
 	})
+	if err == nil && dropped > 0 {
+		reviewFindingsDropped.Inc()
+		log.Printf("review findings dropped review_id=%s findings=%d: the findings insert was refused; the rejection is recorded without them", c.ID, dropped)
+	}
+	return err
 }
+
+// recordReviewFindings inserts a rejection's enumerated findings (migration
+// 0086, issue #1504) in the transaction that just stopped its review run.
+// Recording them is best effort inside the transaction (a savepoint), as
+// for the verification stop record: a refused insert (a schema before 0086,
+// or a verifier whose grants predate it) rolls back only the findings and
+// never blocks the rejection, which the flow console then shows without
+// findings. Findings outside the closed sets, beyond MaxFindings, or
+// repeated are not recorded. It returns the number of findings a refused
+// insert dropped; the caller reports them only after the rejection commits.
+func recordReviewFindings(ctx context.Context, tx *sql.Tx, review string, findings []reviewresult.Finding) (int, error) {
+	var keep []reviewresult.Finding
+	for _, f := range findings {
+		if f.Valid() && !slices.Contains(keep, f) && len(keep) < reviewresult.MaxFindings {
+			keep = append(keep, f)
+		}
+	}
+	if len(keep) == 0 {
+		return 0, nil
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT review_findings`); err != nil {
+		return 0, ErrExecution
+	}
+	for i, f := range keep {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO review_findings(review_id,ordinal,criterion,category,severity) VALUES($1,$2,$3,$4,$5)`, review, i+1, f.Criterion, f.Category, f.Severity); err != nil {
+			if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT review_findings`); err != nil {
+				return 0, ErrExecution
+			}
+			return len(keep), nil
+		}
+	}
+	return 0, nil
+}
+
+// reviewFindingsDropped counts rejections recorded without their enumerated
+// findings because the findings insert was refused (issue #1504).
+var reviewFindingsDropped = metrics.Default.NewCounter("ai_sdlc_review_findings_dropped_total",
+	"Review rejections recorded without their enumerated findings because the findings insert was refused.")
 
 // ReadReviewFeedback authenticates an already committed rejection without
 // reopening its claim. Old rejections lacking feedback remain unavailable.

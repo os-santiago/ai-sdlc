@@ -156,7 +156,7 @@ func IntakeReadinessFailOpen(warning string, n int) {
 
 // CIFailureRepairStates is the closed label set of CI-failure repair
 // decisions (cifailureflow.States).
-var CIFailureRepairStates = []string{"disabled", "round-open", "budget-exhausted", "lineage-refused", "plan-ready"}
+var CIFailureRepairStates = []string{"disabled", "round-open", "budget-exhausted", "lineage-refused", "plan-ready", "derived"}
 
 // CIFailureRepair counts one CI-failure repair decision by its state.
 // Values outside the closed set are recorded as "other".

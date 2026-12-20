@@ -2041,7 +2041,10 @@ def _main(argv, stack):
     public_values = configure_identities(kubectl, provider, image_lock(args.images),
                                          cluster_uid, args.repository, args.environment,
                                          freeze=args.profile == 'maintenance', candidate=args.profile in ('candidate', 'verification'), verification=args.profile == 'verification', publication=bool(args.publication), merge=bool(args.merge), build=build_bundle is not None, review=bool(args.independent_review),
-                                         project_manifest=project_manifest, flow_console=bool(args.flow_console), external_review=bool(args.external_review_repair),
+                                         project_manifest=project_manifest, flow_console=bool(args.flow_console),
+                                         # CI-failure repair derives its round through the same
+                                         # repair-external-review grant (docs/operations/ci-failure-repair.md).
+                                         external_review=bool(args.external_review_repair or getattr(args, 'ci_failure_repair', None)),
                                          delivery_namespace=delivery['namespace'] if delivery else None)
     # Only with --storage-class: default values, and so renders, are unchanged.
     public_values.update(storage_options.chart_values(args))
@@ -2095,7 +2098,7 @@ def _main(argv, stack):
         if args.profile == 'verification':
             candidate_install.apply_source_credential(execution_values, kubectl, cluster_uid, args.repository)
         if args.publication:
-            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest, external_review=bool(args.external_review_repair), admission_feedback=bool(getattr(args, 'admission_feedback', None)))
+            execution_values['publication']['credentialRevision'] = configure_publication_client(kubectl, cluster_uid, args.repository, args.github_auth, args.refresh_github_credential, project_manifest=project_manifest, external_review=bool(args.external_review_repair or getattr(args, 'ci_failure_repair', None)), admission_feedback=bool(getattr(args, 'admission_feedback', None)))
         if not openshift:
             offline_runtime.install(kubectl, provider, kind, args.cluster, cluster_uid, cache,
                                     lock['image']['repository'] + '@' + lock['components']['worker']['digest'])
