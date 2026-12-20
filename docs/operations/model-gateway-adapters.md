@@ -628,7 +628,7 @@ attempt as on any call, so the degenerate and rewrite guards may each still
 retry once within an attempt.
 
 The call's one `model-call` event records the retries spent as
-`"retried": N`, the seconds waited between attempts as `"retryWaitSeconds"`,
+`"retried": N`, the seconds measured waiting between attempts as `"retryWaitSeconds"`,
 and the first failed attempt's class in `"retriedReason"` (always `backend`
 today); its `reason`, on a failure, is the last attempt's:
 

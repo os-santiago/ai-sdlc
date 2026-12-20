@@ -1006,7 +1006,8 @@ class TransientRetryTests(unittest.TestCase):
             self.assertNotIn("reason", event)
             # The first step of the backoff ladder, not an immediate retry.
             self.sleep.assert_called_once_with(model_gateway.TRANSIENT_BACKOFF_SECONDS[0])
-            self.assertEqual(event["retryWaitSeconds"], model_gateway.TRANSIENT_BACKOFF_SECONDS[0])
+            # The recorded wait is measured: this mocked sleep took no time.
+            self.assertNotIn("retryWaitSeconds", event)
             # The retry runs on what is left of the original 250 s, after the pause
             # (the pause is mocked, so no time passes for it here).
             (start, first), (_, second) = self.attempts
@@ -1061,6 +1062,7 @@ class TransientRetryTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_transient_failures_past_the_attempt_limit_fail_with_every_retry_recorded(self):
+        self.advance_on_sleep()
         retries = model_gateway.TRANSIENT_RETRIES
         self.script((5, backend_failure(502)), *[(1, backend_failure())] * retries)
         status, _, event = self.post()
@@ -1116,21 +1118,22 @@ class TransientRetryTests(unittest.TestCase):
 
     def test_a_wait_whose_retry_the_budget_then_refuses_is_still_recorded(self):
         """The sleep overran: the 2 s wait took 2.5 s and left less than the
-        minimum, so the retry is refused, but the wait is in the event."""
+        minimum, so the retry is refused, but the wait, as measured, is in
+        the event."""
         self.sleep.side_effect = lambda seconds: self.now.__setitem__(0, self.now[0] + seconds + 0.5)
         minimum = model_gateway.TRANSIENT_RETRY_MIN_SECONDS + model_gateway.TRANSIENT_BACKOFF_SECONDS[0]
         self.script((250 - minimum, backend_failure()), (0, None))
         status, _, event = self.post()
         self.assertEqual((status, len(self.attempts), event["reason"]), (502, 1, "backend"))
         self.assertNotIn("retried", event)
-        self.assertEqual(event["retryWaitSeconds"], model_gateway.TRANSIENT_BACKOFF_SECONDS[0])
+        self.assertEqual(event["retryWaitSeconds"], model_gateway.TRANSIENT_BACKOFF_SECONDS[0] + 0.5)
         # After real retries, the refused last wait is added to theirs.
         self.attempts.clear()
         self.sleep.reset_mock()
         self.script((250 - minimum - 5.5, backend_failure()), (0, backend_failure()), (0, None))
         status, _, event = self.post()
         self.assertEqual((status, len(self.attempts), event["retried"]), (502, 2, 1))
-        self.assertEqual(event["retryWaitSeconds"], 2 + 5)
+        self.assertEqual(event["retryWaitSeconds"], 2.5 + 5.5)
 
     def test_a_gateway_error_honours_its_retry_after(self):
         self.advance_on_sleep()
@@ -1348,8 +1351,9 @@ class UpstreamTransientRetryTests(UpstreamCase):
         self.assertTrue(all(lo <= w <= hi for w, (lo, hi) in zip(waited, (
             (2 * (1 - model_gateway.TRANSIENT_BACKOFF_JITTER), 2 * (1 + model_gateway.TRANSIENT_BACKOFF_JITTER)),
             (5 * (1 - model_gateway.TRANSIENT_BACKOFF_JITTER), 5 * (1 + model_gateway.TRANSIENT_BACKOFF_JITTER))))), waited)
-        self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedReason"), e.get("retryWaitSeconds"))
-                          for e in events], [("ok", 2, "backend", round(sum(waited), 1))])
+        self.assertEqual([(e["outcome"], e.get("retried"), e.get("retriedReason")) for e in events], [("ok", 2, "backend")])
+        # The recorded wait is measured, and this mocked sleep takes no time.
+        self.assertLess(events[0].get("retryWaitSeconds", 0), 1)
 
     def test_openai_upstream_busy_with_an_oversized_retry_after_is_not_retried(self):
         """A Retry-After past the kept bound must not degrade to ``None`` and a
