@@ -563,7 +563,7 @@ BASH = shutil.which('bash')
 APT_STUB = ('#!/bin/sh\n'
             'export LC_ALL=C\n'
             'files=$(for f in "$APT_ROOT"/apt.conf.d/*; do n=${f##*/}\n'
-            '  case "$n" in *[!A-Za-z0-9_.-]*) continue;; *.conf) ;; *.*) continue;; esac\n'
+            '  case "$n" in .*|*[!A-Za-z0-9_.-]*) continue;; *.conf) ;; *.*) continue;; esac\n'
             '  [ -f "$f" ] && printf \'%s\\n\' "$f"; done)\n'
             'v=$(for f in $files "$APT_ROOT/apt.conf"; do [ -f "$f" ] && cat "$f" && echo; done 2>/dev/null'
             ' | grep -oiE \'Acquire::Retries[[:space:]]+"?[^";[:space:]]*\' | tail -n 1)\n'
@@ -602,6 +602,11 @@ def guarded_forms(action):
         'or-set-n': 'true || set -n; %s' % action,
         'subshell-set-n': '(set -n); %s' % action,
         'set-args-n': 'set -- -n; %s' % action,
+        # Round 12: a builtin behind a joined and a spaced redirection.
+        'exit-joined-redirect': 'exit>/dev/null; %s' % action,
+        'exit-spaced-redirect': 'exit >/dev/null; %s' % action,
+        'true-joined-redirect': 'true>/dev/null; %s' % action,
+        'true-spaced-redirect': 'true >/dev/null; %s' % action,
     }
 
 
@@ -711,15 +716,23 @@ LOAD_ORDER_AXIS = {
     'earlier-part-zero-first': (_set(0, PART + '10zero'), _set(3, PART + '80retry')),
     'later-part-zero-then-main': (_set(0, PART + '90zero'), _set(3, MAIN)),
     'ignored-part-zero-first': (_set(0, PART + '90zero.bak'), _set(3, PART + '80retry')),
+    # Round 12: apt skips a name that starts with a dot.
+    'dot-part-zero-first': (_set(0, PART + '.zzz.conf'), _set(3, PART + '80retry')),
+    'dot-part-positive-after-zero': (_set(0, PART + '80retry'), _set(3, PART + '.zzz.conf')),
+    'dotted-part-zero-first': (_set(0, PART + 'z.b.conf'), _set(3, PART + '80retry')),
 }
-LOAD_ORDER_CREDITED = {'earlier-part-zero-first', 'later-part-zero-then-main', 'ignored-part-zero-first'}
+LOAD_ORDER_CREDITED = {'earlier-part-zero-first', 'later-part-zero-then-main', 'ignored-part-zero-first',
+                       'dot-part-zero-first'}
 # Target names: only names apt loads, as absolute paths, earn credit.
 TARGET_AXIS = {
     'part-no-extension': PART + '80retry', 'part-conf': PART + '80retry.conf', 'main': MAIN,
     'part-bak': PART + '80retry.bak', 'part-space': "'%s80 retry'" % PART, 'relative-main': './apt.conf',
     'relative-part': 'apt.conf.d/80retry', 'dotdot': '/etc/apt/../apt/apt.conf.d/80retry',
+    # Round 12: leading-dot names apt skips, and dotted names it reads.
+    'part-hidden-conf': PART + '.hidden.conf', 'part-dot-conf': PART + '.conf', 'part-a-conf': PART + 'a.conf',
+    'part-a-b-conf': PART + 'a.b.conf',
 }
-TARGET_CREDITED = {'part-no-extension', 'part-conf', 'main'}
+TARGET_CREDITED = {'part-no-extension', 'part-conf', 'main', 'part-a-conf', 'part-a-b-conf'}
 # The apt command's own redirections, and what runs beside it.
 OWN_REDIRECT_AXIS = {
     'stdout-to-part': 'apt-get update > %s80retries' % PART,
@@ -945,15 +958,36 @@ class BashOracleRules(unittest.TestCase):
         # Round 11: the prefix stops at a builtin behind a redirection or a
         # dynamic command name; the write after it may never run.
         write = _set(5, PART + '80retries')
-        for prefix in ('>/dev/null exit 0', '2>&1 exit 0', 'e=exit; $e 0', 'e=exit; ${e} 0'):
+        # Round 12: joined and spaced redirections, paired.
+        for prefix in ('>/dev/null exit 0', '2>&1 exit 0', 'e=exit; $e 0', 'e=exit; ${e} 0',
+                       'exit>/dev/null', 'exit >/dev/null', 'exit</dev/null', 'exit </dev/null',
+                       'exit&>/dev/null', 'exit &>/dev/null', 'exit>>/dev/null', 'exit<<<x'):
             script = '%s; %s' % (prefix, write)
             self.assertFalse(bash_covered(script, 'apt-get update'), prefix)
             self.assertFalse(lint_covered(script, 'apt-get update'), prefix)
             self.assertFalse(image_covered(script, 'apt-get update'), prefix)
-        # Positive control: a redirection on a safe command.
-        script = '>/dev/null true; ' + write
-        self.assertTrue(bash_covered(script, 'apt-get update'))
-        self.assertTrue(lint_covered(script, 'apt-get update'))
+        # Positive controls: a redirection on a safe command, joined or not.
+        for prefix in ('>/dev/null true', 'true>/dev/null', 'true >/dev/null', 'true&>/dev/null'):
+            script = '%s; %s' % (prefix, write)
+            self.assertTrue(bash_covered(script, 'apt-get update'), prefix)
+            self.assertTrue(lint_covered(script, 'apt-get update'), prefix)
+            self.assertTrue(image_covered(script, 'apt-get update'), prefix)
+
+    def test_audit_round_12_cases(self):
+        # A builtin behind a joined redirection, before each credited write
+        # of the write axis, then apt in a separate step and RUN line.
+        for prefix in ('exit>/dev/null', 'exit</dev/null', 'exit&>/dev/null'):
+            for name in sorted(WRITE_AXIS_CREDITED):
+                script = '%s; %s' % (prefix, WRITE_AXIS[name])
+                self.assertFalse(bash_covered(script, 'apt-get update'), (prefix, name))
+                self.assertFalse(lint_covered(script, 'apt-get update'), (prefix, name))
+                self.assertFalse(image_covered(script, 'apt-get update'), (prefix, name))
+        # Leading-dot parts files are skipped by apt.
+        for name in ('.hidden.conf', '.conf'):
+            write = _set(5, PART + name)
+            self.assertFalse(bash_covered(write, 'apt-get update'), name)
+            self.assertFalse(lint_covered(write, 'apt-get update'), name)
+            self.assertFalse(image_covered(write, 'apt-get update'), name)
 
     def test_known_gap_removal_without_naming_the_path(self):
         # KNOWN GAP (#1516 round 11, accepted as a follow-up): a removal

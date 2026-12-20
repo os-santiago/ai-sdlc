@@ -239,8 +239,10 @@ _MENTION = re.compile(r'[^\s;&|()<>]*(?:apt\.conf|/etc/apt)[^\s;&|()<>]*')
 
 def _part_name(name):
     """Whether apt loads a file of this name from its parts directory: only
-    [A-Za-z0-9_.-], and no extension or `.conf`."""
-    return bool(re.fullmatch(r'[A-Za-z0-9_.-]+', name)) and ('.' not in name or name.endswith('.conf'))
+    [A-Za-z0-9_.-], not starting with a dot (apt skips `.hidden.conf` and
+    `.conf`, #1516 round 12), and no extension or `.conf`."""
+    return (bool(re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', name))
+            and ('.' not in name or name.endswith('.conf')))
 
 
 def target(path):

@@ -1843,6 +1843,14 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             self.assertIn('build (ci.yml)', self.step_warning(
                 '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
 
+    def test_audit_round_12_logins(self):
+        # A builtin behind a joined redirection: the warning stays; the
+        # spaced form too. A safe command behind one keeps the credit.
+        for script in ('exit>/dev/null', 'exit</dev/null', 'exit&>/dev/null', 'exit >/dev/null'):
+            self.assertIn('build (ci.yml)', self.step_warning(
+                '      - run: |\n          %s; docker login -u u -p p\n' % script), script)
+        self.assertFalse(self.step_warning('      - run: |\n          true>/dev/null; docker login -u u -p p\n'))
+
     def test_skippable_steps_and_shell_defaults_axis(self):
         # Round 11: a login step with `if:` or continue-on-error may not log
         # in; shell defaults of the job or the workflow, in block or flow
@@ -2933,6 +2941,11 @@ def GUARDED_FORMS(action):
         'or-set-n': 'true || set -n; %s' % action,
         'subshell-set-n': '(set -n); %s' % action,
         'set-args-n': 'set -- -n; %s' % action,
+        # Round 12: a builtin behind a joined and a spaced redirection.
+        'exit-joined-redirect': 'exit>/dev/null; %s' % action,
+        'exit-spaced-redirect': 'exit >/dev/null; %s' % action,
+        'true-joined-redirect': 'true>/dev/null; %s' % action,
+        'true-spaced-redirect': 'true >/dev/null; %s' % action,
     }
 
 
@@ -2987,6 +3000,14 @@ RUN_CONTENTS = (
     ['e=exit; $e 0; docker login -u u -p p'],
     ['e=exit; ${e} 0; docker login -u u -p p'],
     ['>/dev/null true; docker login -u u -p p'],
+    # Round 12: joined redirections, paired with spaced ones.
+    ['exit</dev/null; docker login -u u -p p'],
+    ['exit </dev/null; docker login -u u -p p'],
+    ['exit&>/dev/null; docker login -u u -p p'],
+    ['exit &>/dev/null; docker login -u u -p p'],
+    ['exit>>/dev/null; docker login -u u -p p'],
+    ['exit<<<x; docker login -u u -p p'],
+    ['true&>/dev/null; docker login -u u -p p'],
 ) + tuple(form.split('\n') for form in GUARDED_FORMS('docker login -u u -p p').values())
 
 

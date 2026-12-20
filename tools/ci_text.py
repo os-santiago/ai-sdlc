@@ -509,7 +509,7 @@ def shell_script(text):
             invalid = True  # `done docker login`: a word after a closing keyword
         if command.strip():
             try:
-                words = shlex.split(command, comments=False, posix=True)
+                words = shlex.split(_spaced_redirections(command), comments=False, posix=True)
             except ValueError:
                 words = None  # an unclosed quote
             tokens.append(('command', len(commands)))
@@ -618,6 +618,53 @@ def shell_script(text):
         index += 1
     flush()
     return Script(commands, bodies, ''.join(kept), tokens, invalid)
+
+
+_OPERATORS = ('<<<', '<<-', '>>', '>|', '>&', '<&', '<>', '<<', '>', '<')
+
+
+def _spaced_redirections(command):
+    """command with each unquoted redirection operator set apart as its own
+    word, with its file descriptor (`2>`) or `&` (`&>`) when one opens the
+    word (#1516 round 12): shlex alone keeps `exit>/dev/null` as one word,
+    which hides the command name. Quotes, escapes and substitutions are left
+    as they are."""
+    out, quote, index = [], None, 0
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == '\\':
+            out.append(command[index:index + 2])
+            index += 2
+            continue
+        elif (command.startswith('$(', index) or char == '`') and quote in (None, '"'):
+            end = _substitution_end(command, index)
+            end = len(command) - 1 if end is None else end
+            out.append(command[index:end + 1])
+            index = end + 1
+            continue
+        elif quote == '"':
+            quote = None if char == '"' else quote
+        elif char in '"\'':
+            quote = char
+        elif char in '<>':
+            # The descriptor written right before, when it opens the word,
+            # or the `&` of `&>` (always part of the operator).
+            word = re.search(r'(?:^|(?<=\s))(\d+)$|(&)$' if char == '>' else r'(?:^|(?<=\s))(\d+)$()',
+                             ''.join(out))
+            prefix = ''
+            if word:
+                prefix = word[1] or word[2]
+                joined = ''.join(out)
+                out = [joined[:len(joined) - len(prefix)]]
+            operator = next(op for op in _OPERATORS if command.startswith(op, index))
+            out.append(' %s%s ' % (prefix, operator))
+            index += len(operator)
+            continue
+        out.append(char)
+        index += 1
+    return ''.join(out)
 
 
 def _substitution_end(text, index):
