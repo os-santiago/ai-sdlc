@@ -1896,9 +1896,23 @@ class OutputTests(unittest.TestCase):
                   'flow-next-line': '\n    {' + fields + '}', 'flow-multiline': ' {name: Unit,\n    runs-on: x}',
                   'flow-anchor': ' &a {' + fields + '}', 'flow-tag': ' !!map {' + fields + '}'}
         leaders = ('', 'test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./...\n  ')
-        cases = [(f'{on}{parent}:\n  {leader}{job_id}:{body}\n',
-                  style == 'block' and parent[0] not in '&!?' and job_id[0] not in '&!' and job_id != '"bu ild"')
-                 for parent in parents for job_id in ids for style, body in bodies.items() for leader in leaders]
+        def plain(parent, job_id, style):
+            return style == 'block' and parent[0] not in '&!?' and job_id[0] not in '&!' and job_id != '"bu ild"'
+
+        # The document prefix and the key order vary too (#1483): a BOM,
+        # markers, comments or blank lines, and jobs before or after on.
+        layouts = [(prefix, jobs_first) for prefix in ('', '\ufeff', '---\n', '# c\n\n', '\n\n', '\ufeff---\n# c\n')
+                   for jobs_first in (False, True)]
+        cases = []
+        for prefix, jobs_first in layouts:
+            full = (prefix, jobs_first) == ('', False)
+            for parent in parents:
+                for job_id in ids if full else ('build', 'build ', "'build'", r'"b\u0075ild"', '&b build'):
+                    for style, body in bodies.items():
+                        for leader in leaders if full else ('',):
+                            jobs = f'{parent}:\n  {leader}{job_id}:{body}\n'
+                            cases.append((prefix + (jobs + on if jobs_first else on + jobs),
+                                          plain(parent, job_id, style)))
         block = 'build:' + bodies['block'] + '\n'
         cases += [('---\n' + on + 'jobs:\n  ' + block + '...\n', True),
                   ('"on": [pull_request]\njobs: # all\n  ' + block, True),
@@ -1920,8 +1934,12 @@ class OutputTests(unittest.TestCase):
                     continue
                 expected = sorted(document.get('jobs') or ())
                 stats['no jobs'] += not expected
-                workflow_file.write_text(workflow)
+                workflow_file.write_text(workflow, encoding='utf-8')
                 with self.subTest(workflow=workflow):
+                    # Trigger detection first, apart from job discovery.
+                    events = document.get(True, document.get('on'))
+                    self.assertEqual(init._pull_request_trigger(init._read(workflow_file))[0],
+                                     'pull_request' in events)
                     lenient = sorted(job['id'] for job in init._workflow_jobs(root))
                     # Without a choice to make, the jobs read stay usable.
                     self.assertLessEqual(set(lenient), set(expected))
@@ -1938,6 +1956,17 @@ class OutputTests(unittest.TestCase):
                         self.assertEqual(job['contexts'], ['test' if job['id'] == 'test' else 'Unit'])
         self.assertGreater(stats['scanned'], 100)
         self.assertGreater(stats['refused'], 100)
+
+    def test_bom_before_a_leading_jobs_key(self):
+        # #1483: a UTF-8 BOM is not part of the first key, so jobs written
+        # first is still the jobs mapping, in every spelling.
+        flow = ' {name: Unit, runs-on: ubuntu-latest, steps: [{run: echo ok}]}'
+        block = '\n    name: Unit\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok'
+        for parent in ('jobs', "'jobs'", '"jobs"', r'"j\u006fbs"'):
+            for body, reason, expected in ((flow, 'unsupported job syntax', None), (block, None, ['Unit'])):
+                workflow = f'\ufeff{parent}:\n  build:{body}\non: [pull_request]\n'
+                with self.subTest(parent=parent, body=body):
+                    self.check_writers(next(iter(FIXTURES)), workflow, reason, expected)
 
     def test_explicit_check_keeps_the_readable_jobs(self):
         # Only a writer that must choose refuses; with --check the block job

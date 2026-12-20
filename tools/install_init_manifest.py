@@ -157,12 +157,14 @@ def _direct(path):
 
 def _read(path):
     """Bounded text of a regular file inside the checkout, or ''. No
-    component of the path may be a symbolic link."""
+    component of the path may be a symbolic link. One leading UTF-8 byte
+    order mark is dropped: it is an encoding mark, never part of the first
+    key or token (#1483)."""
     try:
         if not _direct(path) or not path.is_file():
             return ''
         with path.open('rb') as stream:
-            return stream.read(MAX_READ).decode('utf-8', 'replace')
+            return stream.read(MAX_READ).decode('utf-8', 'replace').removeprefix('\ufeff')
     except OSError:
         return ''
 
