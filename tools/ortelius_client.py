@@ -80,6 +80,34 @@ SBOM_SHA = re.compile(r'[0-9a-f]{64}')
 ABSENT = object()  # _post's 404 sentinel (absent_ok): no JSON body decodes to it
 
 
+def _unique_object(pairs):
+    document = {}
+    for key, value in pairs:
+        if key in document:
+            raise ValueError('duplicate JSON object key')
+        document[key] = value
+    return document
+
+
+def _no_constant(name):
+    raise ValueError(f'non-standard JSON constant {name}')
+
+
+def _finite_float(text):
+    value = float(text)
+    if value in (float('inf'), float('-inf')):
+        raise ValueError('JSON number out of range')
+    return value
+
+
+def strict_json(raw):
+    """One complete JSON value, decoded strictly: UTF-8, no duplicate object key (the last one would win
+    silently), no NaN/Infinity, no number that overflows to infinity, no trailing data. Raises ValueError."""
+    text = raw.decode('utf-8') if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_no_constant,
+                      parse_float=_finite_float)
+
+
 class OrteliusError(RuntimeError):
     """An Ortelius call failed or exceeded a bound. Messages never carry bodies, cookies or passwords."""
 
@@ -154,7 +182,11 @@ class Ortelius:
 
     def _post(self, path, body, what, method='POST', absent_ok=False, limit=MAX_RESPONSE_BYTES, statuses=(200, 201)):
         """(decoded JSON body, Set-Cookie headers) of a call answered with one of statuses. With absent_ok, a 404
-        returns (ABSENT, decoded 404 body or None), never a value a 2xx body can produce."""
+        returns (ABSENT, its decoded body), never a value a 2xx body can produce.
+
+        Every body that is decoded (an accepted status, or the 404 of absent_ok) passes the same checks first:
+        the size bound (declared and actual), no truncation against Content-Length, and strict JSON (see
+        strict_json). Any other status raises without using its body."""
         headers = {'Accept': 'application/json', 'User-Agent': self._agent}
         data = None
         if body is not None:
@@ -164,40 +196,51 @@ class Ortelius:
             headers['Cookie'] = 'auth_token=' + self._cookie
         request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
         try:
-            with self._opener.open(request, timeout=self._seconds) as response:
-                status = response.status
-                length = (response.headers.get('Content-Length') if response.headers else None) or ''
-                cookies = response.headers.get_all('Set-Cookie') if response.headers else None
-                if length.isdigit() and int(length) > limit:
-                    raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
-                raw = response.read(limit + 1)
-        except OrteliusError:
-            raise
+            response = self._opener.open(request, timeout=self._seconds)
         except urllib.error.HTTPError as error:
-            if absent_ok and error.code == 404:
-                try:
-                    raw = error.read(MAX_RESPONSE_BYTES + 1)
-                    body = json.loads(raw.decode('utf-8')) if len(raw) <= MAX_RESPONSE_BYTES else None
-                except (OSError, ValueError, RecursionError, http.client.HTTPException):
-                    body = None
-                finally:
-                    error.close()
-                return ABSENT, body
-            error.close()
-            raise OrteliusError(f'Ortelius {what} on {self.host} failed with HTTP {error.code}') from None
+            response = error  # an HTTP error answer: same status, headers and body interface
         except (OSError, ValueError, http.client.HTTPException):
             raise OrteliusError(f'Ortelius {what} on {self.host} could not be read') from None
+        try:
+            status = response.status
+            if absent_ok and status == 404:
+                pass
+            elif status not in statuses:
+                verb = 'failed with' if isinstance(response, urllib.error.HTTPError) else 'returned'
+                raise OrteliusError(f'Ortelius {what} on {self.host} {verb} HTTP {status}')
+            raw, cookies = self._read(response, what, limit)
+        finally:
+            response.close()
+        if not raw.strip():
+            if status == 404:
+                raise OrteliusError(f'Ortelius {what} on {self.host} answered 404 without a JSON body')
+            return {}, cookies
+        try:
+            data = strict_json(raw)
+        except (ValueError, RecursionError):
+            raise OrteliusError(f'Ortelius {what} on {self.host} did not return strict JSON') from None
+        return (ABSENT, data) if status == 404 else (data, cookies)
+
+    def _read(self, response, what, limit):
+        """(body bytes, Set-Cookie headers) of a response, within the size bound and not truncated."""
+        response_headers = response.headers
+        length = (response_headers.get('Content-Length') if response_headers else None) or ''
+        cookies = (response_headers.get_all('Set-Cookie') if response_headers else None) or []
+        if length.strip() and not length.strip().isdigit():
+            raise OrteliusError(f'Ortelius {what} on {self.host} declared an invalid Content-Length')
+        if length.strip() and int(length) > limit:
+            raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
+        try:
+            raw = response.read(limit + 1)
+        except (OSError, ValueError, http.client.HTTPException):
+            raise OrteliusError(f'Ortelius {what} on {self.host} could not be read') from None
+        if raw is None:
+            raw = b''
         if len(raw) > limit:
             raise OrteliusError(f'Ortelius {what} on {self.host} exceeds the size bound')
-        if length.isdigit() and len(raw) < int(length):
+        if length.strip() and len(raw) != int(length):
             raise OrteliusError(f'Ortelius {what} on {self.host} was truncated')
-        if status not in statuses:
-            raise OrteliusError(f'Ortelius {what} on {self.host} returned HTTP {status}')
-        try:
-            data = json.loads(raw.decode('utf-8')) if raw.strip() else {}
-        except (ValueError, RecursionError):
-            raise OrteliusError(f'Ortelius {what} on {self.host} did not return JSON') from None
-        return data, cookies or []
+        return raw, cookies
 
     def login(self, username, password):
         """Log in with a local user; keeps the auth_token cookie for later calls."""
@@ -257,13 +300,17 @@ class Ortelius:
             raise OrteliusError('The content SHA must be a 40-hex commit or a sha256: digest')
         data, body = self._post('/api/v1/releases/exists?contentsha=' + urllib.parse.quote(content_sha, safe=':'),
                                 None, 'release lookup', method='GET', absent_ok=True, statuses=(200,))
+        # The whole body must be {"exists": <bool>}: an extra field (an error object, for example) or a
+        # duplicate key means the answer is not the one Ortelius documents, and absence authorizes a POST.
         if data is ABSENT:
-            if isinstance(body, dict) and body.get('exists') is False:
+            if isinstance(body, dict) and list(body) == ['exists'] and body['exists'] is False:
                 return False
-            raise OrteliusError(f'Ortelius release lookup on {self.host} answered 404 without "exists": false')
-        if isinstance(data, dict) and data.get('exists') is True:
+            raise OrteliusError(f'Ortelius release lookup on {self.host} answered 404 with a body other than '
+                                '{"exists": false}')
+        if isinstance(data, dict) and list(data) == ['exists'] and data['exists'] is True:
             return True
-        raise OrteliusError(f'Ortelius release lookup on {self.host} answered 200 without "exists": true')
+        raise OrteliusError(f'Ortelius release lookup on {self.host} answered 200 with a body other than '
+                            '{"exists": true}')
 
     def release(self, name, version):
         """The release record, or None when Ortelius answers release: null (not found)."""
@@ -297,7 +344,7 @@ class Ortelius:
                 or not SBOM_SHA.fullmatch(stored['contentsha']) or not isinstance(stored.get('content'), str):
             raise OrteliusError(f'Ortelius {what} on {self.host} returned the SBOM in an unexpected shape')
         try:
-            content = json.loads(stored['content'])
+            content = strict_json(stored['content'])
         except (ValueError, RecursionError):
             raise OrteliusError(f'Ortelius {what} on {self.host} returned SBOM content that is not JSON') from None
         # The inventory comparison needs a real document: {} or a non-CycloneDX object compares as "different"

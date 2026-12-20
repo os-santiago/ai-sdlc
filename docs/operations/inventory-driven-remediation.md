@@ -219,9 +219,11 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
   1. `GET /api/v1/releases/exists?contentsha=<image digest>`. A 200
      `{"exists": true}` means the release is already published, so the POST
      is skipped: re-posting an identical release wipes its SBOM and CVE links.
-     Only that answer and a 404 `{"exists": false}` count. Any other status
-     or body (for example a 207, or a 200 with a `null` body) stops the run
-     before any write, with exit code 1.
+     Only that answer and a 404 `{"exists": false}` count, with `exists` the
+     sole field. Any other status or body stops the run before any write,
+     with exit code 1. Examples: a 207, a 200 with a `null` body, a 404 that
+     also carries an `error` field or a duplicate `exists` key, or a body
+     shorter than its `Content-Length`.
   2. `POST /api/v1/releases` only on that 404. It carries the release with the
      inline SBOM; `org` is the part of `--name` before the slash;
      `projecttype: docker`, `gitcommit`, `dockersha`, `giturl`.
@@ -229,6 +231,13 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
      `endpoint_type: cluster`, environment. The release entry repeats
      `projecttype`, `gitcommit` and `dockersha`. Without them Ortelius silently
      creates a second, SBOM-less copy of the release.
+- **Responses.** Every Ortelius answer the client decodes passes the same
+  checks first. Those are an accepted status (or the lookup's 404), the
+  size bound, and a length equal to the declared `Content-Length`. The body
+  must also be strict JSON: no duplicate object key (the last one would win
+  silently), no `NaN`/`Infinity` or number overflowing to infinity, and no
+  trailing data. The stored SBOM content read for `--replace-sbom` is decoded
+  the same way.
 - **Checks.** Inputs are checked before any request: CycloneDX 1.4–1.6, at
   least one purl, a 40-hex commit, a `sha256:` digest. `--dry-run` sends
   nothing.
@@ -651,7 +660,8 @@ CI job `inventory-remediation / test`
     release, another digest or commit, an unbound subject, and a stored
     release without an SBOM; any read error fails closed before the POST,
     with the complete request trace asserted (exists answers other than 200
-    `{"exists": true}` / 404 `{"exists": false}`, malformed identity fields,
+    `{"exists": true}` / 404 `{"exists": false}` as the sole field, truncated
+    bodies, duplicate keys, trailing data, NaN, malformed identity fields,
     another name or version, stored content `{}` or not CycloneDX); a
     read-back naming another release, digest or commit exits 1; a stored SBOM above the general
     8 MiB response bound is read; a concurrent replacement that wipes the SBOM

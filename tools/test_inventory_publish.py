@@ -147,10 +147,10 @@ class Publish(unittest.TestCase):
         """200 {"exists": true} and 404 {"exists": false} only. A 200 null body used to read as "absent", so an
         existing release was re-posted identically and wiped; any other answer now stops before any write."""
         self.assertEqual(self.run_main('--skip-sync')[0], 0)  # the release exists now
-        for status, raw in EXISTS_ANSWERS_REFUSED:
-            with self.subTest(status=status, body=raw):
+        for answer in EXISTS_ANSWERS_REFUSED:
+            with self.subTest(answer=answer):
                 self.ortelius.requests.clear()
-                self.ortelius.reply_paths['/api/v1/releases/exists'] = (status, raw)
+                self.ortelius.reply_paths['/api/v1/releases/exists'] = answer
                 code, _, err = self.run_main()
                 self.assertEqual(code, 1, err)
                 self.assertIn('release lookup', err)
@@ -194,6 +194,29 @@ class Publish(unittest.TestCase):
                                   '/api/v1/releases'])
                 self.assertEqual(self.ortelius.posted_syncs, [])
                 self.assertIn('release ingest', err)
+
+    def test_ingest_and_sync_answers_are_decoded_strictly(self):
+        """A duplicate key (the last one would win), trailing data, NaN or a truncated body is not an answer."""
+        cases = {
+            '/api/v1/releases': [(201, b'{"success":false,"success":true}'), (201, b'{"success":true} {}'),
+                                 (201, b'{"success":true,"errors":NaN}'), (201, b'{"success":true}', 40)],
+            '/api/v1/sync': [(201, b'{"success":true,"errors":1,"errors":0}'), (201, b'{"errors":0}', 40)],
+        }
+        for path, answers in cases.items():
+            for answer in answers:
+                with self.subTest(path=path, answer=answer):
+                    self.setUp()
+                    self.ortelius.reply_paths[path] = answer
+                    code, _, err = self.run_main()
+                    self.assertEqual(code, 1, err)
+                    self.assertIn('strict JSON' if len(answer) == 2 else 'truncated', err)
+                    expected = ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}',
+                                '/api/v1/releases']
+                    if path == '/api/v1/sync':
+                        expected.append('/api/v1/sync')
+                    self.assertEqual([r['path'] for r in self.ortelius.requests], expected)
+                    if path == '/api/v1/releases':
+                        self.assertEqual(self.ortelius.posted_syncs, [])
 
     def test_successful_ingest_then_sync_trace(self):
         for body in ({'success': True, 'message': 'ok'}, {'success': True, 'errors': 0}):
@@ -362,16 +385,19 @@ class ReplaceSbom(unittest.TestCase):
                                                               'content': '{"bomFormat": "CycloneDX"}'})),
             'not JSON': (200, b'<html>gateway</html>'),
         }
-        cases = {f'exists {status} {raw!r}': ('/api/v1/releases/exists', status, raw, [EXISTS])
-                 for status, raw in [(500, b'{}'), *EXISTS_ANSWERS_REFUSED]}
-        cases.update({name: ('/api/v1/graphql', status, body, [EXISTS, '/api/v1/graphql'])
+        cases = {f'exists {answer!r}': ('/api/v1/releases/exists', answer, [EXISTS])
+                 for answer in [(500, b'{}'), *EXISTS_ANSWERS_REFUSED]}
+        cases.update({name: ('/api/v1/graphql',
+                             (status, body if isinstance(body, bytes) else json.dumps(body).encode()),
+                             [EXISTS, '/api/v1/graphql'])
                       for name, (status, body) in graphql_cases.items()})
-        for name, (path, status, body, paths) in cases.items():
+        cases.update({name: ('/api/v1/graphql', answer, [EXISTS, '/api/v1/graphql'])
+                      for name, answer in GRAPHQL_ANSWERS_REFUSED.items()})
+        for name, (path, answer, paths) in cases.items():
             with self.subTest(name):
                 self.ortelius.requests.clear()
                 self.ortelius.reply_paths.clear()
-                raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-                self.ortelius.reply_paths[path] = (status, raw)
+                self.ortelius.reply_paths[path] = answer
                 code, _, err = self.replace(corrected(self.published))
                 self.assertEqual(code, 1, err)
                 self.assertIn('Ortelius', err)
@@ -493,11 +519,33 @@ class ReplaceSbom(unittest.TestCase):
 
 EXISTS = f'/api/v1/releases/exists?contentsha={DIGEST}'
 # Lookup answers other than 200 {"exists": true} / 404 {"exists": false}: each must stop before any write.
+# (HTTP status, raw body[, declared Content-Length]). The last block was found by an audit: each let a normal
+# publish re-post an existing release (an identical re-post wipes its SBOM and CVE links).
 EXISTS_ANSWERS_REFUSED = [
     (207, b'{"exists": true}'), (201, b'{"exists": true}'), (200, b'null'), (200, b''), (200, b'{}'),
-    (200, b'{"exists": "true"}'), (200, b'{"exists": false}'), (404, b'not json'), (404, b'{}'),
-    (404, b'{"exists": true}'),
+    (200, b'{"exists": "true"}'), (200, b'{"exists": false}'), (200, b'{"exists": 1}'), (404, b'not json'),
+    (404, b'{}'), (404, b''), (404, b'null'), (404, b'{"exists": true}'), (404, b'{"exists": 0}'),
+    (200, b'{"exists":true,"exists":true}'), (200, b'{"exists":true,"note":"x"}'), (200, b'{"exists":true} x'),
+    (200, b'{"exists":true}', 32), (200, b'{"exists":true,"n":NaN}'), (200, b'{"exists":true,"n":1e400}'),
+    (404, b'{"exists":false}', 32),
+    (404, b'{"exists":true,"exists":false}'),
+    (404, b'{"exists":false,"error":"unknown"}'),
+    (404, b'{"exists":false} {}'), (404, b'{"exists":false,"n":Infinity}'),
 ]
+# GraphQL answers refused at the decoding layer (the release SBOM read decides whether to re-post).
+_RELEASE = ('"name":"os-santiago/otel-example-quarkus","version":"1.0.3","docker_sha":"%s","git_commit":"%s"'
+            % (DIGEST, COMMIT))
+GRAPHQL_ANSWERS_REFUSED = {
+    'graphql truncated': (200, b'{"data":{"release":null}}', 64),
+    'graphql duplicate key': (200, ('{"data":{"release":{%s,"docker_sha":"sha256:%s","sbom":null}}}'
+                                    % (_RELEASE, 'cd' * 32)).encode()),
+    'graphql trailing data': (200, ('{"data":{"release":{%s,"sbom":null}}} []' % _RELEASE).encode()),
+    'graphql NaN': (200, ('{"data":{"release":{%s,"sbom":null,"n":NaN}}}' % _RELEASE).encode()),
+    'stored content with a duplicate key': (200, json.dumps({'data': {'release': dict(
+        json.loads('{%s}' % _RELEASE), sbom={'contentsha': '0' * 64,
+                                             'content': '{"bomFormat":"CycloneDX","components":[],"components":[]}'})}}
+    ).encode()),
+}
 REPLACE_BASE = ['--name', 'os-santiago/otel-example-quarkus', '--version', '1.0.3', '--commit', COMMIT,
                 '--image-digest', DIGEST, '--repository', 'os-santiago/otel-example-quarkus']
 

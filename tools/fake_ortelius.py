@@ -94,7 +94,7 @@ class FakeOrtelius:
         self.posted_releases = []
         self.posted_syncs = []
         self.fail_paths = {}  # path (without query) -> HTTP status to return
-        self.reply_paths = {}  # path (without query) -> (HTTP status, raw body bytes) instead of the real answer
+        self.reply_paths = {}  # path (without query) -> (HTTP status, raw body[, declared Content-Length]) to serve
         self.content_shas = set()   # content SHAs of releases posted through /releases
         self.duplicates = []        # (name, version) copies created by a sync without the content SHA
         self.wiped = []             # (name, version) whose SBOM an identical re-post wiped
@@ -129,10 +129,11 @@ class FakeOrtelius:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def _raw(self, status, raw):
+            def _raw(self, status, raw, declared_length=None):
+                # declared_length: a Content-Length other than the body's (a truncated answer; HTTP/1.0 closes)
                 self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(raw)))
+                self.send_header('Content-Length', str(len(raw) if declared_length is None else declared_length))
                 self.end_headers()
                 self.wfile.write(raw)
 
