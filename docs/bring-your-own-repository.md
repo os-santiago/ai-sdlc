@@ -288,18 +288,18 @@ and the merge controller's infrastructure retry still applies.
 The scan reads the workflow as the runner receives it, with the standard
 library only. It decodes YAML scalars first (plain, quoted, literal `|` and
 folded `>`, with their escapes, comments and line folding), then reads each
-`run:` value as shell words: a login counts only as a `docker login` command
-(or a `docker/login-action` step), never as text after a shell comment or
-inside an argument such as `echo "docker login"`. The login must be the
-command itself, after reserved words such as `if` or `{` and known wrappers
-such as `sudo` or `timeout`; a lookup (`command -v`, `type`), a shell that
-only reads its script (`bash -n`), a wrapper option the scan does not know
-do not count. A login counts only on a path every successful run takes:
-the first command of each list, an `if` or `while` condition, and groups on
-such a path. The right side of `&&` counts only in the script's last list
-without `||`, because a failing `&&` list elsewhere does not stop the step.
-A login never counts after `||`, in a `then` or `else` body, a loop body, a
-`case` arm, a function, or after `set -n`. A malformed script counts nothing. It decodes a strict subset
+`run:` value as shell words. A login counts by an allowlist that fails
+closed: a `docker/login-action` step, or a `docker login` command (after
+`sudo` or `env` with known options) that is a simple top-level command,
+before any `&&`, `||`, `&`, group, reserved word, substitution or command
+that ends the script or changes how it runs (`exit`, `exec`, `eval`,
+`source`, `set -n` and any `set` other than `-e`, `-u`, `-x`, `-o pipefail`
+or `set --`), or in the script's last list when it joins plain commands by
+`&&` only (a failed item there fails the step). Anything else does not
+count, even where Bash would log in: text after a shell comment or inside an
+argument (`echo "docker login"`), `if docker login`, `{ docker login; }`,
+`! docker login`, `bash -c "docker login"`, `timeout 5 docker login`, a login
+inside `$( )`, or after `true || set -n`. A malformed script counts nothing. It decodes a strict subset
 of YAML. A node it cannot decode with certainty, such as a flow mapping
 (`{run: ...}`), an alias, a custom tag, an explicit block indentation
 indicator or an unclosed quote, proves nothing, so the warning stays (fail

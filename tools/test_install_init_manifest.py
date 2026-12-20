@@ -1752,8 +1752,8 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         self.assertIn('build (ci.yml)', self.step_warning("      - run: printf '%s\\n' docker login\n"))
         self.assertIn('build (ci.yml)', self.step_warning('      - run: echo docker login\n'))
         self.assertIn('build (ci.yml)', self.step_warning('      - run: env "docker" login-helper\n'))
-        # A command a shell runs with -c counts; another program's -c does not.
-        self.assertFalse(self.step_warning('      - run: bash -c "docker login -u u -p p"\n'))
+        # A shell's -c script earns nothing by the allowlist (#1516 round 9).
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: bash -c "docker login -u u -p p"\n'))
         self.assertIn('build (ci.yml)', self.step_warning('      - run: python3 -c "docker login"\n'))
         # Positive controls: the command after a wrapper or a pipe.
         self.assertFalse(self.step_warning('      - run: sudo -E docker login -u u -p p\n'))
@@ -1767,9 +1767,10 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         self.assertIn('build (ci.yml)', self.step_warning('      - run: type docker login\n'))
         self.assertIn('build (ci.yml)', self.step_warning('      - run: sudo --unknown-option docker login\n'))
         self.assertIn('build (ci.yml)', self.step_warning('      - run: echo hi || docker login -u u -p p\n'))
-        # ... while reserved words and grouping still run it.
-        self.assertFalse(self.step_warning('      - run: if docker login -u u -p p; then true; fi\n'))
-        self.assertFalse(self.step_warning('      - run: "{ docker login -u u -p p; }"\n'))
+        # ... and reserved words and grouping earn nothing by the allowlist
+        # (#1516 round 9), though Bash runs the login.
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: if docker login -u u -p p; then true; fi\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: "{ docker login -u u -p p; }"\n'))
         # A loop body never counts, even one that runs: the warning stays.
         self.assertIn('build (ci.yml)', self.step_warning(
             '      - run: |\n          while true; do\n            docker login -u u -p p\n'
@@ -1780,10 +1781,11 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         for script in ('true || ( docker login -u u -p p )', 'true ||\n          docker login -u u -p p',
                        'true || { :; docker login -u u -p p; }', 'if false; then docker login -u u -p p; fi'):
             self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
-        # Positive controls on every path: the login counts.
-        for script in ('( docker login -u u -p p )', 'true && docker login -u u -p p',
-                       '{\n            docker login -u u -p p\n          }'):
-            self.assertFalse(self.step_warning('      - run: |\n          %s\n' % script), script)
+        # Positive control: the script's last `&&` list counts. A group
+        # earns nothing by the allowlist (#1516 round 9).
+        self.assertFalse(self.step_warning('      - run: |\n          true && docker login -u u -p p\n'))
+        for script in ('( docker login -u u -p p )', '{\n            docker login -u u -p p\n          }'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
 
     def test_audit_round_8_logins(self):
         # Docker is never called on a successful run: the warning stays.
@@ -1792,9 +1794,22 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
                        'set -n; docker login -u u -p p', 'true || echo nope; ; docker login -u u -p p',
                        'false && docker login -u u -p p; true'):
             self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
-        # Positive controls: the last list's && item, and a substitution's body.
-        for script in ('true && docker login -u u -p p', 'echo "$(docker login -u u -p p)"'):
-            self.assertFalse(self.step_warning('      - run: |\n          %s\n' % script), script)
+        # Positive control: the last list's && item. A substitution's body
+        # earns nothing by the allowlist (#1516 round 9).
+        self.assertFalse(self.step_warning('      - run: |\n          true && docker login -u u -p p\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          echo "$(docker login -u u -p p)"\n'))
+
+    def test_audit_round_9_logins(self):
+        # Docker is never called on a successful run: the warning stays.
+        for script in ('false && { docker login -u u -p p; }; true', 'false && (docker login -u u -p p); true',
+                       'exit 0; docker login -u u -p p', 'echo "$(false && docker login -u u -p p)"'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+        # set -n that never runs (behind `||`, in a subshell): Bash logs in,
+        # but the prefix stops at that list, so the warning stays (failing
+        # closed). `set --` only sets arguments: the login counts.
+        for script in ('true || set -n; docker login -u u -p p', '(set -n); docker login -u u -p p'):
+            self.assertIn('build (ci.yml)', self.step_warning('      - run: |\n          %s\n' % script), script)
+        self.assertFalse(self.step_warning('      - run: |\n          set -- -n; docker login -u u -p p\n'))
 
     def test_run_and_uses_count_only_as_step_keys(self):
         # A `run:` or `uses:` nested under env: or with: is data (#1516
@@ -2855,6 +2870,15 @@ def GUARDED_FORMS(action):
         'backtick-suffix': 'echo `true` %s' % action,
         'set-n': 'set -n; %s' % action,
         'malformed-list': 'true || echo nope; ; %s' % action,
+        # Round 9 (#1516 audit): guarded groups and substitutions, an exit
+        # before, and set -n where it never runs or takes nothing.
+        'and-brace-more': 'false && { %s; }; true' % action,
+        'and-subshell-more': 'false && (%s); true' % action,
+        'exit-first': 'exit 0; %s' % action,
+        'substitution-and': 'echo "$(false && %s)"' % action,
+        'or-set-n': 'true || set -n; %s' % action,
+        'subshell-set-n': '(set -n); %s' % action,
+        'set-args-n': 'set -- -n; %s' % action,
     }
 
 
@@ -2890,6 +2914,23 @@ RUN_CONTENTS = (
     ['while false; do echo hi; done', 'docker login -u u -p p'],
     ["'if' docker login"],
 ) + tuple(form.split('\n') for form in GUARDED_FORMS('docker login -u u -p p').values())
+
+
+# The logins Bash runs that the allowlist (#1516 round 9) leaves out on
+# purpose: only `docker login` as a simple top-level command (after sudo or
+# env), or in the script's last `&&` list, counts.
+ALLOWLIST_FALSE_WARNINGS = {
+    # a group or compound command, or a compound command before the login
+    'if docker login -u u -p p; then true; fi', '{ docker login -u u -p p; }', '( docker login -u u -p p )',
+    '(\n  docker login -u u -p p\n)', '{\n  docker login -u u -p p\n}',
+    'while false; do echo hi; done\ndocker login -u u -p p',
+    '! docker login -u u -p p',  # a negated pipeline
+    # a shell's -c script or a wrapper other than sudo and env
+    'sh -c "docker login -u u -p p"', "bash -c 'docker login -u u -p p'", 'timeout 5 docker login -u u -p p',
+    'true && docker login -u u -p p\ntrue',  # after `&&` in a list that is not the last
+    # `set -n` that never runs: the prefix stops at its list
+    'true || set -n; docker login -u u -p p', '(set -n); docker login -u u -p p',
+}
 
 
 def _double(text):
@@ -2991,20 +3032,17 @@ class RunScalarDifferentialTests(unittest.TestCase):
         self.assertGreaterEqual(len(cases), 60)
         counts = differential(cases, self.covered)
         self.assertEqual(counts['false coverage'], [])
-        baseline = differential(cases, main_covered)
-        self.assertLessEqual(len(counts['false warning']), len(baseline['false warning']),
-                             (counts['false warning'], baseline['false warning']))
+        # Every false warning is a form the allowlist leaves out on purpose.
+        warned = {'\n'.join(RUN_CONTENTS[int(name.split('/')[1])]) for name in counts['false warning']}
+        self.assertEqual(warned - ALLOWLIST_FALSE_WARNINGS, set())
 
     def test_no_regression_against_main(self):
-        # Where main's raw-text reading was right, the decoded reading is
-        # too, except a login after `&&` in a list that is not the script's
-        # last: it gets no credit by design (a failing `&&` list there does
-        # not stop the script), and then only as an extra warning.
-        and_rule = 'and-chain-more'
-        index = RUN_CONTENTS.index(GUARDED_FORMS('docker login -u u -p p')[and_rule].split('\n'))
+        # Where main's raw-text reading was right, the allowlist is too,
+        # except for the forms it leaves out on purpose, and then only as
+        # an extra warning.
         for name, step, value in run_cases():
             if main_covered(step) == shell_logs_in(value):
-                if name.endswith('/%d' % index):
+                if '\n'.join(RUN_CONTENTS[int(name.split('/')[1])]) in ALLOWLIST_FALSE_WARNINGS:
                     self.assertFalse(self.covered(step) and not main_covered(step), name)
                     continue
                 self.assertEqual(self.covered(step), main_covered(step), name)

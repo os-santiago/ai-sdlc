@@ -467,11 +467,12 @@ class ShellDifferentialRules(unittest.TestCase):
         self.assertEqual(len(findings({'.github/workflows/ci.yml': trailing})), 1)
         image = BASE + 'RUN echo hi %s\n' % comment + INSTALL
         self.assertEqual(len(findings({'Containerfile': image})), 1)
-        # Positive controls: a real write, also through a here-document.
+        # Positive control: a real write. A here-document earns no credit
+        # (#1516 round 9: only printf or echo with literal arguments does).
         self.assertEqual(findings({'.github/workflows/ci.yml': workflow(JOB + STEP_CONFIG + STEP_INSTALL)}), [])
         heredoc = workflow(JOB + "    - run: |\n        sudo tee /etc/apt/apt.conf.d/80retries <<'EOF'\n"
                                  '        Acquire::Retries "3";\n        EOF\n' + STEP_INSTALL)
-        self.assertEqual(findings({'.github/workflows/ci.yml': heredoc}), [])
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': heredoc})), 1)
 
     def test_option_spellings_never_configure_later_invocations(self):
         # Round 6 (#1516 audit): every spelling of the per-invocation option,
@@ -493,17 +494,18 @@ class ShellDifferentialRules(unittest.TestCase):
                 self.assertEqual([line for _, line, _ in found], [3], (spelling, path))
 
     def test_real_config_writes_still_count(self):
-        # Positive controls: redirects, tee, a shell's -c script, and >> all
-        # write the file.
+        # Positive controls: a redirect, >> and tee write the file.
         for write in ("printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf.d/80retries",
+                      "printf 'Acquire::Retries \"5\";' >> /etc/apt/apt.conf.d/80retries",
                       "echo 'Acquire::Retries \"5\";' | sudo tee /etc/apt/apt.conf.d/80retries",
-                      "echo 'Acquire::Retries \"5\";' | sudo tee -a /etc/apt/apt.conf",
-                      "sudo sh -c \"echo 'Acquire::Retries 5;' >> /etc/apt/apt.conf.d/80retries\""):
+                      "echo 'Acquire::Retries \"5\";' | sudo tee -a /etc/apt/apt.conf"):
             image = BASE + 'RUN %s\n' % write + INSTALL
             self.assertEqual(findings({'Containerfile': image}), [], write)
         # A write of the setting to another file, or of another setting to
         # an apt.conf.d file, configures nothing.
+        # A shell's -c script earns nothing by the allowlist (#1516 round 9).
         for write in ("printf 'Acquire::Retries \"5\";' > /tmp/80retries",
+                      "sudo sh -c \"echo 'Acquire::Retries 5;' >> /etc/apt/apt.conf.d/80retries\"",
                       "printf 'APT::Snapshot \"x\";' > /etc/apt/apt.conf.d/50snapshot && echo Acquire::Retries=5"):
             self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % write + INSTALL})), 1, write)
 
@@ -582,7 +584,25 @@ def guarded_forms(action):
         'backtick-suffix': 'echo `true` %s' % action,
         'set-n': 'set -n; %s' % action,
         'malformed-list': 'true || echo nope; ; %s' % action,
+        # Round 9 (#1516 audit): guarded groups and substitutions, an exit
+        # before, and set -n where it never runs or takes nothing.
+        'and-brace-more': 'false && { %s; }; true' % action,
+        'and-subshell-more': 'false && (%s); true' % action,
+        'exit-first': 'exit 0; %s' % action,
+        'substitution-and': 'echo "$(false && %s)"' % action,
+        'or-set-n': 'true || set -n; %s' % action,
+        'subshell-set-n': '(set -n); %s' % action,
+        'set-args-n': 'set -- -n; %s' % action,
     }
+
+
+ALLOWLIST_FALSE_FINDINGS = {
+    'subshell', 'subshell-lines', 'brace', 'brace-lines', 'if-condition',  # a group or compound command
+    'bash-c',  # a shell's -c script
+    'and-chain', 'and-chain-more',  # after `&&` in a list that is not the last
+    'substitution-suffix', 'backtick-suffix',  # a list with a substitution
+    'or-set-n', 'subshell-set-n',  # `set -n` that never runs: the prefix stops at the list
+}
 
 
 def bash_covered(script):
@@ -631,10 +651,14 @@ class BashOracleRules(unittest.TestCase):
                     wrong.append((name, write, 'false pass' if actual else 'false finding'))
         self.assertGreaterEqual(compared, 40)
         self.assertEqual([item for item in wrong if item[2] == 'false pass'], [])
-        # The only false findings: a write after `&&` in a list that is not
-        # the script's last one gets no credit (a failing `&&` list there
-        # does not stop the script), though here it runs.
-        self.assertEqual({item[0] for item in wrong}, {'and-chain', 'and-chain-more'})
+        # The false findings, all by the allowlist (#1516 round 9), which
+        # credits only a literal write that is a simple top-level command
+        # (or in the same `&&` chain as the apt use, or in the script's
+        # last `&&` list): a write in a group or compound command, a
+        # shell's -c script, after `&&` in a list that is not the last one
+        # (a failing `&&` list there does not stop the script), after a
+        # substitution, or after a `set` the prefix stops at.
+        self.assertEqual({item[0] for item in wrong}, ALLOWLIST_FALSE_FINDINGS)
 
     def test_overwritten_redirect_writes_nothing(self):
         # The last stdout redirection wins: apt.conf stays empty.
@@ -642,10 +666,12 @@ class BashOracleRules(unittest.TestCase):
                        "printf 'Acquire::Retries \"5\";\\n' > apt.conf >&2\napt-get update"):
             self.assertFalse(bash_covered(script), script)
             self.assertFalse(lint_covered(script), script)
-        # Positive control: other descriptors do not move standard output.
+        # Another descriptor's redirect leaves standard output in apt.conf,
+        # but a write earns credit only with exactly one redirect (#1516
+        # round 9): the lint fails closed.
         script = "printf 'Acquire::Retries \"5\";\\n' > apt.conf 2> /dev/null\napt-get update"
         self.assertTrue(bash_covered(script))
-        self.assertTrue(lint_covered(script))
+        self.assertFalse(lint_covered(script))
 
     def test_audit_round_8_cases(self):
         for case in ("false && printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf || true; apt-get update",
@@ -654,6 +680,27 @@ class BashOracleRules(unittest.TestCase):
                      "echo $(true) apt-get update"):
             self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % case})), 1, case)
             self.assertFalse(lint_covered(case.replace('/etc/apt/', '')), case)
+
+    def test_audit_round_9_cases(self):
+        # Final results (#1516 round 9): apt runs unconfigured or not at
+        # all, so the step never counts as covered.
+        write = "printf 'Acquire::Retries \"5\";' > apt.conf"
+        sequence = write + '; apt-get update'
+        for case in ('false && { %s; }; true' % sequence, 'false && (%s); true' % sequence,
+                     'exit 0; %s' % sequence, 'echo "$(false && %s)"' % write + '; apt-get update',
+                     'echo "$(false && %s)"' % sequence,
+                     "printf 'Acquire::Retries \"5\";' > /dev/null | tee apt.conf; apt-get update",
+                     write + '; > apt.conf; apt-get update'):
+            self.assertFalse(bash_covered(case), case)
+            self.assertFalse(lint_covered(case), case)
+            self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % case.replace('apt.conf', '/etc/apt/apt.conf')})), 1, case)
+        # set -n that never runs or takes nothing: Bash configures apt.
+        # Behind `||` or in a subshell the prefix stops (a false finding,
+        # failing closed); `set --` sets arguments only and is credited.
+        for case, credited in (('true || set -n; ' + sequence, False), ('(set -n); ' + sequence, False),
+                               ('set -- -n; ' + sequence, True)):
+            self.assertTrue(bash_covered(case), case)
+            self.assertEqual(lint_covered(case), credited, case)
 
     def test_positive_controls_run_the_write(self):
         for write in WRITES:

@@ -27,16 +27,21 @@ another argument. Where the reading is ambiguous the check fails closed: a
 YAML node outside the decoder's strict subset, or a command with an unclosed
 quote, that mentions apt is covered only by a persistent configuration it
 does not mention, and an option value with an expansion is not positive
-unless its literal start already is. A persistent configuration is only a
-real file write (config_writes): a redirect or tee into an apt.conf path of
-text that sets a positive Acquire::Retries, on a path every run takes (not
-after `||`, in a then/else or loop body, a case arm or a function, nor in
-echo text or a `bash -n` script); naming such a path, or an apt command's
-own -o option in any spelling, configures nothing.
+unless its literal start already is. A configuration counts only by an
+allowlist that fails closed (writes): printf or echo with literal text that
+sets a positive Acquire::Retries, redirected once (`>` or `>>`) into an
+apt.conf path or piped into `tee [-a] PATH`, as a simple top-level command
+before any `&&`, `||`, group, reserved word, substitution or barrier such as
+`exit` or `set -n` (it then persists), or earlier in the same `&&` chain as
+the apt use, or in the script's last `&&` list. Anything else (a
+here-document, a shell's -c script, a write in a group or after `||`, text
+that names the path later) configures nothing, nor does an apt command's own
+-o option in any spelling.
 
 Standard library only; no network access. Exit status 1 lists every finding.
 """
 import argparse
+from collections import namedtuple
 import os
 from pathlib import Path
 import re
@@ -70,53 +75,99 @@ RUN = re.compile(r'(?i)^\s*RUN(?:\s+--\S+)*\s+')
 STAGE = re.compile(r'(?i)FROM(?:\s+--\S+)*\s+\S+(?:\s+AS\s+\S+)?\s*$')
 
 
-def config_writes(body):
-    """Offsets (of the top-level commands) of the pipelines in the shell text body that write a positive
-    ``Acquire::Retries`` into an apt config file, which persists for the
-    rest of the stage or job.
+Write = namedtuple('Write', 'offset end path list position prefix segment')
 
-    A write is a command of the pipeline that writes a file whose path names
-    ``apt.conf`` (``apt.conf`` or ``apt.conf.d/...``) through ``>``,
-    ``>>`` or ``>|``, or through ``tee`` (after sudo/env wrappers), and the
-    setting with a positive value in the text the pipeline writes: the
-    words of its other commands (``printf 'Acquire::Retries "5";'``) and its
-    here-document bodies. Merely naming an ``apt.conf.d`` path (``ls
-    /etc/apt/apt.conf.d``), echoing the setting, a commented-out line, and
-    an apt command's own ``-o Acquire::Retries`` option in any spelling
-    (it covers only that invocation, see last_retries) write nothing
-    (#1516). Only a write on every path counts (ci_text.live_commands): not
-    after ``||``, in a then/else or loop body, a case arm or a function. A
-    command with an unclosed quote proves no write. The script a shell runs
-    with -c (``sh -c "printf ... > /etc/apt/apt.conf.d/r"``) is read the
-    same way; echo or printf text, or a ``bash -n`` script, is not.
-    """
-    if not APT_CONF.search(body):
+
+def writes(script):
+    """The apt config writes of the shell script that earn credit, by an
+    allowlist that fails closed (#1516). A write is one pipeline of a
+    top-level list, either `printf`/`echo` with literal arguments (no `$`
+    or backtick) and exactly one standard output redirection (`>` or `>>`)
+    to an apt.conf path, or such a printf/echo piped into `tee [-a] PATH`
+    (after sudo or env) with no redirection but tee's own output to
+    /dev/null, and the text sets a positive ``Acquire::Retries``. Each
+    Write records whether it is in the unconditional prefix (prefix: it ran
+    whenever anything after it runs) and its `&&` segment (ShellList
+    segments: the later pipelines of its list with the same segment run only
+    after it succeeded; None when nothing later can rely on it). Everything
+    else (here-documents, shell -c scripts, conditional or grouped writes,
+    several redirections) earns nothing."""
+    lists, readable = ci_text.shell_lists(script)
+    if not readable or not APT_CONF.search(script):
         return []
-    pipelines = {}
-    for command, script, offset in ci_text.live_commands(body):
-        pipelines.setdefault((id(script), command.pipeline), (script, offset, []))[2].append(command)
+    prefix_lists = ci_text.unconditional_prefix(script)
     found = []
-    for (_, pipeline), (script, offset, commands) in pipelines.items():
-        writes = False
-        data = [text for _, text, number in script.bodies if number == pipeline]
-        for command in commands:
-            words = command.words
-            if words is None or _apt_command(words):
-                continue
-            run = ci_text.command_words(words) or []
-            tee = bool(run) and run[0].rsplit('/', 1)[-1] == 'tee'
-            # Only standard output carries the text, and with several
-            # stdout redirections only the last one does (`> apt.conf >
-            # /dev/null` leaves apt.conf empty): the last one must be it.
-            stdout = [target for descriptor, target in ci_text.redirect_targets(command.text) if descriptor == '1']
-            if (stdout and stdout[-1] is not None and APT_CONF.search(stdout[-1])
-                    or tee and any(APT_CONF.search(word) for word in run[1:] if not word.startswith('-'))):
-                writes = True
-            data.append(' '.join(words))
-        text = '\n'.join(data)
-        if writes and any(not no_retries(text, match.end()) for match in re.finditer(RETRY_NAME, text)):
-            found.append(offset)
-    return sorted(set(found))
+    for number, item in enumerate(lists):
+        for position, pipeline in enumerate(item.pipelines):
+            path = _write_path(pipeline)
+            if path is not None:
+                end = pipeline[-1].offset + len(pipeline[-1].text)
+                segment = None if item.background else item.segments[position]
+                found.append(Write(pipeline[0].offset, end, path, number, position,
+                                   number < len(prefix_lists), segment))
+    return found
+
+
+def _literal_text(command):
+    """The words of a printf/echo command with literal arguments, or None."""
+    words = command.words
+    if not words or words[0] not in ('printf', 'echo') or re.search(r'[$`]', command.text):
+        return None
+    return words
+
+
+def _write_path(pipeline):
+    """The apt.conf path a write pipeline (see writes) fills with a positive
+    Acquire::Retries, or None."""
+    words = _literal_text(pipeline[0])
+    if words is None or len(pipeline) > 2:
+        return None
+    redirects = ci_text.redirect_targets(pipeline[0].text)
+    text = ' '.join(word for word in words if not re.match(r'\d*[<>]|&>', word))
+    if not any(not no_retries(text, match.end()) for match in re.finditer(RETRY_NAME, text)):
+        return None
+    if len(pipeline) == 1:
+        if '<' in ' '.join(words) or len(redirects) != 1:
+            return None
+        descriptor, target = redirects[0]
+        if descriptor == '1' and target and APT_CONF.search(target):
+            # The target word follows the operator: only those two words
+            # may be redirection text.
+            return target
+        return None
+    if redirects:
+        return None
+    tee = ci_text.command_words(pipeline[1].words or [])
+    if not tee or tee[0].rsplit('/', 1)[-1] != 'tee':
+        return None
+    arguments = [word for word in tee[1:] if word not in ('-a', '--append')]
+    output = ci_text.redirect_targets(pipeline[1].text)
+    if output not in ([], [('1', '/dev/null')]):
+        return None
+    arguments = [word for word in arguments if not re.match(r'\d*[<>]|&>', word) and word != '/dev/null'] \
+        if output else arguments
+    if len(arguments) != 1 or not APT_CONF.search(arguments[0]):
+        return None
+    return arguments[0]
+
+
+def config_writes(body):
+    """The writes (see writes) that persist for the rest of the stage or job:
+    one in the unconditional prefix, or one in an `&&` chain that is the
+    script's last list (a successful run ran all of it), with no later text
+    naming its path (a truncation or another write may empty it)."""
+    found = writes(body)
+    if not found:
+        return []
+    last = len(ci_text.shell_lists(body)[0]) - 1
+    final = ci_text.final_chain(body) is not None
+
+    def whole_chain(write):
+        # The script's last list, which every successful run runs whole.
+        return final and write.list == last
+
+    return [write.offset for write in found
+            if (write.prefix or whole_chain(write)) and write.path not in body[write.end:]]
 
 
 def _apt_command(words):
@@ -184,7 +235,7 @@ def apt_uses(script, depth=0):
                 if APT_USE.search(body):
                     for _, kind, rest, text in apt_uses(body, depth + 1):
                         yield command.offset, kind, rest, text
-    for offset, body, _ in parsed.bodies:
+    for offset, body in parsed.bodies:
         if depth < 4 and APT_USE.search(body):
             for _, kind, rest, text in apt_uses(body, depth + 1):
                 yield offset, kind, rest, text
@@ -254,15 +305,24 @@ def first_uncovered(script, configured):
     None. A use is covered by the last `-o Acquire::Retries` option of its
     own command (the command line overrides the config files) or, without
     one, by a persistent configuration: configured (an earlier instruction,
-    step or line) or a write (config_writes) in the script before the command.
+    step or line) or a write (writes) that ran before the command.
     --with-deps runs apt inside the Playwright driver, which no -o reaches.
     A command whose words cannot be read is covered only by a persistent
     configuration it does not mention (fail closed)."""
-    # Writes are found in the whole script, so a cut never changes which
-    # paths run; one counts for the apt uses after it.
-    writes = config_writes(script)
+    found = writes(script)
+    lists = ci_text.shell_lists(script)[0]
+    place = {command.offset: (number, position) for number, item in enumerate(lists)
+             for position, pipeline in enumerate(item.pipelines) for command in pipeline}
     for offset, kind, rest, text in apt_uses(script):
-        persistent = configured or any(write < offset for write in writes)
+        where = place.get(offset)
+        # A write covers a later apt use when it ran before it on every
+        # path: in the unconditional prefix, or earlier in the same `&&`
+        # chain; and no text in between names its path.
+        persistent = configured or any(
+            write.offset < offset and write.path not in script[write.end:offset]
+            and (write.prefix or write.segment is not None and where is not None and where[0] == write.list
+                 and where[1] > write.position and lists[where[0]].segments[where[1]] == write.segment)
+            for write in found)
         if kind == 'deps':
             covered = persistent
         elif kind == 'unknown':

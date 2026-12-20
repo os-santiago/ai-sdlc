@@ -29,7 +29,7 @@ shell_script(text) -> Script
     command's words come from shlex (posix): quotes removed, escapes and
     concatenation applied. A command with an unclosed quote has words None.
     Here-document bodies are kept apart (Script.bodies, each with its
-    pipeline): they are data unless a caller chooses to read them as a
+    offset): they are data unless a caller chooses to read them as a
     script. A leading reserved word or grouping (`if`, `then`, `!`, `{`,
     ...) is not part of the command it introduces, so `if docker login;
     then` runs `docker login`; a quoted one (`'if'`) is a command name.
@@ -46,13 +46,22 @@ import shlex
 # first: a mapping key's name, or '-' for a sequence entry (a step's own
 # keys have the path ('steps', '-') in a job block).
 Node = namedtuple('Node', 'line end value_line key value raw path', defaults=((),))
-# pipeline: commands joined by `|` share it; any other operator or a
-# newline starts the next one.
-# live: the command runs on every path through the script (_mark_live).
 # substitutions: the bodies of the command's $( ) and backtick
-# substitutions, nested scripts that run when the command does.
-Command = namedtuple('Command', 'offset text words pipeline live substitutions', defaults=(False, ()))
-Script = namedtuple('Script', 'commands bodies text')
+# substitutions; heredoc: the command feeds a here-document.
+Command = namedtuple('Command', 'offset text words substitutions heredoc', defaults=((), False))
+# tokens: ('command', index), ('word', reserved word) and ('operator', op)
+# in order; invalid: a syntax error the scan saw (Bash runs nothing).
+Script = namedtuple('Script', 'commands bodies text tokens invalid', defaults=((), False))
+# A top-level list: its pipelines joined by its operators (`&&`, `||`).
+# simple: no operator, one pipeline, no reserved word, group, background,
+# substitution or here-document. segments: per pipeline, a number that
+# changes at each top-level `||`, so two pipelines with the same number are
+# joined only by `&&` (and groups or compound commands between them): the
+# later runs only after the earlier succeeded. None for a pipeline inside a
+# group or compound command (it may not run), right after `||` (`a || w && b`
+# runs b after a alone) or negated with `!`. plain: no
+# reserved word, group or background at all.
+ShellList = namedtuple('ShellList', 'pipelines operators simple background segments plain')
 
 _DOUBLE_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f',
                    'r': '\r', 'e': '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', 'N': '\x85',
@@ -474,20 +483,19 @@ def _plain(lines, index, text, column):
 # ------------------------------------------------------------------ shell ---
 
 def shell_script(text):
-    """Script(commands, bodies, text) of a POSIX shell script; see the module
-    docstring. One linear scan into commands, operators and reserved words,
-    then shlex for each command's words and _mark_live for which commands
-    run on every path."""
+    """Script of a POSIX shell script; see the module docstring. One linear
+    scan into commands, operators and reserved words, then shlex for each
+    command's words."""
     commands, bodies, kept, tokens = [], [], [], []
     piece, piece_start = [], None
     quote, boundary, pending = None, True, []
     index, length = 0, len(text)
-    pipeline = 0
     invalid = False  # a syntax error: Bash runs none of the script
     substitutions = []  # of the current command
+    heredoc = False  # the current command feeds a here-document
 
     def flush():
-        nonlocal piece_start, invalid
+        nonlocal piece_start, invalid, heredoc
         command = ''.join(piece)
         last = None
         while True:
@@ -505,9 +513,10 @@ def shell_script(text):
             except ValueError:
                 words = None  # an unclosed quote
             tokens.append(('command', len(commands)))
-            commands.append(Command(piece_start, command, words, pipeline, False, tuple(substitutions)))
+            commands.append(Command(piece_start, command, words, tuple(substitutions), heredoc))
         piece.clear()
         substitutions.clear()
+        heredoc = False
         piece_start = None
 
     def add(chunk, at):
@@ -567,8 +576,6 @@ def shell_script(text):
             kept.append(char)
             index += 1
             boundary = True
-            body_pipeline = pipeline
-            pipeline += 1
             for delimiter, tabs in pending:
                 body_start, body = index, []
                 while index < length:
@@ -579,7 +586,7 @@ def shell_script(text):
                     if (line.lstrip('\t') if tabs else line) == delimiter:
                         break
                     body.append(line)
-                bodies.append((body_start, '\n'.join(body), body_pipeline))
+                bodies.append((body_start, '\n'.join(body)))
                 # A body is data, not a comment: its text stays (a config
                 # file written through `cat <<EOF > file`).
                 kept.append('\n'.join(body) + '\n')
@@ -590,8 +597,6 @@ def shell_script(text):
             two = text[index:index + 2]
             operator = two if two in ('&&', '||', ';;', '|&') else char
             flush()
-            if operator not in ('|', '|&'):
-                pipeline += 1
             tokens.append(('operator', operator))
             kept.append(operator)
             index += len(operator)
@@ -603,6 +608,7 @@ def shell_script(text):
                 delimiter = re.sub(r'\\(.)', r'\1', re.sub(r'\'([^\']*)\'|"([^"]*)"',
                                                            lambda m: m[1] if m[1] is not None else m[2], match[2]))
                 pending.append((delimiter, bool(match[1])))
+                heredoc = True
                 add(match[0], index)
                 index = match.end()
                 boundary = False
@@ -611,9 +617,7 @@ def shell_script(text):
         boundary = char.isspace() or char in '<>'
         index += 1
     flush()
-    live = [False] * len(commands) if invalid else _mark_live(tokens, commands)
-    commands = [command._replace(live=live[number]) for number, command in enumerate(commands)]
-    return Script(commands, bodies, ''.join(kept))
+    return Script(commands, bodies, ''.join(kept), tokens, invalid)
 
 
 def _substitution_end(text, index):
@@ -651,181 +655,30 @@ def _substitution_end(text, index):
     return None
 
 
-_OPENERS = {'if', 'while', 'until', 'then', 'do', 'else', 'elif', '{', '!', 'for', 'case', 'select', 'function'}
-
-
-def _noexec(words):
-    """Whether the command is `set -n` or `set -o noexec`: Bash then reads
-    the rest of the script without running it."""
-    if words[:1] != ['set']:
-        return False
-    return any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', word) or word == '-o' and following == 'noexec'
-               for word, following in zip(words[1:], words[2:] + ['']))
-
-
-def _mark_live(tokens, commands):
-    """Which commands run on every successful run of the script (#1516).
-
-    Live: the first pipeline of each and-or list (lists are separated by
-    `;`, `&` or a newline), the condition of if/while/until, and a `{ }` or
-    `( )` group that itself is live; a substitution's body runs when its
-    command does (live_commands). The later items of an `a && b` chain are
-    live only in the script's last top-level list, with no `||` in it: under
-    `-e` a failing `&&` list that is not the last command does not stop the
-    script, so `false && docker login; true` succeeds without logging in.
-    Never live: anything after `||`, then/elif/else and loop bodies, for
-    loops, case arms, function bodies, and everything after `set -n`. A
-    malformed list (an empty command between operators, a leading or
-    dangling operator) is a syntax error: nothing runs."""
-    count = len(commands)
-    live = [False] * count
-    # Each context: [kind, live, saved list state of the enclosing list].
-    stack = [['top', True, None]]
-    after_or = later = has_or = False
-    continuation = function = noexec = False
-    pending, finished = [], []  # top-level later `&&` items: current list, previous list
-    last = 'newline'
-    position = 0
-
-    def state():
-        return after_or, later, has_or, pending
-
-    def end_list():
-        nonlocal after_or, later, has_or, pending, finished
-        if len(stack) == 1:
-            finished = [] if has_or else pending
-        after_or = later = has_or = False
-        pending = []
-
-    def push(kind, alive):
-        nonlocal after_or, later, has_or, pending, function
-        stack.append([kind, alive, state()])
-        after_or = later = has_or = function = False
-        pending = []
-
-    def pop():
-        nonlocal after_or, later, has_or, pending
-        after_or, later, has_or, pending = stack.pop()[2]
-
-    while position < len(tokens):
-        kind, value = tokens[position]
-        position += 1
-        context = stack[-1]
-        in_case = any(item[0] == 'case' for item in stack)
-        here = context[1] and not after_or and not noexec and context[0] not in ('for', 'case')
-        if kind == 'command':
-            finished = []  # a command follows the previous list
-            if here and later:
-                if len(stack) == 1:
-                    pending.append(value)
-                here = False
-            live[value] = here
-            if _noexec(commands[value].words or []):
-                noexec = True
-            last, continuation = 'command', False
-            if position < len(tokens) and tokens[position] == ('operator', '(') \
-                    and tokens[position + 1:position + 2] == [('operator', ')')]:
-                function = True  # `name() ...` defines, it does not run
-                position += 2
-            continue
-        if kind == 'word':
-            continuation = False
-            if value in ('fi', 'done', 'esac', '}') and last in ('open', 'operator') and not in_case:
-                return [False] * count  # `then fi`, `{ }`: a syntax error
-            if value in ('if', 'while', 'until'):
-                push(value, here and not function)
-            elif value in ('for', 'case', 'select'):
-                push(value, False)
-            elif value in ('then', 'do', 'elif', 'else'):
-                context[1] = False
-                after_or = later = has_or = False
-                pending = []
-            elif value in ('fi', 'done', 'esac'):
-                if len(stack) > 1:
-                    pop()
-            elif value == '{':
-                push('{', here and not function)
-            elif value == '}':
-                if len(stack) > 1 and context[0] == '{':
-                    pop()
-            elif value == 'function':
-                function = True
-            last = 'open' if value in _OPENERS else 'command'
-            continue
-        # An operator.
-        if in_case:
-            if value in ('(', ')'):
-                continue  # a case pattern's parenthesis: the statement is not live anyway
-        if value == '(':
-            if last == 'command' and not in_case:
-                return [False] * count  # `echo (x)`: a syntax error
-            push('(', here and not function)
-            last = 'open'
-        elif value == ')':
-            if last in ('open', 'operator') and not in_case:
-                return [False] * count  # an empty group or a dangling operator
-            if len(stack) > 1 and context[0] == '(':
-                pop()
-            last = 'command'
-        elif value in ('||', '&&', '|', '|&'):
-            if last != 'command' and not in_case:
-                return [False] * count  # an operator without a command before it
-            if value == '||':
-                after_or = has_or = True
-                pending = []
-            elif value == '&&':
-                later = True
-            continuation, last = True, 'operator'
-        elif value == '\n':
-            if not continuation:
-                end_list()
-                if last != 'operator':
-                    last = 'newline'
-        else:  # ;  ;;  &
-            if not in_case and (value == ';;' or last in ('newline', 'separator', 'operator', 'open')):
-                return [False] * count  # an empty command: a syntax error
-            end_list()
-            continuation, last = False, 'separator'
-    if len(stack) > 1 or last == 'operator':
-        return [False] * count  # an unclosed compound or a dangling operator
-    for index in finished + ([] if has_or else pending):
-        live[index] = True
-    return live
-
-
 def strip_shell_comments(text):
     """text without its shell comments and line continuations (here-document
     bodies are data and stay)."""
     return shell_script(text).text
 
 
-# Commands that run the rest of their words as a command: a login after
-# them is still in command position (`sudo -E docker login`).
-# Commands that run the rest of their words as a command, with the options
-# each one accepts: the set of options that take no value, and those that
-# take the next word. Any other option is unknown, and the command is not
-# recognized (fail closed).
+# The wrappers a credited command may follow, with the options each one
+# accepts: those that take no value, and those that take the next word. Any
+# other option is unknown, and the command is not recognized (fail closed).
 _WRAPPERS = {
     'sudo': ({'-E', '-H', '-n', '-S', '-k', '-A', '-P', '--preserve-env', '--'}, {'-u', '-g', '-C', '-D'}),
-    'env': ({'-i', '-', '--ignore-environment', '--'}, {'-u', '--unset', '-C', '--chdir'}),
-    'command': ({'-p', '--'}, set()),
-    'exec': ({'-c', '-l', '--'}, {'-a'}),
-    'nohup': ({'--'}, set()),
-    'time': ({'-p', '--'}, set()),
-    'nice': ({'--'}, {'-n'}),
-    'timeout': ({'--preserve-status', '--foreground', '-v', '--verbose', '--'}, {'-s', '-k', '--signal', '--kill-after'}),
+    # Not env -i: without PATH the command may not resolve.
+    'env': ({'--'}, {'-u', '--unset', '-C', '--chdir'}),
 }
-# Commands that only look names up: their arguments never run.
-_LOOKUPS = {'type', 'which', 'hash', 'whereis', 'alias', 'declare', 'typeset', 'compgen', 'complete'}
-_SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ksh'}
+# Commands that end the script, replace the shell, or change how it runs
+# what follows: nothing after one earns credit.
+_BARRIERS = {'exit', 'return', 'exec', 'eval', 'source', '.', 'set', 'shopt', 'alias', 'enable'}
 
 
 def command_words(words):
     """The words from the command name on, or None when the command runs
     nothing this scan can name. Variable assignments and the wrappers in
-    _WRAPPERS with their known options (and timeout's duration) are
-    skipped; an unknown wrapper option, a lookup (`command -v`, `type`,
-    `which`, ...) or a missing command name gives None."""
+    _WRAPPERS (sudo, env) with their known options are skipped; an unknown
+    wrapper option or a missing command name gives None."""
     index = 0
     while index < len(words):
         word = words[index]
@@ -833,17 +686,12 @@ def command_words(words):
         if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.S):
             index += 1
             continue
-        if name in _LOOKUPS:
-            return None
         if name not in _WRAPPERS:
             break
         flags, valued = _WRAPPERS[name]
         index += 1
-        while index < len(words) and words[index].startswith('-') and words[index] != '-' or (
-                name == 'env' and index < len(words) and words[index] == '-'):
+        while index < len(words) and words[index].startswith('-'):
             option = words[index]
-            if name == 'command' and option in ('-v', '-V'):
-                return None  # a lookup, not a run
             if option in valued:
                 index += 2
             elif option in flags or name == 'sudo' and option.startswith('--preserve-env='):
@@ -854,86 +702,164 @@ def command_words(words):
                 break
         while name == 'env' and index < len(words) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', words[index], re.S):
             index += 1
-        if name == 'timeout':
-            index += 1  # the duration
     found = words[index:]
     return found or None
 
 
-def _shell_script_argument(words):
-    """The script a shell command (words from its name on) runs with -c, or
-    None: no -c, a no-execute option (-n, `-o noexec`), or an option this
-    scan does not know."""
-    index, script = 1, False
-    while index < len(words):
-        word = words[index]
-        if word == '--':
-            index += 1
-            break
-        if not re.fullmatch(r'[-+][A-Za-z]+', word):
-            if word.startswith('-'):
-                return None  # a long option this scan does not know
-            break
-        letters = word[1:]
-        if 'n' in letters:
-            return None  # no-execute: the script is only read
-        if 'o' in letters:
-            index += 1
-            if index >= len(words) or words[index] in ('noexec', 'n'):
-                return None
-        if 'c' in letters and word[0] == '-':
-            script = True
-        index += 1
-    if not script or index >= len(words):
-        return None
-    return words[index]
-
-
-def executed_script(words):
-    """The script a command really runs as shell text: the -c argument of a
-    shell in command position (after known wrappers), unless the shell only
-    reads it (-n, `-o noexec`) or has an option this scan does not know.
-    Plain arguments (echo or printf text) are never scripts."""
-    found = command_words(words or [])
-    if not found or found[0].rsplit('/', 1)[-1] not in _SHELLS:
-        return None
-    return _shell_script_argument(found)
-
-
-def live_commands(text, depth=0, outer=None):
-    """The commands that run on every successful run of the script text,
-    with those of each live command's substitutions and executed -c script
-    (executed_script), as (Command, Script it belongs to, offset of the
-    top-level command in text) triples."""
+def shell_lists(text):
+    """(top-level lists, readable) of the shell script text. readable is
+    False for a syntax error (an empty command between separators, a
+    leading or dangling operator, an unclosed quote or substitution, a word
+    after a closing reserved word): Bash then runs nothing, so nothing in it
+    earns credit."""
     script = shell_script(text)
-    for command in script.commands:
-        if not command.live:
-            continue
-        offset = command.offset if outer is None else outer
-        yield command, script, offset
-        if depth < 4:
-            for body in command.substitutions:
-                yield from live_commands(body, depth + 1, offset)
-            inner = executed_script(command.words)
-            if inner is not None:
-                yield from live_commands(inner, depth + 1, offset)
+    lists, readable = [], not script.invalid
+    pipelines, operators, complex_, background = [], [], False, False
+    segments, segment, depth, negate, after_or = [], 0, 0, False, False
+    expect = 'start'  # 'start', 'command', 'pipe' (after |), 'operator' (after && or ||)
+    previous = 'start'
+
+    def end():
+        nonlocal pipelines, operators, complex_, background, segments, segment, after_or
+        if pipelines:
+            commands = [command for pipeline in pipelines for command in pipeline]
+            simple = (not complex_ and not operators and not background and len(pipelines) == 1
+                      and not any(c.substitutions or c.heredoc or c.words is None for c in commands))
+            lists.append(ShellList(pipelines, operators, simple, background, segments,
+                                   not complex_ and not background))
+        pipelines, operators, complex_, background = [], [], False, False
+        segments, segment, after_or = [], segment + 1, False
+
+    for kind, value in script.tokens:
+        if kind == 'command':
+            command = script.commands[value]
+            if expect == 'pipe':
+                pipelines[-1].append(command)
+            else:
+                pipelines.append([command])
+                segments.append(None if depth or negate or after_or else segment)
+                negate = after_or = False
+            expect, previous = 'command', 'command'
+        elif kind == 'word' or value in ('(', ')'):
+            complex_ = True
+            if value in ('{', '(', 'if', 'while', 'until', 'for', 'select', 'case'):
+                depth += 1
+            elif value in ('}', ')', 'fi', 'done', 'esac'):
+                depth -= 1
+                readable = readable and depth >= 0
+            negate = negate or value == '!'
+            # A closing word or parenthesis ends a command; any other opens.
+            previous = 'command' if value in ('fi', 'done', 'esac', '}', ')') else 'word'
+        elif value in ('|', '|&', '&&', '||'):
+            if previous != 'command':
+                readable = False
+            if value in ('&&', '||'):
+                operators.append(value)
+                if value == '||' and not depth:
+                    segment, after_or = segment + 1, True
+            expect = 'pipe' if value in ('|', '|&') else 'operator'
+            previous = 'operator'
+        elif value == '\n':
+            if previous == 'operator':
+                continue  # the list goes on on the next line
+            if not depth:
+                end()
+            expect, previous = 'start', 'newline'
+        else:  # ;  ;;  &
+            if previous in ('start', 'newline', 'separator', 'operator', 'word') or value == ';;':
+                readable = False  # an empty command
+            if depth:
+                complex_ = True  # a separator inside a group: the list goes on
+            else:
+                background = background or value == '&'
+                end()
+            expect, previous = 'start', 'separator'
+    if previous == 'operator' or depth:
+        readable = False
+    end()
+    return lists, readable
+
+
+def _redirects(words):
+    """Whether shlex words hold a redirection operator (quoted ones too:
+    fail closed)."""
+    return any(re.match(r'\d*[<>]|&>', word) for word in words)
+
+
+def unconditional_prefix(text):
+    """The top-level lists every successful run of the script text runs, in
+    order: the leading simple lists (ShellList.simple), up to the first list
+    that is not simple or that runs a barrier (exit, exec, set other than
+    `set -e`-style flags, ...). Empty when the script is not readable."""
+    lists, readable = shell_lists(text)
+    if not readable:
+        return []
+    prefix = []
+    for item in lists:
+        if not item.simple or any(_barrier(command.words) for command in item.pipelines[0]):
+            break
+        prefix.append(item)
+    return prefix
+
+
+def _barrier(words):
+    name = words[0].rsplit('/', 1)[-1] if words else ''
+    if name != 'set':
+        return name in _BARRIERS
+    # `set -e`, `set -euo pipefail` and `set -- args` change nothing that
+    # would keep a later command from running; any other set might (-n).
+    rest = words[1:]
+    if rest[:1] == ['--']:
+        return False
+    index = 0
+    while index < len(rest):
+        if re.fullmatch(r'[-+][euxvhB]+', rest[index]):
+            index += 1
+        elif rest[index] in ('-o', '+o') and index + 1 < len(rest) and rest[index + 1] in (
+                'pipefail', 'errexit', 'nounset', 'xtrace', 'verbose'):
+            index += 2
+        else:
+            return True
+    return False
+
+
+def final_chain(text):
+    """The script's last top-level list when every successful run runs all
+    of it: every earlier list is in the unconditional prefix, and the last
+    is plain (no group, reserved word or background), joined by `&&` only,
+    with no substitution, here-document or barrier. Bash -e ends the run
+    with a failure when an item of the last list fails, so a successful run
+    ran every item. None otherwise."""
+    lists, readable = shell_lists(text)
+    if not readable or not lists or len(unconditional_prefix(text)) < len(lists) - 1:
+        return None
+    final = lists[-1]
+    commands = [command for pipeline in final.pipelines for command in pipeline]
+    if (not final.plain or '||' in final.operators or any(
+            c.words is None or c.substitutions or c.heredoc or _barrier(c.words) for c in commands)):
+        return None
+    return final
 
 
 def runs(text, words):
-    """Whether the shell script text runs, on every path (Command.live), the
-    command whose leading words are words, the first matched by its base
-    name: `docker login` matches `sudo /usr/bin/docker login -u u` and
-    `echo $P | docker login ...`, never `echo docker login`, `printf '%s'
-    docker login` or `command -v docker login`, where the words are not
-    the command; nor a login after `||`, in a then/else body, a loop body or
-    a case arm. The script a shell runs with -c is read the same way unless
-    the shell only reads it (`bash -nc`). A here-document body, a command
-    with an unclosed quote and a wrapper option this scan does not know
-    never count."""
-    for command, _, _ in live_commands(text):
-        found = command_words(command.words or [])
-        if found and found[0].rsplit('/', 1)[-1] == words[0] and found[1:len(words)] == list(words[1:]):
-            return True
+    """Whether every successful run of the shell script text runs the
+    command whose leading words are words, by an allowlist that fails
+    closed (#1516): the command is in the unconditional prefix (a sequence
+    of simple top-level commands or pipelines separated by `;` or newlines,
+    before any `&&`, `||`, `&`, group, reserved word, substitution,
+    here-document or barrier), has no redirection and no substitution, and
+    its command word, after sudo or env with known options, is words[0] (by
+    base name) followed by the rest of words. The script's last list counts
+    too when every successful run runs all of it (final_chain): `a && b`.
+    Anything else earns nothing."""
+    final = final_chain(text)
+    for item in unconditional_prefix(text) + ([final] if final else []):
+        for command in (command for pipeline in item.pipelines for command in pipeline):
+            if _redirects(command.words):
+                continue
+            found = command_words(command.words)
+            if found and found[0].rsplit('/', 1)[-1] == words[0] and found[1:len(words)] == list(words[1:]):
+                return True
     return False
 
 

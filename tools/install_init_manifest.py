@@ -1241,8 +1241,8 @@ def _anonymous_pulls(*groups):
     Only what the runner receives counts (#1516). Each group's YAML is
     decoded first (ci_text.decode_yaml: quotes, escapes, comments, literal
     and folded scalars), then the shell reads each value: a login is a
-    `docker login` command in command position (ci_text.runs) in a step's
-    own `run:` value, so `run: "echo # docker login"`, `run: echo "docker"
+    `docker login` command the allowlist of ci_text.runs proves every
+    successful run runs, in a step's own `run:` value, so `run: "echo # docker login"`, `run: echo "docker"
     "login"`, `name: docker login` and a `run:` key under `env:` or `with:`
     log nothing in; or a step's own `uses: docker/login-action`. A node outside the decoder's strict subset
     proves nothing, so it never silences the warning (fail closed)."""
