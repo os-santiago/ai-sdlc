@@ -405,7 +405,12 @@ CVE links are rebuilt.
    an enabled policy path may arm its finding now (`vuln_issues.may_arm`). The
    intake then runs and
    [re-plans that issue in place](../architecture/vulnerability-intake.md#issue-creation)
-   instead of skipping it.
+   instead of skipping it. When that issue also carries findings the
+   advisory does not hold (a Dependabot issue that grouped two packages), the
+   intake [splits it](../architecture/vulnerability-intake.md#issue-creation)
+   instead. The trigger applies the intake's own coverage rule
+   (`vuln_issues.replan_scope`), and its `deduplication` note names the issue
+   and says which of the two the intake may do.
 7. **Handoff.** One intake run per advisory and mapped repository. The trigger
    reads each advisory document once and hands the intake that exact snapshot,
    written to a private temporary directory (mode 0700, file 0600):
@@ -609,7 +614,14 @@ Observed on a demo install of v12.0.556:
   fingerprint. A re-plan also requires the issue to stay open,
   unarmed and authored by the intake account, unedited since the listing, and
   with a label history that only the intake account wrote and that never held
-  the trigger label. A closed issue stays closed.
+  the trigger label. A closed issue stays closed. An unarmed issue that also
+  carries findings the report does not hold (for example
+  `opentelemetry-api` and `vertx-core` from one Dependabot run, with a
+  Lightwell report that holds only `opentelemetry-api`) cannot be updated in
+  place without dropping the other finding. Under the same checks, the
+  intake splits it: it rewrites the issue without the armed finding's marker
+  (it stays unarmed and keeps `vertx-core`), then files the armed issue. Any
+  refusal is a warning in the plan and in the decision log.
 - **Lookup.** Ortelius has no query by purl or CVE. The trigger reads every
   deployed or affected release on each run, which suits demo-scale
   inventories (bounded to 500 releases). `affectedReleases` reports only each
@@ -643,7 +655,9 @@ CI job `inventory-remediation / test`
     intake
   - environment scope, unmapped and mismatched releases, remediated versions
   - de-duplication by the intake account and not by others, and a re-plan
-    run for an open unarmed issue that the policy may now arm
+    run for an open unarmed issue that the policy may now arm, or a split run
+    when that issue also carries findings the advisory does not hold, with
+    the matching `deduplication` note
   - the shipped catalog, policy and contract, through the real intake
     (offline, with recorded Quarkus and OpenTelemetry BOMs): one armed advised
     override from 1.57.0 to 1.67.0, and unarmed with the old 1.62.0 or a

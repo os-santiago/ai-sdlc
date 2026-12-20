@@ -49,7 +49,12 @@ MODULE_MARKERS = ('pom.xml', 'package.json', 'build.gradle', 'build.gradle.kts',
 
 
 class FetchError(RuntimeError):
-    """A provider read failed or exceeded a bound. Messages never carry response bodies."""
+    """A provider read failed or exceeded a bound. Messages never carry response bodies. status: the HTTP status
+    of an HTTP error answer, else None (no answer, or a failure after it)."""
+
+    def __init__(self, message='', status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class NotFound(FetchError):
@@ -185,7 +190,8 @@ class GitHub:
         except urllib.error.HTTPError as error:
             error.close()
             failure = NotFound if error.code == 404 else FetchError
-            raise failure(f'GitHub {method} {path.split("?")[0]} failed with HTTP {error.code}') from None
+            raise failure(f'GitHub {method} {path.split("?")[0]} failed with HTTP {error.code}',
+                          status=error.code) from None
         except (OSError, ValueError, http.client.HTTPException):  # IncompleteRead on a truncated response
             raise FetchError(f'GitHub {method} {path.split("?")[0]} failed') from None
         if len(raw) > max_bytes:

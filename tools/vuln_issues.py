@@ -1268,8 +1268,8 @@ def label_names(issue):
 
 def _trusted(issue, login):
     return (isinstance(issue, dict) and 'pull_request' not in issue and type(issue.get('number')) is int
-            and isinstance(issue.get('user'), dict)
-            and (issue['user'].get('login') or '').lower() == login.lower())
+            and isinstance(issue.get('user'), dict) and isinstance(issue['user'].get('login'), str)
+            and issue['user']['login'].lower() == login.lower())
 
 
 def _text(issue, key):
@@ -1285,7 +1285,8 @@ def issue_markers(issue):
 def snapshot(issue):
     """A digest of an issue's title and body as listed: an update applies only while the issue is
     still exactly this text (update), so a maintainer's edit since the listing is never overwritten."""
-    raw = json.dumps([_text(issue, 'title'), _text(issue, 'body')], ensure_ascii=False).encode('utf-8')
+    # surrogatepass: a lone surrogate (an escaped U+D800 in the JSON) still digests, to bytes no valid text has.
+    raw = json.dumps([_text(issue, 'title'), _text(issue, 'body')], ensure_ascii=False).encode('utf-8', 'surrogatepass')
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -1325,11 +1326,53 @@ def replan_candidates(existing_issues, policy):
             and all(owners.get(fp) == {issue['number']} for fp in issue_markers(issue))}
 
 
-def replannable_fingerprints(existing_issues, policy):
-    """Fingerprint -> issue number of each finding a re-plan may move from "already filed" to an
-    armed update (the remediation trigger's preflight; the intake decides)."""
-    return {fp: number for number, issue in replan_candidates(existing_issues, policy).items()
-            for fp in issue_markers(issue)}
+def replan_scope(issue, fingerprints):
+    """How a report holding fingerprints covers a re-plan candidate's markers (issues #1542, #1547), the one
+    rule shared by plan and the remediation trigger's preflight:
+    - 'replan' when the report holds every marker: the issue may be updated in place as one armed issue;
+    - 'split' when it holds only some: updating in place would drop the findings it does not hold, so only a
+      split may apply (the armed subset moves to a new issue, the rest stays on this one);
+    - None when it holds none of them."""
+    markers = issue_markers(issue)
+    held = markers & set(fingerprints)
+    if not held:
+        return None
+    return 'replan' if held == markers else 'split'
+
+
+SPLIT_TITLE = re.compile(r'(fix\(deps\): update |security: assess )([0-9]+)( )')
+
+
+def split_rendering(existing, moved, issue, by_fingerprint):
+    """The title and body of an unarmed issue once the findings moved (fingerprints) leave it for the new
+    armed issue (the planned issue), or None when its text cannot be rewritten safely.
+
+    The issue keeps findings this report does not hold, so it cannot be rendered again from findings: its
+    text is kept as filed, each moved marker line (exactly one full line each) is removed, a note naming
+    the moved packages and the new issue is put first, and a counted title (the dependency renderers'
+    "update N ..." and "assess N ...") gets the remaining count. Labels are left alone: it stays unarmed."""
+    title, body = _text(existing, 'title'), _text(existing, 'body')
+    lines = body.split('\n')
+    for fp in moved:
+        line = f'<!-- ai-sdlc-finding: {fp} -->'
+        if lines.count(line) != 1 or body.count(line) != 1:
+            return None
+        lines.remove(line)
+    remaining = len(issue_markers(existing)) - len(moved)
+    names = sorted({by_fingerprint[fp]['component'].get('name') or by_fingerprint[fp]['component'].get('path')
+                    or 'a finding' for fp in moved})
+    note = (f'> Split by the vulnerability intake: a later report arms {len(moved)} finding(s) of this issue '
+            f'({", ".join(_code(n) for n in names)}). They moved to a new armed issue, '
+            f'"{schema.clean_text(issue["title"], 90)}" (linked in a comment below). This issue keeps the '
+            f'{remaining} finding(s) whose markers remain at its end; the text below about the moved package(s) '
+            'is kept as filed and no longer applies here.')
+    rewritten = note + '\n\n' + '\n'.join(lines)
+    match = SPLIT_TITLE.match(title)
+    if match and int(match.group(2)) == remaining + len(moved):
+        title = match.group(1) + str(remaining) + match.group(3) + title[match.end():]
+    if len(rewritten) > MAX_BODY or issue_markers({'body': rewritten}) != issue_markers(existing) - set(moved):
+        return None
+    return {'title': title, 'body': rewritten}
 
 
 def may_arm(finding, policy):
@@ -1372,15 +1415,27 @@ def plan(document, existing_issues, policy, project=None, platform=None):
     - no other intake issue carries any of its markers;
     - the report holds a finding for every one of its markers;
     - the policy and the contract now arm exactly those findings as one issue.
+    Splitting (issue #1547): when the report holds only some of the issue's
+    markers and passes every other rule above, updating it in place would
+    drop the findings the report does not hold. When the findings it holds
+    plan exactly one armed issue, the plan lists a split instead: the moved
+    findings (that armed issue's), the armed issue to file for them, and the
+    issue's rewritten title and body without their markers (split_rendering).
+    split applies it under the same checks as update: it rewrites the issue
+    first, then files the armed issue. When the findings it holds plan no
+    armed issue, the issue stays filed silently, as above; any other refusal
+    is a warning.
     The update is the rendering a new armed issue gets. update applies it
     only after verifying the issue's label history and that the issue did not
     change since the listing. The updates and the new issues are then
     planned together: an update is kept only when the joint plan holds it as
     exactly one armed issue and leaves the new issues as they are, so the
     joint BOM precedence rules hold across them (fail closed, with a
-    warning). Updates count towards maxIssuesPerRun after the new issues."""
+    warning); splits join that check with the issue as rewritten. Updates
+    count towards maxIssuesPerRun after the new issues, and splits after
+    the updates."""
     result = _plan(document, existing_issues, policy, project, platform)
-    result['updates'] = []
+    result['updates'], result['splits'] = [], []
     candidates = replan_candidates(existing_issues, policy)
     if not candidates:
         return result
@@ -1389,28 +1444,58 @@ def plan(document, existing_issues, policy, project=None, platform=None):
     accepted = {}
     for number, existing in sorted(candidates.items()):
         markers = issue_markers(existing)
-        if not markers <= set(by_fingerprint):
-            continue  # a marker the report no longer holds: an update would drop that finding
-        members = [f for f in document['findings'] if f['fingerprint'] in markers]
+        scope = replan_scope(existing, by_fingerprint)
+        if scope is None:
+            continue
+        held = markers & set(by_fingerprint)
+        members = [f for f in document['findings'] if f['fingerprint'] in held]
         others = [i for i in existing_issues if not (isinstance(i, dict) and i.get('number') == number)]
-        # A first, per-issue filter: alone, the re-plan must be exactly one armed issue of its findings.
-        sub = _plan(dict(document, findings=members), others, dict(policy, maxIssuesPerRun=2), project, platform)
-        if len(sub['issues']) == 1 and sub['issues'][0]['armed'] and set(sub['issues'][0]['findings']) == markers:
-            accepted[number] = (existing, markers)
-    updates = []
+        if scope == 'replan':
+            # A first, per-issue filter: alone, the re-plan must be exactly one armed issue of its findings.
+            sub = _plan(dict(document, findings=members), others, dict(policy, maxIssuesPerRun=2), project, platform)
+            if len(sub['issues']) == 1 and sub['issues'][0]['armed'] and set(sub['issues'][0]['findings']) == markers:
+                accepted[number] = (existing, markers, None)
+            continue
+        # A split (issue #1547): the report lacks some of the issue's findings, so an update in place would
+        # drop them. Alone, the findings it holds must plan exactly one armed issue; those move to a new issue.
+        sub = _plan(dict(document, findings=members), others, unbounded, project, platform)
+        armed = [i for i in sub['issues'] if i['armed']]
+        if not armed:
+            continue  # nothing to arm: the issue stays filed, as an issue the report fully holds does
+        coverage = f'it also covers findings this report does not hold ({len(markers - held)} of {len(markers)})'
+        if len(armed) != 1 or not set(armed[0]['findings']) <= held:
+            result['warnings'].append(f'#{number}: not re-planned, {coverage}, and the findings it holds are '
+                                      'not one armed issue')
+            continue
+        moved = set(armed[0]['findings'])
+        rewritten = split_rendering(existing, moved, armed[0], by_fingerprint)
+        if rewritten is None:
+            result['warnings'].append(f'#{number}: not re-planned, {coverage}, and its text cannot be split '
+                                      '(each moved marker must be exactly one line of its body)')
+            continue
+        accepted[number] = (existing, moved, rewritten)
+    updates, splits = [], []
     if accepted:
-        # Joint check: the accepted re-plans and the new issues are planned together, so the joint
-        # precedence rules apply across them (an earlier BOM import upgraded by one issue may manage
-        # the package another issue's later BOM would fix; vuln_issues._platform_targets). Each update
-        # must be exactly one armed issue of the joint plan, and the rest of the joint plan must be the
-        # plan without re-plans; a re-plan that fails is refused (fail closed) and the check repeats.
+        # Joint check: the accepted re-plans, the splits and the new issues are planned together, so the joint
+        # precedence rules apply across them (an earlier BOM import upgraded by one issue may manage the
+        # package another issue's later BOM would fix; vuln_issues._platform_targets). The joint plan lists
+        # each re-planned issue as gone and each split issue as rewritten, exactly as the next run would see
+        # them. Each re-plan and each split must be exactly one armed issue of the joint plan, and the rest
+        # of the joint plan must be the plan without them; one that fails is refused (fail closed) and the
+        # check repeats.
         baseline = _canonical(_plan(document, existing_issues, unbounded, project, platform)['issues'])
         while accepted:
-            joint = _plan(document, [i for i in existing_issues if not (isinstance(i, dict) and i.get('number') in accepted)],
-                          unbounded, project, platform)
+            listed = []
+            for issue in existing_issues:
+                number = issue.get('number') if isinstance(issue, dict) else None
+                if number not in accepted:
+                    listed.append(issue)
+                elif accepted[number][2] is not None:
+                    listed.append(dict(issue, **accepted[number][2]))
+            joint = _plan(document, listed, unbounded, project, platform)
             matched = {}
-            for number, (_, markers) in accepted.items():
-                found = [i for i in joint['issues'] if i['armed'] and set(i['findings']) == markers]
+            for number, (_, target, _) in accepted.items():
+                found = [i for i in joint['issues'] if i['armed'] and set(i['findings']) == target]
                 if len(found) == 1:
                     matched[number] = found[0]
             failing = sorted(set(accepted) - set(matched))
@@ -1427,20 +1512,35 @@ def plan(document, existing_issues, policy, project=None, platform=None):
                                               'change the plan of the new issues')
                 accepted = {}
                 break
-            updates = [dict(matched[number], number=number, snapshot=snapshot(existing))
-                       for number, (existing, _) in sorted(accepted.items())]
+            for number, (existing, target, rewritten) in sorted(accepted.items()):
+                if rewritten is None:
+                    updates.append(dict(matched[number], number=number, snapshot=snapshot(existing)))
+                else:
+                    splits.append({'number': number, 'snapshot': snapshot(existing),
+                                   'markers': sorted(issue_markers(existing)), 'findings': sorted(target),
+                                   'title': rewritten['title'], 'body': rewritten['body'],
+                                   'issue': matched[number]})
             break
     budget = max(policy['maxIssuesPerRun'] - len(result['issues']), 0)
     result['deferred'] += [{'title': u['title'], 'findings': u['findings'], 'update': u['number']}
                            for u in updates[budget:]]
     result['updates'] = updates[:budget]
+    budget = max(budget - len(result['updates']), 0)
+    result['deferred'] += [{'title': s['issue']['title'], 'findings': s['findings'], 'split': s['number']}
+                           for s in splits[budget:]]
+    result['splits'] = splits[:budget]
     replanned = {fp: u['number'] for u in result['updates'] for fp in u['findings']}
+    split = {fp: s['number'] for s in result['splits'] for fp in s['findings']}
     ids = {f['id']: f['fingerprint'] for f in document['findings']}
     for item in result['skipped']:
         fp = ids.get(item['finding'])
         if fp in replanned:
             item['reason'] = (f'already filed as #{replanned[fp]} (open, unarmed); planned as an armed update, '
                               'applied only after its label history is verified')
+        elif fp in split:
+            item['reason'] = (f'already filed as #{split[fp]} (open, unarmed) with findings this report does not '
+                              'hold; planned as a split into a new armed issue, applied only after its label '
+                              'history is verified')
     return result
 
 
@@ -1587,15 +1687,16 @@ def label_history_refusal(events, issue, policy):
     return None
 
 
-def _update_refusal(current, item, policy, number):
-    """Why the issue as read now no longer qualifies for its planned update, or None."""
+def _update_refusal(current, item, policy, number, markers=None):
+    """Why the issue as read now no longer qualifies for its planned update (or split), or None. markers:
+    the markers the issue must still carry exactly (default: the planned findings)."""
     if isinstance(current, dict) and label_names(current) is None:
         return 'the issue labels are unreadable (an element without a non-empty string name)'
     if not (replannable(current, policy) and current.get('number') == number):
         return 'the issue is no longer open, unarmed and the intake account\'s'
     if snapshot(current) != item.get('snapshot'):
         return 'the title or body changed since the listing'
-    if issue_markers(current) != set(item['findings']):
+    if issue_markers(current) != set(item['findings'] if markers is None else markers):
         return 'its markers are not the planned findings'
     return None
 
@@ -1608,6 +1709,29 @@ def _history_refusal(client, path, current, policy):
     except (RuntimeError, OSError, ValueError) as error:  # vuln_fetch.FetchError is a RuntimeError
         return f'its label history is not readable ({error.__class__.__name__})', None
     return label_history_refusal(events, current, policy), events
+
+
+def _verified_read(client, path, item, policy, number, markers=None):
+    """The read, history and re-read sequence update and split share. Returns (reason, current): reason None
+    when the issue, as last read (current), may be written; see update for the sequence and its windows."""
+    current = client.get_json(path)
+    reason = _update_refusal(current, item, policy, number, markers)
+    if reason is None:
+        reason, _ = _history_refusal(client, path, current, policy)
+    if reason is None:
+        current = client.get_json(path)
+        reason = _update_refusal(current, item, policy, number, markers)
+        if reason is None:
+            reason, events = _history_refusal(client, path, current, policy)
+        if reason is None:
+            # The second pagination takes up to MAX_EVENT_PAGES requests: read the issue once more
+            # right before the PATCH and check it, and the history just read, against that read.
+            current = client.get_json(path)
+            reason = (_update_refusal(current, item, policy, number, markers)
+                      or label_history_refusal(events, current, policy))
+        if reason is not None:
+            reason = 'changed while its history was read: ' + reason
+    return reason, current
 
 
 def update(client, repository, issue_plan, policy):
@@ -1636,22 +1760,7 @@ def update(client, repository, issue_plan, policy):
         if type(number) is not int or number <= 0:
             raise RuntimeError('Issue update failed')
         path = f'/repos/{repository}/issues/{number}'
-        current = client.get_json(path)
-        reason = _update_refusal(current, item, policy, number)
-        if reason is None:
-            reason, _ = _history_refusal(client, path, current, policy)
-        if reason is None:
-            current = client.get_json(path)
-            reason = _update_refusal(current, item, policy, number)
-            if reason is None:
-                reason, events = _history_refusal(client, path, current, policy)
-            if reason is None:
-                # The second pagination takes up to MAX_EVENT_PAGES requests: read the issue once more
-                # right before the PATCH and check it, and the history just read, against that read.
-                current = client.get_json(path)
-                reason = _update_refusal(current, item, policy, number) or label_history_refusal(events, current, policy)
-            if reason is not None:
-                reason = 'changed while its history was read: ' + reason
+        reason, current = _verified_read(client, path, item, policy, number)
         if reason is None:
             names = label_names(current)
             if names is None:  # unreachable after the checks above; never merge an unverified list
@@ -1663,3 +1772,177 @@ def update(client, repository, issue_plan, policy):
         done.append({'number': number, 'title': item['title'], 'findings': item['findings'],
                      'updated': reason is None, 'reason': reason})
     return done
+
+
+class SplitWriteError(RuntimeError):
+    """A split stopped after a write: the message says what was patched and what the response showed instead of
+    the planned state; done lists every split of the run so far, the stopped one last (patched True)."""
+
+    def __init__(self, message, done):
+        super().__init__(message)
+        self.done = done
+
+
+def _digest(text):
+    """A short sha256 of a text for diagnostics; text that is not UTF-8 encodable (a lone surrogate) is unreadable."""
+    try:
+        return 'sha256:' + hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]
+    except UnicodeEncodeError:
+        return 'unreadable (not UTF-8 encodable)'
+
+
+def _safe_text(error, limit=200):
+    """An exception's message for a diagnostic: bounded, single-line, printable ASCII only."""
+    return ''.join(c if ' ' <= c <= '~' else ' ' for c in str(error))[:limit].strip()
+
+
+def _checked_patch(status, value, item, labels, policy, number):
+    """split_patch_mismatch, guarded: a response the check cannot even read (any exception while parsing it) is
+    a mismatch with a diagnostic, never an exception escaping before the run saves its plan."""
+    try:
+        return split_patch_mismatch(status, value, item, labels, policy, number)
+    except Exception as error:  # every failure to read the response is a mismatch, by design
+        return [f'the response could not be checked ({error.__class__.__name__})']
+
+
+def split_patch_mismatch(status, value, item, labels, policy, number):
+    """What the PATCH response of a split shows that differs from the planned issue, as short diagnostics (an
+    empty list when it matches). The response must be the issue, open, by the intake account, unarmed, with
+    exactly the labels of the last read (labels, compared strictly and as a multiset), exactly the rewritten
+    title and body, and exactly the remaining markers. Texts are compared by digest: no issue text is echoed."""
+    if status != 200:
+        return [f'status {status}, expected 200']
+    if not isinstance(value, dict) or value.get('number') != number:
+        return ['the response is not this issue']
+    found = []
+    if value.get('state') != 'open':
+        found.append(f'state {value.get("state")!r}, expected open')
+    if not _trusted(value, policy['intakeLogin']):
+        found.append('author is not the intake account')
+    names = label_names(value)
+    if names is None:
+        found.append('labels unreadable')
+    else:
+        if policy['triggerLabel'] in names:
+            found.append(f'armed: the trigger label {policy["triggerLabel"]} is present')
+        if labels is None or sorted(names) != sorted(labels):
+            found.append(f'labels {sorted(names)}, expected {sorted(labels or [])}')
+    for key in ('title', 'body'):
+        observed = value.get(key)
+        if not isinstance(observed, str):
+            found.append(f'{key} unreadable (not a string)')
+        elif observed != item[key]:
+            found.append(f'{key} {_digest(observed)}, expected the rewritten {key} {_digest(item[key])}')
+    remaining = set(item['markers']) - set(item['findings'])
+    markers = issue_markers(value)
+    if markers != remaining:
+        found.append(f'{len(markers)} finding marker(s) ({len(markers & set(item["findings"]))} of the moved ones), '
+                     f'expected the {len(remaining)} remaining')
+    return found
+
+
+def split(client, repository, issue_plan, policy):
+    """Apply the planned splits (plan splits, issue #1547). Each split first rewrites the unarmed issue
+    without the moved findings' markers, then files the armed issue for them:
+    - the issue is verified exactly as update verifies it (_verified_read: replannable, unchanged since
+      the listing, every one of its listed markers still present and no other, a trusted label history,
+      read twice, and a last issue read right before the PATCH); a refusal leaves it alone and files
+      nothing, with the reason;
+    - one PATCH sets the rewritten title and body only: the labels are left as they are, so the issue
+      stays unarmed and keeps the findings the report does not hold. Its response must show exactly that
+      issue (split_patch_mismatch: open, the intake account's, unarmed, the labels of the last read, the
+      rewritten title and body, the remaining markers); otherwise nothing is filed and SplitWriteError
+      stops the run with what was patched and what the response showed (an issue armed or edited right
+      before the PATCH, or a PATCH that did not apply, never yields a second issue for the same findings);
+    - then one POST files the armed issue (the same rendering a new issue gets), and a comment on the
+      old issue links it.
+    The order never loses a finding: the moved markers leave the old issue before the new issue exists,
+    so if the POST fails, the next run sees those findings unfiled and files them through the normal path.
+    Any failure while an item is processed (a request error, a response the checks cannot read) stops the
+    run with SplitWriteError, never another exception: its done list holds the earlier splits and the
+    stopped one (patched True once the PATCH was sent, so it may have applied), for the caller to save. Residual windows: the two of update (an edit between the last read and the PATCH; a
+    label added and removed between the last history read and the PATCH), and, between the PATCH and the
+    POST (one request), a concurrent run that lists the rewritten issue may file the same findings too,
+    as two concurrent runs already can for any new finding. A failed comment is recorded, never fatal.
+    Returns [{number, findings, split, reason, created, comment}]."""
+    done = []
+    for item in issue_plan.get('splits') or []:
+        number = item['number']
+        if type(number) is not int or number <= 0:
+            raise RuntimeError('Issue split failed')
+        path = f'/repos/{repository}/issues/{number}'
+        created, comment, stage = None, None, None
+        try:
+            reason, current = _verified_read(client, path, item, policy, number, item['markers'])
+            if reason is None:
+                stage = 'patch'
+                status, value = client.patch_json(path, {'title': item['title'], 'body': item['body']})
+                mismatch = _checked_patch(status, value, item, label_names(current), policy, number)
+                if mismatch:
+                    # The PATCH may have applied: the moved markers may be gone from the issue, or the issue may now
+                    # be armed or unchanged. Filing the armed issue then could duplicate a marker or arm twice, so
+                    # nothing is filed; the next run lists the issue as it really is and plans again (or refuses).
+                    raise SplitWriteError(
+                        f'#{number}: split stopped after the PATCH of its title and body (HTTP {status}), before the '
+                        f'armed issue was filed: the response does not show the planned issue ({"; ".join(mismatch)})',
+                        done + [{'number': number, 'findings': item['findings'], 'split': False, 'patched': True,
+                                 'reason': 'the PATCH response does not show the planned issue: ' + '; '.join(mismatch),
+                                 'created': None, 'comment': None}])
+                stage = 'post'
+                issue = item['issue']
+                try:
+                    status, value = client.post_json(f'/repos/{repository}/issues',
+                                                     {'title': issue['title'], 'body': issue['body'],
+                                                      'labels': issue['labels']})
+                except RuntimeError as error:
+                    # The GitHub client raises on an HTTP error answer and keeps its status (vuln_fetch.FetchError):
+                    # a 4xx answer is a refusal, so nothing was filed; anything else leaves the outcome unknown.
+                    if type(getattr(error, 'status', None)) is int and 400 <= error.status < 500:
+                        stage = 'refused'
+                    raise
+                if 400 <= status < 500:  # GitHub refused the request: nothing was filed
+                    stage = 'refused'
+                    raise RuntimeError(f'GitHub refused the issue creation (HTTP {status})')
+                if status != 201 or not isinstance(value, dict) or type(value.get('number')) is not int:
+                    raise RuntimeError(f'the issue creation response is not a created issue (HTTP {status})')
+                created = {'number': value['number'], 'title': issue['title'], 'findings': issue['findings']}
+                stage = None
+                try:
+                    status, _ = client.post_json(f'{path}/comments', {
+                        'body': f'The vulnerability intake split {len(item["findings"])} finding(s) of this issue into '
+                                f'#{created["number"]}, armed. The other findings stay here, unarmed.'})
+                    comment = status == 201
+                except Exception:  # the link comment is best effort: a failure is a warning
+                    comment = False
+        except SplitWriteError:
+            raise
+        except Exception as error:  # any failure stops the run with what was written, so the plan is saved
+            diagnostic = f'{error.__class__.__name__}: {_safe_text(error)}'
+            where, created = {
+                None: ('before any write, and nothing was filed', None),
+                'patch': ('at the PATCH of its title and body (it may have applied), and the armed issue was not '
+                          'filed', None),
+                'refused': ('after the PATCH of its title and body: GitHub refused the armed issue, so it was not '
+                            'filed; the next intake run files the moved findings', None),
+                # The POST was sent: GitHub may have created the issue even though no confirmed response came back.
+                'post': ('after the PATCH of its title and body: the armed issue POST was sent but its outcome is '
+                         'unknown. Check the repository for an issue carrying the moved finding markers before '
+                         'filing one by hand; the next intake run lists the intake account\'s issues by marker, so '
+                         'it skips the moved findings if that issue exists and files them if it does not',
+                         'unknown'),
+            }[stage]
+            raise SplitWriteError(
+                f'#{number}: split stopped {where} ({diagnostic})',
+                done + [{'number': number, 'findings': item['findings'], 'split': False, 'patched': stage is not None,
+                         'reason': f'split stopped {where} ({diagnostic})', 'created': created,
+                         'comment': None}]) from error
+        done.append({'number': number, 'findings': item['findings'], 'split': reason is None, 'reason': reason,
+                     'created': created, 'comment': comment})
+    return done
+
+
+def split_warnings(done):
+    """The warnings of a split run: each refusal and each failed link comment."""
+    return ([f'#{d["number"]}: not split, {d["reason"]}' for d in done if not d['split']]
+            + [f'#{d["number"]}: split into #{d["created"]["number"]}, but the comment linking it failed'
+               for d in done if d['split'] and d['comment'] is False])
