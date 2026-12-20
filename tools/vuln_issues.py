@@ -1875,7 +1875,7 @@ def split(client, repository, issue_plan, policy):
         try:
             reason, current = _verified_read(client, path, item, policy, number, item['markers'])
             if reason is None:
-                stage = 'at the PATCH of its title and body'
+                stage = 'patch'
                 status, value = client.patch_json(path, {'title': item['title'], 'body': item['body']})
                 mismatch = _checked_patch(status, value, item, label_names(current), policy, number)
                 if mismatch:
@@ -1888,8 +1888,16 @@ def split(client, repository, issue_plan, policy):
                         done + [{'number': number, 'findings': item['findings'], 'split': False, 'patched': True,
                                  'reason': 'the PATCH response does not show the planned issue: ' + '; '.join(mismatch),
                                  'created': None, 'comment': None}])
-                stage = 'after the PATCH of its title and body, while the armed issue was filed'
-                [created] = create(client, repository, {'issues': [item['issue']]})
+                stage = 'post'
+                issue = item['issue']
+                status, value = client.post_json(f'/repos/{repository}/issues',
+                                                 {'title': issue['title'], 'body': issue['body'], 'labels': issue['labels']})
+                if 400 <= status < 500:  # GitHub refused the request: nothing was filed
+                    stage = 'refused'
+                    raise RuntimeError(f'GitHub refused the issue creation (HTTP {status})')
+                if status != 201 or not isinstance(value, dict) or type(value.get('number')) is not int:
+                    raise RuntimeError(f'the issue creation response is not a created issue (HTTP {status})')
+                created = {'number': value['number'], 'title': issue['title'], 'findings': issue['findings']}
                 stage = None
                 try:
                     status, _ = client.post_json(f'{path}/comments', {
@@ -1901,12 +1909,24 @@ def split(client, repository, issue_plan, policy):
         except SplitWriteError:
             raise
         except Exception as error:  # any failure stops the run with what was written, so the plan is saved
-            where = stage or 'before any write'
             diagnostic = f'{error.__class__.__name__}: {_safe_text(error)}'
+            where, created = {
+                None: ('before any write, and nothing was filed', None),
+                'patch': ('at the PATCH of its title and body (it may have applied), and the armed issue was not '
+                          'filed', None),
+                'refused': ('after the PATCH of its title and body: GitHub refused the armed issue, so it was not '
+                            'filed; the next intake run files the moved findings', None),
+                # The POST was sent: GitHub may have created the issue even though no confirmed response came back.
+                'post': ('after the PATCH of its title and body: the armed issue POST was sent but its outcome is '
+                         'unknown. Check the repository for an issue carrying the moved finding markers before '
+                         'filing one by hand; the next intake run lists the intake account\'s issues by marker, so '
+                         'it skips the moved findings if that issue exists and files them if it does not',
+                         'unknown'),
+            }[stage]
             raise SplitWriteError(
-                f'#{number}: split stopped {where}, before the armed issue was filed ({diagnostic})',
+                f'#{number}: split stopped {where} ({diagnostic})',
                 done + [{'number': number, 'findings': item['findings'], 'split': False, 'patched': stage is not None,
-                         'reason': f'split stopped {where} ({diagnostic})', 'created': None,
+                         'reason': f'split stopped {where} ({diagnostic})', 'created': created,
                          'comment': None}]) from error
         done.append({'number': number, 'findings': item['findings'], 'split': reason is None, 'reason': reason,
                      'created': created, 'comment': comment})

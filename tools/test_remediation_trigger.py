@@ -710,10 +710,10 @@ class Deduplication(Fixture):
                       {'number': 8, 'split': False, 'reason': 'a label was changed by another account',
                        'created': None},
                       {'number': 9, 'split': False, 'patched': True, 'reason': 'the PATCH response does not show the '
-                       'planned issue', 'created': None}]}))
+                       'planned issue', 'created': 'unknown'}]}))
         summary = trigger.plan_summary(out, REPO)
         self.assertTrue(summary['error'].startswith('#9: split stopped after the PATCH'), summary['error'])
-        self.assertEqual(summary['split'][2], {'number': 9, 'split': False, 'patched': True,
+        self.assertEqual(summary['split'][2], {'number': 9, 'split': False, 'patched': True, 'created': 'unknown',
                                                'reason': 'the PATCH response does not show the planned issue',
                                                'url': f'https://github.com/{REPO}/issues/9'})
         summary['split'] = summary['split'][:2]

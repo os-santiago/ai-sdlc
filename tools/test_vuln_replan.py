@@ -478,8 +478,10 @@ class MultiGitHub:
             return 201, {'id': 1}
         if self.create_status != 201:
             return self.create_status, {'message': 'failed'}
-        self.next_number += 1
-        return 201, {'number': self.next_number - 1}
+        number, self.next_number = self.next_number, self.next_number + 1
+        self.issues[number] = {'number': number, 'state': 'open', 'user': {'login': LOGIN}, 'title': body['title'],
+                               'body': body['body'], 'labels': [{'name': n} for n in body['labels']]}
+        return 201, {'number': number}
 
 
 class Split(RecordedRepository, unittest.TestCase):
@@ -560,8 +562,16 @@ class Split(RecordedRepository, unittest.TestCase):
         self.assertEqual(both['splits'], [])
 
     def test_a_failed_create_after_the_patch_is_refiled_by_the_next_run(self):
+        for status, created, words in ((422, None, 'GitHub refused the armed issue, so it was not filed'),
+                                       (502, 'unknown', 'the armed issue POST was sent but its outcome is unknown')):
+            with self.subTest(status=status):
+                client = SplitGitHub(self.listed, self.filed, create_status=status)
+                with self.assertRaises(issues.SplitWriteError) as caught:
+                    self.apply(client)
+                self.assertIn(words, str(caught.exception))
+                self.assertEqual(caught.exception.done[-1]['created'], created)
         client = SplitGitHub(self.listed, self.filed, create_status=502)
-        with self.assertRaisesRegex(RuntimeError, 'Issue creation failed'):
+        with self.assertRaises(issues.SplitWriteError):
             self.apply(client)
         self.assertEqual([c[0] for c in client.calls][-2:], ['PATCH', 'POST'])
         old = client.current
@@ -750,8 +760,9 @@ class Split(RecordedRepository, unittest.TestCase):
         self.assertEqual([c[1] for c in client.calls if c[0] == 'POST'],
                          [f'/repos/{self.REPO}/issues', f'/repos/{self.REPO}/issues/{NUMBER}/comments'])
 
-    def trace(self, client, listed, stopped_at_patch=True):
-        """The complete expected call trace of the batch: #41 split in full, then #42 verified and patched only."""
+    def trace(self, client, listed, posted=False):
+        """The complete expected call trace of the batch: #41 split in full, then #42 verified and patched (and, with
+        posted, its armed issue POST sent), with no further write."""
         calls = []
         for number in (NUMBER, NUMBER + 1):
             path = f'/repos/{self.REPO}/issues/{number}'
@@ -759,6 +770,8 @@ class Split(RecordedRepository, unittest.TestCase):
             calls += [('GET', path), pages, ('GET', path), pages, ('GET', path), 'PATCH']
             if number == NUMBER:
                 calls += [('POST', f'/repos/{self.REPO}/issues'), ('POST', f'{path}/comments')]
+            elif posted:
+                calls += [('POST', f'/repos/{self.REPO}/issues')]
         observed = [c[0] if c[0] == 'PATCH' else (c[:2] if c[0] == 'POST' else c) for c in client.calls]
         self.assertEqual(observed, calls)
         patches = [c[1] for c in client.calls if c[0] == 'PATCH']
@@ -788,7 +801,7 @@ class Split(RecordedRepository, unittest.TestCase):
     def test_cli_last_split_patch_request_error(self):
         def fails(issue, body):
             raise RuntimeError('GitHub request failed')
-        self.assert_stopped_last(fails, 'split stopped at the PATCH of its title and body')
+        self.assert_stopped_last(fails, 'split stopped at the PATCH of its title and body (it may have applied)')
 
     def test_cli_last_split_unreadable_response_check(self):
         with mock.patch.object(issues, 'split_patch_mismatch', side_effect=[[], KeyError('state')]):
@@ -810,8 +823,55 @@ class Split(RecordedRepository, unittest.TestCase):
         self.assertIn(f'error: #{NUMBER + 1}: split stopped before any write', err)
         self.assertEqual([(d['number'], d['split'], d.get('patched', False)) for d in plan['split']],
                          [(NUMBER, True, False), (NUMBER + 1, False, False)])
-        self.assertEqual([c[0] for c in client.calls][-1:], ['GET'])
-        self.assertEqual(sum(1 for c in client.calls if c[0] in ('PATCH', 'POST')), 3)
+        first = f'/repos/{self.REPO}/issues/{NUMBER}'
+        pages = ('PAGES', f'{first}/events?per_page=100', issues.MAX_EVENT_PAGES)
+        self.assertEqual([c[:2] if c[0] in ('PATCH', 'POST') else c for c in client.calls], [
+            ('GET', first), pages, ('GET', first), pages, ('GET', first), ('PATCH', first),
+            ('POST', f'/repos/{self.REPO}/issues'), ('POST', f'{first}/comments'),
+            ('GET', f'/repos/{self.REPO}/issues/{NUMBER + 1}')])
+
+    def lost_creation(self):
+        """The batch, where the second split's armed issue is created (#78) but its response is lost."""
+        doc, listed, histories = self.batch()
+        client = MultiGitHub({i['number']: i for i in listed}, histories)
+        posts = client.post_json
+
+        def post_json(path, body):
+            status, value = posts(path, body)
+            if path.endswith('/issues') and value.get('number') == 78:
+                raise TimeoutError('the read operation timed out')
+            return status, value
+        client.post_json = post_json
+        return doc, listed, client
+
+    def test_cli_last_split_with_a_lost_creation_response(self):
+        doc, listed, client = self.lost_creation()
+        code, plan, err = self.cli(client, listed, doc)
+        self.assertEqual(code, 1, err)
+        self.assertNotIn('Traceback', err)
+        for text in (err, plan['error']):
+            self.assertIn(f'#{NUMBER + 1}: split stopped after the PATCH of its title and body: the armed issue POST '
+                          'was sent but its outcome is unknown. Check the repository for an issue carrying the moved '
+                          'finding markers before filing one by hand', text)
+            self.assertIn('TimeoutError: the read operation timed out', text)
+            self.assertNotIn('before the armed issue was filed', text)
+        self.assertEqual([(d['number'], d['split'], d.get('patched', False), d['created'] if d['created'] == 'unknown'
+                           else d['created']['number']) for d in plan['split']],
+                         [(NUMBER, True, False, 77), (NUMBER + 1, False, True, 'unknown')])
+        self.trace(client, listed, posted=True)
+
+    def test_the_next_run_finds_a_possibly_created_issue_by_its_marker(self):
+        """After a lost creation response the next run lists the intake account's issues: the issue GitHub did
+        create carries the moved markers, so nothing is filed twice; had it not been created, the findings would
+        be filed again (test_a_failed_create_after_the_patch_is_refiled_by_the_next_run)."""
+        doc, listed, client = self.lost_creation()
+        self.cli(client, listed, doc)
+        existing = list(client.issues.values())
+        self.assertEqual(sorted(client.issues), [NUMBER, NUMBER + 1, 77, 78])
+        again, _ = run(ENABLED, existing, doc=doc)
+        self.assertEqual((again['issues'], again['updates'], again['splits'], again['deferred']), ([], [], [], []))
+        self.assertEqual(sorted(s['reason'] for s in again['skipped']), ['already filed as #77 (open)',
+                                                                         'already filed as #78 (open)'])
 
     def test_cli_refuses_a_single_split_with_untrusted_history(self):
         history = self.filed + [{'event': 'unlabeled', 'actor': {'login': 'maintainer'}, 'label': {'name': 'team-payments'}},

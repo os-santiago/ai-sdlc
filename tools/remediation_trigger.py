@@ -570,6 +570,7 @@ def plan_summary(output_dir, repository):
         # Split unarmed issues (vuln_issues.split, #1547): the old issue keeps the findings the report does not
         # hold; the armed subset is filed as a new issue.
         'split': [{'number': d['number'], 'split': d.get('split') is True, **({'patched': True} if d.get('patched') is True else {}),
+                   **({'created': 'unknown'} if d.get('created') == 'unknown' else {}),
                    **({'reason': clean(d['reason'], 200)} if isinstance(d.get('reason'), str) else {}),
                    **({'created': d['created']['number'],
                        'createdUrl': f'https://github.com/{repository}/issues/{d["created"]["number"]}'}
