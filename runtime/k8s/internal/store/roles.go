@@ -229,6 +229,7 @@ func (db *DB) ProvisionRolesForVerificationRepair(ctx context.Context, passwords
 				`REVOKE ALL ON ALL TABLES IN SCHEMA ` + quotedSchema + ` FROM ` + role,
 				`REVOKE ALL ON FUNCTION public.lock_repair_parent_budget(uuid) FROM ` + role,
 				`REVOKE ALL ON FUNCTION public.intake_plan_admission_exhausted(text) FROM ` + role,
+				`REVOKE ALL ON FUNCTION public.flow_console_held_decision(text,integer) FROM ` + role,
 				`GRANT SELECT ON schema_migrations TO ` + role,
 			}
 			if component == "relay" {
