@@ -1701,11 +1701,16 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         # A trailing comment never counts in the caller's own job either.
         _, notes = self.propose(self.base(self.CI + '# docker login\n'))
         self.assertIn('build (ci.yml)', self.warning(notes))
-        # A quoted `#` is text, not a comment: the login after it counts.
+        # A quoted or escaped `#` is text, not a comment: the login after it counts.
         for line in ('      - run: echo " # authenticate"; docker login -u "$U" -p "$P"\n',
-                     "      - run: echo '#' && docker login -u \"$U\" -p \"$P\"\n"):
+                     "      - run: echo '#' && docker login -u \"$U\" -p \"$P\"\n",
+                     '      - run: echo \\ #; docker login -u "$U" -p "$P"\n'):
             _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + line)))
             self.assertFalse(self.warning(notes), line)
+        # An unescaped blank before `#` starts a comment, even after an escape.
+        line = '      - run: echo \\  # docker login\n'
+        _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + line)))
+        self.assertIn('build (ci.yml)', self.warning(notes))
 
     def test_a_check_naming_a_called_job_is_judged_on_that_job(self):
         # "<caller> / <called job>" is reported by the called job's runner
@@ -1729,6 +1734,30 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         for check in ('build / other', None):
             _, notes = self.propose(files, check=check) if check else self.propose(files)
             self.assertIn('build (ci.yml)', self.warning(notes), check)
+
+    def test_a_called_job_check_uses_real_contexts_before_id_aliases(self):
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n    name: Build / Linux\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        login = '      - uses: docker/login-action@v3\n'
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n'
+            # id "unit", reported as "Prepare": covered.
+            '  unit:\n    name: Prepare\n    runs-on: ubuntu-latest\n'
+            '    steps:\n' + login + '      - run: ./mvnw -B verify\n'
+            # Reported as "unit": not covered; the id alias must not shadow it.
+            '  tests:\n    name: unit\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: ./mvnw -B verify\n'
+            # A matrix job reports one context per combination: covered.
+            '  matrixed:\n    runs-on: ubuntu-latest\n'
+            '    strategy:\n      matrix:\n        java: [17, 21]\n'
+            '    steps:\n' + login + '      - run: ./mvnw -B verify\n')
+        # The caller's name contains the separator: its whole name is the prefix.
+        for check, warns in (('Build / Linux / unit', True), ('Build / Linux / Prepare', False),
+                             ('Build / Linux / matrixed (17)', False), ('Build / Linux / matrixed (21)', False),
+                             ('build / Prepare', False), ('Build / Linux / other', True)):
+            manifest, notes = self.propose(files, check=check)
+            self.assertEqual(manifest['merge']['required'], [{'context': check, 'appID': 15368}])
+            self.assertEqual(bool(self.warning(notes)), warns, check)
 
     def test_devservices_overrides_match_service_identities_not_counts(self):
         # A variable for an unrelated service (Redis) does not cover Kafka,

@@ -74,10 +74,22 @@ def config_writes(body):
 
 def no_retries(body, pos):
     """Whether the Acquire::Retries value at ``pos`` asks for no retries
-    (zero or negative, #1433). A value apt would not read as a number is
-    left to apt."""
+    (zero or negative, #1433). A value apt would not read as a number, or
+    one only partly visible (concatenated or formatted), is left to apt."""
     value = VALUE.match(body, pos)
     if not value:
+        return False
+    # The match must be the whole value. A digit or letter right after it
+    # is where strtol stops (`08` reads 0). An expansion or format (`0$N`,
+    # `" 0%s"`), or more text after a closing quote (`" 0"5` reaches apt as
+    # ` 05`), makes it a fragment whose full value this scan cannot know, so
+    # it is not called zero.
+    rest = body[value.end():]
+    if rest[:1] in ('%', '$', '`'):
+        return False
+    closed = rest.lstrip('"\'')
+    # A printf escape such as `\n` after the quote still ends the word.
+    if len(closed) < len(rest) and closed and not (closed[0].isspace() or closed[0] in ';&|<>)\\'):
         return False
     digits = value.group(2)
     # Octal or decimal, digits read as base 10 are zero exactly when the value is.

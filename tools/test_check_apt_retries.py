@@ -227,6 +227,22 @@ class ContainerfileRules(unittest.TestCase):
             written = "RUN printf 'Acquire::Retries \"%s\";' > /etc/apt/apt.conf.d/80retries\n" % value
             self.assertEqual(findings({'Containerfile': BASE + written + INSTALL}) == [], configured, value)
 
+    def test_a_zero_fragment_of_a_longer_value_is_not_called_zero(self):
+        # `" 0"5` reaches apt as ` 05` (five retries), and a printf format or
+        # an expansion after the zero hides the full value: neither is zero.
+        concatenated = BASE + 'RUN apt-get -o Acquire::Retries=" 0"5 install -y curl\n'
+        self.assertEqual(findings({'Containerfile': concatenated}), [])
+        formatted = ("RUN printf 'Acquire::Retries \" 0%s\";' 5 > /etc/apt/apt.conf.d/80retries\n")
+        self.assertEqual(findings({'Containerfile': BASE + formatted + INSTALL}), [])
+        expanded = BASE + 'RUN apt-get -o Acquire::Retries=0$N install -y curl\n'
+        self.assertEqual(findings({'Containerfile': expanded}), [])
+        # A whole quoted zero, with or without a printf escape after it, still is.
+        for written in ("RUN printf 'Acquire::Retries \" 0\";' > /etc/apt/apt.conf.d/80retries\n",
+                        "RUN printf 'Acquire::Retries \"0\"\\n' > /etc/apt/apt.conf.d/80retries\n"):
+            self.assertEqual(len(findings({'Containerfile': BASE + written + INSTALL})), 1, written)
+        quoted = BASE + 'RUN apt-get -o Acquire::Retries=" 0" install -y curl\n'
+        self.assertEqual(len(findings({'Containerfile': quoted})), 1)
+
     def test_a_long_blank_run_before_a_value_is_read_in_linear_time(self):
         # The whitespace around '=' and the quotes must not be split between
         # overlapping quantifiers: a printf format after many blanks failed

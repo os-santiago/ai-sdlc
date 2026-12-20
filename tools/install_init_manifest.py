@@ -548,13 +548,22 @@ def _called_pull_overrides(text):
     visibly does), and it is covered only as far as all of them are."""
     lines = text.splitlines()
     environment = _child(lines, 'env')
-    judged, by_called = [], {}
+    judged, aliases = [], []
     for job_id, block in _job_blocks(text):
         job = _job(job_id, block)
         overrides = _anonymous_pulls(block if job['uses'] else environment + block)
         tests = max((_test_score(job, ecosystem) for ecosystem in set(_BUILD_TOOLS) | set(_TEST_STEP)), default=0)
         judged.append((tests > 0, overrides))
-        for key in (job_id, job['name']):
+        aliases.append((job, overrides))
+    # The contexts a called job reports (its name or id, each matrix
+    # combination) are keyed first, so an id alias never shadows another
+    # job's real context; the ids and names come after, as fallbacks.
+    by_called = {}
+    for job, overrides in aliases:
+        for key in job['contexts']:
+            by_called.setdefault(key, overrides)
+    for job, overrides in aliases:
+        for key in (job['name'], job['id']):
             if key is not None:
                 by_called.setdefault(key, overrides)
     relevant = [o for runs_tests, o in judged if runs_tests] or [o for _, o in judged]
@@ -608,20 +617,24 @@ def _uncomment(value):
 
 def _uncomment_shell(value):
     """value without a trailing comment, stripped, where a `#` inside single
-    or double quotes is text: `echo " # note"; docker login` keeps its login.
-    One linear scan."""
-    quote, index = None, 0
+    or double quotes, or after a backslash, is text: `echo " # note"; docker
+    login` and `echo \\ #; docker login` keep their login. One linear scan."""
+    quote, index, boundary = None, 0, True
     while index < len(value):
         char = value[index]
+        if char == '\\' and quote != "'":
+            # An escaped character is text: it never quotes, closes or
+            # comments, and an escaped blank does not start a new word.
+            index, boundary = index + 2, False
+            continue
         if quote:
-            if char == '\\' and quote == '"':
-                index += 1  # an escaped character never closes the quote
-            elif char == quote:
+            if char == quote:
                 quote = None
         elif char in ('"', "'"):
             quote = char
-        elif char == '#' and (index == 0 or value[index - 1].isspace()):
+        elif char == '#' and boundary:
             return value[:index].strip()
+        boundary = quote is None and char.isspace()
         index += 1
     return value.strip()
 
@@ -1426,11 +1439,18 @@ def _check_job(jobs, check):
         # A plain context that no job reports names no reusable caller: an
         # unnamed caller's name (None) must not match it.
         return None
-    caller, called = check.split(' / ', 1)
-    job = next((j for j in jobs if j['uses'] and caller in (j['id'], j['name'])), None)
-    if job is not None and called in job.get('calledPullOverrides', {}):
-        job = dict(job, pullOverrides=job['calledPullOverrides'][called])
-    return job
+    # The caller's own context is its name (which may contain " / ")
+    # or, without one, its id: match that whole prefix first, then the id.
+    callers = [j for j in jobs if j['uses']]
+    for keys in (lambda j: [j['name'] or j['id']], lambda j: [j['id']]):
+        for job in callers:
+            for key in keys(job):
+                if check.startswith(key + ' / '):
+                    called = check[len(key) + 3:]
+                    if called in job.get('calledPullOverrides', {}):
+                        job = dict(job, pullOverrides=job['calledPullOverrides'][called])
+                    return job
+    return None
 
 
 def _anonymous_pull_note(job, containers, notes):
