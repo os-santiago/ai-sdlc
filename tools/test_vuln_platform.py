@@ -1128,6 +1128,161 @@ class ReviewThreadTests(unittest.TestCase):
         self.assertEqual(result['manifests'], {})
         self.assertTrue(any('exceeds the size bound' in w for w in result['warnings']), result['warnings'])
 
+# ------------------------------------------------------------- one open platform upgrade per manifest and BOM (#1510)
+
+
+class OpenPlatformIssueTests(unittest.TestCase):
+    """#1510 (the #1498 review thread on render_platform_upgrade): an open platform-upgrade issue
+    reserves its manifest and BOM, so a later run that finds only new findings of that BOM never
+    files a second platform-upgrade issue for it; the findings keep the per-package path."""
+
+    def first_run(self):
+        """The first intake run with the Guava finding held out; its platform issue stays open."""
+        doc = document()
+        held = by_name(doc, GUAVA)
+        first_doc = copy.deepcopy(doc)
+        first_doc['findings'] = [f for f in first_doc['findings'] if f['fingerprint'] != held['fingerprint']]
+        upgrade = platform_issues(run_plan(doc=first_doc)[0])[0]
+        return doc, held, upgrade
+
+    def second_run(self, doc, existing, **kwargs):
+        return issues.plan(doc, existing, issues.load_policy(POLICY), CONTRACT, context(doc, **kwargs))
+
+    def test_the_platform_issue_marks_its_manifest_and_bom(self):
+        upgrade = platform_issues(run_plan()[0])[0]
+        self.assertIn(f'<!-- ai-sdlc-platform: pom.xml {BOM} -->', upgrade['body'])
+        self.assertEqual(issues.PLATFORM_MARKER.findall(upgrade['body']), [('pom.xml', BOM)])
+
+    def test_an_open_issue_blocks_a_second_upgrade_for_the_same_bom(self):
+        """The acceptance: two consecutive plans, the second with a new finding, yield one open
+        platform-upgrade issue for the manifest and BOM — the one from the first run."""
+        doc, held, upgrade = self.first_run()
+        self.assertNotIn(held['fingerprint'], upgrade['findings'])
+        existing = [{'number': 7, 'state': 'open', 'user': {'login': 'intake-bot'}, 'body': upgrade['body']}]
+        second = self.second_run(doc, existing)
+        self.assertEqual(platform_issues(second), [])
+        entry = next(p for p in second['platform'] if p.get('notPlanned') == 'open-issue')
+        self.assertEqual((entry['manifest'], entry['bom'], entry['openIssue']), ('pom.xml', BOM, 7))
+        # Every finding of the blocked BOM — the new one and the never-covered one — takes the
+        # per-package path, each with the reason.
+        reason = f'{BOM} already has an open platform-upgrade issue #7'
+        blocked = {n['finding'] for n in entry['notCovered']}
+        self.assertEqual(blocked, {held['id'], by_name(doc, OTEL)['id']})
+        self.assertTrue(all(n['reason'] == reason for n in entry['notCovered']))
+        self.assertTrue(any(reason in w and 'per-package path' in w for w in second['warnings']),
+                        second['warnings'])
+        holder = [i for i in second['issues'] if held['fingerprint'] in i['findings']]
+        self.assertEqual(len(holder), 1)
+        self.assertEqual(holder[0]['kind'], 'dependency-update')
+        self.assertFalse(holder[0]['armed'])
+
+    def test_a_closed_issue_does_not_block(self):
+        """A closed platform issue reserves nothing: the new finding is covered by a new upgrade."""
+        doc, held, upgrade = self.first_run()
+        existing = [{'number': 7, 'state': 'closed', 'user': {'login': 'intake-bot'}, 'body': upgrade['body']}]
+        upgrades = platform_issues(self.second_run(doc, existing))
+        self.assertEqual(len(upgrades), 1)
+        self.assertEqual(upgrades[0]['findings'], [held['fingerprint']])
+
+    def test_the_marker_is_trusted_only_from_the_intake_account(self):
+        """A platform marker pasted by another author reserves nothing, like a finding marker."""
+        doc, held, upgrade = self.first_run()
+        forged = [{'number': 7, 'state': 'open', 'user': {'login': 'someone-else'}, 'body': upgrade['body']}]
+        upgrades = platform_issues(self.second_run(doc, forged))
+        self.assertEqual(len(upgrades), 1)
+        self.assertIn(held['fingerprint'], upgrades[0]['findings'])
+
+    def test_only_the_bom_with_the_open_issue_is_excluded(self):
+        """The reservation is per (manifest, BOM): another import of the same pom is still planned."""
+        doc = document()
+        files, manifest = with_earlier_import(recorded_files(), None)
+        repository = memory_repository(files)
+        first = run_plan(manifest=manifest, repository=repository, doc=doc)[0]
+        titles = {i['title'].split(' from ')[0] for i in platform_issues(first)}
+        a_bom = next(i for i in platform_issues(first) if i['title'].startswith('chore(deps): upgrade a-bom'))
+        vertx = by_name(doc, 'io.vertx:vertx-core')
+        self.assertEqual(a_bom['findings'], [vertx['fingerprint']])
+        self.assertEqual(titles, {'chore(deps): upgrade a-bom', 'chore(deps): upgrade quarkus-bom'})
+        # The open issue reserves org.example:a-bom in pom.xml; vertx itself is not yet filed
+        # (a new finding), so it reaches plan_platform and is blocked by the marker alone.
+        existing = [{'number': 9, 'state': 'open', 'user': {'login': 'intake-bot'},
+                     'body': '<!-- ai-sdlc-platform: pom.xml org.example:a-bom -->\n'}]
+        second = self.second_run(doc, existing, manifest=manifest, repository=repository)
+        self.assertEqual([i['title'].split(' from ')[0] for i in platform_issues(second)],
+                         ['chore(deps): upgrade quarkus-bom'])
+        entry = next(p for p in second['platform'] if p.get('openIssue') == 9)
+        self.assertEqual((entry['manifest'], entry['bom']), ('pom.xml', 'org.example:a-bom'))
+        self.assertEqual([n['finding'] for n in entry['notCovered']], [vertx['id']])
+        holder = [i for i in second['issues'] if vertx['fingerprint'] in i['findings']]
+        self.assertEqual(len(holder), 1)
+        self.assertEqual(holder[0]['kind'], 'dependency-update')
+
+    def test_the_marker_reader_accepts_only_the_exact_shape(self):
+        base = f'<!-- ai-sdlc-platform: pom.xml {BOM} -->'
+
+        def read(body, state='open'):
+            issue = {'number': 1, 'state': state, 'user': {'login': 'intake-bot'}, 'body': body}
+            return issues.existing_platform_upgrades([issue], 'intake-bot')
+        self.assertEqual(read(base), {('pom.xml', BOM): 1})
+        # Positive forms: another clean manifest, several markers in one body.
+        self.assertEqual(read(base.replace('pom.xml', 'mod/ule/pom.xml')), {('mod/ule/pom.xml', BOM): 1})
+        self.assertEqual(read(base + '\n' + base.replace('pom.xml', 'other/pom.xml')),
+                         {('pom.xml', BOM): 1, ('other/pom.xml', BOM): 1})
+        mutations = [
+            base.replace(' -->', '-->'),                      # no space before the close
+            base.replace(' -->', '  -->'),                    # two spaces before the close
+            base.replace('platform:', 'platform: '),          # an extra space after the name
+            base.replace('pom.xml', 'pom.xml '),              # two separators
+            base.replace(BOM, BOM + ' extra'),                # a third field
+            base.replace(BOM, BOM + '-->'),                   # the close inside the coordinates
+            base.replace('pom.xml', '../pom.xml'),            # not a clean path
+            base.replace('pom.xml', 'a/./pom.xml'),           # not normalized
+            base.replace('quarkus-bom', 'quarkus bom'),       # a space inside the coordinates
+            '<!-- ai-sdlc-platform pom.xml ' + BOM + ' -->',  # missing the colon
+        ]
+        for text in mutations:
+            with self.subTest(marker=text):
+                self.assertEqual(read(text), {})
+        self.assertEqual(read(base, 'closed'), {}, 'only an open issue reserves the BOM')
+
+    def test_a_manifest_the_marker_reader_rejects_never_yields_a_platform_issue(self):
+        """The #1523 audit: plan_platform must not group a manifest whose marker the reader
+        (clean_path) rejects — its open issue could never reserve the BOM, so every run would file
+        another. Such a manifest keeps the per-package path with a reason; the reader stays strict."""
+        def located(path):
+            alert_list = alerts()
+            for alert in alert_list:
+                alert['dependency']['manifest_path'] = path
+            index = fetch.build_index(REPO, SHA, {'tree': [{'type': 'blob', 'path': path}]})
+            return triage.deterministic(REPO, SHA, parsers.parse_dependabot_alerts(alert_list), index)
+
+        for path in ('apps/.git/pom.xml', 'apps/.Git/pom.xml', 'apps/.GIT/pom.xml'):
+            with self.subTest(manifest=path):
+                doc = located(path)
+                self.assertTrue(doc['findings'])
+                self.assertFalse(issues.clean_path(path))
+                held = by_name(doc, GUAVA)
+                first_doc = copy.deepcopy(doc)
+                first_doc['findings'] = [f for f in first_doc['findings'] if f['fingerprint'] != held['fingerprint']]
+                first = self.second_run(first_doc, [])
+                self.assertEqual(platform_issues(first), [])
+                entry = next(p for p in first['platform'] if p.get('manifest') == path)
+                self.assertEqual(entry['bom'], None)
+                self.assertTrue(entry['notCovered'])
+                self.assertTrue(all('not a clean repository path' in n['reason'] for n in entry['notCovered']),
+                                entry['notCovered'])
+                self.assertTrue(any(path in w and 'per-package path' in w for w in first['warnings']),
+                                first['warnings'])
+                # Pass two, with the first run's issues open: still no platform issue for the BOM.
+                existing = [{'number': n, 'state': 'open', 'user': {'login': 'intake-bot'}, 'body': i['body']}
+                            for n, i in enumerate(first['issues'], 7)]
+                self.assertEqual(platform_issues(self.second_run(doc, existing)), [])
+        # Control: the clean look-alikes still plan exactly one platform issue.
+        for path in ('apps/pom.xml', 'apps/.github-x/pom.xml', 'apps/_git/pom.xml'):
+            with self.subTest(manifest=path):
+                self.assertEqual(len(platform_issues(self.second_run(located(path), []))), 1)
+
+
 # ------------------------------------------------------------- reserved expression names (#1498 audit round 4)
 
 def renamed_property(name, project_version='3.32.1'):

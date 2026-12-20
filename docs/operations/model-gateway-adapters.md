@@ -672,12 +672,14 @@ Now the gateway keeps the upstream body within a declared bound:
 - **Upstream size refusals.** An upstream `413`, or a `400` recognizable as a
   size refusal (its first 512 bytes name a size bound, such as `too large` or
   `max_size`, or the body was over 128 KiB, which the pre-#1015 bridge kit
-  refuses with a bare `400`), is attempted once more inside the same call
-  with the body compacted to three quarters of the refused size, when at
-  least 30 s of the call's budget remain (`SIZE_RETRIES`,
+  refuses with a bare `400`), is attempted once more inside the same
+  attempt with the body compacted to three quarters of the refused size,
+  when at least 30 s of the call's budget remain (`SIZE_RETRIES`,
   `SIZE_RETRY_FRACTION`, `SIZE_RETRY_MIN_SECONDS`). A second size refusal
-  fails as `upstream-request-too-large`. It is never retried as a
-  [transient failure](#transient-upstream-failures).
+  in that attempt fails as `upstream-request-too-large`. It is never
+  retried as a [transient failure](#transient-upstream-failures); each
+  attempt has its own size retry, so a call whose transient retry runs a
+  second attempt can spend it twice.
 
 The gateway answers `upstream-request-too-large` to the broker with HTTP 413
 (`upstream request too large`). The broker counts it as the model call outcome
