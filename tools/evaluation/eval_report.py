@@ -312,7 +312,9 @@ def funnel_row(observed, verdict, battery, flow):
     other (late, cost unknown): a stopped row is always a stop, never
     undecided. Undecided rows are `incomplete` (timed out or interrupted),
     `held` (in progress, held by the intake because the repository is not
-    ready) or `in-progress`; an untriggered row has no view (None)."""
+    ready), `waitingForLane` (in progress, held by the intake for another
+    issue's lane after admission accepted it) or `in-progress`; an
+    untriggered row has no view (None)."""
     if observed == 'delivered':
         return {'state': 'delivered', 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
     view = (flow or {}).get('funnel')
@@ -323,6 +325,12 @@ def funnel_row(observed, verdict, battery, flow):
         # trial, only a hold observed in its last attempt counts (an older
         # snapshot's hold describes an earlier run).
         return {'state': 'held', 'class': funnel.REPOSITORY_NOT_READY, 'phase': funnel.EARLY, 'costMs': None, 'source': verdict}
+    if (observed == 'in-progress' and isinstance(view, dict) and view.get('waitingForLane') is True
+            and (not battery or current(flow, battery))):
+        # The intake holds the issue for another issue's lane and admission
+        # already accepted it (issue #1355): admitted, waiting for the lane.
+        # In progress, never a stop.
+        return {'state': 'waitingForLane', 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
     if observed in ('in-progress', 'incomplete'):
         return {'state': observed, 'class': None, 'phase': None, 'costMs': None, 'source': verdict}
     if observed != 'stopped':
@@ -795,7 +803,8 @@ def markdown(report):
               '%d in progress). Stops before generation: %d of %d (%s).' % (
                   f['delivered'] + f['alreadySatisfied'], f['dispatched'], share(f['rate']), share(f['decidedRate']), f['decided'],
                   f['incomplete'], f['inProgress'], f['earlyStops'], f['earlyStops'] + f['lateStops'], share(f['earlyShare']))
-              + (' Held by the intake (repository not ready, in progress): %d.' % f['held'] if f.get('held') else ''), '']
+              + (' Held by the intake (repository not ready, in progress): %d.' % f['held'] if f.get('held') else '')
+              + (' Admitted, waiting for the repository lane: %d.' % f['waitingForLane'] if f.get('waitingForLane') else ''), '']
     stopped = [s for s in f['stops'] if s['count']]
     lines += (['| Stop class | Phase | Count | Early | Late | Time cost |', '|---|---|---:|---:|---:|---:|']
               + ['| %s%s | %s | %d | %d | %d | %s |' % (s['class'], ' (resolved)' if s['resolved'] else '', s['phase'], s['count'],

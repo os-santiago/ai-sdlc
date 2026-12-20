@@ -39,6 +39,7 @@
     "stopped": 5,
     "inProgress": 1,
     "held": 0,
+    "waitingForLane": 0,
     "incomplete": 0,
     "decided": 10,
     "rate": 0.4545,

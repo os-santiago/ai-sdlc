@@ -60,18 +60,24 @@ func signedEffect(component *bootstrap.Component, config intake.Config) delivery
 		if !advanced {
 			return []byte(`{"ignored":"superseded"}`), nil
 		}
-		// Preserve older plans as evidence but never leave a superseded item
-		// eligible for later execution. Shadow has no running generated Jobs.
-		if err := store.BlockSupersededIssue(ctx, tx, snapshot.Repository, snapshot.Issue.Number); err != nil {
-			return nil, err
+		// An admission-only revision (issue #1355) was decided while the
+		// intake holds the issue for another issue's lane or for readiness:
+		// it is never dispatched and never supersedes in-flight work. The
+		// work already running keeps its lane until the gate opens — the
+		// dispatchable revision the intake then records supersedes it.
+		// Blocking the running work here would lose progress the held
+		// revision can never replace (issue #1384).
+		if !snapshot.AdmissionOnly {
+			// Preserve older plans as evidence but never leave a superseded
+			// item eligible for later execution. Shadow has no running
+			// generated Jobs.
+			if err := store.BlockSupersededIssue(ctx, tx, snapshot.Repository, snapshot.Issue.Number); err != nil {
+				return nil, err
+			}
 		}
 		if admission.Decision != "accepted" {
 			return []byte(`{"recorded":true,"planCreated":false}`), nil
 		}
-		// An admission-only revision (issue #1355) was decided while the
-		// intake holds the issue for another issue's lane or for readiness:
-		// it is never dispatched. The intake records the accepted issue
-		// again, from the current base revision, once the gate opens.
 		if snapshot.AdmissionOnly {
 			return []byte(`{"recorded":true,"planCreated":false,"waitingForLane":true}`), nil
 		}

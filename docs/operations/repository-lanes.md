@@ -80,8 +80,9 @@ stays a dispatch-time gate. Accepted issues therefore still take the lane one
 at a time, in creation order. A readiness hold records the admission-only
 revision the same way.
 
-The flow console shows a lane hold whose issue admission accepted since the
-hold began as `intake · held` with the diagnostic `admitted-waiting-for-lane`
+The flow console shows a lane hold whose held revision admission accepted
+(matched by exact revision and generation, so an acceptance of the revision
+before an edit never counts; issue #1384) as `intake · held` with the diagnostic `admitted-waiting-for-lane`
 (attribute `decision=accepted`), and the delivery funnel counts such flows in
 `waitingForLane` (in progress, never a stop).
 
