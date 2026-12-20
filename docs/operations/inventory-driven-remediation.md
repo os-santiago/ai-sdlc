@@ -237,7 +237,9 @@ exposure.
    URL, checked against the whole purl-spec grammar (type; non-empty,
    percent-encoded namespace and name segments, with a namespace for Maven;
    optional non-empty version; `key=value` qualifiers with valid, unique keys;
-   optional subpath without `.` or `..`), and when `full_purl` is null a
+   optional subpath). Namespace, name and subpath segments are checked after
+   one percent-decoding, so `%2e%2e` counts as `..`: no segment may be empty,
+   `.` or `..`, or contain `/` (`%2F`). When `full_purl` is null a
    non-null `package` must be one too, because it then stands in for
    `full_purl`, base and version;
    each synced endpoint needs an `endpoint_name` and an `environment` field.

@@ -50,6 +50,22 @@ TEXT4SHELL = {'cve_id': 'GHSA-599f-7c49-w659', 'aliases': ['CVE-2022-42889'],
               'severity_rating': 'CRITICAL'}
 
 
+# Every spelling of "." and ".." with each dot literal, %2e or %2E (3 + 9 = 12), and of an embedded "/".
+DOT_SPELLINGS = ['.', '%2e', '%2E']
+DOT_SEGMENTS = DOT_SPELLINGS + [a + b for a in DOT_SPELLINGS for b in DOT_SPELLINGS]
+SLASH_SEGMENTS = ['a%2Fb', 'a%2fb', '%2F', '%2f']
+OTEL_PURL = 'pkg:maven/io.opentelemetry/opentelemetry-api@1.62.0'
+
+
+def traversal_purls():
+    """PURLs whose subpath, namespace or name segment decodes to ".", ".." or contains "/"."""
+    out = []
+    for seg in DOT_SEGMENTS + SLASH_SEGMENTS:
+        out += [f'{OTEL_PURL}#{seg}/x', f'{OTEL_PURL}#x/{seg}', f'{OTEL_PURL}#{seg}',
+                f'pkg:maven/{seg}/opentelemetry-api@1.62.0', f'pkg:maven/io.opentelemetry/{seg}@1.62.0']
+    return out
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='trigger-test-'))
@@ -510,6 +526,26 @@ class TriggerDecisions(Fixture):
                     self.release_override(change)
                     self.assert_incomplete(mode='dry-run')
 
+    def test_encoded_dot_and_slash_segments_are_refused_through_the_cli(self):
+        """Audit probe shape (unrelated GHSA, aliases []), dry-run: every encoded spelling of a "." or ".."
+        segment, or an embedded "/", in full_purl or in the package fallback, as the only or the last
+        row, refuses the run with zero intake calls."""
+        unrelated = dict(OTEL_VULN, cve_id='GHSA-xxxx-yyyy-zzzz', aliases=[])
+        for seg in DOT_SEGMENTS + SLASH_SEGMENTS:
+            purl = f'{OTEL_PURL}#{seg}/x'
+            for field in ('full_purl', 'package'):
+                for where in ('only row', 'last row'):
+                    with self.subTest(seg=seg, field=field, where=where):
+                        self.setUp()
+                        bad = dict(unrelated, full_purl=purl) if field == 'full_purl' else \
+                            dict(unrelated, full_purl=None, package=purl)
+
+                        def change(r, bad=bad, where=where):
+                            return dict(r, vulnerabilities=[bad] if where == 'only row' else [unrelated, bad])
+                        self.release_override(change)
+                        self.assert_incomplete(mode='dry-run')
+                        self.assertEqual(self.runs, [])
+
     def test_malformed_package_purl_is_incomplete_inventory(self):
         def change(r):
             return dict(r, vulnerabilities=[dict(OTEL_VULN, cve_id='GHSA-xxxx-yyyy-zzzz', aliases=[],
@@ -782,9 +818,13 @@ class Matching(unittest.TestCase):
             'pkg:maven/g/a@1#', 'pkg:maven/g/a@1%zz', 'pkg:maven/g a/b', 'pkg:maven/a', 'maven/g/a@1',
             'pkg:maven/g/a@1?type=j ar', 'pkg:maven/g/a@1 ',
         ]
-        for purl in invalid:
+        for purl in invalid + traversal_purls():
             with self.subTest(purl=purl):
                 self.assertEqual(trigger.split_purl(purl), (None, None))
+        self.assertEqual(len(DOT_SEGMENTS), 12)
+        # Decoded exactly once: %252e is the literal text "%2e", a valid (odd) segment, not a dot.
+        self.assertEqual(trigger.split_purl(OTEL_PURL + '#%252e/x'),
+                         ('pkg:maven/io.opentelemetry/opentelemetry-api', '1.62.0'))
 
     def test_same_id_on_another_package_does_not_match(self):
         vulnerability = dict(OTEL_VULN, full_purl='pkg:maven/io.opentelemetry/opentelemetry-sdk@1.62.0')

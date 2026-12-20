@@ -259,18 +259,29 @@ def _purl_part(text):
     return decoded if decoded and not any(ord(c) < 32 for c in decoded) else None
 
 
+def _purl_segment(text):
+    """One namespace, name or subpath segment, percent-decoded exactly once, or None. The decoded value
+    is checked, not the raw spelling: a decoded ".", ".." (also spelled %2e, %2E, .%2e, ...) or an
+    embedded "/" (%2F) is refused, like an empty segment."""
+    decoded = _purl_part(text)
+    if decoded is None or decoded in ('.', '..') or '/' in decoded:
+        return None
+    return decoded
+
+
 def split_purl(value):
     """(base purl pkg:type/namespace/name, decoded version or None), or (None, None) unless the whole
     string is a valid package URL: a type, non-empty percent-encoded namespace and name segments (Maven
     needs a namespace), an optional non-empty version, key=value qualifiers with valid unique keys and
-    non-empty values, and an optional subpath without empty, "." or ".." segments."""
+    non-empty values, and an optional subpath. Namespace, name and subpath segments are validated after
+    one percent-decoding: none may be empty, ".", ".." or contain "/"."""
     if not isinstance(value, str) or len(value) > MAX_PURL or not value.startswith('pkg:'):
         return None, None
     rest = value[4:]
     rest, has_subpath, subpath = rest.partition('#')
     if has_subpath:
         segments = subpath.strip('/').split('/')
-        if not subpath.strip('/') or any(seg in ('.', '..') or _purl_part(seg) is None for seg in segments):
+        if not subpath.strip('/') or any(_purl_segment(seg) is None for seg in segments):
             return None, None
     rest, has_qualifiers, qualifiers = rest.partition('?')
     if has_qualifiers:
@@ -294,8 +305,8 @@ def split_purl(value):
     segments = path.split('/')
     if len(segments) > 8 or (kind in PURL_NAMESPACE_REQUIRED and len(segments) < 2):
         return None, None
-    decoded = [_purl_part(seg) for seg in segments]
-    if any(seg is None or '/' in seg for seg in decoded[:-1]) or decoded[-1] is None or '/' in decoded[-1]:
+    decoded = [_purl_segment(seg) for seg in segments]
+    if any(seg is None for seg in decoded):
         return None, None
     return f'pkg:{kind}/' + '/'.join(decoded), version
 
