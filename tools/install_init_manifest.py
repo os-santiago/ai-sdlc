@@ -456,7 +456,10 @@ def _workflow_jobs(root):
          'name': the job's `name:` scalar, or None,
          'pullOverrides': None when the job's image pulls are covered by a
          registry login or a *_HUB_IMAGE_NAME_PREFIX; otherwise the distinct
-         *_DEVSERVICES_IMAGE_NAME variables it defines}
+         *_DEVSERVICES_IMAGE_NAME variables it defines,
+         'calledPullOverrides': for a job calling a readable local reusable
+         workflow, each called job's own pullOverrides keyed by its id and by
+         its name (the "<caller> / <called job>" context names one); else {}}
 
     A job reports one check per matrix combination: "<name> (<values>)", or
     its name with ${{ matrix.<axis> }} replaced when the name uses them. When
@@ -508,10 +511,12 @@ def _workflow_jobs(root):
                 # `uses: ./path` is read inside the checkout; a call
                 # elsewhere cannot be read here, so the block alone decides.
                 called = _called_workflow(root, uses, called_cache, called_budget)
-                job['pullOverrides'] = (_called_pull_overrides(called) if called is not None
-                                        else _anonymous_pulls(block))
+                if called is not None:
+                    job['pullOverrides'], job['calledPullOverrides'] = _called_pull_overrides(called)
+                else:
+                    job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block), {}
             else:
-                job['pullOverrides'] = _anonymous_pulls(environment + block)
+                job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(environment + block), {}
             jobs.append(job)
     return jobs
 
@@ -535,26 +540,30 @@ def _called_workflow(root, uses, cache, budget):
 
 
 def _called_pull_overrides(text):
-    """pullOverrides (see _anonymous_pulls) of a call to the reusable
-    workflow text. Every called job runs on its own runner with the called
-    workflow's env and its own block, so each is judged separately; the jobs
-    that run tests decide (every job when none visibly does), and the call
-    is covered only as far as all of them are."""
+    """(pullOverrides (see _anonymous_pulls) of a call to the reusable
+    workflow text, each called job's own pullOverrides keyed by its id and
+    its name). Every called job runs on its own runner with the called
+    workflow's env and its own block, so each is judged separately; for the
+    call as a whole the jobs that run tests decide (every job when none
+    visibly does), and it is covered only as far as all of them are."""
     lines = text.splitlines()
     environment = _child(lines, 'env')
-    judged = []
+    judged, by_called = [], {}
     for job_id, block in _job_blocks(text):
         job = _job(job_id, block)
         overrides = _anonymous_pulls(block if job['uses'] else environment + block)
         tests = max((_test_score(job, ecosystem) for ecosystem in set(_BUILD_TOOLS) | set(_TEST_STEP)), default=0)
         judged.append((tests > 0, overrides))
+        for key in (job_id, job['name']):
+            if key is not None:
+                by_called.setdefault(key, overrides)
     relevant = [o for runs_tests, o in judged if runs_tests] or [o for _, o in judged]
     uncovered = [o for o in relevant if o is not None]
     if not relevant:
-        return set()
+        return set(), by_called
     if not uncovered:
-        return None
-    return set.intersection(*uncovered)
+        return None, by_called
+    return set.intersection(*uncovered), by_called
 
 
 def _significant(lines):
@@ -595,6 +604,26 @@ def _uncomment(value):
     a `\\s+#` substitution is quadratic on a long run of blanks."""
     match = re.search(r'(?:^|(?<=\s))#', value)
     return (value[:match.start()] if match else value).strip()
+
+
+def _uncomment_shell(value):
+    """value without a trailing comment, stripped, where a `#` inside single
+    or double quotes is text: `echo " # note"; docker login` keeps its login.
+    One linear scan."""
+    quote, index = None, 0
+    while index < len(value):
+        char = value[index]
+        if quote:
+            if char == '\\' and quote == '"':
+                index += 1  # an escaped character never closes the quote
+            elif char == quote:
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char == '#' and (index == 0 or value[index - 1].isspace()):
+            return value[:index].strip()
+        index += 1
+    return value.strip()
 
 
 def _escaped(value):
@@ -1001,8 +1030,9 @@ def _anonymous_pulls(lines):
     *_HUB_IMAGE_NAME_PREFIX covers every pull; otherwise the set of the
     distinct per-service *_DEVSERVICES_IMAGE_NAME variables they define,
     possibly empty — each one covers only its own service's pulls."""
-    # Comments name nothing the runner sees: a `# docker login` covers no pull.
-    text = '\n'.join(_uncomment(line) for line in lines)
+    # Comments name nothing the runner sees: a `# docker login` covers no
+    # pull. A quoted `#` is text, not a comment, so the rest of its line stays.
+    text = '\n'.join(_uncomment_shell(line) for line in lines)
     if _HUB_IMAGE_NAME_PREFIX.search(text) or _REGISTRY_LOGIN.search(text):
         return None
     return set(_DEVSERVICES_IMAGE_NAME.findall(text))
@@ -1383,7 +1413,9 @@ def _check_job(jobs, check):
     """The scanned job an explicit --check context names, or None: a job
     that reports exactly that context first, then a job with that id, then a
     job calling a reusable workflow whose "<caller> / <called job>" context
-    it is (the caller being the job's name, or its id)."""
+    it is (the caller being the job's name, or its id). A caller match
+    carries the named called job's own pullOverrides when that job is known:
+    only its runner reports the check."""
     exact = next((j for j in jobs if check in j['contexts']), None)
     if exact is not None:
         return exact
@@ -1394,8 +1426,11 @@ def _check_job(jobs, check):
         # A plain context that no job reports names no reusable caller: an
         # unnamed caller's name (None) must not match it.
         return None
-    caller = check.split(' / ', 1)[0]
-    return next((j for j in jobs if j['uses'] and caller in (j['id'], j['name'])), None)
+    caller, called = check.split(' / ', 1)
+    job = next((j for j in jobs if j['uses'] and caller in (j['id'], j['name'])), None)
+    if job is not None and called in job.get('calledPullOverrides', {}):
+        job = dict(job, pullOverrides=job['calledPullOverrides'][called])
+    return job
 
 
 def _anonymous_pull_note(job, containers, notes):

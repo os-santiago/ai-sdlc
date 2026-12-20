@@ -1701,6 +1701,34 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         # A trailing comment never counts in the caller's own job either.
         _, notes = self.propose(self.base(self.CI + '# docker login\n'))
         self.assertIn('build (ci.yml)', self.warning(notes))
+        # A quoted `#` is text, not a comment: the login after it counts.
+        for line in ('      - run: echo " # authenticate"; docker login -u "$U" -p "$P"\n',
+                     "      - run: echo '#' && docker login -u \"$U\" -p \"$P\"\n"):
+            _, notes = self.propose(self.base(self.CI.replace('    steps:\n', '    steps:\n' + line)))
+            self.assertFalse(self.warning(notes), line)
+
+    def test_a_check_naming_a_called_job_is_judged_on_that_job(self):
+        # "<caller> / <called job>" is reported by the called job's runner
+        # only: its own coverage decides, not the call's aggregate (#1516).
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n'
+            '  unit:\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - uses: docker/login-action@v3\n      - run: ./mvnw -B verify\n'
+            '  integration:\n    name: Integration\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: ./mvnw -B verify\n')
+        _, notes = self.propose(files, check='build / unit')
+        self.assertFalse(self.warning(notes))
+        # The called job's name names it too, and an uncovered job warns.
+        for check in ('build / integration', 'build / Integration'):
+            _, notes = self.propose(files, check=check)
+            self.assertIn('build (ci.yml)', self.warning(notes), check)
+        # An unknown called job, or the caller's placeholder context, keeps
+        # the call's aggregate: integration is uncovered, so it warns.
+        for check in ('build / other', None):
+            _, notes = self.propose(files, check=check) if check else self.propose(files)
+            self.assertIn('build (ci.yml)', self.warning(notes), check)
 
     def test_devservices_overrides_match_service_identities_not_counts(self):
         # A variable for an unrelated service (Redis) does not cover Kafka,
