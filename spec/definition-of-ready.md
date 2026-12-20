@@ -89,6 +89,13 @@ as part of the section, and the bullets under it count as criteria
 differently, and in-flight work can see a readiness change on its next
 fresh extraction.
 
+Unlike the tolerated headings, the canonical section's extent does not skip
+fenced code: inside a fence, a line that starts with `#` and a space at the
+section's level or higher (a shell comment such as `# install` under
+`## Acceptance criteria`) ends the section there, and bullet-shaped lines
+count as criteria. List every criterion before any code block in the
+section, or move the block under a later heading.
+
 R4's floor and the atomicity ceiling now have a schema home
 (`ai-sdlc.schema.json`): `triggers.min_body_length` (default 120, matching
 R4) and `triggers.acceptance_criteria.{min,max}` (`min` default 1, matching

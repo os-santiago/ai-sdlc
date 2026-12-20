@@ -239,16 +239,29 @@ func TestPublishRetriedIsBounded(t *testing.T) {
 	}
 }
 
-// A cancelled request cuts the retry's pause short: the publication is
-// retried on the agent's next request beyond the allocation instead (the
-// mailbox's own bound covers that case), or never, as before.
+// A cancelled request cuts the retry's pause short: the publication gets
+// one last immediate try, and when that fails too it is retried on the
+// agent's next request beyond the allocation instead (the mailbox's own
+// bound covers that case), or never, as before.
 func TestPublishRetriedStopsWhenTheRequestIsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	tries := 0
 	err := publishRetried(ctx, callPublishAttempts, time.Hour, func() error { tries++; return ErrInvalid })
-	if !errors.Is(err, context.Canceled) || tries != 1 {
+	if !errors.Is(err, context.Canceled) || tries != 2 {
 		t.Fatal("cancellation", tries, err)
+	}
+	// The last try that succeeds publishes the marker: no error.
+	tries = 0
+	err = publishRetried(ctx, callPublishAttempts, time.Hour, func() error {
+		tries++
+		if tries < 2 {
+			return ErrInvalid
+		}
+		return nil
+	})
+	if err != nil || tries != 2 {
+		t.Fatal("last try after cancellation", tries, err)
 	}
 }
 

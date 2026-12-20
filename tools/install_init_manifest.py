@@ -453,6 +453,7 @@ def _workflow_jobs(root):
          'matrix': 'none'|'expanded'|'unresolved', 'unresolved': None or why,
          'reusable': whether the job calls a reusable workflow,
          'uses': the reusable workflow a `uses` job calls, or None,
+         'name': the job's `name:` scalar, or None,
          'pullOverrides': None when the job's image pulls are covered by a
          registry login or a *_HUB_IMAGE_NAME_PREFIX; otherwise the distinct
          *_DEVSERVICES_IMAGE_NAME variables it defines}
@@ -969,7 +970,7 @@ def _job(job_id, block):
     return {'id': job_id, 'contexts': contexts, 'runs': runs, 'commands': commands, 'versions': versions,
             'matrix': state, 'hasMatrix': has_matrix, 'unsupported': unsupported,
             'runners': runners if state == 'expanded' else {contexts[0]: runner},
-            'unresolved': why, 'reusable': reusable, 'uses': uses}
+            'unresolved': why, 'reusable': reusable, 'uses': uses, 'name': name}
 
 
 def _visible(text):
@@ -1376,6 +1377,21 @@ def _required_checks(found, ecosystem, notes):
         notes.append('CI sets up %s %s; the proposed image provides %s. Use an image with the CI version when '
                      'they differ in a way the tests notice.' % (runtime[0], job['versions'][runtime[0]], runtime[1]))
     return job['contexts'], job
+
+
+def _check_job(jobs, check):
+    """The scanned job an explicit --check context names, or None: a job
+    that reports exactly that context first, then a job with that id, then a
+    job calling a reusable workflow whose "<caller> / <called job>" context
+    it is (the caller being the job's name, or its id)."""
+    exact = next((j for j in jobs if check in j['contexts']), None)
+    if exact is not None:
+        return exact
+    by_id = next((j for j in jobs if check == j['id']), None)
+    if by_id is not None:
+        return by_id
+    caller = check.split(' / ', 1)[0] if ' / ' in check else None
+    return next((j for j in jobs if j['uses'] and caller in (j['id'], j['name'])), None)
 
 
 def _anonymous_pull_note(job, containers, notes):
@@ -2390,8 +2406,7 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None,
         contexts = [check]
         # Attribute the job an explicit --check names so its pull overrides
         # are judged like any required check's; an unknown name cannot be.
-        job = next((j for j in found['workflowJobs']
-                    if check in j['contexts'] or check == j['id']), None)
+        job = _check_job(found['workflowJobs'], check)
         _runner_notes(found['workflowJobs'], contexts, notes)
     else:
         contexts, job = _required_checks(found, ecosystem, notes)

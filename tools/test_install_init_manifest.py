@@ -1720,6 +1720,29 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         files['.github/workflows/ci.yml'] = self.CI.replace('    steps:', env + '    steps:')
         self.assertTrue(self.warning(self.propose(files)[1]))
 
+    def test_an_explicit_check_prefers_the_exact_context_and_reaches_called_jobs(self):
+        # --check build names the job reporting "build" even when an earlier
+        # job has the id build: only the latter's prefix must not decide.
+        workflow = ('name: ci\non: [pull_request]\njobs:\n'
+                    '  build:\n    name: Prepare\n    runs-on: ubuntu-latest\n'
+                    '    steps:\n      - run: echo prepare\n'
+                    '  tests:\n    name: build\n    runs-on: ubuntu-latest\n'
+                    '    env:\n      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/\n'
+                    '    steps:\n      - run: ./mvnw -B verify\n')
+        _, notes = self.propose(self.base(workflow), check='build')
+        self.assertFalse(self.warning(notes))
+        # A reusable workflow's "<caller> / <called job>" context is the
+        # caller's: the warning the placeholder got stays with the real name.
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n  test:\n    runs-on: ubuntu-latest\n'
+            '    steps:\n      - run: ./mvnw -B verify\n')
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+        manifest, notes = self.propose(files, check='build / test')
+        self.assertEqual(manifest['merge']['required'], [{'context': 'build / test', 'appID': 15368}])
+        self.assertIn('build (ci.yml)', self.warning(notes))
+
     def test_an_override_in_another_job_does_not_silence_the_required_one(self):
         # Jobs run on separate runners: the required job's pulls stay
         # anonymous whatever another job logs into or prefixes.

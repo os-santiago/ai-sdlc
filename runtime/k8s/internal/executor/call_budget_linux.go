@@ -70,8 +70,10 @@ func PublishCallBudget(ctx context.Context, parent string, c CallBudget) error {
 // tries: a marker publication that fails transiently inside a request gets
 // a few tries there rather than only on the agent's next request, which may
 // never come. The pause ends early when ctx does — the request the retry
-// runs inside may be cancelled. The last error is returned, so a permanent
-// failure is refused after the same bound.
+// runs inside may be cancelled — and the publication then gets one last
+// immediate try instead of the remaining pauses, so a cancelled request
+// still leaves the marker when it can. The last error is returned, so a
+// permanent failure is refused after the same bound.
 func publishRetried(ctx context.Context, attempts int, pause time.Duration, publish func() error) error {
 	for n := 1; ; n++ {
 		err := publish()
@@ -82,6 +84,9 @@ func publishRetried(ctx context.Context, attempts int, pause time.Duration, publ
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if publish() == nil {
+				return nil
+			}
 			return ctx.Err()
 		case <-timer.C:
 		}

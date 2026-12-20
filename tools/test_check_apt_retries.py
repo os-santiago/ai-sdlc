@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 
@@ -225,6 +226,15 @@ class ContainerfileRules(unittest.TestCase):
             self.assertEqual(findings({'Containerfile': inline}) == [], configured, value)
             written = "RUN printf 'Acquire::Retries \"%s\";' > /etc/apt/apt.conf.d/80retries\n" % value
             self.assertEqual(findings({'Containerfile': BASE + written + INSTALL}) == [], configured, value)
+
+    def test_a_long_blank_run_before_a_value_is_read_in_linear_time(self):
+        # The whitespace around '=' and the quotes must not be split between
+        # overlapping quantifiers: a printf format after many blanks failed
+        # in seconds per thousand spaces.
+        written = "RUN printf 'Acquire::Retries" + ' ' * 1500 + "\"%s\";' 3 > /etc/apt/apt.conf.d/80retries\n"
+        started = time.monotonic()
+        findings({'Containerfile': BASE + written + INSTALL})
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_retry_delay_alone_is_not_configured(self):
         # Acquire::Retries::Delay names another option; it sets no retry count (#1433).
