@@ -4,6 +4,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/google/cel-go/common"
+	"github.com/google/cel-go/parser"
 )
 
 var pod = map[string]string{"object": "PodSpec", "oldObject": "PodSpec"}
@@ -269,5 +272,95 @@ func TestCheckSkipsLineComments(t *testing.T) {
 	// A comment hides what follows it on its line, a selector included.
 	if got := Check("object.spec.hostname == 'h' // && object.spec.schedulingGroup\n&& object.spec.hostNetwork", pod); len(got) != 0 {
 		t.Errorf("commented selector: %v", got)
+	}
+}
+
+// celParse fails the test when expression is not valid CEL, so a case
+// proves the tokenizer, not a syntax error, is what admits or refuses it.
+func celParse(t *testing.T, expression string, escapes bool) {
+	t.Helper()
+	p, err := parser.NewParser(parser.EnableOptionalSyntax(true), parser.EnableIdentEscapeSyntax(escapes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, iss := p.Parse(common.NewTextSource(expression)); len(iss.GetErrors()) != 0 {
+		t.Fatalf("%q does not parse: %s", expression, iss.ToDisplayString())
+	}
+}
+
+func checkPair(t *testing.T, refused, want, admitted string, escapes bool) {
+	t.Helper()
+	celParse(t, refused, escapes)
+	celParse(t, admitted, escapes)
+	got := Check(refused, pod)
+	if !slices.ContainsFunc(got, func(p string) bool { return strings.HasPrefix(p, want+":") }) {
+		t.Errorf("%q: want a problem for %s, got %v", refused, want, got)
+	}
+	if got := Check(admitted, pod); len(got) != 0 {
+		t.Errorf("%q: %v", admitted, got)
+	}
+}
+
+// The tokenizer hides exactly CEL.g4's WHITESPACE set (tab, space, CR, LF,
+// form feed), with or without a comment before it (#1518 audit).
+func TestCheckSkipsEveryCELWhitespace(t *testing.T) {
+	for _, ws := range []string{"\t", " ", "\r", "\n", "\f", "\r\n", " \f\t"} {
+		for _, form := range []string{
+			"has(object.spec.%s%s)",
+			"has(object.spec%s.%s)",
+			"has(object.spec.// note\n%s%s)",
+			"has(object.spec.// note\r\n%s%s)",
+		} {
+			before, after, _ := strings.Cut(form, "%s")
+			pair := func(field string) string { return before + ws + strings.Replace(after, "%s", field, 1) }
+			checkPair(t, pair("schedulingGroup"), "object.spec.schedulingGroup", pair("hostname"), false)
+		}
+	}
+}
+
+// COMMENT is '//' (~'\n')*: a lone CR does not end it, so what follows on
+// the same LF-terminated line stays hidden (#1518 audit).
+func TestCheckCommentEndsOnlyAtLineFeed(t *testing.T) {
+	checkPair(t,
+		"object.spec.hostname == 'h' // x\r\n&& has(object.spec.schedulingGroup)",
+		"object.spec.schedulingGroup",
+		"object.spec.hostname == 'h' // x\r&& has(object.spec.schedulingGroup)",
+		false)
+	checkPair(t,
+		"// a\r// b\r\nhas(object.spec.schedulingGroup)",
+		"object.spec.schedulingGroup",
+		"// a\r has(object.spec.schedulingGroup)\nhas(object.spec.hostname)",
+		false)
+}
+
+// A raw backslash right before the closing quote does not escape it in a
+// raw literal of any prefix case, so the selector after it is still read
+// (#1518 audit); dropping "br" from isStringPrefix fails these.
+func TestCheckRawLiteralEndsAtBackslashQuote(t *testing.T) {
+	for _, prefix := range []string{"br", "bR", "Br", "BR", "r", "R"} {
+		for _, q := range []string{"'", "\""} {
+			pair := func(field string) string {
+				return prefix + q + "//\\" + q + " == " + prefix + q + "x" + q + " && has(object.spec." + field + ")"
+			}
+			checkPair(t, pair("schedulingGroup"), "object.spec.schedulingGroup", pair("hostname"), false)
+		}
+	}
+}
+
+// A backtick-escaped field (ESC_IDENTIFIER) is checked by its name, and
+// "//" inside it is not a comment. Kubernetes does not enable the syntax
+// today; the floor still reads it (#1518 audit).
+func TestCheckEscapedIdentifier(t *testing.T) {
+	checkPair(t, "has(object.spec.`schedulingGroup`)", "object.spec.schedulingGroup", "has(object.spec.`hostname`)", true)
+	checkPair(t, "has(object.spec.?`schedulingGroup`)", "object.spec.schedulingGroup", "has(object.spec.?`hostname`)", true)
+	checkPair(t,
+		"object.spec.`x//y` == 1 && has(object.spec.schedulingGroup)",
+		"object.spec.x//y",
+		"object.spec.`hostname` == 'h' // `x//y`\n&& has(object.spec.hostIPC)",
+		true)
+	if got := Check("object.spec.`x//y` == 1 && has(object.spec.schedulingGroup)", pod); !slices.ContainsFunc(got, func(p string) bool {
+		return strings.HasPrefix(p, "object.spec.schedulingGroup:")
+	}) {
+		t.Errorf("selector after an escaped identifier: %v", got)
 	}
 }

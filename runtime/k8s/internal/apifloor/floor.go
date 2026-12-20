@@ -494,14 +494,23 @@ func isMacro(name string) bool {
 // tokenize splits CEL source into identifiers, literals and punctuation;
 // string literals (quoted, triple-quoted, raw, bytes) are single tokens, so
 // text inside them is never taken for a selector, and line comments (// to
-// the end of the line, outside a literal) are dropped.
+// the end of the line, outside a literal) are dropped. Whitespace and
+// comments follow CEL.g4's WHITESPACE and COMMENT rules exactly: tab,
+// space, CR, LF and form feed separate tokens, and only LF ends a comment
+// (a lone CR does not). A backtick-escaped field name (ESC_IDENTIFIER) is
+// an identifier token named by its content, so it is checked like any
+// other field even though its text may contain "//".
 func tokenize(s string) []celToken {
 	var out []celToken
 	for i := 0; i < len(s); {
 		ch := s[i]
 		switch {
-		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
+		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f':
 			i++
+		case ch == '`' && strings.IndexByte(s[i+1:], '`') >= 0:
+			end := i + 1 + strings.IndexByte(s[i+1:], '`')
+			out = append(out, celToken{'i', s[i+1 : end]})
+			i = end + 1
 		case isIdentStart(ch):
 			j := i + 1
 			for j < len(s) && (isIdentStart(s[j]) || isDigit(s[j])) {
