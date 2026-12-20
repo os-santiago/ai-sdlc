@@ -17,7 +17,8 @@ var ErrStopFeedback = errors.New("stop feedback journal denied")
 // and its criterion-conflict stop, 0079 the already-satisfied-unconfirmed
 // verification stop, 0081 the module-mismatch verification stop, and 0082
 // the already-satisfied-unconfirmed-modified verification stop of the
-// modified-files evidence). The stops are the closed set
+// modified-files evidence, and 0086 the review-changes-requested review
+// stop of a terminal request for changes). The stops are the closed set
 // internal/stopfeedback renders; the store only checks membership.
 const (
 	StopStageGeneration   = "generation"
@@ -31,7 +32,13 @@ var stopFeedbackStops = map[string]string{
 	"already-satisfied-unconfirmed-modified": StopStageVerification,
 	"module-mismatch":                        StopStageVerification,
 	ReviewCriterionConflict:                  StopStageReview,
+	ReviewChangesRequestedStop:               StopStageReview,
 }
+
+// ReviewChangesRequestedStop is the review stop of a terminal request for
+// changes (issue #1504): the review asked for changes and no review repair
+// can follow (stopFeedbackCandidateQuery).
+const ReviewChangesRequestedStop = "review-changes-requested"
 
 // StopCandidate is the terminal stop of a work item's newest attempt that
 // StopFeedbackCandidates found for one of the work item's issues. It carries
@@ -59,7 +66,7 @@ type StopCandidate struct {
 	Review               string
 	Evidence             string
 	// Review: the review run's failure reason (only ReviewCriterionConflict
-	// is a candidate).
+	// and a terminal "request-changes" are candidates).
 	ReviewReason string
 	StoppedAt    time.Time
 }
@@ -173,8 +180,12 @@ var stopFeedbackCurrent = stopFeedbackPredicate("f.repository", "f.issue_number"
 //     activity (creation or lease) is older than
 //     StopFeedbackVerificationSettle ($3); or
 //   - a review stop: the candidate's review stopped as
-//     ReviewCriterionConflict (issue #1022) with its cleanup complete, and
-//     its last activity (creation or lease) is older than
+//     ReviewCriterionConflict (issue #1022), or as a request for changes
+//     (issue #1504) that no review repair was derived from and none can be
+//     derived any more (the candidate is itself a repair child, and a work
+//     item has one repair at most, or the original attempt's request
+//     expired: Handoff records a terminal outcome then), with its cleanup
+//     complete, and its last activity (creation or lease) is older than
 //     StopFeedbackGenerationSettle ($2): no repair or later stage follows
 //     that stop;
 //
@@ -211,7 +222,11 @@ var stopFeedbackCandidateQuery = `WITH stops AS (
   'review', '', NULL, '', '', '', '', '', v.reason, GREATEST(v.created_at,v.claim_until)
  FROM review_runs v JOIN execution_requests r ON r.id=v.candidate_id JOIN work_items w ON w.uuid=r.work_item_uuid JOIN plans p ON p.id=w.plan_id
  CROSS JOIN LATERAL jsonb_array_elements_text(w.issue_numbers) i(value)
- WHERE r.repository=$1 AND p.repository=$1 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed' AND v.reason='` + ReviewCriterionConflict + `' AND v.cleanup_state='complete'
+ WHERE r.repository=$1 AND p.repository=$1 AND v.work_item_uuid=r.work_item_uuid AND v.state='failed' AND v.cleanup_state='complete'
+  AND (v.reason='` + ReviewCriterionConflict + `' OR (v.reason='request-changes'
+   AND NOT EXISTS(SELECT 1 FROM execution_repairs x WHERE x.parent_review_id=v.id)
+   AND (EXISTS(SELECT 1 FROM execution_repairs x WHERE x.child_request_id=r.id)
+    OR (SELECT o.expires_at FROM execution_requests o WHERE o.work_item_uuid=r.work_item_uuid AND o.attempt=1)<=clock_timestamp())))
   AND NOT EXISTS(SELECT 1 FROM external_repair_executions xr WHERE xr.child_request_id=r.id)
   AND GREATEST(v.created_at,v.claim_until)<=clock_timestamp()-$2::bigint*interval '1 second' AND GREATEST(v.created_at,v.claim_until)>clock_timestamp()-$4::bigint*interval '1 second'
 )

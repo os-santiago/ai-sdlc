@@ -283,7 +283,7 @@ func run(ctx context.Context, db *store.DB, policy verificationflow.PolicyLoader
 		return proof, ControllerError{Stage: stage}
 	}
 	if result.Verdict != "approve" {
-		return proof, reject(ctx, db, claim, result)
+		return proof, reject(ctx, db, claim, result, p.criteria)
 	}
 	stage = "approval-criterion-conflict"
 	if approvalConflicts(result) {
@@ -314,10 +314,11 @@ func approvalConflicts(result reviewresult.Result) bool {
 	return result.Verdict == "approve" && reviewresult.MarksCriterionConflict(result.FinalMessage)
 }
 
-// rejecter records a bound request for changes (*store.DB).
+// rejecter records a bound request for changes and its enumerated findings
+// (*store.DB).
 type rejecter interface {
-	RejectReviewWithFeedback(context.Context, store.ReviewClaim, reviewresult.Result) error
-	RejectReviewCriterionConflict(context.Context, store.ReviewClaim, reviewresult.Result) error
+	RejectReviewWithFindings(context.Context, store.ReviewClaim, reviewresult.Result, []reviewresult.Finding) error
+	RejectReviewCriterionConflictWithFindings(context.Context, store.ReviewClaim, reviewresult.Result, []reviewresult.Finding) error
 }
 
 // reject records a request for changes and returns the stop it ends the run
@@ -326,15 +327,19 @@ type rejecter interface {
 // as for any rejection, but the run stops with its own reason, which no
 // review repair reads, so the work stops without spending a repair. Any
 // other request for changes stops as request-changes and keeps the repair
-// path. A failed commit stops as rejection-commit either way.
-func reject(ctx context.Context, db rejecter, claim store.ReviewClaim, result reviewresult.Result) error {
+// path. A failed commit stops as rejection-commit either way. Both record
+// the request's enumerated findings with it (reviewresult.Findings over the
+// number of acceptance criteria the review was given, issue #1504): only closed values,
+// never the reviewer's text, which stays in the private feedback.
+func reject(ctx context.Context, db rejecter, claim store.ReviewClaim, result reviewresult.Result, criteria int) error {
+	findings := reviewresult.Findings(result, criteria)
 	if result.CriterionConflict() {
-		if db.RejectReviewCriterionConflict(ctx, claim, result) != nil {
+		if db.RejectReviewCriterionConflictWithFindings(ctx, claim, result, findings) != nil {
 			return ControllerError{Stage: "rejection-commit"}
 		}
 		return ControllerError{Stage: reviewresult.CriterionConflict}
 	}
-	if db.RejectReviewWithFeedback(ctx, claim, result) != nil {
+	if db.RejectReviewWithFindings(ctx, claim, result, findings) != nil {
 		return ControllerError{Stage: "rejection-commit"}
 	}
 	return ControllerError{Stage: "request-changes"}

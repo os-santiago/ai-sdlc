@@ -399,7 +399,7 @@ def _node_manager(root):
     return 'npm'
 
 
-def inspect_repository(root):
+def inspect_repository(root, *, require_job_syntax=False):
     """What the checkout declares, without running anything:
 
         {'ecosystems': [...in preference order...], 'modules': {ecosystem: [...]},
@@ -425,7 +425,7 @@ def inspect_repository(root):
         modules['maven'] = _maven_modules(root, files)
     if 'gradle' in found:
         modules['gradle'] = _gradle_modules(root)
-    jobs = _workflow_jobs(root)
+    jobs = _workflow_jobs(root, require_job_syntax=require_job_syntax)
     return {'ecosystems': found, 'modules': modules, 'files': len(files),
             'workflowChecks': [c for job in jobs for c in job['contexts']], 'workflowJobs': jobs,
             'compose': _compose_images(root), 'defaultBranch': _checkout_branch(root)}
@@ -444,7 +444,7 @@ def _workflow_checks(root):
     return [context for job in _workflow_jobs(root) for context in job['contexts']]
 
 
-def _workflow_jobs(root):
+def _workflow_jobs(root, *, require_job_syntax=False):
     """The GitHub Actions jobs that run on pull requests, read with an
     indentation scan (no YAML library is needed), in workflow file order:
 
@@ -493,7 +493,7 @@ def _workflow_jobs(root):
     # check (#1516).
     called_cache, called_budget = {}, [MAX_WORKFLOW_BYTES]
     for workflow in sorted(workflows)[:MAX_WORKFLOWS]:
-        text = _read(workflow)[:budget]
+        text = _read_workflow(workflow)[:budget]
         budget -= len(text)
         if budget <= 0:
             break
@@ -501,8 +501,15 @@ def _workflow_jobs(root):
         if not runs:
             # A push-only workflow never reports a check on a pull request.
             continue
+        blocks, complete = _job_blocks(text)
+        if not complete and require_job_syntax:
+            raise ValueError(
+                'Cannot determine the checks for %s: unsupported job syntax. '
+                'Run init-manifest --check <context> with the exact name shown on a pull request. '
+                'For quickstart, review the proposal and pass --project-manifest FILE.'
+                % _visible(workflow.name))
         environment = _child(text.splitlines(), 'env')
-        for job_id, block in _job_blocks(text):
+        for job_id, block in blocks:
             job = _job(job_id, block)
             job.update(workflow=workflow.name, filtered=filtered)
             uses = job['uses'] or ''
@@ -524,6 +531,14 @@ def _workflow_jobs(root):
     return jobs
 
 
+def _read_workflow(path):
+    """Bounded text of a workflow file, as _read, without one leading UTF-8
+    byte order mark: in YAML it is an encoding mark, never part of the first
+    key, so both the trigger scan and the job scan must not see it (#1483).
+    Other checkout files keep _read's text unchanged."""
+    return _read(path).removeprefix('\ufeff')
+
+
 def _called_workflow(root, uses, cache, budget):
     """The text of the local reusable workflow a job-level `uses: ./path`
     names, or None (a call outside the checkout, an unreadable file, one
@@ -540,7 +555,7 @@ def _called_workflow(root, uses, cache, budget):
             whole = os.stat(target).st_size <= MAX_READ
         except OSError:
             whole = False
-        text = _read(Path(target)) if whole and budget[0] > 0 else None
+        text = _read_workflow(Path(target)) if whole and budget[0] > 0 else None
         if text is not None:
             if len(text) > budget[0]:
                 text = None
@@ -558,11 +573,13 @@ def _called_pull_overrides(text, root, cache, budget, depth=0):
     the jobs that run tests decide (every job when none visibly does), and
     it is covered only as far as all of them are. A called job that itself
     calls a local workflow is judged inside it (up to MAX_CALL_DEPTH levels,
-    same cache and budget); one that cannot be read stays uncovered."""
+    same cache and budget); one that cannot be read stays uncovered, and so
+    does a call whose job section the scan cannot read completely."""
     lines = text.splitlines()
     environment = _child(lines, 'env')
     judged, aliases = [], []
-    for job_id, block in _job_blocks(text):
+    blocks, complete = _job_blocks(text)
+    for job_id, block in blocks:
         job = _job(job_id, block)
         tests = max((_test_score(job, ecosystem) for ecosystem in set(_BUILD_TOOLS) | set(_TEST_STEP)), default=0)
         nested = (_called_workflow(root, job['uses'], cache, budget)
@@ -591,7 +608,9 @@ def _called_pull_overrides(text, root, cache, budget, depth=0):
     if not relevant:
         return set(), by_called, runs_tests
     if not uncovered:
-        return None, by_called, runs_tests
+        # A job the scan could not read (#1483) may pull anonymously: an
+        # incomplete scan never proves the call covered.
+        return (None if complete else set()), by_called, runs_tests
     return set.intersection(*uncovered), by_called, runs_tests
 
 
@@ -605,27 +624,106 @@ def _significant(lines):
             yield len(line) - len(line.lstrip(' ')), line
 
 
+# One-line implicit mapping keys as YAML reads them: plain, 'single' or
+# "double" quoted, with optional blanks before the colon (#1483).
+_PLAIN_KEY = re.compile(r'''([^\s'"#?&!*{}\[\],|>%@`-][^\s:#]*(?:[ \t]+[^\s:#]+)*)[ \t]*:(?:[ \t]+(.*)|$)''')
+_SINGLE_KEY = re.compile(r"""'((?:[^']|'')*)'[ \t]*:(?:[ \t]+(.*)|$)""")
+_DOUBLE_KEY = re.compile(r'''"((?:[^"\\]|\\.)*)"[ \t]*:(?:[ \t]+(.*)|$)''')
+_DOUBLE_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f',
+                   'r': '\r', 'e': '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', 'N': '\x85',
+                   '_': '\xa0', 'L': ' ', 'P': ' '}
+_DOUBLE_ESCAPE = re.compile(r'\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)')
+
+
+def _mapping_key(line):
+    """(key, value text) of a one-line `key: value` entry, the key decoded as
+    YAML would (quotes and escapes), or None for any other syntax."""
+    match = _PLAIN_KEY.fullmatch(line)
+    if match:
+        return match[1], match[2] or ''
+    match = _SINGLE_KEY.fullmatch(line)
+    if match:
+        return match[1].replace("''", "'"), match[2] or ''
+    match = _DOUBLE_KEY.fullmatch(line)
+    if not match:
+        return None
+    escape = match[1]
+    if any(len(code) > 1 and not 0 <= int(code[1:], 16) <= 0x10FFFF or len(code) == 1 and code not in _DOUBLE_ESCAPES
+           for code in _DOUBLE_ESCAPE.findall(escape)):
+        return None
+    key = _DOUBLE_ESCAPE.sub(lambda m: chr(int(m[1][1:], 16)) if len(m[1]) > 1 else _DOUBLE_ESCAPES[m[1]], escape)
+    return key, match[2] or ''
+
+
 def _job_blocks(text):
-    """(job id, lines of its body) of each job under the top-level jobs key."""
-    blocks, in_jobs, job_indent, current = [], False, None, None
+    """(job blocks, complete): the (job id, body lines) of each job this scan
+    reads, and whether it read every job. A top-level line or job entry it
+    cannot read as a plain mapping key may hide or rename jobs: that job, or
+    the rest of the jobs section, is skipped and the scan is incomplete, so a
+    caller that must choose a check refuses the workflow instead of choosing
+    from a partial list (#1483)."""
+    blocks = []
+    complete = True
+    in_jobs = seen_jobs = False
+    job_indent = current = None
+
+    def close():
+        # A job id with no block body is not a job this scan can read.
+        nonlocal complete, current
+        if current == []:
+            blocks.pop()
+            complete = False
+        current = None
+
     for indent, line in _significant(text.splitlines()):
         if indent == 0:
-            in_jobs = line.rstrip() == 'jobs:'
-            job_indent = current = None
+            close()
+            if in_jobs and job_indent is None:
+                complete = False  # an empty jobs section
+            in_jobs, job_indent = False, None
+            entry = None if line[0].isspace() else _mapping_key(line)
+            if entry is None:
+                # A document marker, or a flow scalar or collection running on
+                # from the previous key, defines no key; anything else could.
+                if line[0].isspace() or not (re.fullmatch(r'(---|\.\.\.)([ \t]+#.*)?', line)
+                                             or ':' not in line and line[0] not in '?&!'):
+                    complete = False
+            elif entry[0] == 'jobs':
+                if seen_jobs or entry[1] and not entry[1].startswith('#'):
+                    # A repeated jobs key replaces the jobs read so far.
+                    complete = False
+                    blocks.clear()
+                else:
+                    in_jobs = True
+                seen_jobs = True
             continue
         if not in_jobs:
             continue
         if job_indent is None:
             job_indent = indent
-        if indent == job_indent:
-            match = re.fullmatch(r'\s*([A-Za-z0-9_-]+):\s*', line)
-            current = None
-            if match:
-                current = []
-                blocks.append((match.group(1), current))
-        elif indent > job_indent and current is not None:
+        if indent < job_indent:
+            close()
+            complete = in_jobs = False
+        elif indent == job_indent:
+            close()
+            entry = _mapping_key(line[indent:])
+            if (entry is None or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', entry[0])
+                    or entry[1] and not entry[1].startswith('#') or entry[0] in (job for job, _ in blocks)):
+                complete = False
+                continue
+            current = []
+            blocks.append((entry[0], current))
+        elif current is not None:
+            # The first child must start a block mapping, even after comments.
+            if not current and _mapping_key(line[indent:]) is None:
+                blocks.pop()
+                complete, current = False, None
+                continue
             current.append(line)
-    return blocks
+    close()
+    if in_jobs and job_indent is None:
+        complete = False
+    return blocks, complete
 
 
 def _uncomment(value):
@@ -760,6 +858,8 @@ def _flow_has_matrix(value):
         elif depth == 1 and key is not None:
             if char == '?' and not key.strip():
                 return None  # an explicit key indicator
+            if char in '&*!' and not key.strip():
+                return None  # a node property can decorate or rename the key
             key += char
         i += 1
     return False if depth == 0 else None
@@ -934,6 +1034,10 @@ def _unsupported_check_syntax(block):
                 continue
             if re.match(r'\s*\?(?:\s|$)', line):
                 return 'an explicit mapping key in the job or strategy'
+            if line.lstrip().startswith(('&', '*', '!')):
+                # A node property on any key at this level can rename or
+                # decorate name, strategy or matrix; never guess past it.
+                return 'a YAML anchor, alias or tag on a job or strategy key'
             raw, colon, value = line.lstrip().partition(':')
             key = raw.rstrip()
             if len(key) >= 2 and key[0] in ('"', "'") and key[-1] == key[0]:
@@ -946,11 +1050,26 @@ def _unsupported_check_syntax(block):
                 continue
             if raw != key:
                 return 'a quoted or spaced %s key' % key
+            if value.lstrip().startswith(('&', '*', '!')):
+                return 'a YAML anchor, alias or tag on the %s key' % key
             if key == 'name':
                 # Job blocks already omit blank lines and comments.
                 following = lines[index + 1] if index + 1 < len(lines) else ''
                 if value.lstrip().startswith(('>', '|')) or len(following) - len(following.lstrip(' ')) > level:
                     return 'a multiline job name (plain or block scalar)'
+    # Matrix values are expanded into contexts: node properties there change
+    # the resolved values, so refuse them at any depth.
+    for line in _child(_child(block, 'strategy'), 'matrix'):
+        body = line.strip()
+        while body.startswith('- '):
+            body = body[2:].lstrip()
+        # Only a real mapping entry (`key: value`, colon followed by a space
+        # or the end) has a value to check; `a:!b` or a quoted item is one
+        # scalar whose text may legitimately contain these characters.
+        entry = re.match(r'''([^'"\s][^:]*?):(?:\s+(.*)|$)''', body)
+        for token in (body, entry and entry[2] or ''):
+            if token.lstrip().startswith(('&', '*', '!')):
+                return 'a YAML anchor, alias or tag in the matrix'
     return None
 
 
@@ -2470,7 +2589,7 @@ def propose_manifest(repository, root, ecosystem=None, modules=None, check=None,
     if not project_install.REPOSITORY.fullmatch(repository) or repository in project_install.REFERENCES:
         raise ValueError('A project manifest needs OWNER/REPO that is not a built-in reference')
     root = Path(root).resolve()
-    found = inspect_repository(root)
+    found = inspect_repository(root, require_job_syntax=require_choice and not check)
     notes = []
     containers = []
     if ecosystem is None:

@@ -1736,6 +1736,18 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
             '  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./mvnw -B verify\n')
         self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
 
+    def test_an_unreadable_called_job_keeps_the_call_uncovered(self):
+        # A called job written as a flow mapping is skipped by the scan
+        # (#1483): the readable job's login cannot prove the call covered.
+        files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
+                          '    uses: ./.github/workflows/reusable.yml\n')
+        files['.github/workflows/reusable.yml'] = (
+            'name: reusable\non: [workflow_call]\njobs:\n'
+            '  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker/login-action@v3\n'
+            '      - run: ./mvnw -B verify\n'
+            '  integration: {runs-on: ubuntu-latest, steps: [{run: ./mvnw -B verify}]}\n')
+        self.assertIn('build (ci.yml)', self.warning(self.propose(files)[1]))
+
     def test_a_nested_local_call_is_judged_inside_its_workflow(self):
         files = self.base('name: ci\non: [pull_request]\njobs:\n  build:\n'
                           '    uses: ./.github/workflows/outer.yml\n')
@@ -2086,6 +2098,11 @@ class OutputTests(unittest.TestCase):
         matrix = job.get('strategy', {}).get('matrix', {'version': ['alpha', 'beta']})
         axis, values = next(iter(matrix.items()))
         header = f'on: [pull_request]\njobs:\n  {key}:\n    runs-on: ubuntu-latest\n    '
+        yield header.replace(f'{key}:', f'{key}: # job') + 'name: Unit', None
+        for fields in ('name: Unit', 'name: Unit, strategy: {matrix: {v: [17, 21]}}'):
+            for prefix in (f'{key}: ', f'{key}:\n    ', f'"{key}" : ', f"'{key}': # job\n    # comment\n\n      "):
+                yield (f'on: [pull_request]\njobs:\n  {prefix}'
+                       '{runs-on: ubuntu-latest, ' + fields + '}'), 'unsupported job syntax'
         for width in (2, 4):
             pad = ' ' * width
             child = '\n    ' + pad
@@ -2112,6 +2129,28 @@ class OutputTests(unittest.TestCase):
         yield header + '? "name"\n    : Unit', 'explicit mapping key'
         yield header + 'name: Unit\n    strategy:\n      ? "matrix"\n      : {v: [17, 21]}', 'explicit mapping key'
         yield header + f'name: {name}\n    strategy: {{fail-fast: false}}', None
+        # Anchors are defined above `on:` so PyYAML can resolve the aliases.
+        anchors = 'name: &label Unit\nenv: {V: &versions [17, 21], F: &first 17}\n'
+        for value in ('*label', '&mine Unit', '!!str Unit'):
+            yield anchors + header + f'name: {value}\n    steps: [{{run: echo ok}}]', 'anchor, alias or tag'
+        yield (anchors + header + 'name: Unit\n    strategy:\n      matrix:\n        v: *versions',
+               'anchor, alias or tag')
+        yield (anchors + header + 'name: Unit\n    strategy:\n      matrix:\n        v:\n          - *first',
+               'anchor, alias or tag')
+        yield header + "name: '*label'\n    steps: [{run: echo ok}]", None
+        yield header + '&field name: Unit\n    steps: [{run: echo ok}]', 'anchor, alias or tag'
+        for key in ('&m matrix', '!!str matrix'):
+            yield (header + 'name: Unit\n    strategy: {' + key + ': {v: [17, 21]}}\n    steps: [{run: echo ok}]',
+                   'strategy written on one line')
+        yield header + 'runs-on: ubuntu-latest\n    &k name: Unit\n    steps: [{run: echo ok}]', 'anchor, alias or tag'
+        for item in ('a:!b', 'a:*b', 'a:&b', 'a:b'):
+            for quoted in (item, "'%s'" % item, '"%s"' % item):
+                yield header + 'name: Unit\n    strategy:\n      matrix:\n        v:\n          - ' + quoted, None
+        yield header + '!!str name: Unit\n    steps: [{run: echo ok}]', 'anchor, alias or tag'
+        yield (header + 'name: Unit\n    &s strategy:\n      matrix:\n        v: [17, 21]',
+               'anchor, alias or tag')
+        yield (header + 'name: Unit\n    strategy:\n      &m matrix:\n        v: [17, 21]',
+               'anchor, alias or tag')
         yield header + f'name: {name}\n      Tests', 'multiline'
 
     @unittest.skipUnless(yaml, 'PyYAML needed for the differential oracle')
@@ -2122,11 +2161,181 @@ class OutputTests(unittest.TestCase):
                     self.check_workflow(fixture, workflow, reason)
 
     def check_workflow(self, fixture, workflow, reason):
-        import install_quickstart as quickstart
         [(key, job)] = yaml.safe_load(workflow)['jobs'].items()
         name = job['name']
         matrix = job.get('strategy', {}).get('matrix')
         expected = [f'{name} ({v})' for v in next(iter(matrix.values()))] if matrix else [name]
+        if reason and reason != 'unsupported job syntax':
+            reason = f'for {key} .*{reason}'
+        self.check_writers(fixture, workflow, reason, expected)
+
+    def test_unsupported_job_syntax_stops_all_writers(self):
+        flow = '{name: Unit, runs-on: ubuntu-latest}'
+        valid = 'test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./...'
+        for job in (r'"b\u0075ild": ' + flow, r'"b\u0075ild":' + '\n    ' + flow,
+                    'build: &ci ' + flow, 'build: !!map ' + flow, '? build\n  : ' + flow,
+                    'build: *x', 'build:\n    &ci ' + flow,
+                    'build:', 'build: false', 'build:\n    - name: Unit', '1build:\n    name: Unit'):
+            for body in (job, valid + '\n  ' + job):
+                workflow = 'on: [pull_request]\nx: &x ' + flow + '\njobs:\n  ' + body
+                with self.subTest(body=body):
+                    self.check_writers(next(iter(FIXTURES)), workflow, 'unsupported job syntax')
+        self.check_writers(next(iter(FIXTURES)), 'on: [pull_request]\njobs: {build: ' + flow + '}',
+                           'unsupported job syntax')
+
+    def test_equivalent_jobs_keys_stop_all_writers(self):
+        # #1483: a quoted or escaped parent key is still the jobs mapping.
+        flow = ' {name: Unit, runs-on: ubuntu-latest, steps: [{run: echo ok}]}'
+        for parent in ('"jobs"', "'jobs'", r'"j\u006fbs"', r'"j\x6fbs"', '"jobs" ', '&j jobs', '!!str jobs',
+                       '? jobs\n'):
+            workflow = f'on: [pull_request]\n{parent}:\n  build:{flow}\n'
+            with self.subTest(parent=parent):
+                self.check_writers(next(iter(FIXTURES)), workflow, 'unsupported job syntax')
+
+    def test_block_job_spellings_are_scanned(self):
+        # #1483: valid block-style job IDs, quoted or spaced, keep working.
+        body = '\n    name: Unit\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n'
+        for parent in ('jobs', 'jobs ', '"jobs"', "'jobs'", r'"j\u006fbs"'):
+            for job in ('build', 'build ', 'build\t', '"build"', "'build'", r'"b\u0075ild"', '"build" '):
+                workflow = f'on: [pull_request]\n{parent}:\n  {job}:{body}'
+                with self.subTest(parent=parent, job=job):
+                    self.check_writers(next(iter(FIXTURES)), workflow, None, ['Unit'])
+
+    @unittest.skipUnless(yaml, 'PyYAML needed for the differential oracle')
+    def test_job_scan_matches_yaml_or_refuses(self):
+        # Every job PyYAML sees is either scanned or the workflow is refused
+        # (fail closed); valid block-style jobs are never refused.
+        on = 'on: [pull_request]\n'
+        parents = ('jobs', 'jobs ', 'jobs\t', '"jobs"', "'jobs'", r'"j\u006fbs"', r'"j\x6fbs"', "'jo''bs'",
+                   '"jobs" ', '&j jobs', '!!str jobs', '? jobs\n')
+        ids = ('build', 'build ', 'build\t', '"build"', "'build'", r'"b\u0075ild"', "'build' ", '&b build',
+               '!!str build', '"bu ild"')
+        fields = 'name: Unit, runs-on: ubuntu-latest, steps: [{run: echo ok}]'
+        bodies = {'block': '\n    name: Unit\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok',
+                  'flow': ' {' + fields + '}', 'flow-spaced': '   { ' + fields + ' }',
+                  'flow-next-line': '\n    {' + fields + '}', 'flow-multiline': ' {name: Unit,\n    runs-on: x}',
+                  'flow-anchor': ' &a {' + fields + '}', 'flow-tag': ' !!map {' + fields + '}'}
+        leaders = ('', 'test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./...\n  ')
+        def plain(parent, job_id, style):
+            return style == 'block' and parent[0] not in '&!?' and job_id[0] not in '&!' and job_id != '"bu ild"'
+
+        # The document prefix and the key order vary too (#1483): a BOM,
+        # markers, comments or blank lines, and jobs before or after on.
+        layouts = [(prefix, jobs_first) for prefix in ('', '\ufeff', '---\n', '# c\n\n', '\n\n', '\ufeff---\n# c\n')
+                   for jobs_first in (False, True)]
+        cases = []
+        for prefix, jobs_first in layouts:
+            full = (prefix, jobs_first) == ('', False)
+            for parent in parents:
+                for job_id in ids if full else ('build', 'build ', "'build'", r'"b\u0075ild"', '&b build'):
+                    for style, body in bodies.items():
+                        for leader in leaders if full else ('',):
+                            jobs = f'{parent}:\n  {leader}{job_id}:{body}\n'
+                            cases.append((prefix + (jobs + on if jobs_first else on + jobs),
+                                          plain(parent, job_id, style)))
+        block = 'build:' + bodies['block'] + '\n'
+        cases += [('---\n' + on + 'jobs:\n  ' + block + '...\n', True),
+                  ('"on": [pull_request]\njobs: # all\n  ' + block, True),
+                  ('on: [push,\n  pull_request]\njobs:\n  ' + block, True),
+                  (on + 'jobs:\n  ' + leaders[1] + 'test:\n    runs-on: x\n  ' + block, False),
+                  (on + 'jobs:\n  ' + leaders[1][:-2] + 'jobs:\n  ' + block, False),
+                  (on + '--- \njobs:\n  ' + block, False),
+                  (on + '? jobs\n: {build: {name: Unit}}\n', False)]
+        stats = {'scanned': 0, 'refused': 0, 'invalid': 0, 'no jobs': 0}
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize({'pyproject.toml': '[project]\n', '.github/workflows/test.yml': ''},
+                               Path(directory, 'repo'))
+            workflow_file = root / '.github' / 'workflows' / 'test.yml'
+            for workflow, must_scan in cases:
+                try:
+                    document = yaml.safe_load(workflow)
+                except yaml.YAMLError:
+                    stats['invalid'] += 1
+                    continue
+                expected = sorted(document.get('jobs') or ())
+                stats['no jobs'] += not expected
+                workflow_file.write_text(workflow, encoding='utf-8')
+                with self.subTest(workflow=workflow):
+                    # Trigger detection first, apart from job discovery.
+                    events = document.get(True, document.get('on'))
+                    self.assertEqual(init._pull_request_trigger(init._read_workflow(workflow_file))[0],
+                                     'pull_request' in events)
+                    lenient = sorted(job['id'] for job in init._workflow_jobs(root))
+                    # Without a choice to make, the jobs read stay usable.
+                    self.assertLessEqual(set(lenient), set(expected))
+                    try:
+                        scanned = init._workflow_jobs(root, require_job_syntax=True)
+                    except ValueError as error:
+                        self.assertIn('unsupported job syntax', str(error))
+                        self.assertFalse(must_scan, 'a valid block-style workflow was refused')
+                        stats['refused'] += 1
+                        continue
+                    stats['scanned'] += 1
+                    self.assertEqual(sorted(job['id'] for job in scanned), expected)
+                    for job in scanned:
+                        self.assertEqual(job['contexts'], ['test' if job['id'] == 'test' else 'Unit'])
+        self.assertGreater(stats['scanned'], 100)
+        self.assertGreater(stats['refused'], 100)
+
+    def test_bom_before_a_leading_jobs_key(self):
+        # #1483: a UTF-8 BOM is not part of the first key, so jobs written
+        # first is still the jobs mapping, in every spelling.
+        flow = ' {name: Unit, runs-on: ubuntu-latest, steps: [{run: echo ok}]}'
+        block = '\n    name: Unit\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok'
+        for parent in ('jobs', "'jobs'", '"jobs"', r'"j\u006fbs"'):
+            for body, reason, expected in ((flow, 'unsupported job syntax', None), (block, None, ['Unit'])):
+                workflow = f'\ufeff{parent}:\n  build:{body}\non: [pull_request]\n'
+                with self.subTest(parent=parent, body=body):
+                    self.check_writers(next(iter(FIXTURES)), workflow, reason, expected)
+
+    def test_bom_is_dropped_only_from_workflows(self):
+        # #1483: only the workflow reader drops a leading BOM. Other checkout
+        # files keep the text they had, so a BOM before the first property
+        # still hides it and project inference stays as on main.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            resources = root / 'src' / 'main' / 'resources'
+            resources.mkdir(parents=True)
+            properties = resources / 'application.properties'
+            url = 'spring.datasource.url=jdbc:postgresql://localhost/app\n'
+            properties.write_text('\ufeff' + url, encoding='utf-8')
+            self.assertEqual(init._read(properties), '\ufeff' + url)
+            self.assertIsNone(init._datasource(root, 'spring-boot org.postgresql'))
+            # Without the BOM the same property is read, as on main.
+            properties.write_text(url, encoding='utf-8')
+            self.assertEqual(init._datasource(root, 'spring-boot org.postgresql'), ('jdbc', 'app', 'spring'))
+            # Exactly one leading BOM is dropped from a workflow.
+            workflow = root / 'ci.yml'
+            workflow.write_text('\ufeff\ufeffon: [pull_request]\n', encoding='utf-8')
+            self.assertEqual(init._read_workflow(workflow), '\ufeffon: [pull_request]\n')
+
+    def test_explicit_check_keeps_the_readable_jobs(self):
+        # Only a writer that must choose refuses; with --check the block job
+        # still gives its runner evidence (no false parity warning).
+        workflow = ('on: [pull_request]\njobs:\n  unit:\n    name: Unit\n    runs-on: ubuntu-latest\n'
+                    '    steps:\n      - run: go test ./...\n  lint: {name: Lint, runs-on: ubuntu-latest}\n')
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize({'go.mod': 'module example.com/service\n', '.github/workflows/test.yml': workflow},
+                               Path(directory, 'repo'))
+            [job] = init._workflow_jobs(root)
+            self.assertEqual((job['id'], job['runners']), ('unit', {'Unit': 'ubuntu-latest'}))
+            with self.assertRaisesRegex(ValueError, 'unsupported job syntax'):
+                init._workflow_jobs(root, require_job_syntax=True)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                init.init_manifest('example/service', output=Path(directory, 'out.json'), path=root, check='Unit')
+            self.assertNotIn('parity', stderr.getvalue())
+
+    def test_explicit_check_bypasses_unsupported_job_syntax(self):
+        workflow = 'on: [pull_request]\njobs: {build: {name: Unit}}'
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize({'pyproject.toml': '[project]\n', '.github/workflows/test.yml': workflow},
+                               Path(directory, 'repo'))
+            result = init.init_manifest('example/service', output=Path(directory, 'out.json'), path=root, check='Unit')
+            self.assertEqual([c['context'] for c in result['document']['merge']['required']], ['Unit'])
+
+    def check_writers(self, fixture, workflow, reason, expected=None):
+        import install_quickstart as quickstart
         files = {p: t for p, t in FIXTURES[fixture].items() if '/workflows/' not in p}
         files['.github/workflows/test.yml'] = workflow
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
@@ -2147,9 +2356,10 @@ class OutputTests(unittest.TestCase):
                         writer('example/service', output=output, path=root)
 
                 if reason:
-                    with self.assertRaisesRegex(ValueError, f'{key} .*{reason}.*--check'):
-                        publish()
-                    self.assertFalse(work.exists())
+                    with self.subTest(writer=writer.__name__):
+                        with self.assertRaisesRegex(ValueError, f'Cannot determine the checks .*{reason}.*--check'):
+                            publish()
+                        self.assertFalse(work.exists())
                 else:
                     if writer is quickstart.materialize:
                         with self.assertRaises(quickstart.ReviewStop):

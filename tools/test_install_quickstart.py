@@ -929,8 +929,10 @@ class QuickstartFlowTests(Fixture):
                     patch.object(init, 'checkout', return_value=contextlib.nullcontext(root)), \
                     patch.object(quickstart, 'seam', side_effect=lambda name: original(name) if name == 'manifest'
                                  else unexpected), contextlib.redirect_stderr(io.StringIO()):
-                for job in jobs:
-                    (workflows / 'test.yml').write_text('on: [pull_request]\njobs:\n  build:\n    ' + job + '\n')
+                bodies = ['\n    ' + job for job in jobs]
+                flow = '{name: Unit, runs-on: ubuntu-latest}'
+                for job in bodies + [' ' + flow, '\n    ' + flow]:
+                    (workflows / 'test.yml').write_text('on: [pull_request]\njobs:\n  build:' + job + '\n')
                     for options in inputs:
                         with self.subTest(options=options, job=job):
                             with self.assertRaisesRegex(ValueError, 'init-manifest --check <context>'):
