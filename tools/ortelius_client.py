@@ -106,6 +106,11 @@ def read_password(path):
     return password
 
 
+def error_count(value):
+    """An Ortelius errors counter as a non-negative int, or None when it is not one (bool, float, string)."""
+    return value if type(value) is int and value >= 0 else None
+
+
 class Ortelius:
     def __init__(self, base_url, opener=None, seconds=SECONDS, user_agent='ai-sdlc-inventory'):
         self.base = validate_base_url(base_url)
@@ -228,10 +233,14 @@ class Ortelius:
         data, _ = self._post('/api/v1/releases', payload, 'release ingest')
         if not isinstance(data, dict) or data.get('success') is not True:
             raise OrteliusError(f'Ortelius release ingest on {self.host} did not report success')
-        if type(data.get('errors')) is int and data['errors'] > 0:
+        if 'errors' in data and error_count(data['errors']) != 0:
             raise OrteliusError(f'Ortelius release ingest on {self.host} reported errors')
         return data
 
     def post_sync(self, payload):
+        """Sync an endpoint's releases. An errors counter that is not an int (a bool, float or string) is an
+        unreadable answer and raises; a positive int is a per-release failure the caller reports."""
         data, _ = self._post('/api/v1/sync', payload, 'sync')
+        if isinstance(data, dict) and 'errors' in data and error_count(data['errors']) is None:
+            raise OrteliusError(f'Ortelius sync on {self.host} returned an errors counter that is not a count')
         return data

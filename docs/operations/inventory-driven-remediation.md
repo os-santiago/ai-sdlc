@@ -187,10 +187,11 @@ python3 tools/inventory_publish.py --ortelius-url http://127.0.0.1:3000 \
   least one purl, a 40-hex commit, a `sha256:` digest. `--dry-run` sends
   nothing.
 - **Ingest before sync.** The sync is sent only after the release ingest
-  answers `success: true` with no counted errors. Any other answer
-  (`success: false`, a missing or non-boolean `success`, a non-object or
-  non-JSON body) stops the run before the sync, so a deployment is never
-  recorded without its SBOM.
+  answers `success: true` and, when it carries an `errors` counter, that
+  counter is the integer `0`. Any other answer stops the run before the sync,
+  so a deployment is never recorded without its SBOM. That includes
+  `success: false`, a missing or non-boolean `success`, an `errors` counter
+  that is a bool, float or string, and a non-object or non-JSON body.
 - **Exit codes.** It exits 1 when Ortelius reports an error. That includes a
   sync answered with 207 and a per-release error.
 
@@ -227,7 +228,15 @@ exposure.
    **Incomplete inventory fails the run.** A GraphQL answer without the
    requested field, a list or row of the wrong shape, a row without a release
    name and version, or an enumerated release that `release()` does not
-   resolve stops the run with exit 1 and no intake. Deciding on part of the
+   resolve stops the run with exit 1 and no intake. So does a `release()`
+   answer for another name or version than the one requested. Every field
+   the match and the scope read is checked in every row, including the last:
+   each vulnerability needs a `cve_id` string; `aliases` and `fixed_in` must
+   be lists of strings; `package`, `affected_version`, `full_purl` and
+   `severity_rating` must be strings; a `full_purl` must be a package URL;
+   each synced endpoint needs an `endpoint_name` and an `environment` field.
+   Nulls are accepted for every field except `cve_id` and `endpoint_name`.
+   An endpoint with a null environment is out of scope. Deciding on part of the
    inventory could log `no-exposure` for a deployed release. Empty lists, and
    explicit `null` lists, are complete answers meaning "none".
 3. **Scope.** Exposures in environments outside the mapping's `environments`

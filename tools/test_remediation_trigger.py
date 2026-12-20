@@ -430,6 +430,85 @@ class TriggerDecisions(Fixture):
                 self.graphql_override(field, value)
                 self.assert_incomplete()
 
+    def release_override(self, change):
+        """Rewrite every release() answer of the otel release with change(record) -> record."""
+        def value(answer):
+            record = answer['data']['release']
+            if record and record.get('name') == RELEASE:
+                record = change(json.loads(json.dumps(record)))
+            return {'data': {'release': record}}
+        self.graphql_override('release(', value)
+
+    def test_release_answer_must_be_the_requested_release(self):
+        cases = {
+            'another name': lambda r: dict(r, name='os-santiago/other'),
+            'another version': lambda r: dict(r, version='9.9.9'),
+            'name missing': lambda r: {k: v for k, v in r.items() if k != 'name'},
+            'version not a string': lambda r: dict(r, version=103),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.release_override(change)
+                output = self.assert_incomplete()
+                self.assertIn('os-santiago/otel-example-quarkus@1.0.3', output)
+
+    def test_matching_and_scope_fields_are_validated(self):
+        def vuln(**changes):
+            def change(r):
+                row = dict(r['vulnerabilities'][0], **changes)
+                return dict(r, vulnerabilities=[{k: v for k, v in row.items() if v is not ...}])
+            return change
+
+        def endpoint(**changes):
+            def change(r):
+                row = dict(r['synced_endpoints'][0], **changes)
+                return dict(r, synced_endpoints=[{k: v for k, v in row.items() if v is not ...}])
+            return change
+        cases = {
+            'empty vulnerability row': lambda r: dict(r, vulnerabilities=[{}]),
+            'cve_id a list': vuln(cve_id=[]),
+            'cve_id missing': vuln(cve_id=...),
+            'cve_id null': vuln(cve_id=None),
+            'aliases a string': vuln(aliases='CVE-2026-118259'),
+            'aliases with a non-string': vuln(aliases=['CVE-2026-118259', 7]),
+            'aliases missing': vuln(aliases=...),
+            'package a number': vuln(package=5),
+            'package missing': vuln(package=...),
+            'affected_version a number': vuln(affected_version=5),
+            'fixed_in a string': vuln(fixed_in='1.67.0'),
+            'fixed_in missing': vuln(fixed_in=...),
+            'full_purl a number': vuln(full_purl=7),
+            'full_purl not a purl': vuln(full_purl='opentelemetry-api 1.62.0'),
+            'full_purl missing': vuln(full_purl=...),
+            'endpoint environment missing': endpoint(environment=...),
+            'endpoint environment a number': endpoint(environment=1),
+            'endpoint name null': endpoint(endpoint_name=None),
+            'last vulnerability row bad': lambda r: dict(r, vulnerabilities=r['vulnerabilities'] + [{}]),
+            'last endpoint row bad': lambda r: dict(r, synced_endpoints=r['synced_endpoints']
+                                                    + [{'endpoint_name': 'ai-sdlc-kind/x'}]),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.release_override(change)
+                self.assert_incomplete()
+
+    def test_valid_nullable_fields_are_accepted(self):
+        """Nulls Ortelius may send for optional values are complete answers, not shape errors."""
+        def change(r):
+            row = dict(r['vulnerabilities'][0], aliases=None, fixed_in=None, affected_version=None,
+                       severity_rating=None)
+            return dict(r, vulnerabilities=[row], synced_endpoints=r['synced_endpoints']
+                        + [{'endpoint_name': 'ai-sdlc-kind/otel-unlabelled', 'environment': None}])
+        self.release_override(change)
+        code, log, output = self.run_main()
+        self.assertEqual(code, 0, output)
+        advisory = log['advisories'][0]
+        self.assertIn(('ai-sdlc-kind/otel-unlabelled', 'environment unset is not in scope'),
+                      [(e['endpoint'], e['reason']) for e in advisory['ignored']])
+        self.assertEqual(advisory['decisions'][-1]['decision'], 'would-run-intake')
+
     def test_enumerated_release_that_cannot_be_resolved_is_incomplete(self):
         """syncedEndpoints lists a release that release(name, version) does not find."""
         self.ortelius.add_endpoint('ai-sdlc-kind/ghost-prod', 'production', [('os-santiago/ghost', '0.1.0')])

@@ -158,6 +158,10 @@ class Publish(unittest.TestCase):
             'empty body': (201, None),
             'not JSON': (201, b'<html>gateway</html>'),
             'errors counted': (201, {'success': True, 'errors': 1}),
+            'errors as a float': (201, {'success': True, 'errors': 1.0}),
+            'errors as a string': (201, {'success': True, 'errors': '1'}),
+            'errors as a bool': (201, {'success': True, 'errors': False}),
+            'zero errors as a float': (201, {'success': True, 'errors': 0.0}),
         }
         for name, (status, body) in cases.items():
             with self.subTest(name):
@@ -173,12 +177,23 @@ class Publish(unittest.TestCase):
                 self.assertIn('release ingest', err)
 
     def test_successful_ingest_then_sync_trace(self):
-        self.ortelius.reply_paths['/api/v1/releases'] = (201, json.dumps({'success': True, 'message': 'ok'}).encode())
-        code, _, err = self.run_main()
-        self.assertEqual(code, 0, err)
-        self.assertEqual([r['path'] for r in self.ortelius.requests],
-                         ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}', '/api/v1/releases',
-                          '/api/v1/sync'])
+        for body in ({'success': True, 'message': 'ok'}, {'success': True, 'errors': 0}):
+            with self.subTest(body=body):
+                self.setUp()
+                self.ortelius.reply_paths['/api/v1/releases'] = (201, json.dumps(body).encode())
+                code, _, err = self.run_main()
+                self.assertEqual(code, 0, err)
+                self.assertEqual([r['path'] for r in self.ortelius.requests],
+                                 ['/api/v1/auth/login', f'/api/v1/releases/exists?contentsha={DIGEST}',
+                                  '/api/v1/releases', '/api/v1/sync'])
+
+    def test_sync_answer_with_errors_in_any_shape_fails(self):
+        for errors in (1, 1.0, '1', True):
+            with self.subTest(errors=errors):
+                self.setUp()
+                self.ortelius.reply_paths['/api/v1/sync'] = (201, json.dumps({'success': True, 'errors': errors}).encode())
+                code, _, err = self.run_main()
+                self.assertEqual(code, 1, err)
 
 
 if __name__ == '__main__':

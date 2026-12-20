@@ -287,6 +287,29 @@ def _collection(record, field, what):
     return rows
 
 
+def _nullable(row, field, kind):
+    """row[field] is present and is None or of the given type."""
+    return field in row and (row[field] is None or isinstance(row[field], kind))
+
+
+def _check_vulnerability(row, label):
+    """Every field the exposure match reads, present and typed (GraphQL returns each requested field, so a
+    missing one is a broken answer). cve_id identifies the row and is required; the others may be null."""
+    problem = None
+    if not isinstance(row.get('cve_id'), str) or not row['cve_id']:
+        problem = 'a vulnerability without a cve_id string'
+    elif not _nullable(row, 'aliases', list) or not all(isinstance(a, str) for a in row['aliases'] or []):
+        problem = 'vulnerability aliases that are not a list of strings'
+    elif not _nullable(row, 'fixed_in', list) or not all(isinstance(v, str) for v in row['fixed_in'] or []):
+        problem = 'vulnerability fixed_in that is not a list of strings'
+    elif not all(_nullable(row, f, str) for f in ('package', 'affected_version', 'full_purl', 'severity_rating')):
+        problem = 'a vulnerability package, affected_version, full_purl or severity_rating that is missing or not a string'
+    elif row['full_purl'] is not None and split_purl(row['full_purl']) == (None, None):
+        problem = 'a vulnerability full_purl that is not a package URL'
+    if problem:
+        raise TriggerError(f'incomplete inventory: release {label} has {problem}')
+
+
 def _inventory(client, org):
     pairs = set()
     for row in client.synced_endpoints(org):
@@ -303,15 +326,19 @@ def _inventory(client, org):
         record = client.release(name, version)
         if record is None:
             raise TriggerError(f'incomplete inventory: Ortelius lists release {label} but release() does not resolve it')
+        if record.get('name') != name or record.get('version') != version:
+            raise TriggerError(f'incomplete inventory: release() for {label} answered another release')
         endpoints = set()
         for e in _collection(record, 'synced_endpoints', f'release {label}'):
             if not isinstance(e.get('endpoint_name'), str) or not e['endpoint_name']:
                 raise TriggerError(f'incomplete inventory: release {label} has a synced endpoint without a name')
-            environment = e.get('environment')
-            if environment is not None and not isinstance(environment, str):
-                raise TriggerError(f'incomplete inventory: release {label} has an endpoint environment in an unexpected shape')
-            endpoints.add((e['endpoint_name'], (environment or '').strip().lower()))
+            if not _nullable(e, 'environment', str):
+                raise TriggerError(f'incomplete inventory: release {label} has an endpoint environment that is missing '
+                                   'or not a string')
+            endpoints.add((e['endpoint_name'], (e['environment'] or '').strip().lower()))
         vulnerabilities = _collection(record, 'vulnerabilities', f'release {label}')
+        for vulnerability in vulnerabilities:
+            _check_vulnerability(vulnerability, label)
         out.append({'name': name, 'version': version, 'record': record, 'endpoints': sorted(endpoints),
                     'vulnerabilities': vulnerabilities})
     return out
@@ -325,6 +352,8 @@ def exposures(advisory, releases):
     for release in releases:
         for vulnerability in release['vulnerabilities']:
             base, version = split_purl(vulnerability.get('full_purl'))
+            if base is None:
+                base = split_purl(vulnerability.get('package'))[0]
             aliases = vulnerability.get('aliases') if isinstance(vulnerability.get('aliases'), list) else []
             known = {vulnerability.get('cve_id')} | {a for a in aliases if isinstance(a, str)}
             for package in advisory['packages']:
