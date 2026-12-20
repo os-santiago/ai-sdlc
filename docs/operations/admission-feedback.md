@@ -391,10 +391,18 @@ plain `./install.sh local` ([defaults](#openshift-beta-and-quickstart-defaults))
 with the same opt-out ([turn it off](#turn-it-off)).
 
 The comment names the stop with a fixed name, says in plain words what
-happened and what the author can do, and how to retry. It is built only from
+happened and what the author can do, and how to retry. It is built from
 fixed templates (`runtime/k8s/internal/stopfeedback`) selected by the stop
-name: it **never contains issue text, model or generator output, SCC output
-or test reports**. The stop name itself is chosen by fixed rules from
+name, plus the lane's **flow identity**: its work item, attempt, issue
+revision (intake generation) and stop time, all journal values. Each stop
+comment says it is the current stop for the issue and replaces any earlier
+stop comment there, so a reader can tell it from a stale comment of an
+earlier lane (issue #1552). A verification stop's comment also names the
+verification's [enumerated outcome](#verification-outcome). The comment
+**never contains issue text, model or generator output, SCC output, test
+names, test or compiler messages, paths, or the verification failure
+summary**: the issue is public, and the failure summary stays internal to
+repair. The stop name itself is chosen by fixed rules from
 enumerated journal values, never by a model. Example:
 
 ```markdown
@@ -402,6 +410,8 @@ enumerated journal values, never by a model. Example:
 **ai-sdlc stopped work on this issue at generation.**
 
 Stop: `generation-no-change`. The generator finished without proposing a change: it read this issue and the repository and found nothing it could change to meet the acceptance criteria.
+
+Flow: work item `8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b`, attempt 1, issue revision 3, stopped at 2027-01-15T08:00:00Z. This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.
 
 What you can do: Make the acceptance criteria concrete and observable: name the behavior, endpoint, field or file that must change and the result a test can check. If the change already exists, say so or close the issue.
 
@@ -451,13 +461,16 @@ names the stop `already-satisfied-unconfirmed`, with the stage
 than `confirmed`. Every other refusal, including a `no-failing-test` without
 that detail (a plain missing failing test, or a stop record written before
 migration 0079), keeps the `verification-refused` comment. The comment is
-still one fixed template, posted once for the attempt:
+still one fixed template with the flow identity, posted once for the attempt
+(such a refusal records an empty failure summary, so no summary is shown):
 
 ```markdown
 <!-- ai-sdlc:stop-feedback v1 -->
 **ai-sdlc stopped work on this issue at verification.**
 
 Stop: `already-satisfied-unconfirmed`. Tests written for these acceptance criteria already pass on the current code, so the requirement may already be met. The independent check did not confirm it, so the issue was not treated as done, and no repair is left.
+
+Flow: work item `8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b`, attempt 1, issue revision 2, stopped at 2027-01-15T08:00:00Z. This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.
 
 What you can do: If the behavior already works, close the issue. If something is still missing, add an acceptance criterion that fails today: an input and the expected result that the current code gets wrong.
 
@@ -495,14 +508,26 @@ each work item:
   [repository lane](repository-lanes.md) settle window): no stage continues a
   stopped generation;
 - a verification refusal or stop counts once no repair was derived from it
-  and none can be any more, and its last activity is 30 minutes old
-  (`store.StopFeedbackVerificationSettle`, the lane check's maximum idle
-  time). No repair can be derived when the verified candidate is itself a
-  repair child (a work item has one repair at most) or when the original
+  and none can be any more. No repair can be derived when the verified
+  candidate is itself a repair child (a work item has one repair at most, and
+  the verifier ends a refused repair as `terminal-rejection`: the flow
+  console's `repair-refused`), when the verifier recorded a terminal repair
+  hand-off outcome for the refusal (`terminal-rejection`, `not-authorized`,
+  `no-test-report`, `exhausted`, `stale` or `expired`), or when the original
   attempt's request has expired (a verification repair is derived only
-  before then); the settle time alone is not enough, since a forwarded
-  repair's derivation can wait for a signed hand-off. A refusal that gets a
-  repair is not commented; the repair's own stop is;
+  before then). A refusal decided terminal by the first two rules counts
+  once its last activity (the verification's creation or lease end, not the
+  hand-off time) is 5 minutes old (the generation settle window); the
+  terminal hand-off must already be recorded for the second rule to apply,
+  so the comment never precedes the decision. One
+  that is terminal only because the original request expired waits 30
+  minutes (`store.StopFeedbackVerificationSettle`, the lane check's maximum
+  idle time), since a forwarded repair's derivation can wait for a signed
+  hand-off. Before issue #1552 every verification stop waited the 30 minutes,
+  and a refusal whose hand-off was terminal on the original attempt waited
+  for that attempt to expire, so the issue kept showing an earlier lane's
+  stale comment. A refusal that gets a repair is not commented; the repair's
+  own stop is;
 - a review stopped as `criterion-conflict`, with its cleanup complete,
   counts once its last activity (creation or lease) is 5 minutes old (the
   same settle window as a generation stop): no repair or later stage
@@ -549,6 +574,38 @@ forge call; if it cannot read currency, the send is blocked and the row goes
 back to `pending` instead of being superseded. An intent older than 10
 minutes becomes `uncertain`.
 
+### Verification outcome
+
+A verification stop's comment names the stopped attempt's newest failed
+verification by two closed-set values only, each checked against its set
+before it is rendered:
+
+- the stop record's decide reason (`verification_stops.decision`, for
+  example `candidate-failed`, `regression` or `verification-timeout`);
+- the verifier's terminal repair hand-off outcome
+  (`verification_repair_handoffs.outcome`), with a fixed explanation:
+  `terminal-rejection` (the one repair attempt was also refused),
+  `not-authorized`, `no-test-report`, `exhausted`, `stale` or `expired`.
+
+A value outside its set, a forwarded hand-off, or a failed read leaves the
+outcome line out, and the comment is still sent. Example, from the run that
+motivated issue #1552:
+
+```markdown
+Stop: `verification-refused`. Independent verification refused the proposed change: ...
+
+Flow: work item `0b5e3c1a-2d4f-4a6b-9c8d-7e6f5a4b3c2d`, attempt 2, issue revision 7, stopped at 2026-12-20T20:23:37Z. This is the current stop for this issue: it replaces any earlier ai-sdlc stop comment here.
+
+Outcome: verification decision `candidate-failed`; repair `terminal-rejection` (the one repair attempt was also refused).
+```
+
+The [verification failure summary](verification-failure-summary.md) (failing
+test names, failure and compiler messages, paths) is never posted. It is
+candidate-controlled repository data, and only the verifier's exact manifest
+literals are filtered from it, so private fixture values could survive. The
+release manager has no grant on it. The operator sees what failed in the
+flow console and the verifier's logs.
+
 **Grants.** With the option enabled, role provisioning also grants the
 release manager `SELECT`, `INSERT` of the row's key, attempt, intake
 generation, stage, stop and stop time (`pending` only, by row security) and
@@ -558,8 +615,12 @@ migration 0075's read-only policy) to name a no-change generation, and
 `SELECT` of `created_at` on `work_items` to tell a lane planned after the
 stop, and `SELECT` of `verification_id`, `decision`, `review` and
 `evidence` on `verification_stops` (admitted by migration 0079's read-only
-policy) to tell an unconfirmed already-satisfied refusal. Every other stage
-table it reads is already granted for publication. It cannot
+policy) to tell an unconfirmed already-satisfied refusal and name the
+decision, and (admitted by migration 0088's read-only policy) `SELECT` of
+`verification_id` and `outcome` on `verification_repair_handoffs` to tell a
+terminal repair hand-off and name it. Never a hand-off payload, and nothing
+on `verification_failures`. Every other stage table it reads is already
+granted for publication. It cannot
 change a recorded row's issue, work item, attempt or stop. Disabling the
 option revokes the grants. A configuration upgrade refuses a journal with a
 send in `intent` that started within the last 10 minutes
@@ -584,9 +645,22 @@ Job runs first in an upgrade): against a schema without it, recording the
 new stop is refused and the feedback step fails, counted and logged, until
 the migration is applied.
 
+Migration 0088 adds only the release manager's SELECT-only policy on the
+verification repair hand-offs. It adds no table, column, role, grant or row,
+so a configuration upgrade admits a source without it as a relaxation
+(`store.RelaxationMigrations`). Role provisioning grants `verification_id`
+and `outcome` with the option. **Roles must be re-provisioned with the
+migration** (the chart's migrator Job applies the migration and reconciles
+roles before the new release manager starts): the candidate scan reads the
+hand-off table to decide terminality, so against a schema or a release
+manager role without the policy and grant the scan fails, counted and
+logged, and no stop comment is posted until both are applied. Only the
+outcome read at send time degrades, to a comment without the outcome line.
+
 The comment is posted by the same writer, with the same publication
 credential and the same single effect (create one comment), as admission
-feedback.
+feedback. Stop feedback never edits an earlier comment: each stopped lane
+gets its own comment, and the newest one names itself the current stop.
 
 ## Readiness feedback
 
