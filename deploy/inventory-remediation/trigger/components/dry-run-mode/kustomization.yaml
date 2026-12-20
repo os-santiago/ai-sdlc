@@ -1,0 +1,8 @@
+# --mode dry-run: the intake runs with --dry-run (reads only). No issues credential is mounted.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+configMapGenerator:
+  - name: remediation-trigger-params
+    behavior: merge
+    literals:
+      - mode=dry-run

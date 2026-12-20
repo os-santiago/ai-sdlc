@@ -1,0 +1,7 @@
+# The remediation trigger example as a Kustomize base (kind and vanilla Kubernetes form, unchanged).
+# The OpenShift overlay and the per-install components live in deploy/inventory-remediation/trigger/;
+# deploy/inventory-remediation/install.sh renders and applies them (docs/operations/inventory-driven-remediation.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cronjob.yaml
