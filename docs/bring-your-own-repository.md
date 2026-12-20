@@ -285,6 +285,18 @@ local reusable workflow the called jobs that run the tests are checked, each
 with its own environment. The warning is advice only: onboarding still proposes the manifest,
 and the merge controller's infrastructure retry still applies.
 
+The scan reads the workflow as the runner receives it, with the standard
+library only. It decodes YAML scalars first (plain, quoted, literal `|` and
+folded `>`, with their escapes, comments and line folding), then reads each
+`run:` value as shell words: a login counts only as a `docker login` command
+(or a `docker/login-action` step), never as text after a shell comment or
+inside an argument such as `echo "docker login"`. It decodes a strict subset
+of YAML. A node it cannot decode with certainty, such as a flow mapping
+(`{run: ...}`), an alias, a custom tag, an explicit block indentation
+indicator or an unclosed quote, proves nothing, so the warning stays (fail
+closed). Write the login as an ordinary `run:` or `uses:` step if such a
+warning is wrong.
+
 ## 4. Check it locally before installing
 
 You can reproduce one verification run with podman before you install. Treat

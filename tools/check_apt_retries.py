@@ -17,6 +17,18 @@ workflow under .github/workflows plus composite actions under .github/actions
 (a config file written by one step persists for later steps of the same job,
 but not for other jobs, which run on other runners).
 
+How text is read (#1516): a workflow step's YAML is decoded first, then the
+shell reads each value (tools/ci_text.py): commands are split at operators
+outside quotes, a `#` that starts a word comments out the rest of its line,
+and each command's words come from shlex. An option counts only as a real
+option word of the apt command itself (`-o` then a word that starts with
+`Acquire::Retries=`, or `-oAcquire::Retries=...`), never as text inside
+another argument. Where the reading is ambiguous the check fails closed: a
+YAML node outside the decoder's strict subset, or a command with an unclosed
+quote, that mentions apt is covered only by a persistent configuration it
+does not mention, and an option value with an expansion is not positive
+unless its literal start already is.
+
 Standard library only; no network access. Exit status 1 lists every finding.
 """
 import argparse
@@ -26,6 +38,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_text  # noqa: E402
 from check_docker_hub_refs import composite_steps, jobs, steps  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -89,121 +102,111 @@ def _zero(sign, digits):
 
 
 STRTOL = re.compile(r'\s*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)')
+APT_VERBS = re.compile(r'(?:install|update|upgrade|dist-upgrade|build-dep)\b')
+# A word holding more than one shell word: a script (`sh -c "apt-get ..."`).
+SCRIPT_WORD = re.compile(r'[\s;&|()`]')
 
 
-def shell_word(text, start):
-    """The literal shell word that starts at ``start`` (quotes removed,
-    escapes and concatenation applied), or None when it holds an expansion
-    (`$`, a backtick) whose value this scan cannot know."""
-    out, index, quote = [], start, None
-    while index < len(text):
-        char = text[index]
-        if quote == "'":
-            if char == "'":
-                quote = None
-            else:
-                out.append(char)
-        elif quote == '"':
-            if char == '"':
-                quote = None
-            elif char == '\\' and text[index + 1:index + 2] in ('$', '`', '"', '\\'):
-                index += 1
-                out.append(text[index])
-            elif char in '$`':
-                return None
-            else:
-                out.append(char)
-        elif char.isspace() or char in ';&|<>()':
-            break
-        elif char in ('"', "'"):
-            quote = char
-        elif char == '\\':
-            index += 1
-            out.append(text[index:index + 1])
-        elif char in '$`':
-            return None
-        else:
-            out.append(char)
-        index += 1
-    return ''.join(out)
-
-
-def command_end(text, start):
-    """Where the shell command running at ``start`` ends: the first `;`,
-    `&&`, `||`, `|`, newline or comment (a `#` starting a word) outside
-    quotes, or the end of ``text``. Quoted and backslash-escaped characters
-    are argument text, so `-o Dpkg::Options::="a;b"` does not end the command
-    before a later `-o Acquire::Retries=0` (#1516). One linear scan."""
-    index, quote, boundary = start, None, start == 0 or text[start - 1].isspace()
-    while index < len(text):
-        char = text[index]
-        if quote == "'":
-            if char == "'":
-                quote = None
-        elif quote == '"':
-            if char == '\\':
-                index += 1
-            elif char == '"':
-                quote = None
-        elif char == '\\':
-            index += 2
-            boundary = False
+def apt_uses(script, depth=0):
+    """(offset, kind, words after the apt word, command text) per apt use in
+    the shell script, in order. kind is 'apt' (apt-get or apt <verb>),
+    'deps' (an install --with-deps) or 'unknown': a command with an apt use
+    whose words cannot be read (an unclosed quote). Only real words count:
+    the script is split into commands and words by ci_text.shell_script
+    (shlex), so text inside another argument (`-o 'Foo=x; -o
+    Acquire::Retries=3'`) or after a comment is never an option (#1516). A
+    word that is itself a script (`sh -c "apt-get ..."`, `"$(apt-get ...)"`)
+    and a here-document body that mentions apt are read as scripts too, so
+    no apt use hides in them."""
+    parsed = ci_text.shell_script(script)
+    for command in parsed.commands:
+        if command.words is None:
+            if APT_USE.search(command.text):
+                yield command.offset, 'unknown', [], command.text
             continue
-        elif char in ('"', "'"):
-            quote = char
-        elif char in ';|\n' or text.startswith('&&', index) or char == '#' and boundary:
-            return index
-        boundary = quote is None and (char.isspace() or char in '&()<>')
+        words = command.words
+        for position, word in enumerate(words):
+            if SCRIPT_WORD.search(word):
+                if depth < 4 and APT_USE.search(word):
+                    for _, kind, rest, text in apt_uses(word, depth + 1):
+                        yield command.offset, kind, rest, text
+                continue
+            if re.match(r'--with-deps\b', word):
+                yield command.offset, 'deps', [], command.text
+            elif re.search(r'\bapt-get\b', word) or (re.search(r'\bapt$', word) and position + 1 < len(words)
+                                                    and APT_VERBS.match(words[position + 1])):
+                yield command.offset, 'apt', words[position + 1:], command.text
+    for offset, body in parsed.bodies:
+        if depth < 4 and APT_USE.search(body):
+            for _, kind, rest, text in apt_uses(body, depth + 1):
+                yield offset, kind, rest, text
+
+
+def last_retries(words):
+    """The value of the last `-o Acquire::Retries=<n>` option among an apt
+    command's words (apt keeps the last value, #1433), '' for the name
+    without a value, or None when no option names it. Only an option word
+    counts: `-o` or `--option` followed by the setting word, or the setting
+    attached (`-oAcquire::Retries=3`, `--option=...`). An option whose name
+    only matches after trimming blanks may be the setting: it counts as an
+    unreadable value."""
+    value, index = None, 0
+    while index < len(words):
+        word = words[index]
         index += 1
-    return len(text)
+        if word in ('-o', '--option'):
+            if index == len(words):
+                break
+            setting = words[index]
+            index += 1
+        elif word.startswith('--option='):
+            setting = word[len('--option='):]
+        elif word.startswith('-o') and not word.startswith('--'):
+            setting = word[2:].removeprefix('=')
+        else:
+            continue
+        name, equals, rest = setting.partition('=')
+        if name.lower() == RETRY.lower():
+            value = rest if equals else ''
+        elif name.strip().lower() == RETRY.lower():
+            value = ''
+    return value
 
 
-def inline_no_retries(segment, option):
-    """Whether the ``-o Acquire::Retries=<n>`` option matched by ``option``
-    passes apt no retries. The option's shell word is evaluated as the shell
-    passes it (`" 0"5` and `" 0"\\5` reach apt as ` 05`, five retries; a
-    quoted `'0$N'` or a literal `0%` stays zero). A word with an expansion
-    cannot be read with certainty, so it is treated as no retries, and so
-    is an empty one."""
-    flag = re.match(r'-(?:o|option)(\s*)', segment[option.start():])
-    start = option.start() + flag.end() if flag.group(1) else option.start()
-    word = shell_word(segment, start)
-    if word is None:
-        return True
-    name = re.search(RETRY_NAME, word)
-    if not name:
-        return True  # the name sits in another word (`-o "$OPT"`): unknown
-    rest = word[name.end() + (word[name.end():name.end() + 1] == '='):]
-    if not rest.strip():
-        return True  # `Acquire::Retries= 0` passes an empty value; the 0 is another argument
-    value = STRTOL.match(rest)
-    return bool(value) and _zero(value.group(1), value.group(2))
+def positive(value):
+    """Whether apt reads the option value as one or more retries (strtol
+    with base 0: a sign, a 0x prefix and a leading-zero octal form count).
+    A value with an expansion (`$N`, a backtick) is unknown unless its
+    literal start is already a positive decimal (`5$N`); unknown is not
+    positive."""
+    expansion = re.search(r'[$`]', value)
+    if expansion:
+        return bool(re.match(r'\s*\+?[1-9]', value[:expansion.start()]))
+    match = STRTOL.match(value)
+    return bool(match) and not _zero(match.group(1), match.group(2))
 
 
-def covered(body, configured, match):
-    """Whether the apt use at ``match`` in ``body`` runs with retries."""
-    persistent = configured or bool(config_writes(body[:match.start()]))
-    if match.group().lstrip().startswith('--'):
-        return persistent  # --with-deps runs apt inside the driver; -o cannot reach it
-    end = command_end(body, match.end())
-    ends = {end}
-    line_end = body.find('\n', match.end())
-    if 0 <= line_end < end:
-        # A quote open past the line may be a YAML quote in raw workflow
-        # text rather than the shell's: the command must be covered read
-        # either way (fail closed).
-        ends.add(line_end)
-    return all(_segment_covered(body[match.start():end], persistent) for end in ends)
-
-
-def _segment_covered(segment, persistent):
-    """Whether one apt command's text runs with retries: the command line
-    overrides the config files, and apt keeps the last -o value for an
-    option (#1433)."""
-    options = list(INLINE_OPTION.finditer(segment))
-    if options:
-        return not inline_no_retries(segment, options[-1])
-    return persistent
+def first_uncovered(script, configured, context=''):
+    """Offset in script of the first apt use that runs without retries, or
+    None. A use is covered by the last `-o Acquire::Retries` option of its
+    own command (the command line overrides the config files) or, without
+    one, by a persistent configuration: configured (an earlier instruction,
+    step or line) or a write in context plus the script before the command.
+    --with-deps runs apt inside the Playwright driver, which no -o reaches.
+    A command whose words cannot be read is covered only by a persistent
+    configuration it does not mention (fail closed)."""
+    for offset, kind, rest, text in apt_uses(script):
+        persistent = configured or bool(config_writes(context + script[:offset]))
+        if kind == 'deps':
+            covered = persistent
+        elif kind == 'unknown':
+            covered = persistent and not re.search(RETRY_NAME, text)
+        else:
+            value = last_retries(rest)
+            covered = persistent if value is None else positive(value)
+        if not covered:
+            return offset
+    return None
 
 
 def logical_lines(text):
@@ -230,33 +233,46 @@ def check_image_file(path, root):
     for number, line in logical_lines(path.read_text()):
         if STAGE.match(line.strip()):
             configured = False
-        for match in APT_USE.finditer(line):
-            if not covered(line, configured, match):
-                findings.append((relative, number,
-                                 'apt runs without %s configured earlier in the stage' % RETRY))
-                break
+        if APT_USE.search(line) and first_uncovered(line, configured) is not None:
+            findings.append((relative, number,
+                             'apt runs without %s configured earlier in the stage' % RETRY))
         if config_writes(line):
             configured = True
     return findings
 
 
 def check_workflow(path, root):
+    """Each step's YAML is decoded first (ci_text.decode_yaml), so the shell
+    reads a value as the runner passes it: a block scalar keeps its `#`
+    text for the shell's own comment rules, and a quote of YAML's never
+    reaches the shell. A node the decoder cannot read with certainty that
+    mentions apt is a finding unless a persistent configuration it does not
+    override covers the job (fail closed)."""
     relative = path.relative_to(root).as_posix()
     lines = path.read_text().splitlines()
     findings = []
     for name, first, last in jobs(lines) or composite_steps(lines):
         configured = False
         for start, body in steps(lines, first, last):
-            code = '\n'.join('' if step_line.lstrip().startswith('#')
-                             else re.split(r'\s#', step_line, maxsplit=1)[0]
-                             for step_line in body.splitlines())
-            for match in APT_USE.finditer(code):
-                if not covered(code, configured, match):
-                    findings.append((relative, start + 1 + code[:match.start()].count('\n'),
-                                     'job %s runs apt without %s configured earlier in the job'
-                                     % (name, RETRY)))
+            context = ''
+            for node in ci_text.decode_yaml(body.splitlines()):
+                where = None
+                if node.value is None:
+                    raw = '\n'.join(node.raw)
+                    persistent = configured or bool(config_writes(context))
+                    if APT_USE.search(raw) and not (persistent and not re.search(RETRY_NAME, raw)):
+                        where = node.line
+                elif APT_USE.search(node.value):
+                    offset = first_uncovered(node.value, configured, context)
+                    if offset is not None:
+                        where = min(node.value_line + node.value[:offset].count('\n'), node.end)
+                if where is not None:
+                    findings.append((relative, start + 1 + where,
+                                     'job %s runs apt without %s configured earlier in the job' % (name, RETRY)))
                     break
-            if config_writes(code):
+                if node.value is not None:
+                    context += '%s: %s\n' % (node.key or '', node.value)
+            if config_writes(context):
                 configured = True
     return findings
 

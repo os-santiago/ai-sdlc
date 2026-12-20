@@ -72,6 +72,7 @@ import tempfile
 import unicodedata
 import xml.etree.ElementTree as ElementTree
 
+import ci_text
 import project_install
 
 VERSION = 'ai-sdlc.project/v1'
@@ -511,7 +512,7 @@ def _workflow_jobs(root, *, require_job_syntax=False):
                 'Run init-manifest --check <context> with the exact name shown on a pull request. '
                 'For quickstart, review the proposal and pass --project-manifest FILE.'
                 % _visible(workflow.name))
-        environment = _child(text.splitlines(), 'env')
+        environment = _child(text.splitlines(), 'env', raw=True)
         for job_id, block in blocks:
             job = _job(job_id, block)
             job.update(workflow=workflow.name, filtered=filtered)
@@ -526,9 +527,9 @@ def _workflow_jobs(root, *, require_job_syntax=False):
                 if result is not None:
                     job['pullOverrides'], job['calledPullOverrides'], _ = result
                 else:
-                    job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block), {}
+                    job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block.raw), {}
             else:
-                job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(environment + block), {}
+                job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(environment, block.raw), {}
             jobs.append(job)
     return jobs
 
@@ -622,7 +623,7 @@ def _called_pull_overrides(text, called, remaining):
     cannot be read stays uncovered, and so does a call whose job section the
     scan cannot read completely."""
     lines = text.splitlines()
-    environment = _child(lines, 'env')
+    environment = _child(lines, 'env', raw=True)
     judged, aliases = [], []
     blocks, complete = _job_blocks(text)
     for job_id, block in blocks:
@@ -634,7 +635,7 @@ def _called_pull_overrides(text, called, remaining):
             overrides, _, nested_tests = called.analyse(*nested, remaining - 1)
             tests = tests or nested_tests
         else:
-            overrides = _anonymous_pulls(block if job['uses'] else environment + block)
+            overrides = _anonymous_pulls(block.raw) if job['uses'] else _anonymous_pulls(environment, block.raw)
         judged.append((tests > 0, overrides))
         aliases.append((job, overrides))
     # The contexts a called job reports (its name or id, each matrix
@@ -712,6 +713,7 @@ def _job_blocks(text):
     complete = True
     in_jobs = seen_jobs = False
     job_indent = current = None
+    lines = text.splitlines()
 
     def close():
         # A job id with no block body is not a job this scan can read.
@@ -721,7 +723,11 @@ def _job_blocks(text):
             complete = False
         current = None
 
-    for indent, line in _significant(text.splitlines()):
+    for index, line in enumerate(lines):
+        line = line.rstrip()
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue  # what _significant skips; the raw lines keep it
+        indent = len(line) - len(line.lstrip(' '))
         if indent == 0:
             close()
             if in_jobs and job_indent is None:
@@ -757,7 +763,8 @@ def _job_blocks(text):
                     or entry[1] and not entry[1].startswith('#') or entry[0] in (job for job, _ in blocks)):
                 complete = False
                 continue
-            current = []
+            current = _JobBlock()
+            current.raw = range(index + 1, index + 1)
             blocks.append((entry[0], current))
         elif current is not None:
             # The first child must start a block mapping, even after comments.
@@ -766,10 +773,19 @@ def _job_blocks(text):
                 complete, current = False, None
                 continue
             current.append(line)
+            current.raw = range(current.raw.start, index + 1)
     close()
     if in_jobs and job_indent is None:
         complete = False
+    for _, block in blocks:
+        block.raw = lines[block.raw.start:block.raw.stop]
     return blocks, complete
+
+
+class _JobBlock(list):
+    """A job's significant lines (what _significant yields), with .raw: its
+    lines as written, blank and comment lines included, which a YAML scalar
+    needs to be decoded (a folded scalar's blank line is a line break)."""
 
 
 def _uncomment(value):
@@ -777,147 +793,6 @@ def _uncomment(value):
     a `\\s+#` substitution is quadratic on a long run of blanks."""
     match = re.search(r'(?:^|(?<=\s))#', value)
     return (value[:match.start()] if match else value).strip()
-
-
-def _uncomment_shell(value):
-    """value without its shell comments, stripped. A `#` starts a comment
-    only at the start of a word (after a blank, a newline or an operator
-    character), outside single or double quotes and not after a backslash:
-    `echo " # note"; docker login` and `echo \\ #; docker login` keep their
-    login, while `echo hi;# docker login` does not. A comment runs to the end
-    of its line. One linear scan."""
-    out, quote, index, boundary = [], None, 0, True
-    while index < len(value):
-        char = value[index]
-        if char == '\\' and quote != "'":
-            # An escaped character is text: it never quotes, closes or
-            # comments, and an escaped blank does not start a new word.
-            out.append(value[index:index + 2])
-            index, boundary = index + 2, False
-            continue
-        if quote:
-            if char == quote:
-                quote = None
-        elif char in ('"', "'"):
-            quote = char
-        elif char == '#' and boundary:
-            end = value.find('\n', index)
-            if end < 0:
-                break
-            index = end
-            continue
-        out.append(char)
-        boundary = quote is None and (char.isspace() or char in ';&|()<>')
-        index += 1
-    return ''.join(out).strip()
-
-
-_BLOCK_SCALAR = re.compile(r':\s+([|>])[-+0-9]*\s*(?:#.*)?$')
-_YAML_VALUE = re.compile(r'(\s*(?:-\s+)?(?:[^\s"\'#][^:]*?:(?:\s+|$))?)(.*)')
-_NODE_START = re.compile(r'\s*(?:-\s+)?')
-
-
-def _quoted_scalar(text):
-    """(decoded value, rest of text) of the YAML quoted scalar text starts
-    with, or None when it does not close in text. Single quotes double a
-    quote; double quotes take YAML escapes (one this scan does not know is
-    kept as written). A caller joins a multi-line scalar's lines with a
-    blank first, as YAML folds them."""
-    quote, index = text[0], 1
-    while index < len(text):
-        char = text[index]
-        if quote == '"' and char == '\\':
-            index += 2
-            continue
-        if char == quote:
-            if quote == "'" and text[index + 1:index + 2] == "'":
-                index += 2
-                continue
-            body, rest = text[1:index], text[index + 1:]
-            if quote == "'":
-                return body.replace("''", "'"), rest
-            return _DOUBLE_ESCAPE.sub(lambda m: _double_escape(m[1]), body), rest
-        index += 1
-    return None
-
-
-def _double_escape(code):
-    if len(code) > 1 and code[0] in 'xuU':
-        value = int(code[1:], 16)
-        return chr(value) if value <= 0x10FFFF else '\\' + code
-    return _DOUBLE_ESCAPES.get(code, '\\' + code)
-
-
-def _runner_text(lines):
-    """The workflow lines as the runner receives them, without the comments
-    neither YAML nor the shell passes on. YAML decides first: a plain scalar
-    ends at ` #` (whatever quotes or backslashes precede it) and folds its
-    continuation lines; a quoted scalar is decoded (its quotes, escapes and
-    line folding); a block scalar keeps its lines (`|`) or folds them (`>`).
-    Then the shell reads the decoded value (_uncomment_shell): an unquoted
-    `#` that starts a word still comments out the rest of its line, so
-    `run: "echo # docker login"` logs nothing in, while
-    `run: echo '#' && docker login` does. A quoted scalar that never closes
-    is dropped, so it covers nothing (fail closed)."""
-    lines = list(lines)
-    index = 0
-
-    def deeper(column):
-        # The lines that continue the node at column: blank or more indented.
-        nonlocal index
-        taken = []
-        while index < len(lines) and (not lines[index].strip()
-                                      or len(lines[index]) - len(lines[index].lstrip(' ')) > column):
-            taken.append(lines[index])
-            index += 1
-        return taken
-
-    while index < len(lines):
-        line = lines[index]
-        index += 1
-        prefix, value = _YAML_VALUE.fullmatch(line).groups()
-        keyed = prefix.rstrip().endswith(':')
-        column = _NODE_START.match(line).end() if keyed else len(line) - len(line.lstrip(' '))
-        block = _BLOCK_SCALAR.search(line)
-        if block:
-            yield _uncomment(line)
-            body = deeper(column)
-            if block[1] == '>':
-                # Folding joins the lines with blanks; a more-indented line
-                # would keep its break, but joining it too can only extend a
-                # comment, which covers less (fail closed).
-                yield _uncomment_shell(' '.join(item.strip() for item in body))
-            else:
-                yield _uncomment_shell('\n'.join(body))
-            continue
-        if value[:1] in ('"', "'"):
-            decoded = _quoted_scalar(value)
-            if decoded is None:
-                body = deeper(column)
-                decoded = _quoted_scalar(' '.join([value] + [item.strip() for item in body]))
-                if decoded is None:
-                    yield prefix
-                    continue
-            if decoded[1].strip() and not decoded[1].strip().startswith('#'):
-                # A quoted key (`"FOO": bar`), not a quoted value.
-                yield prefix + _uncomment_shell(value)
-                continue
-            yield prefix + _uncomment_shell(decoded[0])
-            continue
-        plain = _uncomment(value)
-        parts = [plain]
-        if plain and plain == value.strip():
-            # A plain scalar continues on more-indented lines until a
-            # comment ends it (a `key:` line there is not a continuation).
-            while (index < len(lines) and lines[index].strip()
-                   and len(lines[index]) - len(lines[index].lstrip(' ')) > column
-                   and not re.search(r':(?:\s|$)', lines[index])):
-                item = lines[index].strip()
-                index += 1
-                parts.append(_uncomment(item))
-                if parts[-1] != item:
-                    break
-        yield prefix + _uncomment_shell(' '.join(parts))
 
 
 def _escaped(value):
@@ -1007,15 +882,23 @@ def _level(block):
     return min((indent for indent, _ in _significant(block)), default=0)
 
 
-def _child(block, key):
+def _child(block, key, raw=False):
     """The lines of the mapping under `key:` at the block's top level (a key
-    of the same name deeper down, such as a step's `with:`, is not it), or []."""
+    of the same name deeper down, such as a step's `with:`, is not it), or [].
+    raw keeps the blank and comment lines among them, as written."""
     level = _level(block)
     for index, line in enumerate(block):
         indent = len(line) - len(line.lstrip(' '))
         if indent != level or not re.fullmatch(r'\s*%s:\s*(#.*)?' % re.escape(key), line):
             continue
         body = []
+        if raw:
+            for item in block[index + 1:]:
+                if (item.strip() and not item.lstrip().startswith('#')
+                        and len(item) - len(item.lstrip(' ')) <= indent):
+                    break
+                body.append(item)
+            return body
         for deeper, item in _significant(block[index + 1:]):
             if deeper <= indent:
                 break
@@ -1336,18 +1219,35 @@ _DEVSERVICES_IDENTITY = ((re.compile(r'QUARKUS_DATASOURCE(?:_[A-Z0-9_]+)?_DEVSER
 # The identity of each Quarkus Dev Services pull the module scan reports.
 _SERVICE_IDENTITY = {'Quarkus Dev Services': 'datasource', 'a MySQL service': 'datasource',
                      'a MariaDB service': 'datasource', 'a Kafka service': 'kafka', 'a MongoDB service': 'mongodb'}
-_REGISTRY_LOGIN = re.compile(r'\bdocker/login-action\b|\bdocker\s+login\b')
+_LOGIN_ACTION = re.compile(r'docker/login-action(?:@|$)')
 
 
-def _anonymous_pulls(lines):
-    """How the lines (a job's block plus the env that reaches it) cover
-    container image pulls: None when a registry login or a
+def _anonymous_pulls(*groups):
+    """How the line groups (a job's raw block, and the raw env block that
+    reaches it) cover container image pulls: None when a registry login or a
     *_HUB_IMAGE_NAME_PREFIX covers every pull; otherwise the set of the
     distinct per-service *_DEVSERVICES_IMAGE_NAME variables they define,
-    possibly empty — each one covers only its own service's pulls."""
-    # Comments name nothing the runner sees: a `# docker login` covers no pull.
-    text = '\n'.join(_runner_text(lines))
-    if _HUB_IMAGE_NAME_PREFIX.search(text) or _REGISTRY_LOGIN.search(text):
+    possibly empty — each one covers only its own service's pulls.
+
+    Only what the runner receives counts (#1516). Each group's YAML is
+    decoded first (ci_text.decode_yaml: quotes, escapes, comments, literal
+    and folded scalars), then the shell reads each value: a login is a
+    `docker login` command in a `run:` value (shlex words, after the shell's
+    own comments are removed), so `run: "echo # docker login"`, `run: echo
+    "docker login"` and `name: docker login` log nothing in; or a `uses:
+    docker/login-action` step. A node outside the decoder's strict subset
+    proves nothing, so it never silences the warning (fail closed)."""
+    texts, login = [], False
+    for lines in groups:
+        for node in ci_text.decode_yaml(lines):
+            if node.value is None:
+                continue
+            key = node.key or ''
+            texts.append('%s: %s' % (key, ci_text.strip_shell_comments(node.value)))
+            login = (login or key == 'uses' and bool(_LOGIN_ACTION.match(node.value.strip()))
+                     or key == 'run' and ci_text.runs(node.value, ('docker', 'login')))
+    text = '\n'.join(texts)
+    if login or _HUB_IMAGE_NAME_PREFIX.search(text):
         return None
     return set(_DEVSERVICES_IMAGE_NAME.findall(text))
 

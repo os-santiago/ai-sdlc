@@ -2,6 +2,7 @@
 """Tests for the apt retry rules of image builds and CI (issue #1392)."""
 import io
 from pathlib import Path
+import shlex
 import shutil
 import sys
 import tempfile
@@ -351,6 +352,130 @@ class WorkflowRules(unittest.TestCase):
         found = findings({'.github/actions/a/action.yml': action})
         self.assertEqual(len(found), 1)
         self.assertIn('composite', found[0][2])
+
+
+# ------------------------------------------------ options as the shell passes them (#1516) ---
+
+SEPARATORS = (';', ' && ', ' || ', ' | ', ' # ')
+
+
+def shell_covered(script, persistent=False):
+    """The reference reading: shlex (posix, operators as punctuation, `#`
+    comments) splits the script into commands; the apt-get command is
+    covered by its last `-o Acquire::Retries=<n>` option word, or else by a
+    persistent configuration."""
+    lexer = shlex.shlex(script, posix=True, punctuation_chars='();<>|&\n')
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    commands, current = [], []
+    for token in lexer:
+        if token and all(char in '();<>|&\n' for char in token):
+            commands.append(current)
+            current = []
+        else:
+            current.append(token)
+    commands.append(current)
+    results = []
+    for words in commands:
+        if 'apt-get' not in words:
+            continue
+        value = None
+        rest = words[words.index('apt-get') + 1:]
+        for flag, setting in zip(rest, rest[1:]):
+            if flag == '-o' and setting.startswith('Acquire::Retries='):
+                value = setting.split('=', 1)[1]
+        results.append(persistent if value is None else int(value) > 0)
+    return all(results)
+
+
+def option_cases():
+    """(name, script) pairs: options hidden in another quoted argument, real
+    command boundaries and comments, each with the zero first or last."""
+    cases = []
+    for first, last in (('0', '3'), ('3', '0')):
+        for quote in ("'", '"'):
+            for separator in SEPARATORS:
+                cases.append(('embedded %s%s%s %s/%s' % (quote, separator.strip(), quote, first, last),
+                              'apt-get -o Acquire::Retries=%s -o %sFoo=x%s-o Acquire::Retries=%s suffix%s update'
+                              % (first, quote, separator, last, quote)))
+            cases.append(('quoted comment %s %s/%s' % (quote, first, last),
+                          'apt-get -o Acquire::Retries=%s -o %sFoo=x # text%s -o Acquire::Retries=%s update'
+                          % (first, quote, quote, last)))
+        for separator in SEPARATORS:
+            cases.append(('boundary %s %s/%s' % (separator.strip(), first, last),
+                          'apt-get -o Acquire::Retries=%s update%secho -o Acquire::Retries=%s'
+                          % (first, separator, last)))
+    return cases
+
+
+def checker_results(script):
+    """(Containerfile covered, workflow `run: |` covered) for one script."""
+    image = findings({'Containerfile': BASE + 'RUN ' + script + '\n'}) == []
+    step = workflow(JOB + '    - run: |\n        sudo %s\n' % script)
+    return image, findings({'.github/workflows/ci.yml': step}) == []
+
+
+class ShellDifferentialRules(unittest.TestCase):
+    """Generated apt commands checked against shlex (#1516 audit): the lint
+    must never pass a command the shell runs without retries."""
+
+    def test_no_generated_command_falsely_passes(self):
+        cases = option_cases()
+        self.assertGreaterEqual(len(cases), 30)
+        wrong = []
+        for name, script in cases:
+            expected = shell_covered(script)
+            for where, actual in zip(('Containerfile', 'workflow'), checker_results(script)):
+                if actual != expected:
+                    wrong.append((where, name, 'false pass' if actual else 'false finding'))
+        self.assertEqual(wrong, [])
+
+    def test_audit_findings(self):
+        # The second option is Foo: the text inside its quotes is not an
+        # option, so the last Acquire::Retries is 0 (#1516 audit 1).
+        script = "apt-get -o Acquire::Retries=0 -o 'Foo=x; -o Acquire::Retries=3 suffix' update"
+        self.assertEqual(checker_results(script), (False, False))
+        # A `#` inside quotes in a block scalar is not a comment: the zero
+        # after it still reaches apt (#1516 audit 2).
+        step = workflow(JOB + "    - run: |\n        sudo apt-get -o Acquire::Retries=3 -o 'Foo=x # text' "
+                              '-o Acquire::Retries=0 update\n')
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': step})), 1)
+
+    def test_nested_scripts_and_heredocs_are_read(self):
+        for script in ('sh -c "apt-get -o Acquire::Retries=0 update"',
+                       'echo "$(apt-get -o Acquire::Retries=0 update)"',
+                       'apt-get 2>&1 -o Acquire::Retries=0 update'):
+            self.assertEqual(checker_results(script), (False, False), script)
+        heredoc = workflow(JOB + "    - run: |\n        bash <<'EOF'\n        apt-get install -y curl\n"
+                                 '        EOF\n')
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': heredoc})), 1)
+        # An apostrophe in a here-document is data: it opens no quote that
+        # would hide the next command's option.
+        data = workflow(JOB + "    - run: |\n        cat <<'EOF' > notes\n        don't\n        EOF\n"
+                              "        sudo apt-get -o Acquire::Retries=3 install -y curl\n")
+        self.assertEqual(findings({'.github/workflows/ci.yml': data}), [])
+
+    def test_unreadable_text_fails_closed(self):
+        # An unclosed quote: only a persistent configuration it does not
+        # override covers the apt use.
+        line = BASE + "RUN apt-get -o Acquire::Retries=3 install 'curl\n"
+        self.assertEqual(len(findings({'Containerfile': line})), 1)
+        self.assertEqual(findings({'Containerfile': BASE + CONFIG + "RUN apt-get install 'curl\n"}), [])
+        # A YAML node outside the decoder's subset that mentions apt.
+        flow = workflow(JOB + '    - {run: "sudo apt-get -o Acquire::Retries=3 install -y curl"}\n')
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': flow})), 1)
+
+    def test_decoded_yaml_reaches_the_shell(self):
+        # YAML's quotes and folding are undone before the shell reads it.
+        for step in ('    - run: "sudo apt-get -o \'Acquire::Retries=3\' install -y curl"\n',
+                     "    - run: 'sudo apt-get -o \"Acquire::Retries=3\" install -y curl'\n",
+                     '    - run: >\n        sudo apt-get\n        -o Acquire::Retries=3 install -y curl\n',
+                     '    - "run": sudo apt-get -o Acquire::Retries=3 install -y curl\n'):
+            self.assertEqual(findings({'.github/workflows/ci.yml': workflow(JOB + step)}), [], step)
+        # A folded line break joins an option on the next line to the command.
+        joined = (STEP_CONFIG + '    - run: >\n        sudo apt-get install -y curl\n'
+                                '        -o Acquire::Retries=0\n')
+        self.assertEqual(len(findings({'.github/workflows/ci.yml': workflow(JOB + joined)})), 1)
 
 
 class Main(unittest.TestCase):

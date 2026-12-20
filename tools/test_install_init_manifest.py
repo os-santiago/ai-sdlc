@@ -10,6 +10,9 @@ import contextlib
 import io
 import json
 import os
+import random
+import re
+import shlex
 import subprocess
 from pathlib import Path
 import tempfile
@@ -2749,6 +2752,186 @@ jobs:
         with patch.object(init, 'main', return_value=0) as delegated:
             self.assertEqual(install.main(['init-manifest', '--repository', 'example/x']), 0)
         delegated.assert_called_once_with(['--repository', 'example/x'])
+
+
+# ------------------------------------------- run scalars, as the runner reads them (#1516) ---
+
+# Shell content of a `run:` step, one list item per line ('' = blank line).
+RUN_CONTENTS = (
+    ['echo # docker login'],
+    ['echo "#" && docker login -u u -p p'],
+    ["echo '#'; docker login -u u -p p"],
+    ['echo hi;# docker login'],
+    ['echo hi # note', 'docker login -u u -p p'],
+    ['echo hi # note', '', 'docker login -u u -p p'],
+    ['echo "docker login"'],
+    ['echo \\# x; docker login -u u -p p'],
+    ['echo hi', '  # note', 'docker login -u u -p p'],
+    ['echo # note', '  more', 'docker login -u u -p p'],
+    ['docker login -u u -p p # done'],
+    ['echo "a # b"', 'echo # docker login'],
+)
+
+
+def _double(text):
+    return text.replace('\\', '\\\\').replace('"', '\\"')
+
+
+# How a `run:` value is written: (style, YAML text of the step's lines).
+RUN_STYLES = (
+    ('literal', lambda lines: ['- run: |'] + ['    ' + line if line else '' for line in lines]),
+    ('folded', lambda lines: ['- run: >'] + ['    ' + line if line else '' for line in lines]),
+    ('plain', lambda lines: ['- run: ' + lines[0]] + ['    ' + line if line else '' for line in lines[1:]]),
+    ('plain-next-line', lambda lines: ['- run:'] + ['    ' + line if line else '' for line in lines]),
+    ('double', lambda lines: ['- run: "' + _double(lines[0])] + ['    ' + _double(line) for line in lines[1:]]
+                             + ['    "'] if len(lines) > 1 else ['- run: "%s"' % _double(lines[0])]),
+    ('double-escaped-newlines', lambda lines: ['- run: "%s"' % '\\n'.join(_double(line) for line in lines)]),
+    ('single', lambda lines: ["- run: '" + lines[0].replace("'", "''")]
+                             + ['    ' + line.replace("'", "''") for line in lines[1:]] + ["    '"]
+                             if len(lines) > 1 else ["- run: '%s'" % lines[0].replace("'", "''")]),
+    ('quoted-key-double', lambda lines: ['- "run": "%s"' % '\\n'.join(_double(line) for line in lines)]),
+    ('quoted-key-plain', lambda lines: ["- 'run': " + lines[0]] + ['    ' + line if line else '' for line in lines[1:]]),
+)
+
+
+def shell_logs_in(script):
+    """The reference reading: shlex (posix, with the shell's operators as
+    punctuation and `#` comments) finds the words `docker login` in a
+    command. An unclosed quote is a syntax error: nothing runs."""
+    lexer = shlex.shlex(script.replace('\\\n', ''), posix=True, punctuation_chars='();<>|&\n')
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    return any(a == 'docker' and b == 'login' for a, b in zip(tokens, tokens[1:]))
+
+
+def run_cases():
+    """(name, step lines, PyYAML's run value) for each generated run step
+    PyYAML accepts; the step sits at a job's `steps:` indentation."""
+    cases = []
+    for number, content in enumerate(RUN_CONTENTS):
+        for style, write in RUN_STYLES:
+            step = ['      ' + line if line else '' for line in write(content)]
+            try:
+                value = yaml.safe_load('\n'.join(['steps:'] + step) + '\n')['steps'][0]['run']
+            except (yaml.YAMLError, TypeError, KeyError):
+                continue  # GitHub would refuse the workflow: nothing to compare
+            if isinstance(value, str):
+                cases.append(('%s/%d' % (style, number), step, value))
+    return cases
+
+
+def differential(cases, covered):
+    """Counts of a coverage reading (step lines -> covered) against the
+    reference: match, false coverage, false warning."""
+    counts = {'match': 0, 'false coverage': [], 'false warning': []}
+    for name, step, value in cases:
+        expected, actual = shell_logs_in(value), covered(step)
+        if expected == actual:
+            counts['match'] += 1
+        else:
+            counts['false coverage' if actual else 'false warning'].append(name)
+    return counts
+
+
+def main_covered(step):
+    """main's reading before #1516: the raw text names a login."""
+    return bool(re.search(r'\bdocker/login-action\b|\bdocker\s+login\b', '\n'.join(step)))
+
+
+@unittest.skipIf(yaml is None, 'PyYAML is not installed')
+class RunScalarDifferentialTests(unittest.TestCase):
+    """Generated run steps (#1516 audit): PyYAML decodes each, shlex reads
+    the shell, and the scan must never call a step covered that is not."""
+
+    @staticmethod
+    def covered(step):
+        return init._anonymous_pulls(['    runs-on: ubuntu-latest', '    steps:'] + step) is None
+
+    def test_no_generated_run_step_is_falsely_covered(self):
+        cases = run_cases()
+        self.assertGreaterEqual(len(cases), 60)
+        counts = differential(cases, self.covered)
+        self.assertEqual(counts['false coverage'], [])
+        # Every generated case is inside the decoder's subset: it reads all
+        # of them as PyYAML and the shell do.
+        self.assertEqual(counts['false warning'], [])
+
+    def test_no_regression_against_main(self):
+        # Where main's raw-text reading was right, the decoded reading is too.
+        for name, step, value in run_cases():
+            if main_covered(step) == shell_logs_in(value):
+                self.assertEqual(self.covered(step), main_covered(step), name)
+
+    def test_audit_findings(self):
+        # A quoted key: its value is decoded on its own (#1516 audit 3).
+        self.assertFalse(self.covered(['      - "run": "echo # docker login"']))
+        self.assertTrue(self.covered(['      - "run": "echo; docker login"']))
+        # A folded scalar keeps YAML's folding: the blank line is a line
+        # break, so the login after `echo # note` runs (#1516 audit 4) ...
+        self.assertTrue(self.covered(['      - run: >', '          echo # note', '',
+                                      '          docker login -u u -p p']))
+        # ... and a more-indented line keeps its breaks, while a single break
+        # between ordinary lines folds into the comment.
+        self.assertTrue(self.covered(['      - run: >', '          echo # note', '            more',
+                                      '          docker login -u u -p p']))
+        self.assertFalse(self.covered(['      - run: >', '          echo # note',
+                                       '          docker login -u u -p p']))
+
+    def test_undecodable_nodes_cover_nothing(self):
+        # Outside the strict subset the scan fails closed: the login is not
+        # proven, so the warning stays.
+        for step in (['      - run: *login'],
+                     ['      - run: !!binary ZG9ja2VyIGxvZ2lu'],
+                     ['      - {run: docker login}'],
+                     ['      - run: |2', '            docker login'],
+                     ['      - run: "docker \\q login"'],
+                     ['      - run: docker login: now'],
+                     ['      - run: echo hi # c', '          docker login']):
+            self.assertFalse(self.covered(step), step)
+        # The anchor is only a name: the value is still read.
+        self.assertTrue(self.covered(['      - run: &login docker login -u u -p p']))
+
+
+@unittest.skipIf(yaml is None, 'PyYAML is not installed')
+class YamlDecoderDifferentialTests(unittest.TestCase):
+    """ci_text.decode_yaml against PyYAML on generated scalars: a value it
+    decodes must be PyYAML's (up to trailing blanks, which chomping
+    decides); anything else must be None (#1516)."""
+
+    ATOMS = ('echo', 'docker', 'login', ' ', ' ', '#', ' #', "'", '"', ':', ': ', '\\', '\\n', '\\x23', '\n',
+             '\n\n', '\n  ', '\n      ', '\n          ', '\n            ', 'a', '-', '- ', '|', '>', '&', '!', '*',
+             '{', '[', '\t', "''")
+    HEADS = ('run: ', 'run: |\n          ', 'run: >\n          ', 'run: >-\n          ', 'run: "', "run: '",
+             '"run": ', 'run:\n          ')
+
+    def test_generated_scalars_decode_as_pyyaml_or_not_at_all(self):
+        generator = random.Random(1516)
+        compared = 0
+        for _ in range(4000):
+            head = generator.choice(self.HEADS)
+            body = head + ''.join(generator.choice(self.ATOMS) for _ in range(generator.randint(1, 10)))
+            if head[-1] in '"\'':
+                body += generator.choice(('', head[-1])) + generator.choice(('', ' # c', '\n'))
+            document = 'steps:\n      - ' + body + '\n        shell: bash\n'
+            try:
+                step = yaml.safe_load(document)['steps'][0]
+                expected = step['run']
+            except (yaml.YAMLError, TypeError, KeyError, IndexError):
+                continue
+            if not isinstance(expected, str) or step.get('shell') != 'bash':
+                continue
+            nodes = init.ci_text.decode_yaml(document.splitlines()[1:])
+            run = [node for node in nodes if node.key == 'run']
+            self.assertEqual(len(run), 1, document)
+            self.assertEqual([node.value for node in nodes if node.key == 'shell'], ['bash'], document)
+            if run[0].value is not None:
+                compared += 1
+                self.assertEqual(run[0].value.rstrip(' \t\n'), expected.rstrip(' \t\n'), document)
+        self.assertGreater(compared, 1000)
 
 
 if __name__ == '__main__':
