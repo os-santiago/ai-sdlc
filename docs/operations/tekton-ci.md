@@ -405,13 +405,21 @@ the other modes keep the committed Task:
 2. The step rebuilds the referrer's exact bytes (the same head, image
    descriptor and tail as the read-back below) and checks that they hash to
    the digest oras reported. It refuses an `image.platform` that is not two
-   or three plain words.
+   or three plain words, or whose value read by the shell is not the whole
+   file byte for byte (`cmp`; a command substitution drops trailing line
+   feeds and NUL bytes).
 3. It pushes the OCI 1.1 referrers tag scheme index under
    `<module>:sha256-<image hex>`: one entry, the referrer's descriptor with
    its `artifactType`, its creation annotation, and the image's own
    platform. It replaces any earlier index of the image, so the tag names
    the SBOM referrer of the latest attach. Re-running the step for the same
-   image and document is idempotent (same referrer, same index).
+   image and document is idempotent (same referrer, same index). The index
+   is not merged: any other referrer listed under the same `sha256-<hex>`
+   tag (written by another tool into the delivery repository) is dropped
+   from it, and that referrer becomes undiscoverable and prunable. Only this
+   step writes referrers to the delivery namespace's repositories (Tekton
+   Chains stores signatures and attestations under its own `.sig` and
+   `.att` tags), so do not share that tag with other tools.
 4. The read-back runs unchanged: `oras discover` must list the referrer, and
    the served manifest must be exactly the expected one.
 

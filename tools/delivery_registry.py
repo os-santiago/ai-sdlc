@@ -293,6 +293,9 @@ _INTERNAL_INDEX = (
     '# else (no line feed: the words go into JSON as they are).\n'
     'platform=\n'
     'if [ -f image.platform ]; then platform="$(cat image.platform)"; fi\n'
+    '# The command substitution drops trailing line feeds and NUL bytes: the\n'
+    '# value must be the whole file, byte for byte (cmp), or it is refused.\n'
+    "if [ -f image.platform ] && ! printf '%s' \"$platform\" | cmp -s - image.platform; then platform=; fi\n"
     'case "$platform" in\n'
     "  '' | ' '* | *' ' | *'  '* | *[!abcdefghijklmnopqrstuvwxyz0123456789\\ ]*) platform=;;\n"
     'esac\n'

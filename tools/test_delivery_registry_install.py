@@ -451,7 +451,7 @@ class PushTaskTests(unittest.TestCase):
             work.joinpath('image.digest').write_text(image)
             work.joinpath('sbom.created').write_text('2024-12-20T02:00:00Z')
             if platform is not None:
-                work.joinpath('image.platform').write_text(platform)
+                work.joinpath('image.platform').write_bytes(platform.encode())
             work.joinpath('oci/blobs/sha256').mkdir(parents=True)
             work.joinpath('oci/blobs/sha256', image.split(':')[1]).write_bytes(IMAGE_MANIFEST)
             work.joinpath('oci/index.json').write_text(oci_index(image))
@@ -527,6 +527,10 @@ class PushTaskTests(unittest.TestCase):
                 ('a trailing space', 'linux amd64 ', None, 'names no os and architecture'),
                 ('a long word', 'linux ' + 'a' * 33, None, 'names no os and architecture'),
                 ('a glob', 'linux *', None, 'names no os and architecture'),
+                ('a trailing line feed', 'linux amd64\n', None, 'names no os and architecture'),
+                ('two trailing line feeds', 'linux amd64\n\n', None, 'names no os and architecture'),
+                ('a trailing NUL', 'linux amd64\x00', None, 'names no os and architecture'),
+                ('an embedded NUL', 'linux am\x0064', None, 'names no os and architecture'),
                 ('another referrer', 'linux amd64', 'sha256:' + '0' * 64, 'is not exactly the CycloneDX referrer')):
             with self.subTest(label=label):
                 result, calls, output, index, _, _ = self.run_internal_attach(platform, attached=attached)
@@ -534,6 +538,10 @@ class PushTaskTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertEqual((output, index), (None, None))
                 self.assertEqual([c.split(' ', 1)[0] for c in calls], ['login', 'attach'])
+                self.assertEqual(calls[0], "login image-registry.openshift-image-registry.svc:5000 --username "
+                                 "ai-sdlc-delivery-pusher --password-stdin --registry-config $HOME/config/config.json")
+                self.assertTrue(calls[1].startswith('attach --no-tty --distribution-spec v1.1-referrers-api '), calls[1])
+                self.assertEqual(len(calls), 2)
         # A refused index fails the step: no result, nothing read back.
         result, calls, output, _, _, _ = self.run_internal_attach(index_status=1)
         self.assertEqual((result.returncode, output), (1, None))
