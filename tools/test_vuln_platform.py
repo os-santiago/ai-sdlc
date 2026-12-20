@@ -1245,6 +1245,43 @@ class OpenPlatformIssueTests(unittest.TestCase):
                 self.assertEqual(read(text), {})
         self.assertEqual(read(base, 'closed'), {}, 'only an open issue reserves the BOM')
 
+    def test_a_manifest_the_marker_reader_rejects_never_yields_a_platform_issue(self):
+        """The #1523 audit: plan_platform must not group a manifest whose marker the reader
+        (clean_path) rejects — its open issue could never reserve the BOM, so every run would file
+        another. Such a manifest keeps the per-package path with a reason; the reader stays strict."""
+        def located(path):
+            alert_list = alerts()
+            for alert in alert_list:
+                alert['dependency']['manifest_path'] = path
+            index = fetch.build_index(REPO, SHA, {'tree': [{'type': 'blob', 'path': path}]})
+            return triage.deterministic(REPO, SHA, parsers.parse_dependabot_alerts(alert_list), index)
+
+        for path in ('apps/.git/pom.xml', 'apps/.Git/pom.xml', 'apps/.GIT/pom.xml'):
+            with self.subTest(manifest=path):
+                doc = located(path)
+                self.assertTrue(doc['findings'])
+                self.assertFalse(issues.clean_path(path))
+                held = by_name(doc, GUAVA)
+                first_doc = copy.deepcopy(doc)
+                first_doc['findings'] = [f for f in first_doc['findings'] if f['fingerprint'] != held['fingerprint']]
+                first = self.second_run(first_doc, [])
+                self.assertEqual(platform_issues(first), [])
+                entry = next(p for p in first['platform'] if p.get('manifest') == path)
+                self.assertEqual(entry['bom'], None)
+                self.assertTrue(entry['notCovered'])
+                self.assertTrue(all('not a clean repository path' in n['reason'] for n in entry['notCovered']),
+                                entry['notCovered'])
+                self.assertTrue(any(path in w and 'per-package path' in w for w in first['warnings']),
+                                first['warnings'])
+                # Pass two, with the first run's issues open: still no platform issue for the BOM.
+                existing = [{'number': n, 'state': 'open', 'user': {'login': 'intake-bot'}, 'body': i['body']}
+                            for n, i in enumerate(first['issues'], 7)]
+                self.assertEqual(platform_issues(self.second_run(doc, existing)), [])
+        # Control: the clean look-alikes still plan exactly one platform issue.
+        for path in ('apps/pom.xml', 'apps/.github-x/pom.xml', 'apps/_git/pom.xml'):
+            with self.subTest(manifest=path):
+                self.assertEqual(len(platform_issues(self.second_run(located(path), []))), 1)
+
 
 # ------------------------------------------------------------- reserved expression names (#1498 audit round 4)
 

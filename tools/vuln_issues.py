@@ -786,7 +786,9 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None):
     does not fix it, in the warnings and the issue body. open_upgrades is
     existing_platform_upgrades(): while an open platform-upgrade issue exists for a manifest
     and BOM, that BOM is excluded from planning — a second open issue would ask to change the
-    same installed BOM version — and its findings keep the per-package path with a reason."""
+    same installed BOM version — and its findings keep the per-package path with a reason. A
+    manifest that is not a clean path is never planned either: the marker reader rejects it, so
+    its issue could not reserve the BOM."""
     issues, covered, summary, warnings = [], set(), [], []
     if not platform:
         return issues, covered, summary, warnings
@@ -796,6 +798,14 @@ def plan_platform(candidates, platform, policy, project, open_upgrades=None):
         manifest = finding['component']['manifest']
         context = platform['manifests'].get(manifest) if platform_bom.eligible(finding) else None
         if context is None:
+            continue
+        if not clean_path(manifest):
+            # The platform marker of such an issue is rejected by existing_platform_upgrades (it
+            # stays strict), so an open issue could never reserve the BOM and every run would file
+            # another one: the finding keeps the per-package path instead.
+            skipped.setdefault(manifest, []).append({'finding': finding['id'], 'reason': (
+                'the manifest is not a clean repository path (project cleanPath), so an open '
+                'platform-upgrade issue for it could not reserve its BOM')})
             continue
         index, reason = platform_bom.assign(finding, context)
         if index is None:
