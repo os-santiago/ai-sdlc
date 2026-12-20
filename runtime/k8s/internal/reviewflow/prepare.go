@@ -100,6 +100,9 @@ type prepared struct {
 	// changes is the verified candidate's changed hunks, which the review
 	// broker puts first in a compressed read of a changed file (#1026).
 	changes reviewview.Changes
+	// criteria is the number of acceptance criteria the review was given
+	// (the bound for a finding's criterion index, issue #1504).
+	criteria int
 }
 
 // reviewItems returns the review context of an external review repair
@@ -274,7 +277,7 @@ func prepare(ctx context.Context, db *store.DB, policy verificationflow.PolicyLo
 		return prepared{}, ErrReview
 	}
 	run := store.ReviewRun{ID: store.ReviewID(id, authority.Digest(raw), a.ProfileSHA256, config.Digest(), authority.Digest(assignment)), VerificationID: id, CandidateID: command.CandidateID, WorkItem: command.WorkItemID, BehaviorDigest: authority.Digest(raw), ProfileDigest: a.ProfileSHA256, ConfigurationDigest: config.Digest(), AssignmentDigest: authority.Digest(assignment), ExpiresAt: time.UnixMilli(command.ExpiresAt)}
-	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items, changes: changes}, nil
+	return prepared{run: run, command: command, binding: podtransport.Binding{Namespace: config.Namespace, WorkerImage: config.WorkerImage, MailboxImage: config.MailboxImage, RuntimeClass: config.SandboxRuntimeClass(), Assignment: assignment, Profile: config.Profile, ADev: config.ADev}, source: sourceRaw, tree: treeDigest, config: config, items: items, changes: changes, criteria: len(a.AcceptanceCriteria)}, nil
 }
 
 type currentAuthority struct {
@@ -467,9 +470,16 @@ func dependencyVersionsNote(body string, b verificationflow.BehaviorProof) strin
 	}
 	note := "\n\nThe candidate changes dependency versions in pom.xml (nothing else in those files): " + dependencyVersionList(d.Summary.DependencyVersionChanges) +
 		". Judge whether this is the update the issue asks for; a release missing from the offline dependency cache would have failed the candidate run."
+	for _, c := range d.Summary.DependencyVersionChanges {
+		if c.Added {
+			note += " The added BOM import is accepted only because the issue names exactly this advised dependency override (issue #1531); dependency maintenance mode never accepts it, so it passed on a test that fails on the base code and passes with the candidate, but the rules do not check what that test asserts. Check that the new test asserts the resolved version of the advised package, not only a code change, and judge whether the import is the one the issue names."
+			break
+		}
+	}
 	var other []project.DependencyVersionChange
 	for _, c := range d.Summary.DependencyVersionChanges {
-		if !repositorytests.Upgrade(c) {
+		// An advised override's added import is named as such above.
+		if !repositorytests.Upgrade(c) && !c.Added {
 			other = append(other, c)
 		}
 	}
@@ -505,6 +515,10 @@ func dependencyVersionList(changes []project.DependencyVersionChange) string {
 		}
 		section := ""
 		switch {
+		case c.Added:
+			part := fmt.Sprintf("%s %s:%s (advised override: BOM import added to dependencyManagement ahead of every other BOM import, as the issue's advised override names; moves all versions it manages) added at %s", c.Path, c.GroupID, c.ArtifactID, c.To)
+			parts, size = append(parts, part), size+len(part)
+			continue
 		case c.Plugin:
 			section = " (build plugin, moved with the platform BOM)"
 		case c.BOM:

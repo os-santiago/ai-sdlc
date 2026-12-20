@@ -1,0 +1,335 @@
+{
+  "comment": "Shared decision table for SCC's ACTION_MARKUP_RE mirrors (issue #894): modelmailbox embeddedMarkup (Go RE2, the reference) and codexcli_openai_wrapper.EMBEDDED_MARKUP (Python re) must both decide every case as markup says. Read by tool_surface_linux_test.go and tools/test_codexcli_openai_wrapper.py.",
+  "cases": [
+    {
+      "content": "<tool_call>",
+      "markup": true,
+      "why": "plain tag"
+    },
+    {
+      "content": "<TOOL_CALL name=\"x\">",
+      "markup": true,
+      "why": "ASCII case folding"
+    },
+    {
+      "content": "</ns:Function_Calls>",
+      "markup": true,
+      "why": "closing namespaced tag"
+    },
+    {
+      "content": "<|CHANNEL|>",
+      "markup": true,
+      "why": "harmony channel marker"
+    },
+    {
+      "content": "<\u0130nvoke>",
+      "markup": false,
+      "why": "U+0130 does not fold to i in RE2"
+    },
+    {
+      "content": "<\u0131nvoke>",
+      "markup": false,
+      "why": "U+0131 does not fold to i in RE2"
+    },
+    {
+      "content": "<invo\u212ae>",
+      "markup": true,
+      "why": "Kelvin sign folds to k in RE2"
+    },
+    {
+      "content": "<function_call\u017f>",
+      "markup": true,
+      "why": "long s folds to s (function_call still bounded)"
+    },
+    {
+      "content": "<function_calls>",
+      "markup": true,
+      "why": "function_calls"
+    },
+    {
+      "content": "<tool_\u212aall>",
+      "markup": false,
+      "why": "Kelvin sign is not c"
+    },
+    {
+      "content": "<tool_call\u00e9>",
+      "markup": true,
+      "why": "non-ASCII letter after tag is a boundary in RE2"
+    },
+    {
+      "content": "<invoke\u00e9",
+      "markup": true,
+      "why": "e-acute after invoke"
+    },
+    {
+      "content": "<function_call\u0101",
+      "markup": true,
+      "why": "a-macron after function_call"
+    },
+    {
+      "content": "<invoke\u0663",
+      "markup": true,
+      "why": "Arabic-Indic digit after invoke"
+    },
+    {
+      "content": "<invoker>",
+      "markup": false,
+      "why": "ASCII letter after tag is no boundary"
+    },
+    {
+      "content": "<tool_call_x>",
+      "markup": false,
+      "why": "underscore after tag is no boundary"
+    },
+    {
+      "content": "<invoke1>",
+      "markup": false,
+      "why": "digit after tag is no boundary"
+    },
+    {
+      "content": "<invoke-x>",
+      "markup": true,
+      "why": "hyphen after tag is a boundary"
+    },
+    {
+      "content": "<invoke",
+      "markup": true,
+      "why": "end of text is a boundary"
+    },
+    {
+      "content": "<function_calls\u017fx",
+      "markup": true,
+      "why": "long s after function_calls is a boundary (it is not ASCII)"
+    },
+    {
+      "content": "<function_callsx",
+      "markup": false,
+      "why": "ASCII letter after function_calls"
+    },
+    {
+      "content": "<a\u00e9:invoke>",
+      "markup": false,
+      "why": "non-ASCII letter in namespace"
+    },
+    {
+      "content": "<\u00e9a:invoke>",
+      "markup": false,
+      "why": "namespace may not start with a non-ASCII letter"
+    },
+    {
+      "content": "<\u00e9:invoke>",
+      "markup": false,
+      "why": "namespace starting with non-ASCII letter"
+    },
+    {
+      "content": "<a\u212a:invoke>",
+      "markup": true,
+      "why": "Kelvin sign folds into the namespace class"
+    },
+    {
+      "content": "<\u017f:tool_call>",
+      "markup": true,
+      "why": "long s starts a namespace"
+    },
+    {
+      "content": "<a\u0663:invoke>",
+      "markup": false,
+      "why": "non-ASCII digit in namespace"
+    },
+    {
+      "content": "<x-1_Y:invoke>",
+      "markup": true,
+      "why": "hyphen, digit, underscore in namespace"
+    },
+    {
+      "content": "<1x:invoke>",
+      "markup": false,
+      "why": "namespace starting with a digit"
+    },
+    {
+      "content": "<_x:invoke>",
+      "markup": false,
+      "why": "namespace starting with underscore"
+    },
+    {
+      "content": "<a:b:invoke>",
+      "markup": false,
+      "why": "two namespaces"
+    },
+    {
+      "content": "<\u0130x:invoke>",
+      "markup": false,
+      "why": "U+0130 does not start a namespace"
+    },
+    {
+      "content": "<x\u0131:invoke>",
+      "markup": false,
+      "why": "U+0131 is not in the namespace class"
+    },
+    {
+      "content": "<function name=\"x\">",
+      "markup": true,
+      "why": "space"
+    },
+    {
+      "content": "<function\tname>",
+      "markup": true,
+      "why": "tab"
+    },
+    {
+      "content": "<function\nname>",
+      "markup": true,
+      "why": "newline"
+    },
+    {
+      "content": "<function\u000bname>",
+      "markup": true,
+      "why": "vertical tab (listed explicitly)"
+    },
+    {
+      "content": "<function\fname>",
+      "markup": true,
+      "why": "form feed"
+    },
+    {
+      "content": "<function\rname>",
+      "markup": true,
+      "why": "carriage return"
+    },
+    {
+      "content": "<function\u00a0name>",
+      "markup": true,
+      "why": "U+00A0 (listed)"
+    },
+    {
+      "content": "<function\u2028name>",
+      "markup": true,
+      "why": "U+2028 (listed)"
+    },
+    {
+      "content": "<function\u2029",
+      "markup": true,
+      "why": "U+2029 (listed)"
+    },
+    {
+      "content": "<function\u1680",
+      "markup": true,
+      "why": "U+1680"
+    },
+    {
+      "content": "<function\u2000",
+      "markup": true,
+      "why": "U+2000"
+    },
+    {
+      "content": "<function\u200a",
+      "markup": true,
+      "why": "U+200A"
+    },
+    {
+      "content": "<function\u202f",
+      "markup": true,
+      "why": "U+202F"
+    },
+    {
+      "content": "<function\u205f",
+      "markup": true,
+      "why": "U+205F"
+    },
+    {
+      "content": "<function\u3000",
+      "markup": true,
+      "why": "U+3000"
+    },
+    {
+      "content": "<function\ufeff",
+      "markup": true,
+      "why": "U+FEFF"
+    },
+    {
+      "content": "<function=x>",
+      "markup": true,
+      "why": "equals"
+    },
+    {
+      "content": "<function>",
+      "markup": true,
+      "why": "closing angle"
+    },
+    {
+      "content": "<function\u0085name>",
+      "markup": false,
+      "why": "U+0085 is not in the RE2 class"
+    },
+    {
+      "content": "<function\u001cname>",
+      "markup": false,
+      "why": "U+001C is not in the RE2 class"
+    },
+    {
+      "content": "<function\u001f",
+      "markup": false,
+      "why": "U+001F"
+    },
+    {
+      "content": "<function\u200b",
+      "markup": false,
+      "why": "U+200B zero-width space"
+    },
+    {
+      "content": "<function\u180e",
+      "markup": false,
+      "why": "U+180E"
+    },
+    {
+      "content": "<functional>",
+      "markup": false,
+      "why": "ASCII letter after function"
+    },
+    {
+      "content": "<functions>",
+      "markup": false,
+      "why": "functions list"
+    },
+    {
+      "content": "<function\u00e9>",
+      "markup": false,
+      "why": "non-ASCII letter after function"
+    },
+    {
+      "content": "<tool_call\u0085",
+      "markup": true,
+      "why": "U+0085 after tag is a boundary"
+    },
+    {
+      "content": "<tool_call\u00a0x",
+      "markup": true,
+      "why": "U+00A0 after tag"
+    },
+    {
+      "content": "<invoke\u2028",
+      "markup": true,
+      "why": "U+2028 after tag"
+    },
+    {
+      "content": "<\u00a0invoke>",
+      "markup": false,
+      "why": "whitespace between < and tag"
+    },
+    {
+      "content": "<ns:\u2028invoke>",
+      "markup": false,
+      "why": "whitespace after namespace"
+    },
+    {
+      "content": "Use `List<String>` and <b>bold</b>; tool_call and invoke as words.",
+      "markup": false,
+      "why": "prose"
+    },
+    {
+      "content": "",
+      "markup": false,
+      "why": "empty"
+    }
+  ]
+}

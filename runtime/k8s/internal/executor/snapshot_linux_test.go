@@ -11,10 +11,11 @@ import (
 )
 
 type snapshotFixture struct {
-	t      *testing.T
-	parent string
-	repo   string
-	ctx    context.Context
+	t        *testing.T
+	parent   string
+	repo     string
+	ctx      context.Context
+	baseline string // the baseline commit id InitializeBaseline resolved
 }
 
 // newSnapshotFixture commits files as the baseline; the executable ones are
@@ -42,9 +43,11 @@ func newSnapshotFixture(t *testing.T, files map[string]string, executable ...str
 			t.Fatal(err)
 		}
 	}
-	if err := InitializeBaseline(ctx, parent, t.TempDir()); err != nil {
+	baseline, err := InitializeBaseline(ctx, parent, t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
+	f.baseline = baseline
 	return f
 }
 
@@ -112,7 +115,7 @@ func TestSnapshotRestoresTheFinishedCandidateExactly(t *testing.T) {
 	f.write("m/src/C.java", "class C {}\n")
 	f.write("target/kept.log", "built\n")
 	want := f.files()
-	s, err := snapshotWorkspace(f.ctx, f.parent)
+	s, err := snapshotWorkspace(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +158,7 @@ func TestSnapshotRestoreIgnoresTheContinuationsRulesAndLinks(t *testing.T) {
 	f := newSnapshotFixture(t, map[string]string{"m/src/A.java": "class A {}\n"})
 	f.write("m/src/A.java", "class A { int x; }\n")
 	want := f.files()
-	s, err := snapshotWorkspace(f.ctx, f.parent)
+	s, err := snapshotWorkspace(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +232,7 @@ func TestSnapshotAllocationStaysBoundedForLargeFiles(t *testing.T) {
 	f.write("a.txt", "changed\n")
 	var s *workspaceSnapshot
 	var err error
-	if got := allocated(func() { s, err = snapshotWorkspace(f.ctx, f.parent) }); err != nil || got > 64<<20 {
+	if got := allocated(func() { s, err = snapshotWorkspace(f.ctx, f.parent, f.baseline) }); err != nil || got > 64<<20 {
 		t.Fatalf("snapshot with ignored 1 GiB output: %v, %d bytes allocated", err, got)
 	}
 	if e := s.entries["target/huge.bin"]; !e.ignored || e.blob != "" {
@@ -240,7 +243,7 @@ func TestSnapshotAllocationStaysBoundedForLargeFiles(t *testing.T) {
 		t.Fatalf("restore: %v, %d bytes allocated", err, got)
 	}
 	sparse("big.bin", 1<<30)
-	if got := allocated(func() { _, err = snapshotWorkspace(f.ctx, f.parent) }); err == nil || got > 64<<20 {
+	if got := allocated(func() { _, err = snapshotWorkspace(f.ctx, f.parent, f.baseline) }); err == nil || got > 64<<20 {
 		t.Fatalf("snapshot over the cap: %v, %d bytes allocated", err, got)
 	}
 }
@@ -251,7 +254,7 @@ func TestSnapshotRefusesAnOversizedCandidate(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.repo, "big.bin"), big, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := snapshotWorkspace(f.ctx, f.parent); err == nil {
+	if _, err := snapshotWorkspace(f.ctx, f.parent, f.baseline); err == nil {
 		t.Fatal("kept more than MaxSnapshotBytes")
 	}
 }
@@ -262,7 +265,7 @@ func TestSnapshotRestoreRemovesANestedGitDirectory(t *testing.T) {
 	f := newSnapshotFixture(t, map[string]string{"m/A.java": "class A {}\n"})
 	f.write("m/A.java", "class A { int x; }\n")
 	want := f.files()
-	s, err := snapshotWorkspace(f.ctx, f.parent)
+	s, err := snapshotWorkspace(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +285,7 @@ func TestSnapshotRestoreRemovesANestedGitDirectory(t *testing.T) {
 // outside it.
 func TestSnapshotRefusesALinkedRepositoryRoot(t *testing.T) {
 	f := newSnapshotFixture(t, map[string]string{"a.txt": "a\n"})
-	s, err := snapshotWorkspace(f.ctx, f.parent)
+	s, err := snapshotWorkspace(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +312,7 @@ func TestSnapshotRefusesALinkedRepositoryRoot(t *testing.T) {
 // treats a file of another size as changed without reading it.
 func TestSnapshotHandlesHugeSparseFilesPromptly(t *testing.T) {
 	f := newSnapshotFixture(t, map[string]string{"a.txt": "a\n", "base.bin": "small\n"})
-	s, err := snapshotWorkspace(f.ctx, f.parent)
+	s, err := snapshotWorkspace(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +333,7 @@ func TestSnapshotHandlesHugeSparseFilesPromptly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(f.ctx, 500*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	if _, err := snapshotWorkspace(ctx, f.parent); err == nil {
+	if _, err := snapshotWorkspace(ctx, f.parent, f.baseline); err == nil {
 		t.Fatal("kept a 64 GiB file")
 	}
 	if ctx.Err() != nil {
@@ -363,7 +366,7 @@ func TestSnapshotRestoresTheTopLevelGitfile(t *testing.T) {
 	if err != nil {
 		t.Fatal("baseline wrote no gitfile", err)
 	}
-	s, err := snapshotWorkspace(f.ctx, f.parent)
+	s, err := snapshotWorkspace(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +397,7 @@ func TestSnapshotHashingReusesItsBuffer(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	s, err := snapshotWorkspace(f.ctx, f.parent)
+	s, err := snapshotWorkspace(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +416,7 @@ func TestSnapshotRestoreRemovesANonRegularIgnoredPath(t *testing.T) {
 	f := newSnapshotFixture(t, map[string]string{".gitignore": "target/\n", "a.txt": "a\n"})
 	f.write("target/result.log", "built\n")
 	f.write("target/other.log", "built\n")
-	s, err := snapshotWorkspace(f.ctx, f.parent)
+	s, err := snapshotWorkspace(f.ctx, f.parent, f.baseline)
 	if err != nil {
 		t.Fatal(err)
 	}

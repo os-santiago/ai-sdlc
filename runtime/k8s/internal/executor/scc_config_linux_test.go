@@ -180,7 +180,9 @@ func TestRunFailsClosedOnARefusedConfigurationCopy(t *testing.T) {
 	run := text[strings.Index(text, "func Run("):]
 	run = run[:strings.Index(run, "\n}\n")]
 	for _, want := range []string{
-		"sccConfig := &configCopy{want: config}",
+		// The verified configuration (SCCToolConfiguration of the same
+		// inputs) plus the resolved baseline for the tools server.
+		"sccConfig := &configCopy{want: sccRunConfiguration(p, a.Toolchain, a.Tools, baseline)}",
 		"if sccConfig.refresh() != nil {\n\t\treturn 1",
 		"config: sccConfig}",
 		"if sccConfig.refused {\n\t\treturn 1",

@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
 // FlowConsoleComponent is the optional read-only observer of the journal
@@ -93,13 +95,18 @@ var flowConsoleColumns = map[string][]string{
 	// longer selects, the closed reason, its supersession state and times.
 	// The pull request, branch and comment ID are never granted.
 	"merge_strandings": {"publication_id", "repository", "issue_number", "reason", "state", "first_observed_at", "observed_at", "finished_at"},
+	// Review findings (0086): the enumerated findings of a request for
+	// changes, each an acceptance criterion index, a category and a
+	// severity from closed sets. The reviewer's text (review_feedback) is
+	// never granted.
+	"review_findings": {"review_id", "ordinal", "criterion", "category", "severity"},
 }
 
 // flowConsoleOptionalTables are read only when the console holds their
 // column grants: an installation whose roles were provisioned before these
 // grants existed still shows every other stage (FlowJournal.Partial says
 // the rest is missing) instead of failing the whole read.
-var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings"}
+var flowConsoleOptionalTables = []string{"tool_calls", "external_review_rounds", "external_review_replies", "external_repair_executions", "execution_repairs", "verification_repair_handoffs", "verification_stops", "delivery_runs", "delivery_effects", "delivery_quarantine_clears", "intake_lane_holds", "merge_strandings", "review_findings"}
 
 // FlowConsoleGrants returns the column grants in a stable order.
 func FlowConsoleGrants() []string {
@@ -344,6 +351,11 @@ type FlowVerdict struct {
 	// recorded before 0050, an expiry, a rejection or a passed request.
 	StoppedAt *time.Time
 	Decision  string
+	// Review only, from review_findings (0086) when readable: the
+	// enumerated findings of a request for changes, in the reviewer's
+	// order (issue #1504). Nil for any other verdict and for a review
+	// recorded before 0086 or whose reviewer wrote no finding line.
+	Findings []reviewresult.Finding
 }
 
 // FlowStranding is a publication the merge loop no longer selects because
@@ -490,6 +502,9 @@ func ReadFlowJournal(ctx context.Context, db *DB, since time.Time, limit int) (F
 	}
 	if readable["merge_strandings"] {
 		r.strandings(&j)
+	}
+	if readable["review_findings"] {
+		r.reviewFindings(&j)
 	}
 	j.Partial = len(readable) < len(flowConsoleOptionalTables) || (readable["intake_lane_holds"] && !heldDecision)
 	if r.err != nil {
@@ -921,6 +936,44 @@ func (r *flowReader) verificationStops(j *FlowJournal) {
 		}
 		return nil
 	})
+}
+
+// reviewFindings attaches each listed review's enumerated findings
+// (review_findings, 0086) to its verdict, in ordinal order. It reads every
+// finding of the listed reviews, never cut by the row limit: the schema
+// holds at most reviewresult.MaxFindings per review, so the read is bounded
+// by the listed reviews alone and a review never shows part of its
+// findings. A row outside the closed sets (never written by the verifier)
+// is skipped.
+func (r *flowReader) reviewFindings(j *FlowJournal) {
+	if r.err != nil || len(j.Reviews) == 0 {
+		return
+	}
+	index := make(map[string]int, len(j.Reviews))
+	ids := make([]string, 0, len(j.Reviews))
+	for i, v := range j.Reviews {
+		index[v.ID] = i
+		ids = append(ids, v.ID)
+	}
+	rows, err := r.tx.QueryContext(r.ctx, `SELECT f.review_id,f.criterion,f.category,f.severity FROM review_findings f
+ WHERE f.review_id=ANY($1::text[]) ORDER BY f.review_id,f.ordinal LIMIT $2`, ids, len(ids)*reviewresult.MaxFindings)
+	if err != nil {
+		r.err = err
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var f reviewresult.Finding
+		if err := rows.Scan(&id, &f.Criterion, &f.Category, &f.Severity); err != nil {
+			r.err = err
+			return
+		}
+		if i, ok := index[id]; ok && f.Valid() {
+			j.Reviews[i].Findings = append(j.Reviews[i].Findings, f)
+		}
+	}
+	r.err = rows.Err()
 }
 
 // deliveries reads the delivery journal: runs created since the window

@@ -465,7 +465,12 @@ func finishedRun(name, succeeded, commit, image string, exitCode int) map[string
 		"skipped": 0, "failingTests": []string{}, "compilerErrors": []string{}, "missingDependencies": false, "truncated": false})
 	results := []any{map[string]any{"name": "commit", "value": commit}, map[string]any{"name": "summary", "value": string(summary)}}
 	if image != "" {
-		results = append(results, map[string]any{"name": "image", "value": image})
+		// The image pipeline's SBOM results (oci-image-append attach and sbom
+		// steps): the controller does not read them yet and must accept them.
+		results = append(results, map[string]any{"name": "image", "value": image},
+			map[string]any{"name": "sbom", "value": strings.SplitN(image, "@", 2)[0] + "@sha256:" + strings.Repeat("e", 64)},
+			map[string]any{"name": "sbom-sha256", "value": "sha256:" + strings.Repeat("9", 64)},
+			map[string]any{"name": "sbom-components", "value": "381"})
 	}
 	return map[string]any{"metadata": map[string]any{"name": name, "uid": runUID},
 		"status": map[string]any{"conditions": []any{map[string]any{"type": "Succeeded", "status": succeeded}}, "results": results}}

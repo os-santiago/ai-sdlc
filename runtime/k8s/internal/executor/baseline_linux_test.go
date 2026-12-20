@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,7 +32,8 @@ func TestBaselineIncludesIgnoredSourceAndDisablesAmbientGit(t *testing.T) {
 	t.Setenv("GIT_CONFIG_VALUE_0", "/must-not-be-used")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := InitializeBaseline(ctx, parent, t.TempDir()); err != nil {
+	baseline, err := InitializeBaseline(ctx, parent, t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("/usr/bin/git", "ls-files", "--error-unmatch", "ignored.txt")
@@ -51,6 +53,11 @@ func TestBaselineIncludesIgnoredSourceAndDisablesAmbientGit(t *testing.T) {
 	branch, _ := exec.Command("/usr/bin/git", "-C", repo, "symbolic-ref", "HEAD").Output()
 	if len(head) == 0 || string(head) != string(ref) || string(branch) == BaselineRef+"\n" {
 		t.Fatalf("baseline ref %q head %q branch %q", ref, head, branch)
+	}
+	// The returned baseline commit id is what the ref resolved to while the
+	// Git directory was still trusted; callers pass it on, never the ref.
+	if baseline != strings.TrimSpace(string(ref)) {
+		t.Fatalf("returned baseline %q, ref %q", baseline, ref)
 	}
 	b, err := workspacebundle.Export(parent, "0123456789012345678901234567890123456789")
 	if err != nil || len(b.Files) != 3 {

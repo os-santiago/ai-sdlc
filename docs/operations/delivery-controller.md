@@ -1272,7 +1272,10 @@ The registry's own policy (production role) admits the controller's pods.
 
 **Credentials.** The controller mounts no Secret: no identity, no push
 credential, no forge credential. Pulls from the registry are anonymous. The
-push credential stays mounted only in the `oci-image-append` push step.
+push credential stays mounted only in the `oci-image-append` push and attach
+steps. The image pipeline also returns the image's SBOM referrer, its SHA-256
+and component count ([Delivery SBOM](tekton-ci.md#delivery-sbom)); the
+controller does not read these results yet.
 
 ## Limits
 

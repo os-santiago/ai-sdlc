@@ -118,6 +118,33 @@ func TestToolProfileConfiguresSCCAndMailbox(t *testing.T) {
 	if last := cfg.Permissions.AutoApprove[len(cfg.Permissions.AutoApprove)-1]; last != "mcp__ai-sdlc__build_test" {
 		t.Fatal("tool not auto-approved", cfg.Permissions.AutoApprove)
 	}
+	// The projected configuration carries no baseline; the copy SCC reads
+	// for a run sets it in the tools server's own env (issue #894): SCC
+	// spawns MCP servers with its scrubbed base environment plus only that
+	// env, so a variable in SCC's environment would never reach the server.
+	if strings.Contains(string(SCCToolConfiguration(p, nil, toolSpecFixture())), generatortools.BaselineCommitEnv) ||
+		string(sccRunConfiguration(p, nil, toolSpecFixture(), "")) != string(SCCToolConfiguration(p, nil, toolSpecFixture())) {
+		t.Fatal("baseline in the projected configuration")
+	}
+	const baseline = "0123456789abcdef0123456789abcdef01234567"
+	var run struct {
+		MCP struct {
+			Servers map[string]map[string]json.RawMessage `json:"servers"`
+		} `json:"mcp"`
+		RunShell struct {
+			AllowedEnvVars []string `json:"allowedEnvVars"`
+		} `json:"run_shell"`
+	}
+	if json.Unmarshal(sccRunConfiguration(p, nil, toolSpecFixture(), baseline), &run) != nil {
+		t.Fatal("run config")
+	}
+	var env map[string]string
+	if json.Unmarshal(run.MCP.Servers[ToolServerName]["env"], &env) != nil || len(env) != 1 || env[generatortools.BaselineCommitEnv] != baseline {
+		t.Fatal("tools server env", env)
+	}
+	if slices.Contains(run.RunShell.AllowedEnvVars, generatortools.BaselineCommitEnv) {
+		t.Fatal("baseline offered to run_shell", run.RunShell.AllowedEnvVars)
+	}
 	for _, plain := range []string{string(SCCConfiguration(p, nil)), string(SCCToolConfiguration(profileFixture(), nil, toolSpecFixture()))} {
 		if strings.Contains(plain, "mcp") {
 			t.Fatal("tools offered without both the profile and the manifest")

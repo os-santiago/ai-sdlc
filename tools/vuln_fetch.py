@@ -393,21 +393,79 @@ def repository_index(client, repository, revision=None):
     return build_index(repository, revision, tree)
 
 
+SYMLINK_MODE = '120000'
+
+
+# Directories of vendored third-party code: a marker below one is not a repository module. Matched
+# against whole path components (vuln_parsers.VENDOR_DIRECTORIES mirrors this).
+VENDOR_DIRECTORIES = ('node_modules',)
+
+
+def _modules(paths):
+    """Module roots: the directories of the module markers, excluding any path with a vendor directory
+    component (my_node_modules/ is a module, node_modules/ and a/node_modules/ are not)."""
+    return sorted({p.rsplit('/', 1)[0] for p in paths
+                   if '/' in p and p.rsplit('/', 1)[1] in MODULE_MARKERS
+                   and not any(part in VENDOR_DIRECTORIES for part in p.split('/')[:-1])})
+
+
+def _legacy_modules(paths):
+    """The module list indexes held before #1538, which excluded "node_modules/" as a substring.
+    Accepted on validation only; the validated index carries the rebuilt list (_modules)."""
+    return sorted({p.rsplit('/', 1)[0] for p in paths
+                   if '/' in p and p.rsplit('/', 1)[1] in MODULE_MARKERS and 'node_modules/' not in p})
+
+
 def build_index(repository, revision, tree):
-    paths = sorted(e['path'] for e in tree['tree']
-                   if isinstance(e, dict) and e.get('type') == 'blob' and isinstance(e.get('path'), str)
-                   and schema.PATH.fullmatch(e['path']))
+    """The index of one commit's tree. truncated and unindexed record whether the paths are the
+    whole tree: unindexed counts the entries the paths cannot stand for (a path outside the path
+    grammar, a submodule, a symbolic link, a malformed entry), so a consumer that infers from the
+    absence of a file can refuse to."""
+    paths, unindexed = [], 0
+    for entry in tree['tree']:
+        kind = entry.get('type') if isinstance(entry, dict) else None
+        if kind == 'tree' and isinstance(entry.get('path'), str) and schema.PATH.fullmatch(entry['path']):
+            continue
+        if kind == 'blob' and isinstance(entry.get('path'), str) and schema.PATH.fullmatch(entry['path']):
+            paths.append(entry['path'])
+            if entry.get('mode') == SYMLINK_MODE:
+                unindexed += 1  # a link may stand for a directory whose files are not listed
+            continue
+        unindexed += 1
+    paths = sorted(set(paths))
     if len(paths) > MAX_INDEX_PATHS:
         raise FetchError('Repository tree exceeds the path bound')
-    modules = sorted({p.rsplit('/', 1)[0] for p in paths
-                      if '/' in p and p.rsplit('/', 1)[1] in MODULE_MARKERS and 'node_modules/' not in p})
-    return {'schema': INDEX, 'repository': repository, 'revision': revision, 'truncated': bool(tree.get('truncated')),
-            'modules': modules, 'paths': paths}
+    # Completeness is certified only by GitHub's literal false; true is truncated, and anything else
+    # (omitted, null, 0, "false") is recorded as not certified (None).
+    truncated = tree.get('truncated')
+    truncated = truncated if isinstance(truncated, bool) else None
+    return {'schema': INDEX, 'repository': repository, 'revision': revision, 'truncated': truncated,
+            'unindexed': unindexed, 'modules': _modules(paths), 'paths': paths}
 
 
 def validate_index(index):
+    """A validated copy of a serialized index: every entry is checked and every derived field is
+    rebuilt from the paths. Fields this module does not write, such as in-memory caches, are dropped.
+    truncated (true, false, or null for not certified) and unindexed may be absent (indexes written
+    before they existed): consumers then treat completeness as unproven. A module list written by the
+    earlier substring rule for vendor directories is accepted and replaced by the rebuilt one."""
     if (not isinstance(index, dict) or index.get('schema') != INDEX or not isinstance(index.get('paths'), list)
             or not isinstance(index.get('modules'), list) or len(index['paths']) > MAX_INDEX_PATHS
-            or not schema.REVISION.fullmatch(index.get('revision') or '')):
+            or not isinstance(index.get('revision'), str) or not schema.REVISION.fullmatch(index['revision'])):
         raise FetchError('Invalid repository index')
-    return index
+    paths = index['paths']
+    if (not all(isinstance(p, str) and schema.PATH.fullmatch(p) for p in paths) or paths != sorted(set(paths))
+            or index['modules'] not in (_modules(paths), _legacy_modules(paths))):
+        raise FetchError('Invalid repository index')
+    try:
+        validate_repository(index.get('repository'))
+    except FetchError:
+        raise FetchError('Invalid repository index') from None
+    truncated, unindexed = index.get('truncated'), index.get('unindexed')
+    if ('truncated' in index and truncated is not None and not isinstance(truncated, bool)) or ('unindexed' in index and not (
+            type(unindexed) is int and unindexed >= 0)):
+        raise FetchError('Invalid repository index')
+    validated = {'schema': INDEX, 'repository': index['repository'], 'revision': index['revision'],
+                 'modules': _modules(paths), 'paths': list(paths)}
+    validated.update({k: index[k] for k in ('truncated', 'unindexed') if k in index})
+    return validated
