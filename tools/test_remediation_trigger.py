@@ -700,13 +700,23 @@ class Deduplication(Fixture):
         (out / 'plan.json').write_text(json.dumps({
             'issues': [], 'skipped': [], 'created': [], 'updates': [], 'updated': [],
             'warnings': ['#8: not split, a label was changed by another account'],
+            'error': '#9: split stopped after the PATCH of its title and body (HTTP 200), before the armed issue was '
+                     'filed: the response does not show the planned issue (armed: the trigger label ai-sdlc:shadow '
+                     'is present)',
             'splits': [{'number': 7, 'title': 'fix(deps): update 1 vulnerable maven packages in . (medium)',
                         'body': 'not logged', 'issue': {'title': 'fix(deps): import opentelemetry-bom 1.67.0',
                                                         'body': 'not logged either'}}],
             'split': [{'number': 7, 'split': True, 'reason': None, 'created': {'number': 12}},
                       {'number': 8, 'split': False, 'reason': 'a label was changed by another account',
-                       'created': None}]}))
+                       'created': None},
+                      {'number': 9, 'split': False, 'patched': True, 'reason': 'the PATCH response does not show the '
+                       'planned issue', 'created': None}]}))
         summary = trigger.plan_summary(out, REPO)
+        self.assertTrue(summary['error'].startswith('#9: split stopped after the PATCH'), summary['error'])
+        self.assertEqual(summary['split'][2], {'number': 9, 'split': False, 'patched': True,
+                                               'reason': 'the PATCH response does not show the planned issue',
+                                               'url': f'https://github.com/{REPO}/issues/9'})
+        summary['split'] = summary['split'][:2]
         self.assertEqual(summary['splits'], [{'number': 7, 'title': 'fix(deps): import opentelemetry-bom 1.67.0',
                                               'armed': True}])
         self.assertEqual(summary['split'], [

@@ -445,6 +445,43 @@ class SplitGitHub(FakeGitHub):
         return self.create_status, ({'number': 77} if self.create_status == 201 else {'message': 'failed'})
 
 
+class MultiGitHub:
+    """Several issues by number, each with its own label history; patch: number -> a function of (issue, body)
+    returning the PATCH response (default: the patched issue, as GitHub returns it). Records every call."""
+    def __init__(self, issues_by_number, histories, patch=None, create_status=201):
+        self.issues, self.histories, self.patch, self.calls = copy.deepcopy(issues_by_number), histories, patch or {}, []
+        self.create_status, self.next_number = create_status, 77
+
+    @staticmethod
+    def number(path):
+        return int(path.split('/issues/')[1].split('/')[0])
+
+    def get_json(self, path):
+        self.calls.append(('GET', path))
+        return copy.deepcopy(self.issues[self.number(path)])
+
+    def get_pages(self, path, max_pages=30):
+        self.calls.append(('PAGES', path, max_pages))
+        return copy.deepcopy(self.histories[self.number(path)])
+
+    def patch_json(self, path, body):
+        self.calls.append(('PATCH', path, body))
+        number = self.number(path)
+        applied = dict(self.issues[number], **body)
+        response = self.patch.get(number, lambda issue, body: issue)(applied, body)
+        self.issues[number] = applied
+        return (200, copy.deepcopy(response)) if not isinstance(response, tuple) else response
+
+    def post_json(self, path, body):
+        self.calls.append(('POST', path, body))
+        if path.endswith('/comments'):
+            return 201, {'id': 1}
+        if self.create_status != 201:
+            return self.create_status, {'message': 'failed'}
+        self.next_number += 1
+        return 201, {'number': self.next_number - 1}
+
+
 class Split(RecordedRepository, unittest.TestCase):
     """Issue #1547: an unarmed intake issue with two findings, of which a later single-advisory report holds
     and arms only one. Updating in place would drop the other; the intake splits the armed one out instead."""
@@ -595,6 +632,133 @@ class Split(RecordedRepository, unittest.TestCase):
         result, _ = run(dict(ENABLED, maxIssuesPerRun=0), [self.listed])
         self.assertEqual(result['splits'], [])
         self.assertEqual(result['deferred'][0]['split'], NUMBER)
+
+    def test_the_full_call_trace(self):
+        client = SplitGitHub(self.listed, self.filed)
+        self.apply(client)
+        path = f'/repos/{self.REPO}/issues/{NUMBER}'
+        pages = ('PAGES', f'{path}/events?per_page=100', issues.MAX_EVENT_PAGES)
+        item = self.plan['splits'][0]
+        self.assertEqual(client.calls, [
+            ('GET', path), pages, ('GET', path), pages, ('GET', path),
+            ('PATCH', path, {'title': item['title'], 'body': item['body']}),
+            ('POST', f'/repos/{self.REPO}/issues', {'title': item['issue']['title'], 'body': item['issue']['body'],
+                                                    'labels': item['issue']['labels']}),
+            ('POST', f'{path}/comments', {'body': f'The vulnerability intake split 1 finding(s) of this issue into '
+                                                  '#77, armed. The other findings stay here, unarmed.'})])
+
+    def test_a_patch_response_that_is_not_the_planned_issue_stops_before_any_post(self):
+        """The PATCH is the last write GitHub cannot make conditional: its response is checked before the armed
+        issue is filed, so an issue armed or edited right before the PATCH, or a PATCH that did not apply,
+        never yields a second issue for the same findings."""
+        trigger = {'name': self.trigger}
+        responses = {
+            'armed right before the PATCH': (
+                lambda issue, body: dict(issue, labels=issue['labels'] + [trigger]), 'armed: the trigger label'),
+            'unchanged (the PATCH did not apply)': (
+                lambda issue, body: self.listed, '2 finding marker(s) (1 of the moved ones), expected the 1 remaining'),
+            'closed': (lambda issue, body: dict(issue, state='closed'), "state 'closed', expected open"),
+            'another author': (lambda issue, body: dict(issue, user={'login': 'someone-else'}),
+                               'author is not the intake account'),
+            'a label removed': (lambda issue, body: dict(issue, labels=issue['labels'][:-1]), 'labels ['),
+            'unreadable labels': (lambda issue, body: dict(issue, labels=issue['labels'] + [None]), 'labels unreadable'),
+            'edited title': (lambda issue, body: dict(issue, title='Investigate first'), 'title sha256:'),
+            'edited body': (lambda issue, body: dict(issue, body=issue['body'] + 'Note.\n'), 'body sha256:'),
+            'a marker added back': (lambda issue, body: dict(issue, body=issue['body'] + f'<!-- ai-sdlc-finding: {self.otel} -->\n'),
+                                    '1 of the moved ones'),
+            'another issue': (lambda issue, body: dict(issue, number=NUMBER + 1), 'the response is not this issue'),
+            'status 202': (lambda issue, body: (202, issue), 'status 202, expected 200'),
+        }
+        for name, (response, expected) in responses.items():
+            with self.subTest(name):
+                client = MultiGitHub({NUMBER: self.listed}, {NUMBER: self.filed}, patch={NUMBER: response})
+                with self.assertRaises(issues.SplitWriteError) as caught:
+                    self.apply(client)
+                self.assertEqual([c[0] for c in client.calls], ['GET', 'PAGES', 'GET', 'PAGES', 'GET', 'PATCH'])
+                message = str(caught.exception)
+                self.assertTrue(message.startswith(f'#{NUMBER}: split stopped after the PATCH of its title and body'),
+                                message)
+                self.assertIn('before the armed issue was filed', message)
+                self.assertIn(expected, message)
+                self.assertNotIn('Split by the vulnerability intake', message)  # no issue text is echoed
+                [stopped] = caught.exception.done
+                self.assertEqual((stopped['number'], stopped['split'], stopped['patched'], stopped['created']),
+                                 (NUMBER, False, True, None))
+
+    def cli(self, client, existing, doc=None):
+        """`issues --create` through client; returns (exit code, plan, stderr)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'findings.json').write_text(json.dumps(doc or self.doc))
+            (tmp / 'policy.json').write_text(json.dumps(ENABLED))
+            (tmp / 'project.json').write_text(json.dumps(CONTRACT))
+            (tmp / 'existing.json').write_text(json.dumps(existing))
+            (tmp / 'maven.config').write_text('-B\n')
+            (tmp / 'issues-token').write_text('fixture_issues_token_for_tests\n')  # a plain test value
+            err = io.StringIO()
+            with mock.patch.object(cli.fetch, 'GitHub', lambda token: client), redirect_stderr(err), \
+                    redirect_stdout(io.StringIO()):
+                code = cli.main(['issues', '--findings', str(tmp / 'findings.json'), '--policy', str(tmp / 'policy.json'),
+                                 '--existing', str(tmp / 'existing.json'), '--project-manifest', str(tmp / 'project.json'),
+                                 '--manifest-file', f'pom.xml={FIXTURES / "otel-pom.xml"}',
+                                 '--manifest-file', f'.mvn/maven.config={tmp / "maven.config"}',
+                                 '--maven-repository-dir', self._tmp.name, '--offline',
+                                 '--create', '--issues-token-file', str(tmp / 'issues-token'),
+                                 '--output', str(tmp / 'plan.json')])
+            plan = json.loads((tmp / 'plan.json').read_text()) if (tmp / 'plan.json').exists() else None
+        return code or 0, plan, err.getvalue()
+
+    def batch(self):
+        """Two splits in one run: #41 (otel with vertx) and #42 (guava with a low finding the report lacks)."""
+        full = advisory_document('dependabot/dependabot')
+        pair = dict(full, findings=[by_name(full, 'com.google.guava:guava'), by_name(full, 'io.netty:netty-handler-proxy')])
+        [second] = issues.plan(pair, [], issues.load_policy(dict(POLICY, minSeverity='low')), CONTRACT)['issues']
+        doc = otel_document()
+        doc['findings'].append(by_name(advisory_document('dependabot/dependabot'), 'com.google.guava:guava'))
+        listed = [self.listed, as_issue(second, number=NUMBER + 1)]
+        histories = {NUMBER: self.filed, NUMBER + 1: events(second['labels'] + ['team-payments'])}
+        return doc, listed, histories
+
+    def test_cli_batch_with_a_refusal_on_the_last_split(self):
+        doc, listed, histories = self.batch()
+        self.assertEqual([s['number'] for s in run(ENABLED, listed, doc=doc)[0]['splits']], [NUMBER, NUMBER + 1])
+        histories[NUMBER + 1] = histories[NUMBER + 1] + [
+            {'event': 'labeled', 'actor': {'login': 'maintainer'}, 'label': {'name': 'wontfix'}}]
+        listed[1]['labels'].append({'name': 'wontfix'})
+        client = MultiGitHub({i['number']: i for i in listed}, histories)
+        code, plan, err = self.cli(client, listed, doc)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(d['number'], d['split']) for d in plan['split']], [(NUMBER, True), (NUMBER + 1, False)])
+        self.assertEqual(plan['warnings'], [f'#{NUMBER + 1}: not split, a label was changed by another account'])
+        posts = [c[1] for c in client.calls if c[0] == 'POST']
+        self.assertEqual(posts, [f'/repos/{self.REPO}/issues', f'/repos/{self.REPO}/issues/{NUMBER}/comments'])
+        self.assertEqual([c[1] for c in client.calls if c[0] == 'PATCH'], [f'/repos/{self.REPO}/issues/{NUMBER}'])
+
+    def test_cli_stops_on_a_patch_mismatch_of_the_last_split_and_saves_the_partial_plan(self):
+        doc, listed, histories = self.batch()
+        armed = lambda issue, body: dict(issue, labels=issue['labels'] + [{'name': self.trigger}])
+        client = MultiGitHub({i['number']: i for i in listed}, histories, patch={NUMBER + 1: armed})
+        code, plan, err = self.cli(client, listed, doc)
+        self.assertEqual(code, 1)
+        self.assertIn(f'error: #{NUMBER + 1}: split stopped after the PATCH', err)
+        self.assertNotIn('Traceback', err)
+        self.assertEqual([(d['number'], d['split'], d.get('patched', False)) for d in plan['split']],
+                         [(NUMBER, True, False), (NUMBER + 1, False, True)])
+        self.assertEqual(plan['split'][0]['created']['number'], 77)
+        self.assertIn('armed: the trigger label', plan['error'])
+        # The first split filed its armed issue and comment; the stopped one filed nothing.
+        self.assertEqual([c[1] for c in client.calls if c[0] == 'POST'],
+                         [f'/repos/{self.REPO}/issues', f'/repos/{self.REPO}/issues/{NUMBER}/comments'])
+
+    def test_cli_refuses_a_single_split_with_untrusted_history(self):
+        history = self.filed + [{'event': 'unlabeled', 'actor': {'login': 'maintainer'}, 'label': {'name': 'team-payments'}},
+                                {'event': 'labeled', 'actor': {'login': 'maintainer'}, 'label': {'name': 'team-payments'}}]
+        client = MultiGitHub({NUMBER: self.listed}, {NUMBER: history})
+        code, plan, err = self.cli(client, [self.listed])
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(d['number'], d['split']) for d in plan['split']], [(NUMBER, False)])
+        self.assertEqual(plan['warnings'], [f'#{NUMBER}: not split, a label was changed by another account'])
+        self.assertEqual([c[0] for c in client.calls], ['GET', 'PAGES'])
 
     def test_issues_create_cli_applies_the_split(self):
         client = SplitGitHub(self.listed, self.filed)

@@ -1773,6 +1773,50 @@ def update(client, repository, issue_plan, policy):
     return done
 
 
+class SplitWriteError(RuntimeError):
+    """A split stopped after a write: the message says what was patched and what the response showed instead of
+    the planned state; done lists every split of the run so far, the stopped one last (patched True)."""
+
+    def __init__(self, message, done):
+        super().__init__(message)
+        self.done = done
+
+
+def split_patch_mismatch(status, value, item, labels, policy, number):
+    """What the PATCH response of a split shows that differs from the planned issue, as short diagnostics (an
+    empty list when it matches). The response must be the issue, open, by the intake account, unarmed, with
+    exactly the labels of the last read (labels, compared strictly and as a multiset), exactly the rewritten
+    title and body, and exactly the remaining markers. Texts are compared by digest: no issue text is echoed."""
+    if status != 200:
+        return [f'status {status}, expected 200']
+    if not isinstance(value, dict) or value.get('number') != number:
+        return ['the response is not this issue']
+    found = []
+    if value.get('state') != 'open':
+        found.append(f'state {value.get("state")!r}, expected open')
+    if not _trusted(value, policy['intakeLogin']):
+        found.append('author is not the intake account')
+    names = label_names(value)
+    if names is None:
+        found.append('labels unreadable')
+    else:
+        if policy['triggerLabel'] in names:
+            found.append(f'armed: the trigger label {policy["triggerLabel"]} is present')
+        if labels is None or sorted(names) != sorted(labels):
+            found.append(f'labels {sorted(names)}, expected {sorted(labels or [])}')
+    for key in ('title', 'body'):
+        if _text(value, key) != item[key]:
+            digest = hashlib.sha256(_text(value, key).encode('utf-8')).hexdigest()[:12]
+            planned = hashlib.sha256(item[key].encode('utf-8')).hexdigest()[:12]
+            found.append(f'{key} sha256:{digest}, expected the rewritten {key} sha256:{planned}')
+    remaining = set(item['markers']) - set(item['findings'])
+    markers = issue_markers(value)
+    if markers != remaining:
+        found.append(f'{len(markers)} finding marker(s) ({len(markers & set(item["findings"]))} of the moved ones), '
+                     f'expected the {len(remaining)} remaining')
+    return found
+
+
 def split(client, repository, issue_plan, policy):
     """Apply the planned splits (plan splits, issue #1547). Each split first rewrites the unarmed issue
     without the moved findings' markers, then files the armed issue for them:
@@ -1781,7 +1825,11 @@ def split(client, repository, issue_plan, policy):
       read twice, and a last issue read right before the PATCH); a refusal leaves it alone and files
       nothing, with the reason;
     - one PATCH sets the rewritten title and body only: the labels are left as they are, so the issue
-      stays unarmed and keeps the findings the report does not hold;
+      stays unarmed and keeps the findings the report does not hold. Its response must show exactly that
+      issue (split_patch_mismatch: open, the intake account's, unarmed, the labels of the last read, the
+      rewritten title and body, the remaining markers); otherwise nothing is filed and SplitWriteError
+      stops the run with what was patched and what the response showed (an issue armed or edited right
+      before the PATCH, or a PATCH that did not apply, never yields a second issue for the same findings);
     - then one POST files the armed issue (the same rendering a new issue gets), and a comment on the
       old issue links it.
     The order never loses a finding: the moved markers leave the old issue before the new issue exists,
@@ -1797,12 +1845,21 @@ def split(client, repository, issue_plan, policy):
         if type(number) is not int or number <= 0:
             raise RuntimeError('Issue split failed')
         path = f'/repos/{repository}/issues/{number}'
-        reason, _ = _verified_read(client, path, item, policy, number, item['markers'])
+        reason, current = _verified_read(client, path, item, policy, number, item['markers'])
         created, comment = None, None
         if reason is None:
             status, value = client.patch_json(path, {'title': item['title'], 'body': item['body']})
-            if status != 200 or not isinstance(value, dict) or value.get('number') != number:
-                raise RuntimeError('Issue split failed')
+            mismatch = split_patch_mismatch(status, value, item, label_names(current), policy, number)
+            if mismatch:
+                # The PATCH may have applied: the moved markers may be gone from the issue, or the issue may now be
+                # armed or unchanged. Filing the armed issue then could duplicate a marker or arm twice, so nothing
+                # is filed; the next run lists the issue as it really is and plans again (or refuses).
+                raise SplitWriteError(
+                    f'#{number}: split stopped after the PATCH of its title and body (HTTP {status}), before the '
+                    f'armed issue was filed: the response does not show the planned issue ({"; ".join(mismatch)})',
+                    done + [{'number': number, 'findings': item['findings'], 'split': False, 'patched': True,
+                             'reason': 'the PATCH response does not show the planned issue: ' + '; '.join(mismatch),
+                             'created': None, 'comment': None}])
             [created] = create(client, repository, {'issues': [item['issue']]})
             try:
                 status, _ = client.post_json(f'{path}/comments', {

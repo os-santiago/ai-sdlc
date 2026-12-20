@@ -561,13 +561,15 @@ def plan_summary(output_dir, repository):
                      **({'reason': clean(u['reason'], 200)} if isinstance(u.get('reason'), str) else {}),
                      'url': f'https://github.com/{repository}/issues/{u["number"]}'}
                     for u in updated if isinstance(u, dict) and type(u.get('number')) is int],
+        # A split stopped after its PATCH (vuln_issues.SplitWriteError): what was patched and what the response showed.
+        **({'error': clean(plan['error'], 400)} if isinstance(plan.get('error'), str) else {}),
         # Planned splits (vuln_issues.plan splits, #1547): the new armed issue's title per old issue.
         'splits': [{'number': d['number'], 'title': clean((d.get('issue') or {}).get('title'), 200), 'armed': True}
                    for d in plan.get('splits') or [] if isinstance(d, dict) and type(d.get('number')) is int
                    and isinstance(d.get('issue'), dict)],
         # Split unarmed issues (vuln_issues.split, #1547): the old issue keeps the findings the report does not
         # hold; the armed subset is filed as a new issue.
-        'split': [{'number': d['number'], 'split': d.get('split') is True,
+        'split': [{'number': d['number'], 'split': d.get('split') is True, **({'patched': True} if d.get('patched') is True else {}),
                    **({'reason': clean(d['reason'], 200)} if isinstance(d.get('reason'), str) else {}),
                    **({'created': d['created']['number'],
                        'createdUrl': f'https://github.com/{repository}/issues/{d["created"]["number"]}'}
