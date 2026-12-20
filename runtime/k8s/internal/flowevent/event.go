@@ -166,6 +166,13 @@ var attributeKeys = map[string]bool{
 	// fixed set and its bounded counts (nochange attribute form, for example
 	// t7.p0.f0.n12.r8.l2.s2.q0.e0.b0.h0.o0.x0.d0). Neither carries model text.
 	"noChange": true, "noChangeCounts": true,
+	// v3: the enumerated findings of a review's request for changes (issue
+	// #1504): criteria lists the failed acceptance criterion indexes,
+	// ascending and joined by ":" (for example 1:3), and findings each
+	// distinct category.severity pair, most severe first, joined by ":"
+	// (for example criterion-unmet.blocking:missing-test.major). Neither
+	// carries reviewer text.
+	"criteria": true, "findings": true,
 }
 
 // previousAttributeKeys are the attribute keys of PreviousVersion.

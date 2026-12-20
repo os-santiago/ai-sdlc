@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/flowevent"
+	"github.com/os-santiago/ai-sdlc/runtime/k8s/internal/reviewresult"
 )
 
 // The embedded UI knows every contract stage and work class: each stage has
@@ -269,5 +270,52 @@ func TestUIProgressKnowsEveryMilestone(t *testing.T) {
 	// "k of N", never a percentage of elapsed time.
 	if strings.Contains(js, "%") && regexp.MustCompile(`\* ?100|'%'`).MatchString(js) {
 		t.Fatal("progress.js computes a percentage")
+	}
+}
+
+// The web console's flow detail shows a review's findings from the same
+// closed sets as reviewresult, in the same order, and names each category
+// and severity in both languages (issue #1504).
+func TestWebFlowDetailKnowsEveryReviewFinding(t *testing.T) {
+	raw, err := os.ReadFile("web/src/components/factory/FlowList.tsx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func(name string) []string {
+		m := regexp.MustCompile(`const ` + name + ` = \[([^\]]*)\]`).FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Fatal("no", name, "in FlowList.tsx")
+		}
+		var out []string
+		for _, s := range strings.Split(m[1], ",") {
+			out = append(out, strings.Trim(strings.TrimSpace(s), "'"))
+		}
+		return out
+	}
+	if got := list("FINDING_CATEGORIES"); !slices.Equal(got, reviewresult.FindingCategories) {
+		t.Fatal("FlowList.tsx finding categories differ from reviewresult", got)
+	}
+	if got := list("FINDING_SEVERITIES"); !slices.Equal(got, reviewresult.FindingSeverities) {
+		t.Fatal("FlowList.tsx finding severities differ from reviewresult", got)
+	}
+	file, err := uiFS.ReadFile("ui/i18n.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i18n := string(file)
+	es := strings.Index(i18n, "\n  es: {")
+	for _, table := range []string{i18n[:es], i18n[es:]} {
+		keys := []string{"fx.d.findings", "fx.rf.criteria", "fx.rf.nocriteria", "fx.rf.more"}
+		for _, c := range reviewresult.FindingCategories {
+			keys = append(keys, "fx.rf.cat."+c)
+		}
+		for _, s := range reviewresult.FindingSeverities {
+			keys = append(keys, "fx.rf.sev."+s)
+		}
+		for _, key := range keys {
+			if !strings.Contains(table, "'"+key+"':") {
+				t.Error("missing string", key)
+			}
+		}
 	}
 }

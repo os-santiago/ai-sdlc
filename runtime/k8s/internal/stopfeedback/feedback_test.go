@@ -62,14 +62,18 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 		"detail on an uncertain stop":                  {vs("uncertain", "no-failing-test", "disagreed", "new-tests"), VerificationStopped},
 		// Issue #1353: a module-mismatch refusal, by its stop record's
 		// decision.
-		"module mismatch":                 {vs("comparison-failed", "module-mismatch", "", ""), ModuleMismatch},
-		"module mismatch, uncertain":      {vs("uncertain", "module-mismatch", "", ""), VerificationStopped},
-		"verification rejected":           {v("rejected"), VerificationStopped},
-		"verification uncertain":          {v("uncertain"), VerificationStopped},
-		"verification expired":            {v("expired"), VerificationStopped},
-		"verification revoked":            {v("revoked"), ""},
-		"review criterion conflict":       {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: store.ReviewCriterionConflict}, CriterionConflict},
-		"review request changes":          {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "request-changes"}, ""},
+		"module mismatch":            {vs("comparison-failed", "module-mismatch", "", ""), ModuleMismatch},
+		"module mismatch, uncertain": {vs("uncertain", "module-mismatch", "", ""), VerificationStopped},
+		"verification rejected":      {v("rejected"), VerificationStopped},
+		"verification uncertain":     {v("uncertain"), VerificationStopped},
+		"verification expired":       {v("expired"), VerificationStopped},
+		"verification revoked":       {v("revoked"), ""},
+		"review criterion conflict":  {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: store.ReviewCriterionConflict}, CriterionConflict},
+		// Issue #1504: StopFeedbackCandidates returns a request for changes
+		// only once no review repair can follow it.
+		"review request changes":          {store.StopCandidate{Stage: store.StopStageReview, Attempt: 2, ReviewReason: "request-changes"}, ReviewChangesRequested},
+		"request changes on verification": {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: "request-changes"}, ""},
+		"review budget exhausted":         {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "review-budget-exhausted"}, ""},
 		"review uncertain":                {store.StopCandidate{Stage: store.StopStageReview, Attempt: 1, ReviewReason: "uncertain"}, ""},
 		"review without reason":           {store.StopCandidate{Stage: store.StopStageReview}, ""},
 		"conflict reason on verification": {store.StopCandidate{Stage: store.StopStageVerification, VerificationReason: store.ReviewCriterionConflict}, ""},
@@ -87,7 +91,7 @@ func TestClassifyNamesTheStopFromJournalValuesOnly(t *testing.T) {
 // The comment is a fixed template: the marker, the stop in plain words, what
 // the author can do and how to retry, nothing else (#1327).
 func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
-	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict, AlreadySatisfiedUnconfirmed, AlreadySatisfiedUnconfirmedModified, ModuleMismatch} {
+	for _, stop := range []string{GenerationNoChange, RepairNoChange, GenerationStopped, VerificationRefused, VerificationStopped, CriterionConflict, AlreadySatisfiedUnconfirmed, AlreadySatisfiedUnconfirmedModified, ModuleMismatch, ReviewChangesRequested} {
 		body, err := Body(stop)
 		if err != nil || !strings.HasPrefix(body, Marker+"\n") || len(body) > admissionfeedback.MaxBody {
 			t.Fatal(stop, err)
@@ -113,6 +117,16 @@ func TestBodyRendersOnlyFixedTemplates(t *testing.T) {
 	if b, _ := Body(CriterionConflict); !strings.Contains(b, "at review.**") || !strings.Contains(b, "Stop: `criterion-conflict`.") ||
 		!strings.Contains(b, "Reconcile the acceptance criteria") || !strings.Contains(b, "No repair was attempted") {
 		t.Fatal("criterion-conflict wording", b)
+	}
+	// The review-changes-requested wording is fixed (issue #1504): the
+	// review found the change incomplete or incorrect against the criteria,
+	// no repair is left, the author makes the criteria cover edge cases,
+	// and the operator can see the enumerated findings. It carries no
+	// reviewer text and names no finding.
+	if b, _ := Body(ReviewChangesRequested); !strings.Contains(b, "at review.**") || !strings.Contains(b, "Stop: `review-changes-requested`.") ||
+		!strings.Contains(b, "incomplete or incorrect against the acceptance criteria") || !strings.Contains(b, "no repair is left") ||
+		!strings.Contains(b, "cover the edge cases") || !strings.Contains(b, "flow console") || strings.Contains(b, "FINDING") {
+		t.Fatal("review-changes-requested wording", b)
 	}
 	// The already-satisfied-unconfirmed wording is fixed: the tests already
 	// pass on the current code, the independent check did not confirm it,
@@ -359,5 +373,35 @@ func TestSenderPostsTheAlreadySatisfiedTemplateOnce(t *testing.T) {
 		if outcome, err := sender.Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
 			t.Fatal(name, "second post", outcome, err, writer.calls)
 		}
+	}
+}
+
+// Issue #1504 (otel-example-quarkus#5): a terminal request for changes,
+// whose review repair was spent, is recorded as review-changes-requested at
+// the review stage and posted exactly once with its fixed template. The
+// comment is the template's bytes and nothing else: no reviewer text, no
+// finding line, no issue text.
+func TestSenderPostsTheReviewChangesRequestedTemplateOnce(t *testing.T) {
+	on := func() bool { return true }
+	refused := store.StopCandidate{Repository: "o/r", IssueNumber: 5, WorkItem: "8f9a2c1e-3b4d-4e5f-8a6b-7c8d9e0f1a2b", Attempt: 2, IntakeGeneration: 4,
+		Stage: store.StopStageReview, ReviewReason: "request-changes", StoppedAt: time.Unix(1_800_000_000, 0)}
+	journal := &fakeJournal{candidates: []store.StopCandidate{refused}, live: true}
+	writer := &fakeCommenter{id: 41}
+	outcome, err := Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}.Step(context.Background())
+	if err != nil || outcome != "sent" || writer.calls != 1 || journal.finished["sent"] != 41 {
+		t.Fatal(outcome, err, writer.calls, journal.finished)
+	}
+	if len(journal.recorded) != 1 || journal.recorded[0].Stop != ReviewChangesRequested || journal.recorded[0].Stage != store.StopStageReview ||
+		journal.recorded[0].Attempt != 2 || journal.recorded[0].IssueNumber != 5 {
+		t.Fatal("recorded", journal.recorded)
+	}
+	want, err := Body(ReviewChangesRequested)
+	if err != nil || writer.number != 5 || writer.body != want {
+		t.Fatalf("comment %d %q", writer.number, writer.body)
+	}
+	// The candidate is journaled now: a second step posts nothing.
+	journal.candidates = nil
+	if outcome, err := (Sender{Journal: journal, Writer: writer, Repository: "o/r", Enabled: on}).Step(context.Background()); err != nil || outcome != "idle" || writer.calls != 1 {
+		t.Fatal("posted twice", outcome, err, writer.calls)
 	}
 }
