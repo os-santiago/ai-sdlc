@@ -22,20 +22,21 @@ const MaxProcessOutput = 256 * 1024
 // A PID-1 launcher must exit afterward; an external controller must observe the
 // worker container terminated before it exports any candidate files.
 func runBounded(ctx context.Context, binary, dir string, env, args []string) error {
-	_, err := runObserved(ctx, binary, dir, env, args, nil)
+	_, err := runObserved(ctx, binary, dir, env, args, nil, nil)
 	return err
 }
 
 // runObserved is runBounded that also reports how the child ended, as the
-// bounded SCCTermination label (runEnded is the caller's to set), and copies
-// the child's stderr to stderr when it is not nil. The copy only observes:
-// output is still counted against MaxProcessOutput and never becomes a
-// control-plane result.
-func runObserved(ctx context.Context, binary, dir string, env, args []string, stderr io.Writer) (string, error) {
+// bounded SCCTermination label (runEnded is the caller's to set), hands the
+// child the open files (ExtraFiles: entry i is the child's descriptor 3+i),
+// and copies the child's stderr to stderr when it is not nil. The copy only
+// observes: output is still counted against MaxProcessOutput and never
+// becomes a control-plane result.
+func runObserved(ctx context.Context, binary, dir string, env, args []string, files []*os.File, stderr io.Writer) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.Dir, cmd.Env = dir, env
+	cmd.Dir, cmd.Env, cmd.ExtraFiles = dir, env, files
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

@@ -102,7 +102,7 @@ func TestCallBudgetEndsTheRunningGeneration(t *testing.T) {
 		_ = PublishCallBudget(stopDirectory, expected)
 	}()
 	started := time.Now()
-	_, err := runObserved(sccCtx, "/bin/sleep", t.TempDir(), nil, []string{"20"}, nil)
+	_, err := runObserved(sccCtx, "/bin/sleep", t.TempDir(), nil, []string{"20"}, nil, nil)
 	if !spent() || time.Since(started) > 10*time.Second || err == nil {
 		t.Fatal("generation not ended at its call allocation", err, time.Since(started))
 	}
