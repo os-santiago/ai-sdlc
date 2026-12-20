@@ -2,6 +2,7 @@
 """Tests for the apt retry rules of image builds and CI (issue #1392)."""
 import io
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -246,20 +247,30 @@ class ContainerfileRules(unittest.TestCase):
         self.assertEqual(len(found), 1)
 
     def test_values_are_read_as_apt_reads_numbers(self):
-        # strtol skips leading whitespace, so a quoted " 0" is still zero.
+        # Only a plain decimal from 1 to 2147483647 counts (#1516 round 15):
+        # zero forms are zero, an oversized value wraps in apt's C int
+        # (4294967296 reads as 0), a no-break space is not C whitespace,
+        # and signed, hex, octal or blank-led forms are refused (fail
+        # closed, though apt reads 0x2, 05, +3 and ' 5' as positive).
         for value, configured in (('+0', False), ('-1', False), ('0x0', False), ('08', False),
-                                  (' 0', False), (' -1', False),
-                                  ('0x2', True), ('05', True), ('+3', True), ('10', True)):
+                                  (' 0', False), (' -1', False), ('4294967296', False), ('2147483648', False),
+                                  ('\u00a05', False), ('0x2', False), ('05', False), ('+3', False), (' 5', False),
+                                  ('10', True), ('5', True), ('2147483647', True)):
             inline = BASE + 'RUN apt-get -o Acquire::Retries=%s install -y curl\n' % value
             self.assertEqual(findings({'Containerfile': inline}) == [], configured, value)
             written = "RUN printf 'Acquire::Retries \"%s\";' > /etc/apt/apt.conf.d/80retries\n" % value
             self.assertEqual(findings({'Containerfile': BASE + written + INSTALL}) == [], configured, value)
 
     def test_an_inline_value_is_read_as_the_shell_passes_it(self):
-        # `" 0"5` and `" 0"\\5` reach apt as ` 05` (five retries): covered.
-        for value in ('" 0"5', '" 0"\\5', "'1'0"):
+        # `'1'0` and `"1"0` reach apt as 10: covered. `" 0"5` reaches it as
+        # ` 05`, which apt reads as five but this scan refuses (a blank and
+        # a leading zero, round 15).
+        for value in ("'1'0", '"1"0'):
             line = BASE + 'RUN apt-get -o Acquire::Retries=%s install -y curl\n' % value
             self.assertEqual(findings({'Containerfile': line}), [], value)
+        for value in ('" 0"5', '" 0"\\5'):
+            line = BASE + 'RUN apt-get -o Acquire::Retries=%s install -y curl\n' % value
+            self.assertEqual(len(findings({'Containerfile': line})), 1, value)
         # A literal `0%`, a single-quoted `'0$N'` and a whole quoted zero are
         # zero; an unquoted expansion cannot be read, so it is rejected too.
         for option in ('Acquire::Retries=0%', "'Acquire::Retries=0$N'", 'Acquire::Retries=" 0"',
@@ -308,10 +319,11 @@ class ContainerfileRules(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn('Acquire::Retries', found[0][2])
 
-    def test_leading_zero_value_counts_as_retries(self):
-        # "05" is five retries, not zero: the (?!\d) guard.
+    def test_leading_zero_value_is_refused(self):
+        # apt reads "05" as five (octal), but only a plain decimal counts
+        # (#1516 round 15): refused rather than modelled.
         body = BASE + "RUN printf 'Acquire::Retries \"05\";' > /etc/apt/apt.conf.d/80retries\n" + INSTALL
-        self.assertEqual(findings({'Containerfile': body}), [])
+        self.assertEqual(len(findings({'Containerfile': body})), 1)
 
 
 class WorkflowRules(unittest.TestCase):
@@ -561,16 +573,18 @@ BASH = shutil.which('bash')
 # /etc/apt/apt.conf, each parsed with apt's strictness (`Name value;` and
 # `Name { ... };` scopes, // and /* */ comments; extra junk after a value,
 # such as `Acquire::Retries 1 "5";`, is a syntax error that stops apt). The
-# last Acquire::Retries (any case) wins and strtol(value, 0) must be positive.
+# last Acquire::Retries (any case) wins, -o options on the command line
+# last, and strtol(value, 0) must be positive within a C int.
 APT_STUB = r'''#!/usr/bin/env python3
 import os, re, sys
 root = os.environ['APT_ROOT']
+SPACE = ' \t\n\v\f\r'  # C isspace: apt does not skip a no-break space
 def tokens(text):
     text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
     out, i = [], 0
     while i < len(text):
         c = text[i]
-        if c.isspace():
+        if c in SPACE:
             i += 1
         elif text.startswith('//', i) or c == '#':
             j = text.find('\n', i)
@@ -588,7 +602,7 @@ def tokens(text):
             i += 1
         else:
             j = i
-            while j < len(text) and not text[j].isspace() and text[j] not in '{};"':
+            while j < len(text) and text[j] not in SPACE and text[j] not in '{};"':
                 j += 1
             out.append(('w', text[i:j]))
             i = j
@@ -618,12 +632,16 @@ def parse(text, values):
     if scope:
         raise ValueError('open scope')
 def positive(value):
-    m = re.match(r'\s*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)', value)
+    # strtol(value, 0): C whitespace, a sign, then 0x hex, 0 octal or decimal;
+    # apt keeps the result in a C int, so anything outside 1..INT_MAX is no
+    # positive retry count (4294967296 reads as 0).
+    m = re.match(r'[ \t\n\v\f\r]*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)', value)
     if not m:
         return False
     digits = m.group(2)
     number = int(digits, 16) if digits[:2].lower() == '0x' else int(digits, 8) if digits.startswith('0') else int(digits)
-    return m.group(1) != '-' and number > 0
+    number = -number if m.group(1) == '-' else number
+    return 0 < number <= 2147483647
 parts = os.path.join(root, 'apt.conf.d')
 names = sorted(n for n in os.listdir(parts)
                if re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', n) and ('.' not in n or n.endswith('.conf')))
@@ -633,6 +651,21 @@ try:
         if os.path.isfile(path):
             with open(path, encoding='utf-8', errors='replace') as f:
                 parse(f.read(), values)
+    # The command line's -o options override the files.
+    args, i = sys.argv[1:], 0
+    while i < len(args):
+        arg = args[i]
+        setting = None
+        if arg in ('-o', '--option') and i + 1 < len(args):
+            setting, i = args[i + 1], i + 1
+        elif arg.startswith('--option='):
+            setting = arg[len('--option='):]
+        elif arg.startswith('-o') and len(arg) > 2:
+            setting = arg[2:]
+        if setting is not None and '=' in setting:
+            name, value = setting.split('=', 1)
+            values.append((name.lower(), value))
+        i += 1
     retries = [v for k, v in values if k == 'acquire::retries']
     state = 'covered' if retries and positive(retries[-1]) else 'bare'
 except ValueError:
@@ -835,6 +868,14 @@ OWN_REDIRECT_AXIS = {
     'pipe-beside': 'apt-get update | tee %s80retries > /dev/null' % PART,
     'unrelated-redirect': 'apt-get update > /dev/null',
 }
+
+
+# Round 15 (#1516 audit): values as apt reads them (strtol into a C int,
+# C whitespace only); only plain decimals from 1 to 2147483647 earn credit.
+VALUE_AXIS = ('5', '10', '2147483647', ' 5', '\u00a05', '4294967296', '2147483648', '0x2', '05',
+              '+3', '0', '-5', '5 ', '\u00a0')
+VALUE_CREDITED = {'5', '10', '2147483647'}
+APT_CONFIG = shutil.which('apt-config')
 
 
 def _write_command(write):
@@ -1073,6 +1114,56 @@ class BashOracleRules(unittest.TestCase):
             self.assertTrue(bash_covered(script, 'apt-get update'), prefix)
             self.assertTrue(lint_covered(script, 'apt-get update'), prefix)
             self.assertTrue(image_covered(script, 'apt-get update'), prefix)
+
+    def test_value_axis(self):
+        # Round 15: the reference stub reads each value as apt does; the
+        # lint credits only plain decimals in range, in a written file and
+        # as an -o option, and never one the reference finds unconfigured.
+        for value in VALUE_AXIS:
+            write = "echo 'Acquire::Retries \"%s\";' >/etc/apt/apt.conf" % value
+            expected = bash_covered(write, 'apt-get update')
+            credited = value in VALUE_CREDITED
+            if credited:
+                self.assertTrue(expected, repr(value))
+            self.assertEqual(lint_covered(write, 'apt-get update'), credited, repr(value))
+            self.assertEqual(image_covered(write, 'apt-get update'), credited, repr(value))
+            option = "apt-get -o 'Acquire::Retries=%s' update" % value
+            self.assertEqual(lint_covered(option), credited, repr(value))
+            self.assertEqual(image_covered(option), credited, repr(value))
+
+    def test_audit_round_15_cases(self):
+        # 4294967296 wraps to 0 in apt's C int; a no-break space before 5 is
+        # not C whitespace. Both leave apt unconfigured, at the workflow,
+        # image and option levels; 5 and ' 5' are the reference controls.
+        for value in ('4294967296', '\u00a05'):
+            write = "echo 'Acquire::Retries \"%s\";' >/etc/apt/apt.conf" % value
+            self.assertFalse(bash_covered(write, 'apt-get update'), repr(value))
+            self.assertFalse(lint_covered(write, 'apt-get update'), repr(value))
+            self.assertFalse(image_covered(write, 'apt-get update'), repr(value))
+            self.assertFalse(lint_covered("apt-get -o 'Acquire::Retries=%s' update" % value), repr(value))
+            self.assertFalse(image_covered("apt-get -o 'Acquire::Retries=%s' update" % value), repr(value))
+        for value in ('5', ' 5'):
+            self.assertTrue(bash_covered("echo 'Acquire::Retries \"%s\";' >/etc/apt/apt.conf" % value,
+                                         'apt-get update'), repr(value))
+
+    @unittest.skipIf(APT_CONFIG is None, 'apt-config is not installed')
+    def test_value_axis_against_real_apt_config(self):
+        # An independent reference where apt is installed (the Ubuntu CI
+        # runner): apt-config reads each file as apt does. The stub agrees
+        # with it, and the lint credits no value apt reads as no retries.
+        for value in VALUE_AXIS:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory, 'retries.conf')
+                path.write_text('Acquire::Retries "%s";\n' % value, encoding='utf-8')
+                done = subprocess.run([APT_CONFIG, '-c', str(path), 'shell', 'N', 'Acquire::Retries/i'],
+                                      capture_output=True, text=True, env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'},
+                                      timeout=20)
+                read = re.fullmatch(r"N='(-?\d+)'\s*", done.stdout) if done.returncode == 0 else None
+                apt_positive = bool(read) and int(read[1]) > 0
+            write = "echo 'Acquire::Retries \"%s\";' >/etc/apt/apt.conf" % value
+            self.assertEqual(bool(bash_covered(write, 'apt-get update')), apt_positive, repr(value))
+            if value in VALUE_CREDITED:
+                self.assertTrue(apt_positive, repr(value))
 
     def test_audit_round_14_cases(self):
         # An escaped or empty-quoted 1 before `>` is an argument: echo then

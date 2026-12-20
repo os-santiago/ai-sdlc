@@ -121,7 +121,9 @@ def writes(script):
 # printf escapes whose bytes this scan knows; any other one fails closed.
 _PRINTF_ESCAPES = {'n': '\n', 't': '\t', '\\': '\\', '"': '"', "'": "'"}
 # One apt.conf statement this scan reads with certainty: `Name "value";`.
-_STATEMENT = re.compile(r'\s*([A-Za-z0-9_:-]+)[ \t]+"([^"\\{}\n]*)"[ \t]*;')
+# Only C whitespace separates (#1516 round 15): apt does not skip a no-break space.
+C_SPACE = ' \t\n\v\f\r'
+_STATEMENT = re.compile(r'[ \t\n\v\f\r]*([A-Za-z0-9_:-]+)[ \t]+"([^"\\{}\n]*)"[ \t]*;')
 
 
 def emitted(command):
@@ -171,7 +173,7 @@ def sets_retries(text):
     while position < len(text):
         statement = _STATEMENT.match(text, position)
         if not statement:
-            if text[position:].strip():
+            if text[position:].strip(C_SPACE):
                 return False
             break
         if statement[1].lower() == RETRY.lower():
@@ -294,14 +296,6 @@ def config_writes(body):
             and (write.prefix or whole_chain(write)) and not disturbs(body[write.end:], write.path)]
 
 
-def _zero(sign, digits):
-    """Whether strtol's reading of [sign]digits asks for no retries."""
-    # Octal or decimal, digits read as base 10 are zero exactly when the value is.
-    number = int(digits, 16) if digits[:2].lower() == '0x' else int(digits)
-    return sign == '-' or number == 0
-
-
-STRTOL = re.compile(r'\s*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)')
 APT_VERBS = re.compile(r'(?:install|update|upgrade|dist-upgrade|build-dep)\b')
 # A word holding more than one shell word: a script (`sh -c "apt-get ..."`).
 SCRIPT_WORD = re.compile(r'[\s;&|()`]')
@@ -395,16 +389,14 @@ def last_retries(words):
 
 
 def positive(value):
-    """Whether apt reads the option value as one or more retries (strtol
-    with base 0: a sign, a 0x prefix and a leading-zero octal form count).
-    A value with an expansion (`$N`, a backtick) is unknown unless its
-    literal start is already a positive decimal (`5$N`); unknown is not
-    positive."""
-    expansion = re.search(r'[$`]', value)
-    if expansion:
-        return bool(re.match(r'\s*\+?[1-9]', value[:expansion.start()]))
-    match = STRTOL.match(value)
-    return bool(match) and not _zero(match.group(1), match.group(2))
+    """Whether apt surely reads the value as one or more retries, read
+    conservatively (#1516 round 15): only a plain decimal literal, with no
+    sign, no leading zero and no whitespace or expansion, from 1 to
+    2147483647. apt converts with strtol(value, 0) into a C int, so a
+    larger number wraps (4294967296 reads as 0), and C skips only C
+    whitespace (a no-break space stops it); a sign, a 0x or octal form, an
+    expansion or blanks are refused rather than modelled (fail closed)."""
+    return bool(re.fullmatch(r'[1-9][0-9]{0,9}', value)) and int(value) <= 2147483647
 
 
 def first_uncovered(script, credited, history=''):
