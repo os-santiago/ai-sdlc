@@ -437,49 +437,68 @@ MAVEN_BUILD_FILES = ('pom.xml', 'build.gradle', 'build.gradle.kts')
 
 
 def _declares_single_root_module(project, repository):
-    """Whether the project contract (ai-sdlc.project/v1) declares exactly one Maven module, the
-    repository root: tekton.modules has the single key ".". A contract for another repository
-    declares nothing about this one."""
+    """Whether the project contract (ai-sdlc.project/v1) for this repository declares exactly one
+    Maven module, the repository root: tekton.modules has the single key ".". The contract must name
+    the repository explicitly and exactly as the index does; a missing name proves nothing."""
     if not isinstance(project, dict) or project.get('version') != PROJECT_SCHEMA:
         return False
-    if project.get('repository') not in (None, repository):
+    named = project.get('repository')
+    if not (isinstance(named, str) and isinstance(repository, str) and schema.REPOSITORY.fullmatch(named)
+            and named == repository):
         return False
     tekton = project.get('tekton')
     modules = tekton.get('modules') if isinstance(tekton, dict) else None
     return isinstance(modules, dict) and list(modules) == ['.']
 
 
-def _root_pom_refusal(index, project):
-    """None when the root pom.xml is the repository's only Maven manifest candidate, else why not.
+def _module_dirs(paths):
+    return {p.rsplit('/', 1)[0] for p in paths
+            if '/' in p and p.rsplit('/', 1)[1] in MODULE_MARKERS and 'node_modules/' not in p}
 
-    The root pom.xml must exist and be the only Maven build file in the indexed commit, and either
-    no other module of any kind exists, or the project contract declares the root as its single
-    Maven module (it builds and tests nothing else)."""
-    paths = index.get('_pathset') or set(index['paths'])
+
+# vuln_fetch.MODULE_MARKERS (not imported: the parsers depend on vuln_schema only).
+MODULE_MARKERS = ('pom.xml', 'package.json', 'build.gradle', 'build.gradle.kts', 'go.mod', 'pyproject.toml',
+                  'setup.py', 'Cargo.toml', 'Gemfile')
+
+
+def _root_pom_refusal(index, project):
+    """None when the root pom.xml is provably the repository's only Maven manifest candidate, else
+    why not (counts only: no repository path reaches the log).
+
+    Inference from absence needs complete evidence: the index must record an untruncated tree with
+    no unindexed entries (vuln_fetch.build_index), and every path must be in the path grammar. Every
+    derived fact is recomputed here from the paths; no cache or module list of the index is used.
+    Then the root pom.xml must be the only Maven build file, and either no other module of any kind
+    exists, or the project contract for this repository declares the root as its single Maven module."""
+    paths = index.get('paths')
+    if index.get('truncated') is not False:
+        return 'the repository index does not prove it is complete (truncated or unrecorded tree)'
+    unindexed = index.get('unindexed')
+    if type(unindexed) is not int or unindexed != 0:
+        return ('the repository index does not prove it lists every file '
+                + (f'({unindexed} tree entries could not be indexed)' if type(unindexed) is int and unindexed > 0
+                   else '(no count of unindexed entries)'))
+    if not isinstance(paths, list) or not all(isinstance(p, str) and schema.PATH.fullmatch(p) for p in paths):
+        return 'the repository index holds paths outside the path grammar'
+    paths = set(paths)
     if 'pom.xml' not in paths:
         return 'the repository has no pom.xml at its root'
-    others = sorted(p for p in paths if p != 'pom.xml' and p.rsplit('/', 1)[-1] in MAVEN_BUILD_FILES)
+    others = sum(1 for p in paths if p != 'pom.xml' and p.rsplit('/', 1)[-1] in MAVEN_BUILD_FILES)
     if others:
-        listed = ', '.join(others[:3]) + (f' and {len(others) - 3} more' if len(others) > 3 else '')
-        return f'the repository has other Maven build files ({listed}) besides the root pom.xml'
-    if index['modules'] and not _declares_single_root_module(project, index.get('repository')):
-        listed = ', '.join(index['modules'][:3]) + (f' and {len(index["modules"]) - 3} more'
-                                                     if len(index['modules']) > 3 else '')
-        return (f'the repository has other modules ({listed}) and no project contract declares the root as its '
-                'single Maven module (tekton.modules ".")')
+        return f'the repository has {others} other Maven build file(s) besides the root pom.xml'
+    modules = _module_dirs(paths)
+    if modules and not _declares_single_root_module(project, index.get('repository')):
+        return (f'the repository has {len(modules)} other module(s) and no project contract naming this repository '
+                'declares the root as its single Maven module (tekton.modules ".")')
     return None
 
 
 def _csaf_parent_key(parent, products):
-    """The identity of a parent product: its Maven group:artifact (any version), else its id (report
-    text, reduced to a bounded token set because it reaches the log)."""
+    """The identity of a parent product: its Maven group:artifact (any version), else its id."""
     if parent is None:
         return None
     coordinates = maven_purl((products.get(parent) or {}).get('purl'))
-    if coordinates:
-        return coordinates[0]
-    digest = hashlib.sha256(parent.encode('utf-8', 'surrogatepass')).hexdigest()[:8]
-    return f'product {re.sub(r"[^A-Za-z0-9_.:-]", "-", parent)[:48]}#{digest}'
+    return coordinates[0] if coordinates else ('product', parent)
 
 
 def _csaf_root_manifests(candidates, products, index, warnings):
@@ -490,10 +509,9 @@ def _csaf_root_manifests(candidates, products, index, warnings):
     if not candidates:
         return
     refusal = index['_rootRefusal']
-    parents = sorted({_csaf_parent_key(parent, products) for _, parent in candidates} - {None})
+    parents = {_csaf_parent_key(parent, products) for _, parent in candidates} - {None}
     if refusal is None and len(parents) > 1:
-        listed = ', '.join(parents[:3]) + (f' and {len(parents) - 3} more' if len(parents) > 3 else '')
-        refusal = (f'the report names {len(parents)} parent products ({listed}) that match no module directory, '
+        refusal = (f'the report names {len(parents)} parent products that match no module directory, '
                    'so they cannot all be the root pom.xml')
     for package, _ in candidates:
         package['manifest'] = 'pom.xml' if refusal is None else None
@@ -507,9 +525,9 @@ def _prepare_pom_index(index, project=None):
     the only manifest candidate: computed once per document."""
     if not index:
         return None
-    paths = index.get('_pathset') or set(index['paths'])
+    paths = set(index['paths'])  # never a cache carried by the index
     modules = {}
-    for module in index['modules']:
+    for module in sorted(_module_dirs(paths)):
         if f'{module}/pom.xml' in paths:
             modules.setdefault(module.rsplit('/', 1)[-1], []).append(module)
     return {'_pomModules': modules, '_rootRefusal': _root_pom_refusal(index, project)}

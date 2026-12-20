@@ -135,7 +135,7 @@ class RootMappingTests(unittest.TestCase):
         found, warnings = manifests(document, index)
         self.assertEqual(found, [None], 'another module (src/main/webui) without a contract: no guess')
         self.assertEqual(len(warnings), 1)
-        self.assertIn('other modules (src/main/webui)', warnings[0])
+        self.assertIn('1 other module(s)', warnings[0])
         self.assertIn('stay unarmed', warnings[0])
         self.assertEqual(manifests(document, index, CONTRACT), (['pom.xml'], []))
         for project in (dict(CONTRACT, tekton={'modules': {'.': {}, 'src/main/webui': {}}}),
@@ -149,7 +149,7 @@ class RootMappingTests(unittest.TestCase):
                 self.assertEqual(found, [None])
                 self.assertEqual(len(warnings), 1)
         no_repository = {k: v for k, v in CONTRACT.items() if k != 'repository'}
-        self.assertEqual(manifests(document, index, no_repository)[0], ['pom.xml'])
+        self.assertEqual(manifests(document, index, no_repository)[0], [None], 'a missing name proves nothing')
 
     def test_a_multi_module_repository_without_a_module_hint_stays_unknown(self):
         index = quarkus_index()
@@ -160,15 +160,14 @@ class RootMappingTests(unittest.TestCase):
                     found, warnings = manifests(document, index, project)
                     self.assertEqual(found, [None])
                     self.assertEqual(len(warnings), 1)
-                    self.assertIn('other Maven build files (docs/pom.xml, event-statistics/pom.xml, '
-                                  'grpc-locations/pom.xml and 6 more)', warnings[0])
+                    self.assertIn('9 other Maven build file(s)', warnings[0])
 
     def test_two_root_candidates_are_never_guessed_between(self):
         for paths, reason in (
                 (('src/main/java/App.java',), 'no pom.xml at its root'),
-                (ROOT_ONLY + ('build.gradle',), 'other Maven build files (build.gradle)'),
-                (ROOT_ONLY + ('examples/demo/pom.xml',), 'other Maven build files (examples/demo/pom.xml)'),
-                (ROOT_ONLY + ('src/test/resources/fixture/pom.xml',), 'src/test/resources/fixture/pom.xml')):
+                (ROOT_ONLY + ('build.gradle',), '1 other Maven build file(s)'),
+                (ROOT_ONLY + ('examples/demo/pom.xml',), '1 other Maven build file(s)'),
+                (ROOT_ONLY + ('src/test/resources/fixture/pom.xml',), '1 other Maven build file(s)')):
             with self.subTest(paths=paths):
                 found, warnings = manifests(csaf([NETTY]), tree_index(paths), CONTRACT)
                 self.assertEqual(found, [None])
@@ -190,8 +189,7 @@ class RootMappingTests(unittest.TestCase):
         found, warnings = manifests(document, tree_index(ROOT_ONLY))
         self.assertEqual(found, [None, None])
         self.assertEqual(len(warnings), 1)
-        self.assertIn('2 parent products (br.com.arquivolivre:otel-quarkus-crud, org.example:another-product)',
-                      warnings[0])
+        self.assertIn('the report names 2 parent products that match no module directory', warnings[0])
 
     def test_parent_ids_reach_the_warning_only_as_bounded_tokens(self):
         document = csaf([NETTY, JACKSON], parent=None)
@@ -205,7 +203,7 @@ class RootMappingTests(unittest.TestCase):
             document['vulnerabilities'][n]['scores'][0]['products'] = [f'c{n}']
         found, [warning] = manifests(document, tree_index(ROOT_ONLY))
         self.assertEqual(found, [None, None])
-        self.assertIn('2 parent products (product --31mred-warning:-forged#', warning)
+        self.assertIn('the report names 2 parent products that match', warning)
         self.assertNotIn('\n', warning)
         self.assertNotIn('\x1b', warning)
 
@@ -413,6 +411,97 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse((Path(tmp) / 'o.json').exists())
             self.assertIn('Project contract must be', err)
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """Root inference only from complete, revalidated evidence (audit of #1539): for each ambiguous
+    index, the CLI leaves the manifest unknown, logs exactly one single-line warning, and the plan
+    arms nothing."""
+
+    def parse_index(self, tmp, index, project=CONTRACT):
+        tmp = Path(tmp)
+        (tmp / 'index.json').write_text(json.dumps(index))
+        (tmp / 'lw.json').write_text(json.dumps(fetch.envelope('lightwell', OTEL_REPO, 'lw', 'csaf-vex', csaf([NETTY]))))
+        argv = ['parse', '--input', str(tmp / 'lw.json'), '--index', str(tmp / 'index.json'), '--output', str(tmp / 'o.json')]
+        if project is not None:
+            (tmp / 'project.json').write_text(json.dumps(project))
+            argv += ['--project-manifest', str(tmp / 'project.json')]
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = cli.main(argv)
+        observations = json.loads((tmp / 'o.json').read_text())['observations'] if code == 0 else None
+        return code, observations, err.getvalue()
+
+    def assert_unknown_one_warning_unarmed(self, index, project=CONTRACT, refused=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, observations, err = self.parse_index(tmp, index, project)
+            if refused:
+                self.assertEqual(code, 1, err)
+                self.assertIn('Invalid repository index', err)
+                self.assertEqual(err.count('\n'), 1, 'one error line, nothing forged')
+                return
+            self.assertEqual(code, 0, err)
+            self.assertEqual([o['package']['manifest'] for o in observations], [None])
+            lines = err.splitlines()
+            self.assertEqual(len(lines), 1, err)
+            self.assertTrue(lines[0].startswith('warning: CSAF: '), lines)
+            self.assertTrue(all(32 <= ord(c) < 127 for c in lines[0]), 'printable ASCII only')
+            self.assertLessEqual(len(lines[0]), 400)
+            clean = fetch.build_index(OTEL_REPO, SHA, {'tree': [{'type': 'blob', 'path': p} for p in ROOT_ONLY]})
+            document = triage.deterministic(OTEL_REPO, SHA, observations, clean)
+            plan = platform_plan(document)
+            self.assertFalse(any(i['armed'] for i in plan['issues']))
+
+    def test_a_truncated_tree_never_proves_a_single_root_pom(self):
+        tree = {'tree': [{'type': 'blob', 'path': p} for p in ROOT_ONLY], 'truncated': True}
+        self.assert_unknown_one_warning_unarmed(fetch.build_index(OTEL_REPO, SHA, tree))
+
+    def test_tree_entries_the_index_drops_never_prove_a_single_root_pom(self):
+        for extra in ({'type': 'blob', 'path': 'other app/pom.xml'}, {'type': 'blob', 'path': 'app/pom.xml\n'},
+                      {'type': 'blob', 'path': 7}, {'type': 'commit', 'path': 'vendored-module'},
+                      {'type': 'blob', 'path': 'linked', 'mode': '120000'}, 'not an entry'):
+            with self.subTest(extra=extra):
+                tree = {'tree': [{'type': 'blob', 'path': p} for p in ROOT_ONLY] + [extra]}
+                self.assert_unknown_one_warning_unarmed(fetch.build_index(OTEL_REPO, SHA, tree))
+
+    def test_an_index_without_completeness_evidence_is_refused_for_root_inference(self):
+        index = tree_index(ROOT_ONLY)
+        for key in ('truncated', 'unindexed'):
+            with self.subTest(missing=key):
+                self.assert_unknown_one_warning_unarmed({k: v for k, v in index.items() if k != key})
+        for bad in ({'truncated': None}, {'truncated': 0}, {'unindexed': None}, {'unindexed': False},
+                    {'unindexed': -1}, {'unindexed': '0'}):
+            with self.subTest(bad=bad):
+                self.assert_unknown_one_warning_unarmed(dict(index, **bad), refused=True)
+
+    def test_serialized_caches_and_derived_fields_are_rebuilt_not_trusted(self):
+        index = tree_index(('pom.xml', 'app/pom.xml', 'src/App.java'))
+        # Caches are discarded (validate_index rebuilds from the paths), so the second pom.xml still counts.
+        self.assert_unknown_one_warning_unarmed(dict(index, _pathset=['pom.xml'], _pomModules={}))
+        self.assertNotIn('_pathset', fetch.validate_index(dict(index, _pathset=['pom.xml'])))
+        self.assert_unknown_one_warning_unarmed(dict(index, modules=[]), refused=True)
+        ui = tree_index(ROOT_WITH_UI)
+        self.assert_unknown_one_warning_unarmed(dict(ui, modules=[]), project=None, refused=True)
+        self.assert_unknown_one_warning_unarmed(dict(ui, modules=['ui\nFORGED']), refused=True)
+        self.assert_unknown_one_warning_unarmed(dict(ui, paths=ui['paths'] + ['ui\nFORGED/pom.xml']), refused=True)
+        self.assert_unknown_one_warning_unarmed(dict(ui, repository='not a repository'), refused=True)
+        self.assert_unknown_one_warning_unarmed(dict(ui, paths=ui['paths'] + ['pom.xml']), refused=True)
+
+    def test_the_contract_must_name_the_indexed_repository(self):
+        index = tree_index(ROOT_WITH_UI)
+        for project in ({k: v for k, v in CONTRACT.items() if k != 'repository'}, dict(CONTRACT, repository=None),
+                        dict(CONTRACT, repository=''), dict(CONTRACT, repository='OS-SANTIAGO/otel-example-quarkus'),
+                        dict(CONTRACT, repository='os-santiago/otel-example-quarkus/'),
+                        dict(CONTRACT, repository=['os-santiago/otel-example-quarkus'])):
+            with self.subTest(repository=project.get('repository', 'absent')):
+                self.assert_unknown_one_warning_unarmed(index, project)
+
+    def test_paths_and_parents_reach_the_warning_only_as_counts(self):
+        index = tree_index(ROOT_ONLY + tuple(f'mod{n}/pom.xml' for n in range(50)))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, err = self.parse_index(tmp, index)
+        self.assertIn('50 other Maven build file(s)', err)
+        self.assertNotIn('mod1', err)
 
 
 if __name__ == '__main__':
