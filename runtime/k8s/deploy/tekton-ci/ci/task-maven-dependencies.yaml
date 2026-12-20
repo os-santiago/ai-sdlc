@@ -359,6 +359,35 @@ spec:
         esac
         matches "$SERVICES" '(none|postgres|mongodb)(,(none|postgres|mongodb))*' \
           || { echo 'unsupported services value' >&2; exit 2; }
+        # Invariant A: walked from the checkout root, every component of a
+        # relative path is a real directory, never a symbolic link, and its name
+        # has no control character (newlines included).
+        walk() {
+          local cur="$1" rest="$2" c
+          while [ -n "$rest" ] && [ "$rest" != . ]; do
+            c="${rest%%/*}"
+            case "$rest" in */*) rest="${rest#*/}";; *) rest=;; esac
+            case "$c" in ''|.|..|*[[:cntrl:]]*) return 1;; esac
+            cur="$cur/$c"
+            [ ! -L "$cur" ] && [ -d "$cur" ] || return 1
+          done
+        }
+        # Invariant B: the exact physical path. The sentinel keeps trailing
+        # newlines that command substitution would otherwise strip; a failed cd
+        # fails the check.
+        physical() {
+          physical_path="$(cd -- "$1" && pwd -P && echo x)" || return 1
+          physical_path="${physical_path%x}"
+          physical_path="${physical_path%?}"
+        }
+        # Maven runs in the module the caller named and nowhere else.
+        physical "$SOURCE" && src="$physical_path" \
+          && case "$src" in *[[:cntrl:]]*) false;; esac \
+          || { echo 'the checkout is missing or has an unusual name' >&2; exit 2; }
+        dir="$src"
+        [ "$MODULE" = . ] || dir="$src/$MODULE"
+        walk "$src" "$MODULE" && physical "$dir" && [ "$physical_path" = "$dir" ] \
+          || { echo "the module directory $MODULE is missing, crosses a symbolic link or has a control character" >&2; exit 2; }
         [ -f "$SOURCE/$MODULE/pom.xml" ] || { echo "no pom.xml in $MODULE" >&2; exit 2; }
         case "${RESOLUTION:-verify}" in
           verify|no-tests) ;;

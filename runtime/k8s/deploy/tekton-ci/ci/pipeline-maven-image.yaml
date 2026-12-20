@@ -1,9 +1,11 @@
 # Build the runtime image of one Quarkus module at an immutable commit:
-# check out the commit, package it offline under the sandbox (the
+# check out the commit, package the module directory (path: a relative
+# directory, or "." for a root module) offline under the sandbox (the
 # maven-build-test task with -DskipTests -DskipITs, so verify stops after
 # packaging and the dependencies come only from the read-only shared cache),
 # then append target/quarkus-app to the pinned runtime base and push it to the
-# delivery registry (oci-image-append). The image result is the pushed
+# delivery registry under the module name (oci-image-append: module is the
+# image repository, one lowercase segment). The image result is the pushed
 # reference pinned by digest. Admission allows only cluster administrators to
 # run it, because its last task holds the registry push credential.
 apiVersion: tekton.dev/v1
@@ -21,6 +23,8 @@ spec:
     - name: revision
       type: string
     - name: module
+      type: string
+    - name: path
       type: string
     - name: base-image
       type: string
@@ -47,7 +51,7 @@ spec:
         name: maven-build-test
       params:
         - name: module
-          value: $(params.module)
+          value: $(params.path)
         - name: services
           value: none
         - name: maven-args
@@ -69,6 +73,8 @@ spec:
           value: $(tasks.checkout.results.commit)
         - name: module
           value: $(params.module)
+        - name: path
+          value: $(params.path)
         - name: base-image
           value: $(params.base-image)
         - name: registry-address

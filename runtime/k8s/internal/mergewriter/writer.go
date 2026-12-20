@@ -104,6 +104,12 @@ func PlanMerge(e mergegate.Expected, issue int) (Plan, error) {
 			return Plan{}, ErrMerge
 		}
 	}
+	// A head with recorded rounds (several commits on the base) merges the
+	// same way: the merge commit's parents are the base and the head, so
+	// only the lineage's shape is checked here; the gate verified it.
+	if _, ok := e.Parents(); !ok {
+		return Plan{}, ErrMerge
+	}
 	title := "fix(ai-sdlc): integrate issue #" + strconv.Itoa(issue) + " [skip release]"
 	value := struct {
 		SHA     string `json:"sha"`

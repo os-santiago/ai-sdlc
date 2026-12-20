@@ -116,6 +116,9 @@ var (
 		OneOf("reason", IntakeHoldReasons...))
 	intakeHoldReleaseFailures = Default.NewCounter("ai_sdlc_intake_hold_release_failures_total",
 		"Complete intake scans that could not release the repository lane holds they no longer renewed; ai_sdlc_intake_held keeps its previous value.")
+	mergeStranded = Default.NewCounter("ai_sdlc_merge_stranded_total",
+		"Published pull requests the merge loop no longer selects because an upgrade changed what their generation, review or verification was recorded under, by reason, counted once each (docs/operations/merge-controller.md#stranded-publications).",
+		OneOf("reason", MergeStrandedReasons...))
 	ciFailureRepairSteps = Default.NewCounter("ai_sdlc_ci_failure_repair_steps_total",
 		"CI-failure repair decisions of the release manager for a failed required check, by state (docs/operations/ci-failure-repair.md).",
 		OneOf("state", CIFailureRepairStates...))
@@ -290,6 +293,14 @@ func Reconciliation(effect, outcome string) { reconciliations.Inc(effect, outcom
 // MergeReconciliation counts one reconciliation step of an uncertain merge
 // effect. Values outside the closed set are recorded as "other".
 func MergeReconciliation(outcome string) { mergeReconciliations.Inc(outcome) }
+
+// MergeStrandedReasons is the closed reason set of stranded publications
+// (store.StrandingReasons).
+var MergeStrandedReasons = []string{"authority", "intake", "execution-profile", "review-profile", "review-configuration", "recipe"}
+
+// MergeStranded counts one publication newly stranded for reason. Values
+// outside the closed set are recorded as "other".
+func MergeStranded(reason string) { mergeStranded.Inc(reason) }
 
 // MergeAttemptsExhausted counts one publication whose last allowed merge
 // attempt stopped before any send. It needs an operator: the issue must be

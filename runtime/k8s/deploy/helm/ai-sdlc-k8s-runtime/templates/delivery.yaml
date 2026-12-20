@@ -112,11 +112,18 @@ multicast. */}}
 {{- $ports := list }}
 {{- $modules := list }}
 {{- $deploymentModules := list }}
+{{- /* Each module's directory (project.DeliveryModule.Source): its path, or
+its name. The image run names the module (the image repository) and builds
+its directory; a refresh fills the directory. */}}
+{{- $imagePaths := list }}
 {{- range $delivery.modules }}
+{{- $source := toString (.path | default .name) }}
 {{- $deploymentModules = append $deploymentModules (printf "'%s': '%s'" (toString .deployment) (toString .name)) }}
 {{- $deployments = append $deployments (toString .deployment) }}
 {{- $ports = append $ports (int .port) }}
 {{- $modules = append $modules (toString .name) }}
+{{- if ne $source (toString .name) }}{{- $modules = append $modules $source }}{{- end }}
+{{- $imagePaths = append $imagePaths (printf "'%s': '%s'" (toString .name) $source) }}
 {{- end }}
 {{- if not $deployments }}
 {{- fail "delivery requires at least one manifest delivery module" }}
@@ -129,10 +136,11 @@ tekton.modules entries (services, Maven arguments, browser variant). */}}
 {{- $tektonModules := dict }}
 {{- if kindIs "map" $manifest.tekton }}{{- if kindIs "map" $manifest.tekton.modules }}{{- $tektonModules = $manifest.tekton.modules }}{{- end }}{{- end }}
 {{- range $delivery.modules }}
-{{- $entry := get $tektonModules (toString .name) | default dict }}
-{{- $refreshServices = append $refreshServices (printf "'%s': '%s'" (toString .name) (join "," ($entry.services | default list))) }}
-{{- $refreshArgs = append $refreshArgs (printf "'%s': %s" (toString .name) (toJson ($entry.mavenArgs | default list))) }}
-{{- if eq (toString $entry.browser) "true" }}{{- $browserModules = append $browserModules (toString .name) }}{{- end }}
+{{- $source := toString (.path | default .name) }}
+{{- $entry := get $tektonModules $source | default dict }}
+{{- $refreshServices = append $refreshServices (printf "'%s': '%s'" $source (join "," ($entry.services | default list))) }}
+{{- $refreshArgs = append $refreshArgs (printf "'%s': %s" $source (toJson ($entry.mavenArgs | default list))) }}
+{{- if eq (toString $entry.browser) "true" }}{{- $browserModules = append $browserModules $source }}{{- end }}
 {{- end }}
 {{- $cacheClaim := printf "ai-sdlc-ci-maven-cache-%s" (trunc 16 (sha256sum (lower (toString $policy.repository)))) }}
 {{- $pipelines := list "ai-sdlc-maven-image" }}
@@ -331,6 +339,7 @@ spec:
         variables.pipeline != 'ai-sdlc-maven-image' ||
         variables.params.exists(p, p.name == 'base-image' && p.value == {{ toString $delivery.baseImage | quote }})
       message: the delivery controller builds only on the manifest base image
+    {{- .Files.Get "files/delivery-image-validations.yaml" | replace "__IMAGE_PATHS__" (printf "{%s}" (join ", " $imagePaths)) | nindent 4 }}
     # The push task dials this address with the registry credential: only the
     # pinned registry's Service address (the chart value, or an IPv4 address
     # on the pinned registry's port when the controller resolves it).

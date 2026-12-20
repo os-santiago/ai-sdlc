@@ -445,6 +445,7 @@ func imageRun(t *testing.T) map[string]any {
 				map[string]any{"name": "repository", "value": "os-santiago/quarkus-super-heroes"},
 				map[string]any{"name": "revision", "value": strings.Repeat("b", 40)},
 				map[string]any{"name": "module", "value": "rest-villains"},
+				map[string]any{"name": "path", "value": "rest-villains"},
 				map[string]any{"name": "base-image", "value": "registry.ai-sdlc-delivery.svc.cluster.local:5000/base@sha256:" + strings.Repeat("c", 64)},
 				map[string]any{"name": "registry-address", "value": "10.96.200.50:5000"},
 			},

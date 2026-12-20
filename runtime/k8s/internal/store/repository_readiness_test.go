@@ -1062,3 +1062,192 @@ func TestReadinessLatestIsNeverASupersededRecord(t *testing.T) {
 		t.Fatal("the latest record is a superseded one", latest.BaseRevision, latest.State, found, err)
 	}
 }
+
+// An intake observation may predate a successful worker re-check. A stale
+// request must neither requeue that revision nor consume another re-check.
+func TestReadinessReadyBetweenObservationAndRequest(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	base := readinessBase('c')
+	f.request(base)
+	finish := func(o ReadinessOutcome) {
+		t.Helper()
+		claim, ok, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if _, _, err := f.worker.FinishReadiness(ctx, claim, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish(ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete})
+	age := func() {
+		t.Helper()
+		if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET finished_at=clock_timestamp()-interval '31 minutes' WHERE repository=$1 AND base_revision=$2`, f.repository, base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age()
+	observed, ok, err := LatestReadiness(ctx, f.intake, f.repository)
+	if err != nil || !ok || observed.EffectiveResult != CauseCacheIncomplete {
+		t.Fatal(ok, err, observed)
+	}
+	if f.request(base).State != ReadinessPending {
+		t.Fatal("expected automatic re-check")
+	}
+	finish(ReadinessOutcome{State: ReadinessReady})
+	age()
+	r, err := RequestBaseReadiness(ctx, f.intake, f.repository, observed.BaseRevision)
+	if err != nil || r.State != ReadinessReady || r.EffectiveResult != ReadinessReady {
+		t.Fatal(r, err)
+	}
+	var count int
+	if err := f.admin.Pool.QueryRow(`SELECT auto_rechecks FROM repository_readiness WHERE repository=$1 AND base_revision=$2`, f.repository, base).Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+}
+
+// The worker's fill coordination (issue #1511): an attempt deferred while
+// the CI cache fill runs returns to pending, not counted, due after the
+// delay and still claimed for the gate; a cache-incomplete result is
+// re-checked once the fill completes after the attempt that recorded it,
+// exactly once per completion, and only for the repository's current
+// record. Another result, or one recorded after the completion, is never
+// re-checked.
+func TestReadinessFillDeferralAndRecheckAfterFill(t *testing.T) {
+	f := newReadinessFixture(t)
+	ctx := context.Background()
+	base := readinessBase('f')
+	f.request(base)
+	claim, found, err := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || claim.Attempt != 1 {
+		t.Fatal(claim, found, err)
+	}
+	if deferred, err := f.worker.DeferReadiness(ctx, claim, time.Minute); err != nil || !deferred {
+		t.Fatal("defer", deferred, err)
+	}
+	var started sql.NullTime
+	var due bool
+	if err := f.admin.Pool.QueryRow(`SELECT started_at,next_attempt_at>clock_timestamp()+interval '30 seconds' FROM repository_readiness WHERE repository=$1 AND base_revision=$2`,
+		f.repository, base).Scan(&started, &due); err != nil || !started.Valid || !due {
+		t.Fatal("the deferral cleared the claim or is due at once", started, due, err)
+	}
+	if state, _, attempts := f.record(base); state != ReadinessPending || attempts != 0 {
+		t.Fatal("deferred", state, attempts)
+	}
+	if deferred, err := f.worker.DeferReadiness(ctx, claim, time.Minute); err != nil || deferred {
+		t.Fatal("a lost lease was deferred", deferred, err)
+	}
+	// An expired lease is never deferred: no attempt is refunded and the
+	// lapsed record stays claimable at once.
+	g := newReadinessFixture(t)
+	g.request(base)
+	expired, found, err := g.worker.ClaimReadiness(ctx, g.repository, 30*time.Minute)
+	if err != nil || !found {
+		t.Fatal(expired, found, err)
+	}
+	if _, err := g.admin.Pool.Exec(`UPDATE repository_readiness SET lease_until=clock_timestamp()-interval '1 second' WHERE repository=$1`, g.repository); err != nil {
+		t.Fatal(err)
+	}
+	if deferred, err := g.worker.DeferReadiness(ctx, expired, time.Minute); err != nil || deferred {
+		t.Fatal("an expired lease was deferred", deferred, err)
+	}
+	var lease sql.NullTime
+	var next bool
+	if err := g.admin.Pool.QueryRow(`SELECT lease_until,next_attempt_at<=clock_timestamp() FROM repository_readiness WHERE repository=$1`, g.repository).Scan(&lease, &next); err != nil || !lease.Valid || !next {
+		t.Fatal("the expired deferral changed the record", lease, next, err)
+	}
+	if state, _, attempts := g.record(base); state != ReadinessRunning || attempts != 1 {
+		t.Fatal("the expired deferral changed the record", state, attempts)
+	}
+	if _, found, _ := f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute); found {
+		t.Fatal("a deferred record was claimed before its delay")
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET next_attempt_at=clock_timestamp() WHERE repository=$1`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	claim, found, err = f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found || claim.Attempt != 1 {
+		t.Fatal("the deferral was counted", claim, found, err)
+	}
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete}); err != nil {
+		t.Fatal(err)
+	}
+	// The attempt started a minute ago; the fill completed since.
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET started_at=started_at-interval '1 minute' WHERE repository=$1`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	attempt, found, err := f.worker.CacheIncompleteReadiness(ctx, f.repository, 3*time.Hour)
+	if err != nil || !found || attempt.BaseRevision != base || attempt.StartedAt.IsZero() || attempt.FinishedAt.Before(attempt.StartedAt) {
+		t.Fatal("cache-incomplete", attempt, found, err)
+	}
+	// A fill that completed before the attempt started re-checks nothing.
+	if rechecked, err := f.worker.RecheckReadinessAfterFill(ctx, f.repository, base, attempt.StartedAt.Add(-time.Second)); err != nil || rechecked {
+		t.Fatal("re-checked for an earlier fill", rechecked, err)
+	}
+	completed := attempt.StartedAt.Add(30 * time.Second)
+	if rechecked, err := f.worker.RecheckReadinessAfterFill(ctx, f.repository, base, completed); err != nil || !rechecked {
+		t.Fatal("not re-checked after the fill", rechecked, err)
+	}
+	if state, cause, attempts := f.record(base); state != ReadinessPending || cause != "" || attempts != 0 {
+		t.Fatal("re-check", state, cause, attempts)
+	}
+	if r := f.request(base); r.EffectiveResult != CauseCacheIncomplete {
+		t.Fatal("the re-check dropped the effective result", r)
+	}
+	if rechecked, _ := f.worker.RecheckReadinessAfterFill(ctx, f.repository, base, completed); rechecked {
+		t.Fatal("a pending record was re-checked again")
+	}
+	if _, found, _ := f.worker.CacheIncompleteReadiness(ctx, f.repository, 3*time.Hour); found {
+		t.Fatal("a pending record is not a cache-incomplete result")
+	}
+	claim, found, err = f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if err != nil || !found {
+		t.Fatal(claim, found, err)
+	}
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete}); err != nil {
+		t.Fatal(err)
+	}
+	// The same completion never re-checks the re-check's result.
+	if rechecked, err := f.worker.RecheckReadinessAfterFill(ctx, f.repository, base, completed); err != nil || rechecked {
+		t.Fatal("re-checked twice for one fill completion", rechecked, err)
+	}
+	// An error that kept cache-incomplete is re-checked for a later
+	// completion; a result older than the window is not read.
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET state='error',cause='infrastructure' WHERE repository=$1 AND base_revision=$2`, f.repository, base); err != nil {
+		t.Fatal(err)
+	}
+	if rechecked, err := f.worker.RecheckReadinessAfterFill(ctx, f.repository, base, time.Now().Add(time.Hour)); err != nil || !rechecked {
+		t.Fatal("an error that kept cache-incomplete was not re-checked", rechecked, err)
+	}
+	claim, _, _ = f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseCacheIncomplete}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.admin.Pool.Exec(`UPDATE repository_readiness SET finished_at=clock_timestamp()-interval '4 hours' WHERE repository=$1`, f.repository); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := f.worker.CacheIncompleteReadiness(ctx, f.repository, 3*time.Hour); found {
+		t.Fatal("a result older than the window was read")
+	}
+	// Only the current record is re-checked, and only a cache-incomplete one.
+	other := readinessBase('e')
+	f.request(other)
+	if rechecked, _ := f.worker.RecheckReadinessAfterFill(ctx, f.repository, base, time.Now().Add(2*time.Hour)); rechecked {
+		t.Fatal("an earlier revision was re-checked")
+	}
+	claim, _, _ = f.worker.ClaimReadiness(ctx, f.repository, 30*time.Minute)
+	if _, _, err := f.worker.FinishReadiness(ctx, claim, ReadinessOutcome{State: ReadinessNotReady, Cause: CauseBaselineRed}); err != nil {
+		t.Fatal(err)
+	}
+	if rechecked, _ := f.worker.RecheckReadinessAfterFill(ctx, f.repository, other, time.Now().Add(time.Hour)); rechecked {
+		t.Fatal("a red baseline was re-checked after a fill")
+	}
+	if _, found, _ := f.worker.CacheIncompleteReadiness(ctx, f.repository, 3*time.Hour); found {
+		t.Fatal("a red baseline read as cache-incomplete")
+	}
+	// The intake never runs the worker's fill coordination.
+	if _, _, err := f.intake.CacheIncompleteReadiness(ctx, f.repository, 3*time.Hour); err == nil {
+		t.Fatal("the intake read the worker's fill coordination")
+	}
+}

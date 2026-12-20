@@ -1,5 +1,6 @@
 """Render and validate the reviewed Tekton task catalog and its run tool."""
 import argparse
+import base64
 import contextlib
 import copy
 import hashlib
@@ -23,6 +24,7 @@ import tekton_ci_install as tekton
 import tekton_ci_run as runner
 
 PROJECT = tekton.DESIRED / 'projects/quarkus-super-heroes.json'
+PROJECTS_DIR = tekton.DESIRED / 'projects'
 SHA = 'ae00455c01a7a50d89ae8f1db99483abd27abe25'
 FETCH_TASKS = {'source-checkout', 'maven-dependencies', 'npm-lock-update', 'dependency-audit'}
 OVERLAY_PIPELINE = 'ai-sdlc-maven-dependency-overlay'
@@ -704,6 +706,42 @@ class ScriptTests(unittest.TestCase):
                 for module, services, mirror in cases:
                     result = execute(text, dict(base, MODULE=module, SERVICES=services, MAVEN_MIRROR_URL=mirror))
                     self.assertEqual(result.returncode, 2, (task, module, services, mirror, result.stderr))
+                # A module directory reached through a symbolic link (here to a
+                # module outside the checkout) is refused before Maven starts.
+                outside = Path(directory, 'outside')
+                outside.mkdir()
+                outside.joinpath('pom.xml').write_text('<project/>')
+                Path(directory, 'source/linked').symlink_to(outside)
+                Path(directory, 'source/nested').mkdir()
+                Path(directory, 'source/nested/inner').symlink_to(outside)
+                for module in ('linked', 'nested/inner'):
+                    result = execute(text, dict(base, MODULE=module, SERVICES='none'))
+                    self.assertEqual(result.returncode, 2, (task, module, result.stderr))
+                    self.assertIn('crosses a symbolic link', result.stderr)
+                    self.assertNotIn('Offline Maven verify', result.stdout)
+                    self.assertNotIn('Resolving dependencies', result.stdout)
+                # Names a command substitution would normalize: a link to a
+                # sibling whose physical name only adds a trailing newline (or
+                # a control character), and a checkout whose own name has one.
+                # None of them reaches Maven.
+                for module, suffix in (('nl', '\n'), ('nls', '\n\n'), ('bel', '\x07')):
+                    real = Path(directory, 'source', module + suffix)
+                    real.mkdir()
+                    real.joinpath('pom.xml').write_text('<project/>')
+                    Path(directory, 'source', module).symlink_to(real.name)
+                    result = execute(text, dict(base, MODULE=module, SERVICES='none'))
+                    self.assertEqual(result.returncode, 2, (task, module, result.stderr))
+                    self.assertIn('crosses a symbolic link or has a control character', result.stderr)
+                    self.assertNotIn('Offline Maven verify', result.stdout)
+                    self.assertNotIn('Resolving dependencies', result.stdout)
+                for name in ('checkout\n', 'check\x01out'):
+                    Path(directory, name, 'app').mkdir(parents=True)
+                    Path(directory, name, 'app/pom.xml').write_text('<project/>')
+                    result = execute(text, dict(base, SOURCE=directory + '/' + name, MODULE='app', SERVICES='none'))
+                    self.assertEqual(result.returncode, 2, (task, name, result.stderr))
+                    self.assertIn('unusual name', result.stderr)
+                    self.assertNotIn('Offline Maven verify', result.stdout)
+                    self.assertNotIn('Resolving dependencies', result.stdout)
 
     def test_dependencies_resolve_through_the_repository_manager_when_installed(self):
         committed = by_kind('Task')['maven-dependencies']
@@ -1400,7 +1438,7 @@ class OverlayTaskTests(unittest.TestCase):
     def vectors(self):
         return json.loads(OVERLAY_VECTORS.read_text())
 
-    def resolve(self, artifacts, key=None, fail_on=None, extensions=None, corrupt=()):
+    def resolve(self, artifacts, key=None, fail_on=None, extensions=None, corrupt=(), platform=None, engine='1.12.2'):
         """Run the resolve step with a recording mvn stub; return the result
         and the recorded invocations (argv, working directory listing).
 
@@ -1409,7 +1447,13 @@ class OverlayTaskTests(unittest.TestCase):
         extensions maps its coordinate to the file's text (or with the
         entries of a name-to-text mapping), and not a zip at all when its
         coordinate is in corrupt. The task's metadata reader runs on the
-        real JDK."""
+        real JDK. A call without -Dartifact (the platform goals) is recorded
+        with the POM it sees; list writes an extension jar (quarkus-arc,
+        naming its deployment artifact) and a JUnit engine jar into the
+        local repository and lists them with their paths; a requested BOM
+        POM manages its platform properties; fail_on='goal:<goal>' fails
+        that goal; engine is the listed JUnit Platform engine version (as a
+        BOM managing a versionless engine would select it)."""
         text = step('maven-dependency-overlay', 'resolve')['script']
         with tempfile.TemporaryDirectory() as directory:
             bin_dir, overlay, home, tmp = (Path(directory, n) for n in ('bin', 'overlay', 'home', 'tmp'))
@@ -1418,7 +1462,8 @@ class OverlayTaskTests(unittest.TestCase):
             Path(directory, 'settings.xml').write_text('<settings/>')
             log = Path(directory, 'mvn.log')
             Path(directory, 'stub.json').write_text(json.dumps({'log': str(log), 'fail_on': fail_on or '',
-                                                                'extensions': extensions or {}, 'corrupt': list(corrupt)}))
+                                                                'extensions': extensions or {}, 'corrupt': list(corrupt),
+                                                                'engine': engine}))
             Path(bin_dir, 'mvn').write_text(
                 '#!/usr/bin/python3 -I\n'
                 'import json, os, sys, zipfile\n'
@@ -1427,12 +1472,33 @@ class OverlayTaskTests(unittest.TestCase):
                 '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
                 '    f.write("cwd=%%s files=%%s\\n" %% (os.getcwd(), " ".join(sorted(os.listdir(".")))))\n'
                 'opts = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("-D") and "=" in a)\n'
+                'if "artifact" not in opts:\n'
+                '    goal = sys.argv[-1]\n'
+                '    with open(stub["log"], "a") as f:\n'
+                '        f.write("pom=%%s\\n" %% (open("pom.xml").read().replace("\\n", "") if os.path.exists("pom.xml") else ""))\n'
+                '    if goal.endswith(":list"):\n'
+                '        repo = opts["maven.repo.local"]\n'
+                '        arc = os.path.join(repo, "io/quarkus/quarkus-arc/3.33.5/quarkus-arc-3.33.5.jar")\n'
+                '        engine = os.path.join(repo, "org/junit/platform/junit-platform-engine/%%s/junit-platform-engine-%%s.jar" %% (stub["engine"], stub["engine"]))\n'
+                '        for path, props in ((arc, "deployment-artifact=io.quarkus\\\\:quarkus-arc-deployment\\\\:3.33.5\\n"\n'
+                '                "conditional-dependencies=io.quarkus\\\\:quarkus-flyway-mysql\\\\:3.33.5 io.quarkus\\\\:x\\\\:\\\\:jar\\\\:3.33.5 bad${x}\\n"), (engine, None)):\n'
+                '            os.makedirs(os.path.dirname(path), exist_ok=True)\n'
+                '            with zipfile.ZipFile(path, "w") as z:\n'
+                '                z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\\n")\n'
+                '                if props:\n'
+                '                    z.writestr("META-INF/quarkus-extension.properties", props)\n'
+                '        open(opts["outputFile"], "w").write("The following files have been resolved:\\n"\n'
+                '            "   io.quarkus:quarkus-arc:jar:3.33.5:compile:%%s -- module io.quarkus.arc\\n"\n'
+                '            "   org.junit.platform:junit-platform-engine:jar:%%s:test:%%s\\n" %% (arc, stub["engine"], engine))\n'
+                '    sys.exit(1 if stub["fail_on"] == "goal:" + goal else 0)\n'
                 'art = opts["artifact"]\n'
-                'g, a, v, p = art.split(":")\n'
+                'g, a, v, p = (art.split(":") + ["jar"])[:4]\n'
                 'd = os.path.join(opts["maven.repo.local"], *g.split("."), a, v)\n'
                 'os.makedirs(d, exist_ok=True)\n'
                 'path = os.path.join(d, "%%s-%%s.%%s" %% (a, v, p))\n'
-                'if p != "jar" or art in stub["corrupt"]:\n'
+                'if p == "pom":\n'
+                '    open(path, "w").write("<project><artifactId>%%s-quarkus-platform-properties</artifactId></project>" %% a)\n'
+                'elif p != "jar" or art in stub["corrupt"]:\n'
                 '    open(path, "w").write("not a zip")\n'
                 'else:\n'
                 '    with zipfile.ZipFile(path, "w") as z:\n'
@@ -1450,6 +1516,8 @@ class OverlayTaskTests(unittest.TestCase):
                    # A UTF-8 locale, where [A-Za-z] can match non-ASCII
                    # letters unless the script pins LC_ALL=C.
                    'LANG': 'en_US.UTF-8', 'LC_ALL': 'en_US.UTF-8'}
+            if platform is not None:
+                env['PLATFORM'] = platform
             # mktemp -d /tmp/... in the task: the stub environment maps /tmp to TMPDIR.
             script = text.replace('mktemp -d /tmp/', 'mktemp -d "$TMPDIR"/')
             self.assertNotIn(' /tmp/', script)
@@ -1495,6 +1563,121 @@ class OverlayTaskTests(unittest.TestCase):
                                  'io.quarkus.platform:quarkus-bom:3.15.2:pom\n' % self.KEY)
         # Two artifacts and the marker.
         self.assertEqual((summary['overlayKey'], summary['artifacts'], summary['files']), (self.KEY, 2, 3))
+
+    PLATFORM = ('bom:io.quarkus.platform:quarkus-bom:3.33.5\ndep:io.quarkus:quarkus-arc:jar:-:compile:-\n'
+                'dep:org.assertj:assertj-core:jar:-:test:3.27.7\ndep:g:t:test-jar:tests:test:-')
+
+    def test_resolve_runs_only_the_pinned_plugin_on_generated_platform_poms(self):
+        # #1499: a BOM or platform move resolves the candidate's dependencies
+        # under the new BOM, then the deployment artifacts their jars name,
+        # from POMs the task writes itself, with the pinned dependency plugin
+        # only. The candidate's plugin is downloaded, never run.
+        self.require_java()
+        result, calls, summary, marker, overlay, directory = self.resolve(
+            'io.quarkus.platform:quarkus-bom:3.33.5:pom\nio.quarkus.platform:quarkus-maven-plugin:3.33.5:jar', platform=self.PLATFORM)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        goals = [c for c in calls if not c.startswith(('cwd=', 'pom='))]
+        dep = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1'
+        # Every Maven call runs the pinned plugin; nothing else (no quarkus:
+        # goal, no lifecycle phase).
+        for g in goals:
+            goal = [a for a in g.split() if not a.startswith(('-', '/'))]
+            self.assertEqual(len(goal), 1, g)
+            self.assertTrue(goal[0].startswith(dep + ':'), g)
+        self.assertEqual([g.split()[-1] if 'artifact' not in g else g.split('-Dartifact=')[1].split()[0] for g in goals], [
+            'io.quarkus.platform:quarkus-bom:3.33.5:pom', 'io.quarkus.platform:quarkus-maven-plugin:3.33.5:jar',
+            dep + ':resolve', dep + ':list', dep + ':resolve', dep + ':list',
+            'io.quarkus.platform:quarkus-bom-quarkus-platform-properties:3.33.5:properties',
+            'org.junit.platform:junit-platform-launcher:1.12.2:jar'])
+        poms = [c[4:] for c in calls if c.startswith('pom=') and c != 'pom=']
+        self.assertEqual(len(poms), 4)
+        first, second = poms[0], poms[2]
+        for pom in (first, second):
+            self.assertIn('<dependency><groupId>io.quarkus.platform</groupId><artifactId>quarkus-bom</artifactId><version>3.33.5</version>'
+                          '<type>pom</type><scope>import</scope></dependency>', pom)
+            for forbidden in ('<build', '<plugin', '<extension', '<profile', '<parent', '<repositor', 'quarkus-maven-plugin'):
+                self.assertNotIn(forbidden, pom)
+        self.assertIn('<dependency><groupId>io.quarkus</groupId><artifactId>quarkus-arc</artifactId><type>jar</type><scope>compile</scope></dependency>', first)
+        self.assertIn('<artifactId>assertj-core</artifactId><type>jar</type><scope>test</scope><version>3.27.7</version>', first)
+        self.assertIn('<artifactId>t</artifactId><type>test-jar</type><scope>test</scope><classifier>tests</classifier>', first)
+        self.assertIn('<artifactId>quarkus-arc-deployment</artifactId><type>jar</type><scope>compile</scope><version>3.33.5</version>', second)
+        # Conditional dependencies in either form; a malformed one is skipped.
+        self.assertIn('<artifactId>quarkus-flyway-mysql</artifactId><type>jar</type><scope>compile</scope><version>3.33.5</version>', second)
+        self.assertIn('<artifactId>x</artifactId><type>jar</type><scope>compile</scope><version>3.33.5</version>', second)
+        self.assertNotIn('bad', second)
+        self.assertIn('Skipping conditional dependency bad${x}', result.stdout)
+        # Each generated POM is alone in its directory.
+        self.assertTrue(all(c.endswith(' files=pom.xml') for c in calls if c.startswith('cwd=') and '/platform.' in c))
+        self.assertEqual(marker.splitlines()[3:], ['platform-dependencies 4',
+                                                   'platform-deployment-artifact io.quarkus:quarkus-arc-deployment:jar:-:compile:3.33.5',
+                                                   'platform-deployment-artifact io.quarkus:quarkus-flyway-mysql:jar:-:compile:3.33.5',
+                                                   'platform-deployment-artifact io.quarkus:x:jar:-:compile:3.33.5'])
+        self.assertEqual((summary['platformDependencies'], summary['platformDeploymentArtifacts']), (4, 3))
+        # Without a list nothing changes.
+        result, calls, summary, marker, _, _ = self.resolve('a:b:1:jar', platform='')
+        self.assertEqual((result.returncode, len(calls), summary['platformDependencies']), (0, 2, 0))
+        self.assertNotIn('platform-', marker)
+        # A failing goal fails the task before the marker and the result.
+        result, calls, summary, marker, _, _ = self.resolve('a:b:1:pom', platform=self.PLATFORM, fail_on='goal:%s:resolve' % dep)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((summary, marker), (None, None))
+
+    def test_every_derived_download_passes_the_release_check_before_any_request(self):
+        # #1499 audit: a BOM can manage a versionless JUnit Platform engine,
+        # so the launcher version (and every other coordinate the task
+        # derives) names no validated input. Whatever the resolution lists,
+        # no coordinate the release check refuses is ever requested: the
+        # task fails first, before the marker and the result.
+        self.require_java()
+        dep = 'org.apache.maven.plugins:maven-dependency-plugin:3.8.1'
+
+        def requested(calls):
+            return [c.split('-Dartifact=')[1].split()[0] for c in calls if '-Dartifact=' in c]
+
+        artifacts = 'io.quarkus.platform:quarkus-bom:3.33.5:pom'
+        # A snapshot or timestamped-snapshot engine: the resolution is
+        # refused as listed, so no launcher (or other derived) request.
+        for engine in ('1.11.0-SNAPSHOT', '1.11.0-snapshot', '1.11.0-20240101.123456-7'):
+            result, calls, summary, marker, _, _ = self.resolve(artifacts, platform=self.PLATFORM, engine=engine)
+            self.assertEqual(result.returncode, 1, (engine, result.stderr))
+            self.assertIn('resolved a snapshot version', result.stderr)
+            self.assertEqual(requested(calls), [artifacts], engine)
+            self.assertNotIn('junit-platform-launcher', '\n'.join(calls))
+            self.assertEqual((summary, marker), (None, None), engine)
+        # A listed engine version the release grammar refuses that is no
+        # snapshot (no leading digit): resolve's own check refuses the
+        # launcher before Maven sees it.
+        result, calls, summary, marker, _, _ = self.resolve(artifacts, platform=self.PLATFORM, engine='v1.11.0')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('refused coordinate org.junit.platform:junit-platform-launcher:v1.11.0:jar', result.stderr)
+        self.assertNotIn('junit-platform-launcher', '\n'.join(requested(calls)))
+        self.assertEqual((summary, marker), (None, None))
+        # The platform properties coordinate is derived from a BOM's: one
+        # the grammar refuses (an artifactId past 128 characters once
+        # suffixed) is never requested.
+        long_bom = 'b' * 120
+        result, calls, summary, marker, _, _ = self.resolve(
+            'g:%s:1.0:pom' % long_bom, platform='bom:g:%s:1.0\ndep:io.quarkus:quarkus-arc:jar:-:compile:-' % long_bom)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('refused coordinate g:%s-quarkus-platform-properties:1.0:properties' % long_bom, result.stderr)
+        self.assertNotIn('quarkus-platform-properties', '\n'.join(requested(calls)))
+        self.assertEqual((summary, marker), (None, None))
+        # Control: a release engine resolves its launcher, and every
+        # requested coordinate passed the check (Maven saw only those).
+        result, calls, summary, _, _, _ = self.resolve(artifacts, platform=self.PLATFORM, engine='1.11.0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(requested(calls)[-1], 'org.junit.platform:junit-platform-launcher:1.11.0:jar')
+        self.assertEqual([c.split()[-1] for c in calls if c.split()[-1].startswith(dep + ':') and '-Dartifact=' not in c],
+                         [dep + ':resolve', dep + ':list'] * 2)
+
+    def test_resolve_refuses_an_invalid_platform_list_before_maven(self):
+        for value in ('<project/>', 'dep:g:b:jar:-:compile:-', 'bom:g:a:1\nbom:g:a:1', 'bom:g:a:1\n', 'bom:g:a:1-SNAPSHOT',
+                      'bom:g:a:1\ndep:g:b:jar:-:system:-', 'bom:g:a:1\nplugin:g:p:1', 'bom:g:a:${v}', 'bom:g:a:1 -Dx=y',
+                      'bom:g:a:1\ndep:g:b:jar:-:compile:1.0-20240101.123456-7', 'bom:g\u00e9:a:1',
+                      'bom:g:a:1' + '\ndep:g:b:jar:-:compile:-' * 256, 'bom:g:a:' + '1' * 64 + '\n' + 'x' * 65536):
+            result, calls, summary, marker, _, _ = self.resolve('a:b:1:pom', platform=value)
+            self.assertEqual(result.returncode, 2, (value[:40], result.stderr))
+            self.assertEqual((calls, summary, marker), ([], None, None), value[:40])
 
     def test_resolve_fails_the_task_when_maven_fails(self):
         # Maven fails on the second coordinate after resolving the first:
@@ -2496,14 +2679,17 @@ class ImageTaskTests(unittest.TestCase):
         work = Path(directory, 'work')
         work.mkdir(exist_ok=True)
         env = {'HOME': directory, 'SOURCE': directory + '/source', 'REPOSITORY': 'os-santiago/quarkus-super-heroes',
-               'REVISION': SHA, 'MODULE': 'rest-villains', 'BASE_IMAGE': self.BASE, 'REGISTRY_ADDRESS': '10.96.200.50:5000',
-               'BUILD_SUMMARY': self.OK_SUMMARY}
+               'REVISION': SHA, 'MODULE': 'rest-villains', 'MODULE_PATH': 'rest-villains', 'BASE_IMAGE': self.BASE,
+               'REGISTRY_ADDRESS': '10.96.200.50:5000', 'BUILD_SUMMARY': self.OK_SUMMARY}
         env.update(change)
         text = step('oci-image-append', 'layer')['script'].replace('/work/', str(work) + '/')
         return execute(text, env)
 
     def test_layer_refuses_unsafe_inputs_before_reading_the_workspace(self):
         cases = [dict(MODULE='Rest-Villains'), dict(MODULE='rest/villains'), dict(MODULE='../x'), dict(MODULE='a\nb'),
+                 dict(MODULE='.'), dict(MODULE_PATH='..'), dict(MODULE_PATH='../x'), dict(MODULE_PATH='a/../b'),
+                 dict(MODULE_PATH='./a'), dict(MODULE_PATH='/srv'), dict(MODULE_PATH=''), dict(MODULE_PATH='a\nb'),
+                 dict(MODULE_PATH='a//b'),
                  dict(REVISION='main'), dict(REVISION=SHA.upper()), dict(REPOSITORY='x'), dict(REPOSITORY='a/b;id'),
                  dict(BASE_IMAGE='docker.io/library/x@sha256:' + 'b' * 64),
                  dict(BASE_IMAGE=runner.DELIVERY_REGISTRY + '/base:latest'),
@@ -2539,6 +2725,88 @@ class ImageTaskTests(unittest.TestCase):
             result = self.layer(directory)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn('quarkus-run.jar is missing', result.stderr)
+
+    def test_layer_packages_a_root_or_nested_module_directory_under_the_module_name(self):
+        import tarfile
+        for path in ('.', 'services/api'):
+            with tempfile.TemporaryDirectory() as directory:
+                self.app(directory, module=path)
+                result = self.layer(directory, MODULE='otel-example-quarkus', MODULE_PATH=path)
+                self.assertEqual(result.returncode, 0, (path, result.stderr))
+                with tarfile.open(Path(directory, 'work/layer.tar')) as archive:
+                    self.assertIn('deployments/quarkus-run.jar', archive.getnames())
+                self.assertIn('Layer for otel-example-quarkus', result.stdout)
+        with tempfile.TemporaryDirectory() as directory:
+            # The module directory is never reached through a symbolic link.
+            outside = Path(directory, 'outside')
+            self.app(str(outside), module='.')
+            Path(directory, 'source').mkdir()
+            Path(directory, 'source/linked').symlink_to(outside / 'source')
+            result = self.layer(directory, MODULE='linked', MODULE_PATH='linked')
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('crosses a symbolic link', result.stderr)
+            self.assertFalse(Path(directory, 'work/layer.tar').exists())
+            # A directory the build did not produce is refused.
+            result = self.layer(directory, MODULE='missing', MODULE_PATH='missing')
+            self.assertEqual(result.returncode, 1, result.stderr)
+        # The artifact directory under the module is its own: neither target
+        # nor target/quarkus-app may lead to another module's build output.
+        for linked in ('target', 'target/quarkus-app'):
+            with tempfile.TemporaryDirectory() as directory:
+                other = self.app(directory, module='rest-heroes')
+                Path(directory, 'source/rest-villains').mkdir(parents=True)
+                if linked == 'target':
+                    Path(directory, 'source/rest-villains/target').symlink_to(other.parent)
+                else:
+                    Path(directory, 'source/rest-villains/target').mkdir()
+                    Path(directory, 'source/rest-villains/target/quarkus-app').symlink_to(other)
+                result = self.layer(directory)
+                self.assertEqual(result.returncode, 1, (linked, result.stderr))
+                self.assertIn('through a symbolic link', result.stderr)
+                self.assertFalse(Path(directory, 'work/layer.tar').exists(), linked)
+            # The same for a root module.
+            with tempfile.TemporaryDirectory() as directory:
+                other = self.app(directory, module='elsewhere')
+                Path(directory, 'source/target').symlink_to(other.parent)
+                result = self.layer(directory, MODULE='otel-example-quarkus', MODULE_PATH='.')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(Path(directory, 'work/layer.tar').exists())
+
+    def test_layer_refuses_names_a_command_substitution_would_normalize(self):
+        import shutil
+        for suffix in ('\n', '\n\n', '\x07'):
+            # The module directory is a link to a sibling that differs only by
+            # the suffix.
+            with tempfile.TemporaryDirectory() as directory:
+                real = self.app(directory, module='rest-villains' + suffix)
+                Path(directory, 'source/rest-villains').symlink_to('rest-villains' + suffix)
+                result = self.layer(directory)
+                self.assertEqual(result.returncode, 1, (suffix, result.stderr))
+                self.assertIn('crosses a symbolic link or has a control character', result.stderr)
+                self.assertFalse(Path(directory, 'work/layer.tar').exists(), suffix)
+            # target or target/quarkus-app is a link to such a sibling holding
+            # another build output.
+            for linked in ('target', 'target/quarkus-app'):
+                with tempfile.TemporaryDirectory() as directory:
+                    other = self.app(directory, module='rest-heroes')
+                    module = Path(directory, 'source/rest-villains')
+                    module.joinpath(linked).parent.mkdir(parents=True, exist_ok=True)
+                    twin = module.joinpath(linked + suffix)
+                    shutil.copytree(other.parent if linked == 'target' else other, twin)
+                    module.joinpath(linked).symlink_to(twin.name)
+                    result = self.layer(directory)
+                    self.assertEqual(result.returncode, 1, (suffix, linked, result.stderr))
+                    self.assertIn('through a symbolic link or a control character', result.stderr)
+                    self.assertFalse(Path(directory, 'work/layer.tar').exists(), (suffix, linked))
+        # A checkout whose own name holds a newline or control character.
+        for name in ('source\n', 'sou\x01rce'):
+            with tempfile.TemporaryDirectory() as directory:
+                self.app(directory)
+                Path(directory, 'source').rename(Path(directory, name))
+                result = self.layer(directory, SOURCE=directory + '/' + name)
+                self.assertEqual(result.returncode, 1, (name, result.stderr))
+                self.assertIn('unusual name', result.stderr)
+                self.assertFalse(Path(directory, 'work/layer.tar').exists(), name)
 
     def test_layer_holds_the_fast_jar_under_deployments_owned_by_185_and_is_reproducible(self):
         import tarfile
@@ -2664,11 +2932,30 @@ class RunToolTests(unittest.TestCase):
             dnsPolicy='None', dnsConfig={'nameservers': ['127.0.0.1']})}])
         build = next(t for t in pipeline['tasks'] if t['name'] == 'build-test')
         self.assertEqual({p['name']: p['value'] for p in build['params']},
-                         {'module': '$(params.module)', 'services': 'none', 'maven-args': ['-DskipTests', '-DskipITs']})
+                         {'module': '$(params.path)', 'services': 'none', 'maven-args': ['-DskipTests', '-DskipITs']})
+        self.assertEqual({p['name']: p['value'] for p in spec['params'] if p['name'] in ('module', 'path')},
+                         {'module': 'rest-villains', 'path': 'rest-villains'}, 'without a path the module is its directory')
         image = next(t for t in pipeline['tasks'] if t['name'] == 'image')
         self.assertEqual(image['runAfter'], ['build-test'])
         values = {p['name']: p['value'] for p in image['params']}
+        self.assertEqual((values['module'], values['path']), ('$(params.module)', '$(params.path)'))
         self.assertEqual(values['revision'], '$(tasks.checkout.results.commit)', 'the verified commit, not the request')
+        # A root module: its directory "." built into the image its name names.
+        root = runner.maven_image('os-santiago/otel-example-quarkus', SHA, 'otel-example-quarkus', base, '10.96.200.50:5000',
+                                  path='.')
+        self.assertEqual({p['name']: p['value'] for p in root['spec']['params'] if p['name'] in ('module', 'path')},
+                         {'module': 'otel-example-quarkus', 'path': '.'})
+        self.assertEqual(root['metadata']['labels']['ai-sdlc.io/target'], 'otel-example-quarkus')
+        for bad_path in ('..', '../x', 'a/../b', './a', '/srv', ''):
+            with self.assertRaises(ValueError, msg=bad_path):
+                runner.maven_image('a/b', SHA, 'otel-example-quarkus', base, '10.96.200.50:5000', path=bad_path)
+        with self.assertRaises(ValueError, msg='a root module needs an image name'):
+            runner.maven_image('a/b', SHA, '.', base, '10.96.200.50:5000')
+        root_observed = {'succeeded': True, 'commit': SHA, 'image': runner.DELIVERY_REGISTRY + '/otel-example-quarkus@sha256:' + 'c' * 64,
+                         'summary': {'module': '.', 'mavenExitCode': 0}}
+        self.assertFalse(runner.passed(root_observed, SHA), 'the summary names a directory, not an image')
+        self.assertTrue(runner.passed(root_observed, SHA, image_name='otel-example-quarkus'))
+        self.assertFalse(runner.passed(root_observed, SHA, image_name='rest-villains'))
         self.assertEqual(values['build-summary'], '$(tasks.build-test.results.summary)')
         for bad in (dict(module='Rest'), dict(module='a/b'), dict(base='docker.io/x@sha256:' + 'b' * 64),
                     dict(base=runner.DELIVERY_REGISTRY + '/base:1'), dict(address='registry:5000'),
@@ -2701,6 +2988,19 @@ class RunToolTests(unittest.TestCase):
             runner.main(cli + ['--revision', SHA, '--maven-arg=-DskipTests=false'])
         with self.assertRaisesRegex(ValueError, 'fixed arguments'):
             runner.main(cli + ['--revision', SHA, '--services', 'postgres'])
+        with self.assertRaisesRegex(ValueError, 'maven-image only'):
+            runner.main(['maven-build-test', '--project', str(PROJECT), '--module', 'rest-villains', '--revision', SHA,
+                         '--image', 'rest-villains'])
+        # The otel catalog's root module: --module . selects it, --image names the image.
+        otel = ['maven-image', '--project', str(PROJECTS_DIR / 'otel-example-quarkus.json'), '--module', '.',
+                '--base-image', base, '--registry-address', '10.96.200.50:5000', '--revision', SHA]
+        with self.assertRaisesRegex(ValueError, 'one lowercase path segment'):
+            runner.main(otel)
+        rendered = []
+        with patch.object(runner, 'connect', side_effect=lambda *a, **k: rendered.append(1) or (_ for _ in ()).throw(ValueError('connect'))):
+            with self.assertRaisesRegex(ValueError, 'connect'):
+                runner.main(otel + ['--image', 'otel-example-quarkus'])
+        self.assertEqual(rendered, [1], 'the root module run renders before any cluster access')
 
     def test_image_run_on_the_internal_registry_takes_its_base_and_host_only_on_openshift(self):
         selection = runner.image_selection('internal', 'ai-sdlc-production', 'openshift')
@@ -2809,6 +3109,20 @@ class RunToolTests(unittest.TestCase):
         # The image build is unaffected: it packages without tests.
         args.pipeline, args.base_image, args.registry_address = 'maven-image', runner.DELIVERY_REGISTRY + '/base@sha256:' + 'b' * 64, '10.96.200.50:5000'
         self.assertEqual(runner.render_from_args(args, project)['spec']['pipelineRef'], {'name': 'ai-sdlc-maven-image'})
+
+    def test_every_committed_catalog_loads_and_the_otel_catalog_has_one_root_module(self):
+        for path in sorted(PROJECTS_DIR.glob('*.json')):
+            runner.load_project(path)
+        otel = runner.load_project(PROJECTS_DIR / 'otel-example-quarkus.json')
+        self.assertEqual(otel['repository'], 'os-santiago/otel-example-quarkus')
+        self.assertEqual(list(otel['modules']), ['.'])
+        self.assertEqual((otel['modules']['.']['status'], otel['modules']['.']['services']), ('supported', ['none']))
+        # The cache fill and build-test take the root directory itself.
+        args = runner.argparse.Namespace(pipeline='maven-dependencies', repository=None, revision=SHA, module='.',
+                                         services=None, maven_arg=None, allow_unverified=False, maven_mirror_url='',
+                                         runtime_class='ai-sdlc-offline')
+        fill = runner.render_runs(args, otel)
+        self.assertEqual([{p['name']: p['value'] for p in r['spec']['params']}['module'] for r in fill], ['.'])
 
     def test_catalog_browser_key_is_a_boolean(self):
         for value in ('true', 1, None, []):

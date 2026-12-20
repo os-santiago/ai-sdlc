@@ -910,7 +910,11 @@ class QuickstartFlowTests(Fixture):
                     'strategy: {fail-fast: "${{ contains(github.event.pull_request.title, \'\\"\') }}", '
                     'matrix: {v: [17, 21]}}',
                     'strategy: {"matr\\u0069x": {v: [17, 21]}}',
-                    'strategy: {? matrix: {v: [17, 21]}}')
+                    'strategy: {? matrix: {v: [17, 21]}}',
+                    'strategy:\n      {"matrix": {v: [17, 21]}}',
+                    'strategy:\n      matrix:\n        {v: [17, 21]}',
+                    '? "name"\n    : Unit',
+                    'strategy:\n      ? "matrix"\n      : {v: [17, 21]}')
             argv = ['--yes', '--plan-only', '--cluster', 'qs-eval', '--repository', 'example/service',
                     '--profile', 'delivery', '--generate-manifest']
             inputs = (['--release', 'latest', '--model-upstream', str(self.upstream)],

@@ -342,6 +342,9 @@ func RunController(ctx context.Context, db *store.DB, load LifecycleLoader, prep
 	if err != nil {
 		return record, ControllerError{stage}
 	}
+	if formatInstalled() {
+		l.formatter = podFormatter{client: client, admission: admission, placement: l.placement}
+	}
 	ctx, cancel := context.WithDeadline(ctx, l.durable.Claim.Until)
 	defer cancel()
 	stage = "resources"
@@ -683,6 +686,10 @@ func finishGeneration(ctx context.Context, db *store.DB, l *Lifecycle, end gener
 		}
 		return record, failure
 	}
+	// The format step (format.go) runs within the claim before capture's own
+	// bound, and only on an export capture would keep; it never stops the run.
+	*stage = "format"
+	l.format = l.formatCandidate(ctx, exported, reserve)
 	*stage = "capture"
 	record, err = l.CaptureCandidateTraced(ctx, exported, trace)
 	if err != nil {

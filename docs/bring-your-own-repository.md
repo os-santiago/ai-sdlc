@@ -93,7 +93,7 @@ edits:
 |---|---|
 | `merge.rulesetID is a placeholder` | Leave it: the first install prints the real ID and stops; set it and rerun. |
 | `merge.required names the check(s) ...` | Compare with the checks a pull request shows. A matrix job reports one check per combination (`build (17)`, `Node.js 22`); the proposal requires every combination of the chosen job, so keep only those your branch rules require. Override with `--check`. |
-| `Cannot determine the matrix checks` | Generation stops before writing files. Compare the suggested contexts, workflow files and runners with an actual pull request. Rerun with the exact name, for example `--check tests` or `--check 'build (17)'`. |
+| `Cannot determine the checks` | Generation stops before writing files if the scanner cannot expand a matrix, finds inconsistent list indentation in a matrix axis, or encounters a multiline job name or quoted or spaced `name`, `strategy` or `matrix` keys. Compare the suggested contexts, workflow files and runners with an actual pull request. Rerun with the exact name, for example `--check tests` or `--check 'build (17)'`. |
 | `WARNING: OS parity gap` | If the runner is Windows, macOS or unknown, keep native CI required for merge. An explicit check may have no matching job in the scan. For kind, pin a compatible Linux image in `verification.image` and set `verification.command` to run portable tests offline. Verify the baseline on the base branch. Native tests still run in CI. |
 | `WARNING: the check names of the CI job ... cannot be derived exactly` | The job's checks could not be named for sure: a non-matrix name with an expression, a reusable workflow (reported as `<caller> / <called job>`), or a name with control characters or over 128 bytes. The job id stands in as a placeholder: replace it with the exact names a pull request shows. |
 | `... do not report on every pull request into main` | That workflow has a `paths` filter or a `branches` filter without `main`, so its check would block pull requests it never runs on; it is not required. When no other pull request job exists, the proposal still names it, with a note: choose or add a check that runs on every pull request. |
@@ -146,6 +146,22 @@ Open the workflow of the required check and compare it with
        ["npm", "run", "lint"]
      ],
      "timeoutSeconds": 150
+   }
+   ```
+
+   A formatting gate (Spotless `spotless:check`, Prettier `--check`, or
+   for Go `["sh", "-c", "files=$(gofmt -l .) && test -z \"$files\""]`,
+   which keeps gofmt's own failure; a check must exit non-zero on a
+   difference) belongs in the command too, but declare the matching
+   formatter as `verification.format`, so a candidate that is only
+   misformatted is formatted before verification instead of spending a
+   repair (see [the format step](operations/project-manifest-installation.md#the-format-step)).
+   For Maven with the dependency cache:
+
+   ```json
+   "format": {
+     "command": ["mvn", "-B", "-o", "-Dmaven.repo.local=/tmp/m2", "-Dmaven.repo.local.tail=/deps", "spotless:apply"],
+     "timeoutSeconds": 180
    }
    ```
 
@@ -480,3 +496,9 @@ JUnit report, and its install failed offline (`ENOTCACHED`).
   (`uses:` steps) is chosen by its name.
 - At most 512 test cases per report, a 600-second command timeout, a 1 GiB
   workspace for the tree and build output, and the publication limits above.
+- Production delivery (`--delivery`) builds Quarkus JVM fast-jars only, on
+  the reviewed JDK 25 runtime base, and the production role provisions no
+  database other than PostgreSQL. A single-module repository with `pom.xml`
+  at the root delivers through `delivery.modules[].path: "."`; its `%prod`
+  profile must start without other external services
+  ([production-delivery.md](operations/production-delivery.md#another-repository)).

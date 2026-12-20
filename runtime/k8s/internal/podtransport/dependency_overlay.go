@@ -47,6 +47,12 @@ type DependencyOverlayRequest struct {
 	Size         string
 	StorageClass string
 	AccessMode   string
+	// PlatformDependencies is the dependency list of a BOM or platform
+	// version move (project.PlatformDependencies), or "". The resolve task
+	// writes its own minimal POM from it and resolves it with the pinned
+	// dependency plugin only (issue #1499). The parameter is sent only when
+	// set, so other runs keep their shape.
+	PlatformDependencies string
 }
 
 // DependencyOverlayRunState is what the verifier reads back from a run.
@@ -75,7 +81,8 @@ var (
 // admits.
 func (r DependencyOverlayRequest) Valid() bool {
 	return digest64.MatchString(r.Key) && project.ValidOverlayArtifactsParam(r.Artifacts) && overlaySize.MatchString(r.Size) &&
-		overlayClassName.MatchString(r.StorageClass) && (r.AccessMode == "ReadWriteOnce" || r.AccessMode == "ReadWriteMany")
+		overlayClassName.MatchString(r.StorageClass) && (r.AccessMode == "ReadWriteOnce" || r.AccessMode == "ReadWriteMany") &&
+		project.ValidPlatformDependenciesParam(r.PlatformDependencies)
 }
 
 // DependencyOverlayRun builds the PipelineRun for a request under name, or
@@ -89,15 +96,19 @@ func DependencyOverlayRun(r DependencyOverlayRequest, name string) map[string]an
 			"podTemplate": map[string]any{"automountServiceAccountToken": true}}
 	}
 	param := func(name, value string) map[string]any { return map[string]any{"name": name, "value": value} }
+	params := []any{param("overlay-key", r.Key), param("artifacts", r.Artifacts), param("claim-size", r.Size),
+		param("storage-class", r.StorageClass), param("access-mode", r.AccessMode)}
+	if r.PlatformDependencies != "" {
+		params = append(params, param("platform-dependencies", r.PlatformDependencies))
+	}
 	return map[string]any{
 		"apiVersion": "tekton.dev/v1",
 		"kind":       "PipelineRun",
 		"metadata":   map[string]any{"name": name, "namespace": CINamespace},
 		"spec": map[string]any{
 			"pipelineRef": map[string]any{"name": DependencyOverlayPipeline},
-			"params": []any{param("overlay-key", r.Key), param("artifacts", r.Artifacts), param("claim-size", r.Size),
-				param("storage-class", r.StorageClass), param("access-mode", r.AccessMode)},
-			"timeouts": map[string]any{"pipeline": (time.Duration(DependencyOverlayRunSeconds) * time.Second).String()},
+			"params":      params,
+			"timeouts":    map[string]any{"pipeline": (time.Duration(DependencyOverlayRunSeconds) * time.Second).String()},
 			// The catalog's restricted pod security, as every catalog run
 			// sets it (fsGroup lets the non-root resolve step write the
 			// claim on any storage; on OpenShift the SCC assigns it);

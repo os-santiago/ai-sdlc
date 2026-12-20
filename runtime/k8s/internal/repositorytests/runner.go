@@ -224,6 +224,19 @@ func (r Runner) Analyze(ctx context.Context) ([]int, error) {
 	return codes, nil
 }
 
+// Format executes the manifest's formatter (project.Format) once in the
+// workspace with the format timeout and returns its exit code (124 for a
+// timeout, 125 for a command that could not run). Its output is discarded,
+// and a failing formatter is a result, not an error (issue #1512).
+func (r Runner) Format(ctx context.Context) (code int, timedOut bool, err error) {
+	f := r.Verification.Format
+	if f == nil || len(f.Command) == 0 {
+		return 0, false, refuse(RunnerFailureSetup)
+	}
+	code, _, timedOut, err = r.execute(ctx, f.Command, time.Duration(f.TimeoutSeconds)*time.Second, nil)
+	return code, timedOut, err
+}
+
 // lookup resolves a bare program name with the reviewed PATH, never the
 // runner's own environment, or returns "".
 func (r Runner) lookup(name string) string {

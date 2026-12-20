@@ -3,6 +3,7 @@ package verificationflow
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -274,5 +275,50 @@ func TestOverlayRequestCoversPropertyVersionUpdates(t *testing.T) {
 	request, ok := overlayRequest(overlayResolution(), v, trees)
 	if !ok || request.Artifacts != "org.apache.commons:commons-text:1.10.0:jar" {
 		t.Fatal(request, ok)
+	}
+}
+
+// A platform version move (issue #1499) requests the BOM and the plugin and
+// carries the candidate POM's dependency list (never the POM), so the
+// overlay resolves what the new platform manages; two such POMs carry none
+// (the safe side).
+func TestOverlayRequestCarriesThePlatformDependencies(t *testing.T) {
+	v := overlayVerification()
+	pom, err := os.ReadFile("../project/testdata/otel-example-quarkus-pom.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := []byte(strings.Replace(string(pom), "<quarkus.version>3.32.1<", "<quarkus.version>3.33.5<", 1))
+	build := func(paths ...string) repositorytests.Trees {
+		source := workspacebundle.Bundle{Version: workspacebundle.Version, SourceSHA: strings.Repeat("c", 40)}
+		candidate := source
+		for _, p := range paths {
+			source.Files = append(source.Files, workspacebundle.File{Path: p, Mode: 0o644, Data: pom})
+			candidate.Files = append(candidate.Files, workspacebundle.File{Path: p, Mode: 0o644, Data: moved})
+		}
+		d, err := delta.Build(source, candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trees, err := repositorytests.BuildTrees(source, d, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return trees
+	}
+	request, ok := overlayRequest(overlayResolution(), v, build("pom.xml"))
+	if want, _ := project.PlatformDependencies(moved); !ok || want == "" ||
+		request.Artifacts != "io.quarkus.platform:quarkus-bom:3.33.5:pom\nio.quarkus.platform:quarkus-maven-plugin:3.33.5:jar" ||
+		request.PlatformDependencies != want || !strings.HasPrefix(want, "bom:io.quarkus.platform:quarkus-bom:3.33.5\n") {
+		t.Fatal(request.Artifacts, request.PlatformDependencies, ok)
+	}
+	request, ok = overlayRequest(overlayResolution(), v, build("a/pom.xml", "b/pom.xml"))
+	if !ok || request.PlatformDependencies != "" {
+		t.Fatal("two platform POMs carried one", ok)
+	}
+	// A literal dependency bump carries no POM.
+	request, ok = overlayRequest(overlayResolution(), v, overlayTrees(t, v, strings.Replace(overlayBasePOM, "<version>1.9</version>", "<version>1.10.0</version>", 1)))
+	if !ok || request.PlatformDependencies != "" {
+		t.Fatal("literal bump carried a dependency list", ok)
 	}
 }

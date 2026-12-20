@@ -466,25 +466,27 @@ class DeliveryOptionTests(unittest.TestCase):
                 preflight = patch.object(install, 'resource_preflight', return_value=None)
                 preflight.start()
                 self.addCleanup(preflight.stop)
-                with patch.dict(os.environ, XDG_STATE_HOME=directory), \
-                     patch.object(install.project_install, 'compile_installation', side_effect=compile_installation), \
-                     patch.object(install, 'identity_material', side_effect=material), \
-                     patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}), \
-                     patch.object(install.shutil, 'which', return_value='/fixture/provider'), \
-                     patch.object(install, 'host_prerequisites'), patch.object(install, 'run', side_effect=run), \
-                     patch.object(install.kind_nodes, 'validate_options', return_value=None), \
-                     patch.object(install, 'shadow_intake_config', return_value={}), \
-                     patch.object(install, 'configure_identities', side_effect=identities), \
-                     patch('github_merge_install.reconcile', return_value={'RulesetID': 1}), \
-                     patch.object(install, 'configure_github_client'), \
-                     patch.object(install, 'configure_publication_client', return_value='1'), \
-                     patch.object(candidate_install, 'model_credentials', return_value='1'), \
-                     patch.object(candidate_install, 'review_credentials'), \
-                     patch.object(candidate_install, 'apply_source_credential'), \
-                     patch.object(candidate_install, 'api_cidrs', return_value=['10.96.0.1/32']), \
-                     patch('offline_runtime.install'), \
-                     contextlib.redirect_stderr(io.StringIO()), \
-                     self.assertRaisesRegex(ValueError, compile_error) if compile_error else self.assertRaises(ChartApplied):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.dict(os.environ, XDG_STATE_HOME=directory))
+                    stack.enter_context(patch.object(install.project_install, 'compile_installation', side_effect=compile_installation))
+                    stack.enter_context(patch.object(install, 'identity_material', side_effect=material))
+                    stack.enter_context(patch.object(install, 'tools', return_value={name: name for name in ('helm', 'kind', 'kubectl')}))
+                    stack.enter_context(patch.object(install.shutil, 'which', return_value='/fixture/provider'))
+                    stack.enter_context(patch.object(install, 'host_prerequisites'))
+                    stack.enter_context(patch.object(install, 'run', side_effect=run))
+                    stack.enter_context(patch.object(install.kind_nodes, 'validate_options', return_value=None))
+                    stack.enter_context(patch.object(install, 'shadow_intake_config', return_value={}))
+                    stack.enter_context(patch.object(install, 'configure_identities', side_effect=identities))
+                    stack.enter_context(patch('github_merge_install.reconcile', return_value={'RulesetID': 1}))
+                    stack.enter_context(patch.object(install, 'configure_github_client'))
+                    stack.enter_context(patch.object(install, 'configure_publication_client', return_value='1'))
+                    stack.enter_context(patch.object(candidate_install, 'model_credentials', return_value='1'))
+                    stack.enter_context(patch.object(candidate_install, 'review_credentials'))
+                    stack.enter_context(patch.object(candidate_install, 'apply_source_credential'))
+                    stack.enter_context(patch.object(candidate_install, 'api_cidrs', return_value=['10.96.0.1/32']))
+                    stack.enter_context(patch('offline_runtime.install'))
+                    stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                    stack.enter_context(self.assertRaisesRegex(ValueError, compile_error) if compile_error else self.assertRaises(ChartApplied))
                     install.main(['local', '--cluster', 'delivery-fixture', '--provider', 'podman', '--github-auth', 'gh-cli',
                                   *SCOPE, '--tekton-ci', '--project-manifest', str(EXAMPLE), *options])
             return captured
