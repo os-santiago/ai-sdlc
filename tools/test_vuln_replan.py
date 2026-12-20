@@ -582,6 +582,54 @@ class Split(RecordedRepository, unittest.TestCase):
         [refiled] = again['issues']
         self.assertEqual(refiled, self.plan['splits'][0]['issue'])
 
+    def test_an_http_error_answer_to_the_creation_through_the_real_client(self):
+        """The real GitHub client raises on an HTTP error answer (vuln_fetch.FetchError with its status): a 4xx is
+        a refusal, so nothing was filed; a 5xx leaves the outcome unknown."""
+        import urllib.error
+        import vuln_fetch
+
+        class Response(io.BytesIO):
+            def __init__(self, value, status):
+                super().__init__(json.dumps(value).encode())
+                self.status, self.headers = status, {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.close()
+
+        test = self
+
+        class Opener:
+            def __init__(self, code):
+                self.code, self.current, self.calls = code, copy.deepcopy(test.listed), []
+
+            def open(self, request, timeout=None):
+                path = request.full_url[len(vuln_fetch.API):]
+                self.calls.append((request.get_method(), path))
+                if request.get_method() == 'POST':
+                    raise urllib.error.HTTPError(request.full_url, self.code, 'error', {}, io.BytesIO(b'{}'))
+                if request.get_method() == 'PATCH':
+                    self.current.update(json.loads(request.data))
+                if path.endswith('/events?per_page=100'):
+                    return Response(test.filed, 200)
+                return Response(self.current, 200)
+
+        for code, created, words in ((422, None, 'GitHub refused the armed issue, so it was not filed'),
+                                     (502, 'unknown', 'the armed issue POST was sent but its outcome is unknown')):
+            with self.subTest(code=code):
+                opener = Opener(code)
+                with self.assertRaises(issues.SplitWriteError) as caught:
+                    self.apply(vuln_fetch.GitHub(None, opener=opener))
+                message = str(caught.exception)
+                self.assertIn(words, message)
+                self.assertIn(f'FetchError: GitHub POST /repos/{self.REPO}/issues failed with HTTP {code}', message)
+                [stopped] = caught.exception.done
+                self.assertEqual((stopped['created'], stopped['patched'], stopped['split']), (created, True, False))
+                self.assertIn(words, stopped['reason'])
+                self.assertEqual([c[0] for c in opener.calls], ['GET', 'GET', 'GET', 'GET', 'GET', 'PATCH', 'POST'])
+
     def test_a_failed_link_comment_is_a_warning_not_a_failure(self):
         [done] = self.apply(SplitGitHub(self.listed, self.filed, comment_status=403))
         self.assertTrue(done['split'])

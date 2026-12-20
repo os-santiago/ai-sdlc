@@ -1890,8 +1890,16 @@ def split(client, repository, issue_plan, policy):
                                  'created': None, 'comment': None}])
                 stage = 'post'
                 issue = item['issue']
-                status, value = client.post_json(f'/repos/{repository}/issues',
-                                                 {'title': issue['title'], 'body': issue['body'], 'labels': issue['labels']})
+                try:
+                    status, value = client.post_json(f'/repos/{repository}/issues',
+                                                     {'title': issue['title'], 'body': issue['body'],
+                                                      'labels': issue['labels']})
+                except RuntimeError as error:
+                    # The GitHub client raises on an HTTP error answer and keeps its status (vuln_fetch.FetchError):
+                    # a 4xx answer is a refusal, so nothing was filed; anything else leaves the outcome unknown.
+                    if type(getattr(error, 'status', None)) is int and 400 <= error.status < 500:
+                        stage = 'refused'
+                    raise
                 if 400 <= status < 500:  # GitHub refused the request: nothing was filed
                     stage = 'refused'
                     raise RuntimeError(f'GitHub refused the issue creation (HTTP {status})')
