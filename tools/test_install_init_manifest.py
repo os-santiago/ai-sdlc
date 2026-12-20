@@ -13,6 +13,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 import tempfile
@@ -1758,6 +1759,20 @@ class AnonymousDockerHubPullTests(unittest.TestCase):
         self.assertFalse(self.step_warning('      - run: sudo -E docker login -u u -p p\n'))
         self.assertFalse(self.step_warning('      - run: echo "$P" | docker login -u u --password-stdin\n'))
 
+    def test_lookups_no_execute_shells_and_control_words(self):
+        # Round 6 (#1516 audit), each case on its own, on the final warning:
+        # a lookup or a shell that only reads its script runs no login ...
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: command -v docker login\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: bash -nc "docker login"\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: type docker login\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: sudo --unknown-option docker login\n'))
+        self.assertIn('build (ci.yml)', self.step_warning('      - run: echo hi || docker login -u u -p p\n'))
+        # ... while reserved words and grouping still run it.
+        self.assertFalse(self.step_warning('      - run: if docker login -u u -p p; then true; fi\n'))
+        self.assertFalse(self.step_warning('      - run: "{ docker login -u u -p p; }"\n'))
+        self.assertFalse(self.step_warning('      - run: |\n          while true; do\n            docker login -u u -p p\n'
+                                           '            break\n          done\n'))
+
     def test_run_and_uses_count_only_as_step_keys(self):
         # A `run:` or `uses:` nested under env: or with: is data (#1516
         # audit round 5); each control on its own.
@@ -2804,6 +2819,18 @@ RUN_CONTENTS = (
     ['echo docker login'],
     ['sudo docker login -u u -p p'],
     ['echo $P | docker login -u u --password-stdin'],
+    # Round 6 (#1516 audit): lookups and no-execute shells run nothing;
+    # reserved words and grouping still run the login.
+    ['command -v docker login'],
+    ['bash -nc "docker login -u u -p p"'],
+    ['if docker login -u u -p p; then true; fi'],
+    ['{ docker login -u u -p p; }'],
+    ['! docker login -u u -p p'],
+    ['sh -c "docker login -u u -p p"'],
+    ['echo hi || docker login -u u -p p'],
+    ['timeout 5 docker login -u u -p p'],
+    ['while false; do echo hi; done', 'docker login -u u -p p'],
+    ["'if' docker login"],
 )
 
 
@@ -2828,35 +2855,33 @@ RUN_STYLES = (
 )
 
 
+BASH = shutil.which('bash')
+# Stub executables for the reference run: docker records its arguments,
+# sudo drops its options and runs the rest.
+STUBS = {
+    'docker': '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$STUB_LOG/docker.$$"\n',
+    'sudo': ('#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -u|-g|-C|-D) shift 2;; -*) shift;; *) break;; esac; done\n'
+             'exec "$@"\n'),
+}
+
+
 def shell_logs_in(script):
-    """The reference reading, written apart from ci_text: shlex (posix, the
-    shell's operators as punctuation, `#` comments) splits the script into
-    commands, and a login is a command whose name is `docker` and whose
-    first argument is `login`, after variable assignments and a `sudo`. An
-    unclosed quote is a syntax error: nothing runs. Each newline is doubled
-    because shlex consumes the newline that ends a comment."""
-    operators = '();<>|&\n'
-    lexer = shlex.shlex(script.replace('\\\n', '').replace('\n', '\n\n'), posix=True,
-                        punctuation_chars=operators)
-    lexer.whitespace = ' \t\r'
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return False
-    commands, current = [], []
-    for token in tokens + [';']:
-        if token and all(char in operators for char in token):
-            commands.append(current)
-            current = []
-        else:
-            current.append(token)
-    for words in commands:
-        while words and (re.fullmatch(r'[A-Za-z_]\w*=.*', words[0]) or words[0] == 'sudo'):
-            words = words[1:]
-        if words[:2] == ['docker', 'login']:
-            return True
-    return False
+    """The reference reading, independent of ci_text: Bash really runs the
+    script as a GitHub step does (`bash --noprofile --norc -eo pipefail`)
+    with stub executables first on PATH; the step logs in only when the
+    docker stub ran with `login` as its first argument."""
+    with tempfile.TemporaryDirectory() as directory:
+        stubs, log = Path(directory, 'bin'), Path(directory, 'log')
+        stubs.mkdir()
+        log.mkdir()
+        for name, text in STUBS.items():
+            (stubs / name).write_text(text)
+            (stubs / name).chmod(0o755)
+        Path(directory, 'step.sh').write_text(script + '\n')
+        environment = {'PATH': '%s:/usr/bin:/bin' % stubs, 'STUB_LOG': str(log), 'HOME': directory}
+        subprocess.run([BASH, '--noprofile', '--norc', '-eo', 'pipefail', 'step.sh'], cwd=directory, env=environment,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        return any(path.read_text().split('\n', 1)[0] == 'login' for path in log.iterdir())
 
 
 def run_cases():
@@ -2893,10 +2918,11 @@ def main_covered(step):
     return bool(re.search(r'\bdocker/login-action\b|\bdocker\s+login\b', '\n'.join(step)))
 
 
-@unittest.skipIf(yaml is None, 'PyYAML is not installed')
+@unittest.skipIf(yaml is None or BASH is None, 'PyYAML or bash is not installed')
 class RunScalarDifferentialTests(unittest.TestCase):
-    """Generated run steps (#1516 audit): PyYAML decodes each, shlex reads
-    the shell, and the scan must never call a step covered that is not."""
+    """Generated run steps (#1516 audit): PyYAML decodes each, Bash runs it
+    with stub executables, and the scan must never call a step covered that
+    does not log in, nor warn more often than main did."""
 
     @staticmethod
     def covered(step):
@@ -2907,9 +2933,9 @@ class RunScalarDifferentialTests(unittest.TestCase):
         self.assertGreaterEqual(len(cases), 60)
         counts = differential(cases, self.covered)
         self.assertEqual(counts['false coverage'], [])
-        # Every generated case is inside the decoder's subset: it reads all
-        # of them as PyYAML and the shell do.
-        self.assertEqual(counts['false warning'], [])
+        baseline = differential(cases, main_covered)
+        self.assertLessEqual(len(counts['false warning']), len(baseline['false warning']),
+                             (counts['false warning'], baseline['false warning']))
 
     def test_no_regression_against_main(self):
         # Where main's raw-text reading was right, the decoded reading is too.

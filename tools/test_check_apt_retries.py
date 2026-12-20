@@ -472,6 +472,40 @@ class ShellDifferentialRules(unittest.TestCase):
                                  '        Acquire::Retries "3";\n        EOF\n' + STEP_INSTALL)
         self.assertEqual(findings({'.github/workflows/ci.yml': heredoc}), [])
 
+    def test_option_spellings_never_configure_later_invocations(self):
+        # Round 6 (#1516 audit): every spelling of the per-invocation option,
+        # next to an unrelated apt.conf path, leaves a later bare apt use
+        # uncovered, in a later step and in a later RUN instruction.
+        spellings = ('-o Acquire::Retries=3', '-oAcquire::Retries=3', '--option Acquire::Retries=3',
+                     '--option=Acquire::Retries=3', '-qo Acquire::Retries=3', '-qoAcquire::Retries=3',
+                     '-o=Acquire::Retries=3')
+        paths = ('ls /etc/apt/apt.conf.d && ', 'test -f /etc/apt/apt.conf || true; ',
+                 'echo /etc/apt/apt.conf.d/80retries > /tmp/list; ', '')
+        for spelling in spellings:
+            for path in paths:
+                first = '%ssudo apt-get %s update' % (path, spelling)
+                steps = workflow(JOB + '    - run: %s\n    - run: sudo apt-get install -y curl\n' % first)
+                found = findings({'.github/workflows/ci.yml': steps})
+                self.assertEqual([line for _, line, _ in found], [8], (spelling, path))
+                image = BASE + 'RUN %s\nRUN apt-get install -y curl\n' % first.replace('sudo ', '')
+                found = findings({'Containerfile': image})
+                self.assertEqual([line for _, line, _ in found], [3], (spelling, path))
+
+    def test_real_config_writes_still_count(self):
+        # Positive controls: redirects, tee, a shell's -c script, and >> all
+        # write the file.
+        for write in ("printf 'Acquire::Retries \"5\";' > /etc/apt/apt.conf.d/80retries",
+                      "echo 'Acquire::Retries \"5\";' | sudo tee /etc/apt/apt.conf.d/80retries",
+                      "echo 'Acquire::Retries \"5\";' | sudo tee -a /etc/apt/apt.conf",
+                      "sudo sh -c \"echo 'Acquire::Retries 5;' >> /etc/apt/apt.conf.d/80retries\""):
+            image = BASE + 'RUN %s\n' % write + INSTALL
+            self.assertEqual(findings({'Containerfile': image}), [], write)
+        # A write of the setting to another file, or of another setting to
+        # an apt.conf.d file, configures nothing.
+        for write in ("printf 'Acquire::Retries \"5\";' > /tmp/80retries",
+                      "printf 'APT::Snapshot \"x\";' > /etc/apt/apt.conf.d/50snapshot && echo Acquire::Retries=5"):
+            self.assertEqual(len(findings({'Containerfile': BASE + 'RUN %s\n' % write + INSTALL})), 1, write)
+
     def test_grouped_short_options_end_with_o(self):
         # apt reads `-qo X` as -q then -o X: the last value (0) wins.
         for script, covered in (('apt-get -o Acquire::Retries=3 -qo Acquire::Retries=0 update', False),

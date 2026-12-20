@@ -28,8 +28,11 @@ shell_script(text) -> Script
     rest of its line, and a backslash-newline joins two lines. Each
     command's words come from shlex (posix): quotes removed, escapes and
     concatenation applied. A command with an unclosed quote has words None.
-    Here-document bodies are kept apart (Script.bodies): they are data
-    unless a caller chooses to read them as a script.
+    Here-document bodies are kept apart (Script.bodies, each with its
+    pipeline): they are data unless a caller chooses to read them as a
+    script. A leading reserved word or grouping (`if`, `then`, `!`, `{`,
+    ...) is not part of the command it introduces, so `if docker login;
+    then` runs `docker login`; a quoted one (`'if'`) is a command name.
 """
 from collections import namedtuple
 import re
@@ -43,7 +46,11 @@ import shlex
 # first: a mapping key's name, or '-' for a sequence entry (a step's own
 # keys have the path ('steps', '-') in a job block).
 Node = namedtuple('Node', 'line end value_line key value raw path', defaults=((),))
-Command = namedtuple('Command', 'offset text words')
+# pipeline: commands joined by `|` share it; any other operator or a
+# newline starts the next one.
+# after_or: the pipeline follows `||`, so it runs only when the one before
+# fails.
+Command = namedtuple('Command', 'offset text words pipeline after_or', defaults=(False,))
 Script = namedtuple('Script', 'commands bodies text')
 
 _DOUBLE_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t', 'n': '\n', 'v': '\v', 'f': '\f',
@@ -54,6 +61,8 @@ _PLAIN_START_INDICATORS = '[]{},#&*!|>\'"%@`'
 _MAPPING_VALUE = re.compile(r':(?=[ \t]|$)')
 _COMMENT = re.compile(r'(?:^|(?<=[ \t]))#')
 # A here-document operator and its delimiter word (quotes and escapes allowed).
+# Reserved words and grouping that may start a command without being it.
+_RESERVED = re.compile(r'[ \t]*(?:if|then|elif|else|do|while|until|!|\{)(?=[ \t]|$)')
 _HEREDOC = re.compile(r'<<(-?)[ \t]*((?:[^\s;&|()<>\'"\\]|\\.|\'[^\']*\'|"[^"]*")+)')
 
 
@@ -469,16 +478,23 @@ def shell_script(text):
     piece, piece_start = [], None
     quote, boundary, pending = None, True, []
     index, length = 0, len(text)
+    pipeline = 0
+    after_or = set()  # the pipelines that follow `||`
 
     def flush():
         nonlocal piece_start
         command = ''.join(piece)
+        while True:
+            keyword = _RESERVED.match(command)
+            if not keyword:
+                break
+            command = command[keyword.end():]
         if command.strip():
             try:
                 words = shlex.split(command, comments=False, posix=True)
             except ValueError:
                 words = None  # an unclosed quote
-            commands.append(Command(piece_start, command, words))
+            commands.append(Command(piece_start, command, words, pipeline, pipeline in after_or))
         piece.clear()
         piece_start = None
 
@@ -526,6 +542,8 @@ def shell_script(text):
             kept.append(char)
             index += 1
             boundary = True
+            body_pipeline = pipeline
+            pipeline += 1
             for delimiter, tabs in pending:
                 body_start, body = index, []
                 while index < length:
@@ -536,7 +554,7 @@ def shell_script(text):
                     if (line.lstrip('\t') if tabs else line) == delimiter:
                         break
                     body.append(line)
-                bodies.append((body_start, '\n'.join(body)))
+                bodies.append((body_start, '\n'.join(body), body_pipeline))
                 # A body is data, not a comment: its text stays (a config
                 # file written through `cat <<EOF > file`).
                 kept.append('\n'.join(body) + '\n')
@@ -545,6 +563,12 @@ def shell_script(text):
         if (char in ';|()`' or char == '&' and text[index - 1:index] not in ('<', '>')
                 and text[index + 1:index + 2] != '>'):
             flush()
+            if char == '|' and text[index + 1:index + 2] != '|' and text[index - 1:index] != '|':
+                pass  # a pipe: the next command joins this pipeline
+            else:
+                pipeline += 1
+                if char == '|' and text[index - 1:index] == '|':
+                    after_or.add(pipeline)
             kept.append(char)
             index += 1
             boundary = True
@@ -574,31 +598,92 @@ def strip_shell_comments(text):
 
 # Commands that run the rest of their words as a command: a login after
 # them is still in command position (`sudo -E docker login`).
-_WRAPPERS = {'sudo', 'env', 'command', 'exec', 'nohup', 'time', 'nice', 'stdbuf'}
+# Commands that run the rest of their words as a command, with the options
+# each one accepts: the set of options that take no value, and those that
+# take the next word. Any other option is unknown, and the command is not
+# recognized (fail closed).
+_WRAPPERS = {
+    'sudo': ({'-E', '-H', '-n', '-S', '-k', '-A', '-P', '--preserve-env', '--'}, {'-u', '-g', '-C', '-D'}),
+    'env': ({'-i', '-', '--ignore-environment', '--'}, {'-u', '--unset', '-C', '--chdir'}),
+    'command': ({'-p', '--'}, set()),
+    'exec': ({'-c', '-l', '--'}, {'-a'}),
+    'nohup': ({'--'}, set()),
+    'time': ({'-p', '--'}, set()),
+    'nice': ({'--'}, {'-n'}),
+    'timeout': ({'--preserve-status', '--foreground', '-v', '--verbose', '--'}, {'-s', '-k', '--signal', '--kill-after'}),
+}
+# Commands that only look names up: their arguments never run.
+_LOOKUPS = {'type', 'which', 'hash', 'whereis', 'alias', 'declare', 'typeset', 'compgen', 'complete'}
 _SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ksh'}
 
 
-def _command_words(words):
-    """The words from the command name on: variable assignments, the
-    wrappers in _WRAPPERS with their options, and `timeout [options]
-    DURATION` are skipped. A wrapper option that takes a value (`sudo -u
-    user`) leaves the value as the command name, so such a command is not
-    recognized (fail closed)."""
+def command_words(words):
+    """The words from the command name on, or None when the command runs
+    nothing this scan can name. Variable assignments and the wrappers in
+    _WRAPPERS with their known options (and timeout's duration) are
+    skipped; an unknown wrapper option, a lookup (`command -v`, `type`,
+    `which`, ...) or a missing command name gives None."""
     index = 0
     while index < len(words):
         word = words[index]
         name = word.rsplit('/', 1)[-1]
         if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.S):
             index += 1
-        elif name in _WRAPPERS or name == 'timeout':
-            index += 1
-            while index < len(words) and words[index].startswith('-'):
-                index += 1
-            if name == 'timeout':
-                index += 1  # the duration
-        else:
+            continue
+        if name in _LOOKUPS:
+            return None
+        if name not in _WRAPPERS:
             break
-    return words[index:]
+        flags, valued = _WRAPPERS[name]
+        index += 1
+        while index < len(words) and words[index].startswith('-') and words[index] != '-' or (
+                name == 'env' and index < len(words) and words[index] == '-'):
+            option = words[index]
+            if name == 'command' and option in ('-v', '-V'):
+                return None  # a lookup, not a run
+            if option in valued:
+                index += 2
+            elif option in flags or name == 'sudo' and option.startswith('--preserve-env='):
+                index += 1
+            else:
+                return None
+            if option == '--':
+                break
+        while name == 'env' and index < len(words) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', words[index], re.S):
+            index += 1
+        if name == 'timeout':
+            index += 1  # the duration
+    found = words[index:]
+    return found or None
+
+
+def _shell_script_argument(words):
+    """The script a shell command (words from its name on) runs with -c, or
+    None: no -c, a no-execute option (-n, `-o noexec`), or an option this
+    scan does not know."""
+    index, script = 1, False
+    while index < len(words):
+        word = words[index]
+        if word == '--':
+            index += 1
+            break
+        if not re.fullmatch(r'[-+][A-Za-z]+', word):
+            if word.startswith('-'):
+                return None  # a long option this scan does not know
+            break
+        letters = word[1:]
+        if 'n' in letters:
+            return None  # no-execute: the script is only read
+        if 'o' in letters:
+            index += 1
+            if index >= len(words) or words[index] in ('noexec', 'n'):
+                return None
+        if 'c' in letters and word[0] == '-':
+            script = True
+        index += 1
+    if not script or index >= len(words):
+        return None
+    return words[index]
 
 
 def runs(text, words, depth=0):
@@ -606,23 +691,58 @@ def runs(text, words, depth=0):
     are words, the first matched by its base name: `docker login` matches
     `sudo /usr/bin/docker login -u u` and `echo $P | docker login ...`,
     never `echo docker login` nor `printf '%s' docker login`, where the
-    words are arguments. The script a shell runs with -c (`bash -c "docker
-    login"`) is read too; a here-document body and a command with an
-    unclosed quote are not."""
+    words are arguments, nor `command -v docker login`. The script a shell
+    runs with -c (`bash -c "docker login"`) is read too, unless the shell
+    only reads it (`bash -nc`); a fallback after `||`, a here-document
+    body, a command with an
+    unclosed quote and a wrapper option this scan does not know are not."""
     for command in shell_script(text).commands:
-        found = _command_words(command.words or [])
+        if command.after_or:
+            continue  # a fallback (`a || docker login`) may never run
+        found = command_words(command.words or [])
         if not found:
             continue
         name = found[0].rsplit('/', 1)[-1]
         if name == words[0] and found[1:len(words)] == list(words[1:]):
             return True
         if name in _SHELLS and depth < 4:
-            for position in range(1, len(found) - 1):
-                option = found[position]
-                if not option.startswith('-') or option.startswith('--'):
-                    break
-                if 'c' in option[1:]:
-                    if runs(found[position + 1], words, depth + 1):
-                        return True
-                    break
+            script = _shell_script_argument(found)
+            if script is not None and runs(script, words, depth + 1):
+                return True
     return False
+
+
+def redirect_targets(text):
+    """The file names a command's text writes through `>`, `>>` or `>|`
+    outside quotes (an fd duplication such as `>&2` names none). A target
+    that cannot be read as one word is left out (fail closed: no write)."""
+    targets, quote, index = [], None, 0
+    while index < len(text):
+        char = text[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == '\\':
+            index += 2
+            continue
+        elif quote == '"':
+            quote = None if char == '"' else quote
+        elif char in '"\'':
+            quote = char
+        elif char == '>':
+            index += 1
+            while index < len(text) and text[index] in '>|':
+                index += 1
+            if text[index:index + 1] == '&':
+                continue
+            try:
+                lexer = shlex.shlex(text[index:], posix=True, punctuation_chars='<>')
+                lexer.whitespace_split = True
+                lexer.commenters = ''
+                target = lexer.get_token()
+            except ValueError:
+                target = None
+            if target and target != lexer.eof:
+                targets.append(target)
+            continue
+        index += 1
+    return targets

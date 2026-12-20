@@ -27,7 +27,10 @@ another argument. Where the reading is ambiguous the check fails closed: a
 YAML node outside the decoder's strict subset, or a command with an unclosed
 quote, that mentions apt is covered only by a persistent configuration it
 does not mention, and an option value with an expansion is not positive
-unless its literal start already is.
+unless its literal start already is. A persistent configuration is only a
+real file write (config_writes): a redirect or tee into an apt.conf path of
+text that sets a positive Acquire::Retries; naming such a path, or an apt
+command's own -o option in any spelling, configures nothing.
 
 Standard library only; no network access. Exit status 1 lists every finding.
 """
@@ -46,7 +49,6 @@ RETRY = 'Acquire::Retries'
 RETRY_NAME = '(?i:' + re.escape(RETRY) + r')(?![\w:])'  # not Acquire::Retries::Delay (#1433)
 APT_USE = re.compile(r'\bapt-get\b|\bapt\s+(?:install|update|upgrade|dist-upgrade|build-dep)\b'
                      r'|(?:^|\s)--with-deps\b')
-INLINE_OPTION = re.compile(r'-(?:o|option)[=\s]*["\']?\s*' + RETRY_NAME)
 APT_CONF = re.compile(r'apt\.conf')  # apt.conf and apt.conf.d
 # The value right after Acquire::Retries: apt reads it with strtol(value, 0),
 # which also skips leading whitespace inside the quotes, so a sign, a 0x hex
@@ -62,31 +64,64 @@ ACTIONS = '.github/actions'
 # inside a RUN <<EOF heredoc such as Python's "from x import y" never fits
 # this grammar, so it starts no stage (#1433); every real FROM still does,
 # so heredoc text can never hide a later stage.
+RUN = re.compile(r'(?i)^\s*RUN(?:\s+--\S+)*\s+')
 STAGE = re.compile(r'(?i)FROM(?:\s+--\S+)*\s+\S+(?:\s+AS\s+\S+)?\s*$')
 
 
-def config_writes(body):
-    """Positions where ``body`` sets ``Acquire::Retries`` persistently.
+def config_writes(body, depth=0):
+    """Offsets of the pipelines in the shell text body that write a positive
+    ``Acquire::Retries`` into an apt config file, which persists for the
+    rest of the stage or job.
 
-    An occurrence passed as ``apt-get -o Acquire::Retries=<n>`` retries only
-    that one invocation, and merely echoing the setting (no ``apt.conf`` path
-    in the same line or step) configures nothing; every other occurrence —
-    like ``printf 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries`` —
-    writes configuration that persists for the rest of the stage or job.
-
-    Only executable text counts: shell comments are removed first (#1516),
-    so `# Acquire::Retries "3"; > /etc/apt/apt.conf.d/80retries` writes
-    nothing. Here-document bodies stay: they are the written file's text.
+    A write is a command of the pipeline that writes a file whose path names
+    ``apt.conf`` (``apt.conf`` or ``apt.conf.d/...``) through ``>``,
+    ``>>`` or ``>|``, or through ``tee`` (after sudo/env wrappers), and the
+    setting with a positive value in the text the pipeline writes: the
+    words of its other commands (``printf 'Acquire::Retries "5";'``) and its
+    here-document bodies. Merely naming an ``apt.conf.d`` path (``ls
+    /etc/apt/apt.conf.d``), echoing the setting, a commented-out line, and
+    an apt command's own ``-o Acquire::Retries`` option in any spelling
+    (it covers only that invocation, see last_retries) write nothing
+    (#1516). A command with an unclosed quote proves no write. A script run
+    by a shell (``sh -c "printf ... > /etc/apt/apt.conf.d/r"``) is read too.
     """
-    body = ci_text.strip_shell_comments(body)
     if not APT_CONF.search(body):
         return []
-    inline = set()
-    for match in INLINE_OPTION.finditer(body):
-        inline.update(range(match.start(), match.end()))
-    # A persistent write of zero retries configures nothing (#1433).
-    return [match.start() for match in re.finditer(RETRY_NAME, body)
-            if match.start() not in inline and not no_retries(body, match.end())]
+    parsed = ci_text.shell_script(body)
+    pipelines, bodies = {}, {}
+    for command in parsed.commands:
+        pipelines.setdefault(command.pipeline, []).append(command)
+    for _, text, pipeline in parsed.bodies:
+        bodies.setdefault(pipeline, []).append(text)
+    found = []
+    for pipeline, commands in pipelines.items():
+        writes, data = False, list(bodies.get(pipeline, []))
+        for command in commands:
+            words = command.words
+            if words is None or _apt_command(words):
+                continue
+            if depth < 4:
+                for word in words:
+                    if SCRIPT_WORD.search(word) and APT_CONF.search(word) and config_writes(word, depth + 1):
+                        found.append(command.offset)
+                        break
+            run = ci_text.command_words(words) or []
+            tee = bool(run) and run[0].rsplit('/', 1)[-1] == 'tee'
+            if (any(APT_CONF.search(target) for target in ci_text.redirect_targets(command.text))
+                    or tee and any(APT_CONF.search(word) for word in run[1:] if not word.startswith('-'))):
+                writes = True
+            data.append(' '.join(words))
+        text = '\n'.join(data)
+        if writes and any(not no_retries(text, match.end()) for match in re.finditer(RETRY_NAME, text)):
+            found.append(commands[0].offset)
+    return sorted(set(found))
+
+
+def _apt_command(words):
+    """Whether a command's words run apt (its options are per-invocation)."""
+    return any(not SCRIPT_WORD.search(word) and (re.search(r'\bapt-get\b', word) or re.search(r'\bapt$', word)
+                                                  and position + 1 < len(words) and APT_VERBS.match(words[position + 1]))
+               for position, word in enumerate(words))
 
 
 def no_retries(body, pos):
@@ -141,7 +176,7 @@ def apt_uses(script, depth=0):
             elif re.search(r'\bapt-get\b', word) or (re.search(r'\bapt$', word) and position + 1 < len(words)
                                                     and APT_VERBS.match(words[position + 1])):
                 yield command.offset, 'apt', words[position + 1:], command.text
-    for offset, body in parsed.bodies:
+    for offset, body, _ in parsed.bodies:
         if depth < 4 and APT_USE.search(body):
             for _, kind, rest, text in apt_uses(body, depth + 1):
                 yield offset, kind, rest, text
@@ -206,19 +241,17 @@ def positive(value):
     return bool(match) and not _zero(match.group(1), match.group(2))
 
 
-def first_uncovered(script, configured, context=''):
+def first_uncovered(script, configured):
     """Offset in script of the first apt use that runs without retries, or
     None. A use is covered by the last `-o Acquire::Retries` option of its
     own command (the command line overrides the config files) or, without
     one, by a persistent configuration: configured (an earlier instruction,
-    step or line) or a write in context plus the script before the command.
+    step or line) or a write (config_writes) in the script before the command.
     --with-deps runs apt inside the Playwright driver, which no -o reaches.
     A command whose words cannot be read is covered only by a persistent
     configuration it does not mention (fail closed)."""
     for offset, kind, rest, text in apt_uses(script):
-        # Each text is read on its own: a quote left open in an earlier
-        # step's value must not hide this script's comments.
-        persistent = configured or bool(config_writes(context)) or bool(config_writes(script[:offset]))
+        persistent = configured or bool(config_writes(script[:offset]))
         if kind == 'deps':
             covered = persistent
         elif kind == 'unknown':
@@ -255,10 +288,12 @@ def check_image_file(path, root):
     for number, line in logical_lines(path.read_text()):
         if STAGE.match(line.strip()):
             configured = False
-        if APT_USE.search(line) and first_uncovered(line, configured) is not None:
+        # A RUN instruction's shell text starts after its flags.
+        script = RUN.sub('', line, count=1)
+        if APT_USE.search(script) and first_uncovered(script, configured) is not None:
             findings.append((relative, number,
                              'apt runs without %s configured earlier in the stage' % RETRY))
-        if config_writes(line):
+        if config_writes(script):
             configured = True
     return findings
 
@@ -276,28 +311,28 @@ def check_workflow(path, root):
     for name, first, last in jobs(lines) or composite_steps(lines):
         configured = False
         for start, body in steps(lines, first, last):
-            context = ''
+            written = False  # a config write in an earlier value of this step
             for node in ci_text.decode_yaml(body.splitlines()):
                 where = None
                 if node.value is None:
                     raw = '\n'.join(node.raw)
-                    persistent = configured or bool(config_writes(context))
+                    persistent = configured or written
                     if APT_USE.search(raw) and not (persistent and not re.search(RETRY_NAME, raw)):
                         where = node.line
                 elif APT_USE.search(node.value):
-                    offset = first_uncovered(node.value, configured, context)
+                    offset = first_uncovered(node.value, configured or written)
                     if offset is not None:
                         where = min(node.value_line + node.value[:offset].count('\n'), node.end)
                 if where is not None:
                     findings.append((relative, start + 1 + where,
                                      'job %s runs apt without %s configured earlier in the job' % (name, RETRY)))
                     break
-                if node.value is not None:
-                    # Only executable text: a commented-out write configures
-                    # nothing for this step or the job's later steps.
-                    context += '%s: %s\n' % (node.key or '', ci_text.strip_shell_comments(node.value))
-            if config_writes(context):
-                configured = True
+                # Each value is its own shell text: only its executable
+                # writes configure this step's later values and the job's
+                # later steps.
+                if node.value is not None and config_writes(node.value):
+                    written = True
+            configured = configured or written
     return findings
 
 

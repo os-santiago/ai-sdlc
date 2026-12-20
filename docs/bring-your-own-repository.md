@@ -290,7 +290,11 @@ library only. It decodes YAML scalars first (plain, quoted, literal `|` and
 folded `>`, with their escapes, comments and line folding), then reads each
 `run:` value as shell words: a login counts only as a `docker login` command
 (or a `docker/login-action` step), never as text after a shell comment or
-inside an argument such as `echo "docker login"`. It decodes a strict subset
+inside an argument such as `echo "docker login"`. The login must be the
+command itself, after reserved words such as `if` or `{` and known wrappers
+such as `sudo` or `timeout`; a lookup (`command -v`, `type`), a shell that
+only reads its script (`bash -n`), a wrapper option the scan does not know
+and a fallback after `||` do not count. It decodes a strict subset
 of YAML. A node it cannot decode with certainty, such as a flow mapping
 (`{run: ...}`), an alias, a custom tag, an explicit block indentation
 indicator or an unclosed quote, proves nothing, so the warning stays (fail
