@@ -582,6 +582,21 @@ Negative:
 
 ## Tracking
 
-Epic and child issues: see the epic linked from the pull request that adds
-this record. Related: #1533 (delivery SBOM), #1546 (SBOM replacement),
+Epic [#1557](https://github.com/os-santiago/ai-sdlc/issues/1557), with these
+children:
+
+| Issue | Scope | Migration step |
+| --- | --- | --- |
+| #1558 | Ports; Ortelius behind an adapter, no behaviour change | 1 |
+| #1560 | Instance source port, Kubernetes observer, promotion records, environment map | 2 |
+| #1561 | Component resolver from provenance | 3 |
+| #1566 | TPA spike findings | before 4 |
+| #1559 | TPA correlation adapter and core compensations | 4 |
+| #1562 | SBOM publication through the port; Konflux/Mobster interop | 5 |
+| #1565 | Redeploy planner and impact report | 6 |
+| #1564 | Argo CD / OpenShift GitOps declared source | 6 |
+| #1563 | RHACS evaluation | parallel |
+| #1567 | Demo v3 | 7 |
+
+Related: #1533 (delivery SBOM), #1546 (SBOM replacement),
 #1531 (advised overrides), #455 (Konflux provenance gate).
