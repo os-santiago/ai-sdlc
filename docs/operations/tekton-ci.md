@@ -316,8 +316,9 @@ read the SBOM yet; a later slice verifies it at the release stage.
    served manifest must hash to the referrer digest and be exactly the
    manifest the pinned oras writes: artifact type
    `application/vnd.cyclonedx+json`, the empty config, the document as its
-   one and only layer (media type, digest and size), the image digest as
-   `subject` (an OCI or Docker image manifest) and the commit time as its
+   one and only layer (media type, digest and size), the pushed image's own
+   descriptor as `subject` (media type, size and digest exactly as the OCI
+   layout the push step pulled records them) and the commit time as its
    creation. Anything else, an extra layer included, fails the step. oras
    uses the registry's referrers API, or the referrers tag scheme
    (`sha256-<hex>`) where the registry lacks it. A failed attach fails the

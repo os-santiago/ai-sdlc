@@ -64,6 +64,14 @@ def referrer_manifest(sha, size, subject, created='2024-12-20T02:00:00Z',
             '"annotations":{"org.opencontainers.image.created":"%s"}}' % (kind, kind, sha, size, subject_type, subject, created))
 
 
+def oci_index(digest, size=1795, media_type='application/vnd.oci.image.manifest.v1+json'):
+    """The OCI layout index crane pull --format=oci writes for the pushed
+    image (observed with the pinned crane against the pinned zot)."""
+    return ('{\n   "schemaVersion": 2,\n   "mediaType": "application/vnd.oci.image.index.v1+json",\n   "manifests": [\n'
+            '      {\n         "mediaType": "%s",\n         "size": %d,\n         "digest": "%s",\n'
+            '         "artifactType": "application/vnd.oci.image.config.v1+json"\n      }\n   ]\n}' % (media_type, size, digest))
+
+
 def catalog_items():
     return [d for name in ('task-oci-image-append.yaml', 'network-policy.yaml')
             for d in yaml.safe_load_all((CATALOG / name).read_text()) if d]
@@ -324,6 +332,8 @@ class PushTaskTests(unittest.TestCase):
             work.joinpath('sbom.cdx.json').write_bytes(document)
             work.joinpath('image.digest').write_text(image)
             work.joinpath('sbom.created').write_text('2024-12-20T02:00:00Z')
+            work.joinpath('oci').mkdir()
+            work.joinpath('oci/index.json').write_text(oci_index(image))
             sha = 'sha256:' + hashlib.sha256(document).hexdigest()
             Path(directory, 'sha256').write_text(sha)
             manifest = referrer_manifest(sha, len(document), image)
@@ -386,7 +396,14 @@ class PushTaskTests(unittest.TestCase):
                                 % (reference, url)),
                 ('another endpoint', mismatch.replace('https://registry.example.net:8443/', 'https://other.example:8443/')),
                 ('more output', mismatch + '\nhttp: server gave HTTP response to HTTPS client'),
-                ('anonymous success', ('', 0))):
+                ('anonymous success', ('', 0)),
+                # The exact diagnostic under a status the pinned oras never
+                # gives it (it exits 1): a timeout, a signal, anything else.
+                ('mismatch text, timeout 124', (mismatch, 124)),
+                ('mismatch text, SIGKILL 137', (mismatch, 137)),
+                ('mismatch text, SIGTERM 143', (mismatch, 143)),
+                ('mismatch text, status 2', (mismatch, 2)),
+                ('mismatch text, status 0', (mismatch, 0))):
             with self.subTest(label=label):
                 result, calls, output, _ = self.run_attach(selection, [error])
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -521,6 +538,28 @@ class PushTaskTests(unittest.TestCase):
                 {'name': 'home', 'mountPath': '/registry-config'}),
         }
         self.assert_refused(mutations, (internal(), external(), external(insecure=True)))
+
+    def test_registry_names_that_look_like_commands_or_flags_are_data(self):
+        """The registry host and path are generated data, never read as a
+        command word or a flag; the drift cases stay refused around them."""
+        hosts = ('registry.example.org/team', 'oras.example.org/team', 'crane.example.org/team', 'eval.example.org/team',
+                 'registry.example.org/insecure', 'registry.example.org/tls-verify')
+        for host in hosts:
+            for insecure in (False, True):
+                registry_host = host.replace('.org/', '.org:8443/') if insecure else host
+                with self.subTest(host=registry_host):
+                    selection = external(host=registry_host, insecure=insecure)
+                    self.task(registry.push_task(catalog_items(), selection))
+        # A host named like a client keeps every other mention of it a call.
+        for host in ('crane:5000', 'oras:5000', 'eval.example.org/insecure'):
+            selection = external(host=host)
+            for label, line in (('push', 'crane digest "$target"'), ('attach', 'oras discover "$image"'),
+                                ('attach', 'registry discover --insecure "$image"'), ('push', 'eval true')):
+                items = catalog_items()
+                step = next(s for s in self.task(items)['spec']['steps'] if s['name'] == label)
+                step['script'] += line + '\n'
+                with self.subTest(host=host, line=line), self.assertRaisesRegex(ValueError, 'not the reviewed push Task'):
+                    registry.push_task(items, selection)
 
     def test_every_registry_call_site_is_the_reviewed_one(self):
         def by_name(task, name):

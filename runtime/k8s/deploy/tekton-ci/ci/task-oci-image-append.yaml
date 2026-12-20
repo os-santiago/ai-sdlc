@@ -422,22 +422,24 @@ spec:
         head="$head\"layers\":[{\"mediaType\":\"$type\",\"digest\":\"$sha\",\"size\":$size,"
         head="$head\"annotations\":{\"org.opencontainers.image.title\":\"sbom.cdx.json\"}}],\"subject\":{\"mediaType\":\""
         tail=",\"annotations\":{\"org.opencontainers.image.created\":\"$created\"}}"
-        # Between them only the subject's media type (an OCI or Docker image
-        # manifest), the image digest and a decimal size.
+        # Between them exactly the pushed image's descriptor, as the layout the
+        # push step pulled (and syft inventoried) records it: crane writes one
+        # manifest entry, pretty-printed, media type, size and digest each once.
+        descriptor="$(awk -v digest="$digest" '
+          /^   "manifests": \[$/ { inside = 1; next }
+          inside && /^   \],?$/ { inside = 0 }
+          inside && /^      \{$/ { n++ }
+          inside && /^         "mediaType": "application\/vnd\.(oci\.image\.manifest\.v1|docker\.distribution\.manifest\.v2)\+json",?$/ {
+            m = $0; sub(/^ *"mediaType": "/, "", m); sub(/",?$/, "", m); mc++ }
+          inside && /^         "size": [1-9][0-9]*,?$/ { z = $0; sub(/^ *"size": /, "", z); sub(/,$/, "", z); zc++ }
+          inside && /^         "digest": "[^"]*",?$/ { d = $0; sub(/^ *"digest": "/, "", d); sub(/",?$/, "", d); dc++ }
+          END { if (n == 1 && mc == 1 && zc == 1 && dc == 1 && d == digest)
+                  printf "%s\",\"digest\":\"%s\",\"size\":%s}", m, d, z }' oci/index.json 2> /dev/null)" || descriptor=
         subject=
         case "$manifest" in
           "$head"*"$tail") subject="${manifest#"$head"}"; subject="${subject%"$tail"}";;
         esac
-        for kind in application/vnd.oci.image.manifest.v1+json application/vnd.docker.distribution.manifest.v2+json; do
-          rest="${subject#"$kind\",\"digest\":\"$digest\",\"size\":"}"
-          [ "$rest" = "$subject" ] || break
-        done
-        case "$rest" in
-          [1-9]*'}') rest="${rest%\}}";;
-          *) rest=x;;
-        esac
-        case "$rest" in
-          *[!0-9]*) echo "the referrer $referrer is not exactly the CycloneDX referrer of this SBOM and image" >&2; exit 1;;
-        esac
+        [ -n "$descriptor" ] && [ "$subject" = "$descriptor" ] \
+          || { echo "the referrer $referrer is not exactly the CycloneDX referrer of this SBOM and image" >&2; exit 1; }
         printf '%s' "$host/$MODULE@$referrer" > "$RESULT"
         echo "Attached the SBOM to $host/$MODULE@$digest as $host/$MODULE@$referrer"

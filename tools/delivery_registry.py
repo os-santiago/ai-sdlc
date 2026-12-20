@@ -292,18 +292,32 @@ def _attach_client(selection):
             '# mismatch of this endpoint (it answers HTTPS with HTTP); any other\n'
             '# outcome, an HTTP error whatever its body, a refused or timed-out\n'
             '# connection, keeps HTTPS.\n'
+            '# The pinned oras exits 1 on that error; a timeout (124, or 143 from\n'
+            '# BusyBox timeout), a signal or any other status keeps HTTPS, whatever\n'
+            '# it printed.\n'
             'printf \'{}\' > "$HOME/anonymous.json"\n'
             'repository="${image%@*}"\n'
-            'mismatch="Error: failed to find \\"$image\\": Head \\"https://' + endpoint + '/v2/${repository#' + endpoint
-            + '/}/manifests/$digest\\": http: server gave HTTP response to HTTPS client"\n'
+            + _mismatch_line(endpoint) + '\n'
             'transport=--insecure\n'
-            'if ! timeout 60 ' + PROBE + ' \\\n'
-            '  > /dev/null 2> probe.err && [ "$(cat probe.err)" = "$mismatch" ]; then\n'
+            'status=0\n'
+            'timeout 60 ' + PROBE + ' > /dev/null 2> probe.err || status=$?\n'
+            'if [ "$status" = ' + str(PROBE_MISMATCH_STATUS) + ' ] && [ "$(cat probe.err)" = "$mismatch" ]; then\n'
             '  transport=--plain-http\n'
             'fi\n'
             'registry() { oras "$@" "$transport" ' + config + '; }\n')
 
 
+def _mismatch_line(endpoint):
+    """The exact transport mismatch the pinned oras (v1.5.0) prints for the
+    probe of the image on the selected endpoint."""
+    return ('mismatch="Error: failed to find \\"$image\\": Head \\"https://' + endpoint + '/v2/${repository#' + endpoint
+            + '/}/manifests/$digest\\": http: server gave HTTP response to HTTPS client"')
+
+
+# The exit status of the pinned oras (v1.5.0) for that error, observed
+# against a plain-HTTP endpoint (it is the status of every ordinary oras
+# error; the exact diagnostic tells them apart).
+PROBE_MISMATCH_STATUS = 1
 # The insecure attach step's anonymous transport probe.
 PROBE = 'oras manifest fetch --descriptor --insecure --registry-config "$HOME/anonymous.json" "$image"'
 # Every command line of the rewritten Task that names crane, oras or the
@@ -351,8 +365,23 @@ def _logical_lines(script):
     return lines
 
 
-def _call_sites(script):
-    return [line for line in _logical_lines(script)
+def _data_lines(selection):
+    """The rewrite's generated lines that carry the registry host or path as
+    data: they are never read as a command or a flag (oras.example.org/team
+    and registry.example.org/insecure are registries, not calls or options).
+    Only these exact lines are set aside; any other mention stays checked."""
+    registry, host = selection['registry'], selection['host']
+    return {'host=' + registry, "registry='" + registry.replace('.', '\\.') + "'",
+            '[ "$REGISTRY_ADDRESS" = \'' + host + '\' ] || { echo \'registry-address must be the delivery registry host\' >&2; '
+            'exit 2; }', _mismatch_line(host)}
+
+
+def _code_lines(script, data):
+    return [line for line in _logical_lines(script) if line not in data]
+
+
+def _call_sites(script, data):
+    return [line for line in _code_lines(script, data)
             if not line.startswith('#') and _CALL.search(re.sub(r'["\'\\]', '', line))]
 
 
@@ -360,8 +389,7 @@ def _reviewed_calls(selection):
     tls = '--insecure ' if selection['tls'] == 'insecure' else ''
     push = [c.format(tls=tls) for c in _PUSH_CALLS]
     attach = [c.format() for c in _ATTACH_CALLS]
-    client = [line for line in _logical_lines(_attach_client(selection)) if not line.startswith('#')
-              and _CALL.search(re.sub(r'["\'\\]', '', line))]
+    client = _call_sites(_attach_client(selection), _data_lines(selection))
     login = []
     if selection['mode'] == 'internal':
         push.insert(0, "crane auth login '" + selection['host'] + "' --username " + PUSHER + ' --password-stdin < '
@@ -376,12 +404,13 @@ def _check_clients(spec, selection):
     a verified-TLS Task carries no flag that turns verification off (a text
     review: deliberately obfuscated shell is the Task's code review's to
     catch)."""
-    expected = _reviewed_calls(selection)
+    expected, data = _reviewed_calls(selection), _data_lines(selection)
     for step in spec['steps']:
         script = step.get('script', '')
-        if _call_sites(script) != expected[step['name']]:
+        if _call_sites(script, data) != expected[step['name']]:
             raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
-        if selection['tls'] != 'insecure' and _INSECURE.search(re.sub(r'["\'\\]', '', script)):
+        if selection['tls'] != 'insecure' and any(_INSECURE.search(re.sub(r'["\'\\]', '', line))
+                                                  for line in _code_lines(script, data)):
             raise ValueError('The ' + PUSH_TASK + ' Task is not the reviewed push Task')
 
 

@@ -3057,8 +3057,17 @@ class ImageSBOMTests(unittest.TestCase):
                 % (fields['artifactType'], layers if layers is not None else layer, fields['subject_type'],
                    subject or self.IMAGE_DIGEST, fields['created']))
 
+    def layout_index(self, size=1795, media_type='application/vnd.docker.distribution.manifest.v2+json', digest=None, extra=''):
+        """The OCI layout index crane pull --format=oci writes for the pushed
+        image (observed with the pinned crane against the pinned zot)."""
+        descriptor = ('      {\n         "mediaType": "%s",\n         "size": %d,\n         "digest": "%s",\n'
+                      '         "artifactType": "application/vnd.oci.image.config.v1+json"\n      }'
+                      % (media_type, size, digest or self.IMAGE_DIGEST))
+        return ('{\n   "schemaVersion": 2,\n   "mediaType": "application/vnd.oci.image.index.v1+json",\n   "manifests": [\n'
+                + descriptor + extra + '\n   ]\n}')
+
     def attach(self, directory, attached=None, listed=None, manifest=None, tamper=False, discover_status=0, manifest_status=0,
-               referrer=None):
+               referrer=None, index=None):
         """Run the attach step with a stub oras that logs its arguments. The
         referrer is the digest of the served manifest unless given."""
         work = Path(directory, 'work')
@@ -3067,6 +3076,9 @@ class ImageSBOMTests(unittest.TestCase):
         (work / 'sbom.cdx.json').write_bytes(document + (b' ' if tamper else b''))
         (work / 'image.digest').write_text(self.IMAGE_DIGEST)
         (work / 'sbom.created').write_text('2024-12-20T02:00:00Z')
+        (work / 'oci').mkdir(exist_ok=True)
+        if index is not False:
+            (work / 'oci/index.json').write_text(self.layout_index() if index is None else index)
         sha = 'sha256:' + hashlib.sha256(document).hexdigest()
         Path(directory, 'sha256').write_text(sha)
         if manifest is None:
@@ -3098,7 +3110,7 @@ class ImageSBOMTests(unittest.TestCase):
         for subject_type in ('application/vnd.docker.distribution.manifest.v2+json', 'application/vnd.oci.image.manifest.v1+json'):
             with self.subTest(subject_type=subject_type), tempfile.TemporaryDirectory() as directory:
                 result, calls = self.attach(directory, manifest=lambda sha, size: self.referrer_manifest(
-                    sha, size, subject_type=subject_type))
+                    sha, size, subject_type=subject_type), index=self.layout_index(media_type=subject_type))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(Path(directory, 'result').read_text(), self.NAME + '@' + self.referrer)
                 image = '10.96.200.50:5000/rest-villains@' + self.IMAGE_DIGEST
@@ -3143,6 +3155,16 @@ class ImageSBOMTests(unittest.TestCase):
             'no layer': dict(manifest=lambda sha, size: self.referrer_manifest(sha, size, layers='')),
             'pretty printed': dict(manifest=lambda sha, size: json.dumps(json.loads(self.referrer_manifest(sha, size)), indent=2)),
             'a manifest of another digest': dict(referrer='sha256:' + 'e' * 64),
+            # The subject descriptor is the pushed image's, as the pulled
+            # layout records it: size, media type and digest.
+            'a subject of another size': dict(manifest=lambda sha, size: self.referrer_manifest(sha, size).replace(
+                '"size":1795}', '"size":1}')),
+            'a layout of another size': dict(index=self.layout_index(size=1)),
+            'a layout of another media type': dict(index=self.layout_index(media_type='application/vnd.oci.image.manifest.v1+json')),
+            'a layout of another digest': dict(index=self.layout_index(digest=other)),
+            'a layout of two images': dict(index=self.layout_index(extra=',\n' + self.layout_index().split('[\n', 1)[1]
+                                                                    .rsplit('\n   ]', 1)[0])),
+            'no layout': dict(index=False),
         }
         refused = 'is not exactly the CycloneDX referrer of this SBOM and image'
         messages = {'changed after the sbom step': 'SBOM changed', 'no referrer digest': 'no referrer digest',
@@ -3151,7 +3173,10 @@ class ImageSBOMTests(unittest.TestCase):
                     'another artifact type': refused, 'another document': refused, 'another size': refused,
                     'another subject': refused, 'another subject media type': refused, 'another creation time': refused,
                     'an extra layer after the SBOM': refused, 'an extra layer before the SBOM': refused, 'no layer': refused,
-                    'pretty printed': refused, 'a manifest of another digest': 'is not the manifest of'}
+                    'pretty printed': refused, 'a manifest of another digest': 'is not the manifest of',
+                    'a subject of another size': refused, 'a layout of another size': refused,
+                    'a layout of another media type': refused, 'a layout of another digest': refused,
+                    'a layout of two images': refused, 'no layout': refused}
         self.assertEqual(set(messages), set(cases))
         for label, case in cases.items():
             with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
