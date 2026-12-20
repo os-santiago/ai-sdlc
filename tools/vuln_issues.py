@@ -1601,13 +1601,13 @@ def _update_refusal(current, item, policy, number):
 
 
 def _history_refusal(client, path, current, policy):
-    """Read the issue's label history (bounded) and check it against current (label_history_refusal);
-    a history that cannot be read refuses."""
+    """Read the issue's label history (bounded) and check it against current (label_history_refusal).
+    Returns (reason, events); a history that cannot be read refuses."""
     try:
         events = client.get_pages(f'{path}/events?per_page=100', max_pages=MAX_EVENT_PAGES)
     except (RuntimeError, OSError, ValueError) as error:  # vuln_fetch.FetchError is a RuntimeError
-        return f'its label history is not readable ({error.__class__.__name__})'
-    return label_history_refusal(events, current, policy)
+        return f'its label history is not readable ({error.__class__.__name__})', None
+    return label_history_refusal(events, current, policy), events
 
 
 def update(client, repository, issue_plan, policy):
@@ -1619,11 +1619,14 @@ def update(client, repository, issue_plan, policy):
       and it was never armed (label_history_refusal). A history that cannot be read, exceeds its bound,
       is inconsistent or is ambiguous refuses;
     - read once more after the history, the issue still passes those checks, and its label history,
-      read again after that last issue read, still verifies against it (an edit or a label added and
-      removed while the first history was read refuses).
-    GitHub has no conditional write, so a change after the last history read is not seen: an edit or a
-    label change between that read and the PATCH can still be overwritten or missed. The window is
-    the one PATCH request after the last history read (the last issue read precedes that history read).
+      read again after that issue read, still verifies against it (an edit or a label added and
+      removed while the first history was read refuses);
+    - read a last time right before the PATCH, after the second history, the issue still passes the
+      checks and the second history still verifies against it (an edit, a closure or a label change
+      during the second pagination refuses).
+    GitHub has no conditional write, so two windows remain: an edit of the issue between the last
+    read and the PATCH (one request) can still be overwritten, and a label added and removed again
+    between the last history read and the PATCH (the last issue read and the PATCH) is not seen.
     One PATCH sets title, body and labels together; the labels are the rendered ones merged with the
     issue's labels as last read. Returns [{number, title, findings, updated, reason}]: updated False,
     with the reason, for an issue left alone."""
@@ -1636,10 +1639,17 @@ def update(client, repository, issue_plan, policy):
         current = client.get_json(path)
         reason = _update_refusal(current, item, policy, number)
         if reason is None:
-            reason = _history_refusal(client, path, current, policy)
+            reason, _ = _history_refusal(client, path, current, policy)
         if reason is None:
             current = client.get_json(path)
-            reason = _update_refusal(current, item, policy, number) or _history_refusal(client, path, current, policy)
+            reason = _update_refusal(current, item, policy, number)
+            if reason is None:
+                reason, events = _history_refusal(client, path, current, policy)
+            if reason is None:
+                # The second pagination takes up to MAX_EVENT_PAGES requests: read the issue once more
+                # right before the PATCH and check it, and the history just read, against that read.
+                current = client.get_json(path)
+                reason = _update_refusal(current, item, policy, number) or label_history_refusal(events, current, policy)
             if reason is not None:
                 reason = 'changed while its history was read: ' + reason
         if reason is None:
