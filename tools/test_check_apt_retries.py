@@ -441,6 +441,18 @@ class ShellDifferentialRules(unittest.TestCase):
                               '-o Acquire::Retries=0 update\n')
         self.assertEqual(len(findings({'.github/workflows/ci.yml': step})), 1)
 
+    def test_review_cases(self):
+        # A single `&` starts another command; `--option` is apt's long
+        # option; a `-o` inside another option's double quotes is text.
+        for script, covered in (('apt-get install -y curl & apt-get -o Acquire::Retries=5 update', False),
+                                ('apt-get install -y curl 2>&1 && apt-get -o Acquire::Retries=5 update', False),
+                                ('apt-get --option Acquire::Retries=5 update', True),
+                                ('apt-get --option=Acquire::Retries=5 update', True),
+                                ('apt-get -oAcquire::Retries=5 update', True),
+                                ('apt-get -o Acquire::Retries=0 -o "Dpkg::Options::=--force-confold; '
+                                 '-o Acquire::Retries=5" install -y curl', False)):
+            self.assertEqual(checker_results(script), (covered, covered), script)
+
     def test_nested_scripts_and_heredocs_are_read(self):
         for script in ('sh -c "apt-get -o Acquire::Retries=0 update"',
                        'echo "$(apt-get -o Acquire::Retries=0 update)"',

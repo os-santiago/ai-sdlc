@@ -2896,6 +2896,44 @@ class RunScalarDifferentialTests(unittest.TestCase):
         self.assertTrue(self.covered(['      - run: &login docker login -u u -p p']))
 
 
+    def test_an_escaped_line_break_joins_without_a_blank(self):
+        # YAML drops the backslash, the break and the indentation: the step
+        # prints `dockerlogin` and logs nothing in.
+        self.assertFalse(self.covered(['      - run: "echo docker\\', '          login"']))
+        self.assertTrue(self.covered(['      - run: "echo hi;\\', '          docker login"']))
+
+
+class CalledWorkflowFailClosedTests(unittest.TestCase):
+    """A call or a job the scan cannot read never proves coverage (#1516)."""
+
+    def analyse(self, files, text):
+        with tempfile.TemporaryDirectory() as directory:
+            root = materialize(files, directory)
+            return init._called_pull_overrides(text, init._CalledWorkflows(root), init.MAX_CALL_DEPTH)
+
+    def test_an_unreadable_call_is_not_covered_by_its_callers_block(self):
+        text = ('name: outer\non: [workflow_call]\njobs:\n  call:\n'
+                '    uses: ./.github/workflows/missing.yml\n    with:\n      run: docker login -u u -p p\n')
+        self.assertEqual(self.analyse({}, text)[0], set())
+
+    def test_a_call_whose_test_jobs_cannot_be_read_counts_as_running_tests(self):
+        inner = ('name: inner\non: [workflow_call]\njobs:\n'
+                 '  test: {runs-on: ubuntu-latest, steps: [{run: ./mvnw -B verify}]}\n')
+        outer = ('name: outer\non: [workflow_call]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n'
+                 '      - uses: docker/login-action@v3\n      - run: ./mvnw -B verify\n'
+                 '  inner:\n    uses: ./.github/workflows/inner.yml\n')
+        overrides, _, runs_tests = self.analyse({'.github/workflows/inner.yml': inner}, outer)
+        self.assertEqual(overrides, set())
+        self.assertTrue(runs_tests)
+
+    def test_an_incomplete_scan_proves_no_service_override(self):
+        text = ('name: outer\non: [workflow_call]\njobs:\n  test:\n    runs-on: ubuntu-latest\n'
+                '    env:\n      QUARKUS_KAFKA_DEVSERVICES_IMAGE_NAME: mirror.gcr.io/apache/kafka\n'
+                '    steps:\n      - run: ./mvnw -B verify\n'
+                '  other: {runs-on: ubuntu-latest, steps: [{run: ./mvnw -B verify}]}\n')
+        self.assertEqual(self.analyse({}, text)[0], set())
+
+
 @unittest.skipIf(yaml is None, 'PyYAML is not installed')
 class YamlDecoderDifferentialTests(unittest.TestCase):
     """ci_text.decode_yaml against PyYAML on generated scalars: a value it

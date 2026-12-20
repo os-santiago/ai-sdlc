@@ -522,12 +522,15 @@ def _workflow_jobs(root, *, require_job_syntax=False):
                 # own, and the caller's environment does not reach the call:
                 # the pulls happen inside the called workflow. A local
                 # `uses: ./path` is read inside the checkout; a call
-                # elsewhere cannot be read here, so the block alone decides.
+                # elsewhere cannot be read here, and the block alone proves
+                # no coverage (only its per-service variables count).
                 result = called.pull_overrides(uses)
                 if result is not None:
                     job['pullOverrides'], job['calledPullOverrides'], _ = result
                 else:
-                    job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block.raw), {}
+                    # The caller's own block proves no coverage of pulls
+                    # that run on the called jobs' runners (fail closed).
+                    job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(block.raw) or set(), {}
             else:
                 job['pullOverrides'], job['calledPullOverrides'] = _anonymous_pulls(environment, block.raw), {}
             jobs.append(job)
@@ -634,8 +637,13 @@ def _called_pull_overrides(text, called, remaining):
         if nested is not None:
             overrides, _, nested_tests = called.analyse(*nested, remaining - 1)
             tests = tests or nested_tests
+        elif job['uses']:
+            # A call this scan cannot read: its jobs run on their own
+            # runners, so the caller's block proves no coverage, and the
+            # call may run the tests.
+            overrides, tests = _anonymous_pulls(block.raw) or set(), 1
         else:
-            overrides = _anonymous_pulls(block.raw) if job['uses'] else _anonymous_pulls(environment, block.raw)
+            overrides = _anonymous_pulls(environment, block.raw)
         judged.append((tests > 0, overrides))
         aliases.append((job, overrides))
     # The contexts a called job reports (its name or id, each matrix
@@ -649,15 +657,16 @@ def _called_pull_overrides(text, called, remaining):
         for key in (job['name'], job['id']):
             if key is not None:
                 by_called.setdefault(key, overrides)
-    runs_tests = any(t for t, _ in judged)
+    # A job the scan could not read (#1483) may run tests and pull
+    # anonymously: an incomplete scan never proves the call covered, not
+    # even for one service, and counts as possibly running tests.
+    runs_tests = any(t for t, _ in judged) or not complete
     relevant = [o for t, o in judged if t] or [o for _, o in judged]
     uncovered = [o for o in relevant if o is not None]
-    if not relevant:
+    if not relevant or not complete:
         return set(), by_called, runs_tests
     if not uncovered:
-        # A job the scan could not read (#1483) may pull anonymously: an
-        # incomplete scan never proves the call covered.
-        return (None if complete else set()), by_called, runs_tests
+        return None, by_called, runs_tests
     return set.intersection(*uncovered), by_called, runs_tests
 
 
