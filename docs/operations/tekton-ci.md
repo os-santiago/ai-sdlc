@@ -299,13 +299,20 @@ read the SBOM yet; a later slice verifies it at the release stage.
    (`SYFT_FILE_METADATA_SELECTION=none`), so the document lists packages, not
    files: the fast-jar's Maven jars with their resolved versions
    (`pkg:maven/...`, from each jar's `pom.properties`), the base's RPMs
-   (`pkg:rpm/...`, the JDK included) and its operating system. syft writes a
+   (`pkg:rpm/...`, the JDK included) and its operating system. A jar built
+   without `pom.properties` (Gradle-built OpenTelemetry and gRPC jars, for
+   example) gives syft no groupId, and syft guesses one
+   (`pkg:maven/io.opentelemetry.api/opentelemetry-api` instead of
+   `pkg:maven/io.opentelemetry/opentelemetry-api`), which hides it from
+   purl-matching advisories ([Maven coordinates](#maven-coordinates)). syft writes a
    random `serialNumber` and the scan time; the step replaces them with a UUID
    derived from `<registry>/<module>@<digest>` and the commit's committer time
    (the new `commit-time` result of `source-checkout`), so the same image
    always yields the same bytes. It then checks the document: CycloneDX 1.5,
    the expected subject, at least one Maven package, at most 16 MiB. Any other
    output fails the task.
+   Between syft and those checks, the step corrects the guessed Maven
+   coordinates ([Maven coordinates](#maven-coordinates)).
 3. **attach** (pinned `ghcr.io/oras-project/oras:<version>`, push
    credential): checks the SBOM's SHA-256 against the `sbom-sha256` result,
    runs `oras attach --artifact-type application/vnd.cyclonedx+json` with the
@@ -358,10 +365,52 @@ about 4 s and 52 MB of memory; two runs gave identical bytes and the document
 passes `cyclonedx validate --input-version v1_5`. Without the file catalogers
 off, the same image gives 6216 components (5835 of them files) and 3.9 MB.
 
+##### Maven coordinates
+
+syft takes a jar's groupId from its `META-INF/maven/**/pom.properties`. A jar
+built without one (every OpenTelemetry and gRPC jar, for example) gets a
+guessed groupId: on `otel-example-quarkus`, 41 of 233 jars came out wrong, so
+purl-matching consumers (Ortelius, OSV) missed their advisories (#1541).
+Quarkus names every fast-jar library `lib/main/<groupId>.<artifactId>-<version>.jar`
+(`lib/boot` alike), and that name carries the real groupId. After syft, the
+`sbom` step runs `tools/sbom_quarkus_coordinates.awk` (embedded byte for byte
+in the task; a test keeps the copies equal) over syft's pretty-printed output:
+
+- It touches only components syft's `java-archive-cataloger` found at exactly
+  one `/deployments/lib/{main,boot}/*.jar` path, outside any other archive,
+  with no `pom.properties` evidence (no `syft:metadata:-:groupID` property).
+  Everything else passes through byte for byte.
+- When the file name is exactly `<group>.<name>-<version>.jar` with syft's own
+  name and version, the name holds no dot, `<name>-<version>` has exactly one
+  `-<digit>` boundary, and the purl is `pkg:maven/<x>/<name>@<version>` with
+  no qualifier, it writes `group` and the purl
+  `pkg:maven/<group>/<name>@<version>` and records the property
+  `ai-sdlc:maven:coordinates=quarkus-fast-jar-filename`.
+- Otherwise it leaves the component as syft wrote it and records
+  `ai-sdlc:maven:coordinates=syft-inferred`: the groupId is syft's guess.
+
+Deterministic and offline: no lookup, no new image, the same bytes for the same
+input. It was chosen over syft's Maven Central lookup by SHA-1
+(`SYFT_JAVA_USE_NETWORK`), which needs egress the pod does not have, and over
+a build-side SBOM, which describes the Maven build rather than the delivered
+image and would need merging with the image's RPMs. On a local rest-villains
+fast-jar (234 jars, pinned syft, 2026-12-20): of 250 top-level jar packages,
+201 carry `pom.properties` and are untouched, 45 get their coordinates from the
+file name (33 of them had a wrong groupId, every OpenTelemetry and gRPC jar
+among them), and 4 stay `syft-inferred`; the 8 packages nested in other jars
+pass through.
+
 Limits of this slice:
 
-- syft reads `pom.properties`: a shaded or relocated jar without it gets a
-  heuristic purl or none, and the Quarkus-generated jars are not packages.
+- A `syft-inferred` component may still carry a wrong purl: a file name that
+  splits two ways (`opentelemetry-micrometer-1.5-2.28.1-alpha.jar`: syft reads
+  version `1.5-2.28.1-alpha`), a dotted artifactId (`org.osgi.util.function`),
+  or a name syft took from the manifest rather than the file. `bom-ref` and
+  `cpe` keep syft's guess; `dependencies` refers to `bom-ref`, so it stays
+  consistent.
+- syft reads `pom.properties`: a shaded or relocated jar without it outside
+  `lib/main` or `lib/boot` gets a heuristic purl or none, and the
+  Quarkus-generated jars are not packages.
   The document has no Maven scopes or dependency edges.
 - The OpenShift integrated registry (`--delivery-registry internal`) may lack
   the referrers API; oras then uses the tag scheme. Attaching there has not

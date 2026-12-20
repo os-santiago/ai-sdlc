@@ -2928,6 +2928,63 @@ def cyclonedx(name, version, maven=2, rpm=1, serial='0f8fad5b-d9cb-469f-a165-708
     return json.dumps(document, indent=2) + '\n'
 
 
+COORDINATES_AWK = Path(__file__).resolve().parent / 'sbom_quarkus_coordinates.awk'
+
+
+def syft_jar(name, version, guessed_group, file_name, pom_group=None, lib='main', extra_location=False):
+    """A java-archive component as syft v1.58 writes it for a jar in a Quarkus
+    fast-jar (observed on rest-villains' quarkus-app/lib): a jar with
+    pom.properties carries group and the syft:metadata:-:groupID property, one
+    without them only syft's guessed purl."""
+    purl = 'pkg:maven/%s/%s@%s' % (pom_group or guessed_group, name, version)
+    path = '/deployments/lib/%s/%s' % (lib, file_name)
+    component = {'bom-ref': purl + '?package-id=' + hashlib.sha256(path.encode()).hexdigest()[:16], 'type': 'library'}
+    if pom_group:
+        component['group'] = pom_group
+    component.update({'name': name, 'version': version, 'cpe': 'cpe:2.3:a:%s:%s:%s:*:*:*:*:*:*:*' % (name, name, version),
+                      'purl': purl,
+                      'externalReferences': [{'url': '', 'hashes': [{'alg': 'SHA-1', 'content': 'a' * 40}], 'type': 'build-meta'}]})
+    properties = [('syft:package:foundBy', 'java-archive-cataloger'), ('syft:package:language', 'java'),
+                  ('syft:package:type', 'java-archive'), ('syft:package:metadataType', 'java-archive'),
+                  ('syft:location:0:path', path)]
+    if extra_location:
+        properties.append(('syft:location:1:path', '/opt/other/' + file_name))
+    if pom_group:
+        properties += [('syft:metadata:-:artifactID', name), ('syft:metadata:-:groupID', pom_group)]
+    properties.append(('syft:metadata:virtualPath', path))
+    component['properties'] = [{'name': k, 'value': v} for k, v in properties]
+    return component
+
+
+def fast_jar_cyclonedx(name, version):
+    """syft's pretty cyclonedx-json for a Quarkus fast-jar image: the jars the
+    issue #1541 run got wrong, ambiguous names, pom-backed jars and an RPM."""
+    document = json.loads(cyclonedx(name, version, maven=0))
+    document['components'][:0] = [
+        syft_jar('opentelemetry-api', '1.57.0', 'io.opentelemetry.api', 'io.opentelemetry.opentelemetry-api-1.57.0.jar'),
+        syft_jar('grpc-core', '1.81.0', 'io.grpc.internal', 'io.grpc.grpc-core-1.81.0.jar'),
+        syft_jar('opentelemetry-common', '1.62.0', 'common', 'io.opentelemetry.opentelemetry-common-1.62.0.jar'),
+        syft_jar('quarkus-bootstrap-runner', '3.40.1', 'io.quarkus.bootstrap.runner',
+                 'io.quarkus.quarkus-bootstrap-runner-3.40.1.jar', lib='boot'),
+        syft_jar('jackson-core', '2.21.7', None, 'com.fasterxml.jackson.core.jackson-core-2.21.7.jar',
+                 pom_group='com.fasterxml.jackson.core'),
+        # The file name splits two ways (opentelemetry-micrometer-1.5 2.28.1-alpha).
+        syft_jar('opentelemetry-micrometer', '1.5-2.28.1-alpha', 'io.opentelemetry.instrumentation.micrometer_1_5',
+                 'io.opentelemetry.instrumentation.opentelemetry-micrometer-1.5-2.28.1-alpha.jar'),
+        # A dotted name: the groupId/artifactId boundary is not known.
+        syft_jar('org.osgi.util.function', '1.0.0', 'org.osgi', 'org.osgi.org.osgi.util.function-1.0.0.jar'),
+        # syft's name is not the file's.
+        syft_jar('all', '1.62.0', 'io.opentelemetry', 'io.opentelemetry.opentelemetry-extra-1.62.0.jar'),
+        # Outside lib/main and lib/boot, or in more than one place.
+        syft_jar('opentelemetry-sdk', '1.62.0', 'io.opentelemetry.sdk', 'io.opentelemetry.opentelemetry-sdk-1.62.0.jar',
+                 lib='deployment'),
+        syft_jar('opentelemetry-context', '1.62.0', 'io.opentelemetry.context',
+                 'io.opentelemetry.opentelemetry-context-1.62.0.jar', extra_location=True),
+    ]
+    document['dependencies'] = [{'ref': c['bom-ref']} for c in document['components']]
+    return json.dumps(document, indent=2) + '\n'
+
+
 def image_manifest(media_type, config_type):
     """A pushed image manifest as the registry serves it (compact)."""
     return json.dumps({'schemaVersion': 2, 'mediaType': media_type,
@@ -3023,6 +3080,81 @@ class ImageSBOMTests(unittest.TestCase):
         self.assertEqual(task['stepTemplate']['securityContext']['readOnlyRootFilesystem'], True)
         attach = step('oci-image-append', 'attach')
         self.assertRegex(attach['image'], r'^ghcr\.io/oras-project/oras:v[0-9.]+@sha256:[0-9a-f]{64}$')
+
+    def test_sbom_takes_quarkus_fast_jar_coordinates_from_the_file_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raw = fast_jar_cyclonedx(self.NAME, self.IMAGE_DIGEST)
+            result, _ = self.sbom(directory, raw)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Maven coordinates: 4 from Quarkus fast-jar names, 3 left as syft inferred them', result.stderr)
+            parsed = json.loads(Path(directory, 'work/sbom.cdx.json').read_text())
+        before = json.loads(raw)['components']
+        after = parsed['components']
+        self.assertEqual(len(after), len(before))
+        purls = [c.get('purl') for c in after]
+        for purl in ('pkg:maven/io.opentelemetry/opentelemetry-api@1.57.0', 'pkg:maven/io.grpc/grpc-core@1.81.0',
+                     'pkg:maven/io.opentelemetry/opentelemetry-common@1.62.0',
+                     'pkg:maven/io.quarkus/quarkus-bootstrap-runner@3.40.1'):
+            self.assertIn(purl, purls)
+        self.assertNotIn('pkg:maven/io.opentelemetry.api/opentelemetry-api@1.57.0', purls)
+
+        def mark(component):
+            return [p['value'] for p in component.get('properties', []) if p['name'] == 'ai-sdlc:maven:coordinates']
+
+        for old, new in zip(before, after):
+            verdict = mark(new)
+            if verdict == ['quarkus-fast-jar-filename']:
+                # Only group, purl and the recorded reason changed.
+                self.assertEqual(new['group'], new['purl'].split('/')[1])
+                expected = dict(old, group=new['group'], purl=new['purl'],
+                                properties=old['properties'] + [{'name': 'ai-sdlc:maven:coordinates',
+                                                                 'value': 'quarkus-fast-jar-filename'}])
+                self.assertEqual(list(new), ['bom-ref', 'type', 'group', 'name', 'version', 'cpe', 'purl', 'externalReferences',
+                                             'properties'], 'group sits where syft writes it')
+                self.assertEqual(new, expected)
+                self.assertEqual(new['bom-ref'], old['bom-ref'], 'the dependency graph keeps its references')
+            elif verdict == ['syft-inferred']:
+                self.assertIn(old['name'], ('opentelemetry-micrometer', 'org.osgi.util.function', 'all'))
+                self.assertEqual(new, dict(old, properties=old['properties'] + [
+                    {'name': 'ai-sdlc:maven:coordinates', 'value': 'syft-inferred'}]))
+            else:
+                self.assertEqual(verdict, [])
+                self.assertEqual(new, old, old['name'])
+        unchanged = {c['name'] for o, c in zip(before, after) if o == c}
+        self.assertEqual(unchanged, {'jackson-core', 'opentelemetry-sdk', 'opentelemetry-context', 'openssl', 'rhel'},
+                         'pom-backed jars, other paths, the RPM and the OS pass through')
+        self.assertEqual(parsed['dependencies'], json.loads(raw)['dependencies'])
+
+    def test_coordinates_program_is_deterministic_and_keeps_syft_formatting(self):
+        raw = fast_jar_cyclonedx(self.NAME, self.IMAGE_DIGEST)
+        runs = [subprocess.run(['awk', '-f', str(COORDINATES_AWK)], input=raw, capture_output=True, text=True, timeout=30)
+                for _ in range(2)]
+        for run in runs:
+            self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(runs[0].stdout, runs[1].stdout)
+        corrected = json.loads(runs[0].stdout)
+        self.assertEqual(runs[0].stdout, json.dumps(corrected, indent=2) + '\n', 'still pretty-printed as syft writes it')
+        # A document with no Quarkus jar passes through byte for byte.
+        plain = cyclonedx(self.NAME, self.IMAGE_DIGEST)
+        run = subprocess.run(['awk', '-f', str(COORDINATES_AWK)], input=plain, capture_output=True, text=True, timeout=30)
+        self.assertEqual((run.returncode, run.stdout), (0, plain))
+
+    def test_coordinates_program_refuses_a_truncated_document(self):
+        raw = fast_jar_cyclonedx(self.NAME, self.IMAGE_DIGEST)
+        truncated = raw[:raw.index('"name": "grpc-core"')]
+        with tempfile.TemporaryDirectory() as directory:
+            result, _ = self.sbom(directory, truncated)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('the document ended inside the component list', result.stderr)
+            self.assertFalse(Path(directory, 'sha256').exists())
+
+    def test_sbom_step_embeds_the_coordinates_program_byte_for_byte(self):
+        script = step('oci-image-append', 'sbom')['script']
+        start = script.index("<<'AWK'\n") + len("<<'AWK'\n")
+        embedded = script[start:script.index('\nAWK\n', start) + 1]
+        self.assertEqual(embedded, COORDINATES_AWK.read_text(),
+                         'the task embeds tools/sbom_quarkus_coordinates.awk unchanged')
+        self.assertNotIn('$(', embedded, 'Tekton would substitute it')
 
     def test_sbom_refuses_an_unexpected_document_and_publishes_nothing(self):
         other = 'sha256:' + 'd' * 64

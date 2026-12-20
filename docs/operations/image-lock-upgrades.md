@@ -215,7 +215,10 @@ merging:
   the environment). The two documents must be identical, still
   pretty-printed with the two-space layout the step's anchored checks read,
   CycloneDX 1.5 with the image as `metadata.component`, and the `pkg:maven`
-  and `pkg:rpm` counts close to the previous version's. syft changes its
+  and `pkg:rpm` counts close to the previous version's, and the
+  `ai-sdlc:maven:coordinates` counts the step logs (from Quarkus fast-jar
+  names, left as syft inferred them) close too: the correction depends on
+  syft's output layout and on its `syft:metadata:-:groupID` property. syft changes its
   catalogers between releases, so a changed count is a review item, not
   noise. Read the release notes for new network lookups and turn them off in
   the step's environment.
