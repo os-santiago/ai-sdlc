@@ -27,11 +27,19 @@ CREATE TABLE review_findings (
 ALTER TABLE review_findings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE review_findings FORCE ROW LEVEL SECURITY;
 -- Written only in the transaction that stopped the review run as a request
--- for changes (its row's xmin is this transaction, as for the verification
--- stop record of 0051), so findings can never be added to an older review.
+-- for changes, so findings can never be added to an older review. The run's
+-- xmin alone is not enough: it names the run row's latest update, and the
+-- verifier may later update the run's cleanup fields, which gives the row
+-- the xmin of that later transaction. The review_feedback row is
+-- insert-only (no role may update it) and is inserted by the rejecting
+-- transaction itself, so its xmin is that transaction for good; both must
+-- be the current transaction (as for the verification stop record of 0051).
 CREATE POLICY review_findings_writer ON review_findings FOR INSERT
-    WITH CHECK (current_user = 'aisdlc_verifier' AND EXISTS (SELECT 1 FROM review_runs r WHERE r.id = review_id
-        AND r.state = 'failed' AND r.reason IN ('request-changes', 'criterion-conflict') AND r.xmin = pg_current_xact_id()::xid));
+    WITH CHECK (current_user = 'aisdlc_verifier'
+        AND EXISTS (SELECT 1 FROM review_runs r WHERE r.id = review_findings.review_id
+            AND r.state = 'failed' AND r.reason IN ('request-changes', 'criterion-conflict') AND r.xmin = pg_current_xact_id()::xid)
+        AND EXISTS (SELECT 1 FROM review_feedback f WHERE f.review_id = review_findings.review_id
+            AND f.xmin = pg_current_xact_id()::xid));
 CREATE POLICY review_findings_reader ON review_findings FOR SELECT USING (current_user = 'aisdlc_verifier');
 -- The read-only flow console observer (role provisioning grants exactly the
 -- enumerated columns; store.flowConsoleColumns).

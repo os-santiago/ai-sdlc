@@ -48,7 +48,10 @@ var findingPattern = regexp.MustCompile(`^FINDING criterion=(0|[1-9][0-9]?) cate
 //
 // Only a whole line in exactly the FindingLine form counts, after trimming
 // surrounding whitespace: anything else, a category or severity outside the
-// closed sets, a line inside a code fence, and every line of an approval or
+// closed sets, a line inside a fenced code block (tracked as CommonMark
+// does: a run of at least three backticks or tildes after at most three
+// spaces of indentation opens one, and only a run of the same character at
+// least as long, with nothing after it, closes it), and every line of an approval or
 // of WithheldFeedback (which carries none of the reviewer's text) is
 // ignored. A missing or malformed finding never changes the verdict or the
 // review's outcome; it is only absent from the operator's view.
@@ -57,13 +60,16 @@ func Findings(r Result, criteria int) []Finding {
 		return nil
 	}
 	var out []Finding
-	fenced := false
+	var open fence
 	for _, line := range strings.Split(r.FinalMessage, "\n") {
-		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
-			fenced = !fenced
+		if open.run > 0 {
+			if open.closedBy(line) {
+				open = fence{}
+			}
 			continue
 		}
-		if fenced {
+		if f, ok := openingFence(line); ok {
+			open = f
 			continue
 		}
 		m := findingPattern.FindStringSubmatch(strings.TrimSpace(line))
@@ -84,6 +90,54 @@ func Findings(r Result, criteria int) []Finding {
 		}
 	}
 	return out
+}
+
+// fence is an open fenced code block, as CommonMark defines it: the
+// delimiter character (a backtick or a tilde) and the length of the
+// opening run. A zero run means no fence is open.
+type fence struct {
+	char byte
+	run  int
+}
+
+// fenceRun returns the fence delimiter character and run length that start
+// line after at most three spaces of indentation, and the rest of the line
+// after the run. A run shorter than three, or a line indented further
+// (an indented code block line), starts no fence.
+func fenceRun(line string) (byte, int, string, bool) {
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	if indent > 3 {
+		return 0, 0, "", false
+	}
+	line = line[indent:]
+	if line == "" || (line[0] != '`' && line[0] != '~') {
+		return 0, 0, "", false
+	}
+	char := line[0]
+	run := len(line) - len(strings.TrimLeft(line, string(char)))
+	if run < 3 {
+		return 0, 0, "", false
+	}
+	return char, run, line[run:], true
+}
+
+// openingFence reports whether line opens a fenced code block. A backtick
+// fence's info string may not contain a backtick (CommonMark), so such a
+// line is ordinary text.
+func openingFence(line string) (fence, bool) {
+	char, run, info, ok := fenceRun(line)
+	if !ok || (char == '`' && strings.Contains(info, "`")) {
+		return fence{}, false
+	}
+	return fence{char: char, run: run}, true
+}
+
+// closedBy reports whether line closes the open fence: the same delimiter
+// character, a run at least as long as the opening one, and nothing after
+// it but whitespace.
+func (f fence) closedBy(line string) bool {
+	char, run, rest, ok := fenceRun(line)
+	return ok && char == f.char && run >= f.run && strings.TrimRight(rest, " \t\r") == ""
 }
 
 // Valid reports whether f holds only values from the closed sets.

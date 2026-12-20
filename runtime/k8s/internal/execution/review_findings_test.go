@@ -63,6 +63,25 @@ func TestReviewFindingsCommitWithTheRejectionOnly(t *testing.T) {
 			t.Fatal("later findings write permitted", statement)
 		}
 	}
+	// A later transaction that updates the run's cleanup metadata (the
+	// verifier may) makes it the run row's xmin; it still cannot append a
+	// finding to the committed rejection, which has a spare ordinal.
+	tx, err := db.Pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current bool
+	if err := tx.QueryRowContext(ctx, `UPDATE review_runs SET cleanup_attempts=cleanup_attempts WHERE id=$1 RETURNING xmin=pg_current_xact_id()::xid`, r.ID).Scan(&current); err != nil || !current {
+		_ = tx.Rollback()
+		t.Fatal("later run metadata update not applied", current, err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO review_findings(review_id,ordinal,criterion,category,severity) VALUES($1,3,1,'defect','minor')`, r.ID); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("finding appended after a later run metadata update")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 	if got := recordedFindings(t, f, r.ID); !slices.Equal(got, want) {
 		t.Fatalf("findings changed %+v", got)
 	}

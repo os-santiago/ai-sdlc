@@ -127,3 +127,70 @@ func TestFindingLineMutationsAreRefused(t *testing.T) {
 	}
 	t.Logf("finding line mutations: %d accepted (whitespace padding and criterion=20), %d refused", accepted, refused)
 }
+
+// Fenced code blocks are tracked as CommonMark does (Codex audit of
+// PR #1532): a fence opens on a run of at least three backticks or tildes
+// after at most three spaces of indentation, and only a run of the same
+// character, at least as long, with nothing after it but whitespace closes
+// it. A finding quoted inside any fence is ignored; a real finding after
+// the block is recorded. Findings never change the verdict: the strict
+// Verdict rule still accepts only the canonical fences and refuses the
+// others, exactly as before.
+func TestFindingsTrackCommonMarkFences(t *testing.T) {
+	const quoted = "FINDING criterion=1 category=defect severity=major"
+	const real = "FINDING criterion=2 category=missing-test severity=blocking"
+	want := []Finding{{2, "missing-test", "blocking"}}
+	for name, c := range map[string]struct {
+		block     []string
+		canonical bool
+	}{
+		"backticks":                       {[]string{"```", quoted, "```"}, true},
+		"tildes":                          {[]string{"~~~", quoted, "~~~"}, true},
+		"info string":                     {[]string{"```go", quoted, "```"}, true},
+		"indented tildes":                 {[]string{"  ~~~", quoted, "  ~~~"}, false},
+		"indented three":                  {[]string{"   ```", quoted, "   ```"}, false},
+		"longer opening, shorter inside":  {[]string{"````", "```", quoted, "````"}, false},
+		"longer tildes, shorter inside":   {[]string{"~~~~~", "~~~~", quoted, "~~~~~"}, false},
+		"other delimiter inside tildes":   {[]string{"~~~", "```", quoted, "```", "~~~"}, false},
+		"other delimiter inside ticks":    {[]string{"```", "~~~", quoted, "~~~", "```"}, false},
+		"text after closing run inside":   {[]string{"```", "``` not a close", quoted, "```"}, false},
+		"closed by a longer run":          {[]string{"~~~", quoted, "~~~~~~"}, false},
+		"closing with trailing space":     {[]string{"```", quoted, "```  \t"}, false},
+		"closing indented differently":    {[]string{"```", quoted, "   ```"}, false},
+		"four-space line inside is quote": {[]string{"```", "    ```", quoted, "```"}, false},
+	} {
+		message := changes(append(c.block, real)...)
+		if got := Findings(message, 3); !slices.Equal(got, want) {
+			t.Errorf("%s: findings %+v", name, got)
+		}
+		verdict, err := Verdict(message.FinalMessage)
+		if c.canonical != (err == nil && verdict == "request_changes") {
+			t.Errorf("%s: verdict %q %v", name, verdict, err)
+		}
+	}
+	// A line that is not a fence leaves the finding after it parsed: a
+	// short run, a run indented four spaces or a tab (an indented code
+	// line), and a backtick run whose info string holds a backtick.
+	for name, line := range map[string]string{
+		"two backticks": "``",
+		"two tildes":    "~~",
+		"four spaces":   "    ```",
+		"tab":           "\t~~~",
+		"inline code":   "``` a`b",
+	} {
+		if got := Findings(changes(line, real), 3); !slices.Equal(got, want) {
+			t.Errorf("%s: findings %+v", name, got)
+		}
+	}
+	// An unclosed fence quotes everything after it.
+	for _, opening := range []string{"```", "~~~", "  ````"} {
+		if got := Findings(changes(opening, real), 3); got != nil {
+			t.Errorf("unclosed %q: findings %+v", opening, got)
+		}
+	}
+	// The outcome never depends on findings: an approval still has none
+	// and a withheld request for changes still has none.
+	if Findings(Result{Verdict: "approve", FinalMessage: real + "\nVERDICT: approve"}, 3) != nil {
+		t.Fatal("approval findings")
+	}
+}

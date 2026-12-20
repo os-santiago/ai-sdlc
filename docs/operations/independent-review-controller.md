@@ -261,7 +261,10 @@ one of `criterion-unmet`, `missing-test`, `test-not-executed`,
 `regression`, `scope`, `security`, `defect` or `other`; `<severity>` is one
 of `blocking`, `major` or `minor` (`reviewresult.FindingCategories` and
 `FindingSeverities`). The controller reads only whole lines in exactly that
-form, outside code fences, with values from those closed sets, at most 8
+form, outside fenced code blocks (tracked as CommonMark does: a run of at
+least three backticks or tildes after at most three spaces of indentation
+opens a block, and only a run of the same character at least as long, with
+nothing after it, closes it), with values from those closed sets, at most 8
 and without duplicates (`reviewresult.Findings`); a criterion index beyond
 the review's criteria counts as 0. Anything else in the answer, and every
 line of an approval or of the withheld fixed text, is ignored. A missing or
@@ -275,9 +278,12 @@ The verifier records the enumerated values in `review_findings` (migration
 transaction as the rejection (`store.RejectReviewWithFindings`, and
 `RejectReviewCriterionConflictWithFindings` for a criterion conflict). Row
 security admits an insert only in the transaction that turned the run
-`failed` with `request-changes` or `criterion-conflict` (the run row's
-`xmin`, as for the verification stop record), so findings can never be added
-to an older review; the verifier cannot update or delete them. Recording
+`failed` with `request-changes` or `criterion-conflict` and inserted its
+`review_feedback` row: both rows' `xmin` must be the current transaction.
+The run row's `xmin` alone names its latest update, and the verifier may
+later update the run's cleanup fields; the feedback row is insert-only, so
+its `xmin` stays the rejecting transaction. Findings can therefore never be
+added to an older review; the verifier cannot update or delete them. Recording
 them is best effort inside the transaction (a savepoint): a refused insert,
 for example by a verifier whose grants predate the migration, records the
 rejection without findings, logs
