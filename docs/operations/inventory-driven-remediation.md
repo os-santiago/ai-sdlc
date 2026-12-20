@@ -668,7 +668,8 @@ CI job `inventory-remediation / test`
     release without an SBOM; any read error fails closed before the POST,
     with the complete request trace asserted (exists answers other than 200
     `{"exists": true}` / 404 `{"exists": false}` as the sole field, truncated
-    bodies, an empty, blank, non-decimal or missing lookup `Content-Length`, duplicate keys, trailing data, NaN, malformed identity fields,
+    bodies, an empty, blank, non-decimal or missing lookup `Content-Length`,
+    duplicate keys, trailing data, NaN, malformed identity fields,
     another name or version, stored content `{}` or not CycloneDX); a
     read-back naming another release, digest or commit exits 1; a stored SBOM above the general
     8 MiB response bound is read; a concurrent replacement that wipes the SBOM
